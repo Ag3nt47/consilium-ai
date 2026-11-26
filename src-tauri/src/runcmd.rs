@@ -744,6 +744,7 @@ mod unknown_outcome_tests {
     #[test]
     fn was_started_only_reads_the_receipt() {
         let dir = std::env::temp_dir().join(format!("consilium-was-started-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(!was_started(&dir, "conv", "ev", 0));
         mark_started(&dir, "conv", "ev", 0).unwrap();
         assert!(was_started(&dir, "conv", "ev", 0));
