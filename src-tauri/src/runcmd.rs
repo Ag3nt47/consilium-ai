@@ -91,9 +91,26 @@ pub fn reference(event_id: &str, index: usize) -> String {
 /// Whether a human message already ran or denied this block.
 pub fn handled(events: &[Event], event_id: &str, index: usize) -> bool {
     let r = reference(event_id, index);
-    events.iter().any(|e| e.sender == "human" && e.kind == "message" && e.text.contains(&r))
+    handled_in(events.iter().map(|e| (e.sender.as_str(), e.kind.as_str(), e.text.as_str())), &r, &unknown_outcome_note(event_id, index))
 }
 
+/// Marks a box Consilium found started earlier with no saved result. Its receipt is kept, so it
+/// still can't run again; it counts as handled and is shown as "outcome unknown", never as ran.
+pub const UNKNOWN_OUTCOME: &str = "This command was started earlier, but its result wasn't saved, so it won't run again (outcome unknown).";
+
+/// Consilium's exact note for block `index` of `event_id` whose outcome is unknown.
+pub fn unknown_outcome_note(event_id: &str, index: usize) -> String {
+    format!("{UNKNOWN_OUTCOME}\n{}", reference(event_id, index))
+}
+
+/// Handled: the human ran or denied it (`r` is its reference), or Consilium posted the exact
+/// unknown-outcome note as a system event. The same text from an AI doesn't count.
+fn handled_in<'a>(events: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>, r: &str, unknown: &str) -> bool {
+    events.into_iter().any(|(sender, kind, text)| {
+        (sender == "human" && kind == "message" && text.contains(r))
+            || (sender == crate::council::CONSILIUM && kind == "system" && text.trim() == unknown)
+    })
+}
 /// `console` blocks show a prompt before each command; drop it.
 fn strip_prompts(code: &str) -> String {
     code.lines()
@@ -358,6 +375,11 @@ fn receipt_path(dir: &Path, conversation: &str, event_id: &str, index: usize) ->
     dir.join(format!("{}_{}_{index}", safe(conversation), safe(event_id)))
 }
 
+/// Whether this block's run-started receipt exists. Only reads: receipts are never removed, so a
+/// box whose result was lost still can't run a second time.
+pub fn was_started(dir: &Path, conversation: &str, event_id: &str, index: usize) -> bool {
+    receipt_path(dir, conversation, event_id, index).exists()
+}
 /// Records on disk, before the command starts, that this block was started. Fails if it already
 /// was, so a crash or restart mid-run can never lead to the same command running a second time.
 pub fn mark_started(dir: &Path, conversation: &str, event_id: &str, index: usize) -> Result<(), String> {
@@ -691,5 +713,43 @@ mod tests {
         let text = report("Claude", "e1", 0, &o);
         assert!(text.contains("exit 3, failed") && text.ends_with(&reference("e1", 0)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod unknown_outcome_tests {
+    use super::*;
+    use crate::council::CONSILIUM;
+
+    #[test]
+    fn only_consilium_exact_unknown_note_counts_as_handled() {
+        let r = reference("ev", 0);
+        let note = unknown_outcome_note("ev", 0);
+        let other = unknown_outcome_note("ev", 1);
+        assert!(!handled_in(std::iter::empty::<(&str, &str, &str)>(), &r, &note));
+        assert!(handled_in([(CONSILIUM, "system", note.as_str())], &r, &note));
+        assert!(!handled_in([("claude", "message", note.as_str())], &r, &note), "an AI quoting it");
+        assert!(!handled_in([(CONSILIUM, "message", note.as_str())], &r, &note), "not a system note");
+        assert!(!handled_in([(CONSILIUM, "system", "Auto-run catch-up: ref ev#0")], &r, &note), "catch-up note");
+        assert!(!handled_in([(CONSILIUM, "system", other.as_str())], &r, &note), "another box's note");
+    }
+
+    #[test]
+    fn a_saved_report_with_no_output_is_handled() {
+        let r = reference("ev", 0);
+        let report = format!("Ran command from Claude's message (stopped after 10 minutes without finishing, 600.0 s):\n(no output)\n{r}");
+        assert!(handled_in([("human", "message", report.as_str())], &r, &unknown_outcome_note("ev", 0)));
+    }
+
+    #[test]
+    fn was_started_only_reads_the_receipt() {
+        let dir = std::env::temp_dir().join(format!("consilium-was-started-{}", std::process::id()));
+        assert!(!was_started(&dir, "conv", "ev", 0));
+        mark_started(&dir, "conv", "ev", 0).unwrap();
+        assert!(was_started(&dir, "conv", "ev", 0));
+        assert!(!was_started(&dir, "conv", "ev", 1));
+        assert!(was_started(&dir, "conv", "ev", 0), "reading twice keeps it");
+        assert!(mark_started(&dir, "conv", "ev", 0).is_err(), "still never runs twice");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
