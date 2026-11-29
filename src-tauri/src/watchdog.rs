@@ -67,6 +67,11 @@ pub fn verify_signature(key: &[u8], nonce: &str, node_id: &str, signature_hex: &
 pub fn can_relaunch(data_dir: &Path) -> Result<(), &'static str> {
     let lock_file = data_dir.join("update").join("installing.lock");
     if lock_file.exists() {
+        #[cfg(unix)]
+        if crate::unix_handoff::installation_active(data_dir).unwrap_or(true) {
+            return Err("update_in_progress");
+        }
+        #[cfg(not(unix))]
         return Err("update_in_progress");
     }
     let quit_flag = data_dir.join("deliberate_quit.flag");
@@ -115,15 +120,23 @@ pub fn relaunch_app(exe_path: &Path) -> Result<u32, String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn relaunch_app(_exe_path: &Path) -> Result<u32, String> {
-    let mut cmd = std::process::Command::new("/usr/bin/open");
-    cmd.args(["-a", "Consilium"]);
-    let status = cmd.status().map_err(|e| format!("failed to invoke open: {e}"))?;
-    if status.success() {
-        Ok(0)
-    } else {
-        Err(format!("open command exited with {status}"))
-    }
+pub fn relaunch_app(exe_path: &Path) -> Result<u32, String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    // Resolve the configured executable, never a Launch Services name that may point at a
+    // staging bundle or an old DMG. Direct spawn also gives the caller the actual child PID.
+    let target = std::fs::canonicalize(exe_path)
+        .map_err(|e| format!("couldn't locate the installed Consilium executable: {e}"))?;
+    let data = crate::data_dir().ok_or("couldn't locate Consilium's profile")?;
+    let data = std::fs::canonicalize(data)
+        .map_err(|e| format!("couldn't resolve Consilium's profile: {e}"))?;
+    let child = Command::new(&target)
+        .env("CONSILIUM_DATA", data)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("couldn't reopen the installed Consilium: {e}"))?;
+    Ok(child.id())
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]

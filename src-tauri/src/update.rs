@@ -2,12 +2,12 @@
 //!
 //! `scripts/stage-update.mjs` builds the app and stages it in `<data>/update` with one rename, so
 //! a half-copied build is never offered:
-//! - macOS: `update/Consilium.app`, whose Info.plist holds the version.
+//! - macOS: `update/Consilium.staged`, whose Info.plist holds the version.
 //! - Windows and Linux: `update/next/` holding the new program (`consilium.exe`, or `consilium`
 //!   plus `Consilium.AppImage`, `Consilium.deb` or `Consilium.rpm` on Linux) and a `VERSION` file.
 //!
-//! The window polls `staged`, and Update Now hands the swap to a small detached helper (`sh` on
-//! macOS and Linux, PowerShell on Windows): it waits for this process to exit, renames the staged
+//! The window polls `staged`, and Update Now hands the swap to a detached native worker on macOS
+//! (`sh` on Linux, PowerShell on Windows): it waits for this process to exit, renames the staged
 //! program over the installed one and opens it. If the swap fails the old program is put back and
 //! opened. Turns cut short resume on the next launch through the resume journal, as after any quit.
 
@@ -102,7 +102,7 @@ pub fn build_stamp(data: &Path) -> PathBuf {
 }
 
 pub fn staged_app(data: &Path) -> PathBuf {
-    data.join("update").join("Consilium.app")
+    data.join("update").join("Consilium.staged")
 }
 
 /// Where Windows and Linux builds are staged.
@@ -111,7 +111,7 @@ pub fn staged_dir(data: &Path) -> PathBuf {
 }
 
 /// The version string in a macOS app bundle's Info.plist.
-fn bundle_version(app: &Path) -> Option<String> {
+pub(crate) fn bundle_version(app: &Path) -> Option<String> {
     let plist = std::fs::read_to_string(app.join("Contents").join("Info.plist")).ok()?;
     let at = plist.find("<key>CFBundleShortVersionString</key>")?;
     let rest = &plist[at..];
@@ -154,17 +154,6 @@ pub fn staged(data: &Path) -> Option<Staged> {
         build: build.label(),
         current_build: this.label(),
     })
-}
-
-/// The installed `.app` this process runs from (…/Consilium.app/Contents/MacOS/consilium).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn running_bundle() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let app = exe.ancestors().nth(3).ok_or("can't find the running app")?;
-    if app.extension().and_then(|e| e.to_str()) != Some("app") {
-        return Err("Consilium isn't running from an installed .app, so it can't replace itself".into());
-    }
-    Ok(app.to_path_buf())
 }
 
 /// What a Windows or Linux install replaces, and with which staged file. A Linux AppImage is
@@ -216,39 +205,6 @@ fn quote(p: &Path) -> String {
 #[cfg(any(windows, test))]
 pub(crate) fn ps_quote(p: &Path) -> String {
     format!("'{}'", p.display().to_string().replace('\'', "''"))
-}
-
-/// The macOS helper: wait for `pid` to exit (30 s, then force it), swap, relaunch. On a failed
-/// swap the old app is put back and reopened, so the human is never left without Consilium.
-#[cfg(any(unix, test))]
-pub fn helper_script(pid: u32, staged: &Path, target: &Path, log: &Path) -> String {
-    let (s, t, g) = (quote(staged), quote(target), quote(log));
-    let old = quote(&target.with_extension("app.old"));
-    let failed = quote(&staged.with_extension("app.failed"));
-    format!(
-        "if ( : > {g} ); then exec > {g} 2>&1; fi\n\
-         log() {{ printf '%s %s\\n' \"$(date '+%Y-%m-%dT%H:%M:%S%z')\" \"$1\"; }}\n\
-         log 'update helper started for pid {pid}'\n\
-         for i in $(seq 1 60); do kill -0 {pid} 2>/dev/null || break; sleep 0.5; done\n\
-         kill -9 {pid} 2>/dev/null; sleep 0.3\n\
-         if [ ! -e {t} ] && [ -e {old} ]; then\n\
-             log 'recovering previous bundle from interrupted update'\n\
-             if ! mv {old} {t}; then log 'could not restore previous bundle'; exit 1; fi\n\
-         fi\n\
-         rm -rf {old}\n\
-         if mv {t} {old} && mv {s} {t}; then\n\
-             log 'application bundle replaced'\n\
-             if open {t}; then\n\
-                 log 'Launch Services accepted relaunch'; rm -rf {old}; exit 0\n\
-             fi\n\
-             log 'relaunch failed; restoring previous bundle'\n\
-             if ! mv {t} {failed} || ! mv {old} {t}; then log 'could not restore previous bundle'; exit 1; fi\n\
-         else\n\
-             log 'application bundle replacement failed'\n\
-             if [ ! -e {t} ] && ! mv {old} {t}; then log 'could not restore previous bundle'; exit 1; fi\n\
-         fi\n\
-         if open {t}; then log 'Launch Services accepted relaunch'; else log 'relaunch failed'; exit 1; fi\n"
-    )
 }
 
 /// The Linux helper: as on macOS, for a single program file, then starts it detached.
@@ -518,8 +474,15 @@ fn stage_macos_app(data: &Path, version: &str, source: &Path) -> Result<(), Stri
     }
     let update_dir = data.join("update");
     std::fs::create_dir_all(&update_dir).map_err(|e| format!("create update folder: {e}"))?;
-    let pending = update_dir.join("Consilium.app.download");
-    let previous = update_dir.join("Consilium.app.previous");
+    if crate::unix_handoff::installation_active(data)? {
+        return Err("an update or restart is already in progress; the staged copy was preserved".into());
+    }
+    let staging = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(update_dir.join("staging.lock")).map_err(|e| e.to_string())?;
+    staging.try_lock().map_err(|e| format!("another download is publishing a staged app: {e}"))?;
+    let attempt = uuid::Uuid::new_v4();
+    let pending = update_dir.join(format!("download-{attempt}.staged"));
+    let previous = update_dir.join(format!("previous-{attempt}.staged"));
     let staged = staged_app(data);
     let _ = std::fs::remove_dir_all(&pending);
     let output = Command::new("/usr/bin/ditto")
@@ -792,7 +755,10 @@ pub(crate) fn start_windows_helper(helper: &Path, launcher: &Path) -> Result<u32
 
 /// Starts the detached helper. The caller then exits the app.
 pub fn start_install(data: &Path) -> Result<Staged, String> {
+    #[cfg(target_os = "macos")]
+    crate::mac_update::migrate_legacy_staging(data)?;
     let s = staged(data).ok_or("no newer build is staged")?;
+    #[cfg(not(target_os = "macos"))]
     let pid = std::process::id();
     #[cfg(windows)]
     {
@@ -812,23 +778,24 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
         start_windows_helper(&helper, &data.join("update").join("launch-helper.ps1"))?;
         confirm_helper_started(&log)?;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        let target = crate::mac_update::installed_bundle(data, &std::env::current_exe().map_err(|e| e.to_string())?)?;
+        let build = staged_build(data).ok_or("the staged build disappeared")?;
+        crate::mac_update::spawn(data, &staged_app(data), &target, build)?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
-        let script = if cfg!(target_os = "macos") {
-            let target = running_bundle()?;
-            helper_script(pid, &staged_app(data), &target, &install_log(data))
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let appimage = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(PathBuf::from);
+        let (staged, target) = swap_paths(data, &exe, appimage.as_deref())?;
+        let pkg = matches!(staged.extension().and_then(|e| e.to_str()), Some("deb" | "rpm"));
+        let script = if pkg {
+            linux_package_script(pid, &staged, &target, &staged_dir(data))
         } else {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let appimage = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(PathBuf::from);
-            let (staged, target) = swap_paths(data, &exe, appimage.as_deref())?;
-            let pkg = matches!(staged.extension().and_then(|e| e.to_str()), Some("deb" | "rpm"));
-            if pkg {
-                linux_package_script(pid, &staged, &target, &staged_dir(data))
-            } else {
-                linux_helper_script(pid, &staged, &target, &staged_dir(data))
-            }
+            linux_helper_script(pid, &staged, &target, &staged_dir(data))
         };
         Command::new("/bin/sh").arg("-c").arg(script)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
@@ -953,100 +920,6 @@ mod tests {
         std::fs::write(contents.join("Info.plist"), plist("0.0.1")).unwrap();
         assert_eq!(staged(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn helper_waits_swaps_and_restores_on_failure() {
-        let s = helper_script(
-            42,
-            Path::new("/d/update/Consilium.app"),
-            Path::new("/Applications/Consilium.app"),
-            Path::new("/d/update/install.log"),
-        );
-        assert!(s.contains("exec > '/d/update/install.log' 2>&1"));
-        assert!(s.contains("application bundle replacement failed"));
-        assert!(s.contains("kill -0 42"));
-        assert!(s.contains("mv '/Applications/Consilium.app' '/Applications/Consilium.app.old' && mv '/d/update/Consilium.app' '/Applications/Consilium.app'"));
-        assert!(s.contains("mv '/Applications/Consilium.app.old' '/Applications/Consilium.app'"));
-        assert!(s.contains("if open '/Applications/Consilium.app'"));
-        assert!(s.contains("Launch Services accepted relaunch"));
-        assert!(s.contains("relaunch failed"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mac_helper_reopens_the_previous_bundle_when_swap_fails() {
-        let data = std::env::temp_dir().join(format!("consilium mac helper {}", uuid::Uuid::new_v4()));
-        let target = data.join("Consilium.app");
-        let missing_stage = data.join("missing.app");
-        let log = data.join("install.log");
-        let reopened = data.join("reopened");
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("version"), "old").unwrap();
-        // Run the real swap against a fixture. Stub process signals and Launch Services.
-        let script = format!(
-            "kill() {{ return 1; }}\nsleep() {{ :; }}\nopen() {{ cat \"$1/version\" > {}; }}\n{}",
-            quote(&reopened),
-            helper_script(42, &missing_stage, &target, &log)
-        );
-        let result = std::process::Command::new("/bin/sh").arg("-c").arg(script).status().unwrap();
-        let restored = std::fs::read_to_string(target.join("version")).unwrap();
-        let launched = std::fs::read_to_string(reopened).unwrap();
-        let log = std::fs::read_to_string(log).unwrap();
-        std::fs::remove_dir_all(&data).unwrap();
-        assert!(result.success());
-        assert_eq!(restored, "old");
-        assert_eq!(launched, "old");
-        assert!(log.contains("application bundle replacement failed"));
-        assert!(log.contains("Launch Services accepted relaunch"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mac_helper_restores_the_previous_bundle_if_launch_is_rejected() {
-        let data = std::env::temp_dir().join(format!("consilium mac relaunch {}", uuid::Uuid::new_v4()));
-        let target = data.join("Consilium.app");
-        let stage = data.join("update.app");
-        let log = data.join("install.log");
-        let reopened = data.join("reopened");
-        for (bundle, version) in [(&target, "old"), (&stage, "new")] {
-            std::fs::create_dir_all(bundle).unwrap();
-            std::fs::write(bundle.join("version"), version).unwrap();
-        }
-        let script = format!(
-            "kill() {{ return 1; }}\nsleep() {{ :; }}\nopen() {{ [ \"$(cat \"$1/version\")\" = old ] && cat \"$1/version\" > {}; }}\n{}",
-            quote(&reopened),
-            helper_script(42, &stage, &target, &log)
-        );
-        let result = std::process::Command::new("/bin/sh").arg("-c").arg(script).status().unwrap();
-        assert!(result.success());
-        assert_eq!(std::fs::read_to_string(target.join("version")).unwrap(), "old");
-        assert_eq!(std::fs::read_to_string(reopened).unwrap(), "old");
-        assert_eq!(std::fs::read_to_string(stage.with_extension("app.failed").join("version")).unwrap(), "new");
-        assert!(std::fs::read_to_string(log).unwrap().contains("relaunch failed; restoring previous bundle"));
-        std::fs::remove_dir_all(&data).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mac_helper_recovers_an_interrupted_swap_without_a_new_stage() {
-        let data = std::env::temp_dir().join(format!("consilium mac interrupted {}", uuid::Uuid::new_v4()));
-        let target = data.join("Consilium.app");
-        let backup = target.with_extension("app.old");
-        let missing_stage = data.join("missing.app");
-        let log = data.join("install.log");
-        std::fs::create_dir_all(&backup).unwrap();
-        std::fs::write(backup.join("version"), "old").unwrap();
-        let script = format!(
-            "kill() {{ return 1; }}\nsleep() {{ :; }}\nopen() {{ [ \"$(cat \"$1/version\")\" = old ]; }}\n{}",
-            helper_script(42, &missing_stage, &target, &log)
-        );
-        let result = std::process::Command::new("/bin/sh").arg("-c").arg(script).status().unwrap();
-        assert!(result.success());
-        assert_eq!(std::fs::read_to_string(target.join("version")).unwrap(), "old");
-        assert!(!backup.exists());
-        assert!(std::fs::read_to_string(log).unwrap().contains("recovering previous bundle from interrupted update"));
-        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

@@ -59,6 +59,33 @@ impl ProfileInstance {
     }
 }
 
+/// Keep canonical identity while using a DOS/UNC spelling understood by Windows PowerShell 5.1.
+/// Its filesystem provider cannot use the verbatim prefixes returned by `canonicalize`.
+#[cfg(windows)]
+pub(crate) fn windows_path(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    let mut result = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:\\", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut result = PathBuf::from(r"\\");
+            result.push(server);
+            result.push(share);
+            result
+        }
+        _ => return path.to_path_buf(),
+    };
+    for component in components {
+        if component != Component::RootDir {
+            result.push(component.as_os_str());
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +93,55 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_profile_paths_keep_disk_and_unc_identity_without_verbatim_prefixes() {
+        assert_eq!(
+            windows_path(Path::new(r"\\?\C:\Users\A B\profile")),
+            Path::new(r"C:\Users\A B\profile")
+        );
+        assert_eq!(
+            windows_path(Path::new(r"\\?\UNC\server\share\profile")),
+            Path::new(r"\\server\share\profile")
+        );
+        assert_eq!(
+            windows_path(Path::new(r"C:\profile")),
+            Path::new(r"C:\profile")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_canonical_profile_can_be_used_by_the_windows_powershell_filesystem_provider() {
+        use std::os::windows::process::CommandExt;
+        let scratch = Scratch::new();
+        let canonical = std::fs::canonicalize(&scratch.0).unwrap();
+        let normal = windows_path(&canonical);
+        assert_eq!(std::fs::canonicalize(&normal).unwrap(), canonical);
+        let quoted = normal.to_str().unwrap().replace('\'', "''");
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "$ErrorActionPreference='Stop'; Join-Path -Path '{quoted}' -ChildPath 'probe'"
+                ),
+            ])
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            Path::new(String::from_utf8_lossy(&output.stdout).trim()),
+            normal.join("probe")
+        );
+    }
 
     struct Scratch(PathBuf);
 

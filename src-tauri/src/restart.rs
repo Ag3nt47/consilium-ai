@@ -22,9 +22,12 @@ fn lock_file(path: &Path) -> Result<std::fs::File, String> {
 /// The detached helper holds its own lock after the original process's exit lock is released.
 #[cfg(windows)]
 pub(crate) fn windows_handoff_script(data: &Path) -> String {
+    let data = crate::profile_instance::windows_path(data);
     let path = crate::update::ps_quote(&data.join("watchdog").join("detached-exit.lock"));
+    let profile = crate::update::ps_quote(&data);
     format!(
         "$ErrorActionPreference = 'Stop'\n\
+        $env:CONSILIUM_DATA = {profile}\n\
         $handoff = [IO.File]::Open({path}, 'OpenOrCreate', 'ReadWrite', 'ReadWrite')\n\
         $handoff.Lock(0, 1)\n"
     )
@@ -41,7 +44,6 @@ impl ExitClaim {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("couldn't prepare Consilium's restart lock: {e}"))?;
         let lock = lock_file(&dir.join("exit.lock"))?;
-        #[cfg(windows)]
         drop(lock_file(&dir.join("detached-exit.lock"))?);
         Ok(Self { _lock: lock })
     }
@@ -60,19 +62,214 @@ pub(crate) fn request(app: &tauri::AppHandle, data: &Path, stalled: bool) -> Res
         let target = std::env::current_exe().map_err(|e| format!("can't locate Consilium: {e}"))?;
         windows::arm(data, &target, pid, stalled, false)?;
     }
-    #[cfg(not(windows))]
-    let _ = stalled;
+    #[cfg(unix)]
+    {
+        let (target, appimage) = restart_executable()?;
+        let payload = serde_json::to_value(RestartPayload {
+            target,
+            appimage,
+            build: crate::build_id::Build::this(),
+        })
+        .map_err(|e| format!("can't encode the restart target: {e}"))?;
+        crate::unix_handoff::spawn(data, "restart", payload, stalled)?;
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = stalled;
+        return Err("detached restart is unavailable on this platform".into());
+    }
     claim.commit();
     let app = app.clone();
     std::thread::spawn(move || {
         // Give the manual command time to return its acknowledgement.
         std::thread::sleep(std::time::Duration::from_millis(300));
-        #[cfg(windows)]
         app.exit(0);
-        #[cfg(not(windows))]
-        app.restart();
     });
     Ok(())
+}
+
+#[cfg(unix)]
+fn restart_executable() -> Result<(std::path::PathBuf, bool), String> {
+    #[cfg(target_os = "linux")]
+    let appimage = std::env::var_os("APPIMAGE")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    #[cfg(not(target_os = "linux"))]
+    let appimage: Option<std::path::PathBuf> = None;
+    let executable = std::env::current_exe().map_err(|e| format!("can't locate Consilium: {e}"))?;
+    restart_target(&executable, appimage.as_deref())
+}
+
+#[cfg(unix)]
+fn restart_target(
+    executable: &Path,
+    appimage: Option<&Path>,
+) -> Result<(std::path::PathBuf, bool), String> {
+    if let Some(image) = appimage {
+        if !image.is_absolute() {
+            return Err("the running AppImage path must be absolute".into());
+        }
+        let image = std::fs::canonicalize(image)
+            .map_err(|e| format!("can't locate the running AppImage: {e}"))?;
+        if !image.is_file() {
+            return Err("the running AppImage path is not a file".into());
+        }
+        return Ok((image, true));
+    }
+    std::fs::canonicalize(executable)
+        .map(|path| (path, false))
+        .map_err(|e| format!("can't locate the installed Consilium executable: {e}"))
+}
+
+#[cfg(unix)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestartPayload {
+    target: std::path::PathBuf,
+    appimage: bool,
+    build: crate::build_id::Build,
+}
+
+#[cfg(unix)]
+pub(crate) fn worker_main(data: &Path, nonce: &str) -> Result<(), String> {
+    let context = crate::unix_handoff::enter(data, nonce, "restart")?;
+    let payload: RestartPayload = serde_json::from_value(context.payload.clone())
+        .map_err(|e| format!("invalid restart target: {e}"))?;
+    if !payload.target.is_absolute()
+        || std::fs::canonicalize(&payload.target).ok().as_ref() != Some(&payload.target)
+    {
+        return Err("the restart target is not an existing canonical executable".into());
+    }
+    let outcome = if payload.appimage {
+        #[cfg(target_os = "linux")]
+        {
+            crate::startup_receipt::launch_appimage(&context.data, &payload.target, &payload.build)
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("AppImage restart is supported only on Linux".into());
+    } else {
+        if payload.target != context.parent.exe {
+            return Err("the restart target differs from the original executable".into());
+        }
+        crate::startup_receipt::launch(&context.data, &payload.target, &payload.build)
+    };
+    match outcome {
+        crate::startup_receipt::LaunchOutcome::Ready => {
+            use std::io::Write;
+            if let Ok(mut log) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(context.data.join("watchdog/relaunch.log"))
+            {
+                let _ = writeln!(
+                    log,
+                    "restart {} confirmed startup for {}",
+                    context.nonce,
+                    payload.build.label()
+                );
+            }
+            Ok(())
+        }
+        crate::startup_receipt::LaunchOutcome::Failed(error) => {
+            Err(format!("restart did not complete startup: {error}"))
+        }
+        crate::startup_receipt::LaunchOutcome::Unknown(error) => Err(format!(
+            "restart identity remains uncertain; no other process was stopped: {error}"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("restart-claim-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(path.join("watchdog")).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_restart_and_an_installer_cannot_both_claim_one_exit() {
+        let scratch = Scratch::new();
+        let first = ExitClaim::take(&scratch.0).unwrap();
+        assert!(ExitClaim::take(&scratch.0).is_err());
+        drop(first);
+        assert!(ExitClaim::take(&scratch.0).is_ok());
+    }
+
+    #[test]
+    fn a_detached_helper_blocks_a_new_request_until_its_handle_is_released() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("watchdog/detached-exit.lock");
+        let helper = lock_file(&path).unwrap();
+        assert!(ExitClaim::take(&scratch.0).is_err());
+        drop(helper);
+        assert!(path.is_file(), "persistent lock files must not be unlinked");
+        assert!(ExitClaim::take(&scratch.0).is_ok());
+    }
+
+    #[test]
+    fn separate_profiles_can_restart_independently() {
+        let first = Scratch::new();
+        let second = Scratch::new();
+        let _first = ExitClaim::take(&first.0).unwrap();
+        let _second = ExitClaim::take(&second.0).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_targets_distinguish_canonical_images_from_native_executables_without_launching() {
+        let scratch = Scratch::new();
+        let image = scratch.0.join("fixture.AppImage");
+        std::fs::write(&image, b"not executed").unwrap();
+        let executable = std::env::current_exe().unwrap();
+        assert_eq!(
+            restart_target(&executable, Some(&image)).unwrap(),
+            (std::fs::canonicalize(image).unwrap(), true)
+        );
+        assert_eq!(
+            restart_target(&executable, None).unwrap(),
+            (std::fs::canonicalize(executable).unwrap(), false)
+        );
+        assert!(restart_target(
+            &scratch.0.join("not-launched"),
+            Some(Path::new("relative.AppImage"))
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_dir(scratch.0.join("watchdog"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_shared_windows_handoff_keeps_the_exact_resolved_profile() {
+        let scratch = Scratch::new();
+        let data = std::fs::canonicalize(&scratch.0).unwrap();
+        let script = windows_handoff_script(&data);
+        let normal = crate::profile_instance::windows_path(&data);
+        let assignment = format!("$env:CONSILIUM_DATA = {}", crate::update::ps_quote(&normal));
+        assert!(script.contains(&assignment));
+        assert!(!script.contains(r"\\?\"));
+        assert!(script.contains(&crate::update::ps_quote(
+            &normal.join("watchdog").join("detached-exit.lock")
+        )));
+        assert!(script.find(&assignment).unwrap() < script.find("$handoff =").unwrap());
+    }
 }
 
 #[cfg(windows)]
@@ -217,8 +414,9 @@ pub(crate) mod windows {
         stalled: bool,
         close_window: bool,
     ) -> Result<(), String> {
-        let data = std::path::absolute(data)
+        let data = std::fs::canonicalize(data)
             .map_err(|e| format!("can't locate Consilium's profile: {e}"))?;
+        let data = crate::profile_instance::windows_path(&data);
         let dir = data.join("watchdog");
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("couldn't prepare the restart helper: {e}"))?;
@@ -231,11 +429,7 @@ pub(crate) mod windows {
         let log = dir.join("relaunch.log");
         let lock = data.join("update").join("installing.lock");
         let quit = data.join("deliberate_quit.flag");
-        let profile = if crate::data_override().is_some() {
-            data.as_path()
-        } else {
-            Path::new("")
-        };
+        let profile = data.as_path();
         let old_started = started_ticks(pid)?;
         let ps_bool = |value| if value { "$true" } else { "$false" };
         let script = format!(
