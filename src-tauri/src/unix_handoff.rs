@@ -254,8 +254,7 @@ fn capture_linux(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn capture(pid: u32) -> Result<Option<ProcessIdentity>, String> {
-    use std::os::unix::ffi::OsStringExt;
+fn macos_process_info(pid: u32) -> Result<Option<libc::proc_bsdinfo>, String> {
     let pid_number = i32::try_from(pid).map_err(|_| "invalid process id")?;
     if pid_number <= 0 {
         return Err("invalid process id".into());
@@ -283,9 +282,18 @@ pub(crate) fn capture(pid: u32) -> Result<Option<ProcessIdentity>, String> {
     if info.pbi_status == libc::SZOMB {
         return Ok(None);
     }
+    Ok(Some(info))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn capture(pid: u32) -> Result<Option<ProcessIdentity>, String> {
+    use std::os::unix::ffi::OsStringExt;
+    let Some(info) = macos_process_info(pid)? else {
+        return Ok(None);
+    };
     let mut bytes = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let got =
-        unsafe { libc::proc_pidpath(pid_number, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
+        unsafe { libc::proc_pidpath(pid as i32, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
     if got <= 0 {
         let error = std::io::Error::last_os_error();
         return if error.raw_os_error() == Some(libc::ESRCH) {
@@ -306,6 +314,38 @@ pub(crate) fn capture(pid: u32) -> Result<Option<ProcessIdentity>, String> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn capture(_pid: u32) -> Result<Option<ProcessIdentity>, String> {
+    Err("native Unix process identity is unavailable on this platform".into())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_generation(
+    pid: u32,
+    read_stat: impl FnOnce() -> std::io::Result<String>,
+) -> Result<Option<String>, String> {
+    match read_stat() {
+        Ok(stat) => {
+            linux_start_ticks(&stat).map(|ticks| ticks.map(|ticks| format!("linux:{ticks}")))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("can't inspect process {pid}: {error}")),
+    }
+}
+
+/// Waiting for an already-bound process to exit needs its birth identity, not an executable.
+/// Linux may remove mm/exe before publishing Z; macOS may likewise lose proc_pidpath first.
+#[cfg(target_os = "linux")]
+fn capture_generation(pid: u32) -> Result<Option<String>, String> {
+    linux_generation(pid, || std::fs::read_to_string(format!("/proc/{pid}/stat")))
+}
+
+#[cfg(target_os = "macos")]
+fn capture_generation(pid: u32) -> Result<Option<String>, String> {
+    Ok(macos_process_info(pid)?
+        .map(|info| format!("macos:{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn capture_generation(_pid: u32) -> Result<Option<String>, String> {
     Err("native Unix process identity is unavailable on this platform".into())
 }
 
@@ -432,10 +472,7 @@ fn retire_stalled_parent(
         let process = match StalledProcess::open(parent.pid) {
             Ok(process) => process,
             Err(error) => {
-                if !capture(parent.pid)?
-                    .as_ref()
-                    .is_some_and(|actual| same_generation(parent, actual))
-                {
+                if capture_generation(parent.pid)?.as_ref() != Some(&parent.generation) {
                     return Ok(());
                 }
                 return Err(error);
@@ -474,15 +511,24 @@ fn wait_for_exit(
     cancel: Option<(&Path, &str)>,
     stalled: bool,
 ) -> Result<(), String> {
+    wait_for_exit_with_generation(parent, limit, cancel, stalled, || {
+        capture_generation(parent.pid)
+    })
+}
+
+fn wait_for_exit_with_generation(
+    parent: &ProcessIdentity,
+    limit: Duration,
+    cancel: Option<(&Path, &str)>,
+    stalled: bool,
+    mut generation: impl FnMut() -> Result<Option<String>, String>,
+) -> Result<(), String> {
     let deadline = Instant::now() + limit;
     loop {
         if cancel.is_some_and(|(path, nonce)| cancelled(path, nonce)) {
             return Err("the parent cancelled this handoff; no action was taken".into());
         }
-        if !capture(parent.pid)?
-            .as_ref()
-            .is_some_and(|actual| same_generation(parent, actual))
-        {
+        if generation()?.as_ref() != Some(&parent.generation) {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -929,6 +975,52 @@ mod tests {
     }
 
     #[test]
+    fn exit_wait_uses_birth_state_after_the_executable_has_disappeared() {
+        let parent = ProcessIdentity {
+            pid: 42,
+            generation: "linux:100".into(),
+            exe: "/program".into(),
+        };
+        // The strict capture must still refuse to identify a live-looking process without exe.
+        assert!(capture_linux(
+            parent.pid,
+            || Ok(linux_stat("R", 100)),
+            || { Err(std::io::ErrorKind::NotFound.into()) }
+        )
+        .is_err());
+        for ended in [
+            Ok(linux_stat("Z", 100)),
+            Ok(linux_stat("X", 100)),
+            Err(std::io::ErrorKind::NotFound.into()),
+            Ok(linux_stat("R", 101)),
+        ] {
+            let mut snapshots = [Ok(linux_stat("R", 100)), ended].into_iter();
+            let mut reads = 0;
+            wait_for_exit_with_generation(&parent, Duration::from_secs(5), None, false, || {
+                reads += 1;
+                linux_generation(parent.pid, || {
+                    snapshots.next().expect("unexpected stat read")
+                })
+            })
+            .unwrap();
+            assert_eq!(
+                reads, 2,
+                "the live-looking generation must be observed before its exit"
+            );
+        }
+    }
+
+    #[test]
+    fn exit_wait_does_not_turn_an_unknown_generation_into_an_exited_process() {
+        let parent = owner(&nonce()).process;
+        let error = wait_for_exit_with_generation(&parent, Duration::ZERO, None, true, || {
+            Err("process birth identity is unavailable".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("birth identity is unavailable"));
+    }
+
+    #[test]
     fn only_an_explicit_stalled_timeout_can_request_recovery() {
         assert!(
             recover_after_timeout(false, || panic!("ordinary restarts never terminate")).is_err()
@@ -1051,8 +1143,18 @@ mod tests {
     #[test]
     fn attempt_paths_and_dispatch_reject_unknown_modes_and_path_escape() {
         let scratch = Scratch::new();
-        for nonce in ["", "../outside", "not-a-nonce", "1234"] {
-            assert!(attempt_dir(&scratch.0, nonce).is_err());
+        let fresh = nonce();
+        let mut nonhex = fresh.clone();
+        nonhex.replace_range(0..1, "g");
+        let invalid = [
+            String::new(),
+            format!("../{}", nonce()),
+            nonhex,
+            fresh[..fresh.len() - 1].to_string(),
+        ];
+        for nonce in invalid {
+            assert!(!valid_nonce(&nonce));
+            assert!(attempt_dir(&scratch.0, &nonce).is_err());
         }
         assert_eq!(worker_main(&[]), 2);
         assert_eq!(

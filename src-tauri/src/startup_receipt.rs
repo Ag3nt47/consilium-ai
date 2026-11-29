@@ -234,6 +234,26 @@ fn launch_configured(
     startup_limit: Duration,
     after_start_limit: Option<Duration>,
 ) -> LaunchOutcome {
+    launch_with_capture(
+        data,
+        executable,
+        build,
+        configure,
+        startup_limit,
+        after_start_limit,
+        capture,
+    )
+}
+
+fn launch_with_capture(
+    data: &Path,
+    executable: &Path,
+    build: &Build,
+    configure: impl FnOnce(&mut Command),
+    startup_limit: Duration,
+    after_start_limit: Option<Duration>,
+    mut capture_start: impl FnMut(u32) -> Result<Option<ProcessIdentity>, String>,
+) -> LaunchOutcome {
     match profile_is_free(data) {
         Ok(true) => {}
         Ok(false) => return LaunchOutcome::Unknown("another GUI owns the profile".into()),
@@ -262,6 +282,7 @@ fn launch_configured(
     let mut deadline = Instant::now() + startup_limit;
     let mut starting_observed = false;
     let mut identity = None;
+    let mut capture_error = None;
     let mut failure = "frontend startup confirmation timed out".to_string();
     loop {
         match child.try_wait() {
@@ -275,9 +296,11 @@ fn launch_configured(
             }
         }
         if identity.is_none() {
-            match capture(child.id()) {
+            match capture_start(child.id()) {
                 Ok(value) => identity = value,
-                Err(error) => return LaunchOutcome::Unknown(error),
+                // A child can lose mm/exe before its exit is visible to try_wait. Retain the
+                // diagnostic and keep polling our owned Child rather than abandoning rollback.
+                Err(error) => capture_error = Some(error),
             }
         }
         if let Some(process) = &identity {
@@ -298,7 +321,10 @@ fn launch_configured(
         }
         if Instant::now() >= deadline {
             let Some(process) = identity.as_ref() else {
-                return LaunchOutcome::Unknown("the unready child could not be identified".into());
+                return LaunchOutcome::Unknown(match capture_error {
+                    Some(error) => format!("the unready child could not be identified: {error}"),
+                    None => "the unready child could not be identified".into(),
+                });
             };
             match capture(child.id()) {
                 Ok(Some(current)) if &current == process => {
@@ -504,6 +530,75 @@ mod tests {
         assert!(compatible(&expected, &actual));
         actual.version = "1.2.4".into();
         assert!(!compatible(&expected, &actual));
+    }
+
+    #[test]
+    fn initial_capture_error_does_not_abandon_a_naturally_exiting_owned_child() {
+        let data =
+            std::env::temp_dir().join(format!("consilium-capture-exit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&data).unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let selected = format!("{module}::capture_exit_probe");
+        let marker = data.join("capture-error-observed");
+        let mut capture_attempts = 0;
+        let outcome = launch_with_capture(
+            &data,
+            &std::env::current_exe().unwrap(),
+            &Build::this(),
+            |command| {
+                command
+                    .args(["--exact", &selected, "--ignored", "--nocapture"])
+                    .env("CONSILIUM_CAPTURE_EXIT_PROBE", "1");
+            },
+            Duration::from_secs(15),
+            None,
+            |pid| {
+                capture_attempts += 1;
+                // The selected child cannot exit until this failed capture has occurred.
+                std::fs::write(&marker, pid.to_string()).unwrap();
+                Err(
+                    "injected executable ENOENT before the owned child's exit became reapable"
+                        .into(),
+                )
+            },
+        );
+        assert!(capture_attempts > 0);
+        assert!(
+            matches!(outcome, LaunchOutcome::Failed(ref reason) if reason.contains("GUI exited before confirmation")),
+            "{outcome:?}"
+        );
+        assert!(marker.is_file());
+        assert!(
+            profile_is_free(&data).unwrap(),
+            "the exited child's profile guard was not released"
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    #[ignore = "selected owned-child exit fixture; requires explicit profile, nonce and marker"]
+    fn capture_exit_probe() {
+        assert_eq!(
+            std::env::var("CONSILIUM_CAPTURE_EXIT_PROBE").as_deref(),
+            Ok("1")
+        );
+        assert!(std::env::var_os(NONCE_ENV).is_some());
+        let data = PathBuf::from(
+            std::env::var_os("CONSILIUM_DATA").expect("explicit fixture profile required"),
+        );
+        let _guard = match ProfileInstance::acquire(&data).unwrap() {
+            Acquisition::Acquired(guard) => guard,
+            Acquisition::Busy { .. } => panic!("selected fixture profile unexpectedly busy"),
+        };
+        let marker = data.join("capture-error-observed");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !marker.is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "the injected capture error was never signalled"
+            );
+            std::thread::yield_now();
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
