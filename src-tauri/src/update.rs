@@ -101,6 +101,7 @@ pub fn build_stamp(data: &Path) -> PathBuf {
     data.join("update").join("BUILD.json")
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub fn staged_app(data: &Path) -> PathBuf {
     data.join("update").join("Consilium.staged")
 }
