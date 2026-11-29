@@ -79,6 +79,8 @@ pub(crate) fn request(app: &tauri::AppHandle, data: &Path, stalled: bool) -> Res
         return Err("detached restart is unavailable on this platform".into());
     }
     claim.commit();
+    #[cfg(unix)]
+    crate::unix_handoff::schedule_stalled_self_exit(stalled);
     let app = app.clone();
     std::thread::spawn(move || {
         // Give the manual command time to return its acknowledgement.

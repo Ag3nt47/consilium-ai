@@ -14,6 +14,21 @@ const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 const EXIT_LIMIT: Duration = Duration::from_secs(60);
 const RECORD_LIMIT: u64 = 64 * 1024;
 
+/// Arm only after a stalled restart has committed its acknowledged detached worker.
+/// This thread exits its own process if the GUI event loop cannot service app.exit().
+pub(crate) fn schedule_stalled_self_exit(stalled: bool) {
+    schedule_stalled_self_exit_after(stalled, Duration::from_secs(10));
+}
+
+fn schedule_stalled_self_exit_after(stalled: bool, grace: Duration) {
+    if stalled {
+        std::thread::spawn(move || {
+            std::thread::sleep(grace);
+            std::process::exit(0);
+        });
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProcessIdentity {
@@ -176,11 +191,15 @@ impl Drop for InstallingClaim {
 #[cfg(target_os = "linux")]
 pub(crate) fn capture(pid: u32) -> Result<Option<ProcessIdentity>, String> {
     let root = PathBuf::from(format!("/proc/{pid}"));
-    let stat = match std::fs::read_to_string(root.join("stat")) {
-        Ok(value) => value,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("can't inspect process {pid}: {e}")),
-    };
+    capture_linux(
+        pid,
+        || std::fs::read_to_string(root.join("stat")),
+        || std::fs::canonicalize(root.join("exe")),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_start_ticks(stat: &str) -> Result<Option<u64>, String> {
     let fields: Vec<_> = stat
         .rsplit_once(") ")
         .ok_or("unreadable process identity")?
@@ -193,16 +212,40 @@ pub(crate) fn capture(pid: u32) -> Result<Option<ProcessIdentity>, String> {
     {
         return Ok(None);
     }
-    let ticks = fields
+    fields
         .get(19)
         .ok_or("process start time is missing")?
         .parse::<u64>()
-        .map_err(|_| "invalid process start time")?;
-    let exe = match std::fs::canonicalize(root.join("exe")) {
-        Ok(exe) => exe,
-        Err(_) if !root.exists() => return Ok(None),
-        Err(e) => return Err(format!("can't identify process {pid}'s executable: {e}")),
+        .map(Some)
+        .map_err(|_| "invalid process start time".into())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn capture_linux(
+    pid: u32,
+    mut read_stat: impl FnMut() -> std::io::Result<String>,
+    read_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<Option<ProcessIdentity>, String> {
+    let stat = match read_stat() {
+        Ok(value) => value,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("can't inspect process {pid}: {e}")),
     };
+    let Some(ticks) = linux_start_ticks(&stat)? else {
+        return Ok(None);
+    };
+    let exe = read_exe();
+    // An exited process can retain its /proc directory as a zombie without an exe link.
+    // Recheck on success too: never combine an old birth time with a reused PID's executable.
+    let stat = match read_stat() {
+        Ok(value) => value,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("can't recheck process {pid}: {e}")),
+    };
+    if linux_start_ticks(&stat)? != Some(ticks) {
+        return Ok(None);
+    }
+    let exe = exe.map_err(|e| format!("can't identify process {pid}'s executable: {e}"))?;
     Ok(Some(ProcessIdentity {
         pid,
         generation: format!("linux:{ticks}"),
@@ -270,10 +313,166 @@ fn cancelled(path: &Path, nonce: &str) -> bool {
     read_json::<String>(path).ok().as_deref() == Some(nonce)
 }
 
+#[cfg(target_os = "linux")]
+struct StalledProcess(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl StalledProcess {
+    fn open(pid: u32) -> Result<Self, String> {
+        use std::os::fd::FromRawFd;
+        // The returned descriptor remains bound to this process even if its PID is reused.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+        if fd < 0 {
+            return Err(format!(
+                "can't bind the stalled process: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self(unsafe {
+            std::os::fd::OwnedFd::from_raw_fd(fd as i32)
+        }))
+    }
+
+    fn terminate(&self) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0_u32,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(format!(
+            "can't terminate the bound stalled process: {error}"
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct StalledProcess(libc::mach_port_t);
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    #[link_name = "mach_task_self_"]
+    static MACH_TASK_SELF: libc::mach_port_t;
+    fn mach_port_deallocate(
+        task: libc::mach_port_t,
+        name: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+}
+
+#[cfg(target_os = "macos")]
+impl StalledProcess {
+    fn open(pid: u32) -> Result<Self, String> {
+        let pid = i32::try_from(pid).map_err(|_| "invalid stalled process id")?;
+        let mut port = 0;
+        let result = unsafe { libc::task_for_pid(MACH_TASK_SELF, pid, &mut port) };
+        if result != libc::KERN_SUCCESS || port == 0 {
+            return Err(format!("macOS refused a task handle for the stalled process ({result}); no PID-based signal was sent"));
+        }
+        Ok(Self(port))
+    }
+
+    fn terminate(&self) -> Result<(), String> {
+        let result = unsafe { libc::task_terminate(self.0) };
+        if result == libc::KERN_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("can't terminate the bound stalled task ({result})"))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for StalledProcess {
+    fn drop(&mut self) {
+        unsafe {
+            mach_port_deallocate(MACH_TASK_SELF, self.0);
+        }
+    }
+}
+
+fn terminate_if_current(
+    parent: &ProcessIdentity,
+    inspect: impl FnOnce() -> Result<Option<ProcessIdentity>, String>,
+    is_cancelled: impl FnOnce() -> bool,
+    terminate: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let Some(current) = inspect()? else {
+        return Ok(false);
+    };
+    if !same_generation(parent, &current) {
+        return Ok(false);
+    }
+    if &current != parent {
+        return Err("the stalled process executable changed; no process was stopped".into());
+    }
+    if is_cancelled() {
+        return Err("the parent cancelled this handoff; no process was stopped".into());
+    }
+    terminate()?;
+    Ok(true)
+}
+
+fn retire_stalled_parent(
+    parent: &ProcessIdentity,
+    cancel: Option<(&Path, &str)>,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let process = match StalledProcess::open(parent.pid) {
+            Ok(process) => process,
+            Err(error) => {
+                if !capture(parent.pid)?
+                    .as_ref()
+                    .is_some_and(|actual| same_generation(parent, actual))
+                {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        // Recapture after binding the kernel handle, immediately before using that handle.
+        terminate_if_current(
+            parent,
+            || capture(parent.pid),
+            || cancel.is_some_and(|(path, nonce)| cancelled(path, nonce)),
+            || process.terminate(),
+        )?;
+        wait_for_exit(parent, Duration::from_secs(10), cancel, false)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (parent, cancel);
+        Err("safe stalled-process recovery is unavailable on this platform".into())
+    }
+}
+
+fn recover_after_timeout(
+    stalled: bool,
+    recover: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if stalled {
+        recover()
+    } else {
+        Err("the original Consilium process did not exit; no process was signalled".into())
+    }
+}
+
 fn wait_for_exit(
     parent: &ProcessIdentity,
     limit: Duration,
     cancel: Option<(&Path, &str)>,
+    stalled: bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + limit;
     loop {
@@ -287,9 +486,7 @@ fn wait_for_exit(
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(
-                "the original Consilium process did not exit; no process was signalled".into(),
-            );
+            return recover_after_timeout(stalled, || retire_stalled_parent(parent, cancel));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -375,6 +572,7 @@ pub(crate) fn spawn(data: &Path, kind: &str, payload: Value, stalled: bool) -> R
         .arg(&data)
         .arg(&nonce)
         .env("CONSILIUM_DATA", &data)
+        .env_remove("CONSILIUM_HANDOFF_NONCE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -516,7 +714,13 @@ fn enter_with_limits<T>(
         std::thread::sleep(Duration::from_millis(25));
     }
     write_new(&dir.join("armed.json"), &owner)?;
-    wait_for_exit(&request.parent, exit_limit, Some((&cancel, nonce))).map_err(|e| {
+    wait_for_exit(
+        &request.parent,
+        exit_limit,
+        Some((&cancel, nonce)),
+        request.stalled,
+    )
+    .map_err(|e| {
         if request.stalled {
             format!("stalled restart/update: {e}")
         } else {
@@ -591,6 +795,259 @@ mod tests {
         }
     }
 
+    fn nonce() -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+
+    #[test]
+    fn stalled_self_exit_fixture() {
+        let Ok(mode) = std::env::var("CONSILIUM_TEST_STALLED_SELF_EXIT") else {
+            return;
+        };
+        println!("self-exit fixture started");
+        std::io::stdout().flush().unwrap();
+        schedule_stalled_self_exit_after(mode == "stalled", Duration::from_millis(50));
+        std::thread::sleep(if mode == "stalled" {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(200)
+        });
+        assert_ne!(
+            mode, "stalled",
+            "the independent thread did not exit its process"
+        );
+        println!("ordinary fixture completed");
+    }
+
+    #[test]
+    fn stalled_self_exit_retires_its_owned_test_process_and_leaves_ordinary_requests_running() {
+        for mode in ["stalled", "ordinary"] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "unix_handoff::tests::stalled_self_exit_fixture",
+                    "--nocapture",
+                ])
+                .env("CONSILIUM_TEST_STALLED_SELF_EXIT", mode);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x0800_0000);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("self-exit fixture started"), "{stdout}");
+            assert_eq!(
+                stdout.contains("ordinary fixture completed"),
+                mode == "ordinary",
+                "{stdout}"
+            );
+        }
+    }
+
+    fn linux_stat(state: &str, ticks: u64) -> String {
+        let mut fields = vec!["0".to_string(); 20];
+        fields[0] = state.into();
+        fields[19] = ticks.to_string();
+        format!("42 (name with ) parentheses) {}", fields.join(" "))
+    }
+
+    #[test]
+    fn linux_capture_recovers_exit_between_live_stat_and_missing_executable() {
+        for state in ["Z", "X"] {
+            let mut snapshots = [Ok(linux_stat("S", 100)), Ok(linux_stat(state, 100))].into_iter();
+            assert_eq!(
+                capture_linux(
+                    42,
+                    || snapshots.next().unwrap(),
+                    || { Err(std::io::ErrorKind::NotFound.into()) }
+                )
+                .unwrap(),
+                None
+            );
+        }
+        let mut snapshots = [
+            Ok(linux_stat("S", 100)),
+            Err(std::io::ErrorKind::NotFound.into()),
+        ]
+        .into_iter();
+        assert_eq!(
+            capture_linux(
+                42,
+                || snapshots.next().unwrap(),
+                || { Err(std::io::ErrorKind::NotFound.into()) }
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_capture_never_combines_a_reused_pid_with_the_original_birth_time() {
+        for executable in [
+            Ok(PathBuf::from("/different-program")),
+            Err(std::io::ErrorKind::NotFound.into()),
+        ] {
+            let mut snapshots = [Ok(linux_stat("S", 100)), Ok(linux_stat("S", 101))].into_iter();
+            assert_eq!(
+                capture_linux(42, || snapshots.next().unwrap(), || executable).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn linux_capture_preserves_errors_for_an_unchanged_live_generation() {
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let result = capture_linux(42, || Ok(linux_stat("S", 100)), || Err(kind.into()));
+            assert!(result.unwrap_err().contains("executable"));
+        }
+        let expected = ProcessIdentity {
+            pid: 42,
+            generation: "linux:100".into(),
+            exe: "/program".into(),
+        };
+        assert_eq!(
+            capture_linux(42, || Ok(linux_stat("S", 100)), || Ok(expected.exe.clone())).unwrap(),
+            Some(expected)
+        );
+        let mut snapshots = [
+            Ok(linux_stat("S", 100)),
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+        ]
+        .into_iter();
+        assert!(
+            capture_linux(42, || snapshots.next().unwrap(), || Ok("/program".into()))
+                .unwrap_err()
+                .contains("recheck")
+        );
+    }
+
+    #[test]
+    fn only_an_explicit_stalled_timeout_can_request_recovery() {
+        assert!(
+            recover_after_timeout(false, || panic!("ordinary restarts never terminate")).is_err()
+        );
+        let called = std::cell::Cell::new(false);
+        recover_after_timeout(true, || {
+            called.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(called.get());
+    }
+
+    #[test]
+    fn stalled_recovery_requires_the_exact_live_identity_and_no_cancellation() {
+        let parent = owner(&nonce()).process;
+        assert!(
+            terminate_if_current(&parent, || Ok(Some(parent.clone())), || false, || Ok(()))
+                .unwrap()
+        );
+        let mut reused = parent.clone();
+        reused.generation.push_str("-reused");
+        assert!(!terminate_if_current(
+            &parent,
+            || Ok(Some(reused)),
+            || false,
+            || panic!("reused PID")
+        )
+        .unwrap());
+        assert!(
+            !terminate_if_current(&parent, || Ok(None), || false, || panic!("exited parent"))
+                .unwrap()
+        );
+        let mut changed = parent.clone();
+        changed.exe.push("different");
+        assert!(terminate_if_current(
+            &parent,
+            || Ok(Some(changed)),
+            || false,
+            || panic!("different executable")
+        )
+        .is_err());
+        assert!(terminate_if_current(
+            &parent,
+            || Err("unknown identity".into()),
+            || false,
+            || panic!("unknown process")
+        )
+        .is_err());
+        assert!(terminate_if_current(
+            &parent,
+            || Ok(Some(parent.clone())),
+            || true,
+            || panic!("cancelled attempt")
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_capture_recovers_a_real_owned_child_becoming_a_zombie() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let root = PathBuf::from(format!("/proc/{}", child.id()));
+        let result = capture_linux(
+            child.id(),
+            || std::fs::read_to_string(root.join("stat")),
+            || {
+                // EOF lets only this owned child exit naturally; leave it unreaped for the recheck.
+                drop(child.stdin.take());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let stat = std::fs::read_to_string(root.join("stat"))?;
+                    if linux_start_ticks(&stat).unwrap().is_none() {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::fs::canonicalize(root.join("exe"))
+            },
+        );
+        child.wait().unwrap();
+        assert_eq!(result.unwrap(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_stalled_recovery_terminates_only_the_verified_owned_child() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let parent = capture(child.id()).unwrap().unwrap();
+        let mut reused = parent.clone();
+        reused.generation.push_str("-reused");
+        wait_for_exit(&reused, Duration::ZERO, None, true).unwrap();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "a mismatched generation must remain alive"
+        );
+        assert!(wait_for_exit(&parent, Duration::ZERO, None, false).is_err());
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "an ordinary restart must remain alive"
+        );
+        let result = wait_for_exit(&parent, Duration::ZERO, None, true);
+        drop(child.stdin.take());
+        let status = child.wait().unwrap();
+        result.unwrap();
+        assert!(!status.success(), "the bound stalled child was terminated");
+    }
+
     #[test]
     fn attempt_paths_and_dispatch_reject_unknown_modes_and_path_escape() {
         let scratch = Scratch::new();
@@ -602,12 +1059,12 @@ mod tests {
             worker_main(&[
                 "unknown".into(),
                 scratch.0.to_string_lossy().into_owned(),
-                "a".repeat(32)
+                nonce()
             ]),
             2
         );
         assert_eq!(
-            worker_main(&["restart".into(), "relative".into(), "a".repeat(32)]),
+            worker_main(&["restart".into(), "relative".into(), nonce()]),
             2
         );
     }
@@ -647,14 +1104,15 @@ mod tests {
     #[test]
     fn marker_cleanup_removes_only_the_unchanged_owner() {
         let scratch = Scratch::new();
-        let claim = InstallingClaim::take(&scratch.0, owner(&"a".repeat(32))).unwrap();
+        let claim = InstallingClaim::take(&scratch.0, owner(&nonce())).unwrap();
         let path = scratch.0.join("update/installing.lock");
         drop(claim);
         assert!(!path.exists());
-        let claim = InstallingClaim::take(&scratch.0, owner(&"a".repeat(32))).unwrap();
-        std::fs::write(&path, serde_json::to_vec(&owner(&"b".repeat(32))).unwrap()).unwrap();
+        let claim = InstallingClaim::take(&scratch.0, owner(&nonce())).unwrap();
+        let replacement = nonce();
+        std::fs::write(&path, serde_json::to_vec(&owner(&replacement)).unwrap()).unwrap();
         drop(claim);
-        assert_eq!(read_json::<Owner>(&path).unwrap().nonce, "b".repeat(32));
+        assert_eq!(read_json::<Owner>(&path).unwrap().nonce, replacement);
     }
 
     #[test]
@@ -665,14 +1123,15 @@ mod tests {
         std::fs::write(scratch.0.join("update/installing.lock"), b"legacy marker").unwrap();
         assert!(installation_active(&scratch.0).unwrap());
         let cancel = scratch.0.join("cancel.json");
-        write_new(&cancel, &"a".repeat(32)).unwrap();
-        assert!(cancelled(&cancel, &"a".repeat(32)));
-        assert!(!cancelled(&cancel, &"b".repeat(32)));
+        let attempt = nonce();
+        write_new(&cancel, &attempt).unwrap();
+        assert!(cancelled(&cancel, &attempt));
+        assert!(!cancelled(&cancel, &nonce()));
     }
 
     #[test]
     fn moving_the_executable_does_not_turn_a_live_generation_into_an_exited_owner() {
-        let original = owner(&"a".repeat(32)).process;
+        let original = owner(&nonce()).process;
         let mut moved = original.clone();
         moved.exe = moved.exe.with_extension("moved");
         assert!(same_generation(&original, &moved));
@@ -687,7 +1146,7 @@ mod tests {
     #[test]
     fn an_unarmed_helper_releases_its_claim_and_never_waits_for_or_stops_the_parent() {
         let scratch = Scratch::new();
-        let nonce = "a".repeat(32);
+        let nonce = nonce();
         let dir = attempt_dir(&scratch.0, &nonce).unwrap();
         std::fs::create_dir(&dir).unwrap();
         let parent = capture(std::process::id()).unwrap().unwrap();
@@ -724,7 +1183,7 @@ mod tests {
     #[test]
     fn a_busy_installed_target_claim_fails_before_ready_and_leaves_the_parent_running() {
         let scratch = Scratch::new();
-        let nonce = "a".repeat(32);
+        let nonce = nonce();
         let dir = attempt_dir(&scratch.0, &nonce).unwrap();
         std::fs::create_dir(&dir).unwrap();
         let parent = capture(std::process::id()).unwrap().unwrap();
@@ -756,10 +1215,10 @@ mod tests {
     #[test]
     fn exact_current_generation_is_live_and_a_reused_pid_is_not_the_original() {
         let current = capture(std::process::id()).unwrap().unwrap();
-        assert!(wait_for_exit(&current, Duration::ZERO, None).is_err());
+        assert!(wait_for_exit(&current, Duration::ZERO, None, false).is_err());
         let mut replaced = current.clone();
         replaced.generation.push_str("-different-generation");
-        assert!(wait_for_exit(&replaced, Duration::ZERO, None).is_ok());
+        assert!(wait_for_exit(&replaced, Duration::ZERO, None, false).is_ok());
         assert_eq!(capture(current.pid).unwrap(), Some(current));
     }
 }

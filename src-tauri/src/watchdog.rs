@@ -121,8 +121,6 @@ pub fn relaunch_app(exe_path: &Path) -> Result<u32, String> {
 
 #[cfg(target_os = "macos")]
 pub fn relaunch_app(exe_path: &Path) -> Result<u32, String> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
     // Resolve the configured executable, never a Launch Services name that may point at a
     // staging bundle or an old DMG. Direct spawn also gives the caller the actual child PID.
     let target = std::fs::canonicalize(exe_path)
@@ -130,13 +128,7 @@ pub fn relaunch_app(exe_path: &Path) -> Result<u32, String> {
     let data = crate::data_dir().ok_or("couldn't locate Consilium's profile")?;
     let data = std::fs::canonicalize(data)
         .map_err(|e| format!("couldn't resolve Consilium's profile: {e}"))?;
-    let child = Command::new(&target)
-        .env("CONSILIUM_DATA", data)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("couldn't reopen the installed Consilium: {e}"))?;
-    Ok(child.id())
+    spawn_ordinary_gui(&target, &data)
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -144,10 +136,30 @@ pub fn relaunch_app(exe_path: &Path) -> Result<u32, String> {
     let target = std::env::var("APPIMAGE")
         .map(PathBuf::from)
         .unwrap_or_else(|_| exe_path.to_path_buf());
-    let child = std::process::Command::new(&target)
+    let data = crate::data_dir().ok_or("couldn't locate Consilium's profile")?;
+    spawn_ordinary_gui(&target, &data)
+}
+
+#[cfg(any(unix, test))]
+fn ordinary_gui_command(target: &Path, data: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(target);
+    command.env("CONSILIUM_DATA", data).env_remove("CONSILIUM_HANDOFF_NONCE");
+    command
+}
+
+#[cfg(unix)]
+fn spawn_ordinary_gui(target: &Path, data: &Path) -> Result<u32, String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut child = ordinary_gui_command(target, data)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", target.display()))?;
-    Ok(child.id())
+    let pid = child.id();
+    // A duplicate GUI exits through its profile guard; the watchdog must still reap it.
+    std::thread::spawn(move || { let _ = child.wait(); });
+    Ok(pid)
 }
 
 pub async fn send_remote_relaunch(
@@ -423,6 +435,14 @@ fn signal_action(data: &Path, target: &Path, action: crate::signal_watchdog::Act
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_relaunch_drops_attempt_nonce_and_preserves_selected_profile() {
+        let command = ordinary_gui_command(Path::new("consilium"), Path::new("selected-profile"));
+        let environment: HashMap<_, _> = command.get_envs().collect();
+        assert_eq!(environment.get(std::ffi::OsStr::new("CONSILIUM_HANDOFF_NONCE")), Some(&None));
+        assert_eq!(environment.get(std::ffi::OsStr::new("CONSILIUM_DATA")), Some(&Some(std::ffi::OsStr::new("selected-profile"))));
+    }
 
     #[test]
     fn test_allowed_ips() {
