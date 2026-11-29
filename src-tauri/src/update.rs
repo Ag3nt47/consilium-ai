@@ -111,6 +111,7 @@ pub fn staged_dir(data: &Path) -> PathBuf {
 }
 
 /// The version string in a macOS app bundle's Info.plist.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn bundle_version(app: &Path) -> Option<String> {
     let plist = std::fs::read_to_string(app.join("Contents").join("Info.plist")).ok()?;
     let at = plist.find("<key>CFBundleShortVersionString</key>")?;
@@ -120,26 +121,78 @@ pub(crate) fn bundle_version(app: &Path) -> Option<String> {
     Some(rest[start..end].trim().to_string())
 }
 
-/// The version of the staged build for this system.
-fn staged_version(data: &Path) -> Option<String> {
-    if cfg!(target_os = "macos") {
-        bundle_version(&staged_app(data))
-    } else {
-        let v = std::fs::read_to_string(staged_dir(data).join("VERSION")).ok()?;
-        Some(v.trim().to_string()).filter(|v| !v.is_empty())
-    }
-}
-
 /// The staged build: its version, with the build number and commit from its stamp when the
 /// stamp is for that version (a build staged some other way has a version alone).
 pub fn staged_build(data: &Path) -> Option<crate::build_id::Build> {
-    let version = staged_version(data)?;
+    #[cfg(target_os = "macos")]
+    let _staging = claim_macos_staging(data).ok()?;
+    staged_build_unlocked(data)
+}
+
+/// The caller must hold the macOS staging lease through reading metadata and reserving it.
+pub(crate) fn staged_build_unlocked(data: &Path) -> Option<crate::build_id::Build> {
+    #[cfg(target_os = "macos")]
+    return macos_staged_build_unlocked(data);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let version = std::fs::read_to_string(staged_dir(data).join("VERSION")).ok()?;
+        let version = version.trim();
+        if version.is_empty() {
+            return None;
+        }
+        Some(staged_build_for_version(data, version.into()))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_staged_build_unlocked(data: &Path) -> Option<crate::build_id::Build> {
+    if macos_staging_incomplete(data) {
+        return None;
+    }
+    Some(staged_build_for_version(
+        data,
+        bundle_version(&staged_app(data))?,
+    ))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_staging_marker(data: &Path) -> PathBuf {
+    data.join("update").join("staging-publication.json")
+}
+
+/// A crashed or uncompensated publication must never lend its predecessor's stamp to a new binary.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_staging_incomplete(data: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(macos_staging_marker(data)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn staged_build_for_version(data: &Path, version: String) -> crate::build_id::Build {
     let stamp = std::fs::read(build_stamp(data))
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| crate::build_id::Build::from_peer(&v))
         .filter(|b| b.version == version);
-    Some(stamp.unwrap_or(crate::build_id::Build { version, number: 0, commit: String::new() }))
+    stamp.unwrap_or(crate::build_id::Build {
+        version,
+        number: 0,
+        commit: String::new(),
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn claim_macos_staging(data: &Path) -> Result<std::fs::File, String> {
+    let dir = data.join("update");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create update folder: {e}"))?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("staging.lock"))
+        .map_err(|e| format!("open the staging lease: {e}"))?;
+    file.try_lock()
+        .map_err(|e| format!("another publisher or installer owns the staged app: {e}"))?;
+    Ok(file)
 }
 
 /// The staged update, if it is a later build than this one. Two builds of one version are told
@@ -196,7 +249,7 @@ fn swap_paths(data: &Path, exe: &Path, appimage: Option<&Path>) -> Result<(PathB
     Ok((staged, target))
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn quote(p: &Path) -> String {
     format!("'{}'", p.display().to_string().replace('\'', "'\\''"))
 }
@@ -208,7 +261,7 @@ pub(crate) fn ps_quote(p: &Path) -> String {
 }
 
 /// The Linux helper: as on macOS, for a single program file, then starts it detached.
-#[cfg(any(unix, test))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 pub fn linux_helper_script(pid: u32, staged: &Path, target: &Path, leftover: &Path) -> String {
     let (s, t, l) = (quote(staged), quote(target), quote(leftover));
     let old = quote(&PathBuf::from(format!("{}.old", target.display())));
@@ -228,7 +281,7 @@ pub fn linux_helper_script(pid: u32, staged: &Path, target: &Path, leftover: &Pa
 /// The Linux helper for a .deb or .rpm install: after the app exits, the system's package
 /// manager installs the staged package through pkexec, which shows the system's own password
 /// prompt. If it is cancelled or fails, the old install is untouched and is reopened.
-#[cfg(any(unix, test))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 pub fn linux_package_script(pid: u32, staged: &Path, target: &Path, leftover: &Path) -> String {
     let (s, t, l) = (quote(staged), quote(target), quote(leftover));
     let install = if staged.extension().and_then(|e| e.to_str()) == Some("rpm") {
@@ -362,6 +415,7 @@ fn confirm_helper_started(log: &Path) -> Result<(), String> {
 }
 
 /// Where the Windows helper writes what it did.
+#[cfg(windows)]
 pub fn install_log(data: &Path) -> PathBuf {
     data.join("update").join("install.log")
 }
@@ -463,71 +517,679 @@ fn command_failure(action: &str, output: &std::process::Output) -> String {
     format!("{action}: {detail}")
 }
 
+#[cfg(any(target_os = "macos", test))]
+mod macos_publication {
+    use super::*;
+    use crate::build_id::Build;
+    use std::io::{Read, Write};
+
+    pub(super) fn cleanup_pending(data: &Path, pending: &Path) {
+        if !macos_staging_incomplete(data) {
+            let _ = std::fs::remove_dir_all(pending);
+        }
+    }
+
+    fn retire_marker(data: &Path, attempt: &str) -> Result<(), String> {
+        let path = macos_staging_marker(data);
+        let result = (|| -> Result<(), String> {
+            let mut bytes = Vec::new();
+            std::fs::File::open(&path)
+                .map_err(|e| e.to_string())?
+                .take(64 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() > 64 * 1024 {
+                return Err("the publication marker changed beyond its size bound".into());
+            }
+            let record: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if record.get("attempt").and_then(|v| v.as_str()) != Some(attempt) {
+                return Err(
+                    "the staging marker belongs to a different publication; it was preserved"
+                        .into(),
+                );
+            }
+            std::fs::remove_file(&path).map_err(|e| e.to_string())
+        })();
+        result.map_err(|error| format!("couldn't retire {}; no staged build will be offered until its recovery state is resolved: {error}", path.display()))
+    }
+
+    fn current(data: &Path) -> Option<Build> {
+        macos_staged_build_unlocked(data).or_else(|| {
+            let legacy = data.join("update/Consilium.app");
+            Some(staged_build_for_version(data, bundle_version(&legacy)?))
+        })
+    }
+
+    fn commit_stamp(candidate: Option<&Path>, stamp: &Path) -> Result<(), String> {
+        match candidate {
+            Some(candidate) => std::fs::rename(candidate, stamp)
+                .map_err(|e| format!("publish the staged build metadata: {e}")),
+            None => match std::fs::remove_file(stamp) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("retire the previous stage metadata: {e}")),
+            },
+        }
+    }
+
+    pub(super) fn publish(
+        data: &Path,
+        pending: &Path,
+        build: &Build,
+        stamped: bool,
+        force: bool,
+    ) -> Result<bool, String> {
+        publish_with(data, pending, build, stamped, force, commit_stamp)
+    }
+
+    fn publish_with(
+        data: &Path,
+        pending: &Path,
+        build: &Build,
+        stamped: bool,
+        force: bool,
+        commit: impl FnOnce(Option<&Path>, &Path) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        // A publisher, metadata reader and install reservation all use this same OS lease.
+        let _lease = claim_macos_staging(data)?;
+        if macos_staging_incomplete(data) {
+            return Err(format!("an unfinished staged publication was preserved; inspect {} and its recovery paths before publishing again", macos_staging_marker(data).display()));
+        }
+        #[cfg(target_os = "macos")]
+        let installing = crate::unix_handoff::installation_active(data)?;
+        #[cfg(not(target_os = "macos"))]
+        let installing = data.join("update/installing.lock").exists();
+        if installing {
+            return Err("an update or restart is active; the previous stage was preserved".into());
+        }
+        if let Some(existing) = current(data) {
+            if !force && (existing.newer_than(build) || (stamped && !build.newer_than(&existing))) {
+                if stamped {
+                    return Err(format!("a newer or equal build ({}) arrived while this build was prepared; not replacing it with {}", existing.label(), build.label()));
+                }
+                // A release with less build information must not replace a known newer source.
+                return Ok(false);
+            }
+        }
+        if bundle_version(pending).as_deref() != Some(build.version.as_str()) {
+            return Err("the prepared bundle version changed before publication".into());
+        }
+
+        let attempt = uuid::Uuid::new_v4();
+        let dir = data.join("update");
+        let previous = dir.join(format!("previous-{attempt}.staged"));
+        let candidate = dir.join(format!("build-{attempt}.json.tmp"));
+        if stamped {
+            // Prepare complete metadata before changing either member of the published pair.
+            let bytes = serde_json::to_vec(build).map_err(|e| e.to_string())?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+                .map_err(|e| e.to_string())?;
+            file.write_all(&bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        let staged = staged_app(data);
+        let had_previous = staged.exists();
+        // Keep this intent durable before either published member changes. If this process
+        // exits or compensation fails, readers refuse the possibly mismatched pair.
+        let marker = serde_json::json!({
+            "attempt": attempt.to_string(), "staged": staged, "pending": pending,
+            "previous": previous, "stamp": build_stamp(data), "metadata_candidate": candidate,
+            "expected": build, "had_previous": had_previous, "stamped": stamped,
+        });
+        let mut marker_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(macos_staging_marker(data))
+            .map_err(|e| format!("couldn't create the staging intent: {e}"))?;
+        marker_file
+            .write_all(&serde_json::to_vec(&marker).map_err(|e| e.to_string())?)
+            .and_then(|()| marker_file.sync_all())
+            .map_err(|e| {
+                format!("couldn't flush the staging intent; existing evidence was preserved: {e}")
+            })?;
+        drop(marker_file);
+        if had_previous {
+            if let Err(error) = std::fs::rename(&staged, &previous) {
+                let retired = retire_marker(data, &attempt.to_string());
+                if retired.is_ok() {
+                    let _ = std::fs::remove_file(&candidate);
+                }
+                return Err(format!(
+                    "preserve the previous staged bundle: {error}; marker retirement: {retired:?}"
+                ));
+            }
+        }
+        if let Err(error) = std::fs::rename(pending, &staged) {
+            let restore = if had_previous {
+                std::fs::rename(&previous, &staged)
+            } else {
+                Ok(())
+            };
+            let retired = if restore.is_ok() {
+                retire_marker(data, &attempt.to_string())
+            } else {
+                Err("previous stage was not restored; recovery marker retained".into())
+            };
+            if retired.is_ok() {
+                let _ = std::fs::remove_file(&candidate);
+            }
+            return Err(format!(
+                "publish the staged bundle: {error}; previous-stage restore: {restore:?}; marker retirement: {retired:?}"
+            ));
+        }
+        if let Err(error) = commit(stamped.then_some(candidate.as_path()), &build_stamp(data)) {
+            // Atomic stamp replacement failed without changing its predecessor. Put the old
+            // bundle back too, rather than exposing a new binary with the predecessor's stamp.
+            let withdraw = std::fs::rename(&staged, pending);
+            let restore = if had_previous && withdraw.is_ok() {
+                std::fs::rename(&previous, &staged)
+            } else {
+                Ok(())
+            };
+            let retired = if withdraw.is_ok() && restore.is_ok() {
+                retire_marker(data, &attempt.to_string())
+            } else {
+                Err("publication state remains uncertain; recovery marker retained".into())
+            };
+            if retired.is_ok() {
+                let _ = std::fs::remove_file(&candidate);
+            }
+            return Err(format!("{error}; prepared-stage withdrawal: {withdraw:?}; previous-stage restore: {restore:?}; marker retirement: {retired:?}; recovery path: {}", previous.display()));
+        }
+        retire_marker(data, &attempt.to_string())?;
+        // Cleanup cannot turn a committed, matching pair into a reported failed publication.
+        if had_previous {
+            let _ = std::fs::remove_dir_all(previous);
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        struct Scratch(PathBuf);
+        impl Scratch {
+            fn new() -> Self {
+                let path = std::env::temp_dir()
+                    .join(format!("stage-publication-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(path.join("update")).unwrap();
+                Self(path)
+            }
+        }
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn build(version: &str, number: u64) -> Build {
+            Build {
+                version: version.into(),
+                number,
+                commit: if number == 0 {
+                    String::new()
+                } else {
+                    format!("{number:012x}")
+                },
+            }
+        }
+
+        fn bundle(path: &Path, build: &Build, contents: &str) {
+            std::fs::create_dir_all(path.join("Contents/MacOS")).unwrap();
+            std::fs::write(path.join("Contents/Info.plist"), format!("<plist><dict><key>CFBundleShortVersionString</key><string>{}</string></dict></plist>", build.version)).unwrap();
+            std::fs::write(path.join("Contents/MacOS/consilium"), contents).unwrap();
+        }
+
+        fn pending(data: &Path, build: &Build, contents: &str) -> PathBuf {
+            let path = data
+                .join("update")
+                .join(format!("download-{}.staged", uuid::Uuid::new_v4()));
+            bundle(&path, build, contents);
+            path
+        }
+
+        fn assert_pair(data: &Path, build: &Build, contents: &str) {
+            assert_eq!(macos_staged_build_unlocked(data).as_ref(), Some(build));
+            assert_eq!(
+                std::fs::read_to_string(staged_app(data).join("Contents/MacOS/consilium")).unwrap(),
+                contents
+            );
+        }
+
+        #[test]
+        fn source_and_release_publishers_cannot_split_the_bundle_and_its_stamp() {
+            let data = Scratch::new();
+            let source = build("2.0.0", 1000);
+            let release = build("3.0.0", 0);
+            let a = pending(&data.0, &source, "source A");
+            let b = pending(&data.0, &release, "release B");
+            publish_with(&data.0, &a, &source, true, false, |candidate, stamp| {
+                // The former JavaScript schedule published B here, then wrote A's stamp.
+                assert!(publish(&data.0, &b, &release, false, false).is_err());
+                assert!(b.exists());
+                commit_stamp(candidate, stamp)
+            })
+            .unwrap();
+            assert_pair(&data.0, &source, "source A");
+            assert!(publish(&data.0, &b, &release, false, false).unwrap());
+            assert_pair(&data.0, &release, "release B");
+            assert!(
+                !build_stamp(&data.0).exists(),
+                "a release cannot retain a source stamp"
+            );
+        }
+
+        #[test]
+        fn a_newer_stage_arriving_during_the_build_is_rechecked_and_force_is_explicit() {
+            let data = Scratch::new();
+            let older = build("2.0.0", 10);
+            let newer = build("2.0.0", 11);
+            let a = pending(&data.0, &older, "older source");
+            let b = pending(&data.0, &newer, "newer source");
+            publish(&data.0, &b, &newer, true, false).unwrap();
+            assert!(publish(&data.0, &a, &older, true, false).is_err());
+            assert_pair(&data.0, &newer, "newer source");
+            assert!(a.exists());
+            publish(&data.0, &a, &older, true, true).unwrap();
+            assert_pair(&data.0, &older, "older source");
+        }
+
+        #[test]
+        fn metadata_failure_restores_both_the_previous_bundle_and_exact_stamp() {
+            let data = Scratch::new();
+            let old = build("2.0.0", 10);
+            let new = build("3.0.0", 11);
+            let a = pending(&data.0, &old, "previous");
+            publish(&data.0, &a, &old, true, false).unwrap();
+            let stamp = std::fs::read(build_stamp(&data.0)).unwrap();
+            for stamped in [true, false] {
+                let b = pending(&data.0, &new, "unpublished");
+                assert!(publish_with(&data.0, &b, &new, stamped, false, |_, _| Err(
+                    "injected metadata failure".into()
+                ))
+                .is_err());
+                assert_pair(&data.0, &old, "previous");
+                assert_eq!(std::fs::read(build_stamp(&data.0)).unwrap(), stamp);
+                assert!(
+                    b.exists(),
+                    "the unpublished complete bundle remains separate"
+                );
+                cleanup_pending(&data.0, &b);
+                assert!(
+                    !b.exists(),
+                    "fully compensated publication may retire its prepared copy"
+                );
+            }
+        }
+
+        #[test]
+        fn a_release_with_less_metadata_cannot_discard_a_newer_known_source() {
+            let data = Scratch::new();
+            let known = build("2.0.0", 10);
+            publish(
+                &data.0,
+                &pending(&data.0, &known, "known source"),
+                &known,
+                true,
+                false,
+            )
+            .unwrap();
+            let release = build("2.0.0", 0);
+            let pending = pending(&data.0, &release, "release");
+            assert!(!publish(&data.0, &pending, &release, false, false).unwrap());
+            assert_pair(&data.0, &known, "known source");
+            assert!(pending.exists());
+        }
+
+        #[test]
+        fn a_newer_legacy_stage_is_preserved_without_migration_or_replacement() {
+            let data = Scratch::new();
+            let old = build("3.0.0", 10);
+            let legacy = data.0.join("update/Consilium.app");
+            bundle(&legacy, &old, "legacy source");
+            std::fs::write(build_stamp(&data.0), serde_json::to_vec(&old).unwrap()).unwrap();
+            let older = build("2.0.0", 11);
+            assert!(publish(
+                &data.0,
+                &pending(&data.0, &older, "older"),
+                &older,
+                true,
+                false
+            )
+            .is_err());
+            assert!(!staged_app(&data.0).exists());
+            assert!(legacy.join("Contents/MacOS/consilium").exists());
+        }
+
+        #[test]
+        fn the_copied_executable_must_confirm_its_compiled_build_not_just_its_version() {
+            let actual = crate::build_id::Build::this();
+            assert_eq!(
+                verified_source_build(&serde_json::to_string(&actual).unwrap()).unwrap(),
+                actual
+            );
+            let mut other = actual.clone();
+            other.number += 1;
+            assert!(verified_source_build(&serde_json::to_string(&other).unwrap()).is_err());
+            other = actual.clone();
+            other.commit.push_str("changed");
+            assert!(verified_source_build(&serde_json::to_string(&other).unwrap()).is_err());
+        }
+
+        #[test]
+        fn an_installer_holding_the_same_lease_prevents_publication() {
+            let data = Scratch::new();
+            let build = build("2.0.0", 10);
+            let pending = pending(&data.0, &build, "source");
+            let lease = claim_macos_staging(&data.0).unwrap();
+            assert!(publish(&data.0, &pending, &build, true, false).is_err());
+            assert!(!staged_app(&data.0).exists());
+            drop(lease);
+            assert!(publish(&data.0, &pending, &build, true, false).unwrap());
+        }
+
+        #[test]
+        fn an_interrupted_publication_is_not_offered_or_overwritten_even_with_force() {
+            let data = Scratch::new();
+            let old = build("2.0.0", 10);
+            let new = build("2.0.0", 11);
+            // The process exited after publishing B's directory but before replacing A's stamp.
+            bundle(&staged_app(&data.0), &new, "new binary without its stamp");
+            std::fs::write(build_stamp(&data.0), serde_json::to_vec(&old).unwrap()).unwrap();
+            std::fs::write(
+                macos_staging_marker(&data.0),
+                b"interrupted intent remains for inspection",
+            )
+            .unwrap();
+            assert!(macos_staged_build_unlocked(&data.0).is_none());
+            let next = pending(&data.0, &new, "another copy");
+            assert!(publish(&data.0, &next, &new, true, true)
+                .unwrap_err()
+                .contains("unfinished"));
+            assert!(next.exists());
+            cleanup_pending(&data.0, &next);
+            assert!(
+                next.exists(),
+                "an unresolved marker preserves pending recovery copies"
+            );
+            assert!(macos_staging_incomplete(&data.0));
+            assert_eq!(
+                std::fs::read_to_string(staged_app(&data.0).join("Contents/MacOS/consilium"))
+                    .unwrap(),
+                "new binary without its stamp"
+            );
+        }
+
+        #[test]
+        fn failed_compensation_keeps_the_marker_and_both_bundles_instead_of_mislabeling() {
+            let data = Scratch::new();
+            let old = build("2.0.0", 10);
+            let new = build("2.0.0", 11);
+            publish(&data.0, &pending(&data.0, &old, "old"), &old, true, false).unwrap();
+            let old_stamp = std::fs::read(build_stamp(&data.0)).unwrap();
+            let next = pending(&data.0, &new, "new");
+            let error = publish_with(&data.0, &next, &new, true, false, |_, _| {
+                assert!(macos_staging_incomplete(&data.0));
+                assert!(macos_staged_build_unlocked(&data.0).is_none());
+                std::fs::create_dir(&next).unwrap();
+                std::fs::write(
+                    next.join("block"),
+                    b"block directory withdrawal with a nonempty directory",
+                )
+                .unwrap();
+                Err("injected stamp failure".into())
+            })
+            .unwrap_err();
+            assert!(error.contains("recovery marker retained"), "{error}");
+            assert!(macos_staging_incomplete(&data.0));
+            assert!(macos_staged_build_unlocked(&data.0).is_none());
+            assert_eq!(std::fs::read(build_stamp(&data.0)).unwrap(), old_stamp);
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(macos_staging_marker(&data.0)).unwrap())
+                    .unwrap();
+            let previous = PathBuf::from(record["previous"].as_str().unwrap());
+            assert_eq!(
+                std::fs::read_to_string(previous.join("Contents/MacOS/consilium")).unwrap(),
+                "old"
+            );
+            assert_eq!(
+                std::fs::read_to_string(staged_app(&data.0).join("Contents/MacOS/consilium"))
+                    .unwrap(),
+                "new"
+            );
+        }
+
+        #[test]
+        fn marker_retirement_failure_keeps_a_committed_pair_unavailable_for_recovery() {
+            let data = Scratch::new();
+            let build = build("2.0.0", 10);
+            let next = pending(&data.0, &build, "complete");
+            let error = publish_with(&data.0, &next, &build, true, false, |candidate, stamp| {
+                commit_stamp(candidate, stamp)?;
+                let marker = macos_staging_marker(&data.0);
+                std::fs::remove_file(&marker).unwrap();
+                std::fs::create_dir(&marker).unwrap();
+                std::fs::write(marker.join("preserve"), b"simulate an unretirable marker").unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(error.contains("no staged build will be offered"));
+            assert!(macos_staged_build_unlocked(&data.0).is_none());
+            assert_eq!(
+                std::fs::read_to_string(staged_app(&data.0).join("Contents/MacOS/consilium"))
+                    .unwrap(),
+                "complete"
+            );
+            assert_eq!(
+                serde_json::from_slice::<Build>(&std::fs::read(build_stamp(&data.0)).unwrap())
+                    .unwrap(),
+                build
+            );
+        }
+    }
+}
+
 /// Copies a complete app bundle into the place the existing macOS installer already swaps in.
 /// `ditto` preserves the bundle's symlinks, extended attributes and code-signing resources.
 #[cfg(target_os = "macos")]
 fn stage_macos_app(data: &Path, version: &str, source: &Path) -> Result<(), String> {
-    use std::process::Command;
+    let version = version.trim_start_matches(['v', 'V']).trim();
+    let build = crate::build_id::Build {
+        version: version.into(),
+        ..Default::default()
+    };
+    let pending = prepare_macos_app(data, version, source, true)?;
+    let result = macos_publication::publish(data, &pending, &build, false, false);
+    macos_publication::cleanup_pending(data, &pending);
+    result.map(|_| ())
+}
 
+#[cfg(target_os = "macos")]
+fn prepare_macos_app(
+    data: &Path,
+    version: &str,
+    source: &Path,
+    local_signing: bool,
+) -> Result<PathBuf, String> {
+    use std::process::{Command, Stdio};
     if !source.is_dir() {
-        return Err("the macOS update DMG contains no Consilium.app".into());
+        return Err("the update source contains no app bundle".into());
     }
-    let update_dir = data.join("update");
-    std::fs::create_dir_all(&update_dir).map_err(|e| format!("create update folder: {e}"))?;
-    if crate::unix_handoff::installation_active(data)? {
-        return Err("an update or restart is already in progress; the staged copy was preserved".into());
+    let dir = data.join("update");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if macos_staging_incomplete(data) {
+        return Err(format!("unfinished stage publication preserved at {}; resolve it before preparing another copy", macos_staging_marker(data).display()));
     }
-    let staging = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(update_dir.join("staging.lock")).map_err(|e| e.to_string())?;
-    staging.try_lock().map_err(|e| format!("another download is publishing a staged app: {e}"))?;
-    let attempt = uuid::Uuid::new_v4();
-    let pending = update_dir.join(format!("download-{attempt}.staged"));
-    let previous = update_dir.join(format!("previous-{attempt}.staged"));
-    let staged = staged_app(data);
-    let _ = std::fs::remove_dir_all(&pending);
-    let output = Command::new("/usr/bin/ditto")
-        .arg(source)
-        .arg(&pending)
-        .output()
-        .map_err(|e| format!("copy the app from the update DMG: {e}"))?;
-    if !output.status.success() {
-        let _ = std::fs::remove_dir_all(&pending);
-        return Err(command_failure("copy the app from the update DMG", &output));
-    }
-
-    let clean_version = version.trim_start_matches(['v', 'V']).trim();
-    let found = bundle_version(&pending).ok_or_else(|| {
-        let _ = std::fs::remove_dir_all(&pending);
-        "the app in the update DMG has no version".to_string()
-    })?;
-    if found != clean_version {
-        let _ = std::fs::remove_dir_all(&pending);
-        return Err(format!("the update DMG contains Consilium {found}, not {clean_version}"));
-    }
-
-    // Local source builds use this identity so macOS keeps microphone and automation grants.
-    // A release download is signed the same way when this Mac's private signing key exists, and
-    // at least ad-hoc signed otherwise; GitHub's current release bundle itself is unsigned.
-    if let Err(e) = sign_macos_app(data, &pending) {
-        let _ = std::fs::remove_dir_all(&pending);
-        return Err(e);
-    }
-
-    let _ = std::fs::remove_dir_all(&previous);
-    if staged.exists() {
-        std::fs::rename(&staged, &previous).map_err(|e| format!("preserve the previously staged app: {e}"))?;
-    }
-    if let Err(e) = std::fs::rename(&pending, &staged) {
-        if previous.exists() {
-            let _ = std::fs::rename(&previous, &staged);
+    let pending = dir.join(format!("download-{}.staged", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let output = Command::new("/usr/bin/ditto")
+            .arg(source)
+            .arg(&pending)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(command_failure("copy the prepared app", &output));
         }
-        return Err(format!("stage the macOS app: {e}"));
+        if bundle_version(&pending).as_deref() != Some(version) {
+            return Err("the copied app version does not match the requested build".into());
+        }
+        if local_signing {
+            sign_macos_app(data, &pending)?;
+        } else {
+            let verified = Command::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&pending)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !verified.success() {
+                return Err("the source build did not pass signature verification".into());
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_dir_all(&pending);
+        return Err(error);
     }
-    let _ = std::fs::remove_dir_all(&previous);
-    // A GitHub release has no local build stamp. Remove an older stamp only after the new app is
-    // complete, so a failed download never damages an update that was already staged.
-    let _ = std::fs::remove_file(build_stamp(data));
-    Ok(())
+    Ok(pending)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verified_source_build(encoded: &str) -> Result<crate::build_id::Build, String> {
+    if encoded.len() > 4096 {
+        return Err("source build metadata is too large".into());
+    }
+    let provided: crate::build_id::Build =
+        serde_json::from_str(encoded).map_err(|e| e.to_string())?;
+    let actual = crate::build_id::Build::this();
+    if provided != actual {
+        return Err(format!(
+            "source metadata {} does not match the built executable {}; rebuild before publishing",
+            provided.label(),
+            actual.label()
+        ));
+    }
+    Ok(actual)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_copied_source_build(data: &Path, pending: &Path, encoded: &str) -> Result<(), String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let profile = data
+        .join("update")
+        .join(format!("probe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&profile).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let mut child = Command::new(pending.join("Contents/MacOS/consilium"))
+            .args(["--version", "--verify-staged-build", encoded])
+            .env("CONSILIUM_DATA", &profile)
+            .env_remove("CONSILIUM_HANDOFF_NONCE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("verify the copied source executable: {e}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("the build probe has no output pipe")?;
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let result = stdout.take(128).read_to_end(&mut output).map(|_| output);
+            let _ = send.send(result);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("the copied executable did not answer its build probe in time; the previous stage was preserved".into());
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("wait for the copied build probe: {error}"));
+                }
+            }
+        };
+        let output = receive
+            .recv_timeout(Duration::from_millis(250))
+            .map_err(|_| "the build probe did not close its bounded output")?
+            .map_err(|e| e.to_string())?;
+        if !status.success() || output != b"consilium-stage-build-match-v1\n" {
+            return Err("the copied executable did not confirm the expected build; the previous stage was preserved".into());
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(profile);
+    result
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn publish_macos_source_worker(args: &[String]) -> i32 {
+    let result = (|| -> Result<(), String> {
+        if let [mode, encoded] = args {
+            if mode == "--verify-staged-build" {
+                // The --version prefix keeps older copied binaries safely in their CLI path.
+                verified_source_build(encoded)?;
+                println!("consilium-stage-build-match-v1");
+                return Ok(());
+            }
+        }
+        let [data, source, encoded, force] = args else {
+            return Err("source publication requires profile, bundle, build and force flag".into());
+        };
+        let force = match force.as_str() {
+            "0" => false,
+            "1" => true,
+            _ => return Err("invalid source-publication force flag".into()),
+        };
+        let actual = verified_source_build(encoded)?;
+        let source = std::fs::canonicalize(source).map_err(|e| e.to_string())?;
+        let executable = std::fs::canonicalize(source.join("Contents/MacOS/consilium"))
+            .map_err(|e| e.to_string())?;
+        let this = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(|e| e.to_string())?;
+        if executable != this {
+            return Err("only the freshly built source bundle can publish itself".into());
+        }
+        let data = Path::new(data);
+        std::fs::create_dir_all(data).map_err(|e| e.to_string())?;
+        let data = std::fs::canonicalize(data).map_err(|e| e.to_string())?;
+        let pending = prepare_macos_app(&data, &actual.version, &source, false)?;
+        let result = (|| -> Result<(), String> {
+            verify_copied_source_build(&data, &pending, encoded)?;
+            macos_publication::publish(&data, &pending, &actual, true, force).map(|_| ())
+        })();
+        macos_publication::cleanup_pending(&data, &pending);
+        result
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("Source stage publication: {error}");
+            1
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -798,6 +1460,7 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
             linux_helper_script(pid, &staged, &target, &staged_dir(data))
         };
         Command::new("/bin/sh").arg("-c").arg(script)
+            .env_remove("CONSILIUM_HANDOFF_NONCE")
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .process_group(0) // outlives this app's process group
             .spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;

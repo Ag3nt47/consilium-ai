@@ -55,6 +55,15 @@ pub(crate) fn log(data: &Path, message: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+fn diagnose(data: &Path, message: &str) {
+    if let Err(error) = log(data, message) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Consilium update: {message} (diagnostic log unavailable: {error})"
+        );
+    }
+}
+
 /// Validate the exact running bundle, rather than resolving an application by its display name.
 pub(crate) fn installed_bundle(data: &Path, exe: &Path) -> Result<PathBuf, String> {
     let exe = std::fs::canonicalize(exe).map_err(|e| format!("locate running executable: {e}"))?;
@@ -98,11 +107,17 @@ fn migrate_known_paths(
     running: Option<&Path>,
     mut unregister_path: impl FnMut(&Path),
 ) -> Result<(), String> {
-    if data.join("update").join("installing.lock").exists() {
+    if data.join("update").join("installing.lock").exists()
+        || crate::update::macos_staging_incomplete(data)
+    {
         return Ok(());
     }
     let dir = data.join("update");
     if !dir.is_dir() {
+        return Ok(());
+    }
+    let _staging = crate::update::claim_macos_staging(data)?;
+    if crate::update::macos_staging_incomplete(data) {
         return Ok(());
     }
     for name in [
@@ -138,16 +153,59 @@ fn migrate_known_paths(
             std::fs::rename(&nested, destination.join("nested-preserved"))
                 .map_err(|e| format!("preserve nested failed bundle: {e}"))?;
         }
-        log(
+        diagnose(
             data,
             &format!(
                 "preserved legacy staging {} as {}",
                 source.display(),
                 destination.display()
             ),
-        )?;
+        );
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn reserve_staged(
+    data: &Path,
+    staged: &Path,
+    reserved: &Path,
+    expected: &Build,
+) -> Result<(), String> {
+    let _staging = crate::update::claim_macos_staging(data)?;
+    if std::fs::canonicalize(staged).map_err(|e| e.to_string())? != crate::update::staged_app(data)
+    {
+        return Err("the staged app is outside this profile's staging location".into());
+    }
+    if crate::update::macos_staged_build_unlocked(data).as_ref() != Some(expected) {
+        return Err(
+            "the staged build changed before reservation; the new publication was preserved".into(),
+        );
+    }
+    if reserved.parent() != Some(data.join("update").as_path()) || reserved.exists() {
+        return Err("the reservation path is outside this profile or already exists".into());
+    }
+    std::fs::rename(staged, reserved).map_err(|e| format!("reserve the staged update: {e}"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn restore_reservation(
+    data: &Path,
+    staged: &Path,
+    reserved: &Path,
+    expected: &Build,
+) -> Result<(), String> {
+    let _staging = crate::update::claim_macos_staging(data)?;
+    if crate::update::macos_staging_incomplete(data) {
+        return Err("an unresolved staging publication owns the bundle metadata; reserved source was preserved".into());
+    }
+    if staged.exists() {
+        return Ok(()); // A later publication owns its bundle and metadata; retain our snapshot.
+    }
+    let stamp = serde_json::to_vec(expected).map_err(|e| e.to_string())?;
+    crate::store::write_atomic(&crate::update::build_stamp(data), &stamp)
+        .map_err(|e| format!("restore reserved build metadata: {e}"))?;
+    std::fs::rename(reserved, staged).map_err(|e| format!("restore reserved staged app: {e}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -163,10 +221,7 @@ pub(crate) fn spawn(
         return Err("update target differs from the running installed bundle".into());
     }
     let target = running;
-    let staged = std::fs::canonicalize(staged).map_err(|e| e.to_string())?;
-    if staged != crate::update::staged_app(&data) {
-        return Err("the staged app is outside this profile's staging location".into());
-    }
+    let staged = staged.to_path_buf();
     let id = uuid::Uuid::new_v4().to_string();
     let parent = target
         .parent()
@@ -174,11 +229,11 @@ pub(crate) fn spawn(
     let reserved = data.join("update").join(format!("install-{id}.staged"));
     let incoming = parent.join(format!(".Consilium.incoming-{id}"));
     let backup = parent.join(format!(".Consilium.backup-{id}"));
-    log(
+    diagnose(
         &data,
         &format!("preparing native update {id} for {}", expected.label()),
-    )?;
-    std::fs::rename(&staged, &reserved).map_err(|e| format!("reserve the staged update: {e}"))?;
+    );
+    reserve_staged(&data, &staged, &reserved, &expected)?;
     let prepared = (|| {
         if crate::update::bundle_version(&reserved).as_deref() != Some(expected.version.as_str()) {
             return Err("the staged version changed before its update handoff".to_string());
@@ -205,7 +260,7 @@ pub(crate) fn spawn(
             incoming: incoming.clone(),
             reserved: reserved.clone(),
             backup,
-            expected,
+            expected: expected.clone(),
             previous: Build::this(),
             incoming_digest: digest(&executable(&incoming))?,
             previous_digest: digest(&executable(&target))?,
@@ -219,8 +274,14 @@ pub(crate) fn spawn(
     })();
     if prepared.is_err() {
         // The GUI remains open if no helper was armed. Preserve a concurrently published stage.
-        if !staged.exists() {
-            let _ = std::fs::rename(&reserved, &staged);
+        if let Err(error) = restore_reservation(&data, &staged, &reserved, &expected) {
+            diagnose(
+                &data,
+                &format!(
+                    "reserved source retained at {} after preparation failure: {error}",
+                    reserved.display()
+                ),
+            );
         }
         if incoming.exists() {
             let _ = std::fs::remove_dir_all(&incoming);
@@ -293,15 +354,25 @@ fn exchange_bundles(first: &Path, second: &Path) -> Result<(), String> {
 #[cfg(not(target_os = "macos"))]
 fn exchange_bundles(first: &Path, second: &Path) -> Result<(), String> {
     let saved = first.with_extension(format!("exchange-{}", uuid::Uuid::new_v4()));
-    std::fs::rename(first, &saved).map_err(|e| e.to_string())?;
+    std::fs::rename(first, &saved).map_err(|e| {
+        format!(
+            "save exchange source {} as {}: {e}",
+            first.display(),
+            saved.display()
+        )
+    })?;
     if let Err(error) = std::fs::rename(second, first) {
-        let _ = std::fs::rename(&saved, first);
-        return Err(error.to_string());
+        let restored = std::fs::rename(&saved, first);
+        return Err(format!(
+            "exchange second directory {} into {}: {error}; restored source: {restored:?}",
+            second.display(),
+            first.display()
+        ));
     }
     if let Err(error) = std::fs::rename(&saved, second) {
-        let _ = std::fs::rename(first, second);
-        let _ = std::fs::rename(&saved, first);
-        return Err(error.to_string());
+        let restored_second = std::fs::rename(first, second);
+        let restored_first = std::fs::rename(&saved, first);
+        return Err(format!("complete exchange {} into {}: {error}; restored second: {restored_second:?}; restored first: {restored_first:?}", saved.display(), second.display()));
     }
     Ok(())
 }
@@ -346,29 +417,42 @@ fn transact(
     data: &Path,
     request: &Request,
     launcher: &mut impl Launcher,
-    _installation: &InstallationClaim,
+    installation: &InstallationClaim,
 ) -> Result<(), String> {
+    transact_with(data, request, launcher, installation, exchange_bundles, log)
+}
+
+fn transact_with(
+    data: &Path,
+    request: &Request,
+    launcher: &mut impl Launcher,
+    _installation: &InstallationClaim,
+    mut exchange: impl FnMut(&Path, &Path) -> Result<(), String>,
+    mut diagnostic: impl FnMut(&Path, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut report = |message: &str| {
+        if let Err(error) = diagnostic(data, message) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Consilium update: {message} (diagnostic log unavailable: {error})"
+            );
+        }
+    };
     let guard = claim_profile(data)?;
     validate(data, request)?;
-    log(
-        data,
-        &format!(
-            "update {} replacing {}",
-            request.id,
-            request.target.display()
-        ),
-    )?;
+    report(&format!(
+        "update {} replacing {}",
+        request.id,
+        request.target.display()
+    ));
     std::fs::rename(&request.incoming, &request.backup)
         .map_err(|e| format!("prepare incoming bundle for atomic exchange: {e}"))?;
-    if let Err(error) = exchange_bundles(&request.target, &request.backup) {
+    if let Err(error) = exchange(&request.target, &request.backup) {
         drop(guard);
-        log(
-            data,
-            &format!(
-                "update {} exchange failed; installed and prepared bundles retained: {error}",
-                request.id
-            ),
-        )?;
+        report(&format!(
+            "update {} exchange failed; installed and prepared bundles retained: {error}",
+            request.id
+        ));
         if digest(&executable(&request.target)).ok().as_ref() == Some(&request.previous_digest) {
             let _ = launcher.launch(data, &executable(&request.target), &request.previous);
         }
@@ -377,41 +461,29 @@ fn transact(
     drop(guard);
     match launcher.launch(data, &executable(&request.target), &request.expected) {
         LaunchOutcome::Ready => {
-            log(
-                data,
-                &format!(
-                    "update {} frontend confirmed; retiring its backup",
-                    request.id
-                ),
-            )?;
+            report(&format!(
+                "update {} frontend confirmed; retiring its backup",
+                request.id
+            ));
             if let Err(error) = std::fs::remove_dir_all(&request.backup) {
-                log(
-                    data,
-                    &format!(
-                        "update {} retained backup after cleanup failure: {error}",
-                        request.id
-                    ),
-                )?;
+                report(&format!(
+                    "update {} retained backup after cleanup failure: {error}",
+                    request.id
+                ));
             }
             if let Err(error) = std::fs::remove_dir_all(&request.reserved) {
-                log(
-                    data,
-                    &format!(
-                        "update {} retained reserved source after cleanup failure: {error}",
-                        request.id
-                    ),
-                )?;
+                report(&format!(
+                    "update {} retained reserved source after cleanup failure: {error}",
+                    request.id
+                ));
             }
             Ok(())
         }
         LaunchOutcome::Unknown(error) => {
-            log(
-                data,
-                &format!(
-                    "update {} ownership unknown; retained installed copy and backup: {error}",
-                    request.id
-                ),
-            )?;
+            report(&format!(
+                "update {} ownership unknown; retained installed copy and backup: {error}",
+                request.id
+            ));
             Err(error)
         }
         LaunchOutcome::Failed(error) => {
@@ -423,46 +495,34 @@ fn transact(
                 .parent()
                 .ok_or("installed bundle has no parent")?
                 .join(format!(".Consilium.failed-{}", uuid::Uuid::new_v4()));
-            log(
-                data,
-                &format!(
-                    "update {} rolling back after {error}; failed copy: {}",
-                    request.id,
-                    failed.display()
-                ),
-            )?;
-            exchange_bundles(&request.target, &request.backup).map_err(|e| {
+            report(&format!(
+                "update {} rolling back after {error}; failed copy: {}",
+                request.id,
+                failed.display()
+            ));
+            exchange(&request.target, &request.backup).map_err(|e| {
                 format!(
                     "restore previous bundle: {e}; preserved backup at {}",
                     request.backup.display()
                 )
             })?;
             if let Err(error) = std::fs::rename(&request.backup, &failed) {
-                log(
-                    data,
-                    &format!(
-                        "update {} previous copy restored; failed copy retained at {}: {error}",
-                        request.id,
-                        request.backup.display()
-                    ),
-                )?;
+                report(&format!(
+                    "update {} previous copy restored; failed copy retained at {}: {error}",
+                    request.id,
+                    request.backup.display()
+                ));
             }
             drop(guard);
             match launcher.launch(data, &executable(&request.target), &request.previous) {
-                LaunchOutcome::Ready => log(
-                    data,
-                    &format!(
-                        "update {} previous frontend restored and confirmed",
-                        request.id
-                    ),
-                )?,
-                LaunchOutcome::Failed(why) | LaunchOutcome::Unknown(why) => log(
-                    data,
-                    &format!(
-                        "update {} previous bundle restored; relaunch unconfirmed: {why}",
-                        request.id
-                    ),
-                )?,
+                LaunchOutcome::Ready => report(&format!(
+                    "update {} previous frontend restored and confirmed",
+                    request.id
+                )),
+                LaunchOutcome::Failed(why) | LaunchOutcome::Unknown(why) => report(&format!(
+                    "update {} previous bundle restored; relaunch unconfirmed: {why}",
+                    request.id
+                )),
             }
             Err(format!(
                 "new frontend did not start; previous bundle restored: {error}"
@@ -482,7 +542,7 @@ pub(crate) fn worker_main(data: &Path, nonce: &str) -> Result<(), String> {
         })?;
     let result = transact(&context.data, &request, &mut NativeLauncher, &installation);
     if let Err(error) = &result {
-        let _ = log(data, &format!("native update worker stopped: {error}"));
+        diagnose(data, &format!("native update worker stopped: {error}"));
     }
     result
 }
@@ -545,6 +605,23 @@ mod tests {
             previous_digest: digest(&executable(&data.join("Consilium.app"))).unwrap(),
         };
         (data, request)
+    }
+
+    fn publish_fixture(data: &Path, build: &Build) -> PathBuf {
+        let staged = crate::update::staged_app(data);
+        std::fs::create_dir_all(executable(&staged).parent().unwrap()).unwrap();
+        std::fs::write(executable(&staged), build.commit.as_bytes()).unwrap();
+        let plist = format!(
+            "<plist><dict><key>CFBundleShortVersionString</key><string>{}</string></dict></plist>",
+            build.version
+        );
+        std::fs::write(staged.join("Contents/Info.plist"), plist).unwrap();
+        crate::store::write_atomic(
+            &crate::update::build_stamp(data),
+            &serde_json::to_vec(build).unwrap(),
+        )
+        .unwrap();
+        staged
     }
 
     #[test]
@@ -633,8 +710,12 @@ mod tests {
                 ]
                 .into(),
             );
-            assert!(transact(&data, &request, &mut script).is_err());
-            assert_eq!(std::fs::read(executable(&request.target)).unwrap(), b"old");
+            let error = transact(&data, &request, &mut script).unwrap_err();
+            assert_eq!(
+                std::fs::read(executable(&request.target)).unwrap(),
+                b"old",
+                "rollback returned: {error}"
+            );
         }
         let failed: Vec<_> = std::fs::read_dir(&data)
             .unwrap()
@@ -721,6 +802,174 @@ mod tests {
         );
         assert!(!request.backup.exists());
         drop(held);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn an_unwritable_log_does_not_suppress_rollback_or_restored_gui_launch() {
+        let (data, request) = fixture();
+        // A directory at the log path makes the real logger fail on every supported host.
+        std::fs::create_dir(data.join("update/install.log")).unwrap();
+        assert!(log(&data, "probe").is_err());
+        let mut script = Script(
+            [
+                LaunchOutcome::Failed("unready new frontend".into()),
+                LaunchOutcome::Ready,
+            ]
+            .into(),
+        );
+        let error = transact(&data, &request, &mut script).unwrap_err();
+        assert!(error.contains("previous bundle restored"), "{error}");
+        assert!(script.0.is_empty(), "the previous GUI was not relaunched");
+        assert_eq!(std::fs::read(executable(&request.target)).unwrap(), b"old");
+        assert!(!request.backup.exists());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn disk_full_diagnostics_cannot_prevent_rollback_or_replace_the_primary_error() {
+        let (data, request) = fixture();
+        let installation = claim_installation(&data, &request).unwrap();
+        let mut script = Script(
+            [
+                LaunchOutcome::Failed("new frontend crashed".into()),
+                LaunchOutcome::Ready,
+            ]
+            .into(),
+        );
+        let mut attempts = 0;
+        let error = super::transact_with(
+            &data,
+            &request,
+            &mut script,
+            &installation,
+            exchange_bundles,
+            |_, _| {
+                attempts += 1;
+                Err("No space left on device while writing or syncing diagnostic log".into())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            attempts >= 3,
+            "the injected diagnostic failure was not exercised during rollback"
+        );
+        assert!(error.contains("new frontend crashed"));
+        assert!(error.contains("previous bundle restored"));
+        assert!(!error.contains("No space left"));
+        assert!(script.0.is_empty(), "the restored GUI launch was skipped");
+        assert_eq!(std::fs::read(executable(&request.target)).unwrap(), b"old");
+        drop(installation);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn exchange_failure_still_reopens_the_old_gui_when_diagnostics_fail() {
+        let (data, request) = fixture();
+        let installation = claim_installation(&data, &request).unwrap();
+        let mut script = Script([LaunchOutcome::Ready].into());
+        let error = super::transact_with(
+            &data,
+            &request,
+            &mut script,
+            &installation,
+            |_, _| Err("injected atomic exchange failure".into()),
+            |_, _| Err("injected log sync failure".into()),
+        )
+        .unwrap_err();
+        assert_eq!(error, "injected atomic exchange failure");
+        assert!(
+            script.0.is_empty(),
+            "the unchanged old GUI was not reopened"
+        );
+        assert_eq!(std::fs::read(executable(&request.target)).unwrap(), b"old");
+        assert_eq!(std::fs::read(executable(&request.backup)).unwrap(), b"new");
+        drop(installation);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn reservation_rejects_same_version_with_changed_build_metadata_without_moving_it() {
+        let (data, _) = fixture();
+        let expected = Build {
+            version: "2".into(),
+            number: 10,
+            commit: "abc".into(),
+        };
+        let published = Build {
+            version: "2".into(),
+            number: 11,
+            commit: "def".into(),
+        };
+        let staged = publish_fixture(&data, &published);
+        let reserved = data.join("update/rejected-reservation.staged");
+        let error = reserve_staged(&data, &staged, &reserved, &expected).unwrap_err();
+        assert!(error.contains("staged build changed"));
+        assert!(staged.exists());
+        assert!(!reserved.exists());
+        assert_eq!(
+            crate::update::macos_staged_build_unlocked(&data),
+            Some(published)
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn reservation_waits_for_a_complete_publication_lease_instead_of_moving_its_source() {
+        let (data, _) = fixture();
+        let expected = Build {
+            version: "2".into(),
+            number: 10,
+            commit: "abc".into(),
+        };
+        let staged = publish_fixture(&data, &expected);
+        let reserved = data.join("update/blocked-reservation.staged");
+        let producer = crate::update::claim_macos_staging(&data).unwrap();
+        assert!(reserve_staged(&data, &staged, &reserved, &expected).is_err());
+        assert!(staged.exists());
+        assert!(!reserved.exists());
+        drop(producer);
+        reserve_staged(&data, &staged, &reserved, &expected).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(executable(&reserved)).unwrap(), b"abc");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn failed_preparation_restores_its_metadata_but_never_overwrites_a_later_publication() {
+        let (data, _) = fixture();
+        let expected = Build {
+            version: "2".into(),
+            number: 10,
+            commit: "abc".into(),
+        };
+        let staged = publish_fixture(&data, &expected);
+        let reserved = data.join("update/owned-reservation.staged");
+        reserve_staged(&data, &staged, &reserved, &expected).unwrap();
+        // Simulate a separate failed publisher having left metadata while no bundle is offered.
+        let later = Build {
+            version: "2".into(),
+            number: 11,
+            commit: "def".into(),
+        };
+        crate::store::write_atomic(
+            &crate::update::build_stamp(&data),
+            &serde_json::to_vec(&later).unwrap(),
+        )
+        .unwrap();
+        restore_reservation(&data, &staged, &reserved, &expected).unwrap();
+        assert_eq!(
+            crate::update::macos_staged_build_unlocked(&data),
+            Some(expected.clone())
+        );
+        reserve_staged(&data, &staged, &reserved, &expected).unwrap();
+        publish_fixture(&data, &later);
+        restore_reservation(&data, &staged, &reserved, &expected).unwrap();
+        assert_eq!(
+            crate::update::macos_staged_build_unlocked(&data),
+            Some(later)
+        );
+        assert_eq!(std::fs::read(executable(&reserved)).unwrap(), b"abc");
         std::fs::remove_dir_all(data).unwrap();
     }
 }

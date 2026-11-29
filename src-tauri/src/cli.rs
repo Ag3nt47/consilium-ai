@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const COMMANDS: &[&str] =
-    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker"];
+    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage"];
 
 /// Whether the program was started as the terminal command rather than to open the window.
 pub fn wants_cli(args: &[String]) -> bool {
@@ -380,6 +380,27 @@ impl Ui for Term {
 
 /// Runs the terminal command; returns the process's exit code.
 pub fn main(args: Vec<String>) -> i32 {
+    // A copied bundle can prove its build without opening a GUI. Legacy binaries also
+    // recognize --version and exit safely; their ordinary output cannot satisfy the proof.
+    if args.first().is_some_and(|arg| arg == "--version")
+        && args.get(1).is_some_and(|arg| arg == "--verify-staged-build")
+    {
+        #[cfg(target_os = "macos")]
+        {
+            return crate::update::publish_macos_source_worker(&args[1..]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        return 2;
+    }
+    // The freshly built source bundle publishes through the native staging lease.
+    if args.first().is_some_and(|arg| arg == "--publish-macos-stage") {
+        #[cfg(target_os = "macos")]
+        {
+            return crate::update::publish_macos_source_worker(&args[1..]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        return 2;
+    }
     // Detached native helpers use no GUI/engine and never acquire the GUI profile lock.
     if args.first().is_some_and(|arg| arg == "--unix-handoff-worker") {
         #[cfg(unix)]
@@ -1072,6 +1093,8 @@ mod tests {
         assert!(!wants_cli(&[]), "no command opens the app");
         assert!(!wants_cli(&args("-psn_0_12345")), "macOS launch arguments open the app");
         assert!(wants_cli(&args("--unix-handoff-worker update /profile nonce")), "native handoff workers bypass the GUI lock");
+        assert!(wants_cli(&args("--publish-macos-stage /profile /bundle build 0")), "native staging publishers bypass the GUI lock");
+        assert!(wants_cli(&args("--version --verify-staged-build build")), "copied-build proofs bypass the GUI lock");
     }
 
     #[test]
