@@ -1,3 +1,7 @@
+import type { CommandState } from "./command-state.mjs";
+export { handledCommands } from "./command-state.mjs";
+export type { CommandState } from "./command-state.mjs";
+
 // Command boxes: fenced shell blocks in an AI's message get Run, Deny and Copy buttons.
 // The block positions here must match `fenced_blocks` in src-tauri/src/runcmd.rs, because Run
 // sends only the message id and the block's position; the engine reads the command itself.
@@ -69,18 +73,6 @@ export function commandRef(eventId: string, index: number): string {
   return `(command ref ${eventId}#${index})`;
 }
 
-const REF = /\(command ref ([^\s#)]+)#(\d+)\)/g;
-
-/** Blocks already run or denied, as "eventId#index" → "ran" | "denied". */
-export function handledCommands(events: { sender: string; kind: string; text: string }[]): Map<string, "ran" | "denied"> {
-  const out = new Map<string, "ran" | "denied">();
-  for (const e of events) {
-    if (e.sender !== "human" || e.kind !== "message") continue;
-    for (const m of e.text.matchAll(REF)) out.set(`${m[1]}#${m[2]}`, /^\s*Denied command/i.test(e.text) ? "denied" : "ran");
-  }
-  return out;
-}
-
 /** The human's message when Deny is clicked on a command box. */
 export function deniedText(who: string, eventId: string, index: number): string {
   return `Denied command from ${who}'s message: don't run it.\n${commandRef(eventId, index)}`;
@@ -93,7 +85,7 @@ export function commandElementId(key: string): string {
 /** Runnable shell command blocks from an AI that haven't been run or denied yet, oldest first. */
 export function pendingCommands(
   events: { id: string; seq: number; sender: string; kind: string; text: string; via?: string | null }[],
-  handled: Map<string, "ran" | "denied">,
+  handled: Map<string, CommandState>,
   afterSeq: number | null,
   os: "mac" | "windows" | "linux",
 ): string[] {

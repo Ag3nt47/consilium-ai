@@ -451,8 +451,7 @@ fn new_conversation(state: State<AppState>) -> Result<ConversationMeta, String> 
 
 #[tauri::command]
 fn load_conversation(state: State<AppState>, id: String) -> Result<Vec<Event>, String> {
-    reconcile_unknown_outcomes(&state.engine, &id);
-    state.engine.store.load(&id)
+    load_reconciled_conversation(&state.engine, &id)
 }
 
 #[tauri::command]
@@ -1184,14 +1183,24 @@ fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
     }
     reconcile_unknown_outcomes(&engine, &conversation);
     let started = engine.data.join("run-started");
-    let Ok(events) = engine.store.load(&conversation) else { return };
-    let picks: Vec<(String, usize)> =
-        crate::autocontinue::waiting_boxes(&events, 0, crate::store::now_ms(), crate::autocontinue::CATCH_UP_MS)
-            .into_iter()
-            .filter(|(id, _)| events.iter().any(|e| &e.id == id && engine.config.is_member(&e.sender)))
-            // A receipt means it started before: it never runs again, even if its note wasn't saved.
-            .filter(|(id, i)| !runcmd::was_started(&started, &conversation, id, *i))
-            .collect();
+    let Ok(events) = engine.store.load(&conversation) else {
+        return;
+    };
+    let picks: Vec<(String, usize)> = crate::autocontinue::waiting_boxes(
+        &events,
+        0,
+        crate::store::now_ms(),
+        crate::autocontinue::CATCH_UP_MS,
+    )
+    .into_iter()
+    .filter(|(id, _)| {
+        events
+            .iter()
+            .any(|e| &e.id == id && engine.config.is_member(&e.sender))
+    })
+    // A receipt means it started before: it never runs again, even if its note wasn't saved.
+    .filter(|(id, i)| !runcmd::was_started(&started, &conversation, id, *i))
+    .collect();
     if picks.is_empty() {
         return;
     }
@@ -1217,33 +1226,24 @@ fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
     });
 }
 
-static RECONCILING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod command_outcomes;
 
-/// Posts Consilium's outcome-unknown note, once, for each box in `conversation` that has a
-/// run-started receipt, isn't running now and has no saved result. Serialized, and it reloads
-/// under the lock, so two callers can't both post it. The saved note is the only record that it
-/// was reported, so a failed save is simply retried next time; the receipt is never touched.
-fn reconcile_unknown_outcomes(engine: &Engine, conversation: &str) {
+fn load_reconciled_conversation(engine: &Engine, conversation: &str) -> Result<Vec<Event>, String> {
     if crate::peer_sync::is_mirror(conversation) {
-        return;
+        return engine.store.load(conversation);
     }
-    let _lock = RECONCILING.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(events) = engine.store.load(conversation) else { return };
-    let dir = engine.data.join("run-started");
-    for e in &events {
-        if e.kind != "message" || e.sender == "human" || e.sender == crate::council::CONSILIUM || e.via.is_some() {
-            continue;
-        }
-        for (i, _) in runcmd::fenced_blocks(&e.text).iter().enumerate() {
-            if runcmd::was_started(&dir, conversation, &e.id, i)
-                && !runcmd::is_running(&e.id, i)
-                && !runcmd::handled(&events, &e.id, i)
-            {
-                if let Err(err) = engine.note(conversation, &runcmd::unknown_outcome_note(&e.id, i)) {
-                    eprintln!("consilium: couldn't save outcome-unknown note for {}#{i}: {err}", e.id);
-                }
-            }
-        }
+    command_outcomes::load_reconciled(
+        &engine.store,
+        &engine.data.join("run-started"),
+        conversation,
+        runcmd::is_running,
+        |text| engine.note(conversation, text).map(|_| ()),
+    )
+}
+
+fn reconcile_unknown_outcomes(engine: &Engine, conversation: &str) {
+    if let Err(err) = load_reconciled_conversation(engine, conversation) {
+        eprintln!("consilium: couldn't reconcile {conversation}: {err}");
     }
 }
 
@@ -1265,13 +1265,16 @@ async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize) 
     runcmd::check(&block)?;
     // Durable receipt before anything starts: a crash mid-run can't lead to a second run.
     runcmd::mark_started(&engine.data.join("run-started"), &id, &event_id, index)?;
-    let outcome = runcmd::run(&block, &cwd, &scratch).await?;
-    let text = runcmd::report(&prompt::label(&event.sender), &event_id, index, &outcome);
-    let sent = engine.send_with(&id, &text, Vec::new(), vec![event.sender.clone()], 1);
-    // Release the claim only after the output is recorded, so the box is never briefly
-    // neither running nor handled (the request tray would count it as waiting).
-    drop(guard);
-    sent
+    command_outcomes::run_and_record(
+        guard,
+        || runcmd::run(&block, &cwd, &scratch),
+        |outcome| {
+            let text = runcmd::report(&prompt::label(&event.sender), &event_id, index, &outcome);
+            engine.send_with(&id, &text, Vec::new(), vec![event.sender.clone()], 1)
+        },
+        || reconcile_unknown_outcomes(&engine, &id),
+    )
+    .await
 }
 
 /// Clones a public GitHub repo into a private folder (running none of its code) and inspects it.

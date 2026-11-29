@@ -1,6 +1,6 @@
 import { TypedText, TYPED_THEMES } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
-import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence } from "./commands";
+import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
 import { forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -523,7 +523,7 @@ function MessageBody({ event, answered, deciding, decide, respond, commands }: {
 }
 
 type CommandActions = {
-  handled: Map<string, "ran" | "denied">;
+  handled: Map<string, CommandState>;
   running: Set<string>;
   run: (eventId: string, index: number) => void;
   deny: (eventId: string, index: number, sender: string) => void;
@@ -592,7 +592,7 @@ function CommandBox({ event, fence, index, actions }: { event: ChatEvent; fence:
         </span>
         <span className="command-actions">
           {shell && !elsewhere && actions && (state ? (
-            <span className={`request-answer ${state === "ran" ? "approved" : "denied"}`}>{state === "ran" ? "✓ Ran" : "✕ Denied"}</span>
+            <span className={`request-answer ${state === "ran" ? "approved" : state === "denied" ? "denied" : "unknown"}`}>{state === "ran" ? "✓ Ran" : state === "denied" ? "✕ Denied" : "Outcome unknown"}</span>
           ) : (
             <>
               <button type="button" className="btn small-btn approve" disabled={running} onClick={() => actions.run(event.id, index)}

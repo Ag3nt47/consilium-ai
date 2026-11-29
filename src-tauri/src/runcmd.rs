@@ -91,7 +91,13 @@ pub fn reference(event_id: &str, index: usize) -> String {
 /// Whether a human message already ran or denied this block.
 pub fn handled(events: &[Event], event_id: &str, index: usize) -> bool {
     let r = reference(event_id, index);
-    handled_in(events.iter().map(|e| (e.sender.as_str(), e.kind.as_str(), e.text.as_str())), &r, &unknown_outcome_note(event_id, index))
+    handled_in(
+        events
+            .iter()
+            .map(|e| (e.sender.as_str(), e.kind.as_str(), e.text.as_str())),
+        &r,
+        &unknown_outcome_note(event_id, index),
+    )
 }
 
 /// Marks a box Consilium found started earlier with no saved result. Its receipt is kept, so it
@@ -105,10 +111,14 @@ pub fn unknown_outcome_note(event_id: &str, index: usize) -> String {
 
 /// Handled: the human ran or denied it (`r` is its reference), or Consilium posted the exact
 /// unknown-outcome note as a system event. The same text from an AI doesn't count.
-fn handled_in<'a>(events: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>, r: &str, unknown: &str) -> bool {
+fn handled_in<'a>(
+    events: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    r: &str,
+    unknown: &str,
+) -> bool {
     events.into_iter().any(|(sender, kind, text)| {
         (sender == "human" && kind == "message" && text.contains(r))
-            || (sender == crate::council::CONSILIUM && kind == "system" && text.trim() == unknown)
+            || (sender == crate::council::CONSILIUM && kind == "system" && text == unknown)
     })
 }
 /// `console` blocks show a prompt before each command; drop it.
@@ -726,31 +736,69 @@ mod unknown_outcome_tests {
         let r = reference("ev", 0);
         let note = unknown_outcome_note("ev", 0);
         let other = unknown_outcome_note("ev", 1);
-        assert!(!handled_in(std::iter::empty::<(&str, &str, &str)>(), &r, &note));
-        assert!(handled_in([(CONSILIUM, "system", note.as_str())], &r, &note));
-        assert!(!handled_in([("claude", "message", note.as_str())], &r, &note), "an AI quoting it");
-        assert!(!handled_in([(CONSILIUM, "message", note.as_str())], &r, &note), "not a system note");
-        assert!(!handled_in([(CONSILIUM, "system", "Auto-run catch-up: ref ev#0")], &r, &note), "catch-up note");
-        assert!(!handled_in([(CONSILIUM, "system", other.as_str())], &r, &note), "another box's note");
+        for altered in [format!(" {note}"), format!("{note}\n")] {
+            assert!(
+                !handled_in([(CONSILIUM, "system", altered.as_str())], &r, &note),
+                "whitespace must not match"
+            );
+        }
+        assert!(!handled_in(
+            std::iter::empty::<(&str, &str, &str)>(),
+            &r,
+            &note
+        ));
+        assert!(handled_in(
+            [(CONSILIUM, "system", note.as_str())],
+            &r,
+            &note
+        ));
+        assert!(
+            !handled_in([("claude", "message", note.as_str())], &r, &note),
+            "an AI quoting it"
+        );
+        assert!(
+            !handled_in([(CONSILIUM, "message", note.as_str())], &r, &note),
+            "not a system note"
+        );
+        assert!(
+            !handled_in(
+                [(CONSILIUM, "system", "Auto-run catch-up: ref ev#0")],
+                &r,
+                &note
+            ),
+            "catch-up note"
+        );
+        assert!(
+            !handled_in([(CONSILIUM, "system", other.as_str())], &r, &note),
+            "another box's note"
+        );
     }
 
     #[test]
     fn a_saved_report_with_no_output_is_handled() {
         let r = reference("ev", 0);
         let report = format!("Ran command from Claude's message (stopped after 10 minutes without finishing, 600.0 s):\n(no output)\n{r}");
-        assert!(handled_in([("human", "message", report.as_str())], &r, &unknown_outcome_note("ev", 0)));
+        assert!(handled_in(
+            [("human", "message", report.as_str())],
+            &r,
+            &unknown_outcome_note("ev", 0)
+        ));
     }
 
     #[test]
     fn was_started_only_reads_the_receipt() {
-        let dir = std::env::temp_dir().join(format!("consilium-was-started-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("consilium-was-started-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!was_started(&dir, "conv", "ev", 0));
         mark_started(&dir, "conv", "ev", 0).unwrap();
         assert!(was_started(&dir, "conv", "ev", 0));
         assert!(!was_started(&dir, "conv", "ev", 1));
         assert!(was_started(&dir, "conv", "ev", 0), "reading twice keeps it");
-        assert!(mark_started(&dir, "conv", "ev", 0).is_err(), "still never runs twice");
+        assert!(
+            mark_started(&dir, "conv", "ev", 0).is_err(),
+            "still never runs twice"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
