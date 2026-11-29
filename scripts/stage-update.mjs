@@ -1,6 +1,6 @@
 // Builds Consilium and stages it for the app's Update Now button, on macOS, Windows and Linux.
 // The staged build appears with one rename, so Update Now never offers a half-copied build.
-//   macOS:   <data>/update/Consilium.app           (app bundle only, no DMG window)
+//   macOS:   <data>/update/Consilium.staged        (bundle contents, no Launch Services app)
 //   Windows: <data>/update/next/consilium.exe + VERSION
 //   Linux:   <data>/update/next/consilium + Consilium.AppImage + VERSION
 // Usage: npm run update:stage   (from the consilium-ai folder)
@@ -116,7 +116,8 @@ function signStably(app) {
   try {
     pass = ensureSigningKeychain();
   } catch (e) {
-    console.warn(`Couldn't set up stable signing (${why(e)}); keeping the ad-hoc signature.`);
+    console.warn(`Couldn't set up stable signing (${why(e)}); signing ad-hoc.`);
+    execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", app], { stdio: "inherit" });
     return;
   }
   let added = false;
@@ -150,25 +151,43 @@ mkdirSync(UPDATE, { recursive: true });
 const STAMP = join(UPDATE, "BUILD.json");
 try {
   const staged = JSON.parse(readFileSync(STAMP, "utf8"));
-  const there = existsSync(join(UPDATE, OS === "darwin" ? "Consilium.app" : "next"));
+  const there = OS === "darwin"
+    ? existsSync(join(UPDATE, "Consilium.staged")) || existsSync(join(UPDATE, "Consilium.app"))
+    : existsSync(join(UPDATE, "next"));
   if (there && !newer(BUILD, staged) && !process.env.CONSILIUM_FORCE_STAGE) {
     fail(`A newer or equal build (${label(staged)}) is already staged; not replacing it with ${label(BUILD)}. Set CONSILIUM_FORCE_STAGE=1 to replace it anyway.`);
   }
 } catch {
   /* nothing staged, or no stamp */
 }
-rmSync(STAMP, { force: true });
+if (OS !== "darwin") rmSync(STAMP, { force: true });
 
 if (OS === "darwin") {
   build("--bundles app");
   const app = join(RELEASE, "bundle", "macos", "Consilium.app");
   if (!fresh(join(app, "Contents", "MacOS", "consilium"))) fail("The build produced no new app.");
   signStably(app);
-  const tmp = join(UPDATE, "Consilium.app.tmp");
-  rmSync(tmp, { recursive: true, force: true });
-  execFileSync("ditto", [app, tmp]);
-  rmSync(join(UPDATE, "Consilium.app"), { recursive: true, force: true });
-  renameSync(tmp, join(UPDATE, "Consilium.app"));
+  const attempt = randomBytes(16).toString("hex");
+  const tmp = join(UPDATE, `download-${attempt}.staged`);
+  const previous = join(UPDATE, `previous-${attempt}.staged`);
+  const staged = join(UPDATE, "Consilium.staged");
+  try {
+    execFileSync("ditto", [app, tmp]);
+    execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", tmp], { stdio: "inherit" });
+    if (existsSync(join(UPDATE, "installing.lock"))) {
+      throw new Error("An update or restart is active; the existing staged app was preserved.");
+    }
+    if (existsSync(staged)) renameSync(staged, previous);
+    try {
+      renameSync(tmp, staged);
+    } catch (error) {
+      if (!existsSync(staged) && existsSync(previous)) renameSync(previous, staged);
+      throw error;
+    }
+    rmSync(previous, { recursive: true, force: true });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 } else {
   const exe = join(RELEASE, OS === "win32" ? "consilium.exe" : "consilium");
   let appimage = null;
