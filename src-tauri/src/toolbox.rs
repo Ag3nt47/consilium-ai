@@ -1251,7 +1251,7 @@ fn install_command_segments(command: &str, mut state: ShellState) -> bool {
 /// Quoting the delimiter disables shell expansion in the body. We only recognize the narrow,
 /// unambiguous `python ... - <<'MARKER'`/`<<"MARKER"` form here; every other heredoc keeps the
 /// conservative legacy scan.
-fn quoted_python_source_heredoc(line: &str) -> Option<(String, bool)> {
+fn quoted_python_source_heredoc(line: &str) -> Option<(String, bool, bool)> {
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut quote = None;
@@ -1318,16 +1318,28 @@ fn quoted_python_source_heredoc(line: &str) -> Option<(String, bool)> {
                     if bytes[after..].windows(2).any(|w| w == b"<<") {
                         return None;
                     }
-
-                    let segment = split_shell_segments(&line[..operator]).last()?.1;
-                    let raw = raw_words(segment);
-                    let ctx = strip_wrappers(&raw);
-                    let program = raw.get(ctx.cmd_start).map(|w| normalize_program_name(w))?;
-                    let args = raw.get(ctx.cmd_start + 1..)?;
-                    if !is_python_program(&program) || !args.iter().any(|arg| arg == "-") {
-                        return None;
-                    }
-                    return Some((line[delimiter_start..j].to_string(), strip_tabs));
+                    let suffix = line[after..].trim_start();
+                    let safe_suffix = suffix.is_empty()
+                        || suffix.starts_with(';')
+                        || suffix.starts_with("&&")
+                        || suffix.starts_with("||");
+                    let direct_python_source = split_shell_segments(&line[..operator])
+                        .last()
+                        .is_some_and(|(_, segment)| {
+                            let raw = raw_words(segment);
+                            let ctx = strip_wrappers(&raw);
+                            raw.get(ctx.cmd_start)
+                                .map(|word| normalize_program_name(word))
+                                .is_some_and(|program| is_python_program(&program))
+                                && raw
+                                    .get(ctx.cmd_start + 1..)
+                                    .is_some_and(python_reads_stdin_as_source)
+                        });
+                    return Some((
+                        line[delimiter_start..j].to_string(),
+                        strip_tabs,
+                        safe_suffix && direct_python_source,
+                    ));
                 }
                 i += 1;
             }
@@ -1336,39 +1348,87 @@ fn quoted_python_source_heredoc(line: &str) -> Option<(String, bool)> {
     None
 }
 
+/// Python only executes stdin when `-` is the script position. A later `-` is ordinary argv for
+/// a file, `-m` module, or `-c` snippet and must not cause that process's input to be masked.
+fn python_reads_stdin_as_source(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-" {
+            return true;
+        }
+        if arg == "--" {
+            return args.get(i + 1).is_some_and(|next| next == "-");
+        }
+        if matches!(arg, "-c" | "-m") || arg.starts_with("-c") || arg.starts_with("-m") {
+            return false;
+        }
+        if matches!(arg, "-W" | "-X" | "--check-hash-based-pycs") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
 /// Python source may contain installer command examples as inert string data. Keep those examples
 /// out of the shell-command scan, but fail closed when that source also invokes an execution sink
 /// or pip's Python API.
-fn python_source_needs_install_approval(source: &str) -> bool {
+fn python_source_mentions_installer(source: &str) -> bool {
     let lower = source.to_ascii_lowercase();
-    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let mentions_installer = [
+    [
         "pip", "brew", "npm", "pnpm", "yarn", "cargo", "winget", "choco", "apt",
     ]
     .iter()
     .any(|manager| lower.contains(manager))
-        && lower.contains("install");
-    let execution_sink = [
-        "subprocess.",
-        "os.system(",
-        "exec(",
-        "eval(",
-        "runpy.",
-        "pty.spawn(",
+        && lower.contains("install")
+}
+
+fn python_source_needs_install_approval(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let execution_capability = [
+        "subprocess",
+        "os.",
+        "importos",
+        "fromos",
+        "importlib",
+        "__import__",
+        "ctypes",
+        "runpy",
+        "pty",
+        "exec",
+        "spawn",
+        "popen",
+        "system(",
+        "importpip",
+        "frompip",
+        "ensurepip",
     ]
     .iter()
-    .any(|sink| compact.contains(sink));
-    let pip_api = compact.contains("pip.main(")
-        || compact.contains("pip._internal")
-        || compact.contains("__import__('pip')")
-        || compact.contains("__import__(\"pip\")");
-    (mentions_installer && execution_sink) || (lower.contains("install") && pip_api)
+    .any(|capability| compact.contains(capability));
+    compact.contains("ensurepip")
+        || (python_source_mentions_installer(source) && execution_capability)
 }
 
 /// Masks inert source bodies from quoted `python ... -` heredocs while preserving line breaks and
 /// every command after the closing delimiter. Returns `true` separately if Python source itself
 /// performs an install.
 fn mask_safe_python_heredoc_data(command: &str) -> (String, bool) {
+    let shell_substitution_heredoc = command.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("python")
+            && lower.contains("<<")
+            && (line.contains("$(") || line.contains('`'))
+    });
+    if shell_substitution_heredoc && python_source_mentions_installer(command) {
+        return (command.to_string(), true);
+    }
     let lines: Vec<&str> = command.split_inclusive('\n').collect();
     let mut out = String::with_capacity(command.len());
     let mut i = 0;
@@ -1376,7 +1436,9 @@ fn mask_safe_python_heredoc_data(command: &str) -> (String, bool) {
     while i < lines.len() {
         let line = lines[i];
         let command_line = line.trim_end_matches(['\r', '\n']);
-        let Some((delimiter, strip_tabs)) = quoted_python_source_heredoc(command_line) else {
+        let Some((delimiter, strip_tabs, safe_to_mask)) =
+            quoted_python_source_heredoc(command_line)
+        else {
             out.push_str(line);
             i += 1;
             continue;
@@ -1398,16 +1460,29 @@ fn mask_safe_python_heredoc_data(command: &str) -> (String, bool) {
             i += 1;
         }
         let source = lines[body_start..i].concat();
-        python_install |= python_source_needs_install_approval(&source);
-        for masked in &lines[body_start..i] {
-            if masked.ends_with('\n') {
+        if safe_to_mask {
+            python_install |= python_source_needs_install_approval(&source);
+            for masked in &lines[body_start..i] {
+                if masked.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            if i < lines.len() && lines[i].ends_with('\n') {
                 out.push('\n');
+            }
+        } else {
+            // An enclosing shell, pipe, redirect, or non-source Python mode can consume the body
+            // as executable data. Preserve it for the ordinary scan and fail closed when it names
+            // an installer even if that name appears inside a quoted Python string.
+            python_install |= python_source_mentions_installer(&source);
+            for original in &lines[body_start..i] {
+                out.push_str(original);
+            }
+            if i < lines.len() {
+                out.push_str(lines[i]);
             }
         }
         if i < lines.len() {
-            if lines[i].ends_with('\n') {
-                out.push('\n');
-            }
             i += 1;
         }
     }
@@ -1738,14 +1813,66 @@ cp lib.rs.d1463f7 lib.rs && rustc -O --edition 2021 -o probe main.rs
         );
 
         for command in [
+            r#"python3 - <<'EOF' | sh
+print("pip install requests")
+EOF
+"#,
+            r#"python3 - <<'EOF' > /tmp/installer.sh
+print("pip install requests")
+EOF
+sh /tmp/installer.sh
+"#,
+            r#"python3 run_lines.py - <<'EOF'
+pip install requests
+EOF
+"#,
+            r#"python3 -m run_lines - <<'EOF'
+pip install requests
+EOF
+"#,
             r#"python3 -I - <<'EOF'
 import subprocess
 subprocess.run(["pip", "install", "requests"])
 EOF
 "#,
             r#"python3 -I - <<'EOF'
+from subprocess import run
+run(["pip", "install", "requests"])
+EOF
+"#,
+            r#"python3 -I - <<'EOF'
+import subprocess as sp
+sp.run(["pip", "install", "requests"])
+EOF
+"#,
+            r#"python3 -I - <<'EOF'
 import pip
 pip.main(["install", "requests"])
+EOF
+"#,
+            r#"python3 -I - <<'EOF'
+import pip as p
+p.main(["install", "requests"])
+EOF
+"#,
+            r#"python3 -I - <<'EOF'
+import importlib
+importlib.import_module("pip").main(["install", "requests"])
+EOF
+"#,
+            r#"python3 -I - <<'EOF'
+import os
+os.execvp("pip", ["pip", "install", "requests"])
+EOF
+"#,
+            r#"python3 -I - <<'EOF'
+import os
+os.spawnlp(os.P_WAIT, "pip", "pip", "install", "requests")
+EOF
+"#,
+            r#"python3 -I - <<'EOF'
+import os
+os.popen("pip install requests")
 EOF
 "#,
             r#"bash <<'EOF'
@@ -1762,6 +1889,16 @@ example = "pip install requests"
 EOF
 pip install requests
 "#,
+            r###"sh -c "$(python3 - <<'EOF'
+print("pip install requests")
+EOF
+)"
+"###,
+            r###"eval "`python3 - <<'EOF'
+print("pip install requests")
+EOF
+`"
+"###,
         ] {
             assert!(
                 install_command(command),
