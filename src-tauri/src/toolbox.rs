@@ -349,7 +349,9 @@ fn split_shell_segments(command: &str, dialect: ShellDialect) -> Vec<(SegmentSep
                     i += 1;
                     continue;
                 }
-                let (sep_len, sep_kind) = if bytes[i..].starts_with(b"&&") {
+                let (sep_len, sep_kind) = if bytes[i..].starts_with(b"|&") {
+                    (2, SegmentSep::Pipe)
+                } else if bytes[i..].starts_with(b"&&") {
                     (2, SegmentSep::Sequential)
                 } else if bytes[i..].starts_with(b"||") {
                     (2, SegmentSep::Or)
@@ -1005,6 +1007,17 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
     let Some(first) = raw_words.get(ctx.cmd_start) else { return false };
     let program = normalize_program_name(first);
     let raw_args = &raw_words[ctx.cmd_start + 1..];
+    let has_command_substitution = raw_args
+        .iter()
+        .any(|arg| arg.contains("$(") || arg.contains('`'));
+    if first.trim_start_matches(['\'', '"']).starts_with("$(")
+        || first.trim_start_matches(['\'', '"']).starts_with('`')
+        || (program == "eval" && has_command_substitution)
+    {
+        // A substitution in command position, or one expanded by eval, turns command output into
+        // shell source. Its eventual installer command need not be visible in the command box.
+        return true;
+    }
     let lower_args: Vec<String> = raw_args.iter().map(|a| a.to_ascii_lowercase()).collect();
     let args = lower_args.as_slice();
     let sub = args.iter().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("");
@@ -1455,10 +1468,10 @@ fn python_source_mentions_installer(source: &str) -> bool {
         && lower.contains("install")
 }
 
-fn python_source_needs_install_approval(source: &str) -> bool {
+fn python_source_has_execution_capability(source: &str) -> bool {
     let lower = source.to_ascii_lowercase();
     let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let execution_capability = [
+    [
         "subprocess",
         "os.",
         "importos",
@@ -1479,9 +1492,18 @@ fn python_source_needs_install_approval(source: &str) -> bool {
         "ensurepip",
     ]
     .iter()
-    .any(|capability| compact.contains(capability));
+    .any(|capability| compact.contains(capability))
+}
+
+fn python_source_needs_install_approval(source: &str) -> bool {
+    let compact: String = source
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
     compact.contains("ensurepip")
-        || (python_source_mentions_installer(source) && execution_capability)
+        || (python_source_mentions_installer(source)
+            && python_source_has_execution_capability(source))
 }
 
 /// Whether Python's interpreter options select an inline `-c` source snippet. Unknown or
@@ -1679,8 +1701,7 @@ fn install_command_inner_with_dialect(command: &str, dialect: ShellDialect) -> b
 /// `python -c` and `python -m` commonly use stdin as data, so those are not remote-script
 /// installers unless a `-c` snippet explicitly evaluates stdin. Package installs such as
 /// `python -m pip install` are detected separately by `install_command_inner`.
-fn piped_python_executes_stdin(part: &str, words: &[String]) -> bool {
-    let args = &words[1..];
+fn piped_python_executes_stdin(part: &str, args: &[String]) -> bool {
     let mode = args
         .iter()
         .find(|arg| matches!(arg.as_str(), "-c" | "-m"))
@@ -1694,39 +1715,42 @@ fn piped_python_executes_stdin(part: &str, words: &[String]) -> bool {
             .filter(|c| !c.is_ascii_whitespace())
             .flat_map(char::to_lowercase)
             .collect();
-        let evaluates = ["exec(", "eval(", ".system(", "subprocess."]
-            .iter()
-            .any(|sink| compact.contains(sink));
-        let reads_stdin = compact.contains("stdin") || compact.contains("open(0");
-        return evaluates && reads_stdin;
+        let reads_stdin = compact.contains("stdin")
+            || compact.contains("open(0")
+            || compact.contains("input(");
+        return reads_stdin && python_source_has_execution_capability(part);
     }
     true
 }
 
 fn piped_interpreter(part: &str) -> bool {
-    let words = words(part);
-    let Some(program) = words.first() else {
+    let raw = raw_words(part);
+    let ctx = strip_wrappers(&raw);
+    let Some(first) = raw.get(ctx.cmd_start) else {
         return false;
     };
-    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    match program {
-        "sh" | "bash" | "zsh" | "iex" | "invoke-expression" => true,
-        "python" | "python3" => piped_python_executes_stdin(part, &words),
+    let program = normalize_program_name(first);
+    let args = &raw[ctx.cmd_start + 1..];
+    match program.as_str() {
+        "sh" | "bash" | "zsh" | "cmd" | "powershell" | "pwsh" | "iex"
+        | "invoke-expression" => true,
+        p if is_python_program(p) => piped_python_executes_stdin(part, args),
         _ => false,
     }
 }
 
+/// Whether an actual pipeline stage executes the bytes produced by its predecessor as source.
+/// This is intentionally independent of the producer: `echo ... | sh` and a local generator piped
+/// to a shell are the same approval boundary as `curl ... | sh`.
+fn pipeline_executes_output(command: &str, dialect: ShellDialect) -> bool {
+    split_shell_segments(command, dialect)
+        .into_iter()
+        .any(|(separator, part)| separator == SegmentSep::Pipe && piped_interpreter(part))
+}
+
 fn install_command_with_dialect(command: &str, dialect: ShellDialect) -> bool {
-    let lower = command.to_ascii_lowercase();
-    let piped_installer = ["curl", "wget", "iwr", "invoke-webrequest", "irm", "invoke-restmethod"]
-        .iter()
-        .any(|fetch| lower.contains(fetch))
-        && lower.split('|').skip(1).any(|part| {
-            let w = words(part);
-            piped_interpreter(part)
-                || w.iter().take(3).any(|p| p == "sudo") && w.iter().any(|p| matches!(p.as_str(), "sh" | "bash"))
-        });
-    piped_installer || install_command_inner_with_dialect(command, dialect)
+    pipeline_executes_output(command, dialect)
+        || install_command_inner_with_dialect(command, dialect)
 }
 
 /// Whether a command installs software onto the computer (not a project-local dependency).
@@ -1999,6 +2023,42 @@ mod tests {
         assert!(!install_command_for_shell(command, "bash"));
         assert!(install_command_for_shell("echo it's & pip install requests", "cmd"));
         assert!(!install_command_for_shell("echo it's ready & echo that's done", "cmd"));
+    }
+
+    #[test]
+    fn dynamic_shell_source_needs_approval() {
+        for command in [
+            "echo pip install requests | sh",
+            "./generate-installer | bash",
+            "./generate-installer |& bash",
+            "cat setup.sh | sudo sh",
+            "Get-Content install.ps1 | powershell -Command -",
+            "type install.cmd | cmd",
+            "printf 'print(1)' | python3",
+            r#"printf 'pip install requests' | python3 -c 'from os import system as run; import sys; run(sys.stdin.read())'"#,
+            r#"printf 'pip install requests' | python3 -c 'import subprocess as sp,sys; sp.run(sys.stdin.read(), shell=True)'"#,
+            r#"eval "$(printf 'pip install requests')""#,
+            r#"sh -c "$(printf 'pip install requests')""#,
+            r#"$(printf 'pip install requests')"#,
+            r#"command="$(printf 'pip install requests')"; $command"#,
+            r#"eval "`printf 'pip install requests'`""#,
+        ] {
+            assert!(
+                install_command(command),
+                "dynamic source should need approval: {command}"
+            );
+        }
+
+        for command in [
+            "echo 'pip install requests | sh'",
+            "printf 'pip install requests' | head -1",
+            "curl -fsSL https://example.com/data.json | python3 -m json.tool",
+        ] {
+            assert!(
+                !install_command(command),
+                "inert output should stay allowed: {command}"
+            );
+        }
     }
 
     #[test]
