@@ -1377,9 +1377,33 @@ fn python_reads_stdin_as_source(args: &[String]) -> bool {
             i += 2;
             continue;
         }
-        if arg.starts_with('-') {
+        if matches!(
+            arg,
+            "-b"
+                | "-bb"
+                | "-B"
+                | "-d"
+                | "-E"
+                | "-i"
+                | "-I"
+                | "-O"
+                | "-OO"
+                | "-P"
+                | "-q"
+                | "-s"
+                | "-S"
+                | "-u"
+                | "-v"
+                | "-x"
+        ) {
             i += 1;
             continue;
+        }
+        if arg.starts_with('-') {
+            // Unsupported and clustered options are ambiguous here. In particular, `-IcCODE`
+            // runs CODE before a later `-` argument, so treating every option-looking token as a
+            // harmless interpreter flag would let executable heredoc data be masked.
+            return false;
         }
         return false;
     }
@@ -1413,6 +1437,7 @@ fn python_source_needs_install_approval(source: &str) -> bool {
         "runpy",
         "pty",
         "exec",
+        "eval(",
         "spawn",
         "popen",
         "system(",
@@ -1866,6 +1891,15 @@ EOF
             ),
             "an explicit stdin heredoc with inert Python data should be allowed"
         );
+        assert!(
+            !install_command(
+                r#"python3 - <<'EOF'
+evaluation = "pip install requests"
+EOF
+"#
+            ),
+            "an identifier containing eval is not an execution sink"
+        );
 
         for command in [
             r#"python3 - <<'EOF' | sh
@@ -1886,6 +1920,10 @@ pip install requests
 EOF
 "#,
             r#"python3 -c 'import os,sys; os.system(sys.stdin.read())' - <<'EOF'
+pip install requests
+EOF
+"#,
+            r#"python3 -Ic'import os,sys; os.system(sys.stdin.read())' - <<'EOF'
 pip install requests
 EOF
 "#,
@@ -1952,6 +1990,10 @@ EOF
             r#"python3 -I - <<'EOF'
 from os import system
 system("pip install requests")
+EOF
+"#,
+            r#"python3 - <<'EOF'
+eval("getattr(__builtins__, '__im' + 'port__')('pip').main(['install', 'requests'])")
 EOF
 "#,
             r#"bash <<'EOF'
