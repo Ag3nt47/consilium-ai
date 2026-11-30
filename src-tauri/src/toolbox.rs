@@ -290,6 +290,7 @@ enum SegmentSep {
     Sequential,
     Or,
     Pipe,
+    Background,
 }
 
 #[derive(Clone, Copy)]
@@ -337,8 +338,10 @@ fn split_shell_segments(command: &str) -> Vec<(SegmentSep, &str)> {
                     (2, SegmentSep::Sequential)
                 } else if bytes[i..].starts_with(b"||") {
                     (2, SegmentSep::Or)
-                } else if matches!(b, b';' | b'\n' | b'&') {
+                } else if matches!(b, b';' | b'\n') {
                     (1, SegmentSep::Sequential)
+                } else if b == b'&' {
+                    (1, SegmentSep::Background)
                 } else if b == b'|' {
                     (1, SegmentSep::Pipe)
                 } else {
@@ -375,7 +378,7 @@ fn is_env_assignment(word: &str) -> bool {
 
 /// Whether `raw` is a clean relative path inside the project (no root, home, env, drive, or `..`).
 fn is_project_relative_path(raw: &str) -> bool {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_matches(|c: char| matches!(c, '\'' | '"'));
     let Some(&first_byte) = trimmed.as_bytes().first() else {
         return false;
     };
@@ -475,10 +478,7 @@ fn is_package_manager_or_shell(program: &str) -> bool {
         )
 }
 
-fn is_unsafe_pip_env(word: &str) -> bool {
-    let Some((name, value)) = word.split_once('=') else {
-        return false;
-    };
+fn is_unsafe_pip_env_pair(name: &str, value: &str) -> bool {
     if value.trim().is_empty() {
         return false;
     }
@@ -488,6 +488,13 @@ fn is_unsafe_pip_env(word: &str) -> bool {
         "PIP_PYTHON" => !is_project_local_venv_bin(value),
         _ => false,
     }
+}
+
+fn is_unsafe_pip_env(word: &str) -> bool {
+    let Some((name, value)) = word.split_once('=') else {
+        return false;
+    };
+    is_unsafe_pip_env_pair(name, value)
 }
 
 fn wrapper_option_takes_value(wrapper: &str, raw_arg: &str) -> bool {
@@ -639,12 +646,35 @@ fn updates_shell_state(segment: &str, state: &mut ShellState) {
         return;
     }
     let Some(first) = raw_words.get(ctx.cmd_start) else {
+        if ctx.unsafe_pip_env {
+            state.unsafe_pip_env = true;
+        }
         return;
     };
+    if let Some(var) = strip_eq_prefix(first, "$env:") {
+        if let Some((name, val)) = var.split_once('=') {
+            if is_unsafe_pip_env_pair(name, val) {
+                state.unsafe_pip_env = true;
+            }
+        } else if raw_words.get(ctx.cmd_start + 1).is_some_and(|eq| eq == "=")
+            && raw_words
+                .get(ctx.cmd_start + 2)
+                .is_some_and(|val| is_unsafe_pip_env_pair(var, val))
+        {
+            state.unsafe_pip_env = true;
+        }
+        return;
+    }
     let tail = first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase();
-    if tail == "export" {
-        for arg in &raw_words[ctx.cmd_start + 1..] {
-            if is_unsafe_pip_env(arg) {
+    if matches!(tail.as_str(), "export" | "set") {
+        let rest = &raw_words[ctx.cmd_start + 1..];
+        for (idx, arg) in rest.iter().enumerate() {
+            if is_unsafe_pip_env(arg)
+                || (tail == "set"
+                    && rest
+                        .get(idx + 1)
+                        .is_some_and(|val| is_unsafe_pip_env_pair(arg, val)))
+            {
                 state.unsafe_pip_env = true;
             }
         }
@@ -685,6 +715,16 @@ fn updates_shell_state(segment: &str, state: &mut ShellState) {
             state.in_project_dir = false;
             state.venv_active = false;
         }
+        return;
+    }
+    if raw_words[ctx.cmd_start + 1..].iter().any(|w| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "cd" | "chdir" | "pushd" | "popd" | "set-location" | "push-location" | "pop-location"
+        )
+    }) {
+        state.in_project_dir = false;
+        state.venv_active = false;
         return;
     }
     let script = if matches!(first.to_ascii_lowercase().as_str(), "source" | ".") {
@@ -1016,6 +1056,12 @@ fn install_command_with_state(command: &str, mut state: ShellState) -> bool {
                 state.venv_active = false;
                 pipeline_entry = state;
             }
+            SegmentSep::Background => {
+                // On POSIX `&` runs the prior segment in a background subshell, while on cmd.exe `&`
+                // is sequential. Clearing `venv_active` and keeping `in_project_dir` fails closed for both.
+                state.venv_active = false;
+                pipeline_entry = state;
+            }
             SegmentSep::Start | SegmentSep::Sequential => {
                 pipeline_entry = state;
             }
@@ -1133,6 +1179,8 @@ mod tests {
             "pip install -I requests",
             "pip install -i https://pypi.org/simple requests",
             "pip install -t /usr/local/lib requests",
+            "pip install --target='/tmp' requests",
+            "pip install --python='/usr/bin/python3' requests",
             "python3 -X utf8 -m pip --cache-dir /tmp install requests",
             "python3 -W ignore -m pip install requests",
             "env -u VIRTUAL_ENV pip install requests",
@@ -1151,13 +1199,20 @@ mod tests {
             "sudo pip install -r requirements.txt",
             "PIP_PREFIX=/usr/local .venv/bin/pip install requests",
             "export PIP_PREFIX=/usr/local && .venv/bin/pip install requests",
+            "PIP_TARGET=/usr/local/lib .venv/bin/pip install requests",
             "PIP_PYTHON=/usr/bin/python3 .venv/bin/pip install requests",
+            "set PIP_PREFIX=/usr/local & .venv\\Scripts\\pip.exe install requests",
+            "$env:PIP_PREFIX='/usr/local'; .venv\\Scripts\\pip.exe install requests",
+            "$env:PIP_PREFIX = '/usr/local'; .venv\\Scripts\\pip.exe install requests",
+            "$env:PIP_TARGET='/tmp'; .venv\\Scripts\\pip.exe install requests",
             "cd /tmp && .venv/bin/pip install requests",
             "builtin cd /tmp && .venv/bin/pip install requests",
             "{ cd /tmp; }; .venv/bin/pip install requests",
             "if true; then cd /tmp; fi; .venv/bin/pip install requests",
+            "if cd /tmp; then true; fi; .venv/bin/pip install requests",
             "cd /tmp && bash -lc '.venv/bin/pip install requests'",
             "cd /tmp && true | .venv/bin/pip install requests",
+            "source .venv/bin/activate & pip install requests",
             "cd .. && .venv/bin/pip install requests",
             "cd && .venv/bin/pip install requests",
             "cd - && .venv/bin/pip install requests",
