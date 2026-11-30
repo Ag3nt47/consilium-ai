@@ -531,6 +531,7 @@ fn transact_with(
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn worker_main(data: &Path, nonce: &str) -> Result<(), String> {
     let (context, (request, installation)) =
         crate::unix_handoff::enter_with_claim(data, nonce, "update", |payload| {
