@@ -690,7 +690,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: Settings → Tools → Network displays lets you save TVs, monitors and tablets, check they're on the network, and see whether this computer is ready to use them as extra screens over Ethernet or Wi-Fi. Sunshine and the Virtual Display Driver are in the tool catalog.";
+const WHATS_NEW: &str = "What's new: click PC pressure in the sidebar for a detailed, live summary: CPU and memory in use, free memory, how Consilium is adapting, and each AI's share of this computer. The pressure meter and council member boxes now glow when you hover over them.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
