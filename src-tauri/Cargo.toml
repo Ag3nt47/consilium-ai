@@ -4,7 +4,7 @@ version = "0.3.59"
 description = "A council of minds: several AIs and a human in one conversation"
 license = "MIT"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.95"
 
 [lib]
 name = "consilium_lib"

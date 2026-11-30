@@ -87,7 +87,7 @@ fn an_exited_shell_with_a_descendant_holding_stdout_cannot_escape_the_deadline()
     let _ = std::fs::remove_file(marker);
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let system = sysinfo::System::new_all();
+        let system = sysinfo::System::new_all().expect("process inventory is required to verify owned descendant cleanup");
         let running = system.process(sysinfo::Pid::from_u32(pid)).is_some_and(|process|
             !matches!(process.status(), sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead));
         if !running { break; }
@@ -118,7 +118,7 @@ fn a_failed_shell_cleans_its_descendants_even_when_their_output_is_redirected() 
     let _ = std::fs::remove_file(marker);
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let system = sysinfo::System::new_all();
+        let system = sysinfo::System::new_all().expect("process inventory is required to verify owned descendant cleanup");
         let running = system.process(sysinfo::Pid::from_u32(pid)).is_some_and(|process|
             !matches!(process.status(), sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead));
         if !running { break; }

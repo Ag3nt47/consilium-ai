@@ -121,7 +121,7 @@ fn a_timed_out_ready_probe_does_not_leave_its_owned_descendant_running() {
     });
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let system = sysinfo::System::new_all();
+        let system = sysinfo::System::new_all().expect("process inventory is required to verify owned descendant cleanup");
         let running = system.process(sysinfo::Pid::from_u32(pid)).is_some_and(|process|
             !matches!(process.status(), sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead));
         if !running { break; }

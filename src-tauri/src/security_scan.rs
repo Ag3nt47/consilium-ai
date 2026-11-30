@@ -664,18 +664,22 @@ pub fn is_browser_running(browser: &str, active_processes: &[String]) -> bool {
     })
 }
 
-pub fn running_processes() -> Vec<String> {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-    let mut sys = System::new();
+pub fn running_processes() -> Result<Vec<String>, String> {
+    running_processes_with(sysinfo::System::new())
+}
+
+fn running_processes_with(system: Result<sysinfo::System, sysinfo::Error>) -> Result<Vec<String>, String> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
+    let mut sys = system.map_err(|e| format!("Couldn't inspect running browsers; extensions were left unchanged: {e}"))?;
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing(),
     );
-    sys.processes()
+    Ok(sys.processes()
         .values()
         .map(|p| p.name().to_string_lossy().into_owned())
-        .collect()
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -722,12 +726,20 @@ pub fn auto_remove_malicious_extensions_with_processes(
 }
 
 pub fn auto_remove_malicious_extensions(report_path: &Path) -> Result<RemovalOutcome, String> {
-    let procs = running_processes();
+    let procs = running_processes()?;
     auto_remove_malicious_extensions_with_processes(report_path, &procs)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_browser_inventory_is_an_error_instead_of_an_empty_process_list() {
+        let denied = sysinfo::Error::Io(std::io::ErrorKind::PermissionDenied.into());
+        let error = super::running_processes_with(Err(denied)).unwrap_err();
+        assert!(error.contains("Couldn't inspect running browsers"));
+        assert!(error.contains("extensions were left unchanged"));
+    }
+
     #[test]
     fn ordinary_memory_use_does_not_block_an_idle_scan() {
         let mut p = crate::pressure::sample();
