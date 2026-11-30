@@ -36,6 +36,7 @@ mod projects;
 pub mod watchdog;
 mod prompt;
 mod reaper;
+mod restart;
 mod repo;
 mod runcmd;
 mod redact;
@@ -44,6 +45,9 @@ mod setup;
 mod skills;
 mod stall;
 mod signal_chat;
+mod signal_watchdog;
+#[cfg(windows)]
+mod signal_watchdog_host;
 mod signal_setup;
 mod startup_check;
 mod safety;
@@ -54,6 +58,8 @@ mod tasks;
 mod runbooks;
 mod toolbox;
 mod update;
+mod watchdog_power;
+mod watchdog_sleep;
 mod usage;
 mod claude_resets;
 mod switched;
@@ -675,11 +681,7 @@ fn announce_update(engine: &Engine, data: &std::path::Path) {
     let mut note = format!("Consilium was updated from {before} to {now} and restarted. {WHATS_NEW}");
     if let Some(ledger) = safety::read_latest_ledger(data) {
         if !ledger.snapshots.is_empty() {
-            let total: usize = ledger.snapshots.iter().map(|s| s.tracked_files.len() + s.untracked_files.len()).sum();
-            note.push_str(&format!(
-                " Session safety: preserved {total} uncommitted file(s) across {} project(s) on branch consilium/session-safety.",
-                ledger.snapshots.len()
-            ));
+            note.push_str(&format!(" Session safety snapshot: {}", safety::describe(data, &ledger)));
         }
     }
     for id in ids {
@@ -732,6 +734,7 @@ fn update_now(app: AppHandle, state: State<AppState>) -> Result<(), String> {
 /// automatic install).
 fn install_staged(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), String> {
     let data = data_dir().ok_or("can't find Consilium's data folder")?;
+    let exit = restart::ExitClaim::take(&data)?;
     let staged = update::staged(&data).ok_or("no newer build is staged")?;
 
     // Save a snapshot of each project's uncommitted work before closing the app
@@ -744,15 +747,14 @@ fn install_staged(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), String> {
         staged.version
     );
     if !snapshots.is_empty() {
-        let total: usize = snapshots.iter().map(|s| s.tracked_files.len() + s.untracked_files.len()).sum();
-        note.push_str(&format!(
-            " A safety snapshot of {total} uncommitted file(s) across {} project(s) was saved to branch consilium/session-safety.",
-            snapshots.len()
-        ));
+        if let Some(ledger) = safety::read_latest_ledger(&data) {
+            note.push_str(&format!(" Safety snapshot: {}", safety::describe(&data, &ledger)));
+        }
     }
     // Start the installer first: if it can't run, nobody is told to stop for an update that won't come.
     let build = update::staged_build(&data);
     update::start_install(&data)?;
+    exit.commit();
     // The linked computers update too (queued durably, so it goes out after the restart at worst).
     if let Some(b) = &build {
         peer_sync::announce_update(b);
@@ -877,7 +879,7 @@ fn request_peer_update() -> Result<usize, String> {
 
 /// Restarts Consilium on this computer, targeted linked computers, or all computers.
 #[tauri::command]
-fn restart_app(targets: Vec<String>) -> Result<(), String> {
+async fn restart_app(targets: Vec<String>) -> Result<(), String> {
     let my_name = link_handle().map(|l| l.status().name).unwrap_or_default();
     let restart_all = targets.iter().any(|t| t == "all");
     let restart_self = restart_all || targets.iter().any(|t| t == "this" || (!my_name.is_empty() && t.eq_ignore_ascii_case(&my_name)));
@@ -892,7 +894,9 @@ fn restart_app(targets: Vec<String>) -> Result<(), String> {
     }
 
     if restart_self {
-        restart_this_computer();
+        tauri::async_runtime::spawn_blocking(restart_this_computer)
+            .await
+            .map_err(|e| e.to_string())??;
     }
     Ok(())
 }
@@ -1367,13 +1371,12 @@ async fn get_daily_wallpaper() -> Result<Option<wallpaper::DailyWallpaper>, Stri
     }
 }
 
-static RESTART_HOOK: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+type RestartHook = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+static RESTART_HOOK: std::sync::OnceLock<RestartHook> = std::sync::OnceLock::new();
 
 /// Restarts Consilium on this computer, saving window state and relaunching.
-pub fn restart_this_computer() {
-    if let Some(f) = RESTART_HOOK.get() {
-        f();
-    }
+pub fn restart_this_computer() -> Result<(), String> {
+    RESTART_HOOK.get().ok_or("Consilium is still starting")?()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1580,21 +1583,33 @@ pub fn run() {
         .setup(|app| {
             bluetooth::initialize(app.handle().clone());
             app.manage(QuickSummon(register_quick_summon(app.handle())));
-            let handle = app.handle().clone();
-            let _ = RESTART_HOOK.set(Box::new(move || {
-                use tauri_plugin_window_state::{AppHandleExt, StateFlags};
-                let _ = handle.save_window_state(StateFlags::all());
-                let h = handle.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    h.restart();
-                });
-            }));
-            signal_setup::autostart(bridge::config_path(None));
             let data = match data_override() {
                 Some(d) => d,
                 None => app.path().app_data_dir()?,
             };
+            #[cfg(windows)]
+            if signal_watchdog::configured(&data) {
+                let watchdog_data = data.clone();
+                std::thread::spawn(move || {
+                    let result = std::env::current_exe().map_err(|e| e.to_string())
+                        .and_then(|target| signal_watchdog_host::start(&watchdog_data, &target));
+                    if let Err(error) = result {
+                        eprintln!("Signal watchdog: {error}");
+                        signal_setup::autostart(bridge::config_path(None));
+                    }
+                });
+            } else {
+                signal_setup::autostart(bridge::config_path(None));
+            }
+            #[cfg(not(windows))]
+            signal_setup::autostart(bridge::config_path(None));
+            let handle = app.handle().clone();
+            let restart_data = data.clone();
+            let _ = RESTART_HOOK.set(Box::new(move || {
+                use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+                let _ = handle.save_window_state(StateFlags::all());
+                restart::request(&handle, &restart_data, false)
+            }));
             let ui = Arc::new(Window(app.handle().clone()));
             let spawn = Box::new(|task: engine::Task| {
                 tauri::async_runtime::spawn(task);
@@ -1639,11 +1654,15 @@ pub fn run() {
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
             let handler: link::Handler = Arc::new(move |p: &peer_protocol::PeerPacket| {
-                // Chat from another computer goes into its mirror conversation, then the window.
-                if let Some(e) = peer_sync::receive(p) {
-                    let _ = emitter.emit(EVENT, &e);
+                // The conversation journal is authoritative. Queue the visual notification
+                // without putting WebView dispatch on the serial peer delivery worker.
+                if let Some(event) = peer_sync::receive(p) {
+                    let window = emitter.clone();
+                    let _ = emitter.run_on_main_thread(move || {
+                        let _ = window.emit(EVENT, &event);
+                    });
                 }
-                emitter.emit("link-packet", p).map_err(|e| e.to_string())
+                Ok(())
             });
             match link::Link::open(&data.join("link"), link::PORT, handler) {
                 Ok(l) => {

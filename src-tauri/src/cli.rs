@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const COMMANDS: &[&str] =
-    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "--bluetooth-pairing-worker", "--bluetooth-sdp-worker"];
+    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker"];
 
 /// Whether the program was started as the terminal command rather than to open the window.
 pub fn wants_cli(args: &[String]) -> bool {
@@ -34,6 +34,9 @@ Usage:
   consilium status                   the council: who is in it, signed in, access
   consilium check                    one tiny test message to every AI (uses a little allowance)
   consilium install-cli              install this `consilium` command for your terminal
+  consilium watchdog-signal setup    set up the private Signal restart group (Windows)
+  consilium watchdog-signal commands post the Watchdog command list to Signal
+  consilium watchdog-signal relay    run configured local-network power controls for the group
   consilium                          (no command) open the app
 
 Options:
@@ -213,7 +216,7 @@ fn render(p: Paint, e: &Event) -> String {
             }
             for line in e.text.lines() {
                 let t = line.trim_start();
-                if t.len() >= 8 && t[..8].eq_ignore_ascii_case("REQUEST:") {
+                if crate::store::strip_prefix_ignore_ascii_case(t, "REQUEST:").is_some() {
                     out.push_str(&format!("  {}\n", p.c("1;31", line)));
                 } else {
                     out.push_str(&format!("  {line}\n"));
@@ -387,6 +390,12 @@ pub fn main(args: Vec<String>) -> i32 {
     if args.first().is_some_and(|a| a == "--watchdog" || a == "watchdog") {
         return crate::watchdog::main_watchdog(&args);
     }
+    if args.first().is_some_and(|a| a == "--signal-watchdog-worker") {
+        return crate::watchdog::run_signal_worker(&args[1..]);
+    }
+    if args.first().is_some_and(|a| a == crate::watchdog_sleep::WORKER_ARG) {
+        return if args.len() == 1 { crate::watchdog_sleep::run() } else { 2 };
+    }
     #[cfg(windows)]
     attach_console();
     let command = args.first().cloned().unwrap_or_default();
@@ -407,6 +416,26 @@ pub fn main(args: Vec<String>) -> i32 {
                 }
                 Err(e) => fail(&e),
             }
+        }
+        "watchdog-signal" => {
+            let result = match &args[1..] {
+                [mode] if mode == "relay" => crate::watchdog::run_power_relay().map(|()| ""),
+                [mode] if mode == "commands" => crate::watchdog::post_signal_commands()
+                    .map(|()| "Posted the command list to the Consilium Watchdog group."),
+                [mode] if mode == "sleep-local" => crate::watchdog_sleep::schedule()
+                    .map(|()| crate::watchdog_sleep::SCHEDULED),
+                options => crate::watchdog::setup_signal_worker(options)
+                    .map(|()| "Consilium Watchdog is set up. Send status from your primary Signal phone."),
+            };
+            return match result {
+                Ok(notice) => {
+                    if !notice.is_empty() {
+                        print(&format!("{notice}\n"));
+                    }
+                    0
+                }
+                Err(error) => fail(&error),
+            };
         }
         _ => {}
     }
