@@ -263,7 +263,7 @@ fn identity(cfg: &BridgeConfig) -> Option<String> {
     for aci in allowed {
         digest.update(aci.as_bytes());
     }
-    Some(format!("{:x}", digest.finalize()))
+    Some(crate::watchdog::hex_encode(&digest.finalize()))
 }
 
 fn configured_group<'a>(cfg: &BridgeConfig, id: &'a str) -> Option<&'a str> {
@@ -694,6 +694,16 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn identity_keeps_its_sha256_hex_encoding() {
+        let mut cfg = config();
+        // Independently checked from the account bytes followed by the UUID bytes.
+        let expected = "e8d4fbdb5b10ce83b384a6c552e657c6aeeea6f303c312206b042ed6b5ac3d6b";
+        assert_eq!(identity(&cfg).as_deref(), Some(expected));
+        cfg.allowed_acis.push(ACI.into());
+        assert_eq!(identity(&cfg).as_deref(), Some(expected));
     }
 
     fn receive(group: &str, sender: &str, aci: &str, device: u32, text: &str) -> Value {
