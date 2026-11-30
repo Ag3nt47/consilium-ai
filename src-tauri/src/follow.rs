@@ -217,7 +217,15 @@ pub struct Status {
     pub detail: Option<String>,
 }
 
-static STATUS: Mutex<Option<Status>> = Mutex::new(None);
+#[derive(Clone, PartialEq)]
+struct TrackedStatus {
+    status: Status,
+    target: Build,
+}
+
+static STATUS: Mutex<Option<TrackedStatus>> = Mutex::new(None);
+/// Serializes append/retirement ordering without holding the UI's status mutex during I/O.
+static LOG_APPEND: Mutex<()> = Mutex::new(());
 /// Builds other computers said they are installing (see `announced`), as (computer, build).
 static ANNOUNCED: Mutex<Vec<(String, Build)>> = Mutex::new(Vec::new());
 /// Wakes the check at once instead of at the next minute.
@@ -282,12 +290,177 @@ pub fn take_release_check() -> bool {
 static FAILED: Mutex<Option<(Build, u64)>> = Mutex::new(None);
 
 pub fn status() -> Status {
-    STATUS.lock().unwrap().clone().unwrap_or_else(|| Status { state: "idle".into(), ..Default::default() })
+    STATUS.lock().unwrap().as_ref().map(|s| s.status.clone()).unwrap_or_else(|| Status { state: "idle".into(), ..Default::default() })
 }
 
 fn set(state: &str, target: &Build, from: &str, detail: impl Into<String>) {
-    *STATUS.lock().unwrap() =
-        Some(Status { state: state.into(), target: Some(target.label()), from: Some(from.into()), detail: Some(detail.into()) });
+    *STATUS.lock().unwrap() = Some(TrackedStatus {
+        status: Status { state: state.into(), target: Some(target.label()), from: Some(from.into()), detail: Some(detail.into()) },
+        target: target.clone(),
+    });
+}
+
+/// Equal build numbers on separate branches do not prove that the target was installed.
+fn completion(this: &Build, target: &Build) -> Option<&'static str> {
+    let same_commit = this.version == target.version
+        && this.commit.len() >= 7
+        && target.commit.len() >= 7
+        && this.commit.chars().all(|c| c.is_ascii_hexdigit())
+        && target.commit.chars().all(|c| c.is_ascii_hexdigit())
+        && (this.commit.starts_with(&target.commit) || target.commit.starts_with(&this.commit));
+    if same_commit {
+        Some("completed")
+    } else if this.newer_than(target) {
+        Some("superseded")
+    } else {
+        None
+    }
+}
+
+/// Outer None ignores unrelated output. Inner None stops at a terminal or damaged attempt,
+/// so a damaged newer preparing record can never expose an older target as the current one.
+fn log_record(line: &str) -> Option<Option<Build>> {
+    let record = line.strip_prefix("== ")?;
+    let (at, record) = record.split_once(' ')?;
+    let (state, record) = record.split_once(' ').unwrap_or((record, ""));
+    if state == "completed" || state == "superseded" {
+        return Some(None);
+    }
+    if state != "preparing" {
+        return None;
+    }
+    Some((|| {
+        at.parse::<u64>().ok()?;
+        let (label, _) = record.split_once(" to match ")?;
+        let mut fields = label.split_whitespace();
+        let version = fields.next()?;
+        let number = fields.next()?.strip_prefix('#')?.parse().ok()?;
+        let commit = match fields.next() {
+            Some(c) => c.strip_prefix('(')?.strip_suffix(')')?,
+            None => "",
+        };
+        if fields.next().is_some()
+            || !version.starts_with(|c: char| c.is_ascii_digit())
+            || !version.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+            || !commit.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        Some(Build { version: version.into(), number, commit: commit.into() })
+    })())
+}
+
+#[cfg(test)]
+fn logged_target(text: &str) -> Option<Build> {
+    text.lines().rev().find_map(log_record).flatten()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LogStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn log_stamp(log: &Path) -> Option<LogStamp> {
+    let metadata = std::fs::metadata(log).ok()?;
+    Some(LogStamp { len: metadata.len(), modified: metadata.modified().ok() })
+}
+
+/// Search backwards through legacy Cargo output with a 64 KiB buffer and a bounded line.
+/// This runs on a blocking worker: the target need not be within the final buffer of the log.
+fn recover_log_target(log: &Path) -> Option<(LogStamp, Option<Build>)> {
+    use std::collections::VecDeque;
+    use std::io::{Read, Seek, SeekFrom};
+    const CHUNK: usize = 64 * 1024;
+    const MAX_RECORD: usize = 1024;
+
+    fn record(line: &mut VecDeque<u8>, too_long: bool) -> Option<Option<Build>> {
+        let text = String::from_utf8_lossy(line.make_contiguous());
+        log_record(text.trim_end_matches('\r')).map(|target| if too_long { None } else { target })
+    }
+
+    let mut file = std::fs::File::open(log).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() { return None }
+    let stamp = LogStamp { len: metadata.len(), modified: metadata.modified().ok() };
+    let mut position = stamp.len;
+    let mut chunk = vec![0; CHUNK];
+    let mut line = VecDeque::with_capacity(MAX_RECORD);
+    let mut too_long = false;
+    while position != 0 {
+        let count = position.min(CHUNK as u64) as usize;
+        position -= count as u64;
+        file.seek(SeekFrom::Start(position)).ok()?;
+        file.read_exact(&mut chunk[..count]).ok()?;
+        for byte in chunk[..count].iter().rev() {
+            if *byte == b'\n' {
+                if let Some(target) = record(&mut line, too_long) {
+                    return Some((stamp, target));
+                }
+                line.clear();
+                too_long = false;
+            } else {
+                if line.len() == MAX_RECORD {
+                    let _ = line.pop_back();
+                    too_long = true;
+                }
+                line.push_front(*byte);
+            }
+        }
+    }
+    Some((stamp, record(&mut line, too_long).flatten()))
+}
+
+struct Reconciliation {
+    status: Option<TrackedStatus>,
+    target: Build,
+    log: Option<LogStamp>,
+    append_terminal: bool,
+}
+
+fn retire_if_unchanged(log: &Path, this: &Build, status: &Mutex<Option<TrackedStatus>>, snapshot: Reconciliation) {
+    let Some(state) = completion(this, &snapshot.target) else { return };
+    let _append = LOG_APPEND.lock().unwrap();
+    // A newer preparation can have appended output while recovery scanned an old large log.
+    if log_stamp(log) != snapshot.log { return }
+    let mut current = status.lock().unwrap();
+    if *current != snapshot.status { return }
+    *current = None;
+    drop(current);
+    // New prepare() records use the same append lock and will follow this terminal record.
+    if snapshot.append_terminal {
+        append_unlocked(log, &format!("\n== {} {state} {}; running {}\n", crate::store::now_ms(), snapshot.target.label(), this.label()));
+    }
+}
+
+/// Retire obsolete status without deleting its diagnostic history or a newer active target.
+fn reconcile_status(data: &Path, this: &Build, status: &Mutex<Option<TrackedStatus>>) {
+    let current = status.lock().unwrap().clone();
+    let log = data.join("update").join("follow.log");
+    let (stamp, target, append_terminal) = match current.as_ref() {
+        Some(tracked) => {
+            if completion(this, &tracked.target).is_none() { return }
+            match recover_log_target(&log) {
+                // A new prepare() header may precede its first platform-specific status update.
+                Some((_, Some(target))) if target != tracked.target => return,
+                Some((stamp, target)) => (Some(stamp), tracked.target.clone(), target.is_some()),
+                None => {
+                    if log.try_exists().unwrap_or(true) { return }
+                    (None, tracked.target.clone(), true)
+                }
+            }
+        }
+        None => match recover_log_target(&log) {
+            Some((stamp, Some(target))) => (Some(stamp), target, true),
+            _ => return,
+        },
+    };
+    retire_if_unchanged(&log, this, status, Reconciliation { status: current, target, log: stamp, append_terminal });
+}
+
+async fn reconcile(data: &Path) {
+    let data = data.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || reconcile_status(&data, &Build::this(), &STATUS)).await;
 }
 
 /// The build to move to: the latest one a linked computer runs that anyone can rebuild, if it is
@@ -309,6 +482,7 @@ pub fn target(this: &Build, staged: Option<&Build>, peers: &[(String, Build)]) -
 pub fn start(engine: Arc<crate::engine::Engine>, data: PathBuf) {
     let e = engine.clone();
     engine.spawn_task(Box::pin(async move {
+        reconcile(&data).await;
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(CHECK_EVERY) => {}
@@ -333,13 +507,14 @@ pub fn should_notify_preparing(told: &mut Option<Build>, target: &Build) -> bool
 }
 
 async fn check(engine: &Arc<crate::engine::Engine>, data: &Path) {
+    let this = Build::this();
+    reconcile(data).await;
     let Some(link) = crate::link_handle() else { return };
     if !link.enabled() {
         return;
     }
     let mut peers: Vec<(String, Build)> =
         link.status().peers.into_iter().filter(|p| p.connected).filter_map(|p| Some((p.name, p.build?))).collect();
-    let this = Build::this();
     // Builds announced by computers that are installing them (and may be restarting right now).
     ANNOUNCED.lock().unwrap().retain(|(_, b)| b.newer_than(&this));
     peers.extend(ANNOUNCED.lock().unwrap().iter().cloned());
@@ -439,9 +614,189 @@ async fn prepare(data: &Path, build: &Build, from: &str) -> Result<bool, String>
 }
 
 fn append(log: &Path, text: &str) {
+    let _append = LOG_APPEND.lock().unwrap();
+    append_unlocked(log, text);
+}
+
+fn append_unlocked(log: &Path, text: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
         let _ = f.write_all(text.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    fn build(version: &str, number: u64, commit: &str) -> Build {
+        Build { version: version.into(), number, commit: commit.into() }
+    }
+
+    fn fixture() -> (PathBuf, PathBuf) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let data = std::env::temp_dir().join(format!("follow-completion-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(data.join("update")).unwrap();
+        let log = data.join("update/follow.log");
+        (data, log)
+    }
+
+    fn tracked(state: &str, target: Build) -> Mutex<Option<TrackedStatus>> {
+        Mutex::new(Some(TrackedStatus {
+            status: Status { state: state.into(), target: Some(target.label()), ..Default::default() },
+            target,
+        }))
+    }
+
+    #[test]
+    fn a_newer_running_version_retires_the_historical_log_once_without_erasing_it() {
+        let (data, log) = fixture();
+        let history = "== 100 preparing 0.3.59 #678 (abcdef012345) to match Mac\nWaiting for the published release\n";
+        std::fs::write(&log, history).unwrap();
+        let status = Mutex::new(None);
+        let this = build("0.3.60", 1, "123456789abc");
+        reconcile_status(&data, &this, &status);
+        let completed = std::fs::read_to_string(&log).unwrap();
+        assert!(completed.starts_with(history));
+        assert!(completed.contains("superseded 0.3.59 #678 (abcdef012345); running 0.3.60 #1"));
+        reconcile_status(&data, &this, &status);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), completed);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn matching_commits_clear_waiting_status_even_with_shallow_build_numbers() {
+        let (data, log) = fixture();
+        let status = tracked("waiting", build("0.3.60", 678, "abcdef012345"));
+        reconcile_status(&data, &build("0.3.60", 1, "abcdef0"), &status);
+        assert!(status.lock().unwrap().is_none());
+        assert!(std::fs::read_to_string(log).unwrap().contains("completed 0.3.60 #678"));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_later_build_of_the_same_version_supersedes_a_waiting_target() {
+        let (data, log) = fixture();
+        let status = tracked("preparing", build("0.3.60", 678, "abcdef012345"));
+        reconcile_status(&data, &build("0.3.60", 679, "123456789abc"), &status);
+        assert!(status.lock().unwrap().is_none());
+        assert!(std::fs::read_to_string(log).unwrap().contains("superseded 0.3.60 #678"));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_future_active_target_is_preserved_in_every_state_despite_an_older_log() {
+        let (data, log) = fixture();
+        let history = "== 100 preparing 0.3.59 #678 (abcdef012345) to match Mac\n";
+        std::fs::write(&log, history).unwrap();
+        for state in ["waiting", "preparing", "staged", "failed"] {
+            let status = tracked(state, build("0.3.61", 1, "123456789abc"));
+            reconcile_status(&data, &build("0.3.60", 999, "abcdef012345"), &status);
+            assert_eq!(status.lock().unwrap().as_ref().unwrap().status.state, state);
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), history);
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn equal_numbers_on_different_commits_and_unknown_builds_do_not_claim_completion() {
+        assert_eq!(completion(&build("0.3.60", 678, "1234567"), &build("0.3.60", 678, "abcdef0")), None);
+        assert_eq!(completion(&build("0.3.60", 0, ""), &build("0.3.60", 0, "")), None);
+        assert_eq!(completion(&build("0.3.60", 678, "abcdef0+dirty"), &build("0.3.60", 678, "abcdef0")), None);
+        assert_eq!(completion(&build("0.3.9", 999, "1234567"), &build("0.3.10", 1, "abcdef0")), None);
+    }
+
+    #[test]
+    fn only_the_newest_log_attempt_can_be_reconciled() {
+        let old = "== 100 preparing 0.3.59 #678 (abcdef012345) to match Mac\n";
+        assert!(logged_target(&format!("{old}== 200 superseded old; running new\n")).is_none());
+        let latest = format!("{old}== 200 completed old; running new\n== 300 preparing 0.3.61 #1 (1234567) to match PC\n");
+        assert_eq!(logged_target(&latest), Some(build("0.3.61", 1, "1234567")));
+        assert!(logged_target("== 100 preparing unknown to match Mac\n").is_none());
+    }
+
+    #[test]
+    fn legacy_build_output_larger_than_the_read_buffer_does_not_hide_its_target() {
+        let (data, log) = fixture();
+        let history = format!("== 100 preparing 0.3.59 #678 (abcdef012345) to match Mac\n{}", "Compiling a dependency\r\n".repeat(12_000));
+        assert!(history.len() > 4 * 64 * 1024);
+        std::fs::write(&log, &history).unwrap();
+        let status = Mutex::new(None);
+        reconcile_status(&data, &build("0.3.60", 1, "1234567"), &status);
+        let completed = std::fs::read_to_string(&log).unwrap();
+        assert!(completed.starts_with(&history));
+        assert!(completed.contains("superseded 0.3.59 #678"));
+        reconcile_status(&data, &build("0.3.60", 1, "1234567"), &status);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), completed);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_newer_attempt_beyond_the_tail_is_not_replaced_by_an_older_completed_target() {
+        let (data, log) = fixture();
+        let history = format!("== 100 preparing 0.3.59 #678 (abcdef012345) to match Mac\n== 200 preparing 0.3.61 #1 (1234567) to match PC\n{}", "compiler output\n".repeat(12_000));
+        std::fs::write(&log, &history).unwrap();
+        reconcile_status(&data, &build("0.3.60", 999, "abcdef0"), &Mutex::new(None));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), history);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn unrelated_malformed_lines_are_skipped_but_a_damaged_newer_attempt_is_a_boundary() {
+        let old = "== 100 preparing 0.3.59 #678 (abcdef012345) to match Mac\n";
+        let unrelated = "== noise\n== not-a-time unknown output\n";
+        assert_eq!(logged_target(&format!("{old}{unrelated}")), Some(build("0.3.59", 678, "abcdef012345")));
+        assert!(logged_target(&format!("{old}== broken preparing unknown\n{unrelated}")).is_none());
+        assert!(logged_target(&format!("{old}== 200 preparing\n{unrelated}")).is_none());
+
+        let (data, log) = fixture();
+        let huge_output = format!("{old}{}\n", "compiler output".repeat(20_000));
+        std::fs::write(&log, huge_output).unwrap();
+        assert_eq!(recover_log_target(&log).unwrap().1, Some(build("0.3.59", 678, "abcdef012345")));
+        let oversized_attempt = format!("{old}== 200 preparing 0.3.61 #1 (1234567) to match {}\n", "x".repeat(100_000));
+        std::fs::write(&log, oversized_attempt).unwrap();
+        assert!(recover_log_target(&log).unwrap().1.is_none());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_record_split_across_reverse_read_chunks_is_recovered() {
+        let (data, log) = fixture();
+        let header = "== 100 preparing 0.3.59 #678 (abcdef012345) to match Mac\n";
+        let mut history = format!("{}\n{header}", "x".repeat(64 * 1024 - 8));
+        history.push_str(&"\n".repeat(3 * 64 * 1024 - history.len()));
+        std::fs::write(&log, history).unwrap();
+        assert_eq!(recover_log_target(&log).unwrap().1, Some(build("0.3.59", 678, "abcdef012345")));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_concurrent_future_status_or_log_record_survives_recovery_of_an_old_target() {
+        let (data, log) = fixture();
+        let old = build("0.3.59", 678, "abcdef012345");
+        let future = build("0.3.61", 1, "1234567");
+        let history = "== 100 preparing 0.3.59 #678 (abcdef012345) to match Mac\n";
+        std::fs::write(&log, history).unwrap();
+        let status = tracked("waiting", old.clone());
+        let snapshot = Reconciliation { status: status.lock().unwrap().clone(), target: old.clone(), log: log_stamp(&log), append_terminal: true };
+        *status.lock().unwrap() = tracked("preparing", future.clone()).into_inner().unwrap();
+        retire_if_unchanged(&log, &build("0.3.60", 999, "abcdef0"), &status, snapshot);
+        assert_eq!(status.lock().unwrap().as_ref().unwrap().target, future);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), history);
+
+        let status = Mutex::new(None);
+        let snapshot = Reconciliation { status: None, target: old.clone(), log: log_stamp(&log), append_terminal: true };
+        append(&log, "== 200 preparing 0.3.61 #1 (1234567) to match PC\n");
+        let latest = std::fs::read_to_string(&log).unwrap();
+        retire_if_unchanged(&log, &build("0.3.60", 999, "abcdef0"), &status, snapshot);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), latest);
+        assert_eq!(recover_log_target(&log).unwrap().1, Some(future));
+        // The log can already contain a future header before that platform updates STATUS.
+        let stale_status = tracked("waiting", old);
+        reconcile_status(&data, &build("0.3.60", 999, "abcdef0"), &stale_status);
+        assert!(stale_status.lock().unwrap().is_some());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), latest);
+        std::fs::remove_dir_all(data).unwrap();
     }
 }
 
