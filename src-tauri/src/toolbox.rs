@@ -727,11 +727,18 @@ fn updates_shell_state(segment: &str, state: &mut ShellState) {
         }
         return;
     }
-    if raw_words[ctx.cmd_start + 1..].iter().any(|w| {
+    let contains_dir_change = |word: &str| {
         matches!(
-            w.to_ascii_lowercase().as_str(),
+            word.to_ascii_lowercase().as_str(),
             "cd" | "chdir" | "pushd" | "popd" | "set-location" | "sl" | "push-location" | "pop-location"
         )
+    };
+    if raw_words[ctx.cmd_start + 1..].iter().any(|w| {
+        contains_dir_change(w)
+            || (tail == "eval"
+                && split_shell_segments(w)
+                    .into_iter()
+                    .any(|(_, sub)| words(sub).iter().any(|sw| contains_dir_change(sw))))
     }) {
         state.in_project_dir = false;
         state.venv_active = false;
@@ -1025,6 +1032,15 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
         }
         "rea" => sub == "setup",
         "install-module" | "install-package" => true,
+        "eval" => {
+            let inner_state = ShellState {
+                in_project_dir: state.in_project_dir && ctx.in_project_dir,
+                venv_active: false,
+                privileged,
+                unsafe_pip_env: state.unsafe_pip_env || ctx.unsafe_pip_env,
+            };
+            install_command_with_state(&raw_args.join(" "), inner_state)
+        }
         "powershell" | "pwsh" | "sh" | "bash" | "zsh" | "cmd" => {
             let inner_state = ShellState {
                 in_project_dir: state.in_project_dir && ctx.in_project_dir,
@@ -1109,6 +1125,9 @@ fn install_command_with_state(command: &str, mut state: ShellState) -> bool {
             SegmentSep::Start | SegmentSep::Sequential => {
                 pipeline_entry = state;
             }
+        }
+        if seg.to_ascii_uppercase().contains("PIP_") {
+            state.unsafe_pip_env = true;
         }
         if install_segment(seg, state) {
             return true;
@@ -1253,6 +1272,9 @@ mod tests {
             "$env:PIP_PREFIX='C:\\x'; .venv\\Scripts\\pip.exe install requests",
             "$env:PIP_PREFIX = '/usr/local'; .venv\\Scripts\\pip.exe install requests",
             "$env:PIP_TARGET='/tmp'; .venv\\Scripts\\pip.exe install requests",
+            "Set-Item env:PIP_TARGET C:\\x; .venv\\Scripts\\pip.exe install requests",
+            "[Environment]::SetEnvironmentVariable('PIP_TARGET', 'C:\\x'); .venv\\Scripts\\pip.exe install requests",
+            "${env:PIP_TARGET}='/tmp'; .venv\\Scripts\\pip.exe install requests",
             "cd /tmp && .venv/bin/pip install requests",
             "builtin cd /tmp && .venv/bin/pip install requests",
             "{ cd /tmp; }; .venv/bin/pip install requests",
@@ -1260,7 +1282,10 @@ mod tests {
             "if cd /tmp; then .venv/bin/pip install requests; fi",
             "! cd /tmp; .venv/bin/pip install requests",
             "eval cd /tmp; .venv/bin/pip install requests",
+            "eval 'cd /tmp'; .venv/bin/pip install requests",
+            "eval 'cd /tmp && .venv/bin/pip install requests'",
             "if sl /tmp; then .venv/bin/pip install requests; fi",
+            "if sl C:\\; then true; fi; .venv\\Scripts\\pip.exe install requests",
             "cd /tmp && bash -lc '.venv/bin/pip install requests'",
             "cd /tmp && bash -cl '.venv/bin/pip install requests'",
             "cd /tmp && bash -ce '.venv/bin/pip install requests'",
