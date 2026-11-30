@@ -3,7 +3,7 @@ import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
-import { forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -1148,39 +1148,121 @@ function useSidebarFit(ref: { current: HTMLElement | null }) {
   }, [ref]);
 }
 
-function ResourcePressureGauge({ pressure }: { pressure: SystemPressure | null }) {
+function gib(mb: number): string {
+  return `${(mb / 1024).toFixed(1)} GiB`;
+}
+
+const ADAPTIVE_MODE_HELP: Record<SystemPressure["adaptive_mode"], string> = {
+  eco: "Eco: effects paused, polling slowed and fewer AIs run at once, to keep this PC responsive.",
+  balanced: "Balanced: normal effects and polling, with a moderate limit on AIs running at once.",
+  full: "Full: every effect on and the most AIs at once, because this PC has room to spare.",
+};
+
+/** PC pressure in the sidebar. Click it (or press Enter) for the detailed summary. */
+function ResourcePressureGauge({ pressure, names }: { pressure: SystemPressure | null; names: Record<string, string> }) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open]);
   if (!pressure) return null;
   const pct = Math.min(100, Math.max(0, pressure.percent));
   const color = pressureColor(pct);
+  const total = pressure.total_memory_mb;
+  const available = pressure.available_memory_mb ?? total * (1 - pressure.memory_percent / 100);
+  const used = Math.max(0, total - available);
+  const shares = Object.entries(pressure.agents ?? {}).sort((a, b) => b[1] - a[1]);
+  const shareSum = shares.reduce((sum, [, v]) => sum + v, 0);
+  const meter = (label: string, value: number, detail: string) => {
+    const v = Math.min(100, Math.max(0, value));
+    return (
+      <div className="pc-detail-meter">
+        <div className="pc-detail-meter-head">
+          <span>{label}</span>
+          <span style={{ color: pressureColor(v) }}>{Math.round(v)}%</span>
+        </div>
+        <div className="pc-pressure-track">
+          <div className="pc-pressure-bar" style={{ width: `${v}%`, backgroundColor: pressureColor(v) }} />
+        </div>
+        <div className="muted small">{detail}</div>
+      </div>
+    );
+  };
   return (
-    <div
-      className="pc-pressure"
-      title={`Host System Pressure: ${pct}%\nCPU: ${pressure.cpu_percent}% (${pressure.cores} cores)\nMemory: ${pressure.memory_percent}% of ${Math.max(1, Math.round(pressure.total_memory_mb / 1024))} GiB\nAdaptive mode: ${pressure.adaptive_mode}\nConcurrent AI limit: ${pressure.recommended_parallel_agents}\nStatus: ${pressure.label}`}
-    >
-      <div className="pc-pressure-header">
-        <span className="pc-pressure-title">PC Pressure</span>
-        <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
-      </div>
-      <div className="pc-pressure-track">
-        <div
-          className="pc-pressure-bar"
-          style={{
-            width: `${pct}%`,
-            backgroundColor: color,
-            boxShadow: `0 0 8px ${color}`,
-          }}
-        />
-      </div>
-      <div className="pc-pressure-sub muted small">
-        <span>CPU {pressure.cpu_percent}%</span>
-        <span>RAM {pressure.memory_percent}%</span>
-        <span className="pc-pressure-status" style={{ color }}>{pressure.label}</span>
-      </div>
-      <div className="pc-pressure-sub muted small" title="Consilium adjusts visual effects, polling and simultaneous AI processes for this PC">
-        <span>Auto {pressure.adaptive_mode}</span>
-        <span>max {pressure.recommended_parallel_agents} AI{pressure.recommended_parallel_agents === 1 ? "" : "s"}</span>
-      </div>
-    </div>
+    <>
+      <button
+        type="button"
+        className="pc-pressure"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => setOpen(true)}
+        title="Show the detailed PC pressure summary"
+      >
+        <div className="pc-pressure-header">
+          <span className="pc-pressure-title">PC Pressure</span>
+          <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
+        </div>
+        <div className="pc-pressure-track">
+          <div
+            className="pc-pressure-bar"
+            style={{
+              width: `${pct}%`,
+              backgroundColor: color,
+              boxShadow: `0 0 8px ${color}`,
+            }}
+          />
+        </div>
+        <div className="pc-pressure-sub muted small">
+          <span>CPU {pressure.cpu_percent}%</span>
+          <span>RAM {pressure.memory_percent}%</span>
+          <span className="pc-pressure-status" style={{ color }}>{pressure.label}</span>
+        </div>
+        <div className="pc-pressure-sub muted small">
+          <span>Auto {pressure.adaptive_mode}</span>
+          <span>max {pressure.recommended_parallel_agents} AI{pressure.recommended_parallel_agents === 1 ? "" : "s"}</span>
+        </div>
+      </button>
+      {open && createPortal(
+        <div className="modal-backdrop" onClick={() => setOpen(false)}>
+          <div className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby="pc-detail-title"
+            onClick={(e) => e.stopPropagation()}>
+            <h2 id="pc-detail-title">
+              PC pressure <span style={{ color }}>{pct}%</span>{" "}
+              <span className="pc-detail-label" style={{ color }}>{pressure.label}</span>
+            </h2>
+            <p className="muted small">Live: updates while this window is open. The overall figure combines CPU and memory load.</p>
+            {meter("CPU", pressure.cpu_percent, `${pressure.cores} logical core${pressure.cores === 1 ? "" : "s"}`)}
+            {meter("Memory", pressure.memory_percent, `${gib(used)} used of ${gib(total)} · ${gib(available)} free`)}
+            <div className="section-label">How Consilium is adapting</div>
+            <dl className="pc-detail-grid">
+              <dt>Hardware profile</dt><dd>{pressure.hardware_profile}</dd>
+              <dt>Adaptive mode</dt><dd>{ADAPTIVE_MODE_HELP[pressure.adaptive_mode] ?? pressure.adaptive_mode}</dd>
+              <dt>AIs at once</dt><dd>at most {pressure.recommended_parallel_agents}</dd>
+            </dl>
+            <div className="section-label">Share of this PC by AI</div>
+            {shares.length ? (
+              <dl className="pc-detail-grid">
+                {shares.map(([id, v]) => (
+                  <Fragment key={id}>
+                    <dt>{names[id] ?? id}</dt>
+                    <dd style={{ color: pressureColor(v) }}>{v}%</dd>
+                  </Fragment>
+                ))}
+                <dt>All AIs together</dt><dd>{Math.round(shareSum)}%</dd>
+              </dl>
+            ) : (
+              <p className="muted small">No AI process is running right now.</p>
+            )}
+            <div className="confirm-actions">
+              <button className="btn" onClick={() => setOpen(false)} autoFocus>Close</button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </>
   );
 }
 
@@ -3329,7 +3411,7 @@ export default function App() {
           </div>
         </div>
         <div className="sidebar-foot">
-        <ResourcePressureGauge pressure={pressure} />
+        <ResourcePressureGauge pressure={pressure} names={agentNames} />
         {prefs.backdrop.enabled && (
           <button type="button" className="btn ghost small-btn" title="Cycle the performance backdrop (Ctrl+Shift+M)"
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>

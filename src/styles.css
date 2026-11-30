@@ -2005,6 +2005,12 @@ button.attachment {
 
 /* ---------- PC Resource Pressure Meter (0-100%, Green to Red) ---------- */
 .pc-pressure {
+  display: block;
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
   margin: 10px 0 6px 0;
   padding: 8px 10px;
   border-radius: 8px;
@@ -2058,6 +2064,16 @@ button.attachment {
 .pc-pressure-status {
   font-weight: 500;
 }
+
+/* Detailed PC pressure summary, opened by clicking the sidebar meter. */
+.pc-detail h2 { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.pc-detail-label { font-size: 13px; font-weight: 500; }
+.pc-detail-meter { display: flex; flex-direction: column; gap: 4px; }
+.pc-detail-meter-head { display: flex; justify-content: space-between; font-weight: 600; }
+.pc-detail-meter .pc-pressure-track { height: 6px; margin-bottom: 0; }
+.pc-detail-grid { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; }
+.pc-detail-grid dt { color: var(--muted); }
+.pc-detail-grid dd { margin: 0; text-transform: none; }
 
 /* Per-AI share of the PC, next to each AI's name (green to red). */
 .agent-load {
@@ -4082,11 +4098,11 @@ button.attachment {
 /* Hover glow: the box, council member or button under the pointer gets a glowing outline in the theme's accent
    colour. A box that contains a hovered button or chip stays quiet, so only the item under the
    pointer glows. Disabled buttons don't glow. */
-:is(.btn, .chip, .pv-tab, .task-pill, .conv, .msg, .note, .thinking, .request, .agent, textarea, select,
+:is(.btn, .chip, .pv-tab, .task-pill, .conv, .msg, .note, .thinking, .request, .agent, .pc-pressure, textarea, select,
     input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])) {
   transition: box-shadow 0.15s ease, border-color 0.15s ease, background 0.15s, transform 0.05s;
 }
-:is(.btn, .chip, .pv-tab, .task-pill, .conv, textarea, select,
+:is(.btn, .chip, .pv-tab, .task-pill, .conv, .pc-pressure, textarea, select,
     input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])):hover:not(:disabled),
 :is(.msg, .note, .thinking, .request, .agent):hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) {
   border-color: var(--accent);
@@ -4094,7 +4110,7 @@ button.attachment {
     0 0 14px color-mix(in srgb, var(--accent) 55%, transparent);
 }
 @media (prefers-reduced-motion: reduce) {
-  :is(.btn, .chip, .pv-tab, .task-pill, .conv, .msg, .note, .thinking, .request, .agent, textarea, select, input) {
+  :is(.btn, .chip, .pv-tab, .task-pill, .conv, .msg, .note, .thinking, .request, .agent, .pc-pressure, textarea, select, input) {
     transition: none;
   }
 }

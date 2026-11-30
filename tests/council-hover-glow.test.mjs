@@ -9,6 +9,17 @@ test("council member boxes get the shared hover glow, but not while a control in
 });
 
 test("council member boxes animate the glow like other boxes and respect reduced motion", () => {
-  assert.match(css, /\.thinking, \.request, \.agent, textarea, select,\s+input:not/);
+  assert.match(css, /\.thinking, \.request, \.agent, \.pc-pressure, textarea, select,\s+input:not/);
   assert.match(css, /prefers-reduced-motion: reduce\) \{\s+:is\([^)]*\.agent[^)]*\) \{\s+transition: none;/);
+});
+test("the PC pressure meter glows on hover like the council boxes", () => {
+  assert.match(css, /\.conv, \.pc-pressure, textarea, select,\s+input:not[^{]*:hover:not\(:disabled\)/);
+});
+
+const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+test("the PC pressure meter opens a detailed summary dialog", () => {
+  assert.match(app, /className="pc-pressure"\s+aria-haspopup="dialog"/);
+  assert.match(app, /className="modal pc-detail" role="dialog"/);
+  assert.match(app, /Share of this PC by AI/);
 });
