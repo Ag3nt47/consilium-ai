@@ -250,7 +250,14 @@ fn copy_executable(source: &Path, destination: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .permissions();
     std::fs::set_permissions(destination, permissions).map_err(|e| e.to_string())?;
-    std::fs::File::open(destination)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // FlushFileBuffers requires a handle opened for writing on Windows. The Linux updater never
+    // runs there, but its transaction tests do so that rollback behavior stays portable.
+    #[cfg(windows)]
+    options.write(true);
+    options
+        .open(destination)
         .and_then(|file| file.sync_all())
         .map_err(|e| format!("sync prepared Linux executable: {e}"))
 }
