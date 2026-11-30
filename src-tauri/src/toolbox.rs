@@ -1051,7 +1051,11 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
             match program.as_str() {
                 "powershell" | "pwsh" => {
                     for (i, a) in args.iter().enumerate() {
-                        if !a.starts_with('-') && !a.starts_with('/') {
+                        let is_flag = a.starts_with('-') || (a.starts_with('/') && !a[1..].contains('/'));
+                        if !is_flag {
+                            if install_command_with_state(&raw_args[i..].join(" "), inner_state) {
+                                return true;
+                            }
                             continue;
                         }
                         let (flag, inline_val) =
@@ -1085,10 +1089,7 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
                             }
                         }
                     }
-                    args.iter()
-                        .enumerate()
-                        .filter(|(_, a)| !a.starts_with('-') && !a.starts_with('/'))
-                        .any(|(i, _)| install_command_with_state(&raw_args[i..].join(" "), inner_state))
+                    false
                 }
                 "cmd" => args
                     .iter()
@@ -1125,7 +1126,81 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
     }
 }
 
-fn install_command_with_state(command: &str, mut state: ShellState) -> bool {
+#[derive(Clone, Copy)]
+enum ContinuationKind {
+    Backslash,
+    Backtick,
+    Caret,
+}
+
+fn strip_continuations(command: &str, kind: ContinuationKind) -> String {
+    let escape_char = match kind {
+        ContinuationKind::Backslash => b'\\',
+        ContinuationKind::Backtick => b'`',
+        ContinuationKind::Caret => b'^',
+    };
+    let bytes = command.as_bytes();
+    let mut out = String::with_capacity(command.len());
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+            }
+            Some(b'"') => {
+                if b == escape_char {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                        i += 3;
+                        continue;
+                    }
+                    if bytes.get(i + 1).is_some_and(|&c| c == b'"' || c == escape_char) {
+                        out.push(escape_char as char);
+                        out.push(bytes[i + 1] as char);
+                        i += 2;
+                        continue;
+                    }
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+            }
+            _ => {
+                if matches!(b, b'\'' | b'"') {
+                    quote = Some(b);
+                } else if b == escape_char {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                        i += 3;
+                        continue;
+                    }
+                    if bytes.get(i + 1) == Some(&escape_char) {
+                        out.push(escape_char as char);
+                        out.push(escape_char as char);
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch_len = command[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&command[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+fn install_command_segments(command: &str, mut state: ShellState) -> bool {
     let mut pipeline_entry = state;
     for (sep, seg) in split_shell_segments(command) {
         match sep {
@@ -1162,6 +1237,25 @@ fn install_command_with_state(command: &str, mut state: ShellState) -> bool {
         updates_shell_state(seg, &mut state);
     }
     false
+}
+
+fn install_command_with_state(command: &str, state: ShellState) -> bool {
+    if install_command_segments(command, state) {
+        return true;
+    }
+    if !command.contains('\n') {
+        return false;
+    }
+    [
+        ("\\\n", "\\\r\n", ContinuationKind::Backslash),
+        ("`\n", "`\r\n", ContinuationKind::Backtick),
+        ("^\n", "^\r\n", ContinuationKind::Caret),
+    ]
+    .into_iter()
+    .any(|(lf, crlf, kind)| {
+        (command.contains(lf) || command.contains(crlf))
+            && install_command_segments(&strip_continuations(command, kind), state)
+    })
 }
 
 fn install_command_inner(command: &str) -> bool {
@@ -1321,10 +1415,22 @@ mod tests {
             "pwsh -ec cABpAHAA",
             "powershell -e cABpAHAA",
             "cd C:\\; .venv\\Scripts\\pip.exe install requests",
+            "cd /tmp\\; .venv/bin/pip install requests",
+            "cd C:\\\n.venv\\Scripts\\pip.exe install requests",
+            ".venv/bin/pip install \\\n  --target /tmp requests",
+            ".venv\\Scripts\\pip.exe install `\n  --target C:\\x requests",
+            ".venv\\Scripts\\pip.exe install ^\r\n  --target C:\\x requests",
+            "echo C:\\\n.venv\\Scripts\\pip.exe install `\n  --target C:\\x requests",
             "powershell 'cd C:\\; .venv\\Scripts\\pip.exe install requests'",
             "powershell -NoProfile 'cd C:\\; .venv\\Scripts\\pip.exe install requests'",
             "powershell -ExecutionPolicy Bypass 'pip install requests'",
+            "powershell -exec Bypass 'pip install requests'",
+            "powershell -Execution Bypass 'pip install requests'",
+            "pwsh -wi Hidden 'pip install requests'",
             "powershell -PSConsoleFile foo.psc1 'pip install requests'",
+            "pwsh -ConfigurationFile x.pssc 'pip install requests'",
+            "powershell 'pip install requests' -File x",
+            "pwsh /usr/bin/pip3 install requests",
             "pwsh -wd /tmp -Command '.venv/bin/pip install requests'",
             "cmd /k \"cd \\ & .venv\\Scripts\\pip.exe install requests\"",
             "cmd /r \"cd \\ & .venv\\Scripts\\pip.exe install requests\"",
@@ -1412,9 +1518,12 @@ mod tests {
             "echo $PIP_TARGET",
             "pwsh -NoProfile -Command 'Write-Host ok'",
             "pwsh -NoProfile 'Write-Host ok'",
+            "powershell -NoProfile -ExecutionPolicy Bypass 'Write-Output ok'",
+            "powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1",
             "pwsh -File script.ps1",
             "cmd /c \"echo ok\"",
             "bash -lc 'echo ok'",
+            ".venv/bin/pip install \\\n  pytest",
         ] {
             assert!(!install_command(command), "ordinary work should be allowed: {command}");
         }
