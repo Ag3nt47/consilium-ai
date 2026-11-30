@@ -1279,6 +1279,16 @@ fn quoted_python_source_heredoc(line: &str) -> Option<(String, bool, bool)> {
                 }
                 if bytes[i..].starts_with(b"<<") && !bytes[i..].starts_with(b"<<<") {
                     let operator = i;
+                    let stdin_heredoc = match bytes.get(operator.wrapping_sub(1)) {
+                        Some(previous) if previous.is_ascii_digit() => {
+                            *previous == b'0'
+                                && bytes.get(operator.wrapping_sub(2)).is_none_or(|before| {
+                                    before.is_ascii_whitespace()
+                                        || matches!(before, b';' | b'&' | b'|' | b'(' | b')')
+                                })
+                        }
+                        _ => true,
+                    };
                     let mut j = i + 2;
                     let strip_tabs = bytes.get(j) == Some(&b'-');
                     if strip_tabs {
@@ -1338,7 +1348,7 @@ fn quoted_python_source_heredoc(line: &str) -> Option<(String, bool, bool)> {
                     return Some((
                         line[delimiter_start..j].to_string(),
                         strip_tabs,
-                        safe_suffix && direct_python_source,
+                        stdin_heredoc && safe_suffix && direct_python_source,
                     ));
                 }
                 i += 1;
@@ -1416,35 +1426,69 @@ fn python_source_needs_install_approval(source: &str) -> bool {
         || (python_source_mentions_installer(source) && execution_capability)
 }
 
+fn shell_prefix_has_balanced_quotes(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut quote = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match quote {
+            Some(q) => {
+                if q != b'\'' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    quote = None;
+                }
+            }
+            None if bytes[i] == b'\\' && i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            None if matches!(bytes[i], b'\'' | b'"' | b'`') => quote = Some(bytes[i]),
+            None => {}
+        }
+        i += 1;
+    }
+    quote.is_none()
+}
+
 /// Masks inert source bodies from quoted `python ... -` heredocs while preserving line breaks and
 /// every command after the closing delimiter. Returns `true` separately if Python source itself
 /// performs an install.
 fn mask_safe_python_heredoc_data(command: &str) -> (String, bool) {
-    let shell_substitution_heredoc = command.lines().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.contains("python")
-            && lower.contains("<<")
-            && (line.contains("$(") || line.contains('`'))
-    });
-    if shell_substitution_heredoc && python_source_mentions_installer(command) {
+    let mentions_installer = python_source_mentions_installer(command);
+    let heredoc_operators = command
+        .as_bytes()
+        .windows(2)
+        .filter(|pair| *pair == b"<<")
+        .count();
+    let complex_shell_context =
+        heredoc_operators > 1 || command.contains("$(") || command.contains('`');
+    if complex_shell_context && mentions_installer {
         return (command.to_string(), true);
     }
     let lines: Vec<&str> = command.split_inclusive('\n').collect();
     let mut out = String::with_capacity(command.len());
     let mut i = 0;
+    let mut consumed = 0;
     let mut python_install = false;
     while i < lines.len() {
         let line = lines[i];
         let command_line = line.trim_end_matches(['\r', '\n']);
-        let Some((delimiter, strip_tabs, safe_to_mask)) =
+        let prefix_has_balanced_quotes = shell_prefix_has_balanced_quotes(&command[..consumed]);
+        let Some((delimiter, strip_tabs, mut safe_to_mask)) =
             quoted_python_source_heredoc(command_line)
         else {
             out.push_str(line);
+            consumed += line.len();
             i += 1;
             continue;
         };
+        safe_to_mask &= prefix_has_balanced_quotes;
 
         out.push_str(line);
+        consumed += line.len();
         i += 1;
         let body_start = i;
         while i < lines.len() {
@@ -1457,6 +1501,7 @@ fn mask_safe_python_heredoc_data(command: &str) -> (String, bool) {
             if candidate == delimiter {
                 break;
             }
+            consumed += lines[i].len();
             i += 1;
         }
         let source = lines[body_start..i].concat();
@@ -1483,6 +1528,7 @@ fn mask_safe_python_heredoc_data(command: &str) -> (String, bool) {
             }
         }
         if i < lines.len() {
+            consumed += lines[i].len();
             i += 1;
         }
     }
@@ -1811,6 +1857,15 @@ cp lib.rs.d1463f7 lib.rs && rustc -O --edition 2021 -o probe main.rs
             !install_command(local_probe),
             "probe source strings are inert data"
         );
+        assert!(
+            !install_command(
+                r#"python3 -I - 0<<'EOF'
+example = "pip install requests"
+EOF
+"#
+            ),
+            "an explicit stdin heredoc with inert Python data should be allowed"
+        );
 
         for command in [
             r#"python3 - <<'EOF' | sh
@@ -1827,6 +1882,25 @@ pip install requests
 EOF
 "#,
             r#"python3 -m run_lines - <<'EOF'
+pip install requests
+EOF
+"#,
+            r#"python3 -c 'import os,sys; os.system(sys.stdin.read())' - <<'EOF'
+pip install requests
+EOF
+"#,
+            r#"printf '%s\n' 'import os; os.system(open(3).read())' | python3 - 3<<'EOF'
+pip install requests
+EOF
+"#,
+            r#"echo "
+python3 - <<'EOF'
+"; pip install requests
+EOF
+"#,
+            r#"cat <<'X'
+python3 - <<'EOF'
+X
 pip install requests
 EOF
 "#,
@@ -1873,6 +1947,11 @@ EOF
             r#"python3 -I - <<'EOF'
 import os
 os.popen("pip install requests")
+EOF
+"#,
+            r#"python3 -I - <<'EOF'
+from os import system
+system("pip install requests")
 EOF
 "#,
             r#"bash <<'EOF'
