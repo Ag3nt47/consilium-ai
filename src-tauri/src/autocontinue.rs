@@ -159,8 +159,9 @@ pub fn waiting_boxes(events: &[Event], from: usize, now: u64, max_age: u64) -> V
 }
 
 /// Whether an AI's command box is running, or about to, and will report back by itself.
-pub fn pending_boxes(events: &[Event], now: u64) -> bool {
-    !waiting_boxes(events, 0, now, PENDING_MS).is_empty()
+/// `stale(id, index)`: started earlier and not running now; its receipt means it never runs again.
+pub fn pending_boxes(events: &[Event], now: u64, stale: impl Fn(&str, usize) -> bool) -> bool {
+    waiting_boxes(events, 0, now, PENDING_MS).iter().any(|(id, i)| !stale(id, *i))
 }
 
 /// The old signature, kept for the tests; the engine calls `decide_with`.
@@ -311,15 +312,15 @@ mod tests {
         let events = vec![ev(1, 10, "human", "message", "go", vec![]), boxed(2, 20)];
         let b = board(Status::Doing, 15);
         let now = 20 + 1000;
-        assert!(pending_boxes(&events, now));
+        assert!(pending_boxes(&events, now, |_, _| false));
         assert_eq!(decide_with(&events, &b, true, true), Decision::Recheck, "an auto-run chat waits for the box, and looks again");
         assert!(matches!(decide_with(&events, &b, false, true), Decision::Continue(_)), "a normal chat isn't held back");
         let mut done = events.clone();
         done.push(ran(3, 30, "e2"));
-        assert!(!pending_boxes(&done, now), "a box with a result is finished");
-        assert!(!pending_boxes(&events, 20 + PENDING_MS), "a box that never reported stops holding rounds back");
+        assert!(!pending_boxes(&done, now, |_, _| false), "a box with a result is finished");
+        assert!(!pending_boxes(&events, 20 + PENDING_MS, |_, _| false), "a box that never reported stops holding rounds back");
         let notes = vec![ev(1, 10, "claude", "message", "plan\n```text\nnot a command\n```", vec![])];
-        assert!(!pending_boxes(&notes, 20), "a text block isn't a command");
+        assert!(!pending_boxes(&notes, 20, |_, _| false), "a text block isn't a command");
     }
 
     #[test]

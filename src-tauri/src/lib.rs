@@ -451,7 +451,7 @@ fn new_conversation(state: State<AppState>) -> Result<ConversationMeta, String> 
 
 #[tauri::command]
 fn load_conversation(state: State<AppState>, id: String) -> Result<Vec<Event>, String> {
-    state.engine.store.load(&id)
+    load_reconciled_conversation(&state.engine, &id)
 }
 
 #[tauri::command]
@@ -1101,6 +1101,13 @@ async fn run_command(state: State<'_, AppState>, id: String, event_id: String, i
     run_block(state.engine.clone(), &id, &event_id, index).await
 }
 
+/// Which command boxes are running on this computer now (`{event_id}#{index}`), whether a Run
+/// click or auto-run started them.
+#[tauri::command]
+fn running_commands() -> Vec<String> {
+    runcmd::running_keys()
+}
+
 /// "Always run" (Settings): once the human turned it on, command boxes in a reply from a
 /// Full-capacity AI run without a Run click, one after another, each reporting back as Run does.
 /// Boxes that need admin rights, install software or that Consilium refuses still wait for the
@@ -1168,12 +1175,26 @@ fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
     if crate::peer_sync::is_mirror(&conversation) {
         return;
     }
-    let Ok(events) = engine.store.load(&conversation) else { return };
-    let picks: Vec<(String, usize)> =
-        crate::autocontinue::waiting_boxes(&events, 0, crate::store::now_ms(), crate::autocontinue::CATCH_UP_MS)
-            .into_iter()
-            .filter(|(id, _)| events.iter().any(|e| &e.id == id && engine.config.is_member(&e.sender)))
-            .collect();
+    reconcile_unknown_outcomes(&engine, &conversation);
+    let started = engine.data.join("run-started");
+    let Ok(events) = engine.store.load(&conversation) else {
+        return;
+    };
+    let picks: Vec<(String, usize)> = crate::autocontinue::waiting_boxes(
+        &events,
+        0,
+        crate::store::now_ms(),
+        crate::autocontinue::CATCH_UP_MS,
+    )
+    .into_iter()
+    .filter(|(id, _)| {
+        events
+            .iter()
+            .any(|e| &e.id == id && engine.config.is_member(&e.sender))
+    })
+    // A receipt means it started before: it never runs again, even if its note wasn't saved.
+    .filter(|(id, i)| !runcmd::was_started(&started, &conversation, id, *i))
+    .collect();
     if picks.is_empty() {
         return;
     }
@@ -1199,6 +1220,27 @@ fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
     });
 }
 
+mod command_outcomes;
+
+fn load_reconciled_conversation(engine: &Engine, conversation: &str) -> Result<Vec<Event>, String> {
+    if crate::peer_sync::is_mirror(conversation) {
+        return engine.store.load(conversation);
+    }
+    command_outcomes::load_reconciled(
+        &engine.store,
+        &engine.data.join("run-started"),
+        conversation,
+        runcmd::is_running,
+        |text| engine.note(conversation, text).map(|_| ()),
+    )
+}
+
+fn reconcile_unknown_outcomes(engine: &Engine, conversation: &str) {
+    if let Err(err) = load_reconciled_conversation(engine, conversation) {
+        eprintln!("consilium: couldn't reconcile {conversation}: {err}");
+    }
+}
+
 async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize) -> Result<Event, String> {
     let (id, event_id) = (id.to_string(), event_id.to_string());
     let events = engine.store.load(&id)?;
@@ -1217,10 +1259,16 @@ async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize) 
     runcmd::check(&block)?;
     // Durable receipt before anything starts: a crash mid-run can't lead to a second run.
     runcmd::mark_started(&engine.data.join("run-started"), &id, &event_id, index)?;
-    let outcome = runcmd::run(&block, &cwd, &scratch).await?;
-    drop(guard);
-    let text = runcmd::report(&prompt::label(&event.sender), &event_id, index, &outcome);
-    engine.send_with(&id, &text, Vec::new(), vec![event.sender.clone()], 1)
+    command_outcomes::run_and_record(
+        guard,
+        || runcmd::run(&block, &cwd, &scratch),
+        |outcome| {
+            let text = runcmd::report(&prompt::label(&event.sender), &event_id, index, &outcome);
+            engine.send_with(&id, &text, Vec::new(), vec![event.sender.clone()], 1)
+        },
+        || reconcile_unknown_outcomes(&engine, &id),
+    )
+    .await
 }
 
 /// Clones a public GitHub repo into a private folder (running none of its code) and inspects it.
@@ -1728,6 +1776,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            running_commands,
             tasks_get,
             tasks_apply,
             tasks_stage_plan,
