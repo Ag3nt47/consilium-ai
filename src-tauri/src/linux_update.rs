@@ -4,6 +4,7 @@
 //! authority, so Consilium never copies an old binary behind dpkg or RPM's back.
 
 use crate::build_id::Build;
+use crate::profile_instance::{Acquisition, ProfileInstance};
 #[cfg(target_os = "linux")]
 use crate::startup_receipt;
 use crate::startup_receipt::LaunchOutcome;
@@ -55,7 +56,11 @@ fn digest(path: &Path) -> Result<String, String> {
         }
         hash.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn log(data: &Path, message: &str) {
@@ -72,7 +77,10 @@ fn log(data: &Path, message: &str) {
         file.sync_data()
     })();
     if let Err(error) = result {
-        eprintln!("Consilium Linux update: {message} (log unavailable: {error})");
+        let _ = writeln!(
+            std::io::stderr(),
+            "Consilium Linux update: {message} (log unavailable: {error})"
+        );
     }
 }
 
@@ -163,6 +171,113 @@ fn validate(data: &Path, value: &serde_json::Value) -> Result<Request, String> {
     Ok(request)
 }
 
+#[derive(Debug)]
+struct InstallationClaim {
+    target: PathBuf,
+    mode: Mode,
+    file: std::fs::File,
+    creator_pid: u32,
+}
+
+impl Drop for InstallationClaim {
+    fn drop(&mut self) {
+        // A concurrent fork may briefly inherit this descriptor. End this transaction's lease
+        // explicitly rather than keeping it until every inherited descriptor has closed.
+        if self.creator_pid == std::process::id() {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
+fn claim_installation(
+    request: &Request,
+    package_locks: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<InstallationClaim, String> {
+    if std::fs::canonicalize(&request.target).ok().as_ref() != Some(&request.target) {
+        return Err("the Linux installation target is no longer canonical".into());
+    }
+    let path = if request.mode.package() {
+        // System-package directories need root permission. Coordinate this user's profiles in
+        // their cache; dpkg/RPM's native lock remains the cross-user mutation authority.
+        let dir = package_locks()?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("prepare Linux package update locks: {e}"))?;
+        // as_encoded_bytes preserves the raw Unix path bytes, including non-UTF-8 names.
+        let key: String = Sha256::digest(request.target.as_os_str().as_encoded_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        dir.join(format!("{key}.lock"))
+    } else {
+        let mut name = request
+            .target
+            .file_name()
+            .ok_or("the Linux executable has no file name")?
+            .to_os_string();
+        name.push(".update.lock");
+        request.target.with_file_name(name)
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("open Linux installed-target update lock: {e}"))?;
+    file.try_lock()
+        .map_err(|e| format!("another profile is updating this Linux installation: {e}"))?;
+    Ok(InstallationClaim {
+        target: request.target.clone(),
+        mode: request.mode,
+        file,
+        creator_pid: std::process::id(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn package_lock_root() -> Result<PathBuf, String> {
+    dirs::cache_dir()
+        .map(|dir| dir.join(crate::IDENTIFIER).join("installation-locks"))
+        .ok_or_else(|| "couldn't locate this user's Linux package update locks".into())
+}
+
+fn prepare_installation(
+    data: &Path,
+    payload: &serde_json::Value,
+    package_locks: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<(Request, InstallationClaim), String> {
+    let request: Request = serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    let installation = claim_installation(&request, package_locks)?;
+    let request = validate(data, payload)?;
+    Ok((request, installation))
+}
+
+fn verify_claim(request: &Request, installation: &InstallationClaim) -> Result<(), String> {
+    if installation.target == request.target && installation.mode == request.mode {
+        Ok(())
+    } else {
+        Err("the Linux transaction does not own this installation's update lock".into())
+    }
+}
+
+fn claim_profile(data: &Path) -> Result<ProfileInstance, String> {
+    match ProfileInstance::acquire(data).map_err(|e| e.to_string())? {
+        Acquisition::Acquired(guard) => Ok(guard),
+        Acquisition::Busy { .. } => {
+            Err("another GUI owns the Linux profile; recovery evidence retained".into())
+        }
+    }
+}
+
+fn verify_previous(request: &Request) -> Result<(), String> {
+    if std::fs::canonicalize(&request.target).ok().as_ref() != Some(&request.target)
+        || digest(&request.target)? != request.previous_digest
+    {
+        return Err("the previous Linux executable is missing or changed".into());
+    }
+    Ok(())
+}
+
 trait Launcher {
     fn launch(&mut self, data: &Path, target: &Path, mode: Mode, build: &Build) -> LaunchOutcome;
 }
@@ -239,19 +354,25 @@ impl PackageInstaller for SystemPackageInstaller {
 }
 
 fn copy_executable(source: &Path, destination: &Path) -> Result<(), String> {
-    std::fs::copy(source, destination).map_err(|e| {
+    let mut input = std::fs::File::open(source).map_err(|e| e.to_string())?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|e| format!("create prepared Linux executable: {e}"))?;
+    std::io::copy(&mut input, &mut output).map_err(|e| {
         format!(
             "copy {} to {}: {e}",
             source.display(),
             destination.display()
         )
     })?;
-    let permissions = std::fs::metadata(source)
-        .map_err(|e| e.to_string())?
-        .permissions();
-    std::fs::set_permissions(destination, permissions).map_err(|e| e.to_string())?;
-    std::fs::File::open(destination)
-        .and_then(|file| file.sync_all())
+    let permissions = input.metadata().map_err(|e| e.to_string())?.permissions();
+    output
+        .set_permissions(permissions)
+        .map_err(|e| e.to_string())?;
+    output
+        .sync_all()
         .map_err(|e| format!("sync prepared Linux executable: {e}"))
 }
 
@@ -275,12 +396,17 @@ fn launch_previous(
     launcher: &mut impl Launcher,
     reason: &str,
 ) -> Result<(), String> {
+    let guard = claim_profile(data).map_err(|error| format!("{reason}; {error}"))?;
+    verify_previous(request).map_err(|error| {
+        format!("{reason}; {error}; no old-build launch attempted; recovery evidence retained")
+    })?;
+    drop(guard);
     match launcher.launch(data, &request.target, request.mode, &request.previous) {
         LaunchOutcome::Ready => Err(format!(
-            "{reason}; previous Linux build restored and its frontend confirmed"
+            "{reason}; previous Linux build frontend confirmed"
         )),
         LaunchOutcome::Failed(error) | LaunchOutcome::Unknown(error) => Err(format!(
-            "{reason}; previous Linux build was restored but did not confirm startup: {error}"
+            "{reason}; previous Linux build did not confirm startup; recovery evidence retained: {error}"
         )),
     }
 }
@@ -289,26 +415,61 @@ fn transact_portable(
     data: &Path,
     request: &Request,
     launcher: &mut impl Launcher,
+    installation: &InstallationClaim,
 ) -> Result<(), String> {
-    if request.backup.exists() || request.failed.exists() {
-        return Err("Linux recovery paths already exist; no executable was changed".into());
-    }
-    let incoming = sibling(&request.target, "incoming", &request.id)?;
-    if incoming.exists() {
-        return Err("Linux incoming path already exists; no executable was changed".into());
-    }
-    copy_executable(&request.staged, &incoming)?;
-    if digest(&incoming)? != request.staged_digest {
-        let _ = std::fs::remove_file(&incoming);
-        return Err("copied Linux executable failed its digest check".into());
-    }
-    std::fs::rename(&request.target, &request.backup)
-        .map_err(|e| format!("preserve previous Linux executable: {e}"))?;
-    if let Err(error) = std::fs::rename(&incoming, &request.target) {
-        let restored = std::fs::rename(&request.backup, &request.target);
-        return Err(format!(
-            "publish Linux executable: {error}; restored previous executable: {restored:?}"
-        ));
+    transact_portable_with(
+        data,
+        request,
+        launcher,
+        installation,
+        copy_executable,
+        |from, to| std::fs::rename(from, to),
+    )
+}
+
+fn transact_portable_with(
+    data: &Path,
+    request: &Request,
+    launcher: &mut impl Launcher,
+    installation: &InstallationClaim,
+    mut copy: impl FnMut(&Path, &Path) -> Result<(), String>,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    verify_claim(request, installation)?;
+    let guard = claim_profile(data)?;
+    verify_previous(request)?;
+    let prepared = (|| -> Result<(), String> {
+        if request.backup.exists() || request.failed.exists() {
+            return Err("Linux recovery paths already exist; no executable was changed".into());
+        }
+        let incoming = sibling(&request.target, "incoming", &request.id)?;
+        if incoming.exists() {
+            return Err("Linux incoming path already exists; no executable was changed".into());
+        }
+        copy(&request.staged, &incoming)?;
+        if digest(&incoming)? != request.staged_digest {
+            return Err(
+                "copied Linux executable failed its digest check; incoming file retained".into(),
+            );
+        }
+        // The parent may have taken time to exit after readiness. Do not back up or replace
+        // bytes changed by an external installer while the helper was waiting or copying.
+        verify_previous(request)?;
+        rename(&request.target, &request.backup)
+            .map_err(|e| format!("preserve previous Linux executable: {e}"))?;
+        if let Err(error) = rename(&incoming, &request.target) {
+            let restored = rename(&request.backup, &request.target);
+            return Err(format!(
+                "publish Linux executable: {error}; restored previous executable: {restored:?}"
+            ));
+        }
+        Ok(())
+    })();
+    drop(guard);
+    if let Err(error) = prepared {
+        // This also verifies the restored/unchanged bytes and claims the profile before an
+        // old-build launch. A failed compensation or unknown owner preserves every copy.
+        return launch_previous(data, request, launcher, &error);
     }
     log(
         data,
@@ -320,10 +481,19 @@ fn transact_portable(
             "new Linux frontend ownership is unknown; installed copy and backup retained: {error}"
         )),
         LaunchOutcome::Failed(error) => {
-            std::fs::rename(&request.target, &request.failed)
+            let guard = claim_profile(data)?;
+            if digest(&request.target)? != request.staged_digest
+                || digest(&request.backup)? != request.previous_digest
+            {
+                return Err(format!(
+                    "{error}; Linux rollback files changed; every copy retained"
+                ));
+            }
+            rename(&request.target, &request.failed)
                 .map_err(|e| format!("preserve failed Linux executable: {e}"))?;
-            std::fs::rename(&request.backup, &request.target)
+            rename(&request.backup, &request.target)
                 .map_err(|e| format!("restore previous Linux executable: {e}"))?;
+            drop(guard);
             log(
                 data,
                 &format!("Linux update {} rolled back after {error}", request.id),
@@ -338,8 +508,30 @@ fn transact_package(
     request: &Request,
     launcher: &mut impl Launcher,
     installer: &mut impl PackageInstaller,
+    installation: &InstallationClaim,
 ) -> Result<(), String> {
+    verify_claim(request, installation)?;
+    let guard = claim_profile(data)?;
+    verify_previous(request)?;
+    let staged = digest(&request.staged).and_then(|actual| {
+        (actual == request.staged_digest)
+            .then_some(())
+            .ok_or_else(|| "the staged Linux package changed".to_string())
+    });
+    if let Err(error) = staged {
+        drop(guard);
+        return launch_previous(data, request, launcher, &error);
+    }
     if let Err(error) = installer.install(request.mode, &request.staged) {
+        // A nonzero package-manager result can follow a successful payload replacement and a
+        // failed post-install script. Never launch those new bytes with the old build's nonce.
+        let unchanged = verify_previous(request);
+        drop(guard);
+        if let Err(changed) = unchanged {
+            return Err(format!(
+                "{error}; package manager did not report success; {changed}; verified package retained for package-manager recovery"
+            ));
+        }
         return launch_previous(
             data,
             request,
@@ -347,6 +539,7 @@ fn transact_package(
             &format!("{error}; package manager did not report success"),
         );
     }
+    drop(guard);
     match launcher.launch(data, &request.target, request.mode, &request.expected) {
         LaunchOutcome::Ready => finish_ready(data, request),
         LaunchOutcome::Failed(error) | LaunchOutcome::Unknown(error) => Err(format!(
@@ -357,9 +550,9 @@ fn transact_package(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn worker_main(data: &Path, nonce: &str) -> Result<(), String> {
-    let (context, request) =
+    let (context, (request, installation)) =
         crate::unix_handoff::enter_with_claim(data, nonce, "update", |payload| {
-            validate(data, payload)
+            prepare_installation(data, payload, package_lock_root)
         })?;
     let mut launcher = SystemLauncher;
     let result = if request.mode.package() {
@@ -368,9 +561,10 @@ pub(crate) fn worker_main(data: &Path, nonce: &str) -> Result<(), String> {
             &request,
             &mut launcher,
             &mut SystemPackageInstaller,
+            &installation,
         )
     } else {
-        transact_portable(&context.data, &request, &mut launcher)
+        transact_portable(&context.data, &request, &mut launcher, &installation)
     };
     if let Err(error) = &result {
         log(
@@ -445,11 +639,295 @@ mod tests {
         (scratch, request)
     }
 
+    fn installation(data: &Scratch, request: &Request) -> InstallationClaim {
+        claim_installation(request, || Ok(data.0.join("package-locks"))).unwrap()
+    }
+
+    fn profile_request(base: &Request, data: &Path, id: &str) -> Request {
+        let mut request = base.clone();
+        request.id = id.into();
+        request.reserved = data.join("update").join(format!("install-{id}"));
+        std::fs::create_dir_all(&request.reserved).unwrap();
+        request.staged = request.reserved.join("consilium");
+        std::fs::write(&request.staged, b"new").unwrap();
+        request.backup = sibling(&request.target, "backup", id).unwrap();
+        request.failed = sibling(&request.target, "failed", id).unwrap();
+        request
+    }
+
+    #[test]
+    fn different_profiles_contend_on_the_same_installation_until_explicit_release() {
+        for mode in [Mode::Portable, Mode::AppImage, Mode::Deb, Mode::Rpm] {
+            let (data, mut base) = fixture();
+            base.mode = mode;
+            let first_data = data.0.join("profile-one");
+            let second_data = data.0.join("profile-two");
+            let first = profile_request(&base, &first_data, "11111111111111111111111111111111");
+            let second = profile_request(&base, &second_data, "22222222222222222222222222222222");
+            let locks = data.0.join("package-locks");
+            let (_, owner) =
+                prepare_installation(&first_data, &serde_json::to_value(&first).unwrap(), || {
+                    Ok(locks.clone())
+                })
+                .unwrap();
+            let error = prepare_installation(
+                &second_data,
+                &serde_json::to_value(&second).unwrap(),
+                || Ok(locks.clone()),
+            )
+            .unwrap_err();
+            assert!(error.contains("another profile"), "{mode:?}: {error}");
+            assert_eq!(std::fs::read(&base.target).unwrap(), b"old");
+            assert!(!first.backup.exists() && !second.backup.exists());
+
+            let inherited_descriptor = owner.file.try_clone().unwrap();
+            drop(owner);
+            let (_, next) = prepare_installation(
+                &second_data,
+                &serde_json::to_value(&second).unwrap(),
+                || Ok(locks.clone()),
+            )
+            .unwrap();
+            assert!(claim_installation(&second, || Ok(locks.clone())).is_err());
+            drop(inherited_descriptor);
+            assert!(claim_installation(&second, || Ok(locks.clone())).is_err());
+            drop(next);
+        }
+    }
+
+    #[test]
+    fn different_installations_do_not_share_a_package_cache_lease() {
+        let (data, mut first) = fixture();
+        first.mode = Mode::Deb;
+        let mut second = first.clone();
+        second.target = data.0.join("other-consilium");
+        std::fs::write(&second.target, b"old").unwrap();
+        let _first = installation(&data, &first);
+        let _second = installation(&data, &second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_noncreator_drop_does_not_unlock_an_inherited_linux_installation_claim() {
+        for mode in [Mode::Portable, Mode::Deb] {
+            let (data, mut request) = fixture();
+            request.mode = mode;
+            let mut held = installation(&data, &request);
+            assert_eq!(held.creator_pid, std::process::id());
+            let inherited = held.file.try_clone().unwrap();
+            // No actual fork here: this guard also owns a PathBuf, which must not be freed
+            // in a multithreaded fork child. The File-only staging guard tests a real fork.
+            held.creator_pid = std::process::id().wrapping_add(1);
+            drop(held);
+            assert!(claim_installation(&request, || Ok(data.0.join("package-locks"))).is_err());
+            drop(inherited);
+            let next = installation(&data, &request);
+            drop(next);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_installation_never_acknowledges_ready_to_a_live_parent() {
+        let (data, base) = fixture();
+        let first_data = data.0.join("profile-one");
+        let second_data = data.0.join("profile-two");
+        let first = profile_request(&base, &first_data, "11111111111111111111111111111111");
+        let second = profile_request(&base, &second_data, "22222222222222222222222222222222");
+        let locks = data.0.join("package-locks");
+        let (_, _owner) =
+            prepare_installation(&first_data, &serde_json::to_value(first).unwrap(), || {
+                Ok(locks.clone())
+            })
+            .unwrap();
+        let parent = crate::unix_handoff::capture(std::process::id())
+            .unwrap()
+            .unwrap();
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let attempt = second_data
+            .join("watchdog")
+            .join(format!("handoff-{nonce}"));
+        std::fs::create_dir_all(&attempt).unwrap();
+        std::fs::write(
+            attempt.join("request.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "nonce": nonce,
+                "kind": "update",
+                "data": second_data,
+                "parent": parent,
+                "payload": second,
+                "stalled": false,
+                "created_ms": crate::store::now_ms(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let result =
+            crate::unix_handoff::enter_with_claim(&second_data, &nonce, "update", |payload| {
+                prepare_installation(&second_data, payload, || Ok(locks.clone()))
+            });
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("a busy installed target acknowledged a live parent"),
+        };
+        assert!(error.contains("another profile"), "{error}");
+        assert!(!attempt.join("ready.json").exists());
+        assert!(!attempt.join("armed.json").exists());
+        assert_eq!(
+            crate::unix_handoff::capture(parent.pid).unwrap(),
+            Some(parent)
+        );
+        assert_eq!(std::fs::read(&base.target).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_partial_copy_failure_reopens_the_known_previous_build() {
+        let (data, request) = fixture();
+        let installation = installation(&data, &request);
+        let mut launcher = Script([LaunchOutcome::Ready].into());
+        let error = transact_portable_with(
+            &data.0,
+            &request,
+            &mut launcher,
+            &installation,
+            |_, incoming| {
+                std::fs::write(incoming, b"partial").unwrap();
+                Err("injected disk full while copying".into())
+            },
+            |_, _| panic!("copy failure must not rename an executable"),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("disk full") && error.contains("frontend confirmed"),
+            "{error}"
+        );
+        assert!(launcher.0.is_empty(), "previous build was not launched");
+        assert_eq!(std::fs::read(&request.target).unwrap(), b"old");
+        assert!(!request.backup.exists());
+        assert!(request.reserved.exists());
+    }
+
+    #[test]
+    fn publication_rename_failure_restores_and_reopens_the_previous_build() {
+        let (data, request) = fixture();
+        let installation = installation(&data, &request);
+        let incoming = sibling(&request.target, "incoming", &request.id).unwrap();
+        let mut launcher = Script([LaunchOutcome::Ready].into());
+        let error = transact_portable_with(
+            &data.0,
+            &request,
+            &mut launcher,
+            &installation,
+            copy_executable,
+            |from, to| {
+                if from == incoming && to == request.target {
+                    Err(std::io::Error::other("injected publication rename failure"))
+                } else {
+                    std::fs::rename(from, to)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("publication rename failure") && error.contains("frontend confirmed"),
+            "{error}"
+        );
+        assert!(launcher.0.is_empty());
+        assert_eq!(std::fs::read(&request.target).unwrap(), b"old");
+        assert_eq!(std::fs::read(incoming).unwrap(), b"new");
+        assert!(request.reserved.exists());
+    }
+
+    #[test]
+    fn failed_publication_and_compensation_preserve_both_files_without_launching() {
+        let (data, request) = fixture();
+        let installation = installation(&data, &request);
+        let incoming = sibling(&request.target, "incoming", &request.id).unwrap();
+        let mut launcher = Script([].into());
+        let error = transact_portable_with(
+            &data.0,
+            &request,
+            &mut launcher,
+            &installation,
+            copy_executable,
+            |from, to| {
+                if to == request.target {
+                    Err(std::io::Error::other(
+                        "injected publication and restore failure",
+                    ))
+                } else {
+                    std::fs::rename(from, to)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("no old-build launch attempted"), "{error}");
+        assert!(!request.target.exists());
+        assert_eq!(std::fs::read(&request.backup).unwrap(), b"old");
+        assert_eq!(std::fs::read(incoming).unwrap(), b"new");
+        assert!(request.reserved.exists());
+    }
+
+    #[test]
+    fn a_target_changed_after_ready_is_not_replaced_or_launched_as_the_old_build() {
+        let (data, request) = fixture();
+        let (_, installation) =
+            prepare_installation(&data.0, &serde_json::to_value(&request).unwrap(), || {
+                Ok(data.0.join("package-locks"))
+            })
+            .unwrap();
+        std::fs::write(&request.target, b"external update").unwrap();
+        let mut launcher = Script([].into());
+        let error = transact_portable(&data.0, &request, &mut launcher, &installation).unwrap_err();
+        assert!(error.contains("missing or changed"), "{error}");
+        assert_eq!(std::fs::read(&request.target).unwrap(), b"external update");
+        assert!(!request.backup.exists() && !request.failed.exists());
+        assert!(request.reserved.exists());
+    }
+
+    #[test]
+    fn an_external_change_during_copy_is_not_backed_up_or_launched_as_the_old_build() {
+        let (data, request) = fixture();
+        let installation = installation(&data, &request);
+        let mut launcher = Script([].into());
+        let error = transact_portable_with(
+            &data.0,
+            &request,
+            &mut launcher,
+            &installation,
+            |source, incoming| {
+                copy_executable(source, incoming)?;
+                std::fs::write(&request.target, b"external update").unwrap();
+                Ok(())
+            },
+            |_, _| panic!("changed target must not be renamed"),
+        )
+        .unwrap_err();
+        assert!(error.contains("no old-build launch attempted"), "{error}");
+        assert_eq!(std::fs::read(&request.target).unwrap(), b"external update");
+        assert!(!request.backup.exists() && !request.failed.exists());
+        assert!(request.reserved.exists());
+    }
+
+    #[test]
+    fn an_unknown_profile_owner_prevents_any_portable_replacement_or_launch() {
+        let (data, request) = fixture();
+        let installation = installation(&data, &request);
+        let _gui = claim_profile(&data.0).unwrap();
+        let mut launcher = Script([].into());
+        let error = transact_portable(&data.0, &request, &mut launcher, &installation).unwrap_err();
+        assert!(error.contains("another GUI owns"), "{error}");
+        assert_eq!(std::fs::read(&request.target).unwrap(), b"old");
+        assert!(!request.backup.exists() && !request.failed.exists());
+        assert!(request.reserved.exists());
+    }
+
     #[test]
     fn confirmed_frontend_retires_only_this_attempts_backup_and_stage() {
         let (data, request) = fixture();
+        let installation = installation(&data, &request);
         let mut launcher = Script([LaunchOutcome::Ready].into());
-        transact_portable(&data.0, &request, &mut launcher).unwrap();
+        transact_portable(&data.0, &request, &mut launcher, &installation).unwrap();
         assert_eq!(std::fs::read(&request.target).unwrap(), b"new");
         assert!(!request.backup.exists());
         assert!(!request.reserved.exists());
@@ -458,6 +936,7 @@ mod tests {
     #[test]
     fn failed_frontend_restores_and_confirms_the_previous_executable() {
         let (data, request) = fixture();
+        let installation = installation(&data, &request);
         let mut launcher = Script(
             [
                 LaunchOutcome::Failed("new GUI failed".into()),
@@ -465,8 +944,11 @@ mod tests {
             ]
             .into(),
         );
-        let error = transact_portable(&data.0, &request, &mut launcher).unwrap_err();
-        assert!(error.contains("previous Linux build restored"), "{error}");
+        let error = transact_portable(&data.0, &request, &mut launcher, &installation).unwrap_err();
+        assert!(
+            error.contains("previous Linux build frontend confirmed"),
+            "{error}"
+        );
         assert_eq!(std::fs::read(&request.target).unwrap(), b"old");
         assert_eq!(std::fs::read(&request.failed).unwrap(), b"new");
         assert!(request.reserved.exists());
@@ -475,8 +957,9 @@ mod tests {
     #[test]
     fn unknown_frontend_ownership_preserves_installed_copy_backup_and_stage() {
         let (data, request) = fixture();
+        let installation = installation(&data, &request);
         let mut launcher = Script([LaunchOutcome::Unknown("unidentified GUI".into())].into());
-        let error = transact_portable(&data.0, &request, &mut launcher).unwrap_err();
+        let error = transact_portable(&data.0, &request, &mut launcher, &installation).unwrap_err();
         assert!(error.contains("ownership is unknown"), "{error}");
         assert_eq!(std::fs::read(&request.target).unwrap(), b"new");
         assert_eq!(std::fs::read(&request.backup).unwrap(), b"old");
@@ -506,12 +989,54 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_package_failure_never_launches_new_bytes_with_the_previous_build_nonce() {
+        struct PartialInstaller(PathBuf);
+        impl PackageInstaller for PartialInstaller {
+            fn install(&mut self, _: Mode, _: &Path) -> Result<(), String> {
+                std::fs::write(&self.0, b"new package payload").unwrap();
+                Err("post-install configuration failed".into())
+            }
+        }
+        let (data, mut request) = fixture();
+        request.mode = Mode::Deb;
+        let installation = installation(&data, &request);
+        let mut launcher = Script([].into());
+        let error = transact_package(
+            &data.0,
+            &request,
+            &mut launcher,
+            &mut PartialInstaller(request.target.clone()),
+            &installation,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("post-install configuration failed"),
+            "{error}"
+        );
+        assert!(error.contains("package-manager recovery"), "{error}");
+        assert!(!error.contains("frontend confirmed"));
+        assert_eq!(
+            std::fs::read(&request.target).unwrap(),
+            b"new package payload"
+        );
+        assert!(!request.backup.exists() && !request.failed.exists());
+        assert!(request.reserved.exists());
+    }
+
+    #[test]
     fn package_startup_failure_retains_the_verified_package_for_native_recovery() {
         let (data, mut request) = fixture();
         request.mode = Mode::Deb;
+        let installation = installation(&data, &request);
         let mut launcher = Script([LaunchOutcome::Failed("no frontend".into())].into());
-        let error =
-            transact_package(&data.0, &request, &mut launcher, &mut Installer(Ok(()))).unwrap_err();
+        let error = transact_package(
+            &data.0,
+            &request,
+            &mut launcher,
+            &mut Installer(Ok(())),
+            &installation,
+        )
+        .unwrap_err();
         assert!(error.contains("package-manager recovery"), "{error}");
         assert!(request.reserved.exists());
     }
@@ -520,12 +1045,14 @@ mod tests {
     fn package_manager_failure_reopens_and_confirms_the_unchanged_build() {
         let (data, mut request) = fixture();
         request.mode = Mode::Rpm;
+        let installation = installation(&data, &request);
         let mut launcher = Script([LaunchOutcome::Ready].into());
         let error = transact_package(
             &data.0,
             &request,
             &mut launcher,
             &mut Installer(Err("package install refused".into())),
+            &installation,
         )
         .unwrap_err();
         assert!(

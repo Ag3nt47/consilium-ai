@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+#[cfg(any(windows, test))]
+#[path = "windows_update.rs"]
+mod windows;
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Staged {
     pub version: String,
@@ -182,7 +186,43 @@ fn staged_build_for_version(data: &Path, version: String) -> crate::build_id::Bu
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn claim_macos_staging(data: &Path) -> Result<std::fs::File, String> {
+pub(crate) struct MacosStagingLease {
+    file: Option<std::fs::File>,
+    creator_pid: u32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacosStagingLease {
+    fn release_with(
+        &mut self,
+        unlock: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let Some(file) = self.file.take() else {
+            return Ok(());
+        };
+        let result = if self.creator_pid == std::process::id() {
+            unlock(&file)
+        } else {
+            // A forked child owns its descriptor, but not its parent's shared lease.
+            Ok(())
+        };
+        drop(file);
+        result
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for MacosStagingLease {
+    fn drop(&mut self) {
+        // A parallel fork can retain the descriptor until exec, even with CLOEXEC.
+        // End this lease explicitly; closing only our descriptor need not release it.
+        // If unlocking fails, close our handle anyway and leave exclusion fail-closed.
+        let _ = self.release_with(std::fs::File::unlock);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn claim_macos_staging(data: &Path) -> Result<MacosStagingLease, String> {
     let dir = data.join("update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("create update folder: {e}"))?;
     let file = std::fs::OpenOptions::new()
@@ -194,7 +234,10 @@ pub(crate) fn claim_macos_staging(data: &Path) -> Result<std::fs::File, String> 
         .map_err(|e| format!("open the staging lease: {e}"))?;
     file.try_lock()
         .map_err(|e| format!("another publisher or installer owns the staged app: {e}"))?;
-    Ok(file)
+    Ok(MacosStagingLease {
+        file: Some(file),
+        creator_pid: std::process::id(),
+    })
 }
 
 /// The staged update, if it is a later build than this one. Two builds of one version are told
@@ -295,6 +338,31 @@ pub(crate) struct WindowsStartup<'a> {
     pub(crate) data: &'a Path,
     pub(crate) new_nonce: &'a str,
     pub(crate) previous_nonce: &'a str,
+    pub(crate) parent_started_ticks: u64,
+    staged_digest: &'a str,
+    handoff_timeout: Duration,
+    parent_exit_timeout: Duration,
+}
+
+#[cfg(any(windows, test))]
+impl<'a> WindowsStartup<'a> {
+    pub(crate) fn new(
+        data: &'a Path,
+        new_nonce: &'a str,
+        previous_nonce: &'a str,
+        parent_started_ticks: u64,
+        staged_digest: &'a str,
+    ) -> Self {
+        Self {
+            data,
+            new_nonce,
+            previous_nonce,
+            parent_started_ticks,
+            staged_digest,
+            handoff_timeout: Duration::from_secs(60),
+            parent_exit_timeout: Duration::from_secs(30),
+        }
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -303,15 +371,22 @@ fn windows_startup_functions(data: &Path) -> String {
     format!(
         "$profileData = {data}\n\
          $profileLock = Join-Path $profileData 'gui-instance.lock'\n\
-         function Profile-IsFree {{\n\
+         function Claim-Profile {{\n\
              $stream = $null\n\
              try {{\n\
                  $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete\n\
                  $stream = [IO.File]::Open($profileLock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, $share)\n\
                  $stream.Lock(0, 1)\n\
-                 $stream.Unlock(0, 1)\n\
-                 return $true\n\
-             }} catch {{ return $false }} finally {{ if ($null -ne $stream) {{ $stream.Dispose() }} }}\n\
+                 return $stream\n\
+             }} catch {{ if ($null -ne $stream) {{ $stream.Dispose() }}; return $null }}\n\
+         }}\n\
+         function Release-Profile($stream) {{\n\
+             try {{ $stream.Unlock(0, 1) }} finally {{ $stream.Dispose() }}\n\
+         }}\n\
+         function Profile-IsFree {{\n\
+             $stream = Claim-Profile\n\
+             if ($null -eq $stream) {{ return $false }}\n\
+             try {{ return $true }} finally {{ Release-Profile $stream }}\n\
          }}\n\
          function Startup-FailureState {{ if (Profile-IsFree) {{ return 'Failed' }} else {{ return 'Unknown' }} }}\n\
          function Ready-MatchesChild($ready, $nonce, $child) {{\n\
@@ -325,6 +400,153 @@ fn windows_startup_functions(data: &Path) -> String {
 }
 
 #[cfg(any(windows, test))]
+fn windows_installation_functions(target: &Path) -> String {
+    // Keep the lock outside installer-managed files and share it across profiles/sessions.
+    // A failed/abandoned claim must not acknowledge a handoff that would close the GUI.
+    use sha2::{Digest, Sha256};
+    let canonical = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let key = canonical.to_string_lossy().replace('/', "\\").to_lowercase();
+    let digest = crate::watchdog::hex_encode(&Sha256::digest(key.as_bytes()));
+    let name = ps_quote(Path::new(&format!("Global\\Consilium.Update.{digest}")));
+    format!(
+        "function Claim-Installation {{\n\
+             $mutex = $null\n\
+             try {{\n\
+                 $mutex = [Threading.Mutex]::new($false, {name})\n\
+                 if (-not $mutex.WaitOne(0)) {{ $mutex.Dispose(); return $null }}\n\
+                 return $mutex\n\
+             }} catch {{\n\
+                 Log ('installation ownership unavailable: ' + $_)\n\
+                 if ($null -ne $mutex) {{ $mutex.Dispose() }}\n\
+                 return $null\n\
+             }}\n\
+         }}\n\
+         function Release-Installation($mutex) {{\n\
+             try {{ $mutex.ReleaseMutex() }} finally {{ $mutex.Dispose() }}\n\
+         }}\n\
+         function Capture-UpdateParent($parentId, $expectedTicks) {{\n\
+             $parent = Get-Process -Id $parentId -ErrorAction SilentlyContinue\n\
+             if ($null -eq $parent) {{ return $null }}\n\
+             try {{\n\
+                 $null = $parent.Handle\n\
+                 if ($parent.StartTime.ToUniversalTime().Ticks -ne $expectedTicks) {{ $parent.Dispose(); return $null }}\n\
+                 return $parent\n\
+             }} catch {{ $parent.Dispose(); throw }}\n\
+         }}\n"
+    )
+}
+
+#[cfg(any(windows, test))]
+fn windows_recovery_functions(target: &Path, previous_digest: &str) -> String {
+    let target = ps_quote(target);
+    let previous_digest = ps_quote(Path::new(previous_digest));
+    format!(
+        "$expectedPreviousDigest = {previous_digest}\n\
+         function File-Digest($path) {{\n\
+             $file = $null\n\
+             $hash = $null\n\
+             try {{\n\
+                 $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete\n\
+                 $file = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)\n\
+                 $hash = [Security.Cryptography.SHA256]::Create()\n\
+                 return [BitConverter]::ToString($hash.ComputeHash($file)).Replace('-', '').ToLowerInvariant()\n\
+             }} finally {{ if ($null -ne $hash) {{ $hash.Dispose() }}; if ($null -ne $file) {{ $file.Dispose() }} }}\n\
+         }}\n\
+         function Previous-IsIntact {{\n\
+             try {{ return ($expectedPreviousDigest -and (File-Digest {target}) -eq $expectedPreviousDigest) }}\n\
+             catch {{ return $false }}\n\
+         }}\n\
+         function Restore-Previous($previous, $failed, $move) {{\n\
+             $claim = Claim-Profile\n\
+             if ($null -eq $claim) {{ Log 'ownership unknown; current copy and recovery evidence retained'; return 'Unknown' }}\n\
+             try {{\n\
+                 if ((File-Digest $previous) -ne $expectedPreviousDigest) {{ throw 'previous executable changed; recovery files retained' }}\n\
+                 if (Test-Path -LiteralPath {target}) {{ Move-Item -LiteralPath {target} -Destination $failed -ErrorAction Stop }}\n\
+                 if ($move) {{ Move-Item -LiteralPath $previous -Destination {target} -ErrorAction Stop }}\n\
+                 else {{ Copy-Item -LiteralPath $previous -Destination {target} -ErrorAction Stop }}\n\
+                 return 'Restored'\n\
+             }} catch {{\n\
+                 Log ('could not restore previous executable; recovery evidence retained: ' + $_)\n\
+                 return 'Unknown'\n\
+             }} finally {{ Release-Profile $claim }}\n\
+         }}\n"
+    )
+}
+
+#[cfg(any(windows, test))]
+fn windows_file_digest(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(crate::watchdog::hex_encode(&digest.finalize()));
+        }
+        digest.update(&buffer[..read]);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_control_script(pid: u32, staged: &Path, startup: &WindowsStartup<'_>) -> String {
+    let dir = startup.data.join("watchdog").join(format!("startup-{}", startup.new_nonce));
+    let directory = ps_quote(&dir);
+    let ready = ps_quote(&dir.join("update-helper-ready.json"));
+    let arm = ps_quote(&dir.join("update-helper-armed.json"));
+    let nonce = ps_quote(Path::new(startup.new_nonce));
+    let staged = ps_quote(staged);
+    let digest = ps_quote(Path::new(startup.staged_digest));
+    let parent_ticks = startup.parent_started_ticks;
+    let handoff_ms = startup.handoff_timeout.as_millis();
+    let exit_ms = startup.parent_exit_timeout.as_millis();
+    format!(
+        "function Staged-IsIntact {{\n\
+             try {{ return ({digest} -and (File-Digest {staged}) -eq {digest}) }} catch {{ return $false }}\n\
+         }}\n\
+         function Arm-MatchesReady($arm, $expected) {{\n\
+             $fields = @('nonce', 'helper_pid', 'helper_started_ticks', 'parent_pid', 'parent_started_ticks')\n\
+             if ($null -eq $arm -or @($arm.PSObject.Properties).Count -ne $fields.Count) {{ return $false }}\n\
+             foreach ($field in $fields) {{ if (-not (@($arm.PSObject.Properties.Name) -ccontains $field)) {{ return $false }} }}\n\
+             if (-not ($arm.nonce -is [string]) -or $arm.nonce -cne $expected.nonce) {{ return $false }}\n\
+             foreach ($field in $fields[1..4]) {{\n\
+                 $value = $arm.$field\n\
+                 if (-not ($value -is [int] -or $value -is [long]) -or $value -lt 0 -or $value -ne $expected.$field) {{ return $false }}\n\
+             }}\n\
+             return $true\n\
+         }}\n\
+         if (-not (Staged-IsIntact)) {{ Log 'staged executable changed before handoff; app remains open'; exit 1 }}\n\
+         try {{\n\
+             $helperProcess = [Diagnostics.Process]::GetCurrentProcess()\n\
+             $readyBinding = [ordered]@{{ nonce = {nonce}; helper_pid = [uint32]$PID; helper_started_ticks = [int64]$helperProcess.StartTime.ToUniversalTime().Ticks; parent_pid = [uint32]{pid}; parent_started_ticks = [int64]{parent_ticks} }}\n\
+             [void][IO.Directory]::CreateDirectory({directory})\n\
+             [IO.File]::WriteAllText({ready}, ($readyBinding | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))\n\
+         }} catch {{ Log ('helper ready record unavailable; app remains open: ' + $_); exit 1 }}\n\
+         $armed = $false\n\
+         $handoffClock = [Diagnostics.Stopwatch]::StartNew()\n\
+         while ($handoffClock.ElapsedMilliseconds -lt {handoff_ms}) {{\n\
+             if ([IO.File]::Exists({arm})) {{\n\
+                 try {{\n\
+                     $armBinding = [IO.File]::ReadAllText({arm}) | ConvertFrom-Json -ErrorAction Stop\n\
+                     if (-not (Arm-MatchesReady $armBinding $readyBinding)) {{ Log 'invalid update helper arm binding; app remains open'; exit 1 }}\n\
+                     $armed = $true\n\
+                     break\n\
+                 }} catch {{ Log ('update helper arm unreadable; app remains open: ' + $_); exit 1 }}\n\
+             }}\n\
+             [Threading.Thread]::Sleep(20)\n\
+         }}\n\
+         if (-not $armed) {{ Log 'update helper was not armed; app remains open'; exit 1 }}\n\
+         try {{\n\
+             $parentClock = [Diagnostics.Stopwatch]::StartNew()\n\
+             while (-not $parent.HasExited -and $parentClock.ElapsedMilliseconds -lt {exit_ms}) {{ [Threading.Thread]::Sleep(20) }}\n\
+             if (-not $parent.HasExited) {{ Log 'original app still running; no process was stopped and no files were changed'; exit 1 }}\n\
+         }} catch {{ Log ('original app ownership unknown; update stopped: ' + $_); exit 1 }}\n\
+         if (-not (Staged-IsIntact)) {{ Confirm-Previous 'staged executable changed after arming; reopening verified previous build'; exit 1 }}\n"
+    )
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn windows_helper_script(
     pid: u32,
     staged: &Path,
@@ -333,7 +555,8 @@ pub(crate) fn windows_helper_script(
     log: &Path,
     startup: WindowsStartup<'_>,
 ) -> String {
-    let WindowsStartup { data, new_nonce, previous_nonce } = startup;
+    let control = windows_control_script(pid, staged, &startup);
+    let WindowsStartup { data, new_nonce, previous_nonce, parent_started_ticks, .. } = startup;
     let (s, t, l, g) = (
         ps_quote(staged),
         ps_quote(target),
@@ -341,6 +564,10 @@ pub(crate) fn windows_helper_script(
         ps_quote(log),
     );
     let startup_functions = windows_startup_functions(data);
+    let installation_functions = windows_installation_functions(target);
+    let previous_digest = windows_file_digest(target).unwrap_or_default();
+    let recovery_functions = windows_recovery_functions(target, &previous_digest);
+    let started = ps_quote(Path::new(&format!("update helper started for attempt {new_nonce} for pid {pid}")));
     let new_ready = ps_quote(
         &data
             .join("watchdog")
@@ -359,6 +586,8 @@ pub(crate) fn windows_helper_script(
         "$ErrorActionPreference = 'SilentlyContinue'\n\
          function Log($m) {{ Add-Content -LiteralPath {g} -Value ((Get-Date -Format o) + ' ' + $m) }}\n\
          {startup_functions}\
+         {installation_functions}\
+         {recovery_functions}\
          function Start-Confirmed($path, $nonce, $ready) {{\n\
              $env:CONSILIUM_DATA = $profileData\n\
              $env:CONSILIUM_HANDOFF_NONCE = $nonce\n\
@@ -382,22 +611,38 @@ pub(crate) fn windows_helper_script(
          }}\n\
          function Confirm-Previous($reason) {{\n\
              Log $reason\n\
+             if (-not (Previous-IsIntact)) {{ Log 'previous executable is not verified; recovery files retained'; return }}\n\
+             if (-not (Profile-IsFree)) {{ Log 'profile ownership unknown; previous frontend not launched'; return }}\n\
              $previous = Start-Confirmed {t} {previous_nonce} {previous_ready}\n\
              Log ('previous frontend ' + $previous.State + ': ' + $previous.Detail)\n\
          }}\n\
-         Set-Content -LiteralPath {g} -Value ((Get-Date -Format o) + ' update helper started for pid {pid}')\n\
-         for ($i = 0; $i -lt 60; $i++) {{ if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 500 }}\n\
-         if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Log 'app still running after 30 s; stopping it'; Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }}\n\
-         for ($i = 0; $i -lt 10; $i++) {{ if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 500 }}\n\
+         $installation = Claim-Installation\n\
+         if ($null -eq $installation) {{ Log 'another updater owns the installed target; app remains open'; exit 1 }}\n\
+         $parent = $null\n\
+         $helperProcess = $null\n\
+         try {{\n\
+         if (-not (Previous-IsIntact)) {{ Log 'installed executable changed before handoff; app remains open'; exit 1 }}\n\
+         try {{ $parent = Capture-UpdateParent {pid} ([int64]{parent_started_ticks}) }} catch {{ Log ('could not identify original app; update stopped: ' + $_); exit 1 }}\n\
+         if ($null -eq $parent) {{ Log 'original app generation is unavailable; app remains open'; exit 1 }}\n\
+         Set-Content -LiteralPath {g} -Value ((Get-Date -Format o) + ' ' + {started})\n\
+         {control}\
          $backup = Join-Path {l} ('previous-' + {new_nonce} + '.exe')\n\
          $failed = Join-Path {l} ('failed-' + {new_nonce} + '.exe')\n\
          if ({s} -like '*-Setup.exe' -or {s} -like '*-setup.exe') {{\n\
              if (Test-Path -LiteralPath $backup) {{ Log 'attempt backup already exists; update stopped'; Confirm-Previous 'reopening unchanged build'; exit 1 }}\n\
-             try {{ Copy-Item -LiteralPath {t} -Destination $backup -ErrorAction Stop }} catch {{ Log ('could not preserve previous executable: ' + $_); Confirm-Previous 'reopening unchanged build'; exit 1 }}\n\
+             $mutation = Claim-Profile\n\
+             if ($null -eq $mutation) {{ Log 'ownership unknown; current copy and staged installer retained'; exit 1 }}\n\
+             $preserved = $false\n\
              $p = $null\n\
+             $installed = $false\n\
+             try {{\n\
+             if (-not (Previous-IsIntact)) {{ throw 'installed executable changed before installation' }}\n\
+             if (-not (Staged-IsIntact)) {{ throw 'staged installer changed before installation' }}\n\
+             Copy-Item -LiteralPath {t} -Destination $backup -ErrorAction Stop\n\
+             if ((File-Digest $backup) -ne $expectedPreviousDigest) {{ throw 'previous executable backup did not verify' }}\n\
+             $preserved = $true\n\
              try {{ $p = Start-Process -FilePath {s} -ArgumentList '/S', '/UPDATE' -Wait -PassThru -ErrorAction Stop }} catch {{ Log ('installer launch failed: ' + $_) }}\n\
              if ($null -ne $p) {{ Log ('installer exit code ' + $p.ExitCode) }}\n\
-             $installed = $false\n\
              if ($null -ne $p -and $p.ExitCode -eq 0) {{\n\
                  $expected = Get-Content -LiteralPath (Join-Path {l} 'VERSION') -ErrorAction SilentlyContinue | Select-Object -First 1\n\
                  $actual = (Get-Item -LiteralPath {t} -ErrorAction SilentlyContinue).VersionInfo.ProductVersion\n\
@@ -406,56 +651,45 @@ pub(crate) fn windows_helper_script(
                      $installed = $true\n\
                  }} else {{ Log ('installer reported success but expected ' + $expected + ', found ' + $actual + '; preserved staged folder') }}\n\
              }} else {{ Log 'installer did not complete; preserved staged folder' }}\n\
+             }} catch {{ Log ('installation preparation failed: ' + $_) }} finally {{ Release-Profile $mutation }}\n\
+             if (-not $preserved) {{ Confirm-Previous 'reopening unchanged build after backup failure'; exit 1 }}\n\
              if ($installed) {{\n\
                  $launched = Start-Confirmed {t} {new_nonce} {new_ready}\n\
                  Log ('new frontend ' + $launched.State + ': ' + $launched.Detail)\n\
                  if ($launched.State -eq 'Ready') {{ Remove-Item -LiteralPath {l} -Recurse -Force -ErrorAction SilentlyContinue; exit 0 }}\n\
                  if ($launched.State -eq 'Unknown') {{ Log 'ownership unknown; installed copy, backup and staged installer retained'; exit 1 }}\n\
              }}\n\
-             try {{\n\
-                 if (Test-Path -LiteralPath {t}) {{ Move-Item -LiteralPath {t} -Destination $failed -ErrorAction Stop }}\n\
-                 Copy-Item -LiteralPath $backup -Destination {t} -ErrorAction Stop\n\
-             }} catch {{ Log ('could not restore previous executable; recovery evidence retained: ' + $_); exit 1 }}\n\
+             if ((Restore-Previous $backup $failed $false) -ne 'Restored') {{ exit 1 }}\n\
              Confirm-Previous 'restored previous executable after failed update'\n\
          }} else {{\n\
              $old = {t} + '.update-' + {new_nonce} + '.old'\n\
              $incoming = {t} + '.update-' + {new_nonce} + '.new'\n\
              if ((Test-Path -LiteralPath $old) -or (Test-Path -LiteralPath $incoming)) {{ Log 'attempt paths already exist; update stopped'; Confirm-Previous 'reopening unchanged build'; exit 1 }}\n\
+             $mutation = Claim-Profile\n\
+             if ($null -eq $mutation) {{ Log 'ownership unknown; current copy and staged executable retained'; exit 1 }}\n\
+             $replaced = $false\n\
              try {{\n\
+                 if (-not (Previous-IsIntact)) {{ throw 'installed executable changed before replacement' }}\n\
+                 if (-not (Staged-IsIntact)) {{ throw 'staged executable changed before replacement' }}\n\
                  Copy-Item -LiteralPath {s} -Destination $incoming -ErrorAction Stop\n\
                  Move-Item -LiteralPath {t} -Destination $old -ErrorAction Stop\n\
                  Move-Item -LiteralPath $incoming -Destination {t} -ErrorAction Stop\n\
+                 $replaced = $true\n\
              }} catch {{\n\
                  Log ('program replacement failed: ' + $_)\n\
                  if (-not (Test-Path -LiteralPath {t}) -and (Test-Path -LiteralPath $old)) {{ Move-Item -LiteralPath $old -Destination {t} -ErrorAction SilentlyContinue }}\n\
-                 Confirm-Previous 'reopening previous build after replacement failure'\n\
-                 exit 1\n\
-             }}\n\
+             }} finally {{ Release-Profile $mutation }}\n\
+             if (-not $replaced) {{ Confirm-Previous 'reopening previous build after replacement failure'; exit 1 }}\n\
              $launched = Start-Confirmed {t} {new_nonce} {new_ready}\n\
              Log ('new frontend ' + $launched.State + ': ' + $launched.Detail)\n\
              if ($launched.State -eq 'Ready') {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath {l} -Recurse -Force -ErrorAction SilentlyContinue; exit 0 }}\n\
              if ($launched.State -eq 'Unknown') {{ Log 'ownership unknown; installed copy, backup and staged executable retained'; exit 1 }}\n\
-             try {{\n\
-                 Move-Item -LiteralPath {t} -Destination $failed -ErrorAction Stop\n\
-                 Move-Item -LiteralPath $old -Destination {t} -ErrorAction Stop\n\
-             }} catch {{ Log ('could not restore previous executable; recovery evidence retained: ' + $_); exit 1 }}\n\
+             if ((Restore-Previous $old $failed $true) -ne 'Restored') {{ exit 1 }}\n\
              Confirm-Previous 'restored previous executable after unconfirmed frontend'\n\
          }}\n\
-         exit 1\n"
+         exit 1\n\
+         }} finally {{ if ($null -ne $helperProcess) {{ $helperProcess.Dispose() }}; if ($null -ne $parent) {{ $parent.Dispose() }}; Release-Installation $installation }}\n"
     )
-}
-
-/// Waits up to 15 s for the Windows helper's first log line. If it never appears, the helper
-/// died on startup, so the caller keeps the app open and shows the error instead of quitting.
-#[cfg(windows)]
-fn confirm_helper_started(log: &Path) -> Result<(), String> {
-    for _ in 0..150 {
-        if std::fs::read_to_string(log).map(|t| t.contains("update helper started")).unwrap_or(false) {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    Err(format!("the update helper didn't start, so Consilium stayed open; see {}", log.display()))
 }
 
 /// Where the Windows helper writes what it did.
@@ -924,6 +1158,174 @@ mod macos_publication {
             other = actual.clone();
             other.commit.push_str("changed");
             assert!(verified_source_build(&serde_json::to_string(&other).unwrap()).is_err());
+        }
+
+        #[test]
+        fn dropping_a_staging_lease_releases_inherited_handles_but_keeps_exclusion() {
+            let data = Scratch::new();
+            let lease = claim_macos_staging(&data.0).unwrap();
+            let inherited = lease.file.as_ref().unwrap().try_clone().unwrap();
+            assert!(claim_macos_staging(&data.0).is_err());
+            drop(lease);
+            let next = claim_macos_staging(&data.0)
+                .expect("a duplicated descriptor must not extend the previous lease");
+            assert!(claim_macos_staging(&data.0).is_err());
+            drop(inherited);
+            assert!(claim_macos_staging(&data.0).is_err());
+            drop(next);
+            assert!(data.0.join("update/staging.lock").is_file());
+            assert!(claim_macos_staging(&data.0).is_ok());
+        }
+
+        #[test]
+        fn an_unlock_error_still_closes_the_owned_staging_handle() {
+            let data = Scratch::new();
+            let mut lease = claim_macos_staging(&data.0).unwrap();
+            let result = lease.release_with(|file| {
+                assert!(file.metadata().is_ok(), "unlock precedes descriptor closure");
+                Err(std::io::Error::other("injected unlock failure"))
+            });
+            assert!(result.is_err());
+            assert!(lease.file.is_none());
+            drop(lease);
+            assert!(claim_macos_staging(&data.0).is_ok());
+            assert!(data.0.join("update/staging.lock").is_file());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn an_unlock_error_keeps_an_inherited_staging_lock_fail_closed() {
+            let data = Scratch::new();
+            let mut lease = claim_macos_staging(&data.0).unwrap();
+            let inherited = lease.file.as_ref().unwrap().try_clone().unwrap();
+            assert!(lease
+                .release_with(|_| Err(std::io::Error::other("injected unlock failure")))
+                .is_err());
+            drop(lease);
+            assert!(
+                claim_macos_staging(&data.0).is_err(),
+                "a failed unlock must not bypass a still-inherited lock"
+            );
+            drop(inherited);
+            assert!(claim_macos_staging(&data.0).is_ok());
+        }
+
+        #[cfg(unix)]
+        fn assert_forked_staging_lease_lifetime(drop_in_child: bool) {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            use std::time::{Duration, Instant};
+
+            fn pipe() -> (OwnedFd, OwnedFd) {
+                let mut descriptors = [0; 2];
+                assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
+                unsafe {
+                    (
+                        OwnedFd::from_raw_fd(descriptors[0]),
+                        OwnedFd::from_raw_fd(descriptors[1]),
+                    )
+                }
+            }
+
+            struct Child {
+                pid: libc::pid_t,
+                release: Option<OwnedFd>,
+            }
+            impl Drop for Child {
+                fn drop(&mut self) {
+                    // EOF releases the child on every exit path, including an assertion panic.
+                    drop(self.release.take());
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let mut status = 0;
+                    loop {
+                        let state = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+                        if state == -1
+                            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        if state != 0 {
+                            return; // Reaped, or no longer our child: never signal a reused PID.
+                        }
+                        if Instant::now() >= deadline {
+                            unsafe {
+                                libc::kill(self.pid, libc::SIGKILL);
+                                while libc::waitpid(self.pid, &mut status, 0) == -1
+                                    && std::io::Error::last_os_error().kind()
+                                        == std::io::ErrorKind::Interrupted
+                                {}
+                            }
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+
+            let data = Scratch::new();
+            let lease = claim_macos_staging(&data.0).unwrap();
+            let (ready_read, ready_write) = pipe();
+            let (release_read, release_write) = pipe();
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+            if pid == 0 {
+                // This guard owns only Option<File> and a PID. Its noncreator Drop closes
+                // the fd without unlocking or deallocating. No other Rust drops run here.
+                if drop_in_child {
+                    drop(lease);
+                }
+                unsafe {
+                    libc::close(ready_read.as_raw_fd());
+                    libc::close(release_write.as_raw_fd());
+                    let mut byte = 1_u8;
+                    libc::write(ready_write.as_raw_fd(), (&byte as *const u8).cast(), 1);
+                    libc::read(release_read.as_raw_fd(), (&mut byte as *mut u8).cast(), 1);
+                    libc::_exit(0);
+                }
+            }
+            let child = Child {
+                pid,
+                release: Some(release_write),
+            };
+            drop(ready_write);
+            drop(release_read);
+            let mut ready = libc::pollfd {
+                fd: ready_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(unsafe { libc::poll(&mut ready, 1, 2000) }, 1);
+            let mut byte = 0_u8;
+            assert_eq!(
+                unsafe { libc::read(ready_read.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) },
+                1
+            );
+            assert_eq!(byte, 1);
+            assert!(
+                claim_macos_staging(&data.0).is_err(),
+                "dropping an inherited guard must not unlock the parent's live lease"
+            );
+            drop(lease);
+            let next = claim_macos_staging(&data.0)
+                .expect("the parent's lease ends while its forked descriptor remains open");
+            assert!(claim_macos_staging(&data.0).is_err());
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, 0);
+            drop(child);
+            assert!(claim_macos_staging(&data.0).is_err());
+            drop(next);
+            assert!(claim_macos_staging(&data.0).is_ok());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_forked_child_cannot_extend_the_parent_staging_lease() {
+            assert_forked_staging_lease_lifetime(false);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn dropping_a_forked_guard_cannot_release_the_parent_staging_lease() {
+            assert_forked_staging_lease_lifetime(true);
         }
 
         #[test]
@@ -1471,10 +1873,12 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let (staged, target) = swap_paths(data, &exe, None)?;
         let expected = staged_build(data).ok_or("the staged Windows build disappeared")?;
+        let reservation = windows::Reservation::reserve(data, &staged, &expected)?;
+        let parent_started_ticks = crate::restart::windows::started_ticks(pid)?;
         let new_startup = crate::startup_receipt::ExpectedStartup::prepare(
             data,
             &target,
-            &expected,
+            &reservation.build,
         )?;
         let previous_startup = crate::startup_receipt::ExpectedStartup::prepare(
             data,
@@ -1484,18 +1888,23 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
         // Run a script file with a BOM for PowerShell 5.1. WMI makes the update helper
         // independent of Consilium's process job.
         let log = install_log(data);
-        let helper = data.join("update").join("install-helper.ps1");
+        // Keep the helper's working directory outside its disposable installer reservation.
+        let helper_dir = windows::ready_path(data, new_startup.nonce())
+            .parent().ok_or("couldn't locate the Windows helper control directory")?.to_path_buf();
+        let helper = helper_dir.join("install-helper.ps1");
         let script = windows_helper_script(
             pid,
-            &staged,
+            &reservation.asset,
             &target,
-            &staged_dir(data),
+            &reservation.dir,
             &log,
-            WindowsStartup {
+            WindowsStartup::new(
                 data,
-                new_nonce: new_startup.nonce(),
-                previous_nonce: previous_startup.nonce(),
-            },
+                new_startup.nonce(),
+                previous_startup.nonce(),
+                parent_started_ticks,
+                &reservation.digest,
+            ),
         );
         let absolute_data = std::path::absolute(data).map_err(|e| format!("couldn't locate Consilium's update profile: {e}"))?;
         let handoff = crate::restart::windows_handoff_script(&absolute_data);
@@ -1503,8 +1912,10 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
             .map_err(|e| format!("couldn't write the update helper: {e}"))?;
         std::fs::write(&log, format!("launching update helper {}\n", helper.display()))
             .map_err(|e| format!("couldn't write the update log: {e}"))?;
-        start_windows_helper(&helper, &data.join("update").join("launch-helper.ps1"))?;
-        confirm_helper_started(&log)?;
+        let helper_pid = start_windows_helper(&helper, &helper_dir.join("launch-helper.ps1"))?;
+        let ready = windows::wait_ready(data, new_startup.nonce(), helper_pid,
+            parent_started_ticks)?;
+        windows::arm(data, &ready)?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -1679,9 +2090,9 @@ mod tests {
             Path::new(r"C:\Users\O'Neil\AppData\Local\Consilium\Consilium.exe"),
             Path::new(r"C:\Users\O'Neil\AppData\Roaming\c\update\next"),
             Path::new(r"C:\Users\O'Neil\AppData\Roaming\c\update\install.log"),
-            WindowsStartup { data, new_nonce, previous_nonce: old_nonce },
+            WindowsStartup::new(data, new_nonce, old_nonce, 1, "dummy-digest"),
         );
-        assert!(s.contains("Get-Process -Id 9"));
+        assert!(s.contains("Capture-UpdateParent 9 ([int64]1)"));
         assert!(s.contains(r"Add-Content -LiteralPath 'C:\Users\O''Neil\AppData\Roaming\c\update\install.log'"));
         assert!(s.contains(r"$profileData = 'C:\Users\O''Neil\AppData\Roaming\c'"));
         assert!(s.contains(r"$env:CONSILIUM_DATA = $profileData"));
@@ -1697,8 +2108,15 @@ mod tests {
         assert!(s.contains("function Start-Confirmed"));
         assert!(s.contains("frontend startup confirmation timed out"));
         assert!(s.contains("$child.Kill(); $child.WaitForExit()"));
+        assert!(!s.contains("$parent.Kill"));
+        assert!(s.contains("update-helper-ready.json"));
+        assert!(s.contains("update-helper-armed.json"));
+        assert!(s.find("Arm-MatchesReady $armBinding $readyBinding").unwrap()
+            < s.find("$parentClock =").unwrap());
+        assert!(s.find("$armed = $true").unwrap()
+            < s.find("$mutation = Claim-Profile").unwrap());
         assert!(s.contains(".update-' + '11111111-1111-4111-8111-111111111111' + '.old'"));
-        assert!(s.contains("Move-Item -LiteralPath $old -Destination 'C:\\Users\\O''Neil\\AppData\\Local\\Consilium\\Consilium.exe'"));
+        assert!(s.contains("Restore-Previous $old $failed $true"));
         assert!(s.contains("ownership unknown; installed copy, backup and staged executable retained"));
         assert!(
             s.find("if ($child.HasExited)").unwrap()
@@ -1711,7 +2129,7 @@ mod tests {
             Path::new(r"C:\Users\O'Neil\AppData\Local\Consilium\Consilium.exe"),
             Path::new(r"C:\Users\O'Neil\AppData\Roaming\c\update\next"),
             Path::new(r"C:\Users\O'Neil\AppData\Roaming\c\update\install.log"),
-            WindowsStartup { data, new_nonce, previous_nonce: old_nonce },
+            WindowsStartup::new(data, new_nonce, old_nonce, 1, "dummy-digest"),
         );
         assert!(setup.contains("Start-Process -FilePath 'C:\\Users\\O''Neil\\AppData\\Roaming\\c\\update\\next\\Consilium-Windows-Setup.exe' -ArgumentList '/S', '/UPDATE' -Wait -PassThru -ErrorAction Stop"));
         assert!(setup.contains("$expected.Trim() -eq $actual.Trim()"));
@@ -1721,7 +2139,7 @@ mod tests {
         assert!(setup.contains("previous frontend ' + $previous.State"));
         assert!(!setup.contains("DisplayIcon"));
         assert!(setup.contains("if ($null -ne $p -and $p.ExitCode -eq 0)"));
-        assert!(setup.trim_end().ends_with("exit 1"));
+        assert!(setup.trim_end().ends_with("Release-Installation $installation }"));
     }
 
     #[cfg(windows)]
@@ -1741,11 +2159,13 @@ mod tests {
             &dir.join("installed/consilium.exe"),
             &dir.join("next"),
             &dir.join("install.log"),
-            WindowsStartup {
-                data: &dir,
-                new_nonce: "11111111-1111-4111-8111-111111111111",
-                previous_nonce: "22222222-2222-4222-8222-222222222222",
-            },
+            WindowsStartup::new(
+                &dir,
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222",
+                1,
+                "dummy-digest",
+            ),
         );
         std::fs::write(&script_path, format!("\u{feff}{script}")).unwrap();
         let quoted = script_path.display().to_string().replace('\'', "''");
@@ -1823,6 +2243,495 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&free.stderr)
         );
+    }
+
+    #[cfg(windows)]
+    mod windows_native_regressions {
+        use super::*;
+        use crate::profile_instance::{Acquisition, ProfileInstance};
+        use std::os::windows::process::CommandExt;
+        use std::process::{Child, Command, Output, Stdio};
+        use std::time::{Duration, Instant};
+
+        struct Fixture(PathBuf);
+
+        impl Fixture {
+            fn new() -> Self {
+                let dir = std::env::temp_dir()
+                    .join(format!("consilium-windows-recovery-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&dir).unwrap();
+                Self(dir)
+            }
+
+            fn profile(&self, name: &str) -> PathBuf {
+                let path = self.0.join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                path
+            }
+
+            fn file(&self, name: &str, value: &[u8]) -> PathBuf {
+                let path = self.0.join(name);
+                std::fs::write(&path, value).unwrap();
+                path
+            }
+
+            fn spawn(&self, script: &str) -> Probe {
+                let path = self.0.join(format!("probe-{}.ps1", uuid::Uuid::new_v4()));
+                std::fs::write(
+                    &path,
+                    format!("\u{feff}$ErrorActionPreference='Stop'\nfunction Log($message) {{ [Console]::Error.WriteLine([string]$message) }}\n{script}"),
+                ).unwrap();
+                Probe(Some(Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+                    .arg(path)
+                    .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                    .creation_flags(0x0800_0000).spawn().unwrap()))
+            }
+
+            fn run(&self, script: &str) -> Output {
+                let output = self.spawn(script).finish();
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                output
+            }
+
+            fn wait_for(&self, path: &Path, probe: &mut Probe) {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !path.exists() {
+                    if probe.0.as_mut().unwrap().try_wait().unwrap().is_some() {
+                        let output = probe.finish();
+                        panic!("probe exited before its marker: {}\n{}", String::from_utf8_lossy(&output.stderr),
+                            std::fs::read_to_string(self.0.join("control.log")).unwrap_or_default());
+                    }
+                    assert!(Instant::now() < deadline, "probe did not reach its marker");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct Probe(Option<Child>);
+
+        impl Probe {
+            fn finish(&mut self) -> Output {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    if self.0.as_mut().unwrap().try_wait().unwrap().is_some() {
+                        return self.0.take().unwrap().wait_with_output().unwrap();
+                    }
+                    assert!(Instant::now() < deadline, "native PowerShell probe timed out");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    if matches!(child.try_wait(), Ok(None)) {
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        fn acquired(profile: &Path) -> ProfileInstance {
+            match ProfileInstance::acquire(profile).unwrap() {
+                Acquisition::Acquired(guard) => guard,
+                Acquisition::Busy { .. } => panic!("new test profile is busy"),
+            }
+        }
+
+        fn dummy_parent(fixture: &Fixture) -> (Probe, PathBuf) {
+            let ready = fixture.0.join("dummy-parent-ready");
+            let exit = fixture.0.join("dummy-parent-exit");
+            let mut parent = fixture.spawn(&format!(
+                "[IO.File]::WriteAllText({}, 'running')\n\
+                 $clock = [Diagnostics.Stopwatch]::StartNew()\n\
+                 while (-not [IO.File]::Exists({}) -and $clock.ElapsedMilliseconds -lt 60000) {{ [Threading.Thread]::Sleep(20) }}",
+                ps_quote(&ready), ps_quote(&exit),
+            ));
+            fixture.wait_for(&ready, &mut parent);
+            (parent, exit)
+        }
+
+        struct ControlFiles {
+            data: PathBuf,
+            target: PathBuf,
+            staged: PathBuf,
+            reserved: PathBuf,
+            ready: PathBuf,
+            arm: PathBuf,
+            log: PathBuf,
+            relaunch: PathBuf,
+            nonce: String,
+            digest: String,
+        }
+
+        impl ControlFiles {
+            fn new(fixture: &Fixture) -> Self {
+                let data = fixture.profile("control-profile");
+                let target = fixture.file("control-installed.exe", b"old");
+                let reserved = fixture.profile("private-reserved");
+                let staged = fixture.file("private-reserved/consilium.exe", b"stage");
+                let nonce = uuid::Uuid::new_v4().to_string();
+                let dir = data.join("watchdog").join(format!("startup-{nonce}"));
+                Self {
+                    data,
+                    target,
+                    digest: windows_file_digest(&staged).unwrap(),
+                    staged,
+                    reserved,
+                    ready: dir.join("update-helper-ready.json"),
+                    arm: dir.join("update-helper-armed.json"),
+                    log: fixture.0.join("control.log"),
+                    relaunch: fixture.0.join("relaunch-request.json"),
+                    nonce,
+                }
+            }
+
+            fn spawn(&self, fixture: &Fixture, parent: &Probe, handoff: Duration) -> Probe {
+                let pid = parent.0.as_ref().unwrap().id();
+                let ticks = crate::restart::windows::started_ticks(pid).unwrap();
+                let mut startup = WindowsStartup::new(
+                    &self.data, &self.nonce, "22222222-2222-4222-8222-222222222222", ticks, &self.digest,
+                );
+                startup.handoff_timeout = handoff;
+                startup.parent_exit_timeout = Duration::from_secs(2);
+                let script = windows_helper_script(
+                    pid, &self.staged, &self.target, &self.reserved, &self.log, startup,
+                );
+                let body = "$installation = Claim-Installation\n";
+                assert_eq!(script.matches(body).count(), 1);
+                // Observe the real Confirm-Previous decision without executing an inert .exe.
+                let recorder = format!(
+                    "function Start-Confirmed($path, $nonce, $ready) {{\n\
+                         $request = @{{ path = $path; nonce = $nonce; bytes = [BitConverter]::ToString([IO.File]::ReadAllBytes($path)) }}\n\
+                         [IO.File]::WriteAllText({}, ($request | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))\n\
+                         return @{{ State = 'Ready'; Detail = 'test relaunch request recorded' }}\n\
+                     }}\n",
+                    ps_quote(&self.relaunch),
+                );
+                fixture.spawn(&script.replacen(body, &format!("{recorder}{body}"), 1))
+            }
+
+            fn binding(&self, parent: &Probe, helper: &Probe) -> serde_json::Value {
+                let bytes = std::fs::read(&self.ready).unwrap();
+                assert!(!bytes.starts_with(&[0xef, 0xbb, 0xbf]), "ready JSON must have no BOM");
+                let ready: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(ready.as_object().unwrap().len(), 5);
+                let parent_pid = parent.0.as_ref().unwrap().id();
+                let helper_pid = helper.0.as_ref().unwrap().id();
+                assert_eq!(ready["nonce"].as_str(), Some(self.nonce.as_str()));
+                assert_eq!(ready["helper_pid"].as_u64(), Some(u64::from(helper_pid)));
+                assert_eq!(ready["parent_pid"].as_u64(), Some(u64::from(parent_pid)));
+                assert_eq!(ready["helper_started_ticks"].as_u64(), Some(crate::restart::windows::started_ticks(helper_pid).unwrap()));
+                assert_eq!(ready["parent_started_ticks"].as_u64(), Some(crate::restart::windows::started_ticks(parent_pid).unwrap()));
+                ready
+            }
+
+            fn write_arm(&self, binding: &serde_json::Value) {
+                let pending = self.arm.with_extension("pending");
+                std::fs::write(&pending, serde_json::to_vec(binding).unwrap()).unwrap();
+                std::fs::rename(pending, &self.arm).unwrap();
+            }
+
+            fn assert_preserved(&self, staged: &[u8]) {
+                assert_eq!(std::fs::read(&self.target).unwrap(), b"old");
+                assert_eq!(std::fs::read(&self.staged).unwrap(), staged);
+                assert!(!self.reserved.join(format!("previous-{}.exe", self.nonce)).exists());
+                assert!(!PathBuf::from(format!("{}.update-{}.old", self.target.display(), self.nonce)).exists());
+                assert!(!PathBuf::from(format!("{}.update-{}.new", self.target.display(), self.nonce)).exists());
+            }
+
+            fn diagnostics(&self) -> String {
+                std::fs::read_to_string(&self.log).unwrap_or_default()
+            }
+        }
+
+        #[test]
+        fn a_missing_or_unwritable_arm_never_stops_the_disposable_parent() {
+            for unwritable in [false, true] {
+                let fixture = Fixture::new();
+                let (mut parent, _) = dummy_parent(&fixture);
+                let files = ControlFiles::new(&fixture);
+                let mut helper = files.spawn(&fixture, &parent, Duration::from_millis(500));
+                fixture.wait_for(&files.ready, &mut helper);
+                files.binding(&parent, &helper);
+                if unwritable { std::fs::create_dir(&files.arm).unwrap(); }
+                let output = helper.finish();
+                assert!(!output.status.success(), "unarmed helper unexpectedly succeeded");
+                assert!(files.diagnostics().contains("was not armed"), "{}", files.diagnostics());
+                assert!(parent.0.as_mut().unwrap().try_wait().unwrap().is_none());
+                files.assert_preserved(b"stage");
+                assert!(!files.relaunch.exists());
+            }
+        }
+
+        #[test]
+        fn an_arm_must_match_every_emitted_nonce_and_generation_field() {
+            for field in ["nonce", "helper_pid", "helper_started_ticks", "parent_pid", "parent_started_ticks", "unexpected"] {
+                let fixture = Fixture::new();
+                let (mut parent, _) = dummy_parent(&fixture);
+                let files = ControlFiles::new(&fixture);
+                let mut helper = files.spawn(&fixture, &parent, Duration::from_secs(3));
+                fixture.wait_for(&files.ready, &mut helper);
+                let mut binding = files.binding(&parent, &helper);
+                if field == "nonce" { binding[field] = serde_json::json!("stale-attempt"); }
+                else if field == "unexpected" { binding[field] = serde_json::json!(true); }
+                else { binding[field] = serde_json::json!(binding[field].as_u64().unwrap() + 1); }
+                files.write_arm(&binding);
+                let output = helper.finish();
+                assert!(!output.status.success(), "forged {field} arm unexpectedly succeeded");
+                assert!(files.diagnostics().contains("invalid update helper arm binding"), "{field}: {}", files.diagnostics());
+                assert!(parent.0.as_mut().unwrap().try_wait().unwrap().is_none());
+                files.assert_preserved(b"stage");
+                assert!(!files.relaunch.exists());
+            }
+        }
+
+        #[test]
+        fn a_valid_arm_still_waits_for_voluntary_parent_exit_without_killing_it() {
+            let fixture = Fixture::new();
+            let (mut parent, _) = dummy_parent(&fixture);
+            let files = ControlFiles::new(&fixture);
+            let mut helper = files.spawn(&fixture, &parent, Duration::from_secs(3));
+            fixture.wait_for(&files.ready, &mut helper);
+            files.write_arm(&files.binding(&parent, &helper));
+            let output = helper.finish();
+            assert!(!output.status.success());
+            assert!(files.diagnostics().contains("original app still running"), "{}", files.diagnostics());
+            assert!(parent.0.as_mut().unwrap().try_wait().unwrap().is_none());
+            files.assert_preserved(b"stage");
+            assert!(!files.relaunch.exists());
+        }
+
+        #[test]
+        fn private_asset_digests_are_checked_before_ready_and_after_arming() {
+            for (before_ready, busy_profile) in [(true, false), (false, false), (false, true)] {
+                let fixture = Fixture::new();
+                let (mut parent, parent_exit) = dummy_parent(&fixture);
+                let files = ControlFiles::new(&fixture);
+                let _other_gui = busy_profile.then(|| acquired(&files.data));
+                if before_ready { std::fs::write(&files.staged, b"changed").unwrap(); }
+                let mut helper = files.spawn(&fixture, &parent, Duration::from_secs(3));
+                if !before_ready {
+                    fixture.wait_for(&files.ready, &mut helper);
+                    let binding = files.binding(&parent, &helper);
+                    std::fs::write(&files.staged, b"changed").unwrap();
+                    files.write_arm(&binding);
+                    std::fs::write(parent_exit, b"voluntary exit").unwrap();
+                    assert!(parent.finish().status.success());
+                }
+                let output = helper.finish();
+                assert!(!output.status.success());
+                if before_ready {
+                    assert!(!files.ready.exists());
+                    assert!(parent.0.as_mut().unwrap().try_wait().unwrap().is_none());
+                    assert!(files.diagnostics().contains("staged executable changed before handoff"));
+                    assert!(!files.relaunch.exists());
+                } else {
+                    assert!(files.diagnostics().contains("staged executable changed after arming"), "{}", files.diagnostics());
+                    if busy_profile {
+                        assert!(!files.relaunch.exists(), "a busy profile must not request another GUI");
+                        assert!(files.diagnostics().contains("profile ownership unknown"));
+                    } else {
+                        let request: serde_json::Value = serde_json::from_slice(&std::fs::read(&files.relaunch).unwrap()).unwrap();
+                        assert_eq!(Path::new(request["path"].as_str().unwrap()), files.target);
+                        assert_eq!(request["nonce"], "22222222-2222-4222-8222-222222222222");
+                        assert_eq!(request["bytes"], "6F-6C-64");
+                        assert!(files.diagnostics().contains("previous frontend Ready"));
+                    }
+                }
+                files.assert_preserved(b"changed");
+            }
+        }
+
+        #[test]
+        fn owned_or_unreadable_profile_preserves_all_recovery_files() {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let fixture = Fixture::new();
+            let profile = fixture.profile("profile");
+            let target = fixture.file("installed.exe", b"new");
+            let previous = fixture.file("previous.exe", b"old");
+            let staged = fixture.file("staged.exe", b"stage");
+            let failed = fixture.0.join("failed.exe");
+            let digest = windows_file_digest(&previous).unwrap();
+            let script = format!(
+                "{}{}\nif ((Restore-Previous {} {} $true) -ne 'Unknown') {{ throw 'unowned recovery was admitted' }}",
+                windows_startup_functions(&profile), windows_recovery_functions(&target, &digest),
+                ps_quote(&previous), ps_quote(&failed),
+            );
+            let assert_preserved = || {
+                assert_eq!(std::fs::read(&target).unwrap(), b"new");
+                assert_eq!(std::fs::read(&previous).unwrap(), b"old");
+                assert_eq!(std::fs::read(&staged).unwrap(), b"stage");
+                assert!(!failed.exists());
+            };
+            let owner = acquired(&profile);
+            fixture.run(&script);
+            assert_preserved();
+            drop(owner);
+            let unreadable = std::fs::OpenOptions::new().read(true).write(true)
+                .share_mode(0).open(profile.join("gui-instance.lock")).unwrap();
+            assert!(ProfileInstance::acquire(&profile).is_err());
+            fixture.run(&script);
+            assert_preserved();
+            drop(unreadable);
+        }
+
+        #[test]
+        fn recovery_holds_the_native_profile_claim_through_copy_and_move() {
+            for move_previous in [false, true] {
+                let fixture = Fixture::new();
+                let profile = fixture.profile("profile");
+                let target = fixture.file("installed.exe", b"new");
+                let previous = fixture.file("previous.exe", b"old");
+                let staged = fixture.file("staged.exe", b"stage");
+                let failed = fixture.0.join("failed.exe");
+                let entered = fixture.0.join("entered");
+                let proceed = fixture.0.join("proceed");
+                let digest = windows_file_digest(&previous).unwrap();
+                let script = format!(
+                    "{}{}\n\
+                     function Move-Item {{\n\
+                         [CmdletBinding()]param([string]$LiteralPath, [string]$Destination)\n\
+                         [IO.File]::WriteAllText({}, 'held')\n\
+                         $deadline = [DateTime]::UtcNow.AddSeconds(15)\n\
+                         while (-not (Test-Path -LiteralPath {})) {{\n\
+                             if ([DateTime]::UtcNow -ge $deadline) {{ throw 'profile observation timed out' }}\n\
+                             Start-Sleep -Milliseconds 20\n\
+                         }}\n\
+                         Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters\n\
+                     }}\n\
+                     if ((Restore-Previous {} {} ${}) -ne 'Restored') {{ throw 'free profile did not restore' }}",
+                    windows_startup_functions(&profile), windows_recovery_functions(&target, &digest),
+                    ps_quote(&entered), ps_quote(&proceed), ps_quote(&previous), ps_quote(&failed), move_previous,
+                );
+                let mut probe = fixture.spawn(&script);
+                fixture.wait_for(&entered, &mut probe);
+                assert!(matches!(ProfileInstance::acquire(&profile).unwrap(), Acquisition::Busy { .. }));
+                std::fs::write(&proceed, b"continue").unwrap();
+                let output = probe.finish();
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                let released = acquired(&profile);
+                drop(released);
+                assert_eq!(std::fs::read(&target).unwrap(), b"old");
+                assert_eq!(std::fs::read(&failed).unwrap(), b"new");
+                assert_eq!(std::fs::read(&staged).unwrap(), b"stage");
+                if move_previous { assert!(!previous.exists()); }
+                else { assert_eq!(std::fs::read(&previous).unwrap(), b"old"); }
+            }
+        }
+
+        #[test]
+        fn changed_backup_is_preserved_without_touching_installed_or_staged_files() {
+            let fixture = Fixture::new();
+            let profile = fixture.profile("profile");
+            let target = fixture.file("installed.exe", b"new");
+            let previous = fixture.file("previous.exe", b"old");
+            let digest = windows_file_digest(&previous).unwrap();
+            let staged = fixture.file("staged.exe", b"stage");
+            let failed = fixture.0.join("failed.exe");
+            std::fs::write(&previous, b"changed backup").unwrap();
+            let output = fixture.run(&format!(
+                "{}{}\nif ((Restore-Previous {} {} $false) -ne 'Unknown') {{ throw 'changed backup was accepted' }}",
+                windows_startup_functions(&profile), windows_recovery_functions(&target, &digest),
+                ps_quote(&previous), ps_quote(&failed),
+            ));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("previous executable changed"));
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            assert_eq!(std::fs::read(&previous).unwrap(), b"changed backup");
+            assert_eq!(std::fs::read(&staged).unwrap(), b"stage");
+            assert!(!failed.exists());
+            drop(acquired(&profile));
+        }
+
+        #[test]
+        fn previous_digest_precheck_requires_the_original_executable_bytes() {
+            let fixture = Fixture::new();
+            let target = fixture.file("installed.exe", b"original");
+            let functions = windows_recovery_functions(&target, &windows_file_digest(&target).unwrap());
+            fixture.run(&format!(
+                "{functions}\nif (-not (Previous-IsIntact)) {{ throw 'matching original executable was rejected' }}",
+            ));
+            std::fs::write(&target, b"changed").unwrap();
+            fixture.run(&format!(
+                "{functions}\nif (Previous-IsIntact) {{ throw 'changed original executable was accepted' }}",
+            ));
+            assert_eq!(std::fs::read(&target).unwrap(), b"changed");
+        }
+
+        #[test]
+        fn target_mutex_serializes_profiles_and_case_aliases_but_not_other_targets() {
+            let fixture = Fixture::new();
+            let first_profile = fixture.profile("first-profile");
+            let second_profile = fixture.profile("second-profile");
+            let _first_gui = acquired(&first_profile);
+            let _second_gui = acquired(&second_profile);
+            let target = fixture.file("installed.exe", b"target");
+            let alias = PathBuf::from(target.to_string_lossy().to_uppercase());
+            let other = fixture.file("other.exe", b"other");
+            let entered = fixture.0.join("mutex-held");
+            let proceed = fixture.0.join("release-mutex");
+            let mut owner = fixture.spawn(&format!(
+                "{}{}\n$claim = Claim-Installation\n\
+                 if ($null -eq $claim) {{ throw 'fresh target mutex is busy' }}\n\
+                 try {{\n\
+                     [IO.File]::WriteAllText({}, 'held')\n\
+                     $deadline = [DateTime]::UtcNow.AddSeconds(20)\n\
+                     while (-not (Test-Path -LiteralPath {})) {{\n\
+                         if ([DateTime]::UtcNow -ge $deadline) {{ throw 'mutex observation timed out' }}\n\
+                         Start-Sleep -Milliseconds 20\n\
+                     }}\n\
+                 }} finally {{ Release-Installation $claim }}",
+                windows_startup_functions(&first_profile), windows_installation_functions(&target),
+                ps_quote(&entered), ps_quote(&proceed),
+            ));
+            fixture.wait_for(&entered, &mut owner);
+            fixture.run(&format!(
+                "{}{}\n$claim = Claim-Installation\n\
+                 if ($null -ne $claim) {{ Release-Installation $claim; throw 'case alias bypassed target mutex' }}",
+                windows_startup_functions(&second_profile), windows_installation_functions(&alias),
+            ));
+            let other_probe = format!(
+                "{}{}\n$claim = Claim-Installation\n\
+                 if ($null -eq $claim) {{ throw 'independent target was blocked' }}\n\
+                 Release-Installation $claim",
+                windows_startup_functions(&second_profile), windows_installation_functions(&other),
+            );
+            fixture.run(&other_probe);
+            std::fs::write(&proceed, b"release").unwrap();
+            let output = owner.finish();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            fixture.run(&format!(
+                "{}\n$claim = Claim-Installation\n\
+                 if ($null -eq $claim) {{ throw 'finished target mutex remained busy' }}\n\
+                 Release-Installation $claim", windows_installation_functions(&alias),
+            ));
+        }
+
+        #[test]
+        fn parent_capture_requires_the_exact_generation_without_stopping_it() {
+            let fixture = Fixture::new();
+            let target = fixture.file("installed.exe", b"target");
+            let pid = std::process::id();
+            let ticks = crate::restart::windows::started_ticks(pid).unwrap();
+            fixture.run(&format!(
+                "{}\n$parent = Capture-UpdateParent {} ([int64]{})\n\
+                 if ($null -eq $parent -or $parent.Id -ne {}) {{ throw 'matching parent was not captured' }}\n\
+                 $parent.Dispose()\n\
+                 $wrong = Capture-UpdateParent {} ([int64]{})\n\
+                 if ($null -ne $wrong) {{ $wrong.Dispose(); throw 'wrong parent generation was captured' }}",
+                windows_installation_functions(&target), pid, ticks, pid, pid, ticks + 1,
+            ));
+        }
     }
 
     #[tokio::test]

@@ -380,7 +380,7 @@ pub(crate) mod windows {
         Ok(())
     }
 
-    fn started_ticks(pid: u32) -> Result<u64, String> {
+    pub(crate) fn started_ticks(pid: u32) -> Result<u64, String> {
         // Read the creation time Windows associates with this PID. The script checks it again
         // while holding its own process handle, before promising to stop or replace the process.
         let mut creation = FILETIME {

@@ -2,13 +2,16 @@
 //! The updater owns backup cleanup; an unrelated or late GUI can never confirm its attempt.
 
 use crate::build_id::Build;
+#[cfg(any(unix, test))]
 use crate::profile_instance::{Acquisition, ProfileInstance};
 #[cfg(unix)]
 use crate::unix_handoff::{capture, ProcessIdentity};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(any(unix, test))]
 use std::process::{Command, Stdio};
+#[cfg(any(unix, test))]
 use std::time::{Duration, Instant};
 
 const NONCE_ENV: &str = "CONSILIUM_HANDOFF_NONCE";
@@ -107,6 +110,7 @@ struct Receipt {
     indirect_image: bool,
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug)]
 pub(crate) enum LaunchOutcome {
     Ready,
@@ -181,6 +185,7 @@ impl ExpectedStartup {
         &self.nonce
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn configure(&self, command: &mut Command) {
         command
             .env("CONSILIUM_DATA", &self.data)
@@ -196,6 +201,7 @@ impl ExpectedStartup {
             && compatible(&self.build, &receipt.build)
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn confirmed(&self, process: &ProcessIdentity) -> bool {
         read_json::<Receipt>(&self.dir().join("ready.json"))
             .is_ok_and(|receipt| self.accepts(&receipt, process))
@@ -282,6 +288,7 @@ pub(crate) fn confirm(data: &Path) -> Result<(), String> {
     write_json(&expected.dir().join("ready.json"), &current)
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn profile_is_free(data: &Path) -> Result<bool, String> {
     match ProfileInstance::acquire(data).map_err(|e| e.to_string())? {
         Acquisition::Acquired(guard) => {
@@ -294,6 +301,7 @@ pub(crate) fn profile_is_free(data: &Path) -> Result<bool, String> {
 
 /// Launch the exact executable as an owned native child, rather than trusting `open` acceptance.
 /// A timed-out child is retired only while its PID generation still matches our captured child.
+#[cfg(unix)]
 pub(crate) fn launch(data: &Path, executable: &Path, build: &Build) -> LaunchOutcome {
     launch_configured(
         data,
@@ -305,6 +313,7 @@ pub(crate) fn launch(data: &Path, executable: &Path, build: &Build) -> LaunchOut
     )
 }
 
+#[cfg(any(unix, test))]
 fn launch_configured(
     data: &Path,
     executable: &Path,
@@ -324,6 +333,7 @@ fn launch_configured(
     )
 }
 
+#[cfg(any(unix, test))]
 fn launch_with_capture(
     data: &Path,
     executable: &Path,
