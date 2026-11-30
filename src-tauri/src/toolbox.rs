@@ -1678,6 +1678,11 @@ fn install_command_with_state(command: &str, state: ShellState) -> bool {
         (command.contains(lf) || command.contains(crlf))
             && install_command_segments(&strip_continuations(command, kind), state)
     })
+        // `cmd /c "..."` strips the outer quotes and parses the text again, so a `^` that was
+        // literal inside the quotes continues the line there. Joining every caret continuation
+        // regardless of quotes can only add approvals.
+        || ((command.contains("^\n") || command.contains("^\r\n"))
+            && install_command_segments(&command.replace("^\r\n", "").replace("^\n", ""), state))
 }
 
 fn install_command_inner_with_dialect(command: &str, dialect: ShellDialect) -> bool {
@@ -1907,6 +1912,12 @@ mod tests {
             "cmd /c \"echo it's & pip install requests\"",
             "cmd /c \"echo 'safe & pip install requests'\"",
             "cmd /c \"echo it's ready & pip install requests & echo that's done\"",
+            "cmd /c echo hi & pip ins^\r\ntall requests",
+            "cmd /c \"echo hi & pip ins^\ntall requests\"",
+            "cmd /c \"echo hi & pip ins^\r\ntall requests\"",
+            "cmd /c\"echo hi & pip ins^\r\ntall requests\"",
+            "cmd /k \"pip ins^\r\ntall requests\"",
+            "cmd /c \"echo it's & pip ins^\r\ntall requests\"",
             "cd /tmp && true | .venv/bin/pip install requests",
             "source .venv/bin/activate & pip install requests",
             "cd .. && .venv/bin/pip install requests",
@@ -2004,6 +2015,12 @@ mod tests {
             "bash -lc 'echo ok'",
             ".venv/bin/pip install \\\n  pytest",
             ".venv/bin/pip install \\\nrequests",
+            "echo \"pip ins^\ntall requests\"",
+            "cmd /c \".venv\\Scripts\\pip.exe install ^\r\nrequests\"",
+            "cmd /c \"echo a^\r\nb\" & .venv\\Scripts\\pip.exe install requests",
+            "git commit -m \"fix ^\ndocs\"",
+            "echo \"a^\nb\" ^\n ok",
+            ".venv\\Scripts\\pip.exe install ^\r\n  requests",
         ] {
             assert!(!install_command(command), "ordinary work should be allowed: {command}");
         }
