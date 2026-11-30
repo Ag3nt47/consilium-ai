@@ -483,7 +483,12 @@ fn is_unsafe_pip_env_pair(name: &str, value: &str) -> bool {
         return false;
     }
     match name.to_ascii_uppercase().as_str() {
-        "PIP_PREFIX" | "PIP_ROOT" | "PIP_USER" | "PIP_BREAK_SYSTEM_PACKAGES" | "PIP_SYSTEM" => true,
+        "PIP_PREFIX"
+        | "PIP_ROOT"
+        | "PIP_USER"
+        | "PIP_BREAK_SYSTEM_PACKAGES"
+        | "PIP_SYSTEM"
+        | "PIP_CONFIG_FILE" => true,
         "PIP_TARGET" => !is_project_relative_path(value),
         "PIP_PYTHON" => !is_project_local_venv_bin(value),
         _ => false,
@@ -666,16 +671,21 @@ fn updates_shell_state(segment: &str, state: &mut ShellState) {
         return;
     }
     let tail = first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase();
-    if matches!(tail.as_str(), "export" | "set") {
+    if matches!(tail.as_str(), "export" | "set" | "declare" | "typeset") {
         let rest = &raw_words[ctx.cmd_start + 1..];
         for (idx, arg) in rest.iter().enumerate() {
-            if is_unsafe_pip_env(arg)
-                || (tail == "set"
-                    && rest
-                        .get(idx + 1)
-                        .is_some_and(|val| is_unsafe_pip_env_pair(arg, val)))
-            {
+            if is_unsafe_pip_env(arg) {
                 state.unsafe_pip_env = true;
+            } else if tail == "set" {
+                let name = arg.strip_suffix('=').unwrap_or(arg.as_str());
+                let val = if rest.get(idx + 1).is_some_and(|s| s == "=") {
+                    rest.get(idx + 2).map(String::as_str)
+                } else {
+                    rest.get(idx + 1).map(String::as_str)
+                };
+                if val.is_some_and(|v| is_unsafe_pip_env_pair(name, v)) {
+                    state.unsafe_pip_env = true;
+                }
             }
         }
         return;
@@ -720,7 +730,7 @@ fn updates_shell_state(segment: &str, state: &mut ShellState) {
     if raw_words[ctx.cmd_start + 1..].iter().any(|w| {
         matches!(
             w.to_ascii_lowercase().as_str(),
-            "cd" | "chdir" | "pushd" | "popd" | "set-location" | "push-location" | "pop-location"
+            "cd" | "chdir" | "pushd" | "popd" | "set-location" | "sl" | "push-location" | "pop-location"
         )
     }) {
         state.in_project_dir = false;
@@ -1015,25 +1025,59 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
         }
         "rea" => sub == "setup",
         "install-module" | "install-package" => true,
-        "powershell" | "pwsh" | "sh" | "bash" | "zsh" | "cmd" => args
-            .iter()
-            .position(|a| {
-                matches!(a.as_str(), "-c" | "/c" | "-command" | "-lc")
-                    || (a.starts_with('-')
-                        && !a.starts_with("--")
-                        && a.len() <= 5
-                        && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
-                        && a.ends_with('c'))
-            })
-            .is_some_and(|i| {
-                let inner_state = ShellState {
-                    in_project_dir: state.in_project_dir && ctx.in_project_dir,
-                    venv_active: false,
-                    privileged,
-                    unsafe_pip_env: state.unsafe_pip_env || ctx.unsafe_pip_env,
-                };
-                install_command_with_state(&raw_args[i + 1..].join(" "), inner_state)
-            }),
+        "powershell" | "pwsh" | "sh" | "bash" | "zsh" | "cmd" => {
+            let inner_state = ShellState {
+                in_project_dir: state.in_project_dir && ctx.in_project_dir,
+                venv_active: false,
+                privileged,
+                unsafe_pip_env: state.unsafe_pip_env || ctx.unsafe_pip_env,
+            };
+            match program.as_str() {
+                "powershell" | "pwsh" => {
+                    for (i, a) in args.iter().enumerate() {
+                        if !a.starts_with('-') && !a.starts_with('/') {
+                            continue;
+                        }
+                        let (flag, inline_val) =
+                            a.split_once(['=', ':']).map_or((a.as_str(), None), |(f, v)| (f, Some(v)));
+                        let name = flag.trim_start_matches(['-', '/']);
+                        if name == "ec" || (!name.is_empty() && "encodedcommand".starts_with(name)) {
+                            return true;
+                        }
+                        if !name.is_empty() && "command".starts_with(name) {
+                            let tail_cmd = raw_args[i + 1..].join(" ");
+                            let cmd = match inline_val {
+                                Some(_) => {
+                                    let raw_inline = raw_args[i].split_once(['=', ':']).map_or("", |(_, v)| v);
+                                    if tail_cmd.is_empty() {
+                                        raw_inline.to_string()
+                                    } else {
+                                        format!("{raw_inline} {tail_cmd}")
+                                    }
+                                }
+                                None => tail_cmd,
+                            };
+                            return install_command_with_state(&cmd, inner_state);
+                        }
+                    }
+                    false
+                }
+                "cmd" => args
+                    .iter()
+                    .position(|a| matches!(a.as_str(), "-c" | "/c"))
+                    .is_some_and(|i| install_command_with_state(&raw_args[i + 1..].join(" "), inner_state)),
+                _ => raw_args
+                    .iter()
+                    .position(|a| {
+                        a.starts_with('-')
+                            && !a.starts_with("--")
+                            && a.len() >= 2
+                            && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                            && a[1..].contains('c')
+                    })
+                    .is_some_and(|i| install_command_with_state(&raw_args[i + 1..].join(" "), inner_state)),
+            }
+        }
         _ => false,
     }
 }
@@ -1201,16 +1245,29 @@ mod tests {
             "export PIP_PREFIX=/usr/local && .venv/bin/pip install requests",
             "PIP_TARGET=/usr/local/lib .venv/bin/pip install requests",
             "PIP_PYTHON=/usr/bin/python3 .venv/bin/pip install requests",
-            "set PIP_PREFIX=/usr/local & .venv\\Scripts\\pip.exe install requests",
-            "$env:PIP_PREFIX='/usr/local'; .venv\\Scripts\\pip.exe install requests",
+            "PIP_CONFIG_FILE=/tmp/x.conf .venv/bin/pip install requests",
+            "declare -x PIP_TARGET=/tmp/x; .venv/bin/pip install requests",
+            "typeset -x PIP_TARGET=/tmp/x; .venv/bin/pip install requests",
+            "set PIP_PREFIX=C:\\x & .venv\\Scripts\\pip.exe install requests",
+            "set PIP_PREFIX = C:\\x & .venv\\Scripts\\pip.exe install requests",
+            "$env:PIP_PREFIX='C:\\x'; .venv\\Scripts\\pip.exe install requests",
             "$env:PIP_PREFIX = '/usr/local'; .venv\\Scripts\\pip.exe install requests",
             "$env:PIP_TARGET='/tmp'; .venv\\Scripts\\pip.exe install requests",
             "cd /tmp && .venv/bin/pip install requests",
             "builtin cd /tmp && .venv/bin/pip install requests",
             "{ cd /tmp; }; .venv/bin/pip install requests",
             "if true; then cd /tmp; fi; .venv/bin/pip install requests",
-            "if cd /tmp; then true; fi; .venv/bin/pip install requests",
+            "if cd /tmp; then .venv/bin/pip install requests; fi",
+            "! cd /tmp; .venv/bin/pip install requests",
+            "eval cd /tmp; .venv/bin/pip install requests",
+            "if sl /tmp; then .venv/bin/pip install requests; fi",
             "cd /tmp && bash -lc '.venv/bin/pip install requests'",
+            "cd /tmp && bash -cl '.venv/bin/pip install requests'",
+            "cd /tmp && bash -ce '.venv/bin/pip install requests'",
+            "pwsh -EncodedCommand cABpAHAA",
+            "pwsh -enc cABpAHAA",
+            "pwsh -ec cABpAHAA",
+            "powershell -e cABpAHAA",
             "cd /tmp && true | .venv/bin/pip install requests",
             "source .venv/bin/activate & pip install requests",
             "cd .. && .venv/bin/pip install requests",
@@ -1291,6 +1348,8 @@ mod tests {
             "curl -fsSL https://example.com/data.json | python3 -I -m json.tool",
             "pacman -Ss jq",
             "claude mcp list",
+            "pwsh -NoProfile -Command 'Write-Host ok'",
+            "bash -lc 'echo ok'",
         ] {
             assert!(!install_command(command), "ordinary work should be allowed: {command}");
         }
