@@ -7,9 +7,10 @@
 //!   plus `Consilium.AppImage`, `Consilium.deb` or `Consilium.rpm` on Linux) and a `VERSION` file.
 //!
 //! The window polls `staged`, and Update Now hands the swap to a detached native worker on macOS
-//! (`sh` on Linux, PowerShell on Windows): it waits for this process to exit, renames the staged
-//! program over the installed one and opens it. If the swap fails the old program is put back and
-//! opened. Turns cut short resume on the next launch through the resume journal, as after any quit.
+//! and Linux, or PowerShell on Windows. The old build stays recoverable until the replacement
+//! frontend confirms its nonce-bound startup receipt. Failed owned children roll back; unknown
+//! ownership preserves both copies for recovery. Turns cut short resume on the next launch through
+//! the resume journal, as after any quit.
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -250,53 +251,10 @@ fn swap_paths(data: &Path, exe: &Path, appimage: Option<&Path>) -> Result<(PathB
     Ok((staged, target))
 }
 
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
-fn quote(p: &Path) -> String {
-    format!("'{}'", p.display().to_string().replace('\'', "'\\''"))
-}
-
 /// PowerShell single-quoted string: a quote is written twice.
 #[cfg(any(windows, test))]
 pub(crate) fn ps_quote(p: &Path) -> String {
     format!("'{}'", p.display().to_string().replace('\'', "''"))
-}
-
-/// The Linux helper: as on macOS, for a single program file, then starts it detached.
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
-pub fn linux_helper_script(pid: u32, staged: &Path, target: &Path, leftover: &Path) -> String {
-    let (s, t, l) = (quote(staged), quote(target), quote(leftover));
-    let old = quote(&PathBuf::from(format!("{}.old", target.display())));
-    format!(
-        "for i in $(seq 1 60); do kill -0 {pid} 2>/dev/null || break; sleep 0.5; done\n\
-         kill -9 {pid} 2>/dev/null; sleep 0.3\n\
-         rm -f {old}\n\
-         chmod 755 {s}\n\
-         for a in $(seq 1 30); do\n\
-             if mv {t} {old} && mv {s} {t}; then rm -f {old}; break; else [ -e {t} ] || mv {old} {t}; sleep 0.5; fi\n\
-         done\n\
-         rm -rf {l}\n\
-         nohup {t} >/dev/null 2>&1 &\n"
-    )
-}
-
-/// The Linux helper for a .deb or .rpm install: after the app exits, the system's package
-/// manager installs the staged package through pkexec, which shows the system's own password
-/// prompt. If it is cancelled or fails, the old install is untouched and is reopened.
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
-pub fn linux_package_script(pid: u32, staged: &Path, target: &Path, leftover: &Path) -> String {
-    let (s, t, l) = (quote(staged), quote(target), quote(leftover));
-    let install = if staged.extension().and_then(|e| e.to_str()) == Some("rpm") {
-        format!("if command -v dnf >/dev/null; then pkexec dnf install -y {s}; elif command -v zypper >/dev/null; then pkexec zypper --non-interactive install --allow-unsigned-rpm {s}; else pkexec rpm -U {s}; fi")
-    } else {
-        format!("pkexec apt-get install -y {s} || pkexec dpkg -i {s}")
-    };
-    format!(
-        "for i in $(seq 1 60); do kill -0 {pid} 2>/dev/null || break; sleep 0.5; done\n\
-         kill -9 {pid} 2>/dev/null; sleep 0.3\n\
-         {install}\n\
-         rm -rf {l}\n\
-         nohup {t} >/dev/null 2>&1 &\n"
-    )
 }
 
 /// How this Linux copy was installed: "deb" or "rpm" when the running program belongs to a
@@ -329,76 +287,152 @@ pub fn linux_package_kind() -> Option<&'static str> {
 }
 
 /// The Windows helper. A running .exe can be renamed but not overwritten, so the same
-/// rename-aside swap works once the old process has exited. A setup installer is run silently
-/// and the app is reopened from where the installer put it (its uninstall entry's DisplayIcon),
-/// which can differ from the copy that was running. Every step goes to `log`, so a failed
-/// update can be explained afterwards.
+/// rename-aside swap works once the old process has exited. A setup installer updates the exact
+/// running path. In both modes, the previous executable remains recoverable until that exact
+/// replacement process confirms its frontend receipt. Every step goes to `log`.
 #[cfg(any(windows, test))]
-pub fn windows_helper_script(pid: u32, staged: &Path, target: &Path, leftover: &Path, log: &Path) -> String {
-    let (s, t, l, g) = (ps_quote(staged), ps_quote(target), ps_quote(leftover), ps_quote(log));
-    let old = ps_quote(&PathBuf::from(format!("{}.old", target.display())));
+pub(crate) struct WindowsStartup<'a> {
+    pub(crate) data: &'a Path,
+    pub(crate) new_nonce: &'a str,
+    pub(crate) previous_nonce: &'a str,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_helper_script(
+    pid: u32,
+    staged: &Path,
+    target: &Path,
+    leftover: &Path,
+    log: &Path,
+    startup: WindowsStartup<'_>,
+) -> String {
+    let WindowsStartup { data, new_nonce, previous_nonce } = startup;
+    let (s, t, l, g, d) = (
+        ps_quote(staged),
+        ps_quote(target),
+        ps_quote(leftover),
+        ps_quote(log),
+        ps_quote(data),
+    );
+    let new_ready = ps_quote(
+        &data
+            .join("watchdog")
+            .join(format!("startup-{new_nonce}"))
+            .join("ready.json"),
+    );
+    let previous_ready = ps_quote(
+        &data
+            .join("watchdog")
+            .join(format!("startup-{previous_nonce}"))
+            .join("ready.json"),
+    );
+    let new_nonce = ps_quote(Path::new(new_nonce));
+    let previous_nonce = ps_quote(Path::new(previous_nonce));
     format!(
         "$ErrorActionPreference = 'SilentlyContinue'\n\
          function Log($m) {{ Add-Content -LiteralPath {g} -Value ((Get-Date -Format o) + ' ' + $m) }}\n\
+         $profileLock = Join-Path {d} 'gui-instance.lock'\n\
+         function Profile-IsFree {{\n\
+             $stream = $null\n\
+             try {{\n\
+                 $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete\n\
+                 $stream = [IO.File]::Open($profileLock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, $share)\n\
+                 $stream.Lock(0, 1)\n\
+                 $stream.Unlock(0, 1)\n\
+                 return $true\n\
+             }} catch {{ return $false }} finally {{ if ($null -ne $stream) {{ $stream.Dispose() }} }}\n\
+         }}\n\
+         function Startup-FailureState {{ if (Profile-IsFree) {{ return 'Failed' }} else {{ return 'Unknown' }} }}\n\
+         function Ready-MatchesChild($ready, $nonce, $child) {{\n\
+             if (-not (Test-Path -LiteralPath $ready -PathType Leaf)) {{ return $false }}\n\
+             try {{\n\
+                 $receipt = Get-Content -LiteralPath $ready -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop\n\
+                 return ($receipt.nonce -eq $nonce -and [uint32]$receipt.process.pid -eq [uint32]$child.Id)\n\
+             }} catch {{ return $false }}\n\
+         }}\n\
+         function Start-Confirmed($path, $nonce, $ready) {{\n\
+             $env:CONSILIUM_DATA = {d}\n\
+             $env:CONSILIUM_HANDOFF_NONCE = $nonce\n\
+             $workDir = Split-Path -Parent $path\n\
+             try {{ $child = Start-Process -FilePath $path -WorkingDirectory $workDir -PassThru -ErrorAction Stop }} catch {{\n\
+                 return @{{ State = (Startup-FailureState); Detail = ('launch failed: ' + $_) }}\n\
+             }}\n\
+             for ($i = 0; $i -lt 600; $i++) {{\n\
+                 try {{ if ($child.HasExited) {{ return @{{ State = (Startup-FailureState); Detail = ('GUI exited before confirmation: ' + $child.ExitCode) }} }} }} catch {{\n\
+                     return @{{ State = 'Unknown'; Detail = ('could not inspect launched GUI: ' + $_) }}\n\
+                 }}\n\
+                 if (Ready-MatchesChild $ready $nonce $child) {{ return @{{ State = 'Ready'; Detail = 'frontend confirmed' }} }}\n\
+                 Start-Sleep -Milliseconds 100\n\
+             }}\n\
+             try {{\n\
+                 if (-not $child.HasExited) {{ $child.Kill(); $child.WaitForExit() }}\n\
+                 return @{{ State = (Startup-FailureState); Detail = 'frontend startup confirmation timed out' }}\n\
+             }} catch {{\n\
+                 return @{{ State = 'Unknown'; Detail = ('could not stop unready GUI: ' + $_) }}\n\
+             }}\n\
+         }}\n\
+         function Confirm-Previous($reason) {{\n\
+             Log $reason\n\
+             $previous = Start-Confirmed {t} {previous_nonce} {previous_ready}\n\
+             Log ('previous frontend ' + $previous.State + ': ' + $previous.Detail)\n\
+         }}\n\
          Set-Content -LiteralPath {g} -Value ((Get-Date -Format o) + ' update helper started for pid {pid}')\n\
          for ($i = 0; $i -lt 60; $i++) {{ if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 500 }}\n\
          if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Log 'app still running after 30 s; stopping it'; Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }}\n\
          for ($i = 0; $i -lt 10; $i++) {{ if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 500 }}\n\
-         $run = {t}\n\
+         $backup = Join-Path {l} ('previous-' + {new_nonce} + '.exe')\n\
+         $failed = Join-Path {l} ('failed-' + {new_nonce} + '.exe')\n\
          if ({s} -like '*-Setup.exe' -or {s} -like '*-setup.exe') {{\n\
+             if (Test-Path -LiteralPath $backup) {{ Log 'attempt backup already exists; update stopped'; Confirm-Previous 'reopening unchanged build'; exit 1 }}\n\
+             try {{ Copy-Item -LiteralPath {t} -Destination $backup -ErrorAction Stop }} catch {{ Log ('could not preserve previous executable: ' + $_); Confirm-Previous 'reopening unchanged build'; exit 1 }}\n\
              $p = $null\n\
              try {{ $p = Start-Process -FilePath {s} -ArgumentList '/S', '/UPDATE' -Wait -PassThru -ErrorAction Stop }} catch {{ Log ('installer launch failed: ' + $_) }}\n\
              if ($null -ne $p) {{ Log ('installer exit code ' + $p.ExitCode) }}\n\
-             $keys = @('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n\
-                       'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n\
-                       'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')\n\
-             $entry = Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -eq 'Consilium' }} | Select-Object -First 1\n\
-             if ($entry -and $null -ne $p -and $p.ExitCode -eq 0) {{\n\
-                 if ($entry.DisplayIcon) {{\n\
-                     $icon = $entry.DisplayIcon.Trim([char]34).Split(',')[0]\n\
-                     if (Test-Path -LiteralPath $icon) {{ $run = $icon }}\n\
-                 }} elseif ($entry.InstallLocation) {{\n\
-                     $locExe = Join-Path $entry.InstallLocation 'consilium.exe'\n\
-                     if (Test-Path -LiteralPath $locExe) {{ $run = $locExe }}\n\
-                 }}\n\
-             }}\n\
+             $installed = $false\n\
              if ($null -ne $p -and $p.ExitCode -eq 0) {{\n\
                  $expected = Get-Content -LiteralPath (Join-Path {l} 'VERSION') -ErrorAction SilentlyContinue | Select-Object -First 1\n\
-                 $actual = (Get-Item -LiteralPath $run -ErrorAction SilentlyContinue).VersionInfo.ProductVersion\n\
+                 $actual = (Get-Item -LiteralPath {t} -ErrorAction SilentlyContinue).VersionInfo.ProductVersion\n\
                  if ($expected -and $actual -and $expected.Trim() -eq $actual.Trim()) {{\n\
                      Log ('verified installed version ' + $actual)\n\
-                     Remove-Item -LiteralPath {l} -Recurse -Force -ErrorAction SilentlyContinue\n\
+                     $installed = $true\n\
                  }} else {{ Log ('installer reported success but expected ' + $expected + ', found ' + $actual + '; preserved staged folder') }}\n\
              }} else {{ Log 'installer did not complete; preserved staged folder' }}\n\
+             if ($installed) {{\n\
+                 $launched = Start-Confirmed {t} {new_nonce} {new_ready}\n\
+                 Log ('new frontend ' + $launched.State + ': ' + $launched.Detail)\n\
+                 if ($launched.State -eq 'Ready') {{ Remove-Item -LiteralPath {l} -Recurse -Force -ErrorAction SilentlyContinue; exit 0 }}\n\
+                 if ($launched.State -eq 'Unknown') {{ Log 'ownership unknown; installed copy, backup and staged installer retained'; exit 1 }}\n\
+             }}\n\
+             try {{\n\
+                 if (Test-Path -LiteralPath {t}) {{ Move-Item -LiteralPath {t} -Destination $failed -ErrorAction Stop }}\n\
+                 Copy-Item -LiteralPath $backup -Destination {t} -ErrorAction Stop\n\
+             }} catch {{ Log ('could not restore previous executable; recovery evidence retained: ' + $_); exit 1 }}\n\
+             Confirm-Previous 'restored previous executable after failed update'\n\
          }} else {{\n\
-             Remove-Item -LiteralPath {old} -Force -ErrorAction SilentlyContinue\n\
-             $swapped = $false\n\
-             for ($a = 0; $a -lt 30; $a++) {{\n\
-                 try {{\n\
-                     if (Test-Path -LiteralPath {old}) {{ Remove-Item -LiteralPath {old} -Force -ErrorAction Stop }}\n\
-                     Move-Item -LiteralPath {t} -Destination {old} -ErrorAction Stop\n\
-                     Move-Item -LiteralPath {s} -Destination {t} -ErrorAction Stop\n\
-                     Remove-Item -LiteralPath {old} -Force -ErrorAction SilentlyContinue\n\
-                     Log 'swapped the program file'\n\
-                     $swapped = $true\n\
-                     break\n\
-                 }} catch {{\n\
-                     Log ('swap attempt ' + ($a + 1) + ' failed: ' + $_)\n\
-                     if (-not (Test-Path -LiteralPath {t}) -and (Test-Path -LiteralPath {old})) {{\n\
-                         try {{ Move-Item -LiteralPath {old} -Destination {t} -ErrorAction Stop }} catch {{}}\n\
-                     }}\n\
-                     Start-Sleep -Milliseconds 500\n\
-                 }}\n\
+             $old = {t} + '.update-' + {new_nonce} + '.old'\n\
+             $incoming = {t} + '.update-' + {new_nonce} + '.new'\n\
+             if ((Test-Path -LiteralPath $old) -or (Test-Path -LiteralPath $incoming)) {{ Log 'attempt paths already exist; update stopped'; Confirm-Previous 'reopening unchanged build'; exit 1 }}\n\
+             try {{\n\
+                 Copy-Item -LiteralPath {s} -Destination $incoming -ErrorAction Stop\n\
+                 Move-Item -LiteralPath {t} -Destination $old -ErrorAction Stop\n\
+                 Move-Item -LiteralPath $incoming -Destination {t} -ErrorAction Stop\n\
+             }} catch {{\n\
+                 Log ('program replacement failed: ' + $_)\n\
+                 if (-not (Test-Path -LiteralPath {t}) -and (Test-Path -LiteralPath $old)) {{ Move-Item -LiteralPath $old -Destination {t} -ErrorAction SilentlyContinue }}\n\
+                 Confirm-Previous 'reopening previous build after replacement failure'\n\
+                 exit 1\n\
              }}\n\
-             if ($swapped) {{\n\
-                 Remove-Item -LiteralPath {l} -Recurse -Force -ErrorAction SilentlyContinue\n\
-             }} else {{\n\
-                 Log 'all swap attempts failed; preserved staged folder'\n\
-             }}\n\
+             $launched = Start-Confirmed {t} {new_nonce} {new_ready}\n\
+             Log ('new frontend ' + $launched.State + ': ' + $launched.Detail)\n\
+             if ($launched.State -eq 'Ready') {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath {l} -Recurse -Force -ErrorAction SilentlyContinue; exit 0 }}\n\
+             if ($launched.State -eq 'Unknown') {{ Log 'ownership unknown; installed copy, backup and staged executable retained'; exit 1 }}\n\
+             try {{\n\
+                 Move-Item -LiteralPath {t} -Destination $failed -ErrorAction Stop\n\
+                 Move-Item -LiteralPath $old -Destination {t} -ErrorAction Stop\n\
+             }} catch {{ Log ('could not restore previous executable; recovery evidence retained: ' + $_); exit 1 }}\n\
+             Confirm-Previous 'restored previous executable after unconfirmed frontend'\n\
          }}\n\
-         Log ('reopening ' + $run)\n\
-         $workDir = Split-Path -Parent $run\n\
-         try {{ Start-Process -FilePath $run -WorkingDirectory $workDir -ErrorAction Stop }} catch {{ Log ('reopen failed: ' + $_) }}\n"
+         exit 1\n"
     )
 }
 
@@ -1421,17 +1455,39 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
     #[cfg(target_os = "macos")]
     crate::mac_update::migrate_legacy_staging(data)?;
     let s = staged(data).ok_or("no newer build is staged")?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     let pid = std::process::id();
     #[cfg(windows)]
     {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let (staged, target) = swap_paths(data, &exe, None)?;
+        let expected = staged_build(data).ok_or("the staged Windows build disappeared")?;
+        let new_startup = crate::startup_receipt::ExpectedStartup::prepare(
+            data,
+            &target,
+            &expected,
+        )?;
+        let previous_startup = crate::startup_receipt::ExpectedStartup::prepare(
+            data,
+            &target,
+            &crate::build_id::Build::this(),
+        )?;
         // Run a script file with a BOM for PowerShell 5.1. WMI makes the update helper
         // independent of Consilium's process job.
         let log = install_log(data);
         let helper = data.join("update").join("install-helper.ps1");
-        let script = windows_helper_script(pid, &staged, &target, &staged_dir(data), &log);
+        let script = windows_helper_script(
+            pid,
+            &staged,
+            &target,
+            &staged_dir(data),
+            &log,
+            WindowsStartup {
+                data,
+                new_nonce: new_startup.nonce(),
+                previous_nonce: previous_startup.nonce(),
+            },
+        );
         let absolute_data = std::path::absolute(data).map_err(|e| format!("couldn't locate Consilium's update profile: {e}"))?;
         let handoff = crate::restart::windows_handoff_script(&absolute_data);
         std::fs::write(&helper, format!("\u{feff}{handoff}{script}"))
@@ -1447,24 +1503,22 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
         let build = staged_build(data).ok_or("the staged build disappeared")?;
         crate::mac_update::spawn(data, &staged_app(data), &target, build)?;
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
-        use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let appimage = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(PathBuf::from);
+        let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
         let (staged, target) = swap_paths(data, &exe, appimage.as_deref())?;
-        let pkg = matches!(staged.extension().and_then(|e| e.to_str()), Some("deb" | "rpm"));
-        let script = if pkg {
-            linux_package_script(pid, &staged, &target, &staged_dir(data))
+        let mode = if appimage.is_some() {
+            crate::linux_update::Mode::AppImage
         } else {
-            linux_helper_script(pid, &staged, &target, &staged_dir(data))
+            match staged.extension().and_then(|extension| extension.to_str()) {
+                Some("deb") => crate::linux_update::Mode::Deb,
+                Some("rpm") => crate::linux_update::Mode::Rpm,
+                _ => crate::linux_update::Mode::Portable,
+            }
         };
-        Command::new("/bin/sh").arg("-c").arg(script)
-            .env_remove("CONSILIUM_HANDOFF_NONCE")
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .process_group(0) // outlives this app's process group
-            .spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;
+        let build = staged_build(data).ok_or("the staged Linux build disappeared")?;
+        crate::linux_update::spawn(data, &staged, &target, mode, build)?;
     }
     Ok(s)
 }
@@ -1606,39 +1660,40 @@ mod tests {
     }
 
     #[test]
-    fn linux_package_helper_uses_the_package_manager() {
-        let deb = linux_package_script(7, Path::new("/d/next/Consilium.deb"), Path::new("/usr/bin/consilium"), Path::new("/d/next"));
-        assert!(deb.contains("pkexec apt-get install -y '/d/next/Consilium.deb'"));
-        assert!(deb.contains("nohup '/usr/bin/consilium'"));
-        let rpm = linux_package_script(7, Path::new("/d/next/Consilium.rpm"), Path::new("/usr/bin/consilium"), Path::new("/d/next"));
-        assert!(rpm.contains("pkexec dnf install -y '/d/next/Consilium.rpm'"));
-        assert!(!rpm.contains("apt-get"));
-    }
-
-    #[test]
-    fn linux_helper_swaps_and_restores_on_failure() {
-        let s = linux_helper_script(7, Path::new("/d/next/consilium"), Path::new("/home/user/bin/consilium"), Path::new("/d/next"));
-        assert!(s.contains("kill -0 7"));
-        assert!(s.contains("mv '/home/user/bin/consilium' '/home/user/bin/consilium.old' && mv '/d/next/consilium' '/home/user/bin/consilium'"));
-        assert!(s.contains("[ -e '/home/user/bin/consilium' ] || mv '/home/user/bin/consilium.old' '/home/user/bin/consilium'"));
-        assert!(s.trim_end().ends_with("nohup '/home/user/bin/consilium' >/dev/null 2>&1 &"));
-    }
-
-    #[test]
     fn windows_helper_swaps_restores_and_quotes() {
+        let data = Path::new(r"C:\Users\O'Neil\AppData\Roaming\c");
+        let new_nonce = "11111111-1111-4111-8111-111111111111";
+        let old_nonce = "22222222-2222-4222-8222-222222222222";
         let s = windows_helper_script(
             9,
             Path::new(r"C:\Users\O'Neil\AppData\Roaming\c\update\next\consilium.exe"),
             Path::new(r"C:\Users\O'Neil\AppData\Local\Consilium\Consilium.exe"),
             Path::new(r"C:\Users\O'Neil\AppData\Roaming\c\update\next"),
             Path::new(r"C:\Users\O'Neil\AppData\Roaming\c\update\install.log"),
+            WindowsStartup { data, new_nonce, previous_nonce: old_nonce },
         );
         assert!(s.contains("Get-Process -Id 9"));
         assert!(s.contains(r"Add-Content -LiteralPath 'C:\Users\O''Neil\AppData\Roaming\c\update\install.log'"));
-        assert!(s.contains(r"Move-Item -LiteralPath 'C:\Users\O''Neil\AppData\Local\Consilium\Consilium.exe' -Destination 'C:\Users\O''Neil\AppData\Local\Consilium\Consilium.exe.old'"));
-        assert!(s.contains("if (-not (Test-Path -LiteralPath"));
-        assert!(s.contains(r"$run = 'C:\Users\O''Neil\AppData\Local\Consilium\Consilium.exe'"));
-        assert!(s.contains("Start-Process -FilePath $run"));
+        assert!(s.contains(r"$env:CONSILIUM_DATA = 'C:\Users\O''Neil\AppData\Roaming\c'"));
+        assert!(s.contains("startup-11111111-1111-4111-8111-111111111111"));
+        assert!(s.contains("ready.json"));
+        assert!(s.contains("function Ready-MatchesChild"));
+        assert!(s.contains("$receipt.nonce -eq $nonce"));
+        assert!(s.contains("$receipt.process.pid -eq [uint32]$child.Id"));
+        assert!(s.contains("function Profile-IsFree"));
+        assert!(s.contains("$stream.Lock(0, 1)"));
+        assert!(s.contains("function Startup-FailureState"));
+        assert!(s.contains("State = (Startup-FailureState)"));
+        assert!(s.contains("function Start-Confirmed"));
+        assert!(s.contains("frontend startup confirmation timed out"));
+        assert!(s.contains("$child.Kill(); $child.WaitForExit()"));
+        assert!(s.contains(".update-' + '11111111-1111-4111-8111-111111111111' + '.old'"));
+        assert!(s.contains("Move-Item -LiteralPath $old -Destination 'C:\\Users\\O''Neil\\AppData\\Local\\Consilium\\Consilium.exe'"));
+        assert!(s.contains("ownership unknown; installed copy, backup and staged executable retained"));
+        assert!(
+            s.find("if ($child.HasExited)").unwrap()
+                < s.find("Ready-MatchesChild $ready $nonce $child").unwrap()
+        );
 
         let setup = windows_helper_script(
             9,
@@ -1646,13 +1701,62 @@ mod tests {
             Path::new(r"C:\Users\O'Neil\AppData\Local\Consilium\Consilium.exe"),
             Path::new(r"C:\Users\O'Neil\AppData\Roaming\c\update\next"),
             Path::new(r"C:\Users\O'Neil\AppData\Roaming\c\update\install.log"),
+            WindowsStartup { data, new_nonce, previous_nonce: old_nonce },
         );
         assert!(setup.contains("Start-Process -FilePath 'C:\\Users\\O''Neil\\AppData\\Roaming\\c\\update\\next\\Consilium-Windows-Setup.exe' -ArgumentList '/S', '/UPDATE' -Wait -PassThru -ErrorAction Stop"));
         assert!(setup.contains("$expected.Trim() -eq $actual.Trim()"));
         assert!(setup.contains("installer did not complete; preserved staged folder"));
-        assert!(setup.contains("DisplayIcon"));
+        assert!(setup.contains("Copy-Item -LiteralPath 'C:\\Users\\O''Neil\\AppData\\Local\\Consilium\\Consilium.exe' -Destination $backup"));
+        assert!(setup.contains("restored previous executable after failed update"));
+        assert!(setup.contains("previous frontend ' + $previous.State"));
+        assert!(!setup.contains("DisplayIcon"));
         assert!(setup.contains("if ($null -ne $p -and $p.ExitCode -eq 0)"));
-        assert!(setup.trim_end().ends_with("catch { Log ('reopen failed: ' + $_) }"));
+        assert!(setup.trim_end().ends_with("exit 1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_helper_is_valid_powershell() {
+        use std::os::windows::process::CommandExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "consilium-update-script-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let script_path = dir.join("install-helper.ps1");
+        let script = windows_helper_script(
+            9,
+            &dir.join("next/Consilium-Windows-Setup.exe"),
+            &dir.join("installed/consilium.exe"),
+            &dir.join("next"),
+            &dir.join("install.log"),
+            WindowsStartup {
+                data: &dir,
+                new_nonce: "11111111-1111-4111-8111-111111111111",
+                previous_nonce: "22222222-2222-4222-8222-222222222222",
+            },
+        );
+        std::fs::write(&script_path, format!("\u{feff}{script}")).unwrap();
+        let quoted = script_path.display().to_string().replace('\'', "''");
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "$ErrorActionPreference='Stop'; [void][ScriptBlock]::Create([IO.File]::ReadAllText('{quoted}'))"
+                ),
+            ])
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@
 
 use crate::build_id::Build;
 use crate::profile_instance::{Acquisition, ProfileInstance};
+#[cfg(unix)]
 use crate::unix_handoff::{capture, ProcessIdentity};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -11,6 +12,79 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const NONCE_ENV: &str = "CONSILIUM_HANDOFF_NONCE";
+
+#[cfg(windows)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProcessIdentity {
+    pub pid: u32,
+    pub generation: String,
+    pub exe: PathBuf,
+}
+
+/// Capture an exact Windows process generation and Win32 executable path. The creation time
+/// prevents a recycled PID from confirming or being mistaken for the child this helper started.
+#[cfg(windows)]
+fn capture(pid: u32) -> Result<Option<ProcessIdentity>, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            Ok(None)
+        } else {
+            Err(format!("can't inspect process {pid}: {error}"))
+        };
+    }
+    let result = (|| {
+        let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut exit = creation;
+        let mut kernel = creation;
+        let mut user = creation;
+        if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) }
+            == 0
+        {
+            return Err(format!(
+                "can't identify process {pid}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut path = vec![0_u16; 32_768];
+        let mut len = path.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                path.as_mut_ptr(),
+                &mut len,
+            )
+        } == 0
+        {
+            return Err(format!(
+                "can't identify process {pid}'s executable: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        path.truncate(len as usize);
+        let exe = std::fs::canonicalize(PathBuf::from(std::ffi::OsString::from_wide(&path)))
+            .map_err(|e| format!("can't resolve process {pid}'s executable: {e}"))?;
+        let ticks = (u64::from(creation.dwHighDateTime) << 32)
+            | u64::from(creation.dwLowDateTime);
+        Ok(Some(ProcessIdentity {
+            pid,
+            generation: format!("windows:{ticks}"),
+            exe,
+        }))
+    })();
+    unsafe { CloseHandle(process) };
+    result
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +174,11 @@ impl ExpectedStartup {
         self.data
             .join("watchdog")
             .join(format!("startup-{}", self.nonce))
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn nonce(&self) -> &str {
+        &self.nonce
     }
 
     pub(crate) fn configure(&self, command: &mut Command) {
@@ -601,7 +680,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn probe_launch(mode: &str) -> (PathBuf, LaunchOutcome) {
         let data =
             std::env::temp_dir().join(format!("consilium-startup-probe-{}", uuid::Uuid::new_v4()));
@@ -623,7 +702,7 @@ mod tests {
         (data, outcome)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn native_child_frontend_acknowledgement_is_observed() {
         let (data, outcome) = probe_launch("ready");
@@ -637,7 +716,7 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn native_unready_child_is_stopped_before_failure_allows_rollback() {
         let (data, outcome) = probe_launch("unready");
@@ -707,7 +786,7 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     #[ignore = "selected native-child fixture; needs explicit profile, startup nonce and mode"]
     fn startup_probe() {

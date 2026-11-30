@@ -61,9 +61,10 @@ mod toolbox;
 mod update;
 #[cfg(unix)]
 mod unix_handoff;
-#[cfg(unix)]
 mod startup_receipt;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", test))]
+mod linux_update;
+#[cfg(any(target_os = "macos", test))]
 mod mac_update;
 mod watchdog_power;
 mod watchdog_sleep;
@@ -959,7 +960,6 @@ fn ui_update_apply() -> Result<String, String> {
 /// The page confirms it started; an unconfirmed new page is replaced by the built-in one.
 #[tauri::command]
 fn ui_loaded() -> Option<String> {
-    #[cfg(unix)]
     if let Some(data) = GUI_DATA.get() {
         if let Err(error) = startup_receipt::confirm(data) {
             eprintln!("Update startup confirmation: {error}");
@@ -1649,7 +1649,6 @@ pub fn run() {
     #[cfg(windows)]
     let data = profile_instance::windows_path(&data);
     let _ = GUI_DATA.set(data.clone());
-    #[cfg(unix)]
     if let Err(error) = startup_receipt::record_starting(&data) {
         eprintln!("Update startup identity: {error}");
         return;
