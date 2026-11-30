@@ -87,12 +87,22 @@ pub(crate) mod windows {
     };
 
     pub(crate) fn app_pid(target: &Path, data: &Path) -> Result<Option<u32>, String> {
-        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        app_pid_with_inventory(target, data, sysinfo::System::new)
+    }
+
+    fn app_pid_with_inventory(
+        target: &Path,
+        data: &Path,
+        initialize: impl FnOnce() -> Result<sysinfo::System, sysinfo::Error>,
+    ) -> Result<Option<u32>, String> {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
         let target = std::fs::canonicalize(target)
             .map_err(|e| format!("can't locate the installed app: {e}"))?;
         let data = std::fs::canonicalize(data)
             .map_err(|e| format!("can't locate Consilium's profile: {e}"))?;
-        let mut system = System::new();
+        let mut system = initialize().map_err(|e| {
+            format!("couldn't inspect running Consilium processes; restart was not armed: {e}")
+        })?;
         let kind = ProcessRefreshKind::nothing()
             .with_exe(UpdateKind::Always)
             .with_cmd(UpdateKind::Always);
@@ -157,6 +167,26 @@ pub(crate) mod windows {
             [] => Ok(None),
             [pid] => Ok(Some(*pid)),
             _ => Err("more than one Consilium window is running for this profile".into()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn unavailable_process_inventory_cannot_select_or_relaunch_an_app() {
+            for error in [
+                sysinfo::Error::Unsupported,
+                sysinfo::Error::Io(std::io::ErrorKind::PermissionDenied.into()),
+            ] {
+                let result = super::app_pid_with_inventory(
+                    &std::env::current_exe().unwrap(),
+                    &std::env::current_dir().unwrap(),
+                    || Err(error),
+                );
+                let error = result.unwrap_err();
+                assert!(error.contains("couldn't inspect running Consilium processes"));
+                assert!(error.contains("restart was not armed"));
+            }
         }
     }
 
