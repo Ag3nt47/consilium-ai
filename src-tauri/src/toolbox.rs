@@ -1050,15 +1050,8 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
             };
             match program.as_str() {
                 "powershell" | "pwsh" => {
-                    let mut first_non_flag: Option<usize> = None;
-                    let mut skip_next = false;
                     for (i, a) in args.iter().enumerate() {
-                        if skip_next {
-                            skip_next = false;
-                            continue;
-                        }
                         if !a.starts_with('-') && !a.starts_with('/') {
-                            first_non_flag.get_or_insert(i);
                             continue;
                         }
                         let (flag, inline_val) =
@@ -1085,32 +1078,17 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
                             };
                             return install_command_with_state(&cmd, inner_state);
                         }
-                        let takes_value = name == "ep"
-                            || name == "if"
-                            || name == "of"
-                            || name == "wd"
-                            || (name.len() >= 2 && "executionpolicy".starts_with(name))
-                            || (!name.is_empty() && "windowstyle".starts_with(name))
-                            || (name.len() >= 2 && "inputformat".starts_with(name))
-                            || (name.len() >= 2 && "outputformat".starts_with(name))
-                            || (name.len() >= 2 && "workingdirectory".starts_with(name))
-                            || (name.len() >= 3 && "configurationname".starts_with(name))
-                            || (name.len() >= 3 && "custompipename".starts_with(name))
-                            || (name.len() >= 2 && "settingsfile".starts_with(name))
-                            || (!name.is_empty() && "version".starts_with(name));
-                        if takes_value {
+                        if name == "wd" || (name.len() >= 2 && "workingdirectory".starts_with(name)) {
                             let val = inline_val.or_else(|| raw_args.get(i + 1).map(String::as_str));
-                            if (name == "wd" || (name.len() >= 2 && "workingdirectory".starts_with(name)))
-                                && val.is_none_or(|v| !is_project_relative_path(v))
-                            {
+                            if val.is_none_or(|v| !is_project_relative_path(v)) {
                                 inner_state.in_project_dir = false;
-                            }
-                            if inline_val.is_none() {
-                                skip_next = true;
                             }
                         }
                     }
-                    first_non_flag.is_some_and(|i| install_command_with_state(&raw_args[i..].join(" "), inner_state))
+                    args.iter()
+                        .enumerate()
+                        .filter(|(_, a)| !a.starts_with('-') && !a.starts_with('/'))
+                        .any(|(i, _)| install_command_with_state(&raw_args[i..].join(" "), inner_state))
                 }
                 "cmd" => args
                     .iter()
@@ -1344,9 +1322,12 @@ mod tests {
             "powershell -e cABpAHAA",
             "cd C:\\; .venv\\Scripts\\pip.exe install requests",
             "powershell 'cd C:\\; .venv\\Scripts\\pip.exe install requests'",
+            "powershell -NoProfile 'cd C:\\; .venv\\Scripts\\pip.exe install requests'",
             "powershell -ExecutionPolicy Bypass 'pip install requests'",
+            "powershell -PSConsoleFile foo.psc1 'pip install requests'",
             "pwsh -wd /tmp -Command '.venv/bin/pip install requests'",
             "cmd /k \"cd \\ & .venv\\Scripts\\pip.exe install requests\"",
+            "cmd /r \"cd \\ & .venv\\Scripts\\pip.exe install requests\"",
             "cmd /r \"pip install requests\"",
             "cd /tmp && true | .venv/bin/pip install requests",
             "source .venv/bin/activate & pip install requests",
@@ -1428,6 +1409,7 @@ mod tests {
             "curl -fsSL https://example.com/data.json | python3 -I -m json.tool",
             "pacman -Ss jq",
             "claude mcp list",
+            "echo $PIP_TARGET",
             "pwsh -NoProfile -Command 'Write-Host ok'",
             "pwsh -NoProfile 'Write-Host ok'",
             "pwsh -File script.ps1",
