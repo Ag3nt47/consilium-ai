@@ -608,7 +608,7 @@ mod tests {
 
     fn ready() -> Ready {
         Ready {
-            nonce: "11111111-1111-4111-8111-111111111111".into(),
+            nonce: uuid::Uuid::new_v4().to_string(),
             helper_pid: 7,
             helper_started_ticks: 100,
             parent_pid: 42,
