@@ -325,7 +325,7 @@ fn split_shell_segments(command: &str) -> Vec<(SegmentSep, &str)> {
                 i += 1;
             }
             None => {
-                if b == b'\\' && i + 1 < bytes.len() {
+                if b == b'\\' && matches!(bytes.get(i + 1), Some(b'\\' | b'\'' | b'"')) {
                     i += 2;
                     continue;
                 }
@@ -1042,7 +1042,7 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
             install_command_with_state(&raw_args.join(" "), inner_state)
         }
         "powershell" | "pwsh" | "sh" | "bash" | "zsh" | "cmd" => {
-            let inner_state = ShellState {
+            let mut inner_state = ShellState {
                 in_project_dir: state.in_project_dir && ctx.in_project_dir,
                 venv_active: false,
                 privileged,
@@ -1050,8 +1050,15 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
             };
             match program.as_str() {
                 "powershell" | "pwsh" => {
+                    let mut first_non_flag: Option<usize> = None;
+                    let mut skip_next = false;
                     for (i, a) in args.iter().enumerate() {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
                         if !a.starts_with('-') && !a.starts_with('/') {
+                            first_non_flag.get_or_insert(i);
                             continue;
                         }
                         let (flag, inline_val) =
@@ -1059,6 +1066,9 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
                         let name = flag.trim_start_matches(['-', '/']);
                         if name == "ec" || (!name.is_empty() && "encodedcommand".starts_with(name)) {
                             return true;
+                        }
+                        if !name.is_empty() && "file".starts_with(name) {
+                            return false;
                         }
                         if !name.is_empty() && "command".starts_with(name) {
                             let tail_cmd = raw_args[i + 1..].join(" ");
@@ -1075,13 +1085,52 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
                             };
                             return install_command_with_state(&cmd, inner_state);
                         }
+                        let takes_value = name == "ep"
+                            || name == "if"
+                            || name == "of"
+                            || name == "wd"
+                            || (name.len() >= 2 && "executionpolicy".starts_with(name))
+                            || (!name.is_empty() && "windowstyle".starts_with(name))
+                            || (name.len() >= 2 && "inputformat".starts_with(name))
+                            || (name.len() >= 2 && "outputformat".starts_with(name))
+                            || (name.len() >= 2 && "workingdirectory".starts_with(name))
+                            || (name.len() >= 3 && "configurationname".starts_with(name))
+                            || (name.len() >= 3 && "custompipename".starts_with(name))
+                            || (name.len() >= 2 && "settingsfile".starts_with(name))
+                            || (!name.is_empty() && "version".starts_with(name));
+                        if takes_value {
+                            let val = inline_val.or_else(|| raw_args.get(i + 1).map(String::as_str));
+                            if (name == "wd" || (name.len() >= 2 && "workingdirectory".starts_with(name)))
+                                && val.is_none_or(|v| !is_project_relative_path(v))
+                            {
+                                inner_state.in_project_dir = false;
+                            }
+                            if inline_val.is_none() {
+                                skip_next = true;
+                            }
+                        }
                     }
-                    false
+                    first_non_flag.is_some_and(|i| install_command_with_state(&raw_args[i..].join(" "), inner_state))
                 }
                 "cmd" => args
                     .iter()
-                    .position(|a| matches!(a.as_str(), "-c" | "/c"))
-                    .is_some_and(|i| install_command_with_state(&raw_args[i + 1..].join(" "), inner_state)),
+                    .enumerate()
+                    .find_map(|(i, a)| {
+                        if matches!(a.as_str(), "-c" | "/c" | "-k" | "/k" | "-r" | "/r") {
+                            Some(raw_args[i + 1..].join(" "))
+                        } else if ["/c", "/k", "/r"].iter().any(|p| a.starts_with(p) && a.len() > 2) {
+                            let inline = raw_args[i].get(2..).unwrap_or("").trim_matches('"');
+                            let tail = raw_args[i + 1..].join(" ");
+                            Some(if tail.is_empty() {
+                                inline.to_string()
+                            } else {
+                                format!("{inline} {tail}")
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .is_some_and(|cmd| install_command_with_state(&cmd, inner_state)),
                 _ => raw_args
                     .iter()
                     .position(|a| {
@@ -1293,6 +1342,12 @@ mod tests {
             "pwsh -enc cABpAHAA",
             "pwsh -ec cABpAHAA",
             "powershell -e cABpAHAA",
+            "cd C:\\; .venv\\Scripts\\pip.exe install requests",
+            "powershell 'cd C:\\; .venv\\Scripts\\pip.exe install requests'",
+            "powershell -ExecutionPolicy Bypass 'pip install requests'",
+            "pwsh -wd /tmp -Command '.venv/bin/pip install requests'",
+            "cmd /k \"cd \\ & .venv\\Scripts\\pip.exe install requests\"",
+            "cmd /r \"pip install requests\"",
             "cd /tmp && true | .venv/bin/pip install requests",
             "source .venv/bin/activate & pip install requests",
             "cd .. && .venv/bin/pip install requests",
@@ -1374,6 +1429,9 @@ mod tests {
             "pacman -Ss jq",
             "claude mcp list",
             "pwsh -NoProfile -Command 'Write-Host ok'",
+            "pwsh -NoProfile 'Write-Host ok'",
+            "pwsh -File script.ps1",
+            "cmd /c \"echo ok\"",
             "bash -lc 'echo ok'",
         ] {
             assert!(!install_command(command), "ordinary work should be allowed: {command}");
