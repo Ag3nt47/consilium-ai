@@ -298,40 +298,11 @@ pub(crate) struct WindowsStartup<'a> {
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn windows_helper_script(
-    pid: u32,
-    staged: &Path,
-    target: &Path,
-    leftover: &Path,
-    log: &Path,
-    startup: WindowsStartup<'_>,
-) -> String {
-    let WindowsStartup { data, new_nonce, previous_nonce } = startup;
-    let (s, t, l, g, d) = (
-        ps_quote(staged),
-        ps_quote(target),
-        ps_quote(leftover),
-        ps_quote(log),
-        ps_quote(data),
-    );
-    let new_ready = ps_quote(
-        &data
-            .join("watchdog")
-            .join(format!("startup-{new_nonce}"))
-            .join("ready.json"),
-    );
-    let previous_ready = ps_quote(
-        &data
-            .join("watchdog")
-            .join(format!("startup-{previous_nonce}"))
-            .join("ready.json"),
-    );
-    let new_nonce = ps_quote(Path::new(new_nonce));
-    let previous_nonce = ps_quote(Path::new(previous_nonce));
+fn windows_startup_functions(data: &Path) -> String {
+    let data = ps_quote(data);
     format!(
-        "$ErrorActionPreference = 'SilentlyContinue'\n\
-         function Log($m) {{ Add-Content -LiteralPath {g} -Value ((Get-Date -Format o) + ' ' + $m) }}\n\
-         $profileLock = Join-Path {d} 'gui-instance.lock'\n\
+        "$profileData = {data}\n\
+         $profileLock = Join-Path $profileData 'gui-instance.lock'\n\
          function Profile-IsFree {{\n\
              $stream = $null\n\
              try {{\n\
@@ -349,9 +320,47 @@ pub(crate) fn windows_helper_script(
                  $receipt = Get-Content -LiteralPath $ready -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop\n\
                  return ($receipt.nonce -eq $nonce -and [uint32]$receipt.process.pid -eq [uint32]$child.Id)\n\
              }} catch {{ return $false }}\n\
-         }}\n\
+         }}\n"
+    )
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_helper_script(
+    pid: u32,
+    staged: &Path,
+    target: &Path,
+    leftover: &Path,
+    log: &Path,
+    startup: WindowsStartup<'_>,
+) -> String {
+    let WindowsStartup { data, new_nonce, previous_nonce } = startup;
+    let (s, t, l, g) = (
+        ps_quote(staged),
+        ps_quote(target),
+        ps_quote(leftover),
+        ps_quote(log),
+    );
+    let startup_functions = windows_startup_functions(data);
+    let new_ready = ps_quote(
+        &data
+            .join("watchdog")
+            .join(format!("startup-{new_nonce}"))
+            .join("ready.json"),
+    );
+    let previous_ready = ps_quote(
+        &data
+            .join("watchdog")
+            .join(format!("startup-{previous_nonce}"))
+            .join("ready.json"),
+    );
+    let new_nonce = ps_quote(Path::new(new_nonce));
+    let previous_nonce = ps_quote(Path::new(previous_nonce));
+    format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\n\
+         function Log($m) {{ Add-Content -LiteralPath {g} -Value ((Get-Date -Format o) + ' ' + $m) }}\n\
+         {startup_functions}\
          function Start-Confirmed($path, $nonce, $ready) {{\n\
-             $env:CONSILIUM_DATA = {d}\n\
+             $env:CONSILIUM_DATA = $profileData\n\
              $env:CONSILIUM_HANDOFF_NONCE = $nonce\n\
              $workDir = Split-Path -Parent $path\n\
              try {{ $child = Start-Process -FilePath $path -WorkingDirectory $workDir -PassThru -ErrorAction Stop }} catch {{\n\
@@ -1674,7 +1683,8 @@ mod tests {
         );
         assert!(s.contains("Get-Process -Id 9"));
         assert!(s.contains(r"Add-Content -LiteralPath 'C:\Users\O''Neil\AppData\Roaming\c\update\install.log'"));
-        assert!(s.contains(r"$env:CONSILIUM_DATA = 'C:\Users\O''Neil\AppData\Roaming\c'"));
+        assert!(s.contains(r"$profileData = 'C:\Users\O''Neil\AppData\Roaming\c'"));
+        assert!(s.contains(r"$env:CONSILIUM_DATA = $profileData"));
         assert!(s.contains("startup-11111111-1111-4111-8111-111111111111"));
         assert!(s.contains("ready.json"));
         assert!(s.contains("function Ready-MatchesChild"));
@@ -1756,6 +1766,62 @@ mod tests {
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_profile_probe_matches_the_native_lock_and_receipt_pid() {
+        use std::os::windows::process::CommandExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "consilium-update-lock-probe-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let owner = match crate::profile_instance::ProfileInstance::acquire(&dir).unwrap() {
+            crate::profile_instance::Acquisition::Acquired(owner) => owner,
+            crate::profile_instance::Acquisition::Busy { .. } => panic!("new test profile is busy"),
+        };
+        let ready = dir.join("ready.json");
+        let nonce = "11111111-1111-4111-8111-111111111111";
+        let functions = windows_startup_functions(&dir);
+        let probe = format!(
+            "$ErrorActionPreference = 'Stop'\n{functions}\
+             $nonce = '{nonce}'\n\
+             $ready = {}\n\
+             $child = [Diagnostics.Process]::GetCurrentProcess()\n\
+             @{{ nonce = $nonce; process = @{{ pid = [uint32]$PID }} }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $ready -Encoding UTF8\n\
+             if (-not (Ready-MatchesChild $ready $nonce $child)) {{ exit 11 }}\n\
+             @{{ nonce = $nonce; process = @{{ pid = [uint32]0 }} }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $ready -Encoding UTF8\n\
+             if (Ready-MatchesChild $ready $nonce $child) {{ exit 12 }}\n\
+             if (Profile-IsFree) {{ exit 13 }}\n",
+            ps_quote(&ready),
+        );
+        let run = |script: &str| {
+            std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap()
+        };
+        let busy = run(&probe);
+        assert!(
+            busy.status.success(),
+            "{}",
+            String::from_utf8_lossy(&busy.stderr)
+        );
+
+        drop(owner);
+        let free = run(&format!(
+            "$ErrorActionPreference = 'Stop'\n{functions}\
+             if (-not (Profile-IsFree)) {{ exit 14 }}\n"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            free.status.success(),
+            "{}",
+            String::from_utf8_lossy(&free.stderr)
         );
     }
 
