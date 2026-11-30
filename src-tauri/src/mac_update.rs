@@ -3,7 +3,9 @@
 
 use crate::build_id::Build;
 use crate::profile_instance::{Acquisition, ProfileInstance};
-use crate::startup_receipt::{self, LaunchOutcome};
+#[cfg(target_os = "macos")]
+use crate::startup_receipt;
+use crate::startup_receipt::LaunchOutcome;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -294,7 +296,9 @@ trait Launcher {
     fn launch(&mut self, data: &Path, exe: &Path, build: &Build) -> LaunchOutcome;
 }
 
+#[cfg(target_os = "macos")]
 struct NativeLauncher;
+#[cfg(target_os = "macos")]
 impl Launcher for NativeLauncher {
     fn launch(&mut self, data: &Path, exe: &Path, build: &Build) -> LaunchOutcome {
         startup_receipt::launch(data, exe, build)
@@ -312,6 +316,16 @@ fn claim_profile(data: &Path) -> Result<ProfileInstance, String> {
 
 struct InstallationClaim {
     _file: std::fs::File,
+    creator_pid: u32,
+}
+
+impl Drop for InstallationClaim {
+    fn drop(&mut self) {
+        // Only this worker can end its transaction; an inherited child closes just its fd.
+        if self.creator_pid == std::process::id() {
+            let _ = self._file.unlock();
+        }
+    }
 }
 
 fn claim_installation(data: &Path, request: &Request) -> Result<InstallationClaim, String> {
@@ -329,7 +343,10 @@ fn claim_installation(data: &Path, request: &Request) -> Result<InstallationClai
         .map_err(|e| format!("open installed-target update lock: {e}"))?;
     file.try_lock()
         .map_err(|e| format!("another profile is updating this installed bundle: {e}"))?;
-    Ok(InstallationClaim { _file: file })
+    Ok(InstallationClaim {
+        _file: file,
+        creator_pid: std::process::id(),
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -353,25 +370,44 @@ fn exchange_bundles(first: &Path, second: &Path) -> Result<(), String> {
 // other hosts run the same transaction/receipt filesystem tests against isolated fixtures.
 #[cfg(not(target_os = "macos"))]
 fn exchange_bundles(first: &Path, second: &Path) -> Result<(), String> {
+    let rename = |from: &Path, to: &Path| {
+        for attempt in 0..5 {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if cfg!(windows)
+                        && error.kind() == std::io::ErrorKind::PermissionDenied
+                        && attempt < 4 =>
+                {
+                    // This is only the non-macOS test emulator. Windows can temporarily
+                    // retain the old directory name after the preceding rename. The
+                    // production macOS path above uses one atomic renamex_np exchange.
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("each rename attempt returns or continues");
+    };
     let saved = first.with_extension(format!("exchange-{}", uuid::Uuid::new_v4()));
-    std::fs::rename(first, &saved).map_err(|e| {
+    rename(first, &saved).map_err(|e| {
         format!(
             "save exchange source {} as {}: {e}",
             first.display(),
             saved.display()
         )
     })?;
-    if let Err(error) = std::fs::rename(second, first) {
-        let restored = std::fs::rename(&saved, first);
+    if let Err(error) = rename(second, first) {
+        let restored = rename(&saved, first);
         return Err(format!(
             "exchange second directory {} into {}: {error}; restored source: {restored:?}",
             second.display(),
             first.display()
         ));
     }
-    if let Err(error) = std::fs::rename(&saved, second) {
-        let restored_second = std::fs::rename(first, second);
-        let restored_first = std::fs::rename(&saved, first);
+    if let Err(error) = rename(&saved, second) {
+        let restored_second = rename(first, second);
+        let restored_first = rename(&saved, first);
         return Err(format!("complete exchange {} into {}: {error}; restored second: {restored_second:?}; restored first: {restored_first:?}", saved.display(), second.display()));
     }
     Ok(())
@@ -531,6 +567,7 @@ fn transact_with(
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn worker_main(data: &Path, nonce: &str) -> Result<(), String> {
     let (context, (request, installation)) =
         crate::unix_handoff::enter_with_claim(data, nonce, "update", |payload| {
@@ -658,7 +695,8 @@ mod tests {
     fn unknown_live_owner_preserves_installed_and_previous_copies() {
         let (data, request) = fixture();
         let mut script = Script([LaunchOutcome::Unknown("unidentified live GUI".into())].into());
-        assert!(transact(&data, &request, &mut script).is_err());
+        let error = transact(&data, &request, &mut script).unwrap_err();
+        assert!(error.contains("unidentified live GUI"), "{error}");
         assert_eq!(std::fs::read(executable(&request.target)).unwrap(), b"new");
         assert_eq!(std::fs::read(executable(&request.backup)).unwrap(), b"old");
         std::fs::remove_dir_all(data).unwrap();
@@ -778,6 +816,41 @@ mod tests {
         migrate_known_paths(&data, None, |_| panic!("an active bundle was unregistered")).unwrap();
         assert!(legacy.exists());
         assert!(installed_bundle(&data, &executable(&legacy)).is_err());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn an_inherited_handle_cannot_extend_an_installed_target_claim() {
+        let (data, request) = fixture();
+        let held = claim_installation(&data, &request).unwrap();
+        let inherited = held._file.try_clone().unwrap();
+        assert!(claim_installation(&data, &request).is_err());
+        drop(held);
+        let next = claim_installation(&data, &request)
+            .expect("the completed transaction must release its installed-target claim");
+        assert!(claim_installation(&data, &request).is_err());
+        drop(inherited);
+        assert!(claim_installation(&data, &request).is_err());
+        drop(next);
+        assert!(request.target.with_extension("update.lock").is_file());
+        assert_eq!(std::fs::read(executable(&request.target)).unwrap(), b"old");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_noncreator_drop_does_not_unlock_an_inherited_installed_target_claim() {
+        let (data, request) = fixture();
+        let mut held = claim_installation(&data, &request).unwrap();
+        assert_eq!(held.creator_pid, std::process::id());
+        let inherited = held._file.try_clone().unwrap();
+        // Exercise the child ownership branch without freeing allocated fixture data after fork.
+        held.creator_pid = std::process::id().wrapping_add(1);
+        drop(held);
+        assert!(claim_installation(&data, &request).is_err());
+        drop(inherited);
+        let next = claim_installation(&data, &request).unwrap();
+        drop(next);
         std::fs::remove_dir_all(data).unwrap();
     }
 

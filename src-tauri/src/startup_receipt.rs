@@ -2,15 +2,137 @@
 //! The updater owns backup cleanup; an unrelated or late GUI can never confirm its attempt.
 
 use crate::build_id::Build;
+#[cfg(any(unix, test))]
 use crate::profile_instance::{Acquisition, ProfileInstance};
+#[cfg(unix)]
 use crate::unix_handoff::{capture, ProcessIdentity};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(any(unix, test))]
 use std::process::{Command, Stdio};
+#[cfg(any(unix, test))]
 use std::time::{Duration, Instant};
 
 const NONCE_ENV: &str = "CONSILIUM_HANDOFF_NONCE";
+
+#[cfg(windows)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProcessIdentity {
+    pub pid: u32,
+    pub generation: String,
+    pub exe: PathBuf,
+}
+
+/// Capture an exact Windows process generation and Win32 executable path. The creation time
+/// prevents a recycled PID from confirming or being mistaken for the child this helper started.
+#[cfg(windows)]
+fn capture(pid: u32) -> Result<Option<ProcessIdentity>, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+
+    capture_windows_with_image(pid, |process| {
+        let mut path = vec![0_u16; 32_768];
+        let mut len = path.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len)
+        } == 0
+        {
+            return Err(format!(
+                "can't identify process {pid}'s executable: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        path.truncate(len as usize);
+        std::fs::canonicalize(PathBuf::from(std::ffi::OsString::from_wide(&path)))
+            .map_err(|e| format!("can't resolve process {pid}'s executable: {e}"))
+    })
+}
+
+#[cfg(windows)]
+fn windows_process_ended(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    pid: u32,
+) -> Result<bool, String> {
+    use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    // A process object is signaled only after termination. Unlike an exit code or
+    // GetProcessTimes' undefined live exit FILETIME, this also handles exit code 259.
+    match unsafe { WaitForSingleObject(process, 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        WAIT_FAILED => Err(format!(
+            "can't determine whether process {pid} exited: {}",
+            std::io::Error::last_os_error()
+        )),
+        state => Err(format!("unexpected process {pid} wait state: {state}")),
+    }
+}
+
+#[cfg(windows)]
+fn capture_windows_with_image(
+    pid: u32,
+    image: impl FnOnce(windows_sys::Win32::Foundation::HANDLE) -> Result<PathBuf, String>,
+) -> Result<Option<ProcessIdentity>, String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if process.is_null() {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            Ok(None)
+        } else {
+            Err(format!("can't inspect process {pid}: {error}"))
+        };
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let handle = process.as_raw_handle();
+    if windows_process_ended(handle, pid)? {
+        return Ok(None);
+    }
+    let result = (|| {
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = creation;
+        let mut kernel = creation;
+        let mut user = creation;
+        if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0
+        {
+            return Err(format!(
+                "can't identify process {pid}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let exe = image(handle)?;
+        let ticks = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        Ok(Some(ProcessIdentity {
+            pid,
+            generation: format!("windows:{ticks}"),
+            exe,
+        }))
+    })();
+    // Exit may unmap the image after the first check. Resolve the result against
+    // the same retained kernel object, without reopening a possibly recycled PID.
+    if windows_process_ended(handle, pid)? {
+        Ok(None)
+    } else {
+        result
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +155,7 @@ struct Receipt {
     indirect_image: bool,
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug)]
 pub(crate) enum LaunchOutcome {
     Ready,
@@ -102,6 +225,12 @@ impl ExpectedStartup {
             .join(format!("startup-{}", self.nonce))
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    #[cfg(any(unix, test))]
     pub(crate) fn configure(&self, command: &mut Command) {
         command
             .env("CONSILIUM_DATA", &self.data)
@@ -117,6 +246,7 @@ impl ExpectedStartup {
             && compatible(&self.build, &receipt.build)
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn confirmed(&self, process: &ProcessIdentity) -> bool {
         read_json::<Receipt>(&self.dir().join("ready.json"))
             .is_ok_and(|receipt| self.accepts(&receipt, process))
@@ -203,6 +333,7 @@ pub(crate) fn confirm(data: &Path) -> Result<(), String> {
     write_json(&expected.dir().join("ready.json"), &current)
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn profile_is_free(data: &Path) -> Result<bool, String> {
     match ProfileInstance::acquire(data).map_err(|e| e.to_string())? {
         Acquisition::Acquired(guard) => {
@@ -215,6 +346,7 @@ pub(crate) fn profile_is_free(data: &Path) -> Result<bool, String> {
 
 /// Launch the exact executable as an owned native child, rather than trusting `open` acceptance.
 /// A timed-out child is retired only while its PID generation still matches our captured child.
+#[cfg(unix)]
 pub(crate) fn launch(data: &Path, executable: &Path, build: &Build) -> LaunchOutcome {
     launch_configured(
         data,
@@ -226,6 +358,7 @@ pub(crate) fn launch(data: &Path, executable: &Path, build: &Build) -> LaunchOut
     )
 }
 
+#[cfg(any(unix, test))]
 fn launch_configured(
     data: &Path,
     executable: &Path,
@@ -245,6 +378,7 @@ fn launch_configured(
     )
 }
 
+#[cfg(any(unix, test))]
 fn launch_with_capture(
     data: &Path,
     executable: &Path,
@@ -532,6 +666,125 @@ mod tests {
         assert!(!compatible(&expected, &actual));
     }
 
+    #[cfg(windows)]
+    struct WindowsCaptureChild {
+        child: std::process::Child,
+        data: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl WindowsCaptureChild {
+        fn spawn() -> Self {
+            let data = std::env::temp_dir().join(format!(
+                "consilium-windows-capture-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir(&data).unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let selected = format!("{module}::windows_capture_exit_probe");
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &selected, "--ignored", "--nocapture"])
+                .env("CONSILIUM_WINDOWS_CAPTURE_EXIT", data.join("exit"))
+                .env_remove(NONCE_ENV)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            Self { child, data }
+        }
+
+        fn finish(&mut self) {
+            std::fs::write(self.data.join("exit"), b"exit").unwrap();
+            // 259 is also STILL_ACTIVE: only kernel-object signaling proves exit.
+            assert_eq!(self.child.wait().unwrap().code(), Some(259));
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for WindowsCaptureChild {
+        fn drop(&mut self) {
+            // This handle belongs only to the test child, including after PID reuse.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.data);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_capture_preserves_live_identity_and_image_query_errors() {
+        let pid = std::process::id();
+        let identity = capture(pid).unwrap().unwrap();
+        assert_eq!(identity.pid, pid);
+        assert!(identity.generation.starts_with("windows:"));
+        assert_eq!(
+            identity.exe,
+            std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap()
+        );
+        let error = capture_windows_with_image(pid, |_| Err("injected image query failure".into()))
+            .unwrap_err();
+        assert_eq!(error, "injected image query failure");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_capture_retained_terminated_process_is_absent_before_image_query() {
+        use std::os::windows::io::AsRawHandle;
+
+        let mut probe = WindowsCaptureChild::spawn();
+        let pid = probe.child.id();
+        probe.finish();
+        assert!(windows_process_ended(probe.child.as_raw_handle(), pid).unwrap());
+        assert!(capture(pid).unwrap().is_none());
+        assert!(capture_windows_with_image(pid, |_| {
+            panic!("a terminated process must not require a readable image")
+        })
+        .unwrap()
+        .is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_capture_rechecks_the_same_handle_when_exit_races_image_query() {
+        let mut probe = WindowsCaptureChild::spawn();
+        let pid = probe.child.id();
+        let mut queried_image = false;
+        let captured = capture_windows_with_image(pid, |_| {
+            queried_image = true;
+            probe.finish();
+            Err("injected image query failure after owned child exit".into())
+        })
+        .unwrap();
+        assert!(queried_image, "the child must be live at the initial check");
+        assert!(captured.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_capture_failed_liveness_query_is_not_proof_of_exit() {
+        assert!(windows_process_ended(std::ptr::null_mut(), std::process::id()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "selected owned-child fixture; requires its explicit exit marker"]
+    fn windows_capture_exit_probe() {
+        let marker = PathBuf::from(
+            std::env::var_os("CONSILIUM_WINDOWS_CAPTURE_EXIT")
+                .expect("explicit fixture exit marker required"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !marker.is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "fixture exit was never requested"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::process::exit(259);
+    }
+
     #[test]
     fn initial_capture_error_does_not_abandon_a_naturally_exiting_owned_child() {
         let data =
@@ -601,7 +854,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn probe_launch(mode: &str) -> (PathBuf, LaunchOutcome) {
         let data =
             std::env::temp_dir().join(format!("consilium-startup-probe-{}", uuid::Uuid::new_v4()));
@@ -623,7 +876,7 @@ mod tests {
         (data, outcome)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn native_child_frontend_acknowledgement_is_observed() {
         let (data, outcome) = probe_launch("ready");
@@ -637,7 +890,7 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn native_unready_child_is_stopped_before_failure_allows_rollback() {
         let (data, outcome) = probe_launch("unready");
@@ -707,7 +960,7 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     #[ignore = "selected native-child fixture; needs explicit profile, startup nonce and mode"]
     fn startup_probe() {

@@ -801,7 +801,16 @@ pub(crate) fn worker_main(args: &[String]) -> i32 {
     }
     let result = match kind.as_str() {
         "restart" => crate::restart::worker_main(data, nonce),
-        "update" => crate::mac_update::worker_main(data, nonce),
+        "update" => {
+            #[cfg(target_os = "macos")]
+            {
+                crate::mac_update::worker_main(data, nonce)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                crate::linux_update::worker_main(data, nonce)
+            }
+        }
         _ => unreachable!(),
     };
     if let Err(error) = result {

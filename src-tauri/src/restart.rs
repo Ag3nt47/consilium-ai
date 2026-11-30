@@ -1,6 +1,21 @@
 use std::path::Path;
 
-fn lock_file(path: &Path) -> Result<std::fs::File, String> {
+struct RestartLease {
+    file: std::fs::File,
+    creator_pid: u32,
+}
+
+impl Drop for RestartLease {
+    fn drop(&mut self) {
+        if self.creator_pid == std::process::id() {
+            // A duplicated or fork-inherited descriptor must not extend this lease.
+            // If unlocking fails, closing our handle leaves any inherited lock intact.
+            let _ = self.file.unlock();
+        }
+    }
+}
+
+fn lock_file(path: &Path) -> Result<RestartLease, String> {
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -16,7 +31,10 @@ fn lock_file(path: &Path) -> Result<std::fs::File, String> {
             format!("couldn't lock Consilium's restart state: {error}")
         }
     })?;
-    Ok(lock)
+    Ok(RestartLease {
+        file: lock,
+        creator_pid: std::process::id(),
+    })
 }
 
 /// The detached helper holds its own lock after the original process's exit lock is released.
@@ -35,7 +53,7 @@ pub(crate) fn windows_handoff_script(data: &Path) -> String {
 
 /// An installer and a relaunch must never both be armed for the same app exit.
 pub(crate) struct ExitClaim {
-    _lock: std::fs::File,
+    _lock: RestartLease,
 }
 
 impl ExitClaim {
@@ -211,6 +229,172 @@ mod handoff_tests {
     }
 
     #[test]
+    fn a_duplicate_descriptor_cannot_extend_an_exit_claim_or_release_its_successor() {
+        let scratch = Scratch::new();
+        let first = ExitClaim::take(&scratch.0).unwrap();
+        let duplicate = first._lock.file.try_clone().unwrap();
+        assert!(ExitClaim::take(&scratch.0).is_err());
+        drop(first);
+        let next = ExitClaim::take(&scratch.0)
+            .expect("the owner's drop ends its lease even while a duplicate remains open");
+        assert!(ExitClaim::take(&scratch.0).is_err());
+        drop(duplicate);
+        assert!(ExitClaim::take(&scratch.0).is_err());
+        drop(next);
+        assert!(ExitClaim::take(&scratch.0).is_ok());
+    }
+
+    #[test]
+    fn a_duplicate_detached_descriptor_cannot_extend_the_helper_lease() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("watchdog/detached-exit.lock");
+        let helper = lock_file(&path).unwrap();
+        let duplicate = helper.file.try_clone().unwrap();
+        assert!(ExitClaim::take(&scratch.0).is_err());
+        // A failed detached probe must also relinquish its own exit claim.
+        let exit = lock_file(&scratch.0.join("watchdog/exit.lock")).unwrap();
+        drop(exit);
+        drop(helper);
+        let next = ExitClaim::take(&scratch.0).unwrap();
+        drop(duplicate);
+        assert!(ExitClaim::take(&scratch.0).is_err());
+        drop(next);
+        assert!(ExitClaim::take(&scratch.0).is_ok());
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn a_noncreator_drop_cannot_unlock_an_inherited_restart_lease() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("watchdog/exit.lock");
+        let mut inherited = lock_file(&path).unwrap();
+        let original = inherited.file.try_clone().unwrap();
+        inherited.creator_pid = inherited.creator_pid.wrapping_add(1);
+        drop(inherited);
+        assert!(lock_file(&path).is_err());
+        drop(original);
+        assert!(lock_file(&path).is_ok());
+    }
+
+    #[cfg(unix)]
+    fn assert_forked_restart_lease_lifetime(drop_in_child: bool) {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::time::{Duration, Instant};
+
+        fn pipe() -> (OwnedFd, OwnedFd) {
+            let mut descriptors = [0; 2];
+            assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
+            unsafe {
+                (
+                    OwnedFd::from_raw_fd(descriptors[0]),
+                    OwnedFd::from_raw_fd(descriptors[1]),
+                )
+            }
+        }
+
+        struct Child {
+            pid: libc::pid_t,
+            release: Option<OwnedFd>,
+        }
+        impl Drop for Child {
+            fn drop(&mut self) {
+                // EOF releases this exact child even when the parent assertion panics.
+                drop(self.release.take());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut status = 0;
+                loop {
+                    let state = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+                    if state == -1
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    if state != 0 {
+                        return; // Never signal a reaped child or a reused PID.
+                    }
+                    if Instant::now() >= deadline {
+                        unsafe {
+                            libc::kill(self.pid, libc::SIGKILL);
+                            while libc::waitpid(self.pid, &mut status, 0) == -1
+                                && std::io::Error::last_os_error().kind()
+                                    == std::io::ErrorKind::Interrupted
+                            {}
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        let scratch = Scratch::new();
+        let path = scratch.0.join("watchdog/exit.lock");
+        let lease = lock_file(&path).unwrap();
+        let (ready_read, ready_write) = pipe();
+        let (release_read, release_write) = pipe();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            // This guard owns only File and a PID. No allocation or other Rust drops run.
+            if drop_in_child {
+                drop(lease);
+            }
+            unsafe {
+                libc::close(ready_read.as_raw_fd());
+                libc::close(release_write.as_raw_fd());
+                let mut byte = 1_u8;
+                libc::write(ready_write.as_raw_fd(), (&byte as *const u8).cast(), 1);
+                libc::read(release_read.as_raw_fd(), (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        let child = Child {
+            pid,
+            release: Some(release_write),
+        };
+        drop(ready_write);
+        drop(release_read);
+        let mut ready = libc::pollfd {
+            fd: ready_read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut ready, 1, 2000) }, 1);
+        let mut byte = 0_u8;
+        assert_eq!(
+            unsafe { libc::read(ready_read.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) },
+            1
+        );
+        assert_eq!(byte, 1);
+        assert!(
+            lock_file(&path).is_err(),
+            "the child's typed drop must not unlock its parent's live lease"
+        );
+        drop(lease);
+        let next = lock_file(&path)
+            .expect("the parent's lease ends while its forked descriptor remains open");
+        assert!(lock_file(&path).is_err());
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, 0);
+        drop(child);
+        assert!(lock_file(&path).is_err());
+        drop(next);
+        assert!(lock_file(&path).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_child_cannot_extend_the_parent_restart_lease() {
+        assert_forked_restart_lease_lifetime(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_forked_restart_guard_cannot_release_the_parent_lease() {
+        assert_forked_restart_lease_lifetime(true);
+    }
+
+    #[test]
     fn a_detached_helper_blocks_a_new_request_until_its_handle_is_released() {
         let scratch = Scratch::new();
         let path = scratch.0.join("watchdog/detached-exit.lock");
@@ -380,7 +564,7 @@ pub(crate) mod windows {
         Ok(())
     }
 
-    fn started_ticks(pid: u32) -> Result<u64, String> {
+    pub(crate) fn started_ticks(pid: u32) -> Result<u64, String> {
         // Read the creation time Windows associates with this PID. The script checks it again
         // while holding its own process handle, before promising to stop or replace the process.
         let mut creation = FILETIME {
