@@ -409,6 +409,20 @@ export type RouteTest = {
 };
 
 export type ProbeSource = { address: string; interface: string };
+export type NetworkDisplayKind = "tv" | "monitor" | "tablet" | "computer" | "other";
+export type NetworkDisplayMethod = "moonlight" | "miracast" | "other";
+/** A TV, monitor or other screen used as an extra display for this computer over the network. */
+export type NetworkDisplay = { id: string; name: string; kind: NetworkDisplayKind; host: string; method: NetworkDisplayMethod };
+export type NetworkDisplayReach = { id: string; reachable: boolean; open_ports: number[]; note: string };
+export type NetworkDisplayHost = {
+  os: string;
+  sunshine: string | null;
+  sunshine_running: boolean;
+  /** `null` when this platform isn't checked. */
+  virtual_display: boolean | null;
+  sunshine_web: string;
+  advice: string[];
+};
 export type EnvironmentAudit = {
   platform: string;
   architecture: string;
@@ -634,6 +648,13 @@ const appApi = {
   /** Settings → Tools: not-bundled tools the AIs know about, with install state and pinned commands. */
   toolCatalog: () => invoke<CatalogTool[]>("tool_catalog"),
   localToolInventory: () => invoke<string[]>("local_tool_inventory"),
+  /** Settings → Tools → Network displays. */
+  networkDisplays: () => invoke<NetworkDisplay[]>("network_displays_list"),
+  addNetworkDisplay: (name: string, kind: NetworkDisplayKind, host: string, method: NetworkDisplayMethod) =>
+    invoke<NetworkDisplay[]>("network_display_add", { name, kind, host, method }),
+  removeNetworkDisplay: (id: string) => invoke<NetworkDisplay[]>("network_display_remove", { id }),
+  checkNetworkDisplay: (id: string) => invoke<NetworkDisplayReach>("network_display_check", { id }),
+  networkDisplayHost: () => invoke<NetworkDisplayHost>("network_display_host"),
   /** Whether the `consilium` terminal command is installed. */
   quickSummonAvailable: () => invoke<boolean>("quick_summon_available"),
   cliStatus: () => invoke<CliInstall>("cli_status"),

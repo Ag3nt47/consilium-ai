@@ -258,8 +258,25 @@ function listedConversations() {
   }));
 }
 
+let demoDisplays = [
+  { id: "demo-tv", name: "Living room TV", kind: "tv", host: "192.168.1.50", method: "moonlight" },
+];
+
 export const demoApi = {
   localToolInventory: async () => [],
+  networkDisplays: async () => demoDisplays,
+  addNetworkDisplay: async (name: string, kind: string, host: string, method: string) =>
+    (demoDisplays = [...demoDisplays, { id: `demo-${demoDisplays.length + 1}`, name, kind, host, method }]),
+  removeNetworkDisplay: async (id: string) => (demoDisplays = demoDisplays.filter((d) => d.id !== id)),
+  checkNetworkDisplay: async (id: string) => ({ id, reachable: true, open_ports: [3000], note: "It answered on the network." }),
+  networkDisplayHost: async () => ({
+    os: "windows",
+    sunshine: "C:\\Program Files\\Sunshine\\sunshine.exe",
+    sunshine_running: true,
+    virtual_display: true,
+    sunshine_web: "https://localhost:47990",
+    advice: ["On the display, open Moonlight and pick this computer. Enter the PIN it shows on Sunshine's page (https://localhost:47990)."],
+  }),
   peerResources: async () => ({}),
   requestPeerResources: async () => "demo-memory-scan",
   agents: async () => activeAgents,

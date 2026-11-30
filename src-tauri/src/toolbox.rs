@@ -69,6 +69,18 @@ task needs native analysis",
         source: "https://github.com/skylot/jadx",
         about: "Android APK and DEX decompiler REA uses; request it only when a task needs Android analysis",
     },
+    CatalogTool {
+        name: "Sunshine",
+        detect: "special:sunshine",
+        source: "https://github.com/LizardByte/Sunshine",
+        about: "streams this computer's desktop over the network to Moonlight on a TV, tablet or other screen, so it can be used as an extra monitor without a cable (Settings → Tools → Network displays); pair each screen with the PIN on its local page https://localhost:47990",
+    },
+    CatalogTool {
+        name: "Virtual Display Driver",
+        detect: "special:virtual-display",
+        source: "https://github.com/VirtualDrivers/Virtual-Display-Driver",
+        about: "Windows only: adds a virtual monitor so a network display extends the desktop instead of copying the main screen. The package installs the VDD Control app; open it and choose Install Driver (asks for admin rights), or install MttVDD.inf with its bundled devcon",
+    },
 ];
 
 /// The exact, pinned install command for a catalog tool on `os`, when one is known. Tools without
@@ -81,6 +93,12 @@ fn install_for(name: &str, os: &str, data: Option<&Path>) -> Option<String> {
             if windows { "pip" } else { "pip3" }
         )),
         "REA (Reverse Engineer Anything)" => Some("npm install --global --ignore-scripts rea-agents@6.9.0".into()),
+        "Sunshine" if windows => {
+            Some("winget install --id LizardByte.Sunshine --exact --version 2026.914.233613 --source winget".into())
+        }
+        "Virtual Display Driver" if windows => Some(
+            "winget install --id VirtualDrivers.Virtual-Display-Driver --exact --version 25.7.23 --source winget".into(),
+        ),
         "Zero Breach Toolkit" => {
             let target = data?.join("security").join("zero-breach").join("zero-breach-toolkit.py");
             let target = target.to_str()?;
@@ -113,6 +131,8 @@ pub struct CatalogEntry {
 fn detect(tool: &CatalogTool, dirs_: &[PathBuf], data: Option<&Path>) -> Option<PathBuf> {
     match tool.detect.strip_prefix("data:") {
         Some(rel) => data.map(|d| d.join(rel)).filter(|p| p.is_file()),
+        None if tool.detect == "special:sunshine" => crate::network_displays::find_sunshine(),
+        None if tool.detect == "special:virtual-display" => crate::network_displays::virtual_display_settings(),
         None if tool.detect.is_empty() => None,
         None => tool.detect.split('|').find_map(|name| present(name, dirs_)),
     }

@@ -26,6 +26,7 @@ mod liveui;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
 mod memory;
+mod network_displays;
 mod offload;
 pub mod ollama;
 pub mod peer_protocol;
@@ -233,6 +234,44 @@ fn save_approval(state: State<AppState>, request: String) -> Result<config::Coun
 #[tauri::command]
 fn tool_catalog() -> Vec<toolbox::CatalogEntry> {
     toolbox::catalog(data_dir().as_deref())
+}
+
+/// Settings → Tools → Network displays: the human's saved TVs, monitors and other screens.
+#[tauri::command]
+fn network_displays_list() -> Result<Vec<network_displays::Display>, String> {
+    display_store()?.list()
+}
+
+#[tauri::command]
+fn network_display_add(name: String, kind: String, host: String, method: String) -> Result<Vec<network_displays::Display>, String> {
+    display_store()?.add(&name, &kind, &host, &method)
+}
+
+#[tauri::command]
+fn network_display_remove(id: String) -> Result<Vec<network_displays::Display>, String> {
+    display_store()?.remove(&id)
+}
+
+/// Whether a saved display answers on the network. Probes a few well-known ports, nothing else.
+#[tauri::command]
+async fn network_display_check(id: String) -> Result<network_displays::Reachability, String> {
+    let display = display_store()?.get(&id)?;
+    tokio::task::spawn_blocking(move || network_displays::check(&display)).await.map_err(|e| e.to_string())
+}
+
+/// Whether this computer can send its desktop to a network display (Sunshine, virtual monitor).
+#[tauri::command]
+async fn network_display_host() -> Result<network_displays::HostStatus, String> {
+    tokio::task::spawn_blocking(network_displays::host_status).await.map_err(|e| e.to_string())
+}
+
+/// One shared store, so its lock serialises every add and remove.
+fn display_store() -> Result<&'static network_displays::Store, String> {
+    static STORE: std::sync::OnceLock<Option<network_displays::Store>> = std::sync::OnceLock::new();
+    STORE
+        .get_or_init(|| data_dir().map(|d| network_displays::Store::open(&d)))
+        .as_ref()
+        .ok_or_else(|| "Consilium's data folder isn't available".into())
 }
 
 #[tauri::command]
@@ -1863,6 +1902,11 @@ pub fn run() {
             save_approval,
             tool_catalog,
             local_tool_inventory,
+            network_displays_list,
+            network_display_add,
+            network_display_remove,
+            network_display_check,
+            network_display_host,
             runbooks::list_runbooks,
             runbooks::read_runbook,
             forget_approval,
