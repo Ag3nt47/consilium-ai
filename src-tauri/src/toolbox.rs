@@ -296,6 +296,8 @@ enum SegmentSep {
 struct ShellState {
     in_project_dir: bool,
     venv_active: bool,
+    privileged: bool,
+    unsafe_pip_env: bool,
 }
 
 /// Splits `command` on unquoted shell separators. Falls back to naive splitting if quotes are
@@ -421,18 +423,88 @@ fn strip_eq_prefix<'a>(raw: &'a str, prefix_lower: &str) -> Option<&'a str> {
         .then(|| &raw[prefix_lower.len()..])
 }
 
+fn normalize_program_name(word: &str) -> String {
+    let tail = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+    tail.trim_end_matches(".exe")
+        .trim_end_matches(".cmd")
+        .trim_end_matches(".bat")
+        .to_string()
+}
+
+fn is_package_manager_or_shell(program: &str) -> bool {
+    is_pip_program(program)
+        || is_python_program(program)
+        || matches!(
+            program,
+            "brew"
+                | "npm"
+                | "pnpm"
+                | "yarn"
+                | "bun"
+                | "pipx"
+                | "uv"
+                | "cargo"
+                | "go"
+                | "gem"
+                | "winget"
+                | "scoop"
+                | "choco"
+                | "snap"
+                | "flatpak"
+                | "port"
+                | "apt"
+                | "apt-get"
+                | "dnf"
+                | "yum"
+                | "zypper"
+                | "pacman"
+                | "gh"
+                | "claude"
+                | "codex"
+                | "agy"
+                | "gemini"
+                | "rea"
+                | "install-module"
+                | "install-package"
+                | "powershell"
+                | "pwsh"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "cmd"
+        )
+}
+
+fn is_unsafe_pip_env(word: &str) -> bool {
+    let Some((name, value)) = word.split_once('=') else {
+        return false;
+    };
+    if value.trim().is_empty() {
+        return false;
+    }
+    match name.to_ascii_uppercase().as_str() {
+        "PIP_PREFIX" | "PIP_ROOT" | "PIP_USER" | "PIP_BREAK_SYSTEM_PACKAGES" | "PIP_SYSTEM" => true,
+        "PIP_TARGET" => !is_project_relative_path(value),
+        "PIP_PYTHON" => !is_project_local_venv_bin(value),
+        _ => false,
+    }
+}
+
 fn wrapper_option_takes_value(wrapper: &str, raw_arg: &str) -> bool {
-    let lower = raw_arg.to_ascii_lowercase();
     match wrapper {
         "sudo" => matches!(
-            lower.as_str(),
+            raw_arg,
             "-u" | "-g"
                 | "-h"
                 | "-p"
                 | "-r"
                 | "-t"
                 | "-c"
-                | "-d"
+                | "-C"
+                | "-D"
+                | "-R"
+                | "-T"
+                | "-U"
                 | "--user"
                 | "--group"
                 | "--host"
@@ -443,81 +515,141 @@ fn wrapper_option_takes_value(wrapper: &str, raw_arg: &str) -> bool {
                 | "--close-from"
                 | "--command-timeout"
                 | "--chdir"
+                | "--chroot"
         ),
-        "doas" => matches!(lower.as_str(), "-u" | "-c"),
-        "gsudo" => matches!(lower.as_str(), "-u" | "--user"),
+        "doas" => matches!(raw_arg, "-u" | "-C"),
+        "gsudo" => matches!(raw_arg, "-u" | "--user"),
         "env" => matches!(
-            lower.as_str(),
-            "-u" | "--unset" | "-c" | "--chdir" | "-s" | "--split-string" | "--argv0" | "-a"
+            raw_arg,
+            "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string" | "-a" | "--argv0"
         ),
         _ => false,
     }
 }
 
-fn strip_wrappers(raw_words: &[String]) -> (usize, bool, bool) {
-    let mut start = 0;
-    let mut privileged = false;
-    let mut seg_in_project_dir = true;
-    loop {
-        if start < raw_words.len() {
-            let wrapper = raw_words[start].to_ascii_lowercase();
-            if matches!(wrapper.as_str(), "sudo" | "doas" | "env" | "command" | "gsudo") {
-                if matches!(wrapper.as_str(), "sudo" | "doas" | "gsudo") {
-                    privileged = true;
-                }
-                start += 1;
-                while start < raw_words.len() {
-                    let arg = raw_words[start].as_str();
-                    if arg == "--" {
-                        start += 1;
-                        break;
-                    }
-                    if arg.starts_with('-') {
-                        if wrapper == "env" {
-                            if let Some(dir) = strip_eq_prefix(arg, "--chdir=")
-                                .or_else(|| (arg.len() > 2 && arg.starts_with("-C")).then(|| &arg[2..]))
-                            {
-                                if !is_project_relative_path(dir) {
-                                    seg_in_project_dir = false;
-                                }
-                            } else if matches!(arg, "-C" | "--chdir")
-                                && !raw_words.get(start + 1).is_some_and(|d| is_project_relative_path(d))
-                            {
-                                seg_in_project_dir = false;
-                            }
-                        }
-                        let takes_value = wrapper_option_takes_value(&wrapper, arg);
-                        start += if takes_value { 2 } else { 1 };
-                        continue;
-                    }
-                    if is_env_assignment(arg) {
-                        start += 1;
-                        continue;
-                    }
+struct WrapperContext {
+    cmd_start: usize,
+    privileged: bool,
+    in_project_dir: bool,
+    force_approval: bool,
+    unsafe_pip_env: bool,
+}
+
+fn strip_wrappers(raw_words: &[String]) -> WrapperContext {
+    let mut ctx = WrapperContext {
+        cmd_start: 0,
+        privileged: false,
+        in_project_dir: true,
+        force_approval: false,
+        unsafe_pip_env: false,
+    };
+    while let Some(word) = raw_words.get(ctx.cmd_start) {
+        if matches!(word.as_str(), "{" | "}" | "then" | "else" | "do") {
+            ctx.cmd_start += 1;
+            continue;
+        }
+        let wrapper = normalize_program_name(word);
+        if matches!(wrapper.as_str(), "sudo" | "doas" | "env" | "command" | "builtin" | "gsudo") {
+            if matches!(wrapper.as_str(), "sudo" | "doas" | "gsudo") {
+                ctx.privileged = true;
+            }
+            ctx.cmd_start += 1;
+            while ctx.cmd_start < raw_words.len() {
+                let arg = raw_words[ctx.cmd_start].as_str();
+                if arg == "--" {
+                    ctx.cmd_start += 1;
                     break;
                 }
-                continue;
+                if let Some(short_flags) = arg.strip_prefix('-') {
+                    let next = raw_words.get(ctx.cmd_start + 1).map(String::as_str);
+                    let mut takes_next = false;
+                    if arg.starts_with("--") {
+                        let (flag, eq_val) = arg.split_once('=').map_or((arg, None), |(f, v)| (f, Some(v)));
+                        takes_next = eq_val.is_none() && wrapper_option_takes_value(&wrapper, flag);
+                        let val = eq_val.or_else(|| takes_next.then_some(next).flatten());
+                        if wrapper == "env" && flag == "--split-string" {
+                            ctx.force_approval = true;
+                        }
+                        if ((wrapper == "env" && flag == "--chdir")
+                            || (wrapper == "sudo" && matches!(flag, "--chdir" | "--chroot")))
+                            && !val.is_some_and(is_project_relative_path)
+                        {
+                            ctx.in_project_dir = false;
+                        }
+                    } else {
+                        for (idx, ch) in short_flags.char_indices() {
+                            let mut buf = [b'-', 0];
+                            let short = if ch.is_ascii() {
+                                buf[1] = ch as u8;
+                                std::str::from_utf8(&buf).unwrap_or("")
+                            } else {
+                                ""
+                            };
+                            if wrapper == "env" && ch == 'S' {
+                                ctx.force_approval = true;
+                            }
+                            if wrapper_option_takes_value(&wrapper, short) {
+                                let rest = &short_flags[idx + ch.len_utf8()..];
+                                let val = if rest.is_empty() {
+                                    takes_next = true;
+                                    next
+                                } else {
+                                    Some(rest)
+                                };
+                                if ((wrapper == "env" && ch == 'C')
+                                    || (wrapper == "sudo" && matches!(ch, 'D' | 'R')))
+                                    && !val.is_some_and(is_project_relative_path)
+                                {
+                                    ctx.in_project_dir = false;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    ctx.cmd_start += if takes_next { 2 } else { 1 };
+                    continue;
+                }
+                if is_env_assignment(arg) {
+                    if is_unsafe_pip_env(arg) {
+                        ctx.unsafe_pip_env = true;
+                    }
+                    ctx.cmd_start += 1;
+                    continue;
+                }
+                break;
             }
-            if is_env_assignment(&raw_words[start]) {
-                start += 1;
-                continue;
+            continue;
+        }
+        if is_env_assignment(word) {
+            if is_unsafe_pip_env(word) {
+                ctx.unsafe_pip_env = true;
             }
+            ctx.cmd_start += 1;
+            continue;
         }
         break;
     }
-    (start, privileged, seg_in_project_dir)
+    ctx
 }
 
 fn updates_shell_state(segment: &str, state: &mut ShellState) {
     let raw_words = raw_words(segment);
-    let (start, privileged, seg_in_project_dir) = strip_wrappers(&raw_words);
-    if privileged {
+    let ctx = strip_wrappers(&raw_words);
+    if ctx.privileged {
         return;
     }
-    let Some(first) = raw_words.get(start) else {
+    let Some(first) = raw_words.get(ctx.cmd_start) else {
         return;
     };
     let tail = first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase();
+    if tail == "export" {
+        for arg in &raw_words[ctx.cmd_start + 1..] {
+            if is_unsafe_pip_env(arg) {
+                state.unsafe_pip_env = true;
+            }
+        }
+        return;
+    }
     if tail == "deactivate" {
         state.venv_active = false;
         return;
@@ -531,7 +663,7 @@ fn updates_shell_state(segment: &str, state: &mut ShellState) {
         let mut target: Option<&str> = None;
         let mut valid_relative = true;
         let mut end_of_opts = false;
-        for arg in &raw_words[start + 1..] {
+        for arg in &raw_words[ctx.cmd_start + 1..] {
             if !end_of_opts && arg == "--" {
                 end_of_opts = true;
                 continue;
@@ -549,14 +681,14 @@ fn updates_shell_state(segment: &str, state: &mut ShellState) {
             }
             target = Some(arg.as_str());
         }
-        if !seg_in_project_dir || !valid_relative || !target.is_some_and(is_project_relative_path) {
+        if !ctx.in_project_dir || !valid_relative || !target.is_some_and(is_project_relative_path) {
             state.in_project_dir = false;
             state.venv_active = false;
         }
         return;
     }
     let script = if matches!(first.to_ascii_lowercase().as_str(), "source" | ".") {
-        raw_words.get(start + 1).map(String::as_str)
+        raw_words.get(ctx.cmd_start + 1).map(String::as_str)
     } else if tail.starts_with("activate") {
         Some(first.as_str())
     } else {
@@ -565,7 +697,7 @@ fn updates_shell_state(segment: &str, state: &mut ShellState) {
     if let Some(path) = script {
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
         if name.starts_with("activate") {
-            state.venv_active = state.in_project_dir && seg_in_project_dir && is_project_local_venv_bin(path);
+            state.venv_active = state.in_project_dir && ctx.in_project_dir && is_project_local_venv_bin(path);
         }
     }
 }
@@ -651,6 +783,7 @@ fn pip_install_requires_approval(
     venv_active: bool,
     first_is_local_venv: bool,
     privileged: bool,
+    unsafe_pip_env: bool,
 ) -> bool {
     let mut i = 0;
     let mut sub_idx = pip_args.len();
@@ -770,7 +903,7 @@ fn pip_install_requires_approval(
         .iter()
         .any(|opt| !opt.is_some_and(|p| in_local_dir && is_project_local_venv_bin(p)));
 
-    if privileged || forces_non_venv || targets_non_local_python {
+    if privileged || forces_non_venv || unsafe_pip_env || targets_non_local_python {
         return true;
     }
     if has_local_exempt {
@@ -783,16 +916,27 @@ fn pip_install_requires_approval(
 /// Whether one shell segment installs software system-wide (outside the project).
 fn install_segment(segment: &str, state: ShellState) -> bool {
     let raw_words = raw_words(segment);
-    let (start, privileged, seg_in_project_dir) = strip_wrappers(&raw_words);
-    let Some(first) = raw_words.get(start) else { return false };
-    let program = first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase();
-    let program = program.trim_end_matches(".exe").trim_end_matches(".cmd").trim_end_matches(".bat");
-    let raw_args = &raw_words[start + 1..];
+    let ctx = strip_wrappers(&raw_words);
+    if ctx.force_approval {
+        return true;
+    }
+    let privileged = state.privileged || ctx.privileged;
+    if privileged
+        && raw_words
+            .iter()
+            .skip(usize::from(ctx.privileged))
+            .any(|w| is_package_manager_or_shell(&normalize_program_name(w)))
+    {
+        return true;
+    }
+    let Some(first) = raw_words.get(ctx.cmd_start) else { return false };
+    let program = normalize_program_name(first);
+    let raw_args = &raw_words[ctx.cmd_start + 1..];
     let lower_args: Vec<String> = raw_args.iter().map(|a| a.to_ascii_lowercase()).collect();
     let args = lower_args.as_slice();
     let sub = args.iter().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("");
     let global = args.iter().any(|a| matches!(a.as_str(), "-g" | "--global" | "--location=global"));
-    match program {
+    match program.as_str() {
         "brew" => matches!(sub, "install" | "reinstall" | "tap" | "upgrade"),
         "npm" | "pnpm" => global && matches!(sub, "install" | "i" | "add" | "update" | "link"),
         "yarn" => sub == "global" && args.iter().any(|a| a == "add"),
@@ -806,9 +950,16 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
             } else {
                 raw_args
             };
-            let in_local_dir = state.in_project_dir && seg_in_project_dir;
+            let in_local_dir = state.in_project_dir && ctx.in_project_dir;
             let first_is_local_venv = in_local_dir && is_project_local_venv_bin(first);
-            pip_install_requires_approval(pip_args, in_local_dir, state.venv_active, first_is_local_venv, privileged)
+            pip_install_requires_approval(
+                pip_args,
+                in_local_dir,
+                state.venv_active,
+                first_is_local_venv,
+                privileged,
+                state.unsafe_pip_env || ctx.unsafe_pip_env,
+            )
         }
         "pipx" => matches!(sub, "install" | "inject" | "upgrade"),
         "uv" => sub == "tool" && args.iter().any(|a| a == "install"),
@@ -826,17 +977,28 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
         "install-module" | "install-package" => true,
         "powershell" | "pwsh" | "sh" | "bash" | "zsh" | "cmd" => args
             .iter()
-            .position(|a| matches!(a.as_str(), "-c" | "/c" | "-command" | "-lc"))
-            .is_some_and(|i| install_command_inner(&raw_args[i + 1..].join(" "))),
+            .position(|a| {
+                matches!(a.as_str(), "-c" | "/c" | "-command" | "-lc")
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.len() <= 5
+                        && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                        && a.ends_with('c'))
+            })
+            .is_some_and(|i| {
+                let inner_state = ShellState {
+                    in_project_dir: state.in_project_dir && ctx.in_project_dir,
+                    venv_active: false,
+                    privileged,
+                    unsafe_pip_env: state.unsafe_pip_env || ctx.unsafe_pip_env,
+                };
+                install_command_with_state(&raw_args[i + 1..].join(" "), inner_state)
+            }),
         _ => false,
     }
 }
 
-fn install_command_inner(command: &str) -> bool {
-    let mut state = ShellState {
-        in_project_dir: true,
-        venv_active: false,
-    };
+fn install_command_with_state(command: &str, mut state: ShellState) -> bool {
     let mut pipeline_entry = state;
     for (sep, seg) in split_shell_segments(command) {
         match sep {
@@ -846,6 +1008,8 @@ fn install_command_inner(command: &str) -> bool {
                 state = ShellState {
                     in_project_dir: pipeline_entry.in_project_dir,
                     venv_active: false,
+                    privileged: pipeline_entry.privileged,
+                    unsafe_pip_env: pipeline_entry.unsafe_pip_env,
                 };
             }
             SegmentSep::Or => {
@@ -862,6 +1026,18 @@ fn install_command_inner(command: &str) -> bool {
         updates_shell_state(seg, &mut state);
     }
     false
+}
+
+fn install_command_inner(command: &str) -> bool {
+    install_command_with_state(
+        command,
+        ShellState {
+            in_project_dir: true,
+            venv_active: false,
+            privileged: false,
+            unsafe_pip_env: false,
+        },
+    )
 }
 
 /// Whether a Python process on the right of a pipe executes the bytes arriving on stdin.
@@ -961,9 +1137,27 @@ mod tests {
             "python3 -W ignore -m pip install requests",
             "env -u VIRTUAL_ENV pip install requests",
             "env -C /tmp .venv/bin/pip install requests",
+            "env -S 'pip install requests'",
+            "env --split-string='pip install requests'",
+            "env -iS 'pip install requests'",
+            "env -C /tmp bash -c '.venv/bin/pip install x'",
             "sudo -u root pip install requests",
+            "sudo -H pip install requests",
+            "sudo -P pip install x",
+            "sudo -Hu root pip install requests",
+            "/usr/bin/sudo -H pip install requests",
+            "sudo -x -y pip install requests",
+            "sudo bash -c '.venv/bin/pip install requests'",
             "sudo pip install -r requirements.txt",
+            "PIP_PREFIX=/usr/local .venv/bin/pip install requests",
+            "export PIP_PREFIX=/usr/local && .venv/bin/pip install requests",
+            "PIP_PYTHON=/usr/bin/python3 .venv/bin/pip install requests",
             "cd /tmp && .venv/bin/pip install requests",
+            "builtin cd /tmp && .venv/bin/pip install requests",
+            "{ cd /tmp; }; .venv/bin/pip install requests",
+            "if true; then cd /tmp; fi; .venv/bin/pip install requests",
+            "cd /tmp && bash -lc '.venv/bin/pip install requests'",
+            "cd /tmp && true | .venv/bin/pip install requests",
             "cd .. && .venv/bin/pip install requests",
             "cd && .venv/bin/pip install requests",
             "cd - && .venv/bin/pip install requests",
