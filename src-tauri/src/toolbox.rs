@@ -1434,6 +1434,7 @@ mod tests {
             ".venv\\Scripts\\pip.exe install ^\r\n  --target C:\\x requests",
             "echo C:\\\n.venv\\Scripts\\pip.exe install `\n  --target C:\\x requests",
             "echo \\'; pip ins\\\ntall requests",
+            "X=\\' pip ins\\\ntall requests",
             "echo `'; pip ins`\ntall requests",
             "echo it's & pip ins^\r\ntall requests",
             "powershell 'cd C:\\; .venv\\Scripts\\pip.exe install requests'",
