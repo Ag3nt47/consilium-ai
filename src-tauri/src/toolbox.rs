@@ -1051,11 +1051,12 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
             match program.as_str() {
                 "powershell" | "pwsh" => {
                     for (i, a) in args.iter().enumerate() {
-                        let is_flag = a.starts_with('-') || (a.starts_with('/') && !a[1..].contains('/'));
-                        if !is_flag {
-                            if install_command_with_state(&raw_args[i..].join(" "), inner_state) {
-                                return true;
-                            }
+                        if !a.starts_with('-')
+                            && install_command_with_state(&raw_args[i..].join(" "), inner_state)
+                        {
+                            return true;
+                        }
+                        if !a.starts_with('-') && !a.starts_with('/') {
                             continue;
                         }
                         let (flag, inline_val) =
@@ -1417,8 +1418,13 @@ mod tests {
             "cd C:\\; .venv\\Scripts\\pip.exe install requests",
             "cd /tmp\\; .venv/bin/pip install requests",
             "cd C:\\\n.venv\\Scripts\\pip.exe install requests",
+            "Write-Output C:\\\npip install requests",
             ".venv/bin/pip install \\\n  --target /tmp requests",
+            ".venv/bin/pip install \\\r\n  --prefix /tmp requests",
             ".venv\\Scripts\\pip.exe install `\n  --target C:\\x requests",
+            ".venv\\Scripts\\pip.exe install `\r\n  --user requests",
+            "pip ins\\\ntall requests",
+            ".venv/bin/pip install --tar\\\nget /tmp requests",
             ".venv\\Scripts\\pip.exe install ^\r\n  --target C:\\x requests",
             "echo C:\\\n.venv\\Scripts\\pip.exe install `\n  --target C:\\x requests",
             "powershell 'cd C:\\; .venv\\Scripts\\pip.exe install requests'",
@@ -1430,6 +1436,10 @@ mod tests {
             "powershell -PSConsoleFile foo.psc1 'pip install requests'",
             "pwsh -ConfigurationFile x.pssc 'pip install requests'",
             "powershell 'pip install requests' -File x",
+            "powershell 'pip install requests' -Command 'Write-Host ok'",
+            "powershell /Python312/Scripts/pip.exe install --target C:\\x requests",
+            "powershell /pip.exe install requests",
+            "pwsh '/tmp/project/.venv/bin/pip install requests'",
             "pwsh /usr/bin/pip3 install requests",
             "pwsh -wd /tmp -Command '.venv/bin/pip install requests'",
             "cmd /k \"cd \\ & .venv\\Scripts\\pip.exe install requests\"",
@@ -1520,10 +1530,12 @@ mod tests {
             "pwsh -NoProfile 'Write-Host ok'",
             "powershell -NoProfile -ExecutionPolicy Bypass 'Write-Output ok'",
             "powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1",
+            "powershell -NoProfile -Command \"source .venv/bin/activate; pip install pytest\"",
             "pwsh -File script.ps1",
             "cmd /c \"echo ok\"",
             "bash -lc 'echo ok'",
             ".venv/bin/pip install \\\n  pytest",
+            ".venv/bin/pip install \\\nrequests",
         ] {
             assert!(!install_command(command), "ordinary work should be allowed: {command}");
         }
