@@ -289,7 +289,7 @@ enum SegmentSep {
     Start,
     Sequential,
     Or,
-    PipeOrBg,
+    Pipe,
 }
 
 #[derive(Clone, Copy)]
@@ -335,10 +335,10 @@ fn split_shell_segments(command: &str) -> Vec<(SegmentSep, &str)> {
                     (2, SegmentSep::Sequential)
                 } else if bytes[i..].starts_with(b"||") {
                     (2, SegmentSep::Or)
-                } else if matches!(b, b';' | b'\n') {
+                } else if matches!(b, b';' | b'\n' | b'&') {
                     (1, SegmentSep::Sequential)
-                } else if matches!(b, b'|' | b'&') {
-                    (1, SegmentSep::PipeOrBg)
+                } else if b == b'|' {
+                    (1, SegmentSep::Pipe)
                 } else {
                     (0, SegmentSep::Start)
                 };
@@ -837,18 +837,24 @@ fn install_command_inner(command: &str) -> bool {
         in_project_dir: true,
         venv_active: false,
     };
+    let mut pipeline_entry = state;
     for (sep, seg) in split_shell_segments(command) {
         match sep {
-            SegmentSep::PipeOrBg => {
+            SegmentSep::Pipe => {
+                // Pipe stages run in subshells without inheriting an earlier stage's cd/activate,
+                // while preserving the directory state that was active entering the pipeline.
                 state = ShellState {
-                    in_project_dir: true,
+                    in_project_dir: pipeline_entry.in_project_dir,
                     venv_active: false,
                 };
             }
             SegmentSep::Or => {
                 state.venv_active = false;
+                pipeline_entry = state;
             }
-            SegmentSep::Start | SegmentSep::Sequential => {}
+            SegmentSep::Start | SegmentSep::Sequential => {
+                pipeline_entry = state;
+            }
         }
         if install_segment(seg, state) {
             return true;
@@ -967,6 +973,9 @@ mod tests {
             "source .venv/bin/activate && cd /tmp && pip install requests",
             "source .venv/bin/activate && cd .. && pip install requests",
             "cd /tmp && false || .venv/bin/pip install requests",
+            "cd /tmp && echo ok | .venv/bin/pip install requests",
+            "cd /tmp & .venv\\Scripts\\pip.exe install requests",
+            "source .venv/bin/activate | pip install requests",
             "source /opt/venv/bin/activate && pip install requests",
             "source .venv/bin/activate && source /opt/venv/bin/activate && pip install requests",
             "source .venv/bin/activate || pip install requests",
