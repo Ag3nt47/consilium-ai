@@ -913,7 +913,9 @@ fn pip_install_requires_approval(
             continue;
         }
         if matches!(raw, "-r" | "-e") || matches!(lower.as_str(), "--requirement" | "--editable") {
-            has_local_exempt = true;
+            // A requirements file or editable source says where packages come from, not where pip
+            // installs them. Outside a project-local venv these forms can still modify the user or
+            // system interpreter, so only consume their value here; the venv check below decides.
             j += 2;
             continue;
         }
@@ -921,7 +923,6 @@ fn pip_install_requires_approval(
             || lower.starts_with("--editable=")
             || (!raw.starts_with("--") && raw.len() > 2 && (raw.starts_with("-r") || raw.starts_with("-e")))
         {
-            has_local_exempt = true;
             j += 1;
             continue;
         }
@@ -999,6 +1000,12 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
         "yarn" => sub == "global" && args.iter().any(|a| a == "add"),
         "bun" => global && matches!(sub, "add" | "install" | "i"),
         p if is_pip_program(p) || is_python_program(p) => {
+            if is_python_program(p)
+                && python_may_run_inline_source(raw_args)
+                && python_source_needs_install_approval(segment)
+            {
+                return true;
+            }
             let pip_args = if is_python_program(p) {
                 match extract_python_pip_args(raw_args) {
                     Some(rest) => rest,
@@ -1443,12 +1450,59 @@ fn python_source_needs_install_approval(source: &str) -> bool {
         "system(",
         "importpip",
         "frompip",
+        "pip.main(",
         "ensurepip",
     ]
     .iter()
     .any(|capability| compact.contains(capability));
     compact.contains("ensurepip")
         || (python_source_mentions_installer(source) && execution_capability)
+}
+
+/// Whether Python's interpreter options select an inline `-c` source snippet. Unknown or
+/// clustered options fail closed because forms such as `-IcCODE` can execute CODE.
+fn python_may_run_inline_source(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-c" || arg.starts_with("-c") {
+            return true;
+        }
+        if arg == "-m" || arg.starts_with("-m") || arg == "--" || arg == "-" {
+            return false;
+        }
+        if matches!(arg, "-W" | "-X" | "--check-hash-based-pycs") {
+            i += 2;
+            continue;
+        }
+        if matches!(
+            arg,
+            "-b"
+                | "-bb"
+                | "-B"
+                | "-d"
+                | "-E"
+                | "-i"
+                | "-I"
+                | "-O"
+                | "-OO"
+                | "-P"
+                | "-q"
+                | "-s"
+                | "-S"
+                | "-u"
+                | "-v"
+                | "-x"
+        ) {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return true;
+        }
+        return false;
+    }
+    false
 }
 
 fn shell_prefix_has_balanced_quotes(prefix: &str) -> bool {
@@ -1685,6 +1739,16 @@ mod tests {
             "pip install --python .venv/bin/python --python /usr/bin/python3 requests",
             "pip install --log -e requests",
             "pip install --user -r requirements.txt",
+            "pip install -r requirements.txt",
+            "pip install --requirement requirements.txt",
+            "pip install -rrequirements.txt",
+            "pip install -e .",
+            "pip install --editable .",
+            "pip install --editable=.",
+            "python3 -m pip install -r requirements.txt",
+            "python3 -m pip install -e .",
+            r#"python3 -c "import pip; pip.main(['install', 'requests'])""#,
+            r#"python3 -Ic"pip.main(['install', 'requests'])""#,
             "pip install -I requests",
             "pip install -i https://pypi.org/simple requests",
             "pip install -t /usr/local/lib requests",
@@ -1825,11 +1889,13 @@ mod tests {
             "npm ci",
             "cargo add serde",
             "cargo build --release",
-            "pip install -r requirements.txt",
-            "pip install -e .",
             "pip install -t ./vendor requests",
             "/bin/bash -lc '/Users/example/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12 -m venv .tmp/test-venv && .tmp/test-venv/bin/python -m pip install --disable-pip-version-check pytest==9.1.1 PyYAML==6.0.2'",
             ".venv/bin/pip install pytest",
+            ".venv/bin/pip install -r requirements.txt",
+            ".venv/bin/pip install -e .",
+            "source .venv/bin/activate && pip install -r requirements.txt",
+            "source .venv/bin/activate && pip install -e .",
             "VIRTUAL_ENV=.venv .venv/bin/pip install pytest",
             "./.venv/bin/python3.12 -m pip install pytest==9.1.1 PyYAML==6.0.2",
             "venv\\Scripts\\python.exe -m pip install pytest",
@@ -1842,6 +1908,9 @@ mod tests {
             "pip --python .venv/bin/python install pytest",
             "pip --log /tmp/pip.log uninstall requests",
             "python3 -W -m pip",
+            r#"python3 -c "example = 'pip install requests'""#,
+            r#"python3 -c "evaluation = 'pip install requests'""#,
+            r#"python3 script.py "pip.main(['install', 'requests'])""#,
             "brew search ghidra",
             "brew info jadx",
             "winget search Git",
