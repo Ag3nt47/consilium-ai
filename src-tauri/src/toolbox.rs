@@ -293,17 +293,32 @@ enum SegmentSep {
     Background,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellDialect {
+    Generic,
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+impl ShellDialect {
+    fn opens_quote(self, byte: u8) -> bool {
+        byte == b'"' || (byte == b'\'' && self != Self::Cmd)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ShellState {
     in_project_dir: bool,
     venv_active: bool,
     privileged: bool,
     unsafe_pip_env: bool,
+    dialect: ShellDialect,
 }
 
 /// Splits `command` on unquoted shell separators. Falls back to naive splitting if quotes are
 /// unbalanced so an unclosed quote can never hide an install command.
-fn split_shell_segments(command: &str) -> Vec<(SegmentSep, &str)> {
+fn split_shell_segments(command: &str, dialect: ShellDialect) -> Vec<(SegmentSep, &str)> {
     let bytes = command.as_bytes();
     let mut out = Vec::new();
     let mut start = 0;
@@ -329,7 +344,7 @@ fn split_shell_segments(command: &str) -> Vec<(SegmentSep, &str)> {
                     i += 2;
                     continue;
                 }
-                if matches!(b, b'\'' | b'"') {
+                if dialect.opens_quote(b) {
                     quote = Some(b);
                     i += 1;
                     continue;
@@ -736,7 +751,7 @@ fn updates_shell_state(segment: &str, state: &mut ShellState) {
     if raw_words[ctx.cmd_start + 1..].iter().any(|w| {
         contains_dir_change(w)
             || (tail == "eval"
-                && split_shell_segments(w)
+                && split_shell_segments(w, state.dialect)
                     .into_iter()
                     .any(|(_, sub)| words(sub).iter().any(|sw| contains_dir_change(sw))))
     }) {
@@ -1045,6 +1060,7 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
                 venv_active: false,
                 privileged,
                 unsafe_pip_env: state.unsafe_pip_env || ctx.unsafe_pip_env,
+                dialect: state.dialect,
             };
             install_command_with_state(&raw_args.join(" "), inner_state)
         }
@@ -1054,6 +1070,11 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
                 venv_active: false,
                 privileged,
                 unsafe_pip_env: state.unsafe_pip_env || ctx.unsafe_pip_env,
+                dialect: match program.as_str() {
+                    "cmd" => ShellDialect::Cmd,
+                    "powershell" | "pwsh" => ShellDialect::PowerShell,
+                    _ => ShellDialect::Posix,
+                },
             };
             match program.as_str() {
                 "powershell" | "pwsh" => {
@@ -1216,7 +1237,7 @@ fn strip_continuations(command: &str, kind: ContinuationKind) -> String {
 
 fn install_command_segments(command: &str, mut state: ShellState) -> bool {
     let mut pipeline_entry = state;
-    for (sep, seg) in split_shell_segments(command) {
+    for (sep, seg) in split_shell_segments(command, state.dialect) {
         match sep {
             SegmentSep::Pipe => {
                 // Pipe stages run in subshells without inheriting an earlier stage's cd/activate,
@@ -1226,6 +1247,7 @@ fn install_command_segments(command: &str, mut state: ShellState) -> bool {
                     venv_active: false,
                     privileged: pipeline_entry.privileged,
                     unsafe_pip_env: pipeline_entry.unsafe_pip_env,
+                    dialect: pipeline_entry.dialect,
                 };
             }
             SegmentSep::Or => {
@@ -1340,7 +1362,10 @@ fn quoted_python_source_heredoc(line: &str) -> Option<(String, bool, bool)> {
                         || suffix.starts_with(';')
                         || suffix.starts_with("&&")
                         || suffix.starts_with("||");
-                    let direct_python_source = split_shell_segments(&line[..operator])
+                    let direct_python_source = split_shell_segments(
+                        &line[..operator],
+                        ShellDialect::Posix,
+                    )
                         .last()
                         .is_some_and(|(_, segment)| {
                             let raw = raw_words(segment);
@@ -1633,7 +1658,7 @@ fn install_command_with_state(command: &str, state: ShellState) -> bool {
     })
 }
 
-fn install_command_inner(command: &str) -> bool {
+fn install_command_inner_with_dialect(command: &str, dialect: ShellDialect) -> bool {
     let (command, python_install) = mask_safe_python_heredoc_data(command);
     if python_install {
         return true;
@@ -1645,6 +1670,7 @@ fn install_command_inner(command: &str) -> bool {
             venv_active: false,
             privileged: false,
             unsafe_pip_env: false,
+            dialect,
         },
     )
 }
@@ -1690,9 +1716,7 @@ fn piped_interpreter(part: &str) -> bool {
     }
 }
 
-/// Whether a command installs software onto the computer (not a project-local dependency).
-/// `curl … | sh` style installers count too.
-pub fn install_command(command: &str) -> bool {
+fn install_command_with_dialect(command: &str, dialect: ShellDialect) -> bool {
     let lower = command.to_ascii_lowercase();
     let piped_installer = ["curl", "wget", "iwr", "invoke-webrequest", "irm", "invoke-restmethod"]
         .iter()
@@ -1702,7 +1726,26 @@ pub fn install_command(command: &str) -> bool {
             piped_interpreter(part)
                 || w.iter().take(3).any(|p| p == "sudo") && w.iter().any(|p| matches!(p.as_str(), "sh" | "bash"))
         });
-    piped_installer || install_command_inner(command)
+    piped_installer || install_command_inner_with_dialect(command, dialect)
+}
+
+/// Whether a command installs software onto the computer (not a project-local dependency).
+/// `curl … | sh` style installers count too.
+pub fn install_command(command: &str) -> bool {
+    install_command_with_dialect(command, ShellDialect::Generic)
+}
+
+/// Shell-aware form for fenced command boxes, whose language tag identifies the interpreter.
+pub(crate) fn install_command_for_shell(command: &str, shell: &str) -> bool {
+    let dialect = match shell {
+        "cmd" | "bat" | "batch" | "bat-cmd" => ShellDialect::Cmd,
+        "powershell" | "pwsh" | "ps1" | "ps" => ShellDialect::PowerShell,
+        "bash" | "sh" | "zsh" | "shell" | "console" | "terminal" | "shell-session" => {
+            ShellDialect::Posix
+        }
+        _ => ShellDialect::Generic,
+    };
+    install_command_with_dialect(command, dialect)
 }
 
 #[cfg(test)]
@@ -1837,6 +1880,9 @@ mod tests {
             "cmd /k \"cd \\ & .venv\\Scripts\\pip.exe install requests\"",
             "cmd /r \"cd \\ & .venv\\Scripts\\pip.exe install requests\"",
             "cmd /r \"pip install requests\"",
+            "cmd /c \"echo it's & pip install requests\"",
+            "cmd /c \"echo 'safe & pip install requests'\"",
+            "cmd /c \"echo it's ready & pip install requests & echo that's done\"",
             "cd /tmp && true | .venv/bin/pip install requests",
             "source .venv/bin/activate & pip install requests",
             "cd .. && .venv/bin/pip install requests",
@@ -1930,12 +1976,29 @@ mod tests {
             "powershell -NoProfile -Command \"source .venv/bin/activate; pip install pytest\"",
             "pwsh -File script.ps1",
             "cmd /c \"echo ok\"",
+            "cmd /c \"echo it's ready & echo that's done\"",
             "bash -lc 'echo ok'",
             ".venv/bin/pip install \\\n  pytest",
             ".venv/bin/pip install \\\nrequests",
         ] {
             assert!(!install_command(command), "ordinary work should be allowed: {command}");
         }
+    }
+
+    #[test]
+    fn shell_segment_quotes_follow_the_nested_shell_dialect() {
+        let command = "echo 'safe & pip install requests'";
+        assert_eq!(split_shell_segments(command, ShellDialect::Posix).len(), 1);
+        assert_eq!(split_shell_segments(command, ShellDialect::PowerShell).len(), 1);
+
+        let cmd_segments = split_shell_segments(command, ShellDialect::Cmd);
+        assert_eq!(cmd_segments.len(), 2);
+        assert_eq!(cmd_segments[1].1.trim(), "pip install requests'");
+
+        assert!(install_command_for_shell(command, "cmd"));
+        assert!(!install_command_for_shell(command, "bash"));
+        assert!(install_command_for_shell("echo it's & pip install requests", "cmd"));
+        assert!(!install_command_for_shell("echo it's ready & echo that's done", "cmd"));
     }
 
     #[test]

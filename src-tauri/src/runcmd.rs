@@ -344,7 +344,10 @@ pub fn auto_runnable(block: &Block) -> bool {
         return false;
     }
     let whole = code.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>();
-    !whole.iter().any(|line| crate::agents::elevated_command(line) || crate::toolbox::install_command(line))
+    !whole.iter().any(|line| {
+        crate::agents::elevated_command(line)
+            || crate::toolbox::install_command_for_shell(line, &block.lang)
+    })
 }
 
 fn receipt_path(dir: &Path, conversation: &str, event_id: &str, index: usize) -> PathBuf {
@@ -582,6 +585,10 @@ mod tests {
         assert!(!auto_runnable(&block(native, "")));
         assert!(!auto_runnable(&Block { lang: native.into(), code: "git status".into(), closed: false }));
         assert!(!auto_runnable(&block("text", "git status")));
+        if cfg!(windows) {
+            assert!(!auto_runnable(&block("cmd", "echo it's & pip install requests")));
+            assert!(auto_runnable(&block("cmd", "echo it's ready & echo that's done")));
+        }
         // A box written for another system's shell can't run here, so it never runs on its own.
         let foreign = if cfg!(windows) { "bash" } else { "cmd" };
         assert!(!auto_runnable(&block(foreign, "git status")));
