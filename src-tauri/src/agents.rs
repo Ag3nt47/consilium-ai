@@ -1583,11 +1583,12 @@ async fn execute(
                         ));
                     }
                 }
-                if destructive_command(&command) {
+                if let Some(part) = destructive_part(&command) {
                     return Err(format!(
-                        "safety stop: blocked a high-risk command from {}: {}\nREQUEST: Review the command and run it yourself only if its destructive effect is intended.",
+                        "safety stop: blocked a high-risk command from {}: {}\nTriggered by: {}\nREQUEST: Review the command and run it yourself only if its destructive effect is intended.",
                         tool_name(kind),
                         safe_activity_detail(&command),
+                        safe_activity_detail(&part),
                     ));
                 }
             }
@@ -2060,7 +2061,13 @@ fn elevated_segment(segment: String) -> bool {
 /// before execution, but a provider can change that ordering; this is defense in depth, not an OS
 /// sandbox.
 fn destructive_command(command: &str) -> bool {
-    shell_segments(command).into_iter().any(destructive_segment)
+    destructive_part(command).is_some()
+}
+
+/// The first shell segment that trips the brake, so the stop message can name it even when the
+/// full command is longer than the activity-detail limit.
+fn destructive_part(command: &str) -> Option<String> {
+    shell_segments(command).into_iter().find(|segment| destructive_segment(segment.clone()))
 }
 
 fn shell_segments(command: &str) -> Vec<String> {
@@ -2989,6 +2996,15 @@ printf 'done' > "$out""#,
         );
     }
 
+    #[test]
+    fn safety_stop_names_the_segment_past_the_truncation_point() {
+        let long = format!("date; ls -l {}; stat -f x dist/a.tar.gz; git reset --hard", "dist/x".repeat(40));
+        assert!(safe_activity_detail(&long).ends_with('…'));
+        assert!(!safe_activity_detail(&long).contains("reset"));
+        assert_eq!(destructive_part(&long).as_deref(), Some("git reset --hard"));
+        assert_eq!(destructive_part("date; ls -l dist"), None);
+    }
+
     #[tokio::test]
     async fn unrestricted_turn_stops_on_a_streamed_destructive_command() {
         let p = fake(
@@ -3004,6 +3020,7 @@ sleep 30"#,
             .unwrap_err();
         let _ = std::fs::remove_dir_all(ws);
         assert!(error.contains("safety stop") && error.contains("REQUEST:"), "{error}");
+        assert!(error.contains("Triggered by: git reset --hard"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
