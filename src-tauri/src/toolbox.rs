@@ -1127,7 +1127,7 @@ fn install_segment(segment: &str, state: ShellState) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ContinuationKind {
     Backslash,
     Backtick,
@@ -1153,7 +1153,7 @@ fn strip_continuations(command: &str, kind: ContinuationKind) -> String {
                 }
             }
             Some(b'"') => {
-                if b == escape_char {
+                if b == escape_char && kind != ContinuationKind::Caret {
                     if bytes.get(i + 1) == Some(&b'\n') {
                         i += 2;
                         continue;
@@ -1174,7 +1174,11 @@ fn strip_continuations(command: &str, kind: ContinuationKind) -> String {
                 }
             }
             _ => {
-                if matches!(b, b'\'' | b'"') {
+                let opens_quote = match kind {
+                    ContinuationKind::Caret => b == b'"',
+                    ContinuationKind::Backslash | ContinuationKind::Backtick => matches!(b, b'\'' | b'"'),
+                };
+                if opens_quote {
                     quote = Some(b);
                 } else if b == escape_char {
                     if bytes.get(i + 1) == Some(&b'\n') {
@@ -1185,12 +1189,14 @@ fn strip_continuations(command: &str, kind: ContinuationKind) -> String {
                         i += 3;
                         continue;
                     }
-                    if bytes.get(i + 1) == Some(&escape_char) {
-                        out.push(escape_char as char);
-                        out.push(escape_char as char);
-                        i += 2;
-                        continue;
+                    out.push(escape_char as char);
+                    if let Some(next_ch) = command[i + 1..].chars().next() {
+                        out.push(next_ch);
+                        i += 1 + next_ch.len_utf8();
+                    } else {
+                        i += 1;
                     }
+                    continue;
                 }
             }
         }
@@ -1427,6 +1433,9 @@ mod tests {
             ".venv/bin/pip install --tar\\\nget /tmp requests",
             ".venv\\Scripts\\pip.exe install ^\r\n  --target C:\\x requests",
             "echo C:\\\n.venv\\Scripts\\pip.exe install `\n  --target C:\\x requests",
+            "echo \\'; pip ins\\\ntall requests",
+            "echo `'; pip ins`\ntall requests",
+            "echo it's & pip ins^\r\ntall requests",
             "powershell 'cd C:\\; .venv\\Scripts\\pip.exe install requests'",
             "powershell -NoProfile 'cd C:\\; .venv\\Scripts\\pip.exe install requests'",
             "powershell -ExecutionPolicy Bypass 'pip install requests'",
