@@ -42,7 +42,8 @@ import {
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { VoiceSettings } from "./voicesettings";
 import { AgentVoiceMeter, VoiceVisualizer } from "./visualizer";
-import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateInfo } from "./updates";
+import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
+import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { installHoverTips } from "./tooltip";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
@@ -1492,14 +1493,35 @@ export default function App() {
       setRequestingInstallers(false);
     }
   }
-  const markDownloadStarting = useCallback((version: string) => {
-    setDownloadError("");
-    setDownloadStatus({ active: true, version: version.replace(/^v/i, "") });
-  }, []);
-  const markDownloadFailed = useCallback((error: unknown) => {
-    setDownloadStatus({ active: false, version: "" });
-    setDownloadError(`Couldn't prepare the GitHub update: ${String(error)}`);
-  }, []);
+  // What the update emblem shows. A download this window started counts from the moment it is
+  // requested until that request ends: the app's own report (`downloadStatus`, polled) lags a
+  // little behind and also covers downloads started for a linked computer's update.
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [stagingVersion, setStagingVersion] = useState<string | null>(null);
+  const updateChecks = useRef({ running: 0, since: 0, hide: 0 });
+  const updateHooks = useMemo<UpdateCheckHooks>(() => ({
+    onChecking: (active) => {
+      const checks = updateChecks.current;
+      window.clearTimeout(checks.hide);
+      if (active) {
+        if (checks.running++ === 0) checks.since = Date.now();
+        setCheckingUpdate(true);
+      } else if (--checks.running <= 0) {
+        checks.running = 0;
+        // GitHub usually answers within a moment: keep the emblem up long enough to be seen.
+        checks.hide = window.setTimeout(() => setCheckingUpdate(false), Math.max(0, 1200 - (Date.now() - checks.since)));
+      }
+    },
+    onDownloadStart: (version) => {
+      setDownloadError("");
+      setStagingVersion(version.replace(/^v/i, ""));
+    },
+    onDownloadEnd: () => setStagingVersion(null),
+    onDownloadFailure: (error) => setDownloadError(`Couldn't prepare the GitHub update: ${String(error)}`),
+  }), []);
+  const downloadingUpdate = downloadStatus.active || stagingVersion !== null;
+  const downloadingVersion = (downloadStatus.active && downloadStatus.version) || stagingVersion || "";
+  const updatePhase: UpdatePhase | null = downloadingUpdate ? "downloading" : checkingUpdate ? "checking" : null;
 
   // Quick hover explanations for every control that has a title.
   useEffect(() => installHoverTips(), []);
@@ -1517,9 +1539,9 @@ export default function App() {
     api.uiUpdateAvailable().then(setStagedUi).catch(() => undefined);
     // A linked computer is installing an update: look for the release now, so this one follows.
     api.releaseCheckRequested()
-      .then((now) => (now ? checkForUpdate(true, markDownloadStarting, markDownloadFailed).then(setUpdate) : undefined))
+      .then((now) => (now ? checkForUpdate(true, updateHooks).then(setUpdate) : undefined))
       .catch(() => undefined);
-  }, [markDownloadStarting, markDownloadFailed]);
+  }, [updateHooks]);
   useEffect(() => {
     pollStaged();
     const t = setInterval(pollStaged, 4000);
@@ -1537,9 +1559,9 @@ export default function App() {
 
   useEffect(() => {
     const poll = () => api.updateDownloadStatus().then(setDownloadStatus).catch(() => undefined);
-    const t = window.setInterval(poll, downloadStatus.active ? 500 : 4000);
+    const t = window.setInterval(poll, downloadingUpdate ? 500 : 4000);
     return () => window.clearInterval(t);
-  }, [downloadStatus.active]);
+  }, [downloadingUpdate]);
 
   // Screen-only update: swap the page in place; the AIs' work carries on untouched.
   const applyUi = async () => {
@@ -1822,7 +1844,7 @@ export default function App() {
       clearTimeout(timer);
       checking = true;
       lastCheck = Date.now();
-      void checkForUpdate(false, markDownloadStarting, markDownloadFailed)
+      void checkForUpdate(false, updateHooks)
         .then((result) => { if (!disposed) setUpdate(result); })
         .catch(() => undefined)
         .finally(() => {
@@ -1844,7 +1866,7 @@ export default function App() {
       window.removeEventListener("online", onResume);
       document.removeEventListener("visibilitychange", onResume);
     };
-  }, [prefs.autoUpdate, markDownloadStarting, markDownloadFailed]);
+  }, [prefs.autoUpdate, updateHooks]);
 
   useEffect(() => {
     if (!current) return;
@@ -2809,7 +2831,7 @@ export default function App() {
   async function checkNow() {
     setUpdateNote("Checking…");
     try {
-      const u = await checkForUpdate(true, markDownloadStarting, markDownloadFailed);
+      const u = await checkForUpdate(true, updateHooks);
       setUpdate(u);
       setUpdateNote(
         !u ? "You're up to date."
@@ -3136,19 +3158,15 @@ export default function App() {
       <div className="fx-scanlines" aria-hidden />
       <aside className="sidebar" ref={sidebarRef}>
         <div className="brand">
-          <img
-            src="/icon.png"
-            alt=""
-            className={`brand-icon${downloadStatus.active ? " update-downloading" : ""}`}
-            title={downloadStatus.active ? `Downloading Consilium ${downloadStatus.version || "update"} from GitHub` : undefined}
-          />
+          <img src="/icon.png" alt="" className="brand-icon" />
           <div>
             <div className="brand-name">Consilium</div>
             <div className="brand-tagline">A council of minds</div>
           </div>
-          {downloadStatus.active && (
+          {updatePhase && <UpdateEmblem phase={updatePhase} version={downloadingVersion} className="brand-update" />}
+          {downloadingUpdate && (
             <span className="visually-hidden" role="status">
-              Downloading Consilium {downloadStatus.version || "update"} from GitHub
+              {updateEmblemLabel("downloading", downloadingVersion)}
             </span>
           )}
         </div>
@@ -4277,8 +4295,9 @@ export default function App() {
               <button title="Open the list of all Consilium releases on GitHub" className="link" onClick={() => openUrl(RELEASES_URL)}>
                 All releases
               </button>
-              <span className="muted">
-                {downloadStatus.active ? `Downloading Consilium ${downloadStatus.version || "update"} from GitHub…` : updateNote}
+              <span className="muted update-status">
+                {updatePhase && <UpdateEmblem phase={updatePhase} version={downloadingVersion} />}
+                {downloadingUpdate ? `${updateEmblemLabel("downloading", downloadingVersion)}…` : updateNote}
               </span>
             </div>
             {downloadError && <p className="error small" role="status">{downloadError}</p>}
