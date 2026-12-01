@@ -904,6 +904,16 @@ pub struct Plan {
     pub input: String,
 }
 
+/// Completion counts from an explicit provider plan, never an estimate based on elapsed time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanProgress {
+    pub completed: usize,
+    pub total: usize,
+    /// Explicit active step when available, otherwise the first unfinished native todo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_task: Option<String>,
+}
+
 /// One provider-reported description of what an AI is doing. This deliberately exposes only
 /// observable tool/phase telemetry, never hidden reasoning text or chain-of-thought.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -914,6 +924,8 @@ pub struct ActivitySignal {
     pub label: String,
     /// Optional concise native detail, such as the tool name or search query.
     pub detail: String,
+    /// Most recently reported plan for this run, if the provider supplied one.
+    pub progress: Option<PlanProgress>,
 }
 
 pub type ActivitySink = Arc<dyn Fn(ActivitySignal) + Send + Sync>;
@@ -1207,6 +1219,7 @@ pub async fn run_with_files_observed(
                 kind: "thinking".into(),
                 label: format!("Waiting for {}", agent.name),
                 detail: "API response".into(),
+                progress: None,
             });
         }
         let (text, usage, model) =
@@ -1523,6 +1536,7 @@ async fn execute(
     let mut recent_output = String::new();
     let mut activity_output = String::new();
     let mut watch_output = true;
+    let mut activity_tracker = ActivityTracker::default();
 
     let mut check_stream = |line: &str, watchdog: &mut RunDeadline| -> Result<(), String> {
         // Read access only reads files; plan mode isn't documented to block shell tools, so stop here.
@@ -1593,7 +1607,7 @@ async fn execute(
                 }
             }
         }
-        if let Some(signal) = activity_from_line(kind, line) {
+        if let Some(signal) = activity_tracker.observe_line(kind, line) {
             watchdog.progress(std::time::Instant::now(), &safe_activity_detail(&signal.label));
             if let Some(sink) = &activity {
                 sink(signal);
@@ -1959,12 +1973,17 @@ pub fn effective_access(agent_id: &str, access: Access, has_workspace: bool) -> 
     }
 }
 
+#[cfg(test)]
 fn activity_from_line(kind: Kind, line: &str) -> Option<ActivitySignal> {
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    activity_from_value(kind, &v)
+}
+
+fn activity_from_value(kind: Kind, v: &serde_json::Value) -> Option<ActivitySignal> {
     match kind {
-        Kind::Codex => codex_activity(&v),
-        Kind::ClaudeCode => claude_activity(&v),
-        Kind::Antigravity => antigravity_activity(&v),
+        Kind::Codex => codex_activity(v),
+        Kind::ClaudeCode => claude_activity(v),
+        Kind::Antigravity => antigravity_activity(v),
         Kind::GeminiCli | Kind::XaiApi | Kind::DeepSeekApi | Kind::CustomApi => None,
     }
 }
@@ -2176,6 +2195,7 @@ fn signal(kind: &str, label: &str, detail: impl AsRef<str>) -> ActivitySignal {
         kind: kind.into(),
         label: label.into(),
         detail: safe_activity_detail(detail.as_ref()),
+        progress: None,
     }
 }
 
@@ -2189,13 +2209,155 @@ fn safe_activity_detail(detail: &str) -> String {
     out
 }
 
+/// A plan is a snapshot, not a delta. Keep it across tool events within this one CLI run;
+/// a new/empty plan or a new turn replaces it instead of retaining stale completion counts.
+#[derive(Default)]
+struct ActivityTracker {
+    progress: Option<PlanProgress>,
+    pending_plans: std::collections::HashMap<String, Option<PlanProgress>>,
+}
+
+impl ActivityTracker {
+    fn observe_line(&mut self, kind: Kind, line: &str) -> Option<ActivitySignal> {
+        let event: serde_json::Value = serde_json::from_str(line).ok()?;
+        let mut activity = activity_from_value(kind, &event)?;
+        if kind == Kind::Codex {
+            match event["type"].as_str() {
+                Some("thread.started" | "turn.started" | "turn.completed") => self.progress = None,
+                _ if matches!(event["item"]["type"].as_str(), Some("todo_list" | "plan")) => {
+                    self.progress = activity.progress.clone();
+                }
+                _ => {}
+            }
+        } else if kind == Kind::ClaudeCode {
+            match event["type"].as_str() {
+                Some("system") if event["subtype"] == "init" => {
+                    self.progress = None;
+                    self.pending_plans.clear();
+                }
+                Some("result") => {
+                    self.progress = None;
+                    self.pending_plans.clear();
+                }
+                Some("assistant") => {
+                    for block in event["message"]["content"].as_array().into_iter().flatten() {
+                        if block["type"] != "tool_use" || block["name"] != "TodoWrite" {
+                            continue;
+                        }
+                        if let (Some(id), Some(entries)) = (block["id"].as_str(), block["input"]["todos"].as_array()) {
+                            let next = if entries.is_empty() {
+                                Some(None)
+                            } else {
+                                status_plan_progress(entries, &["content"], Some("activeForm")).map(Some)
+                            };
+                            if let Some(next) = next {
+                                // A requested write can still fail or be refused. Only a matching
+                                // successful tool result makes these counts observable progress.
+                                if self.pending_plans.len() < 32 {
+                                    self.pending_plans.insert(id.to_string(), next);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("user") => {
+                    for block in event["message"]["content"].as_array().into_iter().flatten() {
+                        if block["type"] != "tool_result" {
+                            continue;
+                        }
+                        if let Some(next) = block["tool_use_id"].as_str().and_then(|id| self.pending_plans.remove(id)) {
+                            if block.get("is_error").is_none_or(|value| value.as_bool() == Some(false)) {
+                                self.progress = next;
+                                activity.kind = "planning".into();
+                                activity.label = "Updated plan".into();
+                                activity.detail.clear();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        activity.progress = self.progress.clone();
+        Some(activity)
+    }
+}
+
+fn native_plan_progress(item: &serde_json::Value) -> Option<PlanProgress> {
+    let entries = match item["type"].as_str()? {
+        "todo_list" => item["items"].as_array()?,
+        "plan" => item.get("plan").or_else(|| item.get("items"))?.as_array()?,
+        _ => return None,
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    if item["type"] == "plan" {
+        return status_plan_progress(entries, &["step", "text"], None);
+    }
+    let mut completed = 0;
+    let mut next = None;
+    for entry in entries {
+        let text = entry["text"].as_str()?;
+        if entry["completed"].as_bool()? {
+            completed += 1;
+        } else if next.is_none() {
+            next = safe_task_label(text);
+        }
+    }
+    Some(PlanProgress { completed, total: entries.len(), current_task: next })
+}
+
+fn safe_task_label(text: &str) -> Option<String> {
+    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let text = safe_activity_detail(&text);
+    (!text.is_empty()).then_some(text)
+}
+
+fn status_plan_progress(entries: &[serde_json::Value], text_keys: &[&str], active_key: Option<&str>) -> Option<PlanProgress> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mut completed = 0;
+    let mut next = None;
+    let mut current = None;
+    for entry in entries {
+        let text = text_keys.iter().find_map(|key| entry.get(*key).and_then(serde_json::Value::as_str))?;
+        let (done, active) = match entry["status"].as_str()? {
+            "completed" => (true, false),
+            "in_progress" => (false, true),
+            "pending" => (false, false),
+            _ => return None,
+        };
+        if done {
+            completed += 1;
+        } else {
+            let active_text = active_key.filter(|_| active).and_then(|key| entry[key].as_str()).unwrap_or(text);
+            if let Some(text) = safe_task_label(active_text) {
+                if active && current.is_none() {
+                    current = Some(text.clone());
+                }
+                if next.is_none() {
+                    next = Some(text);
+                }
+            }
+        }
+    }
+    Some(PlanProgress { completed, total: entries.len(), current_task: current.or(next) })
+}
+
 fn codex_activity(v: &serde_json::Value) -> Option<ActivitySignal> {
     match v["type"].as_str()? {
         "thread.started" => Some(signal("preparing", "Starting Codex", "")),
         "turn.started" => Some(signal("thinking", "Planning", "")),
         "turn.completed" => Some(signal("reporting", "Finishing report", "")),
-        "item.started" | "item.completed" => {
+        "item.started" | "item.updated" | "item.completed" => {
             let item = &v["item"];
+            // Output/message deltas can arrive at token frequency. Only plan snapshots need
+            // the added update event; retain the existing start/end cadence for other work.
+            if v["type"] == "item.updated" && !matches!(item["type"].as_str(), Some("todo_list" | "plan")) {
+                return None;
+            }
             match item["type"].as_str()? {
                 // Never surface the reasoning text itself.
                 "reasoning" => Some(signal("thinking", "Reasoning", "")),
@@ -2225,7 +2387,11 @@ fn codex_activity(v: &serde_json::Value) -> Option<ActivitySignal> {
                     "Searching the web",
                     item["query"].as_str().unwrap_or_default(),
                 )),
-                "todo_list" | "plan" => Some(signal("planning", "Updating plan", "")),
+                "todo_list" | "plan" => {
+                    let mut activity = signal("planning", "Updating plan", "");
+                    activity.progress = native_plan_progress(item);
+                    Some(activity)
+                }
                 "agent_message" => Some(signal("reporting", "Writing report", "")),
                 _ => None,
             }
@@ -2267,6 +2433,7 @@ fn claude_tool_activity(block: &serde_json::Value) -> ActivitySignal {
         .or_else(|| input["command"].as_str())
         .unwrap_or(name);
     match name.to_ascii_lowercase().as_str() {
+        "todowrite" => signal("planning", "Updating plan", ""),
         "read" | "glob" => signal("reading", &format!("Using {name}"), detail),
         "grep" | "websearch" | "webfetch" => signal("researching", &format!("Using {name}"), detail),
         "edit" | "write" | "multiedit" | "notebookedit" => signal("coding", &format!("Using {name}"), detail),
@@ -2633,6 +2800,90 @@ mod plan_tests {
         )
         .unwrap();
         assert_eq!((gemini.kind.as_str(), gemini.label.as_str()), ("researching", "Using search_web"));
+    }
+
+    #[test]
+    fn native_plan_updates_report_counts_and_keep_them_during_tool_work() {
+        let mut tracker = ActivityTracker::default();
+        let plan = r#"{"type":"item.updated","item":{"type":"todo_list","items":[{"text":"Inspect","completed":true},{"text":"Run tests","completed":false},{"text":"Verify","completed":false}]}}"#;
+        let reported = tracker.observe_line(Kind::Codex, plan).unwrap().progress.unwrap();
+        assert_eq!((reported.completed, reported.total, reported.current_task.as_deref()), (1, 3, Some("Run tests")));
+        let command = tracker.observe_line(Kind::Codex, r#"{"type":"item.started","item":{"type":"command_execution","command":"cargo test"}}"#).unwrap();
+        assert_eq!(command.progress, Some(reported.clone()));
+        assert_eq!(command.label, "Running command");
+        for item in [
+            serde_json::json!({"type":"reasoning", "text":"private delta"}),
+            serde_json::json!({"type":"agent_message", "text":"one token"}),
+            serde_json::json!({"type":"command_execution", "command":"cargo test", "aggregated_output":"one line"}),
+        ] {
+            let delta = serde_json::json!({"type":"item.updated", "item":item}).to_string();
+            assert!(tracker.observe_line(Kind::Codex, &delta).is_none(), "ordinary deltas must not flood the UI or renew the idle deadline");
+        }
+        let reasoning = tracker.observe_line(Kind::Codex, r#"{"type":"item.started","item":{"type":"reasoning","text":"private reasoning must not be exposed"}}"#).unwrap();
+        assert_eq!(reasoning.progress, Some(reported));
+        assert!(reasoning.detail.is_empty());
+        assert!(tracker.observe_line(Kind::Codex, r#"{"type":"turn.completed"}"#).unwrap().progress.is_none());
+        assert!(tracker.observe_line(Kind::Codex, r#"{"type":"turn.started"}"#).unwrap().progress.is_none());
+        assert!(ActivityTracker::default().observe_line(Kind::Codex, r#"{"type":"turn.started"}"#).unwrap().progress.is_none());
+    }
+
+    #[test]
+    fn native_plan_snapshots_replace_counts_and_reject_missing_completion_data() {
+        let mut tracker = ActivityTracker::default();
+        for (entries, expected) in [
+            (r#"[{"text":"First","completed":true},{"text":"Second","completed":true}]"#, Some((2, 2))),
+            (r#"[{"text":"New work","completed":false}]"#, Some((0, 1))),
+            (r#"[]"#, None),
+            (r#"[{"text":"No status"}]"#, None),
+            (r#"[{"text":"Wrong status","completed":"true"}]"#, None),
+        ] {
+            let line = format!(r#"{{"type":"item.updated","item":{{"type":"todo_list","items":{entries}}}}}"#);
+            let activity = tracker.observe_line(Kind::Codex, &line).unwrap();
+            assert_eq!(activity.progress.map(|p| (p.completed, p.total)), expected);
+        }
+        let complete = tracker.observe_line(Kind::Codex, r#"{"type":"item.completed","item":{"type":"todo_list","items":[{"text":"Unfinished","completed":false}]}}"#).unwrap().progress.unwrap();
+        assert_eq!(complete.completed, 0, "a terminal list event must not invent completed work");
+    }
+
+    #[test]
+    fn native_status_plan_prefers_active_step_and_redacts_its_task_label() {
+        let line = serde_json::json!({
+            "type": "item.updated",
+            "item": {"type":"plan", "plan": [
+                {"step":"Pending", "status":"pending"},
+                {"step":format!("Verify\nAPI_KEY={}", "a".repeat(24)), "status":"in_progress"},
+                {"step":"Done", "status":"completed"}
+            ]}
+        }).to_string();
+        let progress = ActivityTracker::default().observe_line(Kind::Codex, &line).unwrap().progress.unwrap();
+        assert_eq!((progress.completed, progress.total), (1, 3));
+        let current = progress.current_task.unwrap();
+        assert!(current.starts_with("Verify "));
+        assert!(current.contains("[REDACTED"));
+        assert!(!current.contains('\n'));
+        let long = "task ".repeat(200);
+        assert!(safe_task_label(&long).unwrap().chars().count() <= 141);
+    }
+
+    #[test]
+    fn claude_plan_progress_requires_successful_todowrite_result() {
+        let mut tracker = ActivityTracker::default();
+        let write = |id: &str, completed: bool| serde_json::json!({
+            "type":"assistant", "message":{"content":[{"type":"tool_use", "id":id, "name":"TodoWrite", "input":{"todos":[
+                {"content":"Inspect", "status":if completed { "completed" } else { "pending" }},
+                {"content":"Run tests", "status":"in_progress", "activeForm":"Running tests"}
+            ]}}]}
+        }).to_string();
+        let result = |id: &str, failed: bool| serde_json::json!({
+            "type":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":id, "is_error":failed, "content":"not copied into progress"}]}
+        }).to_string();
+        assert!(tracker.observe_line(Kind::ClaudeCode, &write("a", true)).unwrap().progress.is_none());
+        let actual = tracker.observe_line(Kind::ClaudeCode, &result("a", false)).unwrap().progress.unwrap();
+        assert_eq!((actual.completed, actual.total, actual.current_task.as_deref()), (1, 2, Some("Running tests")));
+        tracker.observe_line(Kind::ClaudeCode, &write("b", false)).unwrap();
+        assert_eq!(tracker.observe_line(Kind::ClaudeCode, &result("b", true)).unwrap().progress, Some(actual.clone()));
+        assert_eq!(tracker.observe_line(Kind::ClaudeCode, &result("unknown", false)).unwrap().progress, Some(actual));
+        assert!(tracker.observe_line(Kind::ClaudeCode, r#"{"type":"result"}"#).unwrap().progress.is_none());
     }
 
     #[test]

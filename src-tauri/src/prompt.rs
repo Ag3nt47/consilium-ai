@@ -750,6 +750,14 @@ use D: for Cargo targets when C: is tight; offload releases to the Mac).",
             "\n\nCOUNCIL MEMORY (notes every participant keeps across conversations; newest last):\n{memory}"
         ));
     }
+    if agents::by_id(me).is_some_and(|agent| !agents::is_api(agents::effective_kind(agent))) {
+        s.push_str(
+            "\n\nFor multi-step work, use your CLI's native task plan (update_plan, TodoWrite, or equivalent) when available, \
+with clear task labels, and update it when each step \
+finishes. Consilium shows these completed steps and the current task in its live progress box. Keep the plan accurate; \
+never invent a percentage or post repeated progress messages to the conversation.",
+        );
+    }
     if rounds > 1 {
         s.push_str(&format!(
             "\n\nThis is round {round} of {rounds} of a discussion among the AI participants. Build on, \
@@ -1357,6 +1365,8 @@ mod tests {
         assert!(s.contains("Resource-aware builds:"));
         assert!(s.contains("Sketches, script templates with unfilled parameters, and notes belong in ```text blocks"));
         assert!(s.contains("Put slow commands (compiles, downloads) in their own separate blocks"));
+        assert!(s.contains("use your CLI's native task plan"));
+        assert!(s.contains("never invent a percentage or post repeated progress messages"));
     }
 
     fn ev(sender: &str, text: &str) -> Event {

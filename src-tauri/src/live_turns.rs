@@ -63,6 +63,21 @@ impl LiveTurns {
         Some(LiveTurn { turn, activities })
     }
 
+    /// A bounded snapshot for paired computers. Only activities belonging to an AI in a
+    /// currently running turn are eligible; late telemetry never revives a finished answer.
+    pub fn activities(&self, limit: usize) -> Vec<AgentActivity> {
+        let turns = self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut activities: Vec<_> = turns.values().flat_map(|live| {
+            live.activities.values().filter(|a| {
+                live.turn.as_ref().is_some_and(|turn| turn.state == "running" && turn.agents.contains(&a.agent))
+            }).cloned()
+        }).collect();
+        activities.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)
+            .then_with(|| a.conversation.cmp(&b.conversation)).then_with(|| a.agent.cmp(&b.agent)));
+        activities.truncate(limit);
+        activities
+    }
+
     /// Forgets a conversation whose turn is known to be over.
     pub fn forget(&self, conversation: &str) {
         self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(conversation);
@@ -93,6 +108,7 @@ mod tests {
             detail: String::new(),
             started_at: 1,
             updated_at: 2,
+            progress: None,
         }
     }
 
@@ -146,5 +162,24 @@ mod tests {
         // It is kept, though, in case the turn update is still on its way.
         live.turn(&running("c", &["gpt"], 1));
         assert_eq!(live.get("c").unwrap().activities.len(), 1);
+    }
+
+    #[test]
+    fn paired_progress_snapshot_is_scoped_bounded_and_forgets_finished_answers() {
+        let live = LiveTurns::default();
+        live.turn(&running("a", &["gpt", "claude"], 1));
+        live.turn(&running("b", &["gpt"], 1));
+        live.activity(&doing("a", "gpt", "Deploying"));
+        live.activity(&doing("a", "claude", "Reviewing"));
+        live.activity(&doing("b", "gpt", "Testing"));
+        assert_eq!(live.activities(2).len(), 2);
+        assert_eq!(live.activities(8).len(), 3, "same AI in two chats keeps both conversation ids");
+        live.turn(&running("a", &["claude"], 1));
+        assert!(!live.activities(8).iter().any(|a| a.conversation == "a" && a.agent == "gpt"));
+        live.turn(&TurnState::idle("a"));
+        live.activity(&doing("a", "gpt", "Late completion"));
+        let remaining = live.activities(8);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].conversation, "b");
     }
 }
