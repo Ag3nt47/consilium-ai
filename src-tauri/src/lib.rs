@@ -673,6 +673,8 @@ fn open_app(name: String) -> Result<(), String> {
     let mut cmd = {
         let mut c = std::process::Command::new("powershell");
         c.args(["-NoProfile", "-Command", "Start-Process", "-FilePath", &format!("'{name}'")]);
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: only the opened app should appear
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
