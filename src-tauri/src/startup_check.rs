@@ -22,6 +22,11 @@ const SETTLE: Duration = Duration::from_secs(60);
 /// The shortest wait, so the first connection attempts have finished.
 const MIN_WAIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_secs(2);
+/// A linked computer that was connected this recently when SETTLE ran out may only be restarting
+/// (often for the same update), so the report waits a little longer for it.
+const RECENT_MS: u64 = 30_000;
+/// The longest extra wait, counted from the end of SETTLE. One fixed cap, never extended.
+const EXTRA: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
@@ -234,6 +239,32 @@ fn settled() -> bool {
     signal_ok && link_ok
 }
 
+/// Linked computers that were disconnected at the SETTLE deadline but seen within RECENT_MS.
+/// Decided once at that deadline, so the wait doesn't end early as `last_seen` ages.
+fn recently_dropped(st: &crate::link::LinkStatus, now: u64) -> Vec<String> {
+    if !st.enabled {
+        return vec![];
+    }
+    st.peers
+        .iter()
+        .filter(|p| !p.connected && p.last_seen_ms.is_some_and(|t| now.saturating_sub(t) <= RECENT_MS))
+        .map(|p| p.node_id.clone())
+        .collect()
+}
+
+/// Whether every computer the extra wait is for has reconnected.
+fn reconnected(st: &crate::link::LinkStatus, waiting_for: &[String]) -> bool {
+    waiting_for.iter().all(|id| st.peers.iter().any(|p| &p.node_id == id && p.connected))
+}
+
+/// Whether the extra wait can end: the recently dropped computers are back and Signal has settled
+/// (a relayed Signal report arrives with the first heartbeats after the reconnect).
+fn extra_wait_over(waiting_for: &[String]) -> bool {
+    let link_ok = crate::link_handle().is_none_or(|l| reconnected(&l.status(), waiting_for));
+    let relay = crate::link_handle().map(|link| link.signal_relay_status());
+    link_ok && signal_settled(signal_state(), relay_readiness(relay.as_ref()))
+}
+
 async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>) -> Vec<Line> {
     let now = now_ms();
     let mut lines = Vec::new();
@@ -284,6 +315,15 @@ pub async fn run(engine: Arc<Engine>, data: PathBuf) {
     tokio::time::sleep(MIN_WAIT).await;
     while started.elapsed() < SETTLE && !settled() {
         tokio::time::sleep(POLL).await;
+    }
+    // A computer that dropped moments ago is given a bounded extra wait. Everything else is
+    // reported as it is now; if the cap passes, the report says "not connected" as before.
+    let waiting_for = crate::link_handle().map(|l| recently_dropped(&l.status(), now_ms())).unwrap_or_default();
+    if !waiting_for.is_empty() {
+        let cap = started + SETTLE + EXTRA;
+        while std::time::Instant::now() < cap && !extra_wait_over(&waiting_for) {
+            tokio::time::sleep(POLL).await;
+        }
     }
     let conv = engine.store.list().into_iter().find(|c| !crate::peer_sync::is_mirror(&c.id));
     let workspace = conv
@@ -391,6 +431,35 @@ mod tests {
         assert!(l.text.contains("app main @abc1234: failing (CI › Rust (windows))"));
         s.state = "none".into();
         assert!(ci_line(&s).is_none());
+    }
+
+    #[test]
+    fn only_computers_seen_moments_ago_get_the_extra_wait() {
+        let now = 1_000_000;
+        let mut pc = peer("PC", false, 0);
+        pc.last_seen_ms = Some(now - 7_000);
+        let mut gone = peer("Old", false, 0);
+        gone.last_seen_ms = Some(now - 600_000);
+        let mut never = peer("Never", false, 0);
+        never.last_seen_ms = None;
+        let st = status(true, vec![pc, peer("Up", true, 0), gone, never]);
+        assert_eq!(recently_dropped(&st, now), vec!["node-PC".to_string()]);
+        assert!(recently_dropped(&status(false, vec![peer("PC", false, 0)]), now).is_empty());
+    }
+
+    #[test]
+    fn latched_wait_recognises_a_reconnect_after_last_seen_has_aged() {
+        // Seen 7 s before the deadline, so latched then; it reconnects 40 s later, by which time
+        // `last_seen` alone would no longer qualify. The latched list still ends the wait.
+        let deadline = 1_000 + 7_000;
+        let waiting_for = recently_dropped(&status(true, vec![peer("PC", false, 0)]), deadline);
+        assert_eq!(waiting_for, vec!["node-PC".to_string()]);
+        let later = deadline + 40_000;
+        let still_down = status(true, vec![peer("PC", false, 0)]);
+        assert!(recently_dropped(&still_down, later).is_empty());
+        assert!(!reconnected(&still_down, &waiting_for));
+        assert!(reconnected(&status(true, vec![peer("PC", true, 0)]), &waiting_for));
+        assert!(reconnected(&still_down, &[]));
     }
 
     #[test]
