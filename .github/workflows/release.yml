@@ -430,4 +430,16 @@ jobs:
               exit 1
             fi
           done
+          # One Mac download per release. The build also uploads the same disk image under its
+          # versioned name and an archive of the app. Nothing reads either (the app, install.sh
+          # and the README all use Consilium-macOS.dmg), and the release showed three Mac files.
+          # Failing to remove one is not a reason to hold the release back.
+          jq -r '.assets[].name' <<< "$assets" | while IFS= read -r name; do
+            case "$name" in
+              Consilium-macOS.dmg) ;;
+              *.dmg|*.app.tar.gz|*.app.tar.gz.sig)
+                gh release delete-asset "$TAG" "$name" --yes --repo "$GITHUB_REPOSITORY" ||
+                  echo "::warning::Could not remove the extra Mac file $name from the release." ;;
+            esac
+          done
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
