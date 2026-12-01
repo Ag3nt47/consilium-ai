@@ -543,7 +543,23 @@ impl Store {
         via: Option<String>,
         source_event: Option<String>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, None, vec![], vec![], via, true, source_event)
+        self.append_imported_with(id, sender, kind, to, text, via, source_event, vec![])
+    }
+
+    /// `append_imported` with files copied from the linked computer (already saved in `files_dir`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_imported_with(
+        &self,
+        id: &str,
+        sender: &str,
+        kind: &str,
+        to: Vec<String>,
+        text: &str,
+        via: Option<String>,
+        source_event: Option<String>,
+        attachments: Vec<crate::attach::Attachment>,
+    ) -> Result<Event, String> {
+        self.append_full(id, sender, kind, to, text, None, attachments, vec![], via, true, source_event)
     }
 
     /// Records the messages that were handed to an AI in one compact, hidden receipt event.

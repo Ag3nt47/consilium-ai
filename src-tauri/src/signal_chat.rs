@@ -105,7 +105,7 @@ fn attachment_name(a: &Value, id: &str) -> String {
 }
 
 /// Decodes standard base64 (as signal-cli returns attachment data); None if it isn't valid.
-fn decode_base64(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0u32);
     for c in s.bytes() {

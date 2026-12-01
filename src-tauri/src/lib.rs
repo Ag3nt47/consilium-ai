@@ -31,6 +31,7 @@ mod offload;
 pub mod ollama;
 pub mod peer_protocol;
 pub mod resources;
+mod peer_files;
 mod peer_sync;
 mod pressure;
 mod projects;

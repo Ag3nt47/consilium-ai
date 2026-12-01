@@ -45,6 +45,8 @@ use crate::store::{Event, Store};
 const RECENT: usize = 4096;
 /// Most messages accepted from one computer in any minute (by the time it sent them).
 const MAX_PER_MINUTE: usize = 40;
+/// A piece of a file attached to the message sent after it (see `peer_files`).
+const FILE_PART: &str = "file_part";
 /// Longest message text accepted from another computer, in characters.
 const MAX_TEXT: usize = 64_000;
 const MINUTE_MS: u64 = 60_000;
@@ -253,6 +255,11 @@ impl Sync {
         }
         times.push_back(ts);
         Verdict::Accept
+    }
+
+    /// Where file parts from linked computers wait for the message that names them.
+    fn incoming(&self) -> crate::peer_files::Incoming {
+        crate::peer_files::Incoming::new(self.path.with_file_name("peer-files"))
     }
 
     fn is_mirror(&self, conversation: &str) -> bool {
@@ -660,7 +667,7 @@ impl Sync {
 
     /// The payload to send for `e`, or None if it shouldn't leave this computer.
     fn outgoing(&self, e: &Event) -> Option<Value> {
-        if e.kind != "message" || e.text.trim().is_empty() {
+        if e.kind != "message" || (e.text.trim().is_empty() && e.attachments.is_empty()) {
             return None;
         }
         // Another computer's AI, filed here: it has already been everywhere it needs to be.
@@ -808,6 +815,12 @@ impl Sync {
             return Ok(None);
         }
         let shared: Shared = serde_json::from_value(packet.payload.clone()).map_err(|e| e.to_string())?;
+        if shared.kind == FILE_PART {
+            let part: crate::peer_files::FilePart =
+                serde_json::from_value(packet.payload.get("part").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
+            self.incoming().store(&part)?;
+            return Ok(None);
+        }
         if shared.kind == crate::lan_notes::KIND {
             self.lan_notes.record(packet, computer, &shared.text)?;
             return Ok(None);
@@ -904,7 +917,18 @@ impl Sync {
         m.filed.remove(&format!("{LEGACY_PENDING}{}", packet.id));
         m.filed.insert(pending);
         self.save(&m)?;
-        let event = self.store.append_imported(&local, &shared.sender, &shared.kind, shared.to, &text, via, Some(seen.clone()))?;
+        let files: Vec<crate::peer_files::SharedFile> =
+            packet.payload.get("files").cloned().and_then(|f| serde_json::from_value(f).ok()).unwrap_or_default();
+        let incoming = self.incoming();
+        let attachments: Vec<_> = files
+            .iter()
+            .take(crate::peer_files::MAX_FILES)
+            .filter_map(|f| incoming.take(f, &self.store.files_dir(&local)))
+            .collect();
+        let event = self.store.append_imported_with(&local, &shared.sender, &shared.kind, shared.to, &text, via, Some(seen.clone()), attachments)?;
+        for f in &files {
+            incoming.forget(&f.sha256);
+        }
         self.settle(&mut m, &packet.id, Some(seen))?;
         drop(m);
         // The AIs here answer the human's message too, and read the other computer's AIs.
@@ -1096,7 +1120,26 @@ pub fn share(e: &Event) {
             }
         }
     }
-    if let Some(payload) = s.outgoing(e) {
+    if let Some(mut payload) = s.outgoing(e) {
+        // Files go only with this computer's own conversations; parts travel ahead of the message.
+        if !s.is_mirror(&e.conversation) && !e.attachments.is_empty() {
+            let mut files = Vec::new();
+            for (file, parts) in crate::peer_files::outgoing(&e.attachments, &s.store.files_dir(&e.conversation)) {
+                let sent = parts.into_iter().all(|part| {
+                    link.send(
+                        PacketKind::Chat,
+                        serde_json::json!({"conversation": "", "title": "", "id": "", "sender": "", "kind": FILE_PART, "text": "", "part": part}),
+                    )
+                    .is_ok()
+                });
+                if sent {
+                    files.push(file);
+                }
+            }
+            if !files.is_empty() {
+                payload["files"] = serde_json::json!(files);
+            }
+        }
         let _ = link.send(PacketKind::Chat, payload);
     }
 }
@@ -1286,6 +1329,32 @@ mod tests {
         assert_eq!(notes[0]["source"], "Other computer");
         assert_eq!(notes[0]["text"], "@claude\nTASK: take fixture");
         assert!(store.list().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_photo_sent_from_the_phone_reaches_the_linked_computer() {
+        let root = std::env::temp_dir().join(format!("peer-files-sync-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        let conv = a.store.create("TV").unwrap();
+        let photo: Vec<u8> = (0..(crate::peer_files::PART_BYTES + 10)).map(|i| (i % 251) as u8).collect();
+        let saved = crate::attach::save(&a.store.files_dir(&conv.id), "screen.jpeg", &photo).unwrap();
+        let e = a.store.append_with_attachments_via(&conv.id, vec![], "", vec![saved], Some("Signal")).unwrap();
+        let mut payload = a.outgoing(&e).expect("a photo without a caption is still sent");
+        let (file, parts) = crate::peer_files::split("screen.jpeg", &photo);
+        assert_eq!(parts.len(), 2);
+        for (i, part) in parts.into_iter().enumerate() {
+            let p = packet("node-a", &format!("part-{i}"), serde_json::json!({
+                "conversation": "", "title": "", "id": "", "sender": "", "kind": FILE_PART, "text": "", "part": part}));
+            assert!(b.file(&p, "PC").unwrap().is_none());
+        }
+        payload["files"] = serde_json::json!([file]);
+        let filed = b.file(&packet("node-a", "msg", payload), "PC").unwrap().expect("filed");
+        assert_eq!(filed.attachments.len(), 1);
+        assert_eq!(std::fs::read(&filed.attachments[0].path).unwrap(), photo);
+        assert!(crate::attach::belongs(&b.store.files_dir(&filed.conversation), &filed.attachments[0]));
         let _ = std::fs::remove_dir_all(root);
     }
 
