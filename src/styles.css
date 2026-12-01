@@ -217,15 +217,91 @@ code {
   height: 40px;
 }
 
-.brand-icon.update-downloading {
-  animation: update-emblem-pulse 1.15s ease-in-out infinite;
+/* The update emblem: GitHub's mark, with a download arrow while a release is downloading. */
+.update-emblem {
+  display: inline-flex;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  color: var(--text);
+  vertical-align: middle;
 }
 
-@keyframes update-emblem-pulse {
+.update-emblem svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.update-emblem-mark {
+  fill: currentColor;
+}
+
+.update-emblem-badge {
+  fill: var(--accent);
+  stroke: var(--panel);
+  stroke-width: 1.5;
+}
+
+.update-emblem-arrow path,
+.update-emblem-tray {
+  fill: none;
+  stroke: var(--accent-text);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.update-emblem-checking {
+  animation: update-emblem-check 1.2s ease-in-out infinite;
+}
+
+.update-emblem-downloading {
+  animation: update-emblem-glow 1.3s ease-in-out infinite;
+}
+
+.update-emblem-downloading .update-emblem-arrow {
+  animation: update-emblem-arrow 1.3s ease-in-out infinite;
+}
+
+.brand-update {
+  margin-left: auto;
+}
+
+.update-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.update-status .update-emblem {
+  width: 20px;
+  height: 20px;
+}
+
+@keyframes update-emblem-check {
   50% {
-    opacity: 0.72;
-    transform: scale(0.91);
-    filter: drop-shadow(0 0 9px var(--accent));
+    opacity: 0.45;
+  }
+}
+
+@keyframes update-emblem-glow {
+  0%, 100% {
+    filter: drop-shadow(0 0 1px var(--accent));
+  }
+  50% {
+    filter: drop-shadow(0 0 4px var(--accent)) drop-shadow(0 0 10px var(--accent));
+    transform: scale(1.08);
+  }
+}
+
+@keyframes update-emblem-arrow {
+  0%, 100% {
+    transform: translateY(-1.1px);
+  }
+  55% {
+    transform: translateY(0.9px);
   }
 }
 
@@ -242,10 +318,26 @@ code {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .brand-icon.update-downloading {
+  .update-emblem-checking,
+  .update-emblem-downloading,
+  .update-emblem-downloading .update-emblem-arrow {
     animation: none;
-    filter: drop-shadow(0 0 7px var(--accent));
   }
+
+  .update-emblem-downloading {
+    filter: drop-shadow(0 0 5px var(--accent));
+  }
+}
+
+/* "Effects" switched off in Settings: the emblem stays, lit but still. */
+[data-effects="off"] .update-emblem-checking,
+[data-effects="off"] .update-emblem-downloading,
+[data-effects="off"] .update-emblem-downloading .update-emblem-arrow {
+  animation: none;
+}
+
+[data-effects="off"] .update-emblem-downloading {
+  filter: drop-shadow(0 0 5px var(--accent));
 }
 
 .brand-name {

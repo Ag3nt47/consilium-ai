@@ -27,6 +27,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## GitHub mark (Octicons)
+
+The update emblem (`src/updateemblem.tsx`) draws the GitHub mark with the path from GitHub's [Octicons](https://github.com/primer/octicons) icon set (`mark-github-16`), which is MIT licensed, Copyright (c) GitHub Inc.; the license text is the MIT text above. The mark itself is a GitHub trademark. Consilium shows it only to say that it is checking GitHub for a release or downloading one from there.
+
 ## Package dependencies
 
 React, Vite, Tauri and the Rust crates listed in `package.json` and `src-tauri/Cargo.toml` keep their own licenses (MIT, Apache-2.0 or both). Their license texts are included with the packages.

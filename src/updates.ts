@@ -37,6 +37,16 @@ interface ReleaseAsset {
   digest: string;
 }
 
+/** What a check reports while it runs, for the update emblem. */
+export interface UpdateCheckHooks {
+  /** GitHub is being asked for the newest release (true), and when that is over (false). */
+  onChecking?: (active: boolean) => void;
+  onDownloadStart?: (version: string) => void;
+  /** The download `onDownloadStart` announced is over, whether or not it worked. */
+  onDownloadEnd?: (version: string) => void;
+  onDownloadFailure?: (error: unknown) => void;
+}
+
 let stagingVersion: string | null = null;
 let queuedStage: { version: string; start: () => void } | null = null;
 
@@ -98,21 +108,23 @@ function stageRelease(
   current: string,
   latest: Omit<UpdateInfo, "current"> | undefined,
   asset: ReleaseAsset | undefined,
-  onStart?: (version: string) => void,
-  onFailure?: (error: unknown) => void,
+  hooks: UpdateCheckHooks,
 ) {
   if (!latest || !asset || compareVersions(latest.latest, current) <= 0) return;
   const version = latest.latest;
   const start = () => {
     stagingVersion = version;
+    let announced = false;
     void (async () => {
       const already = await api.updateAvailable().catch(() => null);
       if (already && compareVersions(already.version, version) >= 0) return;
-      onStart?.(version);
+      announced = true;
+      hooks.onDownloadStart?.(version);
       await api.stageReleaseUpdate(version, asset.url, asset.digest);
     })()
-      .catch((error: unknown) => { onFailure?.(error); })
+      .catch((error: unknown) => { hooks.onDownloadFailure?.(error); })
       .finally(() => {
+        if (announced) hooks.onDownloadEnd?.(version);
         stagingVersion = null;
         const next = queuedStage;
         queuedStage = null;
@@ -130,18 +142,24 @@ function stageRelease(
 }
 
 /** Returns update details when a newer release exists, otherwise null. */
-export async function checkForUpdate(
-  force = false,
-  onDownloadStart?: (version: string) => void,
-  onDownloadFailure?: (error: unknown) => void,
-): Promise<UpdateInfo | null> {
+export async function checkForUpdate(force = false, hooks: UpdateCheckHooks = {}): Promise<UpdateInfo | null> {
   const current = await getVersion();
   const cache = readCache();
   const fresh = Date.now() - cache.lastCheck < CACHE_FRESH_MS;
   if (!force && fresh) {
-    stageRelease(current, cache.latest, cache.asset, onDownloadStart, onDownloadFailure);
+    stageRelease(current, cache.latest, cache.asset, hooks);
     return cache.latest && compareVersions(cache.latest.latest, current) > 0 ? { current, ...cache.latest } : null;
   }
+  hooks.onChecking?.(true);
+  try {
+    return await askGitHub(force, current, cache, hooks);
+  } finally {
+    hooks.onChecking?.(false);
+  }
+}
+
+/** Asks GitHub for the newest release, starts its download when it is newer, and reports it. */
+async function askGitHub(force: boolean, current: string, cache: Cache, hooks: UpdateCheckHooks): Promise<UpdateInfo | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), RELEASE_METADATA_TIMEOUT_MS);
   try {
@@ -175,7 +193,7 @@ export async function checkForUpdate(
     clearTimeout(timer);
   }
   const c = readCache();
-  stageRelease(current, c.latest, c.asset, onDownloadStart, onDownloadFailure);
+  stageRelease(current, c.latest, c.asset, hooks);
   if (c.latest && compareVersions(c.latest.latest, current) > 0) return { current, ...c.latest };
   // Releases can lag behind the source: report a newer version on main too, marked unreleased,
   // so "up to date" is never claimed while GitHub has something newer.
