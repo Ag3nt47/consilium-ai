@@ -1466,6 +1466,8 @@ export default function App() {
   const [updateNote, setUpdateNote] = useState<string>("");
   const [toast, setToast] = useState<string | null>(null);
   const [agentsRefreshing, setAgentsRefreshing] = useState(false);
+  // Counts finished usage readings, so the comeback timer re-plans after each one.
+  const [usageReads, setUsageReads] = useState(0);
   const [decidingRequests, setDecidingRequests] = useState<Set<string>>(() => new Set());
   const [requestFloor, setRequestFloor] = useState<number | null>(null);
   const currentRef = useRef<string | null>(null);
@@ -1722,7 +1724,10 @@ export default function App() {
         usageRefreshRef.current = true;
         api
           .usage()
-          .then((byId) => setAgents((prev) => prev.map((a) => ({ ...a, usage: byId[a.id] ?? null }))))
+          .then((byId) => {
+            setAgents((prev) => prev.map((a) => ({ ...a, usage: byId[a.id] ?? null })));
+            setUsageReads((n) => n + 1);
+          })
           .then(() => api.resetForecast())
           .then((f) => setForecast(f ?? null))
           .then(() => api.claudeResetHistory())
@@ -2207,10 +2212,16 @@ export default function App() {
   // returns without waiting for a click or a turn. Providers can lag a little in applying the
   // reset, so if it still reads as out of usage, check again a few times, a minute apart.
   const comebackRetries = useRef(0);
+  // Re-plan only when a usage reading finishes or bench/sign-in state changes. Keying on the
+  // whole agents array would also fire on the interim update that keeps the old usage on screen,
+  // spending a retry before the fresh reading arrives.
+  const comebackKey = `${usageReads}|${agents
+    .map((a) => `${a.id}:${a.member ? 1 : 0}:${a.available ? 1 : 0}:${a.benched_until ?? ""}`)
+    .join(",")}`;
   useEffect(() => {
-    // Re-planned whenever the council or its usage readings change.
-    let wait = comebackDelay(agents);
-    const stillOut = agents.some(isExhausted);
+    const current = agentsRef.current;
+    let wait = comebackDelay(current);
+    const stillOut = current.some(isExhausted);
     if (wait == null) {
       if (!stillOut || comebackRetries.current <= 0) return;
       comebackRetries.current -= 1;
@@ -2220,7 +2231,7 @@ export default function App() {
     }
     const timer = window.setTimeout(() => void refreshAgents(), wait);
     return () => window.clearTimeout(timer);
-  }, [agents, refreshAgents]);
+  }, [comebackKey, refreshAgents]);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
 
   // Sending while the AIs are answering doesn't interrupt them: they read it and carry on. Stop interrupts.
