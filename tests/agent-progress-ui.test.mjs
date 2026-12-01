@@ -3,11 +3,18 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import vm from "node:vm";
-import React from "react";
-import { renderToStaticMarkup } from "react-dom/server";
-import ts from "typescript-ast";
+// The secrets gate runs tests/ without npm ci; the front-end job runs this file with dependencies.
+let React, renderToStaticMarkup, ts;
+try {
+  React = (await import("react")).default;
+  ({ renderToStaticMarkup } = await import("react-dom/server"));
+  ts = (await import("typescript-ast")).default;
+} catch {
+  test("agent progress UI (needs npm ci)", { skip: "react/typescript not installed" }, () => {});
+}
 import * as progress from "../src/agent-progress.mjs";
 const require = createRequire(import.meta.url);
+if (React) {
 const source = readFileSync(new URL("../src/AgentProgress.tsx", import.meta.url), "utf8");
 const output = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 } }).outputText;
 const exports = {};
@@ -53,3 +60,4 @@ test("task labels are text and cannot inject markup", () => {
   assert.match(html, /&lt;img/);
   assert.doesNotMatch(html, /<img/);
 });
+}
