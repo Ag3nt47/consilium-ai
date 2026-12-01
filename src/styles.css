@@ -1209,7 +1209,7 @@ pre {
 
 .thinking-slot {
   flex: none;
-  block-size: 56px;
+  min-block-size: 56px;
   padding: 2px clamp(12px, 3vw, 24px) 6px;
   display: flex;
 }
@@ -1237,10 +1237,8 @@ pre {
 .thinking-text {
   min-width: 0;
   align-self: stretch;
-  overflow: auto;
-  overscroll-behavior: contain;
   line-height: 18px;
-  scrollbar-width: thin;
+  white-space: normal;
 }
 
 .thinking .pulse { margin-top: 5px; }
