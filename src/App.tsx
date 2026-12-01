@@ -3,7 +3,7 @@ import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { resetAnnouncement } from "./reset-forecast.mjs";
-import { agentReadyRefreshDelay, nextAgentReadyAt } from "./usage-ready-refresh.mjs";
+import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -1741,55 +1741,30 @@ export default function App() {
     return request;
   }, []);
 
-  const agentReadyAt = nextAgentReadyAt(agents);
-  // Also re-plan when a later reset appears behind an AI that is already overdue.
-  const agentUpcomingAt = nextAgentReadyAt(agents, Date.now());
+  const refreshAtAgentReset = useCallback(async () => {
+    // A focus/turn refresh may have started just before the reset. Let it finish, including its
+    // usage probe, then make one genuinely post-reset request instead of coalescing into it.
+    const statusInFlight = agentRefreshRef.current;
+    if (statusInFlight) await statusInFlight.catch(() => undefined);
+    const usageInFlight = usageRefreshRef.current;
+    if (usageInFlight) await usageInFlight.catch(() => undefined);
+    await refreshAgents();
+    const refreshedUsage = usageRefreshRef.current;
+    if (refreshedUsage) await refreshedUsage.catch(() => undefined);
+  }, [refreshAgents]);
+  const agentReadyScheduler = useRef<ReturnType<typeof createAgentReadyScheduler> | null>(null);
   useEffect(() => {
-    if (agentReadyAt === null) return;
-    let disposed = false;
-    let retries = 0;
-    let timer: number;
-    const schedule = (readyAt: number) => {
-      const delay = agentReadyRefreshDelay(readyAt);
-      if (delay !== null) timer = window.setTimeout(() => void refreshAtReset(), delay);
-    };
-    const refreshAtReset = async () => {
-      // A focus/turn refresh may have started just before the reset. Let it finish, including its
-      // usage probe, then make one genuinely post-reset request instead of coalescing into it.
-      const statusInFlight = agentRefreshRef.current;
-      if (statusInFlight) await statusInFlight.catch(() => undefined);
-      const usageInFlight = usageRefreshRef.current;
-      if (usageInFlight) await usageInFlight.catch(() => undefined);
-      if (disposed) return;
-      await refreshAgents();
-      const refreshedUsage = usageRefreshRef.current;
-      if (refreshedUsage) await refreshedUsage.catch(() => undefined);
-      if (disposed) return;
-      // Providers occasionally apply a reset a little late. Retry only if an already-due AI still
-      // reads exhausted. Long future waits are re-armed in six-hour pieces so browser timer limits
-      // and computer sleep cannot strand a card indefinitely.
-      // Staggered resets: an AI that is overdue but still exhausted gets up to five one-minute
-      // retries, and any other AI's later reset stays scheduled even after those retries run out.
-      const now = Date.now();
-      const current = agentsRef.current;
-      const first = nextAgentReadyAt(current);
-      const overdue = first !== null && first <= now;
-      const upcoming = nextAgentReadyAt(current, now);
-      if (overdue && retries < 5) {
-        retries += 1;
-        const retryDelay = upcoming === null ? 60_000 : Math.min(60_000, agentReadyRefreshDelay(upcoming) ?? 60_000);
-        timer = window.setTimeout(() => void refreshAtReset(), retryDelay);
-      } else if (upcoming !== null) {
-        if (!overdue) retries = 0;
-        schedule(upcoming);
-      }
-    };
-    schedule(agentReadyAt);
+    const scheduler = createAgentReadyScheduler(refreshAtAgentReset);
+    agentReadyScheduler.current = scheduler;
+    scheduler.update(agentsRef.current);
     return () => {
-      disposed = true;
-      window.clearTimeout(timer);
+      scheduler.stop();
+      agentReadyScheduler.current = null;
     };
-  }, [agentReadyAt, agentUpcomingAt, refreshAgents]);
+  }, [refreshAtAgentReset]);
+  useEffect(() => {
+    agentReadyScheduler.current?.update(agents);
+  }, [agents]);
 
   const refreshList = useCallback(async () => {
     const reads = conversationReads.current;

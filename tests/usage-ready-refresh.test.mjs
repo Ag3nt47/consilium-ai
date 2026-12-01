@@ -62,6 +62,12 @@ test("returns null when no AI is exhausted", () => {
   ]), null);
 });
 
+test("ignores exhausted AIs that are not council members", () => {
+  assert.equal(nextAgentReadyAt([
+    { id: "claude", member: false, benched_until: 2_000, usage: null },
+  ]), null);
+});
+
 test("can skip an overdue AI so a later AI's reset is still found", () => {
   const agents = [
     { benched_until: 1_000, usage: null },
