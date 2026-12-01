@@ -3730,11 +3730,9 @@ button.attachment {
 .sidebar:not([data-fit="0"]) .agent-list { gap: 3px; }
 .sidebar:not([data-fit="0"]) .sidebar-foot { gap: 4px; }
 .sidebar[data-fit="2"] .pc-pressure-sub, .sidebar[data-fit="3"] .pc-pressure-sub, .sidebar[data-fit="4"] .pc-pressure-sub { display: none; }
-.sidebar[data-fit="2"] .usage-row + .usage-row, .sidebar[data-fit="3"] .usage-row + .usage-row, .sidebar[data-fit="4"] .usage-row + .usage-row { display: none; }
 .sidebar[data-fit="2"] .brand-icon, .sidebar[data-fit="3"] .brand-icon, .sidebar[data-fit="4"] .brand-icon { width: 24px; height: 24px; }
-.sidebar[data-fit="3"] .usage-forecast, .sidebar[data-fit="4"] .usage-forecast { display: none; }
-.sidebar[data-fit="3"] .usage-meter, .sidebar[data-fit="3"] .usage-unavailable,
-.sidebar[data-fit="4"] .usage-meter, .sidebar[data-fit="4"] .usage-unavailable { display: none; }
+/* Usage meters and the reset line always stay visible: when space runs out the council list
+   scrolls (level 4) rather than collapsing every card to its name. */
 .sidebar[data-fit="3"] .agent, .sidebar[data-fit="4"] .agent { padding: 3px 8px; }
 .sidebar[data-fit="4"] .agents { flex: 1 1 auto; min-height: 60px; }
 .sidebar[data-fit="4"] .agent-list { flex: 0 1 auto; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }

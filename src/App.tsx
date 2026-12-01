@@ -1077,7 +1077,8 @@ function ordinal(n: number): string {
   return n === 2 ? "2nd" : n === 3 ? "3rd" : `${n}th`;
 }
 
-/** Sidebar fit: steps the sidebar through compactness levels (0 = full, 4 = council list scrolls)
+/** Sidebar fit: steps the sidebar through compactness levels (0 = full, 4 = council list scrolls;
+ *  no level hides the usage meters)
  *  until PC pressure, Add AI and Settings fit on screen. Re-measures on resize and content change. */
 const SIDEBAR_FIT_MAX = 4;
 function useSidebarFit(ref: { current: HTMLElement | null }) {
