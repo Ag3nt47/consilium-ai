@@ -1741,27 +1741,29 @@ export default function App() {
     return request;
   }, []);
 
-  const refreshAtAgentReset = useCallback(async () => {
-    // A focus/turn refresh may have started just before the reset. Let it finish, including its
-    // usage probe, then make one genuinely post-reset request instead of coalescing into it.
-    const statusInFlight = agentRefreshRef.current;
-    if (statusInFlight) await statusInFlight.catch(() => undefined);
-    const usageInFlight = usageRefreshRef.current;
-    if (usageInFlight) await usageInFlight.catch(() => undefined);
-    await refreshAgents();
-    const refreshedUsage = usageRefreshRef.current;
-    if (refreshedUsage) await refreshedUsage.catch(() => undefined);
-  }, [refreshAgents]);
   const agentReadyScheduler = useRef<ReturnType<typeof createAgentReadyScheduler> | null>(null);
   useEffect(() => {
-    const scheduler = createAgentReadyScheduler(refreshAtAgentReset);
+    let disposed = false;
+    const scheduler = createAgentReadyScheduler(async () => {
+      // A focus/turn refresh may have started just before the reset. Let it finish, including its
+      // usage probe, then make one genuinely post-reset request instead of coalescing into it.
+      const statusInFlight = agentRefreshRef.current;
+      if (statusInFlight) await statusInFlight.catch(() => undefined);
+      const usageInFlight = usageRefreshRef.current;
+      if (usageInFlight) await usageInFlight.catch(() => undefined);
+      if (disposed) return;
+      await refreshAgents();
+      const refreshedUsage = usageRefreshRef.current;
+      if (refreshedUsage) await refreshedUsage.catch(() => undefined);
+    });
     agentReadyScheduler.current = scheduler;
     scheduler.update(agentsRef.current);
     return () => {
+      disposed = true;
       scheduler.stop();
-      agentReadyScheduler.current = null;
+      if (agentReadyScheduler.current === scheduler) agentReadyScheduler.current = null;
     };
-  }, [refreshAtAgentReset]);
+  }, [refreshAgents]);
   useEffect(() => {
     agentReadyScheduler.current?.update(agents);
   }, [agents]);
