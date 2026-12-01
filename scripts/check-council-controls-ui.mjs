@@ -24,7 +24,7 @@ const count = Number(new URLSearchParams(location.search).get("members") || 6);
 const autoContinue = new URLSearchParams(location.search).get("auto_continue") !== "off";
 const ids = ["gpt", "claude", "gemini", "grok", "deepseek", "llama"].slice(0, count);
 const names = ["ChatGPT", "Claude", "Gemini", "Grok", "DeepSeek", "Llama"];
-const windows = [{label:"5-hour limit",remaining_percent:74},{label:"Weekly limit",remaining_percent:88}];
+const windows = [{label:"5-hour limit",remaining_percent:74,resets_at:Date.now()+3600000},{label:"Weekly limit",remaining_percent:88,resets_at:Date.now()+86400000}];
 const sample = (await demoApi.agents())[0];
 const agents = ids.map((id, index) => ({...sample, id, name:names[index], company:"Review fixture", member:true,
   transport:"local-cli", tool:"Fixture CLI", hint:"", available:true, signed_in:true,
@@ -210,6 +210,7 @@ try {
               rows:[...card.querySelectorAll('.usage-row')].map(row=>({label:row.querySelector('.usage-name').textContent,visible:row.checkVisibility(),box:box(row)})),
               unavailable:[...card.querySelectorAll('.usage-unavailable')].map(element=>({visible:element.checkVisibility(),box:box(element)})),
               forecasts:[...card.querySelectorAll('.usage-forecast')].map(element=>({visible:element.checkVisibility(),box:box(element)})),
+              details:[...card.querySelectorAll('.agent-kind,.usage-label small')].map(element=>({text:element.textContent,visible:element.checkVisibility(),box:box(element)})),
               meterVisible:card.querySelector('.usage-meter').checkVisibility(),scrollWidth:card.scrollWidth,clientWidth:card.clientWidth,
             }));
             return {fit:sidebar.dataset.fit,cards,documentWidth:document.documentElement.scrollWidth,viewport:innerWidth};
@@ -223,6 +224,8 @@ try {
             for(const row of card.rows) assert.ok(row.visible&&row.box.height>0,`${card.name}: ${row.label} remains visible`);
             for(const unavailable of card.unavailable) assert.ok(unavailable.visible&&unavailable.box.height>0,`${card.name}: unavailable state visible`);
             for(const forecast of card.forecasts) assert.ok(forecast.visible&&forecast.box.height>0,`${card.name}: reset forecast/history visible`);
+            assert.ok(card.details.length > 0, `${card.name}: transport details fixture is present`);
+            for(const detail of card.details) assert.ok(detail.visible&&detail.box.height>0,`${card.name}: ${detail.text} remains visible`);
             assert.ok(card.scrollWidth<=card.clientWidth+1,`${card.name}: card has no horizontal overflow`);
           }
           assert.equal(metrics.cards.at(-1).unavailable.length,2,"both missing usage periods are represented");
