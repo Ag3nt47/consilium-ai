@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentReadyRefreshDelay, nextAgentReadyAt } from "../src/usage-ready-refresh.mjs";
+import {
+  agentReadyRefreshDelay,
+  MAX_WAIT_MS,
+  nextAgentReadyAt,
+  RESET_GRACE_MS,
+} from "../src/usage-ready-refresh.mjs";
 
 const window = (remaining_percent, resets_at, label = "5-hour limit") => ({ label, remaining_percent, resets_at });
 
@@ -39,11 +44,15 @@ test("uses whole-plan availability instead of an exhausted model limit", () => {
 test("keeps an elapsed reset so the app refreshes immediately after launch or wake", () => {
   const agents = [{ id: "gemini", benched_until: 900, usage: null }];
   assert.equal(nextAgentReadyAt(agents), 900);
-  assert.equal(agentReadyRefreshDelay(900, 1_000), 500);
+  assert.equal(agentReadyRefreshDelay(900, 1_000), RESET_GRACE_MS);
 });
 
 test("schedules the refresh just beyond a future reset boundary", () => {
-  assert.equal(agentReadyRefreshDelay(2_000, 1_000), 1_500);
+  assert.equal(agentReadyRefreshDelay(2_000, 1_000), 1_000 + RESET_GRACE_MS);
+});
+
+test("caps long waits so the timer can re-arm after sleep", () => {
+  assert.equal(agentReadyRefreshDelay(MAX_WAIT_MS * 10, 0), MAX_WAIT_MS);
 });
 
 test("returns null when no AI is exhausted", () => {

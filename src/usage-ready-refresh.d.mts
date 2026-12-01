@@ -1,5 +1,8 @@
 import type { AgentInfo } from "./api";
 
+export const MAX_WAIT_MS: number;
+export const RESET_GRACE_MS: number;
+
 /** Earliest reset time among exhausted AIs, in milliseconds since the epoch. */
 export function nextAgentReadyAt(agents: AgentInfo[]): number | null;
 

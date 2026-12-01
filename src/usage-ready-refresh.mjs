@@ -1,3 +1,8 @@
+/** Keep individual timers below the browser limit and re-check after long sleeps. */
+export const MAX_WAIT_MS = 6 * 60 * 60 * 1000;
+/** Give the provider time to publish the replenished allowance. */
+export const RESET_GRACE_MS = 5_000;
+
 /**
  * Earliest time any exhausted AI can be tried again.
  *
@@ -30,7 +35,9 @@ export function nextAgentReadyAt(agents) {
   return earliest;
 }
 
-/** Wait just beyond the reset boundary; elapsed resets refresh promptly after launch or wake. */
+/** Wait just beyond the reset boundary, with bounded waits for long resets and sleep recovery. */
 export function agentReadyRefreshDelay(readyAt, now = Date.now()) {
-  return readyAt === null ? null : Math.max(0, readyAt - now) + 500;
+  return readyAt === null
+    ? null
+    : Math.min(MAX_WAIT_MS, Math.max(0, readyAt - now) + RESET_GRACE_MS);
 }

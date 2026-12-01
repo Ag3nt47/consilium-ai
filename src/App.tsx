@@ -1747,10 +1747,10 @@ export default function App() {
     let disposed = false;
     let retries = 0;
     let timer: number;
-    // Cross the provider's reset boundary before probing. The small grace avoids a clock rounded
-    // to the displayed minute returning the just-expired usage snapshot once more.
-    const delay = agentReadyRefreshDelay(agentReadyAt);
-    if (delay === null) return;
+    const schedule = (readyAt: number) => {
+      const delay = agentReadyRefreshDelay(readyAt);
+      if (delay !== null) timer = window.setTimeout(() => void refreshAtReset(), delay);
+    };
     const refreshAtReset = async () => {
       // A focus/turn refresh may have started just before the reset. Let it finish, including its
       // usage probe, then make one genuinely post-reset request instead of coalescing into it.
@@ -1764,14 +1764,19 @@ export default function App() {
       if (refreshedUsage) await refreshedUsage.catch(() => undefined);
       if (disposed) return;
       // Providers occasionally apply a reset a little late. Retry only if an already-due AI still
-      // reads exhausted; future reset windows are left to the normal re-planned timer.
+      // reads exhausted. Long future waits are re-armed in six-hour pieces so browser timer limits
+      // and computer sleep cannot strand a card indefinitely.
       const stillDueAt = nextAgentReadyAt(agentsRef.current);
-      if (stillDueAt !== null && stillDueAt <= Date.now() && retries < 5) {
+      if (stillDueAt === null) return;
+      if (stillDueAt > Date.now()) {
+        retries = 0;
+        schedule(stillDueAt);
+      } else if (retries < 5) {
         retries += 1;
         timer = window.setTimeout(() => void refreshAtReset(), 60_000);
       }
     };
-    timer = window.setTimeout(() => void refreshAtReset(), delay);
+    schedule(agentReadyAt);
     return () => {
       disposed = true;
       window.clearTimeout(timer);
