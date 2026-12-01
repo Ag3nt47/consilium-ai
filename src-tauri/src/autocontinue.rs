@@ -58,7 +58,7 @@ pub enum Decision {
 }
 
 fn is_auto_note(e: &Event) -> bool {
-    e.sender == CONSILIUM && e.text.starts_with(PREFIX)
+    e.sender == CONSILIUM && e.via.is_none() && e.text.starts_with(PREFIX)
 }
 
 /// How an approval given on the human's behalf is written in an auto-continue note, one per line:
@@ -69,14 +69,14 @@ const AUTO_APPROVED: &str = "auto-approved because Auto-run this chat is on";
 /// Requests from this computer's AIs since the human's last message that nobody has answered
 /// and their AI hasn't withdrawn, oldest first. Another computer's requests (`via`) are answered
 /// there, so they don't hold rounds back here.
-fn unanswered(since_human: &[Event]) -> Vec<String> {
+fn unanswered_owned(since_human: &[Event]) -> Vec<(String, String)> {
     let mut asked: Vec<(String, String)> = Vec::new();
     for e in since_human {
         if e.sender == CONSILIUM {
             if is_auto_note(e) {
                 for line in e.text.lines() {
                     if let Some(r) = line.trim().strip_prefix(APPROVED) {
-                        if let Some(i) = asked.iter().position(|(_, a)| a.trim() == r.trim()) {
+                        if let Some(i) = asked.iter().position(|(who, a)| a.trim() == r.trim() && (e.to.is_empty() || e.to.contains(who))) {
                             asked.remove(i);
                         }
                     }
@@ -92,7 +92,53 @@ fn unanswered(since_human: &[Event]) -> Vec<String> {
             asked.extend(e.requests.iter().map(|r| (e.sender.clone(), r.clone())));
         }
     }
-    asked.into_iter().map(|(_, r)| r).collect()
+    asked
+}
+
+fn unanswered(since_human: &[Event]) -> Vec<String> {
+    unanswered_owned(since_human).into_iter().map(|(_, r)| r).collect()
+}
+
+/// Automatic work is local to its owner. A mirror's board also contains the other computers'
+/// work; those tasks must neither wake this council nor reset its no-progress budget.
+/// Use the board's existing canonical-handle localization, never a suffix/prefix guess.
+pub fn local_board(board: &Board, candidates: &[String], here: &str) -> Board {
+    let mut local = board.clone();
+    crate::tasks::localize(&mut local, here, None);
+    local.tasks.retain(|t| t.owner.as_ref().is_none_or(|owner| candidates.contains(owner)));
+    local
+}
+
+/// Narrow runnable work without erasing a different local owner's real completion during the
+/// last round. Terminal local rows never create targets, but still provide progress evidence.
+pub fn decision_board(local: &Board, targets: &[String]) -> Board {
+    let mut board = local.clone();
+    board.tasks.retain(|task| !matches!(task.status, Status::Todo | Status::Doing)
+        || task.owner.as_ref().is_none_or(|owner| targets.contains(owner)));
+    board
+}
+
+/// Only a candidate with actionable work (or genuinely unassigned work) is asked
+/// again automatically. Auto-run's outstanding local approvals still resume their own asker,
+/// even if that request did not create a task. Direct human asks do not use this filter.
+pub fn targets(events: &[Event], local: &Board, candidates: &[String], auto_run: bool) -> Vec<String> {
+    let open: Vec<_> = local.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
+    let waiting = if auto_run { unanswered_owned(&events[since_human_start(events)..]) } else { vec![] };
+    candidates.iter().filter(|id| {
+        open.iter().any(|t| t.owner.as_ref().is_none_or(|owner| owner == *id))
+            || waiting.iter().any(|(asker, _)| asker == *id)
+    }).cloned().collect()
+}
+
+/// Switched-off or foreign AIs' approvals must not hold up or restart this local council.
+/// Keep all event ids/times/notes so the existing human, approval and idle budgets still apply.
+pub fn local_events(events: &[Event], candidates: &[String]) -> Vec<Event> {
+    events.iter().cloned().map(|mut event| {
+        if !candidates.contains(&event.sender) {
+            event.requests.clear();
+        }
+        event
+    }).collect()
 }
 
 /// How Consilium words a run, or a Deny, of a command box when it reports back in the human's
@@ -220,7 +266,7 @@ pub fn decide_with(events: &[Event], board: &Board, auto_run: bool, boxes_pendin
     let last_report = if auto_run {
         since_human
             .iter()
-            .filter(|e| e.sender == "human" && (e.text.starts_with(RAN) || e.text.starts_with(DENIED)))
+            .filter(|e| e.sender == "human" && e.via.is_none() && (e.text.starts_with(RAN) || e.text.starts_with(DENIED)))
             .map(|e| e.ts)
             .max()
             .unwrap_or(0)
@@ -282,6 +328,212 @@ mod tests {
             }],
             next: 2,
         }
+    }
+
+    fn ids(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).into()).collect()
+    }
+
+    #[test]
+    fn foreign_only_open_work_never_restarts_this_computer() {
+        let members = ids(&["gpt", "claude", "gemini"]);
+        let mut foreign = board(Status::Doing, 1);
+        foreign.tasks[0].owner = Some("gpt-msi-agent47".into());
+        let local = local_board(&foreign, &members, "lukes-mbp");
+        assert!(local.tasks.is_empty());
+        for auto_run in [false, true] {
+            assert!(targets(&[], &local, &members, auto_run).is_empty());
+            assert_eq!(decide(&[], &local, auto_run), Decision::Stop);
+        }
+        assert_eq!(foreign.tasks[0].owner.as_deref(), Some("gpt-msi-agent47"), "never rewrite the shared board");
+    }
+
+    #[test]
+    fn only_the_local_owner_is_reasked_and_handles_are_exact() {
+        let members = ids(&["gpt", "claude", "gemini"]);
+        let mut b = board(Status::Doing, 1);
+        b.tasks[0].owner = Some("claude-lukes-mbp".into());
+        let local = local_board(&b, &members, "lukes-mbp");
+        assert_eq!(targets(&[], &local, &members, true), ids(&["claude"]));
+        for owner in ["claude-lukes-mbp-other", "claude-msi-agent47", "human", "unknown", ""] {
+            b.tasks[0].owner = Some(owner.into());
+            assert!(local_board(&b, &members, "lukes-mbp").tasks.is_empty(), "not this AI: {owner}");
+        }
+        b.tasks[0].owner = Some("claude".into());
+        assert_eq!(targets(&[], &local_board(&b, &members, "lukes-mbp"), &members, false), ids(&["claude"]));
+    }
+
+    #[test]
+    fn blocked_done_and_disabled_owners_do_not_create_automatic_work() {
+        let members = ids(&["gpt", "gemini"]);
+        for status in [Status::Blocked, Status::Done] {
+            let mut b = board(status, 1);
+            for owner in [None, Some("gpt".into())] {
+                b.tasks[0].owner = owner;
+                let local = local_board(&b, &members, "lukes-mbp");
+                assert!(targets(&[], &local, &members, true).is_empty());
+                assert_eq!(decide(&[], &local, true), Decision::Stop);
+            }
+        }
+        let b = board(Status::Doing, 1); // Claude is switched off/not a candidate.
+        assert!(local_board(&b, &members, "lukes-mbp").tasks.is_empty());
+    }
+
+    #[test]
+    fn genuinely_unassigned_todo_and_doing_work_remains_claimable() {
+        let members = ids(&["gpt", "claude"]);
+        for status in [Status::Todo, Status::Doing] {
+            let mut b = board(status, 1);
+            b.tasks[0].owner = None;
+            let local = local_board(&b, &members, "lukes-mbp");
+            assert_eq!(targets(&[], &local, &members, false), members);
+            assert!(matches!(decide(&[], &local, false), Decision::Continue(_)));
+        }
+    }
+
+    #[test]
+    fn foreign_board_updates_do_not_reset_the_local_idle_budget() {
+        let members = ids(&["claude"]);
+        let mut b = board(Status::Doing, 1);
+        let mut foreign = b.tasks[0].clone();
+        foreign.id = 2;
+        foreign.owner = Some("gpt-msi-agent47".into());
+        foreign.updated = 10_000;
+        b.tasks.push(foreign);
+        let events = vec![ev(1, 10, "human", "message", "go", vec![]), auto(2, 20), auto(3, 30), auto(4, 40)];
+        assert!(matches!(decide(&events, &b, true), Decision::Continue(_)), "old global-board behavior");
+        let local = local_board(&b, &members, "lukes-mbp");
+        assert!(matches!(decide(&events, &local, true), Decision::Pause(note) if note.contains("changed nothing")));
+    }
+
+    #[test]
+    fn a_real_local_completion_is_progress_while_other_local_work_remains() {
+        let members = ids(&["claude"]);
+        let mut b = board(Status::Doing, 1);
+        let mut completed = b.tasks[0].clone();
+        completed.id = 2;
+        completed.status = Status::Done;
+        completed.updated = 45;
+        b.tasks.push(completed);
+        let events = vec![ev(1, 10, "human", "message", "go", vec![]), auto(2, 20), auto(3, 30), auto(4, 40)];
+        let local = local_board(&b, &members, "lukes-mbp");
+        assert_eq!(targets(&events, &local, &members, true), members);
+        assert!(matches!(decide(&events, &local, true), Decision::Continue(_)), "a completed local task is still retained for progress accounting");
+        b.tasks[0].status = Status::Done;
+        assert_eq!(decide(&events, &local_board(&b, &members, "lukes-mbp"), true), Decision::Stop, "done-only boards never start a round");
+    }
+
+    #[test]
+    fn final_scope_retains_one_local_owners_completion_while_another_keeps_working() {
+        let members = ids(&["gpt", "claude"]);
+        let mut b = board(Status::Doing, 1); // Claude still has work.
+        let mut completed = b.tasks[0].clone();
+        completed.id = 2;
+        completed.owner = Some("gpt".into());
+        completed.status = Status::Done;
+        completed.updated = 45;
+        b.tasks.push(completed);
+        let events = vec![ev(1, 10, "human", "message", "go", vec![]), auto(2, 20), auto(3, 30), auto(4, 40)];
+        let local = local_board(&b, &members, "lukes-mbp");
+        let selected = targets(&events, &local, &members, true);
+        assert_eq!(selected, ids(&["claude"]));
+        let final_board = decision_board(&local, &selected);
+        assert_eq!(final_board.tasks.len(), 2);
+        assert!(matches!(decide(&events, &final_board, true), Decision::Continue(_)), "GPT's completed local work is genuine progress for the remaining Claude round");
+        b.tasks[1].owner = Some("gpt-other-computer".into());
+        let foreign = decision_board(&local_board(&b, &members, "lukes-mbp"), &selected);
+        assert!(matches!(decide(&events, &foreign, true), Decision::Pause(note) if note.contains("changed nothing")), "foreign completions still do not reset local waiting");
+    }
+
+    #[test]
+    fn remote_command_reports_neither_reset_rounds_nor_count_as_local_progress() {
+        let mut events = vec![ev(1, 10, "human", "message", "go", vec![]), auto(2, 20), auto(3, 30), auto(4, 40)];
+        for prefix in [RAN, DENIED] {
+            let mut remote = ev(5, 45, "human", "message", &format!("{prefix}Claude's message (exit 0)"), vec![]);
+            remote.via = Some("another-computer".into());
+            events.push(remote);
+            assert_eq!(since_human_start(&events), 1, "a command receipt is not a new human ask");
+            assert!(matches!(decide(&events, &board(Status::Doing, 1), true), Decision::Pause(note) if note.contains("changed nothing")));
+            events.pop();
+        }
+        events.push(ev(5, 45, "human", "message", &format!("{RAN}Claude's message (exit 0)"), vec![]));
+        assert!(matches!(decide(&events, &board(Status::Doing, 1), true), Decision::Continue(_)), "local command results still count");
+    }
+
+    #[test]
+    fn auto_run_approvals_resume_only_the_local_asker_without_needing_a_task() {
+        let members = ids(&["gpt", "claude"]);
+        let events = vec![ev(1, 10, "human", "message", "go", vec![]), ev(2, 20, "claude", "message", "REQUEST: publish?", vec!["publish?".into()])];
+        assert!(targets(&events, &Board::default(), &members, false).is_empty());
+        assert_eq!(targets(&events, &Board::default(), &members, true), ids(&["claude"]));
+        let Decision::Continue(note) = decide(&events, &Board::default(), true) else { panic!("existing Auto-run approval preserved") };
+        let mut approved = events.clone();
+        approved.push(ev(3, 30, CONSILIUM, "system", &note, vec![]));
+        assert!(targets(&approved, &Board::default(), &members, true).is_empty());
+        let without_claude = local_events(&events, &ids(&["gpt"]));
+        assert_eq!(decide(&without_claude, &Board::default(), true), Decision::Stop);
+        let mut imported = events;
+        imported[1].via = Some("MSI".into());
+        assert!(targets(&imported, &Board::default(), &members, true).is_empty());
+    }
+
+    #[test]
+    fn tiering_does_not_consume_an_untargeted_standby_request() {
+        let members = ids(&["gpt", "qwen"]);
+        let mut events = vec![
+            ev(1, 10, "human", "message", "go", vec![]),
+            ev(2, 20, "gpt", "message", "REQUEST: publish flagship?", vec!["publish flagship?".into()]),
+            ev(3, 30, "qwen", "message", "REQUEST: publish standby?", vec!["publish standby?".into()]),
+        ];
+        assert_eq!(targets(&events, &Board::default(), &members, true), members);
+        let first = local_events(&events, &ids(&["gpt"]));
+        let Decision::Continue(note) = decide(&first, &Board::default(), true) else { panic!("flagship approval") };
+        assert!(note.contains("Approved: publish flagship?"));
+        assert!(!note.contains("publish standby?"), "untargeted request stays pending");
+        events.push(ev(4, 40, CONSILIUM, "system", &note, vec![]));
+        assert_eq!(targets(&events, &Board::default(), &members, true), ids(&["qwen"]));
+        let next = local_events(&events, &ids(&["qwen"]));
+        assert!(matches!(decide(&next, &Board::default(), true), Decision::Continue(note) if note.contains("Approved: publish standby?")));
+        assert_eq!(events[2].requests, vec!["publish standby?"], "do not mutate the journal's request");
+    }
+
+    #[test]
+    fn identical_request_text_is_acknowledged_only_for_the_targeted_asker() {
+        let members = ids(&["gpt", "qwen"]);
+        let mut events = vec![
+            ev(1, 10, "human", "message", "go", vec![]),
+            ev(2, 20, "qwen", "message", "REQUEST: continue?", vec!["continue?".into()]),
+            ev(3, 30, "gpt", "message", "REQUEST: continue?", vec!["continue?".into()]),
+        ];
+        let first = local_events(&events, &ids(&["gpt"]));
+        let Decision::Continue(note) = decide(&first, &Board::default(), true) else { panic!("flagship approval") };
+        let mut receipt = ev(4, 40, CONSILIUM, "system", &note, vec![]);
+        receipt.to = ids(&["gpt"]);
+        events.push(receipt);
+        assert_eq!(targets(&events, &Board::default(), &members, true), ids(&["qwen"]), "older identical text must not consume the unaddressed request");
+        let pending = unanswered_owned(&events[1..]);
+        assert_eq!(pending, vec![("qwen".into(), "continue?".into())]);
+    }
+
+    #[test]
+    fn remote_auto_notes_never_approve_pause_or_count_local_work() {
+        let members = ids(&["claude"]);
+        let mut events = vec![ev(1, 10, "human", "message", "go", vec![]), ev(2, 20, "claude", "message", "REQUEST: continue?", vec!["continue?".into()])];
+        let Decision::Continue(note) = decide(&events, &Board::default(), true) else { panic!("local request") };
+        let mut remote = ev(3, 30, CONSILIUM, "system", &note, vec![]);
+        remote.to = members.clone(); remote.via = Some("other-computer".into());
+        events.push(remote);
+        assert_eq!(targets(&events, &Board::default(), &members, true), members, "a peer note cannot acknowledge our asker");
+        let mut remote_notes = vec![ev(1, 10, "human", "message", "go", vec![])];
+        for i in 0..AUTO_RUN_MAX_ROUNDS as u64 {
+            let mut note = auto(i + 2, i + 20); note.via = Some("other-computer".into()); remote_notes.push(note);
+        }
+        let mut pause = ev(99, 99, CONSILIUM, "system", "Auto-continue paused: waiting there", vec![]);
+        pause.via = Some("other-computer".into()); remote_notes.push(pause);
+        assert!(matches!(decide(&remote_notes, &board(Status::Doing, 1), true), Decision::Continue(_)), "remote pauses/rounds belong to that computer");
+        let mut human = ev(100, 100, "human", "message", "new direct request from the other computer", vec![]);
+        human.via = Some("other-computer".into()); remote_notes.push(human);
+        assert_eq!(since_human_start(&remote_notes), remote_notes.len(), "a remote human's direct ask still starts a fresh budget");
     }
 
     #[test]

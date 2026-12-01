@@ -426,6 +426,23 @@ impl Engine {
             if members.is_empty() {
                 return;
             }
+            // A passive peer status update is not new work for a council whose own tasks are
+            // all finished, blocked or owned elsewhere. Explicit handoffs by handle and the
+            // human's direct messages still start their normal one-round turn.
+            let targets = if event.sender == "human" {
+                members.clone()
+            } else if !addressed.is_empty() {
+                addressed.clone()
+            } else {
+                let candidates = self.automatic_members(id, &members);
+                let board = crate::tasks::load(self.store.dir(), id);
+                let local = crate::autocontinue::local_board(&board, &candidates, &prompt::here_slug());
+                let requested = crate::autocontinue::targets(&[], &local, &candidates, false);
+                select_tier_targets(&requested, agents::is_local_id, |_| true)
+            };
+            if targets.is_empty() {
+                return;
+            }
             let mut running = self.running.lock().unwrap();
             let lock = match running.get(id) {
                 // A newer turn started meanwhile: give the message to it instead.
@@ -443,8 +460,6 @@ impl Engine {
             if !*allowed.get_or_insert_with(may_start) {
                 return;
             }
-            // Those addressed answer; otherwise everyone may react.
-            let targets = if addressed.is_empty() { members } else { addressed };
             let mut pending = Pending::new(id, targets, LINKED_ROUNDS);
             // Earlier work can finish after this message arrives. It belongs to the old turn;
             // only answers produced after this fresh start consume the new linked budget.
@@ -465,6 +480,20 @@ impl Engine {
     pub fn is_available(&self, agent_id: &str) -> bool {
         let Some(a) = crate::agents::by_id(agent_id) else { return false };
         crate::agents::installed(a) && self.bench.until(agent_id, store::now_ms()).is_none()
+    }
+
+    /// Strict readiness for unsolicited work. Unlike a direct user ask, an automatic round
+    /// must not fall back to uninstalled or out-of-quota owners when nobody can answer.
+    /// The Host probe is read-only and uses the same installation contract as Council workers.
+    fn automatic_members(&self, conversation: &str, candidates: &[String]) -> Vec<String> {
+        let pending = Pending::new(conversation, vec![], 1);
+        let host = (self.make_host)(self, &pending);
+        let now = store::now_ms();
+        candidates.iter().filter(|id| {
+            agents::by_id(id).is_some_and(|agent| host.installed(agent))
+                && self.bench.until(id, now).is_none()
+                && !crate::switched::is_off(self.store.dir(), conversation, id)
+        }).cloned().collect()
     }
 
     /// Tiered candidate selection: flagship paid models take work first; local offline models act
@@ -586,14 +615,27 @@ impl Engine {
         let events = self.store.load(conv).unwrap_or_default();
         let board = crate::tasks::load(self.store.dir(), conv);
         let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
+        let members = self.automatic_members(conv, &self.config.get().members);
+        let events = crate::autocontinue::local_events(&events, &members);
+        let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
+        let requested = crate::autocontinue::targets(&events, &local, &members, auto_run);
+        // Apply standby-model tiering after ownership: an unrelated flagship AI must not
+        // displace a local model that already owns the only actionable task.
+        let targets = select_tier_targets(&requested, agents::is_local_id, |_| true);
+        let board = crate::autocontinue::decision_board(&local, &targets);
+        // An approval note is an acknowledgement. Only acknowledge requesters receiving this
+        // round; a standby AI omitted by tiering must keep its request for a later round.
+        let decision_events = if auto_run { crate::autocontinue::local_events(&events, &targets) } else { events.clone() };
         let started = self.data.join("run-started");
         let pending = auto_run
             && crate::autocontinue::pending_boxes(&events, crate::store::now_ms(), |id, i| {
                 crate::runcmd::was_started(&started, conv, id, i) && !crate::runcmd::is_running(id, i)
             });
-        match crate::autocontinue::decide_with(&events, &board, auto_run, pending) {
+        match crate::autocontinue::decide_with(&decision_events, &board, auto_run, pending) {
             crate::autocontinue::Decision::Continue(note) => {
-                let _ = self.note_for_council(conv, &note);
+                if !targets.is_empty() {
+                    let _ = self.note_for_targets(conv, &note, targets);
+                }
             }
             crate::autocontinue::Decision::Pause(note) => {
                 let _ = self.note(conv, &note);
@@ -784,6 +826,10 @@ don't repeat changes that are already made.",
             .filter(|m| !crate::switched::is_off(self.store.dir(), conversation, m))
             .collect();
         let targets = self.tier_targets(&members);
+        self.note_for_targets(conversation, text, targets)
+    }
+
+    fn note_for_targets(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>) -> Result<Event, String> {
         let e = self.store.append(conversation, council::CONSILIUM, "system", targets.clone(), text)?;
         self.ui.event(&e);
         let mut running = self.running.lock().unwrap();
@@ -1487,6 +1533,136 @@ mod tests {
 
     fn said(engine: &Engine, conv: &str) -> Vec<String> {
         engine.store.load(conv).unwrap().into_iter().filter(|e| e.kind == "message").map(|e| format!("{}: {}", e.sender, e.text)).collect()
+    }
+
+    fn save_board(engine: &Engine, conv: &str, owner: &str, status: crate::tasks::Status) {
+        let task = crate::tasks::Task {
+            id: 1, title: "owned work".into(), owner: Some(owner.into()), status,
+            priority: crate::tasks::Priority::Normal, note: None, by: owner.into(), updated: 1,
+        };
+        crate::tasks::replace(engine.store.dir(), conv, &crate::tasks::Board { tasks: vec![task], next: 2 }).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn foreign_only_board_does_not_auto_continue_or_react_but_direct_asks_still_run() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("foreign-only mirror").unwrap().id;
+        save_board(&app, &conv, "gpt-another-computer", crate::tasks::Status::Doing);
+        app.send(&conv, "direct request", vec!["gpt".into()], 1).unwrap();
+        until_idle(&[&app, &term], &conv).await;
+        for _ in 0..4 { app.auto_continue(&conv); }
+        assert_eq!(said(&app, &conv).len(), 2, "only the direct request and its one answer");
+        let peer = app.store.append_imported(&conv, "claude", "message", vec![], "No work remains on this Mac; waiting.", Some("Mac".into()), None).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        app.from_linked(&conv, &peer, &|| { calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst); true });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "passive status cannot consume another linked turn");
+        assert!(!app.busy(&conv));
+        let human = app.store.append_imported(&conv, "human", "message", vec![], "Please answer this direct question once.", Some("Mac".into()), None).unwrap();
+        app.from_linked(&conv, &human, &|| true);
+        until_idle(&[&app, &term], &conv).await;
+        assert_eq!(said(&app, &conv).len(), 6, "the linked human still gets one answer from each local member");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn automatic_dispatch_only_asks_the_actionable_owner_and_honors_switch_off() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("owned automatic work").unwrap().id;
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        app.auto_continue(&conv);
+        until_idle(&[&app, &term], &conv).await;
+        assert_eq!(said(&app, &conv), vec!["claude: Claude heard: ".to_string()]);
+        let notes: Vec<_> = app.store.load(&conv).unwrap().into_iter().filter(|e| e.sender == council::CONSILIUM).collect();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].to, vec!["claude"]);
+        crate::switched::set(app.store.dir(), &conv, "claude", false).unwrap();
+        app.auto_continue(&conv);
+        assert!(!app.busy(&conv));
+        assert_eq!(said(&app, &conv).len(), 1);
+        assert!(app.config.get().auto_continue, "never change the user's global preference");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_benched_owner_cannot_wake_idle_available_peers() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("quota-held automatic work").unwrap().id;
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        app.bench.bench("claude", store::now_ms() + 600_000, true);
+        app.auto_continue(&conv);
+        assert!(!app.busy(&conv));
+        assert!(app.store.load(&conv).unwrap().is_empty(), "no automatic note or answer while only owner is benched");
+        let peer = app.store.append_imported(&conv, "gpt", "message", vec![], "No work remains here.", Some("Mac".into()), None).unwrap();
+        app.from_linked(&conv, &peer, &|| panic!("an unavailable owner must not consume the passive reaction allowance"));
+        assert!(!app.busy(&conv));
+        app.bench.clear("claude");
+        app.auto_continue(&conv);
+        until_idle(&[&app, &term], &conv).await;
+        assert_eq!(said(&app, &conv), vec!["gpt: No work remains here.", "claude: Claude heard: "]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uninstalled_owners_are_not_retried_automatically() {
+        struct Missing;
+        impl council::Host for Missing {
+            fn ask(&self, _agent: &'static Agent, _answer: u32, _rounds: u32, _events: Vec<Event>, _cancel: CancellationToken) -> council::Reply {
+                Box::pin(async { Err("uninstalled fake AI must never run".into()) })
+            }
+            fn event(&self, _e: &Event) {}
+            fn thinking(&self, _agents: Vec<String>, _round: u32) {}
+            fn installed(&self, _agent: &'static Agent) -> bool { false }
+            fn remember(&self, _agent: &'static Agent, _reply: &str) -> Option<String> { None }
+        }
+        let dir = std::env::temp_dir().join(format!("consilium-uninstalled-auto-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt","claude"]}"#).unwrap();
+        let app = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(|task| { tokio::spawn(task); })).unwrap()
+            .with_host(Box::new(|_, _| Arc::new(Missing))));
+        let conv = app.store.create("missing automatic owner").unwrap().id;
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        app.auto_continue(&conv);
+        assert!(!app.busy(&conv));
+        assert!(app.store.load(&conv).unwrap().is_empty());
+        let peer = app.store.append_imported(&conv, "gpt", "message", vec![], "Waiting.", Some("Mac".into()), None).unwrap();
+        app.from_linked(&conv, &peer, &|| panic!("uninstalled AIs must not consume another peer turn"));
+        assert!(!app.busy(&conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn passive_peer_status_only_wakes_an_actionable_owner() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("passive status with owned work").unwrap().id;
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        let peer = app.store.append_imported(&conv, "gpt", "message", vec![], "Finished my own task.", Some("Mac".into()), None).unwrap();
+        app.from_linked(&conv, &peer, &|| true);
+        until_idle(&[&app, &term], &conv).await;
+        assert_eq!(said(&app, &conv), vec!["gpt: Finished my own task.", "claude: Claude heard: "]);
+        save_board(&app, &conv, "claude", crate::tasks::Status::Blocked);
+        app.from_linked(&conv, &peer, &|| true);
+        assert!(!app.busy(&conv), "a dependency-blocked owner must wait");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_run_request_without_a_task_resumes_its_asker_once() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("automatic approval owner").unwrap().id;
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        let mut request = app.store.append(&conv, "claude", "message", vec![], "REQUEST: continue this work?").unwrap();
+        // append() extracts REQUEST lines just as a real Council answer does.
+        request.requests = app.store.load(&conv).unwrap().last().unwrap().requests.clone();
+        assert!(!request.requests.is_empty());
+        app.auto_continue(&conv);
+        until_idle(&[&app, &term], &conv).await;
+        assert_eq!(said(&app, &conv).len(), 2);
+        assert!(said(&app, &conv).iter().all(|line| line.starts_with("claude:")));
+        app.auto_continue(&conv);
+        assert!(!app.busy(&conv));
+        assert_eq!(said(&app, &conv).len(), 2, "the same approval is never redispatched");
+        assert!(crate::auto_run::is_on(app.store.dir(), &conv));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
