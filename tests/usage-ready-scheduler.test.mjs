@@ -16,6 +16,29 @@ const zero = (id, reset) => ({
   },
 });
 
+test("a bench-only reset survives a render during its grace period", async () => {
+  const agents = [{ id: "claude", member: true, usage: null, benched_until: START + 10_000 }];
+  const h = harness(agents);
+  await h.advance(11_000);
+  h.scheduler.update(agents.map((a) => ({ ...a })));
+  await h.advance(RESET_GRACE_MS - 1_000);
+  assert.equal(h.calls, 1);
+});
+
+test("an elapsed cached bench gets checked after app startup", async () => {
+  const h = harness([{ id: "claude", member: true, usage: null, benched_until: START - 10_000 }]);
+  await h.advance(0);
+  assert.equal(h.calls, 1);
+});
+
+test("each staggered AI retains all five retries when status requests fail", async () => {
+  const h = harness([zero("claude", START + 10_000), zero("gemini", START + 3600_000)],
+    () => Promise.reject(Error("offline")));
+  await h.advance(67 * 60_000);
+  assert.equal(h.calls, 12);
+  assert.equal(h.timers, 0);
+});
+
 function harness(initial, onRefresh = () => {}) {
   let now = START;
   let calls = 0;

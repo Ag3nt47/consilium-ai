@@ -125,7 +125,7 @@ export function createAgentReadyScheduler(refresh, {
         // Keep a passed reset while usage still reads zero. Dropping it here loses its retries.
         const reset = Math.max(
           usageReset ?? (remaining != null && remaining <= 0 ? old?.reset ?? 0 : 0),
-          bench > now() ? bench : 0,
+          Number.isFinite(bench) && bench > 0 ? bench : 0,
         );
         if (!Number.isFinite(reset) || reset <= 0) continue;
         seen.add(agent.id);
