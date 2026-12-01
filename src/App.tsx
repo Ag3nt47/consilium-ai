@@ -3,6 +3,7 @@ import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { resetAnnouncement } from "./reset-forecast.mjs";
+import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -1471,7 +1472,7 @@ export default function App() {
   /** Turn updates received for the open conversation, to tell a snapshot from a newer update. */
   const turnUpdatesRef = useRef(0);
   const agentRefreshRef = useRef<Promise<void> | null>(null);
-  const usageRefreshRef = useRef(false);
+  const usageRefreshRef = useRef<Promise<void> | null>(null);
   const [forecast, setForecast] = useState<ResetForecast | null>(null);
   const [claudeResets, setClaudeResets] = useState<ClaudeResetHistory | null>(null);
   const [pressure, setPressure] = useState<SystemPressure | null>(null);
@@ -1718,8 +1719,7 @@ export default function App() {
         // Usage probes take several seconds; they update the meters when done without holding up
         // sign-in state or the refresh spinner.
         if (usageRefreshRef.current) return;
-        usageRefreshRef.current = true;
-        api
+        const usageRequest = api
           .usage()
           .then((byId) => setAgents((prev) => prev.map((a) => ({ ...a, usage: byId[a.id] ?? null }))))
           .then(() => api.resetForecast())
@@ -1728,8 +1728,9 @@ export default function App() {
           .then((r) => setClaudeResets(r ?? null))
           .catch(() => undefined)
           .finally(() => {
-            usageRefreshRef.current = false;
+            if (usageRefreshRef.current === usageRequest) usageRefreshRef.current = null;
           });
+        usageRefreshRef.current = usageRequest;
       })
       .catch((e) => setError(`Couldn't refresh the council: ${e}`))
       .finally(() => {
@@ -1739,6 +1740,33 @@ export default function App() {
     agentRefreshRef.current = request;
     return request;
   }, []);
+
+  const agentReadyScheduler = useRef<ReturnType<typeof createAgentReadyScheduler> | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    const scheduler = createAgentReadyScheduler(async () => {
+      // A focus/turn refresh may have started just before the reset. Let it finish, including its
+      // usage probe, then make one genuinely post-reset request instead of coalescing into it.
+      const statusInFlight = agentRefreshRef.current;
+      if (statusInFlight) await statusInFlight.catch(() => undefined);
+      const usageInFlight = usageRefreshRef.current;
+      if (usageInFlight) await usageInFlight.catch(() => undefined);
+      if (disposed) return;
+      await refreshAgents();
+      const refreshedUsage = usageRefreshRef.current;
+      if (refreshedUsage) await refreshedUsage.catch(() => undefined);
+    });
+    agentReadyScheduler.current = scheduler;
+    scheduler.update(agentsRef.current);
+    return () => {
+      disposed = true;
+      scheduler.stop();
+      if (agentReadyScheduler.current === scheduler) agentReadyScheduler.current = null;
+    };
+  }, [refreshAgents]);
+  useEffect(() => {
+    agentReadyScheduler.current?.update(agents);
+  }, [agents]);
 
   const refreshList = useCallback(async () => {
     const reads = conversationReads.current;
