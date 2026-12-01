@@ -4084,6 +4084,8 @@ button.attachment {
 .btn.small-btn.autorun-chat { border-color: #d92d20; color: #f04438; }
 .btn.small.autorun-toggle { border-color: #b42318; background: #d92d20; color: #fff; font-weight: 600; }
 .btn.small.autorun-toggle:hover { background: #b42318; }
+.btn.small.autorun-off { border-color: #d92d20; color: #f04438; }
+.btn.small.autorun-off:hover { background: rgba(217, 45, 32, 0.12); }
 .autorun-overlay { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.55); }
 .autorun-dialog { max-width: 540px; margin: 16px; padding: 20px 22px; border-radius: 10px; background: #1f1f1f; color: #f5f5f5; border: 2px solid #d92d20; }
 .autorun-dialog h3 { margin: 0 0 10px; color: #f04438; }

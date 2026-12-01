@@ -2514,7 +2514,8 @@ export default function App() {
   // The chat whose auto-run setting has arrived. Until it matches `current` the request tray stays
   // hidden, so switching into an auto-run chat never flashes the tray open before it minimizes.
   const [chatAutoRunFor, setChatAutoRunFor] = useState<string | null>(null);
-  const [autoRunAsk, setAutoRunAsk] = useState<{ eventId: string; index: number } | null>(null);
+  // The box that asked for auto-run, or `{}` when it was asked from the composer with no box waiting.
+  const [autoRunAsk, setAutoRunAsk] = useState<{ eventId?: string; index?: number } | null>(null);
   useEffect(() => {
     setChatAutoRunState(false);
     setChatAutoRunFor(null);
@@ -2534,7 +2535,7 @@ export default function App() {
     api.setChatAutoRun(current, true)
       .then((on) => {
         setChatAutoRunState(on);
-        commandActions.run(ask.eventId, ask.index);
+        if (ask.eventId !== undefined && ask.index !== undefined) commandActions.run(ask.eventId, ask.index);
       })
       .catch((err) => setError(`Couldn't turn on auto-run: ${err}`));
   };
@@ -3620,7 +3621,9 @@ export default function App() {
               </p>
               <div className="autorun-buttons">
                 <button type="button" className="btn deny" onClick={() => setAutoRunAsk(null)}>Cancel</button>
-                <button type="button" className="btn approve" onClick={confirmAutoRun}>Turn on and run this box</button>
+                <button type="button" className="btn approve" onClick={confirmAutoRun}>
+                  {autoRunAsk.eventId !== undefined ? "Turn on and run this box" : "Turn on auto-run"}
+                </button>
               </div>
             </div>
           </div>
@@ -3833,6 +3836,16 @@ export default function App() {
                 title="Every command box in this chat runs without asking, and Consilium approves ordinary requests for you. Click to turn auto-run off."
               >
                 Auto-run on · stop
+              </button>
+            )}
+            {current && !chatAutoRun && chatAutoRunFor === current && (
+              <button
+                type="button"
+                className="btn small autorun-off"
+                onClick={() => setAutoRunAsk({})}
+                title="Auto-run is off in this chat. Click to run every command box here without asking and have Consilium approve ordinary requests for you, after a warning."
+              >
+                Auto-run off · turn on
               </button>
             )}
             <button
