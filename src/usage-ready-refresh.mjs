@@ -9,8 +9,9 @@ export const RESET_GRACE_MS = 5_000;
  * A bench time is authoritative when present. Usage-only snapshots can briefly arrive before the
  * next agent-status snapshot, so include the plan's exhausted windows as well. An individual AI is
  * not ready until all of its exhausted plan windows reset; across AIs, refresh for the first one.
+ * Pass `after` to consider only AIs that become ready later than that time.
  */
-export function nextAgentReadyAt(agents) {
+export function nextAgentReadyAt(agents, after = -Infinity) {
   let earliest = null;
   for (const agent of agents) {
     const times = [];
@@ -30,6 +31,9 @@ export function nextAgentReadyAt(agents) {
 
     if (!times.length) continue;
     const ready = Math.max(...times);
+    // `after` skips AIs whose reset has already passed, so one AI that stays out after its retries
+    // cannot hide a later reset belonging to another AI.
+    if (ready <= after) continue;
     if (earliest === null || ready < earliest) earliest = ready;
   }
   return earliest;

@@ -1742,6 +1742,8 @@ export default function App() {
   }, []);
 
   const agentReadyAt = nextAgentReadyAt(agents);
+  // Also re-plan when a later reset appears behind an AI that is already overdue.
+  const agentUpcomingAt = nextAgentReadyAt(agents, Date.now());
   useEffect(() => {
     if (agentReadyAt === null) return;
     let disposed = false;
@@ -1766,14 +1768,20 @@ export default function App() {
       // Providers occasionally apply a reset a little late. Retry only if an already-due AI still
       // reads exhausted. Long future waits are re-armed in six-hour pieces so browser timer limits
       // and computer sleep cannot strand a card indefinitely.
-      const stillDueAt = nextAgentReadyAt(agentsRef.current);
-      if (stillDueAt === null) return;
-      if (stillDueAt > Date.now()) {
-        retries = 0;
-        schedule(stillDueAt);
-      } else if (retries < 5) {
+      // Staggered resets: an AI that is overdue but still exhausted gets up to five one-minute
+      // retries, and any other AI's later reset stays scheduled even after those retries run out.
+      const now = Date.now();
+      const current = agentsRef.current;
+      const first = nextAgentReadyAt(current);
+      const overdue = first !== null && first <= now;
+      const upcoming = nextAgentReadyAt(current, now);
+      if (overdue && retries < 5) {
         retries += 1;
-        timer = window.setTimeout(() => void refreshAtReset(), 60_000);
+        const retryDelay = upcoming === null ? 60_000 : Math.min(60_000, agentReadyRefreshDelay(upcoming) ?? 60_000);
+        timer = window.setTimeout(() => void refreshAtReset(), retryDelay);
+      } else if (upcoming !== null) {
+        if (!overdue) retries = 0;
+        schedule(upcoming);
       }
     };
     schedule(agentReadyAt);
@@ -1781,7 +1789,7 @@ export default function App() {
       disposed = true;
       window.clearTimeout(timer);
     };
-  }, [agentReadyAt, refreshAgents]);
+  }, [agentReadyAt, agentUpcomingAt, refreshAgents]);
 
   const refreshList = useCallback(async () => {
     const reads = conversationReads.current;

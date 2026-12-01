@@ -61,3 +61,13 @@ test("returns null when no AI is exhausted", () => {
     { id: "claude", usage: null },
   ]), null);
 });
+
+test("can skip an overdue AI so a later AI's reset is still found", () => {
+  const agents = [
+    { benched_until: 1_000, usage: null },
+    { benched_until: 9_000, usage: null },
+  ];
+  assert.equal(nextAgentReadyAt(agents), 1_000);
+  assert.equal(nextAgentReadyAt(agents, 5_000), 9_000);
+  assert.equal(nextAgentReadyAt(agents, 9_000), null);
+});
