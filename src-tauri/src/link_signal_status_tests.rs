@@ -136,6 +136,15 @@ fn fresh_down_report_is_visible_separately_from_the_healthy_relay() {
         .record_signal_report(3, &json!({"ping": 1, "signal": false}), received);
     assert_eq!(link.signal_relay_status_at(received).readiness(), SignalRelayReadiness::Unavailable);
     assert_eq!(link.signal_down_reports_at(received), vec![("registered-pc".to_string(), "Computer registered-pc".to_string())]);
+    // One read gives both halves; a peer is never both a healthy relay and "down".
+    let (relay, down) = link.signal_reports_at(received);
+    assert_eq!((relay.candidate_count, down.len()), (0, 1));
+    link.0.peers.lock().unwrap().get_mut("registered-pc").unwrap()
+        .record_signal_report(3, &json!({"ping": 2, "signal": true}), received);
+    let (relay, down) = link.signal_reports_at(received);
+    assert_eq!((relay.state, down.len()), ("available", 0));
+    link.0.peers.lock().unwrap().get_mut("registered-pc").unwrap()
+        .record_signal_report(3, &json!({"ping": 3, "signal": false}), received);
     // Stale or reset reports say nothing.
     assert!(link.signal_down_reports_at(received + SIGNAL_REPORT_TTL + Duration::from_nanos(1)).is_empty());
     link.0.peers.lock().unwrap().get_mut("registered-pc").unwrap().reset_signal_report();

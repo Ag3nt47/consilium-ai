@@ -1115,6 +1115,25 @@ impl Link {
     }
 
     fn signal_relay_status_at(&self, now: Instant) -> SignalRelayStatus {
+        self.signal_reports_at(now).0
+    }
+
+    /// The healthy relay status and the connected computers (node ID, name) whose current session
+    /// sent a fresh Signal report saying Signal is down there, both sampled at the same instant.
+    /// Separate from `signal_relay_status`, which exposes only healthy relays, so the startup check
+    /// can tell "the other computer reports Signal down" from "no report yet".
+    pub(crate) fn signal_report_snapshot(&self) -> (SignalRelayStatus, Vec<(String, String)>) {
+        self.signal_reports_at(Instant::now())
+    }
+
+    #[cfg(test)]
+    fn signal_down_reports_at(&self, now: Instant) -> Vec<(String, String)> {
+        self.signal_reports_at(now).1
+    }
+
+    /// Healthy relays and "Signal down" reports, read from one config/running/peers snapshot so a
+    /// heartbeat landing mid-read cannot make the two halves disagree.
+    fn signal_reports_at(&self, now: Instant) -> (SignalRelayStatus, Vec<(String, String)>) {
         let cfg = self.0.cfg.lock().unwrap().clone();
         let running = self.0.running.lock().unwrap().clone();
         let mut result = SignalRelayStatus {
@@ -1125,21 +1144,29 @@ impl Link {
             local_direct_active: signal_on(),
         };
         if !cfg.enabled || running.as_ref().is_none_or(CancellationToken::is_cancelled) {
-            return result;
+            return (result, vec![]);
         }
         let states = self.0.peers.lock().unwrap();
-        let candidates: Vec<_> = cfg.peers.iter().filter_map(|peer| {
-            let state = states.get(&peer.node_id)?;
+        let mut candidates = Vec::new();
+        let mut down = Vec::new();
+        for peer in &cfg.peers {
+            let Some(state) = states.get(&peer.node_id) else { continue };
             if state.tx.as_ref().is_none_or(mpsc::UnboundedSender::is_closed)
                 || state.session_cancel.as_ref().is_none_or(CancellationToken::is_cancelled)
             {
-                return None;
+                continue;
             }
-            let report = state.signal_report.as_ref()?;
-            let age = now.checked_duration_since(report.received)?;
-            (report.healthy && report.generation == state.generation && age <= SIGNAL_REPORT_TTL)
-                .then_some((peer, SIGNAL_REPORT_TTL.saturating_sub(age)))
-        }).collect();
+            let Some(report) = state.signal_report.as_ref() else { continue };
+            let Some(age) = now.checked_duration_since(report.received) else { continue };
+            if report.generation != state.generation || age > SIGNAL_REPORT_TTL {
+                continue;
+            }
+            if report.healthy {
+                candidates.push((peer, SIGNAL_REPORT_TTL.saturating_sub(age)));
+            } else {
+                down.push((peer.node_id.clone(), peer.name.clone()));
+            }
+        }
         result.candidate_count = candidates.len();
         if let [(peer, remaining)] = candidates.as_slice() {
             result.state = "available";
@@ -1149,34 +1176,7 @@ impl Link {
             result.state = "multiple";
             result.valid_for_ms = candidates.iter().map(|(_, remaining)| remaining.as_millis() as u64).min().unwrap_or(0);
         }
-        result
-    }
-
-    /// The healthy relay status and the connected computers (node ID, name) whose current session
-    /// sent a fresh Signal report saying Signal is down there, both sampled at the same instant.
-    /// Separate from `signal_relay_status`, which exposes only healthy relays, so the startup check
-    /// can tell "the other computer reports Signal down" from "no report yet".
-    pub(crate) fn signal_report_snapshot(&self) -> (SignalRelayStatus, Vec<(String, String)>) {
-        let now = Instant::now();
-        (self.signal_relay_status_at(now), self.signal_down_reports_at(now))
-    }
-
-    fn signal_down_reports_at(&self, now: Instant) -> Vec<(String, String)> {
-        let cfg = self.0.cfg.lock().unwrap().clone();
-        if !cfg.enabled || self.0.running.lock().unwrap().as_ref().is_none_or(CancellationToken::is_cancelled) {
-            return vec![];
-        }
-        let states = self.0.peers.lock().unwrap();
-        cfg.peers.iter().filter(|peer| {
-            states.get(&peer.node_id).is_some_and(|state| {
-                state.tx.as_ref().is_some_and(|tx| !tx.is_closed())
-                    && state.session_cancel.as_ref().is_some_and(|c| !c.is_cancelled())
-                    && state.signal_report.as_ref().is_some_and(|report| {
-                        !report.healthy && report.generation == state.generation
-                            && now.checked_duration_since(report.received).is_some_and(|age| age <= SIGNAL_REPORT_TTL)
-                    })
-            })
-        }).map(|peer| (peer.node_id.clone(), peer.name.clone())).collect()
+        (result, down)
     }
 
     pub(crate) fn connected_peer_ids(&self) -> Vec<String> {
