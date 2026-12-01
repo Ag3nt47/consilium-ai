@@ -447,6 +447,14 @@ code {
   font-size: inherit;
 }
 
+.usage-forecast-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
 .cli-note {
   margin: 4px 0 0;
   padding: 6px 8px;
@@ -1529,8 +1537,13 @@ pre {
 /* ---------- council: Add AI, access, project folder ---------- */
 .sidebar-actions {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
+}
+
+.sidebar-actions .btn {
+  min-width: 0;
+  padding-inline: 8px;
 }
 
 .agent-gemini .agent-name,
