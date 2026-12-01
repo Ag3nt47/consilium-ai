@@ -77,7 +77,12 @@ so plainly. The others don't need to search."
 }
 
 pub fn load(data: &Path) -> Snapshot {
-    std::fs::read_to_string(data.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    let mut s: Snapshot =
+        std::fs::read_to_string(data.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    if let Some(f) = &mut s.forecast {
+        f.official = f.official.take().and_then(|o| official_text(&serde_json::Value::String(o)));
+    }
+    s
 }
 
 fn save(data: &Path, s: &Snapshot) {
@@ -186,11 +191,7 @@ fn parse_forecast(json: &str, now: u64) -> Option<Forecast> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let p = &v["probabilities"];
     let chance = |k: &str| p[k].as_u64().map(|n| n.min(100) as u32);
-    let official = match &v["official_signal"] {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(s) => Some(s.clone()),
-        other => Some(other.to_string()),
-    };
+    let official = official_text(&v["official_signal"]);
     Some(Forecast {
         chance_24h: chance("rounded_24h"),
         chance_48h: chance("rounded_48h"),
@@ -199,6 +200,35 @@ fn parse_forecast(json: &str, now: u64) -> Option<Forecast> {
         official,
         fetched_at: now,
     })
+}
+
+/// A short, readable line for the site's official signal. The site now sends an object (tier, a
+/// window with a label, a summary); showing it raw filled the whole ChatGPT box with JSON.
+fn official_text(v: &serde_json::Value) -> Option<String> {
+    let clip = |s: &str| -> Option<String> {
+        let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        match s.chars().count() {
+            0 => None,
+            n if n > 100 => Some(format!("{}…", s.chars().take(99).collect::<String>())),
+            _ => Some(s),
+        }
+    };
+    match v {
+        serde_json::Value::String(s) => match serde_json::from_str::<serde_json::Value>(s) {
+            // A reading saved by an older build holds the object as a JSON string.
+            Ok(inner @ serde_json::Value::Object(_)) => official_text(&inner),
+            _ => clip(s),
+        },
+        serde_json::Value::Object(_) => {
+            let when = v["window"]["label"].as_str().or_else(|| v["summary"].as_str())?;
+            let text = match v["signal_tier"].as_str().filter(|t| !t.is_empty()) {
+                Some(tier) => format!("{when} ({tier})"),
+                None => when.to_string(),
+            };
+            clip(&text)
+        }
+        _ => None,
+    }
 }
 
 /// "Tue 2026-11-17 19:00 UTC (in 2 d 3 h)".
@@ -430,5 +460,18 @@ mod tests {
         let text = for_prompt(&s, &[], "gpt", 1_795_000_000_000).unwrap();
         assert!(text.contains("17% chance within 24 h, 31% within 48 h (low confidence)"), "{text}");
         assert!(parse_forecast("not json", 0).is_none());
+    }
+
+    #[test]
+    fn an_official_signal_object_becomes_one_short_line() {
+        let json = r#"{"probabilities":{"rounded_24h":13},"official_signal":{"alert_event_id":"signal:1:likely","kind":"signal","score":{"band":"dated_commitment","value":93},"signal_tier":"likely","summary":"Global reset tomorrow around 4pm PST.","window":{"label":"around 4 PM PT on Dec 1","target_at":"2026-12-02T00:00:00.000Z"}}}"#;
+        let f = parse_forecast(json, 0).unwrap();
+        assert_eq!(f.official.as_deref(), Some("around 4 PM PT on Dec 1 (likely)"));
+        // A reading saved by an older build, holding the object as raw JSON text, is tidied too.
+        let saved = serde_json::Value::String(serde_json::from_str::<serde_json::Value>(json).unwrap()["official_signal"].to_string());
+        assert_eq!(official_text(&saved).as_deref(), Some("around 4 PM PT on Dec 1 (likely)"));
+        assert_eq!(official_text(&serde_json::json!({"summary": "Reset soon"})).as_deref(), Some("Reset soon"));
+        assert_eq!(official_text(&serde_json::json!({"kind": "signal"})), None);
+        assert_eq!(official_text(&serde_json::json!("x".repeat(300))).unwrap().chars().count(), 100);
     }
 }

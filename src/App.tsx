@@ -910,7 +910,7 @@ function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forec
         />
       )}
       {forecast && (
-        <div className="usage-forecast" title={`Unofficial estimate${forecast.confidence ? `, ${forecast.confidence} confidence` : ""}. Not affiliated with OpenAI.`}>
+        <div className="usage-forecast" title={`${forecast.official ? `Reset announced: ${forecast.official}. ` : ""}Unofficial estimate${forecast.confidence ? `, ${forecast.confidence} confidence` : ""}. Not affiliated with OpenAI.`}>
           {forecast.official
             ? `Reset announced: ${forecast.official}`
             : `Global reset: ${forecast.chance_24h ?? "?"}% chance in 24 h${forecast.chance_48h != null ? ` (${forecast.chance_48h}% in 48 h)` : ""}`}
