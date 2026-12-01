@@ -3446,7 +3446,7 @@ button.attachment {
 .agent .check { grid-column: 2 / -1; min-width: 0; overflow-wrap: anywhere; font-size: 10.5px; }
 .usage-label { gap: 6px; min-width: 0; }
 .usage-label b { white-space: nowrap; }
-.usage-forecast { overflow-wrap: anywhere; }
+.usage-forecast { overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
 .agent-name { font-size: clamp(12px, 0.55rem + 0.6vw, 14px); }
 
 @container council (max-width: 230px) {
