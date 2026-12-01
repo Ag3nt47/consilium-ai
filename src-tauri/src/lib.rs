@@ -690,7 +690,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: click PC pressure in the sidebar for a detailed, live summary: CPU and memory in use, free memory, how Consilium is adapting, and each AI's share of this computer. The pressure meter and council member boxes now glow when you hover over them.";
+const WHATS_NEW: &str = "What's new: photos and files attached to a message, including Signal photos, now reach your other linked computers. Council member boxes keep showing usage % and reset times (the list scrolls instead), the reset forecast is one short line, and every chat has an Auto-run button in the bottom bar.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
