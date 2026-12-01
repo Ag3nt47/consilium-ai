@@ -55,7 +55,7 @@ import { TaskBoardPanel } from "./tasks";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
-import { demoAddAi, demoDraft, demoSettings, demoTheme, demoTurn } from "./demo";
+import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
@@ -1463,6 +1463,8 @@ export default function App() {
   const [decidingRequests, setDecidingRequests] = useState<Set<string>>(() => new Set());
   const [requestFloor, setRequestFloor] = useState<number | null>(null);
   const currentRef = useRef<string | null>(null);
+  /** Turn updates received for the open conversation, to tell a snapshot from a newer update. */
+  const turnUpdatesRef = useRef(0);
   const agentRefreshRef = useRef<Promise<void> | null>(null);
   const usageRefreshRef = useRef(false);
   const [forecast, setForecast] = useState<ResetForecast | null>(null);
@@ -1643,6 +1645,25 @@ export default function App() {
     };
   }, [prefs.bingWallpaper, wallpaperRefresh]);
 
+  /** Shows who is answering in `id` and what each AI is doing, as the app knows it now. Turn and
+   *  activity updates are sent once, when they happen: a window that was still loading (after a
+   *  restart the resumed turn starts first) or was showing another conversation missed them, and
+   *  every council box looked idle while the AIs worked. An update that arrives while this
+   *  snapshot is on its way is newer, so the snapshot is dropped. */
+  const restoreTurn = useCallback((id: string) => {
+    const updatesBefore = turnUpdatesRef.current;
+    api.liveTurn(id)
+      .then((live) => {
+        if (!live || currentRef.current !== id || turnUpdatesRef.current !== updatesBefore) return;
+        setTurn(live.turn);
+        const started = live.activities.map((a) => a.started_at).filter((t) => t > 0);
+        setTurnStartTime((prev) => (started.length ? Math.min(...started) : prev ?? Date.now()));
+        // Activity that arrived meanwhile is newer than the snapshot's.
+        setActivities((previous) => ({ ...Object.fromEntries(live.activities.map((a) => [a.agent, a])), ...previous }));
+      })
+      .catch(() => undefined);
+  }, []);
+
   const refreshAgents = useCallback(() => {
     // Focus, turn completion and the refresh button can all fire together. Share one request so
     // the provider CLIs are never probed more than once at a time, and update both snapshots as a
@@ -1773,6 +1794,7 @@ export default function App() {
     });
     const un2 = onTurn((t) => {
       if (t.conversation === currentRef.current) {
+        turnUpdatesRef.current += 1;
         setTurn(t.state === "running" ? t : null);
         if (t.state === "running") {
           setTurnStartTime((prev) => prev ?? Date.now());
@@ -1789,6 +1811,10 @@ export default function App() {
     const un3 = onActivity((activity) => {
       if (activity.conversation !== currentRef.current) return;
       setActivities((previous) => ({ ...previous, [activity.agent]: activity }));
+    });
+    // Updates sent before these listeners were ready are gone, so ask once more what is running.
+    void Promise.all([un2, un3]).then(() => {
+      if (!disposed && currentRef.current) restoreTurn(currentRef.current);
     });
     // Coming back to the window (for example after signing in from the Setup terminal) re-checks
     // the AIs, at most once every 10 seconds.
@@ -1807,7 +1833,7 @@ export default function App() {
       un3.then((f) => f());
       window.removeEventListener("focus", onFocus);
     };
-  }, [refreshAgents, refreshList]);
+  }, [refreshAgents, refreshList, restoreTurn]);
 
   // Checks GitHub at launch and every 30 minutes; a newer release is downloaded and staged, and
   // with automatic install on (Settings → Updates) Consilium installs it and restarts by itself.
@@ -1849,6 +1875,7 @@ export default function App() {
   useEffect(() => {
     if (!current) return;
     setTurn(null);
+    setTurnStartTime(null);
     setActivities({});
     setRequestFloor(null);
     api.load(current)
@@ -1857,10 +1884,8 @@ export default function App() {
         setRequestFloor(initializeRequestFloor(current, loaded));
       })
       .catch((e) => setError(String(e)));
-    api.running().then((ids) => {
-      if (ids.includes(current)) setTurn(IN_APP ? { conversation: current, state: "running", agent: null, round: 0, rounds: 0 } : demoTurn);
-    });
-  }, [current]);
+    restoreTurn(current);
+  }, [current, restoreTurn]);
 
   useEffect(() => {
     followRef.current = true;

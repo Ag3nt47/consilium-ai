@@ -351,6 +351,13 @@ export interface AgentActivity {
   updated_at: number;
 }
 
+/** A running turn as the window should show it (src-tauri/src/live_turns.rs). */
+export interface LiveTurn {
+  turn: TurnState;
+  /** The newest activity of each AI still answering. */
+  activities: AgentActivity[];
+}
+
 /** One paired computer, as the direct link sees it (src-tauri/src/link.rs). */
 export type LinkPeer = {
   node_id: string;
@@ -615,6 +622,10 @@ const appApi = {
   /** Lets an AI that ran out of usage be asked again now. */
   unbench: (agent: string) => invoke<void>("unbench", { agent }),
   running: () => invoke<string[]>("running"),
+  /** Who is answering in a conversation right now and what each AI is doing; null when its AIs
+   *  aren't working. Turn and activity updates are sent only once, so a window that opens the
+   *  conversation later (or was still loading after a restart) asks for them here. */
+  liveTurn: (id: string) => invoke<LiveTurn | null>("live_turn", { id }),
   /** The forecast of the next global Codex reset, when that setting is on. */
   resetForecast: () => invoke<ResetForecast | null>("reset_forecast"),
   setResetForecast: (on: boolean) => invoke<void>("set_reset_forecast", { on }),
