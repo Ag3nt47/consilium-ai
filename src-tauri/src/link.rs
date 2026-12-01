@@ -1152,6 +1152,31 @@ impl Link {
         result
     }
 
+    /// Names of connected computers whose current session sent a fresh Signal report saying
+    /// Signal is down there. Separate from `signal_relay_status`, which exposes only healthy relays,
+    /// so the startup check can tell "the other computer reports Signal down" from "no report yet".
+    pub(crate) fn signal_down_reports(&self) -> Vec<String> {
+        self.signal_down_reports_at(Instant::now())
+    }
+
+    fn signal_down_reports_at(&self, now: Instant) -> Vec<String> {
+        let cfg = self.0.cfg.lock().unwrap().clone();
+        if !cfg.enabled || self.0.running.lock().unwrap().as_ref().is_none_or(CancellationToken::is_cancelled) {
+            return vec![];
+        }
+        let states = self.0.peers.lock().unwrap();
+        cfg.peers.iter().filter(|peer| {
+            states.get(&peer.node_id).is_some_and(|state| {
+                state.tx.as_ref().is_some_and(|tx| !tx.is_closed())
+                    && state.session_cancel.as_ref().is_some_and(|c| !c.is_cancelled())
+                    && state.signal_report.as_ref().is_some_and(|report| {
+                        !report.healthy && report.generation == state.generation
+                            && now.checked_duration_since(report.received).is_some_and(|age| age <= SIGNAL_REPORT_TTL)
+                    })
+            })
+        }).map(|peer| peer.name.clone()).collect()
+    }
+
     pub(crate) fn connected_peer_ids(&self) -> Vec<String> {
         let cfg = self.0.cfg.lock().unwrap();
         let states = self.0.peers.lock().unwrap();

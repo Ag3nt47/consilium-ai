@@ -956,6 +956,9 @@ fn stress_test_after_start(engine: Arc<Engine>) {
             }
             // A moment for the AIs' resumed work and the catch-up to settle first.
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
             match run_stress_test(link::StressOrigin::StartupIpOnly, None, &[], &[]).await {
                 Ok(reports) if stress_tested_nothing(&reports) => last = Some(reports),
                 Ok(reports) => {

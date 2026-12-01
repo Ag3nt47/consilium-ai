@@ -128,6 +128,32 @@ fn signal_line_with_relay(local: SignalState, relay: SignalRelayReadiness<'_>) -
     }
 }
 
+/// The startup report's Signal line. Beyond `signal_line_with_relay`, it reports what a paired
+/// computer said instead of blaming this computer's signal-cli: a fresh "Signal down" report from it,
+/// or, after waiting for a computer that had just dropped, no fresh report at all.
+fn startup_signal_line(local: SignalState, relay: SignalRelayReadiness<'_>, down: &[String], waited: bool) -> Line {
+    if local != SignalState::NotConnected || relay != SignalRelayReadiness::Unavailable {
+        return signal_line_with_relay(local, relay);
+    }
+    if !down.is_empty() {
+        return line(
+            Mark::Bad,
+            format!("Signal: {} reports Signal unavailable there, so phone messages can't be relayed through it.", down.join(", ")),
+        );
+    }
+    if waited {
+        return line(
+            Mark::Warn,
+            "Signal: relay status unverified; the paired computer sent no fresh Signal report before this check.",
+        );
+    }
+    signal_line(local)
+}
+
+fn signal_down_reports() -> Vec<String> {
+    crate::link_handle().map(|l| l.signal_down_reports()).unwrap_or_default()
+}
+
 fn signal_settled(local: SignalState, relay: SignalRelayReadiness<'_>) -> bool {
     local != SignalState::NotConnected || relay != SignalRelayReadiness::Unavailable
 }
@@ -136,13 +162,13 @@ fn relay_readiness(status: Option<&SignalRelayStatus>) -> SignalRelayReadiness<'
     status.map_or(SignalRelayReadiness::Unavailable, SignalRelayStatus::readiness)
 }
 
-fn current_signal_line() -> Line {
+fn current_signal_line(waited: bool) -> Line {
     let local = signal_state();
     if local == SignalState::Connected {
         return signal_line(local);
     }
     let relay = crate::link_handle().map(|link| link.signal_relay_status());
-    signal_line_with_relay(local, relay_readiness(relay.as_ref()))
+    startup_signal_line(local, relay_readiness(relay.as_ref()), &signal_down_reports(), waited)
 }
 
 fn ago(ms: u64) -> String {
@@ -258,14 +284,14 @@ fn reconnected(st: &crate::link::LinkStatus, waiting_for: &[String]) -> bool {
 }
 
 /// Whether the extra wait can end: the recently dropped computers are back and Signal has settled
-/// (a relayed Signal report arrives with the first heartbeats after the reconnect).
+/// (a relayed Signal report, healthy or not, arrives with the first heartbeats after the reconnect).
 fn extra_wait_over(waiting_for: &[String]) -> bool {
     let link_ok = crate::link_handle().is_none_or(|l| reconnected(&l.status(), waiting_for));
     let relay = crate::link_handle().map(|link| link.signal_relay_status());
-    link_ok && signal_settled(signal_state(), relay_readiness(relay.as_ref()))
+    link_ok && (signal_settled(signal_state(), relay_readiness(relay.as_ref())) || !signal_down_reports().is_empty())
 }
 
-async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>) -> Vec<Line> {
+async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>, waited: bool) -> Vec<Line> {
     let now = now_ms();
     let mut lines = Vec::new();
     if let Some(l) = crate::link_handle() {
@@ -305,7 +331,7 @@ async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>) -
         lines.push(line(Mark::Info, format!("Update Now · {} is ready to install (you have {}).", s.version, s.current)));
     }
     // AI and internet checks can be slow. Sample the short Signal report lease last.
-    lines.insert(0, current_signal_line());
+    lines.insert(0, current_signal_line(waited));
     lines
 }
 
@@ -332,7 +358,7 @@ pub async fn run(engine: Arc<Engine>, data: PathBuf) {
         .or_else(|| engine.config.get().default_workspace)
         .filter(|w| !w.is_empty())
         .map(PathBuf::from);
-    let lines = gather(&engine, &data, workspace).await;
+    let lines = gather(&engine, &data, workspace, !waiting_for.is_empty()).await;
     let report = render(&crate::signal_setup::device_name(), env!("CARGO_PKG_VERSION"), &lines);
     if let Some(c) = conv {
         let _ = engine.note(&c.id, &report);
@@ -460,6 +486,28 @@ mod tests {
         assert!(!reconnected(&still_down, &waiting_for));
         assert!(reconnected(&status(true, vec![peer("PC", true, 0)]), &waiting_for));
         assert!(reconnected(&still_down, &[]));
+    }
+
+    #[test]
+    fn startup_signal_line_reports_what_the_paired_computer_said() {
+        let down = vec!["Windows PC".to_string()];
+        // Reconnected and sent a fresh `signal: false`: say so, without blaming local signal-cli.
+        let l = startup_signal_line(SignalState::NotConnected, SignalRelayReadiness::Unavailable, &down, true);
+        assert_eq!(l.mark, Mark::Bad);
+        assert!(l.text.contains("Windows PC reports Signal unavailable"));
+        assert!(!l.text.contains("signal-cli"));
+        // Reconnected but no heartbeat yet by the deadline: unverified, not a local failure.
+        let l = startup_signal_line(SignalState::NotConnected, SignalRelayReadiness::Unavailable, &[], true);
+        assert_eq!(l.mark, Mark::Warn);
+        assert!(l.text.contains("relay status unverified"));
+        assert!(!l.text.contains("signal-cli"));
+        // No extra wait and no report: the local diagnosis stands as before.
+        assert_eq!(startup_signal_line(SignalState::NotConnected, SignalRelayReadiness::Unavailable, &[], false), signal_line(SignalState::NotConnected));
+        // A healthy relay or a working local connection wins.
+        assert_eq!(startup_signal_line(SignalState::NotConnected, SignalRelayReadiness::Available("Windows PC"), &down, true).mark, Mark::Ok);
+        assert_eq!(startup_signal_line(SignalState::Connected, SignalRelayReadiness::Unavailable, &down, true), signal_line(SignalState::Connected));
+        // Other local states keep their own lines.
+        assert_eq!(startup_signal_line(SignalState::Off, SignalRelayReadiness::Unavailable, &down, true), signal_line(SignalState::Off));
     }
 
     #[test]
