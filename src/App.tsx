@@ -3,6 +3,7 @@ import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { resetAnnouncement } from "./reset-forecast.mjs";
+import { comebackDelay } from "./usage-comeback.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -2202,6 +2203,24 @@ export default function App() {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exhaustedKey]);
+  // An AI out of usage shows when it will be back. At that time, refresh the council so its box
+  // returns without waiting for a click or a turn. Providers can lag a little in applying the
+  // reset, so if it still reads as out of usage, check again a few times, a minute apart.
+  const comebackRetries = useRef(0);
+  useEffect(() => {
+    // Re-planned whenever the council or its usage readings change.
+    let wait = comebackDelay(agents);
+    const stillOut = agents.some(isExhausted);
+    if (wait == null) {
+      if (!stillOut || comebackRetries.current <= 0) return;
+      comebackRetries.current -= 1;
+      wait = 60_000;
+    } else {
+      comebackRetries.current = 5;
+    }
+    const timer = window.setTimeout(() => void refreshAgents(), wait);
+    return () => window.clearTimeout(timer);
+  }, [agents, refreshAgents]);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
 
   // Sending while the AIs are answering doesn't interrupt them: they read it and carry on. Stop interrupts.
