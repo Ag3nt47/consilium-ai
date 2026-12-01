@@ -546,6 +546,24 @@ impl Store {
         self.append_full(id, sender, kind, to, text, None, vec![], vec![], via, true, source_event)
     }
 
+    /// A message copied from a linked computer together with files that were copied into this
+    /// conversation's files folder. Imported messages remain inert here just like
+    /// `append_imported`: their REQUEST and ADD_AI lines never gain local authority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_imported_with_attachments(
+        &self,
+        id: &str,
+        sender: &str,
+        kind: &str,
+        to: Vec<String>,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        via: Option<String>,
+        source_event: Option<String>,
+    ) -> Result<Event, String> {
+        self.append_full(id, sender, kind, to, text, None, attachments, vec![], via, true, source_event)
+    }
+
     /// Records the messages that were handed to an AI in one compact, hidden receipt event.
     pub fn append_seen(&self, id: &str, sender: &str, seen: Vec<String>) -> Result<Event, String> {
         self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None)

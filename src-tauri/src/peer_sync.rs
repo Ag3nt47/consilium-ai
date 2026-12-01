@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::peer_protocol::{PacketKind, PeerPacket};
 use crate::store::{Event, Store};
@@ -63,6 +64,18 @@ const PENDING: &str = "pending-event:";
 const LEGACY_PENDING: &str = "pending:";
 /// How many events to inspect when recovering a pending write from an older version.
 const RECHECK_EVENTS: usize = 50;
+/// Raw bytes in one attachment packet. Base64 plus the signed JSON envelope stays below the
+/// peer protocol's 1 MiB frame limit.
+const ATTACHMENT_CHUNK_BYTES: usize = 640 * 1024;
+/// PeerSync is a chat transport, not bulk storage. This covers ordinary phone photos and PDFs
+/// while bounding queued disk/network use from one message.
+const MAX_SYNC_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+/// Bound one message as well as each file, so a large set of otherwise valid attachments cannot
+/// fill the durable outbox or the receiver's staging folder.
+const MAX_SYNC_MESSAGE_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SYNC_ATTACHMENTS: usize = 8;
+const MAX_ATTACHMENT_CHUNKS: u32 =
+    (MAX_SYNC_ATTACHMENT_BYTES.div_ceil(ATTACHMENT_CHUNK_BYTES)) as u32;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Mirrors {
@@ -152,6 +165,15 @@ struct Shared {
     /// skip anything that isn't kind "message", so they ignore it.
     #[serde(default)]
     history: Vec<Earlier>,
+    /// Files on this message. Their bytes arrive first in bounded `attachment_chunk` packets.
+    #[serde(default)]
+    attachments: Vec<SharedAttachment>,
+    /// Local files that could not safely cross PeerSync (unreadable or larger than its limit).
+    #[serde(default)]
+    attachments_omitted: usize,
+    /// Present only when `kind` is `attachment_chunk`.
+    #[serde(default)]
+    attachment_chunk: Option<AttachmentChunk>,
 }
 
 /// One earlier message in a history packet.
@@ -164,6 +186,29 @@ struct Earlier {
     text: String,
     #[serde(default)]
     via: Option<String>,
+}
+
+/// A file named by a shared message. The digest binds every chunk to the final file.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct SharedAttachment {
+    id: String,
+    name: String,
+    size: u64,
+    chunks: u32,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct AttachmentChunk {
+    #[serde(flatten)]
+    file: SharedAttachment,
+    index: u32,
+    data: String,
+}
+
+struct PreparedAttachment {
+    file: SharedAttachment,
+    bytes: Vec<u8>,
 }
 
 /// Records a message typed in a mirror in the owner's conversation and runs its turn:
@@ -285,6 +330,9 @@ impl Sync {
             via: None,
             owner: Some(owner),
             history: vec![],
+            attachments: vec![],
+            attachments_omitted: 0,
+            attachment_chunk: None,
         })
         .map_err(|e| e.to_string())?;
         Ok((event, payload))
@@ -473,6 +521,9 @@ impl Sync {
             via: None,
             owner: None,
             history: vec![],
+            attachments: vec![],
+            attachments_omitted: 0,
+            attachment_chunk: None,
         })
         .ok()
     }
@@ -548,6 +599,9 @@ impl Sync {
             via: None,
             owner,
             history: vec![],
+            attachments: vec![],
+            attachments_omitted: 0,
+            attachment_chunk: None,
         })
         .ok()
     }
@@ -658,8 +712,202 @@ impl Sync {
         true
     }
 
+    /// Reads and describes bounded files on `e` once. IDs are deterministic, and the same bytes
+    /// then produce both the manifest and every chunk queued for it.
+    fn prepared_attachments(&self, e: &Event) -> (Vec<PreparedAttachment>, usize) {
+        let dir = self.store.files_dir(&e.conversation);
+        let mut files = Vec::new();
+        let mut omitted = 0;
+        let mut total = 0;
+        for (index, attachment) in e.attachments.iter().enumerate() {
+            if !crate::attach::belongs(&dir, attachment) {
+                omitted += 1;
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&attachment.path) else {
+                omitted += 1;
+                continue;
+            };
+            if bytes.len() > MAX_SYNC_ATTACHMENT_BYTES
+                || files.len() >= MAX_SYNC_ATTACHMENTS
+                || total + bytes.len() > MAX_SYNC_MESSAGE_ATTACHMENT_BYTES
+            {
+                omitted += 1;
+                continue;
+            }
+            total += bytes.len();
+            let sha256 = sha256_hex(&bytes);
+            let id = sha256_hex(format!("{}:{index}:{sha256}", e.id).as_bytes());
+            files.push(PreparedAttachment {
+                file: SharedAttachment {
+                    id,
+                    name: attachment.name.clone(),
+                    size: bytes.len() as u64,
+                    chunks: bytes.len().max(1).div_ceil(ATTACHMENT_CHUNK_BYTES) as u32,
+                    sha256,
+                },
+                bytes,
+            });
+        }
+        (files, omitted)
+    }
+
+    /// Bounded packets carrying `e`'s file bytes. They are sent before the message that names
+    /// them, over the link's existing durable/acknowledged queue.
+    fn attachment_packets(&self, e: &Event, attachments: &[PreparedAttachment]) -> Vec<Value> {
+        if attachments.is_empty() {
+            return vec![];
+        }
+        let (conversation, owner) = self
+            .origin(&e.conversation)
+            .map_or((e.conversation.clone(), None), |(owner, conversation)| (conversation, Some(owner)));
+        let mut packets = Vec::new();
+        for attachment in attachments {
+            let file = &attachment.file;
+            let chunks: Vec<&[u8]> = if attachment.bytes.is_empty() {
+                vec![&[]]
+            } else {
+                attachment.bytes.chunks(ATTACHMENT_CHUNK_BYTES).collect()
+            };
+            for (index, chunk) in chunks.into_iter().enumerate() {
+                let payload = Shared {
+                    conversation: conversation.clone(),
+                    title: String::new(),
+                    id: format!("{}:{}:{index}", e.id, file.id),
+                    sender: e.sender.clone(),
+                    kind: "attachment_chunk".into(),
+                    to: vec![],
+                    text: String::new(),
+                    via: None,
+                    owner: owner.clone(),
+                    history: vec![],
+                    attachments: vec![],
+                    attachments_omitted: 0,
+                    attachment_chunk: Some(AttachmentChunk {
+                        file: file.clone(),
+                        index: index as u32,
+                        data: base64_encode(chunk),
+                    }),
+                };
+                if let Ok(value) = serde_json::to_value(payload) {
+                    packets.push(value);
+                }
+            }
+        }
+        packets
+    }
+
+    fn attachment_dir(&self, node: &str, id: &str) -> Result<PathBuf, String> {
+        if !valid_hex_digest(id) {
+            return Err("invalid linked attachment id".into());
+        }
+        let root = self.path.parent().ok_or("invalid link data folder")?.join("peer-attachments");
+        Ok(root.join(sha256_hex(node.as_bytes())).join(id))
+    }
+
+    /// Persists one authenticated chunk. The message packet may be replayed after a restart, so
+    /// chunks live under the link data folder until their message is committed.
+    fn take_attachment_chunk(&self, packet: &PeerPacket, shared: &Shared) -> Result<(), String> {
+        let chunk = shared.attachment_chunk.as_ref().ok_or("attachment chunk has no data")?;
+        validate_attachment(&chunk.file)?;
+        if chunk.index >= chunk.file.chunks {
+            return Err("linked attachment chunk index is out of range".into());
+        }
+        let bytes = base64_decode(&chunk.data).ok_or("linked attachment chunk is not valid base64")?;
+        let expected = if chunk.index + 1 == chunk.file.chunks {
+            chunk.file.size as usize - ATTACHMENT_CHUNK_BYTES * chunk.index as usize
+        } else {
+            ATTACHMENT_CHUNK_BYTES
+        };
+        if bytes.len() != expected {
+            return Err("linked attachment chunk has the wrong size".into());
+        }
+        let dir = self.attachment_dir(&packet.node_id, &chunk.file.id)?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't stage linked attachment: {e}"))?;
+        let meta = dir.join("manifest.json");
+        if meta.exists() {
+            let saved: SharedAttachment = serde_json::from_slice(
+                &std::fs::read(&meta).map_err(|e| format!("couldn't read linked attachment manifest: {e}"))?,
+            )
+            .map_err(|_| "linked attachment manifest is invalid")?;
+            if saved != chunk.file {
+                return Err("linked attachment chunks disagree about the file".into());
+            }
+        } else {
+            std::fs::write(&meta, serde_json::to_vec(&chunk.file).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("couldn't stage linked attachment manifest: {e}"))?;
+        }
+        let path = dir.join(format!("{:03}.part", chunk.index));
+        if path.exists() {
+            if std::fs::read(&path).map_err(|e| e.to_string())? != bytes {
+                return Err("a replayed linked attachment chunk changed".into());
+            }
+        } else {
+            std::fs::write(path, bytes).map_err(|e| format!("couldn't stage linked attachment chunk: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Verifies and saves every file named by a message. No event is appended until all files are
+    /// complete, preventing filename-only messages like the Signal photo bug.
+    fn take_attachments(
+        &self,
+        node: &str,
+        conversation: &str,
+        files: &[SharedAttachment],
+    ) -> Result<Vec<crate::attach::Attachment>, String> {
+        let mut ids = HashSet::new();
+        let mut complete = Vec::new();
+        for file in files {
+            validate_attachment(file)?;
+            if !ids.insert(file.id.clone()) {
+                return Err("linked message repeated an attachment id".into());
+            }
+            let dir = self.attachment_dir(node, &file.id)?;
+            let saved: SharedAttachment = serde_json::from_slice(
+                &std::fs::read(dir.join("manifest.json"))
+                    .map_err(|_| format!("linked attachment {} is incomplete", file.name))?,
+            )
+            .map_err(|_| "linked attachment manifest is invalid")?;
+            if &saved != file {
+                return Err("linked attachment manifest does not match its message".into());
+            }
+            let mut bytes = Vec::with_capacity(file.size as usize);
+            for index in 0..file.chunks {
+                let part = std::fs::read(dir.join(format!("{index:03}.part")))
+                    .map_err(|_| format!("linked attachment {} is incomplete", file.name))?;
+                bytes.extend(part);
+            }
+            if bytes.len() as u64 != file.size || sha256_hex(&bytes) != file.sha256 {
+                return Err(format!("linked attachment {} failed its integrity check", file.name));
+            }
+            complete.push((file.clone(), bytes, dir));
+        }
+        let mut attachments = Vec::with_capacity(complete.len());
+        for (file, bytes, _) in &complete {
+            attachments.push(crate::attach::save(&self.store.files_dir(conversation), &file.name, bytes)?);
+        }
+        for (_, _, dir) in complete {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(attachments)
+    }
+
+    fn discard_attachments(&self, node: &str, files: &[SharedAttachment]) {
+        for file in files {
+            if let Ok(dir) = self.attachment_dir(node, &file.id) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
     /// The payload to send for `e`, or None if it shouldn't leave this computer.
-    fn outgoing(&self, e: &Event) -> Option<Value> {
+    fn outgoing_prepared(
+        &self,
+        e: &Event,
+        attachments: Vec<SharedAttachment>,
+        attachments_omitted: usize,
+    ) -> Option<Value> {
         if e.kind != "message" || e.text.trim().is_empty() {
             return None;
         }
@@ -694,6 +942,9 @@ impl Sync {
                 via: None,
                 owner: Some(owner),
                 history: vec![],
+                attachments,
+                attachments_omitted,
+                attachment_chunk: None,
             })
             .ok();
         }
@@ -709,8 +960,28 @@ impl Sync {
             via: e.via.clone(),
             owner: None,
             history: vec![],
+            attachments,
+            attachments_omitted,
+            attachment_chunk: None,
         })
         .ok()
+    }
+
+    #[cfg(test)]
+    fn outgoing(&self, e: &Event) -> Option<Value> {
+        let (prepared, omitted) = self.prepared_attachments(e);
+        let attachments = prepared.into_iter().map(|attachment| attachment.file).collect();
+        self.outgoing_prepared(e, attachments, omitted)
+    }
+
+    /// All packets for one event, with file bytes prepared once so the chunk digests and the
+    /// message manifest cannot disagree if the source file changes while it is being queued.
+    fn outgoing_packets(&self, e: &Event) -> Option<(Vec<Value>, Value)> {
+        let (prepared, omitted) = self.prepared_attachments(e);
+        let attachments = prepared.iter().map(|attachment| attachment.file.clone()).collect();
+        let message = self.outgoing_prepared(e, attachments, omitted)?;
+        let chunks = self.attachment_packets(e, &prepared);
+        Some((chunks, message))
     }
 
     /// The first time a conversation of this computer's is shared, its earlier messages (up to
@@ -758,6 +1029,9 @@ impl Sync {
             via: None,
             owner: None,
             history: earlier,
+            attachments: vec![],
+            attachments_omitted: 0,
+            attachment_chunk: None,
         })
         .ok()
     }
@@ -808,6 +1082,10 @@ impl Sync {
             return Ok(None);
         }
         let shared: Shared = serde_json::from_value(packet.payload.clone()).map_err(|e| e.to_string())?;
+        if shared.kind == "attachment_chunk" {
+            self.take_attachment_chunk(packet, &shared)?;
+            return Ok(None);
+        }
         if shared.kind == crate::lan_notes::KIND {
             self.lan_notes.record(packet, computer, &shared.text)?;
             return Ok(None);
@@ -894,17 +1172,36 @@ impl Sync {
             }
         }
         let via = shown_via(&shared.sender, &shared.via, computer);
-        let text = capped(shared.text);
+        let mut text = shared.text.clone();
+        if shared.attachments_omitted > 0 {
+            text.push_str(&format!(
+                "\n\n({} attachment(s) were not copied from {computer}: PeerSync accepts files up to {} MB.)",
+                shared.attachments_omitted,
+                MAX_SYNC_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+        }
+        let text = capped(text);
         // Pending while it's written and filed after: a crash in between is retried without a copy.
         let pending = format!("{PENDING}{}", packet.id);
         if self.already_written(&m, &packet.id, &local, &seen, &shared.sender, &text)? {
+            self.discard_attachments(&packet.node_id, &shared.attachments);
             self.settle(&mut m, &packet.id, Some(seen))?;
             return Ok(None);
         }
         m.filed.remove(&format!("{LEGACY_PENDING}{}", packet.id));
         m.filed.insert(pending);
         self.save(&m)?;
-        let event = self.store.append_imported(&local, &shared.sender, &shared.kind, shared.to, &text, via, Some(seen.clone()))?;
+        let attachments = self.take_attachments(&packet.node_id, &local, &shared.attachments)?;
+        let event = self.store.append_imported_with_attachments(
+            &local,
+            &shared.sender,
+            &shared.kind,
+            shared.to,
+            &text,
+            attachments,
+            via,
+            Some(seen.clone()),
+        )?;
         self.settle(&mut m, &packet.id, Some(seen))?;
         drop(m);
         // The AIs here answer the human's message too, and read the other computer's AIs.
@@ -1014,6 +1311,84 @@ fn known_sender(sender: &str) -> bool {
     sender == "human" || crate::agents::all().into_iter().any(|a| a.id == sender)
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn valid_hex_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate_attachment(file: &SharedAttachment) -> Result<(), String> {
+    if !valid_hex_digest(&file.id) || !valid_hex_digest(&file.sha256) {
+        return Err("invalid linked attachment digest".into());
+    }
+    if file.name.trim().is_empty() || file.name.chars().count() > 240 {
+        return Err("invalid linked attachment name".into());
+    }
+    if file.size as usize > MAX_SYNC_ATTACHMENT_BYTES {
+        return Err("linked attachment is too large".into());
+    }
+    let expected = (file.size as usize).max(1).div_ceil(ATTACHMENT_CHUNK_BYTES) as u32;
+    if file.chunks != expected || file.chunks == 0 || file.chunks > MAX_ATTACHMENT_CHUNKS {
+        return Err("linked attachment has an invalid chunk count".into());
+    }
+    Ok(())
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        out.push(BASE64[(a >> 2) as usize] as char);
+        out.push(BASE64[(((a & 0x03) << 4) | (b >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            BASE64[(((b & 0x0f) << 2) | (c >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { BASE64[(c & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(4) || !value.is_ascii() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(value.len() / 4 * 3);
+    for (block_index, block) in value.as_bytes().chunks(4).enumerate() {
+        let last = block_index + 1 == value.len() / 4;
+        let decode = |byte| match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        };
+        let (a, b) = (decode(block[0])?, decode(block[1])?);
+        let c = if block[2] == b'=' { None } else { Some(decode(block[2])?) };
+        let d = if block[3] == b'=' { None } else { Some(decode(block[3])?) };
+        if (!last && (c.is_none() || d.is_none())) || (c.is_none() && d.is_some()) {
+            return None;
+        }
+        out.push((a << 2) | (b >> 4));
+        if let Some(c) = c {
+            out.push((b << 4) | (c >> 2));
+            if let Some(d) = d {
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Starts syncing with `engine`'s store. Call once, after the link has opened.
 pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     let s = Sync::new(engine.store.clone(), link_dir);
@@ -1096,8 +1471,13 @@ pub fn share(e: &Event) {
             }
         }
     }
-    if let Some(payload) = s.outgoing(e) {
-        let _ = link.send(PacketKind::Chat, payload);
+    if let Some((attachments, payload)) = s.outgoing_packets(e) {
+        // The durable link queue preserves order. Never queue a manifest unless every preceding
+        // chunk was accepted, or the receiver would retain an incomplete message forever.
+        let complete = attachments.into_iter().all(|chunk| link.send(PacketKind::Chat, chunk).is_ok());
+        if complete {
+            let _ = link.send(PacketKind::Chat, payload);
+        }
     }
 }
 
@@ -1166,6 +1546,9 @@ pub fn announce_update(build: &crate::build_id::Build) {
         via: None,
         owner: None,
         history: vec![],
+        attachments: vec![],
+        attachments_omitted: 0,
+        attachment_chunk: None,
     });
     if let Ok(p) = payload {
         let _ = link.send(PacketKind::Chat, p);
@@ -1188,6 +1571,9 @@ pub fn request_update() -> Result<usize, String> {
         via: None,
         owner: None,
         history: vec![],
+        attachments: vec![],
+        attachments_omitted: 0,
+        attachment_chunk: None,
     })
     .map_err(|e| e.to_string())?;
     link.send(PacketKind::Chat, payload)?;
@@ -1209,6 +1595,9 @@ pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
         via: None,
         owner: None,
         history: vec![],
+        attachments: vec![],
+        attachments_omitted: 0,
+        attachment_chunk: None,
     })
     .map_err(|e| e.to_string())?;
     link.send(PacketKind::Chat, payload)?;
@@ -1350,6 +1739,66 @@ mod tests {
 
         let note = a.store.append(&conv.id, "system", "system", vec![], "note").unwrap();
         assert!(a.outgoing(&note).is_none(), "status notes stay local");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linked_signal_photo_bytes_arrive_with_the_message() {
+        let root = std::env::temp_dir().join(format!("peer-sync-attachment-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        let conversation = a.store.create("Signal photo").unwrap();
+        let bytes: Vec<u8> = (0..ATTACHMENT_CHUNK_BYTES + 37).map(|index| (index % 251) as u8).collect();
+        let photo = crate::attach::save(&a.store.files_dir(&conversation.id), "signal-photo.jpg", &bytes).unwrap();
+        let event = a
+            .store
+            .append_with_attachments(&conversation.id, vec![], "(Attached: signal-photo.jpg)", vec![photo])
+            .unwrap();
+
+        let (chunks, message) = a.outgoing_packets(&event).expect("the message is shared");
+        assert_eq!(chunks.len(), 2, "the fixture crosses one chunk boundary");
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            assert!(
+                serde_json::to_vec(&chunk).unwrap().len() < crate::peer_protocol::MAX_FRAME_BYTES,
+                "attachment chunks fit the authenticated peer frame"
+            );
+            assert!(b.file(&packet("node-a", &format!("chunk-{index}"), chunk), "PC").unwrap().is_none());
+        }
+        let packet = packet("node-a", "message", message);
+        let filed = b.file(&packet, "PC").unwrap().expect("message filed after its bytes");
+        assert_eq!(filed.attachments.len(), 1);
+        assert_eq!(filed.attachments[0].name, "signal-photo.jpg");
+        assert_eq!(filed.attachments[0].kind, "image");
+        assert_eq!(std::fs::read(&filed.attachments[0].path).unwrap(), bytes);
+        assert!(b.file(&packet, "PC").unwrap().is_none(), "a replay never duplicates the photo or message");
+        assert_eq!(b.store.load(&filed.conversation).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attachment_message_waits_for_all_authenticated_chunks() {
+        let root = std::env::temp_dir().join(format!("peer-sync-attachment-order-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        let conversation = a.store.create("Signal photo").unwrap();
+        let bytes = vec![137; ATTACHMENT_CHUNK_BYTES + 1];
+        let photo = crate::attach::save(&a.store.files_dir(&conversation.id), "late.png", &bytes).unwrap();
+        let event = a
+            .store
+            .append_with_attachments(&conversation.id, vec![], "(Attached: late.png)", vec![photo])
+            .unwrap();
+        let (chunks, message) = a.outgoing_packets(&event).unwrap();
+        let message_packet = packet("node-a", "message", message);
+
+        assert!(b.file(&message_packet, "PC").is_err(), "a filename-only message is not shown");
+        assert!(b.store.list().iter().all(|conversation| b.store.load(&conversation.id).unwrap().is_empty()));
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            b.file(&packet("node-a", &format!("chunk-{index}"), chunk), "PC").unwrap();
+        }
+        let filed = b.file(&message_packet, "PC").unwrap().expect("the retained message succeeds on retry");
+        assert_eq!(std::fs::read(&filed.attachments[0].path).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&root);
     }
 
