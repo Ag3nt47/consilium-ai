@@ -22,6 +22,8 @@ jobs:
         with:
           node-version: lts/*
       - run: node scripts/check-secrets.mjs
+      # Some tests render real components, so they need the locked dependencies.
+      - run: npm ci
       - run: node --test tests/
 
   frontend:

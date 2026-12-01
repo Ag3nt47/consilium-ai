@@ -16,7 +16,7 @@ const Component = exports.AgentProgress;
 const turn = { conversation: "chat", state: "running", agents: ["gpt", "claude"] };
 const doing = (id, plan, extra = {}) => ({ conversation: "chat", agent: id, kind: "running", label: "Running tests", detail: "PRIVATE_LOG", started_at: 1, updated_at: 2, progress: plan, ...extra });
 function render(activities = {}, extra = {}) { return renderToStaticMarkup(React.createElement(Component, { conversation: "chat", turn, activities, agents: [{ id: "gpt", name: "GPT" }, { id: "claude", name: "Claude" }], peers: [], ...extra })); }
-const text = (html) => html.replace(/<[^>]*>/g, "");
+const text = (html) => { let out = html, prev; do { prev = out; out = out.replace(/<[^>]*>/g, ""); } while (out !== prev); return out; };
 test("actual component renders only AI/task/concrete percentage rows", () => {
   const html = render({ gpt: doing("gpt", { completed: 2, total: 5, current_task: "Check deployment" }), claude: doing("claude", { completed: 1, total: 2, current_task: "Review changes" }) });
   assert.equal(text(html), "GPTCheck deployment40%ClaudeReview changes50%");
