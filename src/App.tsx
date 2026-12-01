@@ -778,6 +778,20 @@ function isExhausted(a: AgentInfo): boolean {
   return (u.overall?.remaining_percent ?? u.remaining_percent) <= 0;
 }
 
+/** When an out-of-usage AI is due back: its bench time, or the reset of its exhausted plan
+ *  windows. Null when it isn't out of usage or no future reset is known. */
+function exhaustedUntil(a: AgentInfo, now = Date.now()): number | null {
+  if (a.available && a.benched_until && a.benched_until > now) return a.benched_until;
+  const u = a.usage;
+  if (!u || (u.overall?.remaining_percent ?? u.remaining_percent) > 0) return null;
+  const windows = u.overall?.windows?.length ? u.overall.windows : u.windows;
+  const resets = windows
+    .filter((w) => (w.remaining_percent ?? 0) <= 0)
+    .map((w) => w.resets_at ?? 0)
+    .filter((t) => t > now);
+  return resets.length ? Math.max(...resets) : null;
+}
+
 function attachmentIcon(kind: string): string {
   return kind === "image" ? "🖼" : kind === "pdf" ? "📕" : kind === "text" ? "📄" : "📎";
 }
@@ -2202,7 +2216,22 @@ export default function App() {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exhaustedKey]);
-  const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
+
+  // When an AI that ran out of usage is due back, read its box again at that time so it comes
+  // back by itself instead of showing "out of usage" until something else refreshes it.
+  const comebackAt = agents.reduce<number | null>((soonest, a) => {
+    const t = exhaustedUntil(a);
+    return t != null && (soonest == null || t < soonest) ? t : soonest;
+  }, null);
+  useEffect(() => {
+    if (comebackAt == null) return;
+    // A few seconds' grace so the AI's own tool already reports the new allowance; the cap keeps
+    // the delay inside what setTimeout accepts (about 24.8 days).
+    const delay = Math.min(Math.max(comebackAt - Date.now(), 0) + 5_000, 2_000_000_000);
+    const timer = window.setTimeout(() => refreshAgents(), delay);
+    return () => window.clearTimeout(timer);
+  }, [comebackAt, refreshAgents]);
+  const others =useMemo(() => agents.filter((a) => !a.member), [agents]);
 
   // Sending while the AIs are answering doesn't interrupt them: they read it and carry on. Stop interrupts.
   async function send(budgetChecked = false) {
