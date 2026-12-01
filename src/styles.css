@@ -1247,11 +1247,11 @@ pre {
 .thinking-slot.has-workers {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
+  grid-template-rows: auto;
   gap: 10px;
   block-size: auto;
   min-block-size: 104px;
-  max-block-size: 205px;
+  max-block-size: none;
 }
 .thinking-slot.has-workers > .thinking {
   width: auto;
@@ -1269,8 +1269,8 @@ pre {
 .agent-progress-task { min-width: 0; overflow-wrap: anywhere; }
 .agent-progress-value { color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; }
 @media (max-width: 760px) {
-  .thinking-slot.has-workers { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 72px) minmax(0, 174px); max-block-size: 260px; }
-  .thinking-slot.has-workers > .thinking { max-block-size: 72px; }
+  .thinking-slot.has-workers { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; max-block-size: none; }
+  .thinking-slot.has-workers > .thinking { max-block-size: none; }
   .agent-progress { max-block-size: 174px; }
 }
 
