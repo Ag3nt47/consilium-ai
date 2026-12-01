@@ -2,6 +2,7 @@ import { TypedText, TYPED_THEMES } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
+import { resetAnnouncement } from "./reset-forecast.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -891,6 +892,7 @@ function UsagePeriod({ agent, label, windows }: { agent: AgentInfo; label: strin
 
 function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forecast?: ResetForecast | null; claudeResets?: ClaudeResetHistory | null }) {
   const usage = agent.usage;
+  const announcement = resetAnnouncement(forecast?.official);
   const model = usage?.model;
   const plan = usage?.overall?.windows ?? (model ? [] : usage?.windows ?? []);
   return (
@@ -910,11 +912,12 @@ function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forec
         />
       )}
       {forecast && (
-        <div className="usage-forecast" title={`${forecast.official ? `Reset announced: ${forecast.official}. ` : ""}Unofficial estimate${forecast.confidence ? `, ${forecast.confidence} confidence` : ""}. Not affiliated with OpenAI.`}>
-          {forecast.official
-            ? `Reset announced: ${forecast.official}`
-            : `Global reset: ${forecast.chance_24h ?? "?"}% chance in 24 h${forecast.chance_48h != null ? ` (${forecast.chance_48h}% in 48 h)` : ""}`}
-          {" · "}
+        <div className="usage-forecast" title={`Unofficial estimate${forecast.confidence ? `, ${forecast.confidence} confidence` : ""}. Not affiliated with OpenAI.`}>
+          <span className="usage-forecast-summary" title={announcement ?? undefined}>
+            {announcement
+              ? `Reset announced: ${announcement}`
+              : `Global reset: ${forecast.chance_24h ?? "?"}% chance in 24 h${forecast.chance_48h != null ? ` (${forecast.chance_48h}% in 48 h)` : ""}`}
+          </span>
           <button title="Open codex-reset.com, the unofficial source of the reset forecast" className="link" onClick={() => openUrl(FORECAST_SITE)}>
             data: codex-reset.com
           </button>
@@ -3606,11 +3609,15 @@ export default function App() {
         {autoRunAsk && (
           <div className="autorun-overlay" role="dialog" aria-modal="true">
             <div className="autorun-dialog">
-              <h3>Auto-run every command in this chat?</h3>
+              <h3>Turn on Auto-run and auto-approve?</h3>
               <p>
                 Every command box an AI posts in this chat will run right away, without asking. That includes
                 commands that delete or overwrite files, rewrite git history, install or uninstall software,
                 stop programs or need admin rights (your computer still shows its own password prompt).
+              </p>
+              <p>
+                With auto-continue enabled, Consilium also approves ordinary REQUEST prompts for you
+                after the AI turn. This setting applies only to this chat on this computer.
               </p>
               <p>
                 Anything that reaches this chat can propose a command, such as a pasted log or a web page an AI
@@ -3830,20 +3837,24 @@ export default function App() {
               <button
                 type="button"
                 className="btn small autorun-toggle"
+                aria-pressed={true}
                 onClick={stopAutoRun}
-                title="Every command box in this chat runs without asking, and Consilium approves ordinary requests for you. Click to turn auto-run off."
+                title={autoApproves
+                  ? "Auto-run and auto-approve are on for this chat. Click to turn them off."
+                  : "Auto-run is on. Auto-approve is paused because auto-continue is off. Click to turn auto-run off."}
               >
-                Auto-run on · stop
+                {autoApproves ? "Auto-run / auto-approve on · stop" : "Auto-run on · auto-approve paused · stop"}
               </button>
             )}
             {current && !chatAutoRun && chatAutoRunFor === current && (
               <button
                 type="button"
                 className="btn small autorun-off"
+                aria-pressed={false}
                 onClick={() => setAutoRunAsk({})}
                 title="Auto-run is off in this chat. Click to run every command box here without asking and have Consilium approve ordinary requests for you, after a warning."
               >
-                Auto-run off · turn on
+                Auto-run / auto-approve off · turn on
               </button>
             )}
             <button

@@ -447,6 +447,14 @@ code {
   font-size: inherit;
 }
 
+.usage-forecast-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
 .cli-note {
   margin: 4px 0 0;
   padding: 6px 8px;
@@ -1529,8 +1537,13 @@ pre {
 /* ---------- council: Add AI, access, project folder ---------- */
 .sidebar-actions {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
+}
+
+.sidebar-actions .btn {
+  min-width: 0;
+  padding-inline: 8px;
 }
 
 .agent-gemini .agent-name,
@@ -2233,9 +2246,6 @@ button.attachment {
 
 @media (max-height: 600px) {
   .brand-tagline,
-  .agent-kind,
-  .usage-meter,
-  .usage-unavailable,
   .pc-pressure-sub {
     display: none;
   }
@@ -3446,7 +3456,7 @@ button.attachment {
 .agent .check { grid-column: 2 / -1; min-width: 0; overflow-wrap: anywhere; font-size: 10.5px; }
 .usage-label { gap: 6px; min-width: 0; }
 .usage-label b { white-space: nowrap; }
-.usage-forecast { overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
+.usage-forecast { overflow-wrap: anywhere; }
 .agent-name { font-size: clamp(12px, 0.55rem + 0.6vw, 14px); }
 
 @container council (max-width: 230px) {
@@ -3456,7 +3466,6 @@ button.attachment {
   .agent > .setup-link { grid-column: 2 / -1; justify-self: start; text-align: left; }
   .agent-exhausted-tag { display: block; margin-left: 0; }
   .forecast-pill { display: block; margin-left: 0; margin-top: 2px; width: fit-content; }
-  .usage-label small { display: none; }
 }
 
 /* Shared task checklist in the sidebar. */
@@ -3712,9 +3721,7 @@ button.attachment {
 .conv { flex-shrink: 0; }
 @media (max-height: 760px) {
   .brand-tagline { display: none; }
-  .usage-label small { display: none; }
   .agent { padding: 4px 8px; }
-  .agent-kind { display: none; }
   .pc-pressure-sub { display: none; }
   .sidebar-foot { gap: 4px; }
 }
@@ -3723,9 +3730,7 @@ button.attachment {
    the PC pressure box more compact, until PC pressure, Add AI and Settings fit on screen.
    Level 4 is the last resort: the council list scrolls in its own box instead of being cut off. */
 .sidebar[data-fit="1"], .sidebar[data-fit="2"], .sidebar[data-fit="3"], .sidebar[data-fit="4"] { gap: 6px; padding-top: 8px; padding-bottom: 8px; }
-.sidebar:not([data-fit="0"]) .brand-tagline,
-.sidebar:not([data-fit="0"]) .usage-label small,
-.sidebar:not([data-fit="0"]) .agent-kind { display: none; }
+.sidebar:not([data-fit="0"]) .brand-tagline { display: none; }
 .sidebar:not([data-fit="0"]) .agent { padding: 4px 8px; }
 .sidebar:not([data-fit="0"]) .agent-list { gap: 3px; }
 .sidebar:not([data-fit="0"]) .sidebar-foot { gap: 4px; }
