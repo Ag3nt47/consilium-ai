@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { sourceParser } from "../scripts/parse-source.mjs";
+import { sourceParser } from "./parse-source.mjs";
 import { createAgentReadyScheduler } from "../src/usage-ready-refresh.mjs";
 
 // Execute the actual App lifecycle effect, including the Promise refs shared with refreshAgents.
