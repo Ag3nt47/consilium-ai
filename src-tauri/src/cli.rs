@@ -350,6 +350,7 @@ impl Ui for Term {
         // The feed prints events from the conversation itself, whoever added them.
     }
     fn turn(&self, t: TurnState) {
+        crate::link::note_turn(&t);
         if *self.conversation.lock().unwrap() != t.conversation {
             return;
         }
@@ -364,6 +365,7 @@ impl Ui for Term {
         *thinking = t.agents;
     }
     fn activity(&self, activity: &crate::engine::AgentActivity) {
+        crate::link::note_activity(activity);
         if *self.conversation.lock().unwrap() != activity.conversation {
             return;
         }

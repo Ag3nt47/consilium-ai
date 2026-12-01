@@ -65,6 +65,8 @@ pub struct AgentActivity {
     pub kind: String,
     pub label: String,
     pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<agents::PlanProgress>,
     pub started_at: u64,
     pub updated_at: u64,
 }
@@ -1100,6 +1102,7 @@ checking what it would remove (list the folder first), so everything else still 
             kind: "preparing".into(),
             label: if waiting_for_capacity { format!("Queuing {}", agent.name) } else { format!("Starting {}", agent.name) },
             detail: if waiting_for_capacity { "Waiting for PC capacity".into() } else { agent_tool_label(agent).into() },
+            progress: None,
             started_at,
             updated_at: started_at,
         });
@@ -1110,6 +1113,7 @@ checking what it would remove (list the folder first), so everything else still 
                 kind: signal.kind,
                 label: signal.label,
                 detail: signal.detail,
+                progress: signal.progress,
                 started_at,
                 updated_at: store::now_ms(),
             });

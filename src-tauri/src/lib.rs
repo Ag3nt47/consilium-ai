@@ -109,10 +109,12 @@ impl engine::Ui for Window {
         }
     }
     fn turn(&self, t: TurnState) {
+        link::note_turn(&t);
         self.1.turn(&t);
         let _ = self.0.emit(TURN, t);
     }
     fn activity(&self, activity: &engine::AgentActivity) {
+        link::note_activity(activity);
         self.1.activity(activity);
         let _ = self.0.emit(ACTIVITY, activity);
     }

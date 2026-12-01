@@ -11,7 +11,7 @@ import { OS } from "./platform";
 
 /** Topbar status light and button for multi-computer sync (Mac & Windows).
  *  Displays connection health, fastest active route, and opens the sync setup modal on click. */
-export function LinkIndicator({ onConnectedCount }: { onConnectedCount?: (count: number) => void }) {
+export function LinkIndicator({ onConnectedCount, onStatus }: { onConnectedCount?: (count: number) => void; onStatus?: (status: LinkStatus | null) => void }) {
   const [status, setStatus] = useState<LinkStatus | null>(null);
   const [open, setOpen] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -23,6 +23,7 @@ export function LinkIndicator({ onConnectedCount }: { onConnectedCount?: (count:
   const [candidates, setCandidates] = useState<string[]>([]);
   const [dismissed, setDismissed] = useState<string[]>([]);
   const linkEnabled = status?.enabled === true;
+  useEffect(() => { onStatus?.(status); }, [onStatus, status]);
   useEffect(() => {
     onConnectedCount?.(linkEnabled ? status?.peers.filter((peer) => peer.connected).length ?? 0 : 0);
   }, [linkEnabled, onConnectedCount, status]);

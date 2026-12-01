@@ -349,6 +349,8 @@ export interface AgentActivity {
   detail: string;
   started_at: number;
   updated_at: number;
+  /** Completed steps from the AI's reported plan; absent when no plan is available. */
+  progress?: { completed: number; total: number; current_task?: string };
 }
 
 /** A running turn as the window should show it (src-tauri/src/live_turns.rs). */
@@ -374,6 +376,8 @@ export type LinkPeer = {
   queued: number;
   /** What the AIs on that computer are answering right now, e.g. "Claude in Plans". */
   activity: string[];
+  /** Structured current activities, including task-plan progress; omitted by older peers. */
+  work_activities?: AgentActivity[];
   /** Its project folder's git state, e.g. "consilium-ai · main · 2 changed". */
   git: string | null;
   /** The Consilium build it runs; absent from computers on older versions. */
