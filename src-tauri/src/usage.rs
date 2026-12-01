@@ -181,16 +181,41 @@ async fn fetch_forecast() -> Option<Forecast> {
     parse_forecast(&String::from_utf8_lossy(&out.stdout), now_ms())
 }
 
+/// The site's official signal as one short readable line. It used to be a string; it is now an
+/// object (`summary`, `window.label`, ids, scores…), and dumping that raw JSON filled the whole
+/// ChatGPT card. Unknown shapes give nothing rather than raw JSON.
+fn official_text(signal: &serde_json::Value) -> Option<String> {
+    let text = match signal {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Object(_) => {
+            let summary = signal["summary"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let when = signal["window"]["label"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            match (summary, when) {
+                (Some(s), Some(w)) => format!("{s} ({w})"),
+                (Some(s), None) => s.to_string(),
+                (None, Some(w)) => format!("expected {w}"),
+                (None, None) => return None,
+            }
+        }
+        _ => return None,
+    };
+    if text.is_empty() {
+        return None;
+    }
+    const MAX: usize = 140;
+    Some(if text.chars().count() > MAX {
+        format!("{}…", text.chars().take(MAX - 1).collect::<String>().trim_end())
+    } else {
+        text
+    })
+}
+
 /// Only the fields the site documents as stable.
 fn parse_forecast(json: &str, now: u64) -> Option<Forecast> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let p = &v["probabilities"];
     let chance = |k: &str| p[k].as_u64().map(|n| n.min(100) as u32);
-    let official = match &v["official_signal"] {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(s) => Some(s.clone()),
-        other => Some(other.to_string()),
-    };
+    let official = official_text(&v["official_signal"]);
     Some(Forecast {
         chance_24h: chance("rounded_24h"),
         chance_48h: chance("rounded_48h"),
@@ -430,5 +455,18 @@ mod tests {
         let text = for_prompt(&s, &[], "gpt", 1_795_000_000_000).unwrap();
         assert!(text.contains("17% chance within 24 h, 31% within 48 h (low confidence)"), "{text}");
         assert!(parse_forecast("not json", 0).is_none());
+    }
+
+    #[test]
+    fn an_object_official_signal_becomes_one_short_line() {
+        let json = r#"{"probabilities":{"rounded_24h":13},"official_signal":{"alert_event_id":"signal:1:likely","kind":"signal","score":{"band":"dated_commitment","base":93,"modifiers":[],"value":93},"summary":"Global reset tomorrow around 4pm PST. We're so back","url":"https://x.com/a/status/1","window":{"end_at":"2026-12-02T01:00:00.000Z","label":"around 4 PM PT on Dec 1","time_zone":"America/Los_Angeles"}}}"#;
+        let f = parse_forecast(json, 0).unwrap();
+        assert_eq!(f.official.as_deref(), Some("Global reset tomorrow around 4pm PST. We're so back (around 4 PM PT on Dec 1)"));
+        assert_eq!(official_text(&serde_json::json!({"window":{"label":"Dec 1"}})).as_deref(), Some("expected Dec 1"));
+        assert_eq!(official_text(&serde_json::json!({"score":{"value":93}})), None, "never raw JSON");
+        assert_eq!(official_text(&serde_json::json!([1, 2])), None);
+        assert_eq!(official_text(&serde_json::json!("  Reset today ")).as_deref(), Some("Reset today"));
+        let long = official_text(&serde_json::json!({"summary": "x".repeat(400)})).unwrap();
+        assert_eq!(long.chars().count(), 140);
     }
 }
