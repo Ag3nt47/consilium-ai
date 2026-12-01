@@ -268,6 +268,32 @@ code {
   margin-left: auto;
 }
 
+/* The one update button (macOS): the emblem and what it stands for now. */
+.btn.update-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.btn.update-control .update-emblem {
+  width: 16px;
+  height: 16px;
+  color: inherit;
+}
+
+.btn.update-control-ready {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.btn.update-control-busy:disabled {
+  opacity: 1;
+  cursor: progress;
+}
+
 .update-status {
   display: inline-flex;
   align-items: center;

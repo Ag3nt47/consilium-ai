@@ -3,12 +3,16 @@
 // a background update is visible without opening Settings.
 
 export type UpdatePhase = "checking" | "downloading";
+/** How the emblem is drawn: a phase, or "still" for the plain mark on the update button. */
+export type EmblemLook = UpdatePhase | "still";
 
 /** What the emblem says, for its tooltip and for screen readers. */
-export function updateEmblemLabel(phase: UpdatePhase, version?: string | null): string {
+export function updateEmblemLabel(phase: EmblemLook, version?: string | null): string {
   return phase === "downloading"
     ? `Downloading Consilium ${version || "update"} from GitHub`
-    : "Checking GitHub for a new Consilium version";
+    : phase === "checking"
+      ? "Checking GitHub for a new Consilium version"
+      : "Consilium updates come from GitHub";
 }
 
 // The GitHub mark from Octicons (MIT, see THIRD_PARTY_NOTICES.md), on a 16-unit grid.
@@ -20,7 +24,7 @@ const GITHUB_MARK =
   "-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 " +
   "1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z";
 
-export function UpdateEmblem({ phase, version, className }: { phase: UpdatePhase; version?: string | null; className?: string }) {
+export function UpdateEmblem({ phase, version, className }: { phase: EmblemLook; version?: string | null; className?: string }) {
   const label = updateEmblemLabel(phase, version);
   return (
     <span

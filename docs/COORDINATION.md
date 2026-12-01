@@ -78,5 +78,5 @@ This document establishes the canonical operating rules for AI assistants (Gemin
 2. **Multi-Node Zero-Touch Update Flow**:
    - When new features or fixes are ready for deployment, the version number is bumped across `package.json`, `Cargo.toml`, and `tauri.conf.json`.
    - Once pushed to `origin/main` and all platform workflows pass, GitHub Actions publishes the release draft.
-   - Clicking **Request App Update** broadcasts an `update_request` packet to all connected peers.
+   - Clicking **Request App Update** (on macOS, the single update button) broadcasts an `update_request` packet to all connected peers.
    - Each node waits for active tasks to conclude (`RUNS_ACTIVE` guard), verifies the platform installer SHA-256 digest, silently applies the update, and relaunches.

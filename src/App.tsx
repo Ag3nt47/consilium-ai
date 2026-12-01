@@ -44,6 +44,7 @@ import { VoiceSettings } from "./voicesettings";
 import { AgentVoiceMeter, VoiceVisualizer } from "./visualizer";
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
+import { updateControl } from "./update-control.mjs";
 import { installHoverTips } from "./tooltip";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
@@ -95,6 +96,9 @@ const nextBackdrop = (mode: BackdropMode): BackdropMode => mode === "rain" ? "st
 
 type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs };
 const PREFS_KEY = "consilium.prefs";
+/** macOS shows one update button in the main window: no banner, no separate Request / Apply /
+ *  Update Now buttons and no sidebar emblem. Updates there come from GitHub's releases. */
+const ONE_UPDATE_CONTROL = OS === "mac";
 const REQUEST_FLOOR_KEY = "consilium.request-floor.v2";
 
 function loadPrefs(): Prefs {
@@ -2853,19 +2857,40 @@ export default function App() {
     }
   }
 
-  async function checkNow() {
+  async function checkNow(): Promise<string> {
     setUpdateNote("Checking…");
+    let note: string;
     try {
       const u = await checkForUpdate(true, updateHooks);
       setUpdate(u);
-      setUpdateNote(
-        !u ? "You're up to date."
-          : u.unreleased ? `Version ${u.latest} is on GitHub but has no installer yet (you have ${u.current}). Build it from source, or ask the AIs to publish a release.`
-          : `Version ${u.latest} is available (you have ${u.current}).`,
-      );
+      note = !u ? "You're up to date."
+        : u.unreleased ? `Version ${u.latest} is on GitHub but has no installer yet (you have ${u.current}). Build it from source, or ask the AIs to publish a release.`
+        : `Version ${u.latest} is available (you have ${u.current}).`;
     } catch (error) {
-      setUpdateNote(`Couldn't check GitHub for updates: ${String(error)}`);
+      note = `Couldn't check GitHub for updates: ${String(error)}`;
     }
+    setUpdateNote(note);
+    return note;
+  }
+
+  // The one update button (macOS): what it shows now, and what a click does.
+  const oneUpdate = updateControl({
+    updating,
+    staged: staged?.version ?? null,
+    screenUpdate: Boolean(stagedUi),
+    phase: updatePhase,
+    downloading: downloadingVersion,
+    available: update ? { version: update.latest, unreleased: Boolean(update.unreleased) } : null,
+  });
+  async function useOneUpdate() {
+    if (oneUpdate.action === "install") return requestUpdate();
+    if (oneUpdate.action === "open" && update) return void openUrl(update.url);
+    if (oneUpdate.action !== "check") return;
+    // As Request App Update does: the linked computers look for the update too.
+    void api.requestPeerUpdate().catch(() => 0);
+    const note = await checkNow();
+    setToast(note);
+    setTimeout(() => setToast(null), 4000);
   }
 
   const notReady = members.filter((a) => !a.available);
@@ -3188,7 +3213,7 @@ export default function App() {
             <div className="brand-name">Consilium</div>
             <div className="brand-tagline">A council of minds</div>
           </div>
-          {updatePhase && <UpdateEmblem phase={updatePhase} version={downloadingVersion} className="brand-update" />}
+          {updatePhase && !ONE_UPDATE_CONTROL && <UpdateEmblem phase={updatePhase} version={downloadingVersion} className="brand-update" />}
           {downloadingUpdate && (
             <span className="visually-hidden" role="status">
               {updateEmblemLabel("downloading", downloadingVersion)}
@@ -3490,7 +3515,7 @@ export default function App() {
         className={`main ${wallpaper && prefs.bingWallpaper && !prefs.backdrop.enabled ? "has-wallpaper" : ""}`}
         style={wallpaper && prefs.bingWallpaper ? ({ "--bing-wallpaper": `url(${wallpaper.data_url})` } as React.CSSProperties) : undefined}
       >
-        {update && (
+        {update && !ONE_UPDATE_CONTROL && (
           <div className="banner">
             Consilium {update.latest} {update.unreleased ? "is on GitHub, with no installer yet" : "is available"} (you have {update.current}).
             <button title="Open the new version on GitHub" className="link" onClick={() => openUrl(update.url)}>
@@ -3841,40 +3866,55 @@ export default function App() {
             >
               Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
             </button>
-            <button
-              type="button"
-              className="btn small request-update"
-              disabled={updating || requestingUpdate || (!staged && !stagedUi && (!current || !members.length))}
-              onClick={requestUpdate}
-              title={
-                staged
-                  ? `Install ${staged.version} now (pauses the AIs and restarts; their work resumes after)`
-                  : stagedUi
-                    ? "Load the staged screen update in place, with no restart"
-                    : "Nothing is staged: ask the AIs to find, build and stage the next update"
-              }
-            >
-              {requestingUpdate ? "Requesting…" : "Request App Update"}
-            </button>
-            {stagedUi && !staged && (
+            {ONE_UPDATE_CONTROL ? (
               <button
-                className="btn small update-now"
-                disabled={updating}
-                onClick={applyUi}
-                title="Load the new screen in place, with no restart. The AIs keep working; if the new screen doesn't start, the previous one comes back by itself."
+                type="button"
+                className={`btn small update-control update-control-${oneUpdate.tone}`}
+                disabled={!oneUpdate.action || requestingUpdate}
+                onClick={() => void useOneUpdate()}
+                title={oneUpdate.title}
               >
-                {updating ? "Applying…" : "Apply Now · instant"}
+                <UpdateEmblem phase={oneUpdate.emblem} version={downloadingVersion} />
+                <span>{oneUpdate.label}</span>
               </button>
-            )}
-            {staged && (
+            ) : (
+              <>
               <button
-                className="btn small update-now"
-                disabled={updating}
-                onClick={updateNow}
-                title={`Pause the AIs, install ${staged.version} (now ${staged.current}) and restart. Their work resumes after the restart.`}
+                type="button"
+                className="btn small request-update"
+                disabled={updating || requestingUpdate || (!staged && !stagedUi && (!current || !members.length))}
+                onClick={requestUpdate}
+                title={
+                  staged
+                    ? `Install ${staged.version} now (pauses the AIs and restarts; their work resumes after)`
+                    : stagedUi
+                      ? "Load the staged screen update in place, with no restart"
+                      : "Nothing is staged: ask the AIs to find, build and stage the next update"
+                }
               >
-                {updating ? "Updating…" : `Update Now · ${staged.version}`}
+                {requestingUpdate ? "Requesting…" : "Request App Update"}
               </button>
+              {stagedUi && !staged && (
+                <button
+                  className="btn small update-now"
+                  disabled={updating}
+                  onClick={applyUi}
+                  title="Load the new screen in place, with no restart. The AIs keep working; if the new screen doesn't start, the previous one comes back by itself."
+                >
+                  {updating ? "Applying…" : "Apply Now · instant"}
+                </button>
+              )}
+              {staged && (
+                <button
+                  className="btn small update-now"
+                  disabled={updating}
+                  onClick={updateNow}
+                  title={`Pause the AIs, install ${staged.version} (now ${staged.current}) and restart. Their work resumes after the restart.`}
+                >
+                  {updating ? "Updating…" : `Update Now · ${staged.version}`}
+                </button>
+              )}
+              </>
             )}
             {current && chatAutoRun && (
               <button
@@ -4326,14 +4366,14 @@ export default function App() {
               </span>
             </div>
             {downloadError && <p className="error small" role="status">{downloadError}</p>}
-            <div className="row wrap">
+            {!ONE_UPDATE_CONTROL && <div className="row wrap">
               <button className="btn ghost" disabled={requestingInstallers} onClick={() => void buildInstallers()}>
                 {requestingInstallers ? "Requesting installer builds…" : "Build draft installers"}
               </button>
               <button className="link" onClick={() => openUrl("https://github.com/Ag3nt47/consilium-ai/actions/workflows/release.yml")}>
                 Installer builds
               </button>
-            </div>
+            </div>}
             {installerRequest && (
               <p className="muted small" role="status">
                 {installerRequest.message}{" "}
