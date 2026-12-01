@@ -8,3 +8,9 @@ export function nextAgentReadyAt(agents: AgentInfo[], after?: number): number | 
 
 /** Delay before rechecking exhausted AIs, including a small reset-boundary grace period. */
 export function agentReadyRefreshDelay(readyAt: number | null, now?: number): number | null;
+
+export function createAgentReadyScheduler(refresh: () => void | Promise<unknown>, options?: {
+  now?: () => number;
+  setTimer?: (fn: () => void, delay: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+}): { update(agents: Pick<AgentInfo, "id" | "member" | "benched_until" | "usage">[]): void; stop(): void };
