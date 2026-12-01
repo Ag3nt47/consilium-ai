@@ -436,10 +436,22 @@ fn command_for(tool: &Path) -> Command {
         .unwrap_or_else(|| PathBuf::from("python3"));
         let mut command = Command::new(python);
         command.args(["-X", "utf8"]).arg(tool);
-        command
+        hide_console(command)
     } else {
-        Command::new(tool)
+        hide_console(Command::new(tool))
     }
+}
+
+/// The scan runs in the background while the computer is idle; on Windows a console program
+/// started from a GUI app gets its own visible window unless told not to.
+#[cfg_attr(not(windows), allow(unused_mut))]
+fn hide_console(mut command: Command) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
 }
 
 fn find_program(name: &str) -> Option<PathBuf> {
