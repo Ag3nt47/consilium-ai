@@ -150,8 +150,13 @@ fn startup_signal_line(local: SignalState, relay: SignalRelayReadiness<'_>, down
     signal_line(local)
 }
 
-fn signal_down_reports() -> Vec<String> {
-    crate::link_handle().map(|l| l.signal_down_reports()).unwrap_or_default()
+/// One snapshot of the relayed Signal reports: the healthy relay status and the computers
+/// (node ID, name) that freshly report Signal down.
+fn signal_reports() -> (Option<SignalRelayStatus>, Vec<(String, String)>) {
+    crate::link_handle().map_or((None, vec![]), |l| {
+        let (relay, down) = l.signal_report_snapshot();
+        (Some(relay), down)
+    })
 }
 
 fn signal_settled(local: SignalState, relay: SignalRelayReadiness<'_>) -> bool {
@@ -167,8 +172,9 @@ fn current_signal_line(waited: bool) -> Line {
     if local == SignalState::Connected {
         return signal_line(local);
     }
-    let relay = crate::link_handle().map(|link| link.signal_relay_status());
-    startup_signal_line(local, relay_readiness(relay.as_ref()), &signal_down_reports(), waited)
+    let (relay, down) = signal_reports();
+    let names: Vec<String> = down.into_iter().map(|(_, name)| name).collect();
+    startup_signal_line(local, relay_readiness(relay.as_ref()), &names, waited)
 }
 
 fn ago(ms: u64) -> String {
@@ -283,12 +289,18 @@ fn reconnected(st: &crate::link::LinkStatus, waiting_for: &[String]) -> bool {
     waiting_for.iter().all(|id| st.peers.iter().any(|p| &p.node_id == id && p.connected))
 }
 
-/// Whether the extra wait can end: the recently dropped computers are back and Signal has settled
-/// (a relayed Signal report, healthy or not, arrives with the first heartbeats after the reconnect).
+/// Whether the extra wait can end: the recently dropped computers are back and Signal has settled.
+/// Signal settles on a working local connection or healthy relay, or once every computer being
+/// waited for has sent a fresh "Signal down" report. A down report from some other computer
+/// doesn't count, so it can't end the wait before the reconnected one reports.
+fn extra_wait_done(link_ok: bool, signal_ok: bool, waiting_for: &[String], down: &[(String, String)]) -> bool {
+    link_ok && (signal_ok || waiting_for.iter().all(|id| down.iter().any(|(node, _)| node == id)))
+}
+
 fn extra_wait_over(waiting_for: &[String]) -> bool {
     let link_ok = crate::link_handle().is_none_or(|l| reconnected(&l.status(), waiting_for));
-    let relay = crate::link_handle().map(|link| link.signal_relay_status());
-    link_ok && (signal_settled(signal_state(), relay_readiness(relay.as_ref())) || !signal_down_reports().is_empty())
+    let (relay, down) = signal_reports();
+    extra_wait_done(link_ok, signal_settled(signal_state(), relay_readiness(relay.as_ref())), waiting_for, &down)
 }
 
 async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>, waited: bool) -> Vec<Line> {
@@ -486,6 +498,22 @@ mod tests {
         assert!(!reconnected(&still_down, &waiting_for));
         assert!(reconnected(&status(true, vec![peer("PC", true, 0)]), &waiting_for));
         assert!(reconnected(&still_down, &[]));
+    }
+
+    #[test]
+    fn only_the_awaited_computer_s_down_report_ends_the_wait() {
+        let a = vec!["node-A".to_string()];
+        let b_down = vec![("node-B".to_string(), "B".to_string())];
+        // A reconnected but hasn't reported; B's fresh `signal: false` must not end the wait.
+        assert!(!extra_wait_done(true, false, &a, &b_down));
+        // A reconnected before its first heartbeat, nobody reported: keep waiting.
+        assert!(!extra_wait_done(true, false, &a, &[]));
+        // A's own fresh `signal: false` ends it, as does a healthy relay or working local Signal.
+        let a_down = vec![("node-A".to_string(), "A".to_string())];
+        assert!(extra_wait_done(true, false, &a, &a_down));
+        assert!(extra_wait_done(true, true, &a, &b_down));
+        // Never before A is back on the link.
+        assert!(!extra_wait_done(false, true, &a, &a_down));
     }
 
     #[test]

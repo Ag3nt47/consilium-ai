@@ -1152,14 +1152,16 @@ impl Link {
         result
     }
 
-    /// Names of connected computers whose current session sent a fresh Signal report saying
-    /// Signal is down there. Separate from `signal_relay_status`, which exposes only healthy relays,
-    /// so the startup check can tell "the other computer reports Signal down" from "no report yet".
-    pub(crate) fn signal_down_reports(&self) -> Vec<String> {
-        self.signal_down_reports_at(Instant::now())
+    /// The healthy relay status and the connected computers (node ID, name) whose current session
+    /// sent a fresh Signal report saying Signal is down there, both sampled at the same instant.
+    /// Separate from `signal_relay_status`, which exposes only healthy relays, so the startup check
+    /// can tell "the other computer reports Signal down" from "no report yet".
+    pub(crate) fn signal_report_snapshot(&self) -> (SignalRelayStatus, Vec<(String, String)>) {
+        let now = Instant::now();
+        (self.signal_relay_status_at(now), self.signal_down_reports_at(now))
     }
 
-    fn signal_down_reports_at(&self, now: Instant) -> Vec<String> {
+    fn signal_down_reports_at(&self, now: Instant) -> Vec<(String, String)> {
         let cfg = self.0.cfg.lock().unwrap().clone();
         if !cfg.enabled || self.0.running.lock().unwrap().as_ref().is_none_or(CancellationToken::is_cancelled) {
             return vec![];
@@ -1174,7 +1176,7 @@ impl Link {
                             && now.checked_duration_since(report.received).is_some_and(|age| age <= SIGNAL_REPORT_TTL)
                     })
             })
-        }).map(|peer| peer.name.clone()).collect()
+        }).map(|peer| (peer.node_id.clone(), peer.name.clone())).collect()
     }
 
     pub(crate) fn connected_peer_ids(&self) -> Vec<String> {
