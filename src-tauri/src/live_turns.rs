@@ -1,0 +1,150 @@
+//! What the window was last told about each running turn: who is answering and what each AI is
+//! doing.
+//!
+//! Turn and activity updates are sent to the window once, as they happen. A window that wasn't
+//! listening yet (the app just restarted and resumed a turn before its page loaded) or that was
+//! showing another conversation never hears them again, so every council box looked idle while
+//! the AIs were working. The newest update of each kind is kept here and handed to the window
+//! when it asks (`live_turn` in `lib.rs`).
+
+use crate::engine::{AgentActivity, TurnState};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// A running turn as the window should show it.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct LiveTurn {
+    pub turn: TurnState,
+    /// The newest activity of each AI still answering.
+    pub activities: Vec<AgentActivity>,
+}
+
+#[derive(Default)]
+struct Live {
+    turn: Option<TurnState>,
+    /// Keyed by agent id.
+    activities: HashMap<String, AgentActivity>,
+}
+
+#[derive(Default)]
+pub struct LiveTurns {
+    turns: Mutex<HashMap<String, Live>>,
+}
+
+impl LiveTurns {
+    /// Records a turn update. An idle one forgets the conversation; a running one also drops the
+    /// activity of every AI that has finished its answer.
+    pub fn turn(&self, t: &TurnState) {
+        let mut turns = self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if t.state != "running" {
+            turns.remove(&t.conversation);
+            return;
+        }
+        let live = turns.entry(t.conversation.clone()).or_default();
+        live.activities.retain(|agent, _| t.agents.contains(agent));
+        live.turn = Some(t.clone());
+    }
+
+    /// Records what one AI is doing now.
+    pub fn activity(&self, a: &AgentActivity) {
+        let mut turns = self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        turns.entry(a.conversation.clone()).or_default().activities.insert(a.agent.clone(), a.clone());
+    }
+
+    /// The running turn in `conversation`, if the window was told of one that hasn't ended.
+    pub fn get(&self, conversation: &str) -> Option<LiveTurn> {
+        let turns = self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live = turns.get(conversation)?;
+        let turn = live.turn.clone()?;
+        let mut activities: Vec<AgentActivity> =
+            live.activities.values().filter(|a| turn.agents.contains(&a.agent)).cloned().collect();
+        activities.sort_by(|a, b| a.agent.cmp(&b.agent));
+        Some(LiveTurn { turn, activities })
+    }
+
+    /// Forgets a conversation whose turn is known to be over.
+    pub fn forget(&self, conversation: &str) {
+        self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(conversation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running(conversation: &str, agents: &[&str], round: u32) -> TurnState {
+        TurnState {
+            conversation: conversation.into(),
+            state: "running".into(),
+            agent: agents.first().map(|a| a.to_string()),
+            agents: agents.iter().map(|a| a.to_string()).collect(),
+            round,
+            rounds: 2,
+        }
+    }
+
+    fn doing(conversation: &str, agent: &str, label: &str) -> AgentActivity {
+        AgentActivity {
+            conversation: conversation.into(),
+            agent: agent.into(),
+            kind: "preparing".into(),
+            label: label.into(),
+            detail: String::new(),
+            started_at: 1,
+            updated_at: 2,
+        }
+    }
+
+    #[test]
+    fn a_window_that_missed_the_updates_still_learns_who_is_working() {
+        let live = LiveTurns::default();
+        assert_eq!(live.get("c"), None);
+        live.turn(&running("c", &["gpt", "claude"], 1));
+        live.activity(&doing("c", "gpt", "Starting ChatGPT"));
+        live.activity(&doing("c", "claude", "Queuing Claude"));
+        live.activity(&doing("c", "gpt", "Reading files"));
+        let got = live.get("c").expect("the turn is running");
+        assert_eq!(got.turn.agents, vec!["gpt", "claude"]);
+        assert_eq!(got.turn.round, 1);
+        let labels: Vec<(&str, &str)> = got.activities.iter().map(|a| (a.agent.as_str(), a.label.as_str())).collect();
+        assert_eq!(labels, vec![("claude", "Queuing Claude"), ("gpt", "Reading files")]);
+    }
+
+    #[test]
+    fn an_ai_that_finished_is_no_longer_shown_working() {
+        let live = LiveTurns::default();
+        live.turn(&running("c", &["gpt", "claude"], 1));
+        live.activity(&doing("c", "gpt", "Starting ChatGPT"));
+        live.activity(&doing("c", "claude", "Starting Claude"));
+        live.turn(&running("c", &["claude"], 1));
+        let got = live.get("c").unwrap();
+        assert_eq!(got.turn.agents, vec!["claude"]);
+        assert_eq!(got.activities.len(), 1);
+        assert_eq!(got.activities[0].agent, "claude");
+    }
+
+    #[test]
+    fn a_finished_turn_is_forgotten_and_other_conversations_are_untouched() {
+        let live = LiveTurns::default();
+        live.turn(&running("a", &["gpt"], 1));
+        live.turn(&running("b", &["gemini"], 2));
+        live.activity(&doing("a", "gpt", "Starting ChatGPT"));
+        live.turn(&TurnState::idle("a"));
+        assert_eq!(live.get("a"), None);
+        assert_eq!(live.get("b").unwrap().turn.agents, vec!["gemini"]);
+        live.forget("b");
+        assert_eq!(live.get("b"), None);
+    }
+
+    #[test]
+    fn an_activity_without_a_running_turn_shows_nothing() {
+        let live = LiveTurns::default();
+        // A late update from an AI that was just stopped must not bring the turn back.
+        live.activity(&doing("c", "gpt", "Reading files"));
+        assert_eq!(live.get("c"), None);
+        // It is kept, though, in case the turn update is still on its way.
+        live.turn(&running("c", &["gpt"], 1));
+        assert_eq!(live.get("c").unwrap().activities.len(), 1);
+    }
+}

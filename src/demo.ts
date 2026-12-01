@@ -308,6 +308,7 @@ export const demoApi = {
   send: async () => state.events[0],
   stop: async () => true,
   running: async () => (activeState.thinking ? [ACTIVE_CONV] : []),
+  liveTurn: async (id: string) => (demoTurn && id === demoTurn.conversation ? { turn: demoTurn, activities: [] } : null),
   setup: async () => "Demo",
   setApiKey: async () => undefined,
   addCustomAi: async (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, ""),
