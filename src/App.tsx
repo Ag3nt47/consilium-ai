@@ -3609,11 +3609,15 @@ export default function App() {
         {autoRunAsk && (
           <div className="autorun-overlay" role="dialog" aria-modal="true">
             <div className="autorun-dialog">
-              <h3>Auto-run every command in this chat?</h3>
+              <h3>Turn on Auto-run and auto-approve?</h3>
               <p>
                 Every command box an AI posts in this chat will run right away, without asking. That includes
                 commands that delete or overwrite files, rewrite git history, install or uninstall software,
                 stop programs or need admin rights (your computer still shows its own password prompt).
+              </p>
+              <p>
+                With auto-continue enabled, Consilium also approves ordinary REQUEST prompts for you
+                after the AI turn. This setting applies only to this chat on this computer.
               </p>
               <p>
                 Anything that reaches this chat can propose a command, such as a pasted log or a web page an AI
@@ -3833,20 +3837,24 @@ export default function App() {
               <button
                 type="button"
                 className="btn small autorun-toggle"
+                aria-pressed={true}
                 onClick={stopAutoRun}
-                title="Every command box in this chat runs without asking, and Consilium approves ordinary requests for you. Click to turn auto-run off."
+                title={autoApproves
+                  ? "Auto-run and auto-approve are on for this chat. Click to turn them off."
+                  : "Auto-run is on. Auto-approve is paused because auto-continue is off. Click to turn auto-run off."}
               >
-                Auto-run on · stop
+                {autoApproves ? "Auto-run / auto-approve on · stop" : "Auto-run on · auto-approve paused · stop"}
               </button>
             )}
             {current && !chatAutoRun && chatAutoRunFor === current && (
               <button
                 type="button"
                 className="btn small autorun-off"
+                aria-pressed={false}
                 onClick={() => setAutoRunAsk({})}
                 title="Auto-run is off in this chat. Click to run every command box here without asking and have Consilium approve ordinary requests for you, after a warning."
               >
-                Auto-run off · turn on
+                Auto-run / auto-approve off · turn on
               </button>
             )}
             <button

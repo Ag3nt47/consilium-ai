@@ -1,0 +1,339 @@
+// Full-App demo checks: no real app connection, profile or command execution.
+// node scripts/check-council-controls-ui.mjs [path/to/repository]
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const repo = resolve(process.argv[2] || process.cwd());
+const review = resolve(process.env.CONSILIUM_REVIEW_OUTPUT || join(repo, ".build-tmp/council-controls-ui"));
+await mkdir(review,{recursive:true});
+const output = await mkdtemp(join(review, "browser-evidence-"));
+const profile = await mkdtemp(join(output, "profile-"));
+const { createServer } = await import(pathToFileURL(join(repo, "node_modules/vite/dist/node/index.js")));
+const fixturePath = "/__council050_review__.html";
+const fixture = `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div>
+<script type="module">
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { demoApi } from "/src/demo";
+import App from "/src/App";
+import "/src/styles.css";
+const count = Number(new URLSearchParams(location.search).get("members") || 6);
+const autoContinue = new URLSearchParams(location.search).get("auto_continue") !== "off";
+const ids = ["gpt", "claude", "gemini", "grok", "deepseek", "llama"].slice(0, count);
+const names = ["ChatGPT", "Claude", "Gemini", "Grok", "DeepSeek", "Llama"];
+const windows = [{label:"5-hour limit",remaining_percent:74},{label:"Weekly limit",remaining_percent:88}];
+const sample = (await demoApi.agents())[0];
+const agents = ids.map((id, index) => ({...sample, id, name:names[index], company:"Review fixture", member:true,
+  transport:"local-cli", tool:"Fixture CLI", hint:"", available:true, signed_in:true,
+  usage:index === count - 1 ? null : index === 0 ? {
+    remaining_percent:61, windows, overall:{windows:[...windows,{label:"Monthly",remaining_percent:83}]},
+    model:{label:"Test model",remaining_percent:61,shared:false,windows:[{label:"Model allowance",remaining_percent:61}]}
+  } : {remaining_percent:74, windows}
+}));
+window.fixture = {count, ids, settings:[], commands:[], on:false, failEnable:false, forecastCalls:0};
+demoApi.agents = async () => agents;
+demoApi.usage = async () => Object.fromEntries(agents.map(agent => [agent.id, agent.usage]));
+demoApi.getCouncil = async () => ({members:ids,access:{},default_workspace:"/projects",default_access:"edit",auto_run_commands:false,auto_continue:autoContinue});
+demoApi.load = async () => [];
+demoApi.running = async () => [];
+demoApi.runningCommands = async () => [];
+demoApi.chatAutoRun = async () => window.fixture.on;
+demoApi.setChatAutoRun = async (conversation,on) => {
+  window.fixture.settings.push({conversation,on});
+  if (on && window.fixture.failEnable) throw Error("fixture enable rejected");
+  window.fixture.on = on;
+  return on;
+};
+demoApi.runCommand = async (...args) => {window.fixture.commands.push(args); return "fixture-only";};
+demoApi.resetForecast = async () => {
+  window.fixture.forecastCalls++;
+  return {chance_24h:65,chance_48h:88,confidence:"high",last_reset_at:null,
+    official:"Reset announced during fixture verification",fetched_at:Date.now()};
+};
+demoApi.claudeResetHistory = async () => ({last_reset_at:Date.now()-86400000,mean_gap_days:7,reset_count:3});
+createRoot(document.getElementById("root")).render(React.createElement(App));
+</script></body></html>`;
+await writeFile(join(output, "fixture.html"), fixture);
+
+function connect(url) {
+  return new Promise((resolveConnection, rejectConnection) => {
+    const socket = new WebSocket(url);
+    const pending = new Map();
+    const handlers = new Map();
+    let nextId = 0;
+    socket.onmessage = ({data}) => {
+      const message = JSON.parse(data);
+      if (message.method) {
+        switch (message.method) {
+          case "Runtime.exceptionThrown": handlers.get("Runtime.exceptionThrown")?.(message.params); break;
+          case "Fetch.requestPaused": handlers.get("Fetch.requestPaused")?.(message.params); break;
+        }
+        return;
+      }
+      const request = pending.get(message.id);
+      if (!request) return;
+      pending.delete(message.id);
+      clearTimeout(request.timer);
+      if (message.error) request.reject(Error(message.error.message));
+      else request.resolve(message.result);
+    };
+    socket.onerror = rejectConnection;
+    socket.onopen = () => resolveConnection({
+      on(method, callback) { handlers.set(method, callback); },
+      call(method, params = {}) {
+        return new Promise((resolveCall, rejectCall) => {
+          const id = ++nextId;
+          const timer = setTimeout(() => { pending.delete(id); rejectCall(Error("Browser timeout: " + method)); }, 15000);
+          pending.set(id, {resolve:resolveCall,reject:rejectCall,timer});
+          socket.send(JSON.stringify({id,method,params}));
+        });
+      },
+      close() { socket.close(); for (const request of pending.values()) clearTimeout(request.timer); },
+    });
+  });
+}
+
+const server = await createServer({
+  root:repo,
+  configFile:join(repo,"vite.config.ts"),
+  configLoader:"native",
+  // Avoid writing Vite's dependency cache into the reviewed worktree.
+  cacheDir:join(output,"vite-cache"),
+  optimizeDeps:{include:["react","react-dom/client"]},
+  server:{host:"127.0.0.1",port:0,strictPort:false,watch:{ignored:["**/.build-tmp/**"]}},
+  logLevel:"error",
+  plugins:[{
+    name:"council050-local-fixture",
+    configureServer(vite) {
+      vite.middlewares.use(async (req,res,next) => {
+        if (req.url?.split("?")[0] !== fixturePath) return next();
+        try {
+          // Reuse Vite's real HTML transforms (including its React development preamble).
+          res.statusCode=200;
+          res.setHeader("Content-Type","text/html");
+          res.end(await vite.transformIndexHtml(req.url,fixture));
+        } catch(error) {next(error);}
+      });
+    },
+  }],
+});
+
+let chrome;
+let browser;
+let page;
+let origin;
+const results=[];
+const runtimeErrors=[];
+const externalRequests=[];
+const failures=[];
+const delay=ms=>new Promise(resolveDelay=>setTimeout(resolveDelay,ms));
+async function evaluate(expression) {
+  const result=await page.call("Runtime.evaluate",{expression,returnByValue:true,awaitPromise:true});
+  if(result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+  return result.result.value;
+}
+async function until(expression) {
+  for(let step=0;step<250;step++) {
+    if(await evaluate(`!!(${expression})`)) return;
+    await delay(40);
+  }
+  throw Error("Fixture condition failed: "+expression);
+}
+async function capture(name) {
+  const shot=await page.call("Page.captureScreenshot",{format:"png",captureBeyondViewport:false});
+  await writeFile(join(output,name+".png"),Buffer.from(shot.data,"base64"));
+}
+async function check(name,body) {
+  try {const metrics=await body();results.push({name,passed:true,metrics});console.log("PASS "+name);}
+  catch(error) {failures.push({name,error:error.stack||String(error)});results.push({name,passed:false,error:error.message});console.log("FAIL "+name+": "+error.message);}
+}
+async function click(selector) {
+  await evaluate(`(() => {const element=document.querySelector(${JSON.stringify(selector)});if(!element || !element.checkVisibility() || element.disabled) throw Error("Unclickable "+${JSON.stringify(selector)});element.click();})()`);
+}
+async function navigate(width,height,count,autoContinue=true) {
+  await page.call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
+  await page.call("Page.navigate",{url:`${origin}${fixturePath}?members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}`});
+  await until(`window.fixture?.forecastCalls > 0 && document.querySelectorAll('.agent-list .agent').length === ${count} && document.querySelector('.autorun-off') && document.querySelectorAll('.agent-gpt .usage-row').length === 4`);
+  await evaluate("document.fonts.ready");
+  await delay(180);
+  assert.equal(await evaluate("'__TAURI_INTERNALS__' in window"),false,"fixture must never connect to Tauri");
+}
+
+try {
+  await server.listen();
+  origin=`http://127.0.0.1:${server.httpServer.address().port}`;
+  const executable=process.env.CONSILIUM_TEST_BROWSER || join(process.env.PROGRAMFILES||"C:/Program Files","Google/Chrome/Application/chrome.exe");
+  chrome=spawn(executable,["--headless=new","--disable-gpu","--disable-extensions","--disable-background-networking",
+    "--remote-debugging-port=0",`--user-data-dir=${profile}`,"--no-first-run","--no-default-browser-check","about:blank"],
+    {windowsHide:true,stdio:["ignore","ignore","pipe"]});
+  const endpoint=await new Promise((resolveEndpoint,rejectEndpoint)=>{
+    let output="";
+    const timer=setTimeout(()=>rejectEndpoint(Error("Browser startup timed out")),15000);
+    chrome.once("error",error=>{clearTimeout(timer);rejectEndpoint(error);});
+    chrome.stderr.on("data",chunk=>{
+      output=(output+chunk).slice(-16384);
+      const found=output.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if(found){clearTimeout(timer);resolveEndpoint(found[1]);}
+    });
+  });
+  browser=await connect(endpoint);
+  const {targetId}=await browser.call("Target.createTarget",{url:"about:blank"});
+  const base=endpoint.replace(/^ws:/,"http:").replace(/\/devtools\/browser\/.*/,"");
+  const targets=await (await fetch(base+"/json/list")).json();
+  page=await connect(targets.find(target=>target.id===targetId).webSocketDebuggerUrl);
+  page.on("Runtime.exceptionThrown",event=>runtimeErrors.push(event.exceptionDetails.exception?.description||event.exceptionDetails.text));
+  page.on("Fetch.requestPaused",event=>{
+    const url=event.request.url;
+    const local=url.startsWith(origin+"/")||url.startsWith("data:")||url.startsWith("blob:");
+    if(!local) externalRequests.push(url);
+    void page.call(local?"Fetch.continueRequest":"Fetch.failRequest",local?{requestId:event.requestId}:{requestId:event.requestId,errorReason:"BlockedByClient"}).catch(()=>{});
+  });
+  await page.call("Page.enable");
+  await page.call("Runtime.enable");
+  await page.call("Fetch.enable",{patterns:[{urlPattern:"*",requestStage:"Request"}]});
+
+  for(const [width,height] of [[760,520],[1000,700]]) {
+    for(const count of [4,6]) {
+      await navigate(width,height,count);
+      const label=`${count}members-${width}x${height}`;
+      const naturalFit=await evaluate("document.querySelector('.sidebar').dataset.fit");
+      for(let fit=0;fit<=4;fit++) {
+        await check(`${label}-fit${fit}-all-usage`,async()=>{
+          const metrics=await evaluate(`(() => {
+            const sidebar=document.querySelector('.sidebar');sidebar.dataset.fit='${fit}';
+            const box=element=>{const r=element.getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right,width:r.width,height:r.height};};
+            const cards=[...document.querySelectorAll('.agent-list .agent')].map(card=>({
+              name:card.querySelector('.agent-name').textContent,box:box(card),
+              rows:[...card.querySelectorAll('.usage-row')].map(row=>({label:row.querySelector('.usage-name').textContent,visible:row.checkVisibility(),box:box(row)})),
+              unavailable:[...card.querySelectorAll('.usage-unavailable')].map(element=>({visible:element.checkVisibility(),box:box(element)})),
+              forecasts:[...card.querySelectorAll('.usage-forecast')].map(element=>({visible:element.checkVisibility(),box:box(element)})),
+              meterVisible:card.querySelector('.usage-meter').checkVisibility(),scrollWidth:card.scrollWidth,clientWidth:card.clientWidth,
+            }));
+            return {fit:sidebar.dataset.fit,cards,documentWidth:document.documentElement.scrollWidth,viewport:innerWidth};
+          })()`);
+          assert.equal(metrics.fit,String(fit));
+          assert.equal(metrics.cards.length,count);
+          assert.equal(metrics.documentWidth,width,"document must not overflow horizontally");
+          for(const [index,card] of metrics.cards.entries()) {
+            assert.equal(card.rows.length,index===0?4:2,`${card.name}: complete usage rows`);
+            assert.equal(card.meterVisible,true,`${card.name}: meter not hidden`);
+            for(const row of card.rows) assert.ok(row.visible&&row.box.height>0,`${card.name}: ${row.label} remains visible`);
+            for(const unavailable of card.unavailable) assert.ok(unavailable.visible&&unavailable.box.height>0,`${card.name}: unavailable state visible`);
+            for(const forecast of card.forecasts) assert.ok(forecast.visible&&forecast.box.height>0,`${card.name}: reset forecast/history visible`);
+            assert.ok(card.scrollWidth<=card.clientWidth+1,`${card.name}: card has no horizontal overflow`);
+          }
+          assert.equal(metrics.cards.at(-1).unavailable.length,2,"both missing usage periods are represented");
+          assert.equal(metrics.cards[0].forecasts.length,1,"GPT forecast fixture reached the real card");
+          assert.equal(metrics.cards[1].forecasts.length,1,"Claude reset history fixture reached the real card");
+          return metrics;
+        });
+      }
+      await evaluate(`document.querySelector('.sidebar').dataset.fit=${JSON.stringify(naturalFit)}`);
+      await check(`${label}-natural-scroll-and-footer`,async()=>{
+        const metrics=await evaluate(`(() => {
+          const list=document.querySelector('.agent-list');list.scrollTop=list.scrollHeight;
+          const box=element=>{const r=element.getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right,width:r.width,height:r.height};};
+          const lastCard=[...list.querySelectorAll('.agent')].at(-1);
+          const lastRow=[...lastCard.querySelectorAll('.usage-row')].at(-1);
+          return {fit:document.querySelector('.sidebar').dataset.fit,sidebar:box(document.querySelector('.sidebar')),list:box(list),
+            lastRow:box(lastRow),lastRowVisible:lastRow.checkVisibility(),overflowY:getComputedStyle(list).overflowY,
+            scrollTop:list.scrollTop,scrollHeight:list.scrollHeight,clientHeight:list.clientHeight,
+            footer:box(document.querySelector('.sidebar-foot')),offButton:box(document.querySelector('.autorun-off')),
+            documentWidth:document.documentElement.scrollWidth,viewportWidth:innerWidth,viewportHeight:innerHeight};
+        })()`);
+        await writeFile(join(output,label+"-natural-metrics.json"),JSON.stringify(metrics,null,2)+"\n");
+        assert.equal(metrics.overflowY,"auto","council gets its own scrollbar");
+        assert.ok(metrics.scrollHeight>metrics.clientHeight+1,"fixture exceeds available council height");
+        assert.ok(metrics.scrollTop>0,"council can actually scroll");
+        assert.ok(metrics.lastRowVisible&&metrics.lastRow.top>=metrics.list.top-1&&metrics.lastRow.bottom<=metrics.list.bottom+1,"last unavailable usage row can be scrolled fully into view");
+        assert.ok(metrics.footer.top>=metrics.sidebar.top&&metrics.footer.bottom<=metrics.sidebar.bottom+1,"PC pressure, Add, and Settings stay inside sidebar");
+        assert.ok(metrics.offButton.top>=0&&metrics.offButton.bottom<=metrics.viewportHeight&&metrics.offButton.left>=0&&metrics.offButton.right<=metrics.viewportWidth,"Auto-run off control stays on screen");
+        assert.equal(metrics.documentWidth,width);
+        await capture(label+"-scroll-bottom");
+        return metrics;
+      });
+    }
+  }
+
+  // Start from a fresh empty conversation: no message, command box, or draft is required.
+  await navigate(1000,700,4);
+  await check("autorun-off-is-available-with-empty-conversation",async()=>{
+    const metrics=await evaluate(`({offVisible:document.querySelector('.autorun-off').checkVisibility(),pressed:document.querySelector('.autorun-off').getAttribute('aria-pressed'),messages:document.querySelectorAll('.messages .msg').length,draft:document.querySelector('.composer-row textarea').value,sendDisabled:document.querySelector('.composer-row .primary').disabled,waitingBoxes:document.querySelectorAll('.autorun-chat').length,settings:window.fixture.settings,commands:window.fixture.commands})`);
+    assert.equal(metrics.offVisible,true);assert.equal(metrics.messages,0);assert.equal(metrics.draft,"");
+    assert.equal(metrics.sendDisabled,true);assert.equal(metrics.waitingBoxes,0);
+    assert.equal(metrics.pressed,"false");
+    assert.deepEqual(metrics.settings,[]);assert.deepEqual(metrics.commands,[]);
+    return metrics;
+  });
+  await check("autorun-cancel-does-not-enable-or-run",async()=>{
+    await click(".autorun-off");
+    await until("document.querySelector('.autorun-overlay[role=dialog]')");
+    const dialog=await evaluate("document.querySelector('.autorun-dialog').textContent");
+    assert.ok(dialog.includes("without asking")&&dialog.includes("delete or overwrite files"),"existing warning remains present");
+    assert.ok(dialog.includes("ordinary REQUEST")&&dialog.includes("auto-continue enabled"),"ordinary-request approval and its prerequisite are explained");
+    assert.equal(await evaluate("document.querySelector('.autorun-dialog .approve').textContent.trim()"),"Turn on auto-run");
+    await capture("autorun-warning-empty-conversation");
+    await click(".autorun-dialog .deny");
+    await until("!document.querySelector('.autorun-overlay')");
+    const metrics=await evaluate("({settings:window.fixture.settings,commands:window.fixture.commands,offVisible:document.querySelector('.autorun-off').checkVisibility()})");
+    assert.deepEqual(metrics.settings,[]);assert.deepEqual(metrics.commands,[]);assert.equal(metrics.offVisible,true);
+    return metrics;
+  });
+  await check("autorun-no-box-confirm-enables-without-running-command",async()=>{
+    await click(".autorun-off");await until("document.querySelector('.autorun-overlay')");
+    await click(".autorun-dialog .approve");await until("document.querySelector('.autorun-toggle')");
+    const metrics=await evaluate("({settings:window.fixture.settings,commands:window.fixture.commands,on:window.fixture.on,dialog:!!document.querySelector('.autorun-overlay'),off:!!document.querySelector('.autorun-off')})");
+    assert.equal(metrics.settings.length,1);assert.equal(metrics.settings[0].on,true);assert.ok(metrics.settings[0].conversation);
+    assert.deepEqual(metrics.commands,[]);assert.equal(metrics.on,true);assert.equal(metrics.dialog,false);assert.equal(metrics.off,false);
+    assert.equal(await evaluate("document.querySelector('.autorun-toggle').getAttribute('aria-pressed')"),"true");
+    assert.ok((await evaluate("document.querySelector('.autorun-toggle').textContent")).includes("auto-approve on"));
+    await capture("autorun-on-empty-conversation");return metrics;
+  });
+  await check("autorun-stop-restores-off-without-running-command",async()=>{
+    await click(".autorun-toggle");await until("document.querySelector('.autorun-off')");
+    const metrics=await evaluate("({settings:window.fixture.settings,commands:window.fixture.commands,on:window.fixture.on,dialog:!!document.querySelector('.autorun-overlay')})");
+    assert.deepEqual(metrics.settings.map(entry=>entry.on),[true,false]);assert.deepEqual(metrics.commands,[]);
+    assert.equal(metrics.on,false);assert.equal(metrics.dialog,false);return metrics;
+  });
+  await check("autorun-failed-enable-keeps-off-and-shows-error",async()=>{
+    await evaluate("window.fixture.failEnable=true");
+    await click(".autorun-off");await until("document.querySelector('.autorun-overlay')");
+    await click(".autorun-dialog .approve");
+    await until("document.body.textContent.includes('fixture enable rejected') && document.querySelector('.autorun-off')");
+    const metrics=await evaluate("({settings:window.fixture.settings,commands:window.fixture.commands,on:window.fixture.on,onButton:!!document.querySelector('.autorun-toggle'),dialog:!!document.querySelector('.autorun-overlay'),error:document.querySelector('.composer')?.textContent.includes('fixture enable rejected')})");
+    assert.deepEqual(metrics.settings.map(entry=>entry.on),[true,false,true]);assert.deepEqual(metrics.commands,[]);
+    assert.equal(metrics.on,false);assert.equal(metrics.onButton,false);assert.equal(metrics.dialog,false);assert.equal(metrics.error,true);
+    await capture("autorun-enable-failure");return metrics;
+  });
+  await navigate(1000,700,4,false);
+  await check("autorun-auto-approve-paused-when-auto-continue-off",async()=>{
+    await click(".autorun-off");await until("document.querySelector('.autorun-overlay')");
+    await click(".autorun-dialog .approve");await until("document.querySelector('.autorun-toggle')");
+    const metrics=await evaluate("({text:document.querySelector('.autorun-toggle').textContent.trim(),title:document.querySelector('.autorun-toggle').title,pressed:document.querySelector('.autorun-toggle').getAttribute('aria-pressed'),on:window.fixture.on,commands:window.fixture.commands})");
+    assert.ok(metrics.text.includes("auto-approve paused"));assert.ok(metrics.title.includes("auto-continue is off"));
+    assert.equal(metrics.pressed,"true");assert.equal(metrics.on,true);assert.deepEqual(metrics.commands,[]);
+    await capture("autorun-auto-approve-paused");return metrics;
+  });
+  assert.deepEqual(runtimeErrors,[],"no browser runtime exceptions");
+  assert.deepEqual(externalRequests,[],"demo stays local; no external page requests");
+} catch(error) {
+  failures.push({name:"harness",error:error.stack||String(error)});
+  console.error(error);
+} finally {
+  page?.close();
+  if(browser){await browser.call("Browser.close").catch(()=>{});browser.close();}
+  if(chrome&&chrome.exitCode===null){
+    await Promise.race([new Promise(resolveExit=>chrome.once("exit",resolveExit)),delay(3000)]);
+    if(chrome.exitCode===null)chrome.kill();
+  }
+  await server.close();
+  assert.equal(dirname(profile),output);assert.ok(basename(profile).startsWith("profile-"));
+  await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:300});
+  const passed=failures.length===0&&runtimeErrors.length===0&&externalRequests.length===0;
+  await writeFile(join(output,"results.json"),JSON.stringify({passed,repo,results,failures,runtimeErrors,externalRequests},null,2)+"\n");
+  console.log(`${passed?"PASSED":"FAILED"}: ${results.filter(result=>result.passed).length}/${results.length} full-App checks. Evidence: ${output}`);
+  if(!passed)process.exitCode=1;
+}

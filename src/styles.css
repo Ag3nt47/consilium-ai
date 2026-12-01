@@ -2247,8 +2247,6 @@ button.attachment {
 @media (max-height: 600px) {
   .brand-tagline,
   .agent-kind,
-  .usage-meter,
-  .usage-unavailable,
   .pc-pressure-sub {
     display: none;
   }

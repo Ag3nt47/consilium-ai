@@ -45,7 +45,10 @@ function connect(url) {
     socket.onmessage = ({ data }) => {
       const message = JSON.parse(data);
       if (message.method) {
-        handlers.get(message.method)?.(message.params);
+        switch (message.method) {
+          case "Runtime.exceptionThrown": handlers.get("Runtime.exceptionThrown")?.(message.params); break;
+          case "Fetch.requestPaused": handlers.get("Fetch.requestPaused")?.(message.params); break;
+        }
         return;
       }
       const request = pending.get(message.id);
@@ -175,8 +178,7 @@ try {
         assert.ok(metrics.cardScrollWidth <= metrics.cardClientWidth + 1, `${label}: council card has no horizontal overflow`);
         assert.ok(metrics.card.right <= metrics.sidebar.right + 1, `${label}: card stays inside sidebar`);
         assert.ok(!metrics.cardText.includes('alert_event_id') && !metrics.cardText.includes('dated_commitment') && !metrics.cardText.includes('{'), `${label}: raw payload metadata is absent`);
-        // Existing <=600px-height layout hides every AI's usage details, including forecasts.
-        assert.equal(metrics.visible, height > 600, `${label}: forecast follows the established compact layout`);
+        assert.equal(metrics.visible, true, `${label}: forecast remains expanded at every window height`);
         if (scenario === "normal") {
           assert.equal(metrics.official, serializedSignal, `${label}: exact serialized regression signal`);
           assert.equal(metrics.summary, `Reset announced: ${signal.summary}`);
