@@ -22,15 +22,22 @@ export function createMediaPlaybackHub({
     const owner = { snapshot: flat("waiting"), closed: false };
     current = owner;
     notify(owner);
-    let context, source, analyser, frequency, waveform, timer, poll, deadline, finishStartup, disconnected = false;
-    let playing = false, healthy = false, lastClock = 0, lastProgress = now();
+    let stream, context, source, analyser, gain, frequency, waveform, timer, poll, deadline, disconnected = false;
+    let playing = false, healthy = false, starting = false, failed = false, settled = false, resolveReady;
+    let lastClock = 0, lastProgress = now();
+    const ready = new Promise(resolve => { resolveReady = resolve; });
     const events = [];
     const on = (name, handler) => { audio.addEventListener(name, handler); events.push([name, handler]); };
     function publish(snapshot) { owner.snapshot = snapshot; notify(owner); }
+    function finishStartup(ok) {
+      if (settled) return;
+      settled = true; cancelLater(deadline); cancelLater(poll); resolveReady(ok);
+    }
     function disconnect() {
       if (disconnected) return;
       disconnected = true;
-      for (const node of [source, analyser]) { try { node?.disconnect(); } catch {} }
+      for (const node of [source, analyser, gain]) { try { node?.disconnect(); } catch {} }
+      for (const track of stream?.getTracks() ?? []) track.stop();
       if (context) {
         context.removeEventListener?.("statechange", sample);
         try { void context.close().catch(() => {}); } catch {}
@@ -38,7 +45,10 @@ export function createMediaPlaybackHub({
     }
     function sample() {
       if (owner.closed) return;
-      if (!healthy || context.state !== "running") { publish(flat("unavailable")); return; }
+      if (!healthy) { publish(flat(failed ? "unavailable" : "waiting")); return; }
+      if (context.state !== "running" || !stream.getAudioTracks().some(track => track.readyState === "live")) {
+        publish(flat("unavailable")); return;
+      }
       if (!playing || audio.paused || audio.ended || audio.muted || audio.volume === 0) {
         publish(flat("running")); return;
       }
@@ -47,6 +57,8 @@ export function createMediaPlaybackHub({
       try {
         analyser.getFloatFrequencyData(frequency);
         analyser.getFloatTimeDomainData(waveform);
+        // captureStream is independent of the element's volume/mute controls.
+        const attenuation = 20 * Math.log10(audio.volume);
         const bands = Array.from({ length: PLAYBACK_BAND_COUNT }, (_, band) => {
           const low = 64 * 250 ** (band / PLAYBACK_BAND_COUNT);
           const high = 64 * 250 ** ((band + 1) / PLAYBACK_BAND_COUNT);
@@ -54,81 +66,97 @@ export function createMediaPlaybackHub({
           const end = Math.min(frequency.length, Math.ceil(high * analyser.fftSize / context.sampleRate));
           let db = -Infinity;
           for (let i = first; i < end; i++) if (Number.isFinite(frequency[i])) db = Math.max(db, frequency[i]);
-          return Math.max(0, Math.min(1, (db + 72) / 72));
+          return Math.max(0, Math.min(1, (db + attenuation + 72) / 72));
         });
         let peak = 0;
         for (const value of waveform) if (Number.isFinite(value)) peak = Math.max(peak, Math.abs(value));
-        publish({ state: "running", bands, peak: Math.min(1, peak) });
+        publish({ state: "running", bands, peak: Math.min(1, peak * audio.volume) });
       } catch { publish(flat("unavailable")); }
     }
     function quiet() {
       playing = false;
       if (timer !== undefined) cancelRepeat(timer);
       timer = undefined;
-      if (!owner.closed) publish(flat(healthy ? "running" : "unavailable"));
+      if (!owner.closed) publish(flat(healthy ? "running" : failed ? "unavailable" : "waiting"));
     }
     function close() {
       if (owner.closed) return;
       owner.closed = true;
-      finishStartup?.(false);
+      finishStartup(false);
       if (timer !== undefined) cancelRepeat(timer);
       for (const [name, handler] of events) audio.removeEventListener(name, handler);
+      stream?.removeEventListener("removetrack", sample);
       disconnect();
       if (current === owner) { current = null; notify(null); }
     }
     on("playing", () => {
       playing = true;
+      armDeadline();
+      capture();
       lastClock = context?.currentTime ?? 0; lastProgress = now();
-      if (timer === undefined) timer = repeat(sample, 50);
+      if (!failed && timer === undefined) timer = repeat(sample, 50);
       sample();
     });
     on("pause", quiet);
+    on("loadedmetadata", capture);
     on("volumechange", sample);
     on("ended", close);
     on("error", close);
-    const ready = (async () => {
+    function fail() {
+      if (owner.closed || failed) return;
+      if (timer !== undefined) cancelRepeat(timer);
+      timer = undefined;
+      failed = true; finishStartup(false); disconnect(); publish(flat("unavailable"));
+    }
+    function armDeadline() {
+      if (deadline === undefined && !settled) deadline = later(fail, 1500);
+    }
+    function capture() {
+      if (owner.closed || failed) return;
       try {
+        if (!stream) {
+          if (typeof audio.captureStream !== "function") { fail(); return; }
+          stream = audio.captureStream();
+          stream.addEventListener("addtrack", ({ track }) => {
+            // A queued captured track must never outlive cancellation or failed setup.
+            if (owner.closed || failed) track.stop();
+            else capture();
+          });
+          stream.addEventListener("removetrack", sample);
+        }
+        if (starting || !stream.getAudioTracks().some(track => track.readyState === "live")) return;
+        starting = true;
+        armDeadline();
         context = createContext();
         analyser = context.createAnalyser();
         analyser.fftSize = 4096;
         analyser.smoothingTimeConstant = 0;
         frequency = new Float32Array(analyser.frequencyBinCount);
         waveform = new Float32Array(analyser.fftSize);
-        const advancing = await new Promise((resolve) => {
-          let settled = false;
-          finishStartup = (ok) => {
-            if (settled) return;
-            settled = true; cancelLater(deadline); cancelLater(poll); resolve(ok);
-          };
-          deadline = later(() => finishStartup(false), 1500);
-          Promise.resolve(context.resume()).then(() => {
-            if (settled || owner.closed) return;
+        gain = context.createGain();
+        gain.gain.value = 0;
+        Promise.resolve(context.resume()).then(() => {
+            if (settled || owner.closed || failed) return;
             const before = context.currentTime;
             const check = () => {
-              if (settled || owner.closed) return;
-              if (context.state === "running" && context.currentTime - before >= 0.02) finishStartup(true);
-              else poll = later(check, 25);
+              if (settled || owner.closed || failed) return;
+              if (context.state !== "running" || context.currentTime - before < 0.02) { poll = later(check, 25); return; }
+              try {
+                // Only the captured copy enters Web Audio. The original element keeps
+                // its normal audible output even if this context later suspends.
+                source = context.createMediaStreamSource(stream);
+                source.connect(analyser); analyser.connect(gain); gain.connect(context.destination);
+                healthy = true;
+                context.addEventListener?.("statechange", sample);
+                finishStartup(true); sample();
+              } catch { fail(); }
             };
             check();
-          }, () => finishStartup(false));
-        });
-        if (!advancing || owner.closed) throw new Error("Playback analysis clock unavailable");
-        // Committing a MediaElementSource reroutes this element. Keep the full output
-        // graph connected for its playback lifetime, independently of UI subscriptions.
-        source = context.createMediaElementSource(audio);
-        source.connect(analyser);
-        analyser.connect(context.destination);
-        healthy = true;
-        context.addEventListener?.("statechange", sample);
-        publish(flat("running"));
-        return true;
-      } catch {
-        finishStartup?.(false);
-        disconnect();
-        if (!owner.closed) publish(flat("unavailable"));
-        return false;
-      }
-    })();
+        }, fail);
+      } catch { fail(); }
+    }
+    if (typeof audio.captureStream !== "function") fail();
+    else if (audio.readyState >= 1) capture();
     return Object.freeze({ ready, close });
   }
   return Object.freeze({

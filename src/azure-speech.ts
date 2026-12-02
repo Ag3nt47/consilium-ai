@@ -55,7 +55,6 @@ export class AzurePlayback {
   private paused = false;
   private begun = false;
   private failed = false;
-  private prepared = false;
   private meter: ReturnType<typeof mediaPlayback.observe> | null = null;
 
   constructor(private readonly complete: (retryLocally: boolean) => void) {}
@@ -69,24 +68,12 @@ export class AzurePlayback {
       const bytes = await invoke<ArrayBuffer>("synthesize_azure_speech", { voice, text });
       if (this.stopped) return;
       this.url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "audio/mpeg" }));
-      const makeAudio = () => {
-        const audio = new Audio(this.url!);
-        audio.onplaying = () => { if (!this.stopped && this.audio === audio) this.begun = true; };
-        audio.onended = () => { if (!this.stopped && this.audio === audio) this.complete(false); };
-        audio.onerror = () => { if (!this.stopped && this.audio === audio) this.handleError(); };
-        return audio;
-      };
-      this.audio = makeAudio();
-      const meter = this.meter = mediaPlayback.observe(this.audio);
-      const measured = await meter.ready;
-      if (this.stopped || this.meter !== meter) return;
-      if (!measured) {
-        // A MediaElementSource cannot be detached back into plain HTML playback.
-        // Discard the never-played element on analysis failure, preserving the Blob.
-        this.clearAudio();
-        this.audio = makeAudio();
-      }
-      this.prepared = true;
+      const audio = this.audio = new Audio(this.url);
+      audio.onplaying = () => { if (!this.stopped && this.audio === audio) this.begun = true; };
+      audio.onended = () => { if (!this.stopped && this.audio === audio) this.complete(false); };
+      audio.onerror = () => { if (!this.stopped && this.audio === audio) this.handleError(); };
+      // Analysis observes a captured copy and must never delay or reroute playback.
+      try { this.meter = mediaPlayback.observe(audio); } catch {}
       if (!this.paused) this.play();
     } catch {
       this.handleError();
@@ -94,7 +81,6 @@ export class AzurePlayback {
   }
 
   private play() {
-    if (!this.prepared) return;
     void this.audio?.play().catch(() => {
       if (!this.paused) this.handleError();
     });
