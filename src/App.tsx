@@ -44,7 +44,7 @@ import {
 } from "./api";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { VoiceSettings } from "./voicesettings";
-import { AgentVoiceMeter, VoiceVisualizer } from "./visualizer";
+import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
@@ -2614,6 +2614,7 @@ export default function App() {
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
+  const playbackSpectrum = usePlaybackSpectrum(voice, current);
   const dictation = useLocalDictation(voice && canListen);
   voiceRef.current = voice;
   agentsRef.current = agents;
@@ -4173,7 +4174,7 @@ export default function App() {
           )}
           {voice && (
             <div className={`voice-bar ${speaking ? "voice-speaking" : "voice-listening"}`}>
-              {(!speaking || interrupting) && <VoiceVisualizer speaker="user" active={voice} />}
+              {(!speaking || interrupting) && <VoiceVisualizer active={voice} />}
               {speaking && interrupting ? (
                 <span className="voice-heard">
                   {heard || "Paused. Listening…"} <em>(reading carries on in 5 seconds if you say nothing)</em>
@@ -4221,6 +4222,7 @@ export default function App() {
                       mode={mode}
                       status={status}
                       detail={activity?.detail}
+                      playback={playbackSpectrum}
                     />
                   );
                 })}
