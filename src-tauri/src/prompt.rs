@@ -792,9 +792,11 @@ never invent a percentage or post repeated progress messages to the conversation
     }
     s.push_str(
         "\n\nWhen the only useful action is waiting for GitHub checks on a commit, reply with exactly \
-`WAIT: ci <commit SHA>`. Consilium hides that reply and does not call you again in this conversation until \
-those checks finish, the human writes, or someone explicitly @mentions you. Only `ci` waits are supported; \
-never use `WAIT:` for a release, PR, timer, reset, or any other event.",
+`WAIT: ci <commit SHA>`, using the SHA currently shown under GitHub checks for the default branch. Consilium \
+hides that reply and does not call you again in this conversation until those checks finish, the human writes, \
+someone explicitly @mentions you, or the 90-minute safety deadline expires. PR, superseded, and no-check commits \
+are rejected because the watcher cannot report them. Only `ci` waits are supported; never use `WAIT:` for a \
+release, PR, timer, reset, or any other event.",
     );
     if rounds > 1 {
         s.push_str(&format!(
@@ -1730,7 +1732,8 @@ mod tests {
         assert!(s.contains("You are ChatGPT"));
         assert!(s.contains("Claude (@claude), Gemini (@gemini)"));
         assert!(s.contains("round 2 of 3"));
-        assert!(s.contains("WAIT: ci <commit SHA>") && s.contains("Only `ci` waits are supported"));
+        assert!(s.contains("WAIT: ci <commit SHA>") && s.contains("90-minute safety deadline"));
+        assert!(s.contains("PR, superseded, and no-check commits") && s.contains("Only `ci` waits are supported"));
         assert!(s.contains("no tools of your own") && s.contains("command box"));
         assert!(!system("gpt", 1, 1, &ctx).contains("round"));
         let m = members(&["gpt", "claude"]);

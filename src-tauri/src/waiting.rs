@@ -11,11 +11,18 @@ use std::path::Path;
 
 const FILE: &str = "waiting.json";
 const LOCK: &str = "waiting.lock";
+pub const MAX_AGE_MS: u64 = 90 * 60 * 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct CiWait {
+    commit: String,
+    created_at: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "reference", rename_all = "lowercase")]
 enum WaitEvent {
-    Ci(String),
+    Ci(CiWait),
 }
 
 type Agents = BTreeMap<String, WaitEvent>;
@@ -53,8 +60,12 @@ fn same_commit(waiting: &str, finished: &str) -> bool {
 }
 
 pub fn set_ci(dir: &Path, conversation: &str, agent: &str, commit: &str) -> Result<(), String> {
+    set_ci_at(dir, conversation, agent, commit, crate::store::now_ms())
+}
+
+fn set_ci_at(dir: &Path, conversation: &str, agent: &str, commit: &str, created_at: u64) -> Result<(), String> {
     locked(dir, |state| {
-        let event = WaitEvent::Ci(commit.to_ascii_lowercase());
+        let event = WaitEvent::Ci(CiWait { commit: commit.to_ascii_lowercase(), created_at });
         let old = state.entry(conversation.to_string()).or_default().insert(agent.to_string(), event.clone());
         Ok(((), old.as_ref() != Some(&event)))
     })
@@ -62,8 +73,11 @@ pub fn set_ci(dir: &Path, conversation: &str, agent: &str, commit: &str) -> Resu
 
 /// Fail open: an unreadable wait file must never strand an AI permanently.
 pub fn is_waiting(dir: &Path, conversation: &str, agent: &str) -> bool {
-    locked(dir, |state| Ok((state.get(conversation).is_some_and(|agents| agents.contains_key(agent)), false)))
-        .unwrap_or(false)
+    let now = crate::store::now_ms();
+    load(dir)
+        .get(conversation)
+        .and_then(|agents| agents.get(agent))
+        .is_some_and(|event| !expired(event, now))
 }
 
 pub fn clear_conversation(dir: &Path, conversation: &str) -> Result<(), String> {
@@ -87,28 +101,26 @@ pub fn clear_agents(dir: &Path, conversation: &str, agents: &[String]) -> Result
 }
 
 pub fn ci_waiters(dir: &Path, conversation: &str, commit: &str) -> Vec<String> {
-    locked(dir, |state| {
-        let agents = state
-            .get(conversation)
-            .into_iter()
-            .flat_map(|agents| agents.iter())
-            .filter_map(|(agent, event)| match event {
-                WaitEvent::Ci(reference) if same_commit(reference, commit) => Some(agent.clone()),
-                _ => None,
-            })
-            .collect();
-        Ok((agents, false))
-    })
-    .unwrap_or_default()
+    let now = crate::store::now_ms();
+    load(dir)
+        .get(conversation)
+        .into_iter()
+        .flat_map(|agents| agents.iter())
+        .filter_map(|(agent, event)| match event {
+            WaitEvent::Ci(wait) if !expired(event, now) && same_commit(&wait.commit, commit) => Some(agent.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 pub fn take_ci(dir: &Path, conversation: &str, commit: &str) -> Result<Vec<String>, String> {
     locked(dir, |state| {
+        let now = crate::store::now_ms();
         let Some(waiting) = state.get_mut(conversation) else { return Ok((vec![], false)) };
         let agents: Vec<String> = waiting
             .iter()
             .filter_map(|(agent, event)| match event {
-                WaitEvent::Ci(reference) if same_commit(reference, commit) => Some(agent.clone()),
+                WaitEvent::Ci(wait) if !expired(event, now) && same_commit(&wait.commit, commit) => Some(agent.clone()),
                 _ => None,
             })
             .collect();
@@ -120,6 +132,35 @@ pub fn take_ci(dir: &Path, conversation: &str, commit: &str) -> Result<Vec<Strin
         }
         let changed = !agents.is_empty();
         Ok((agents, changed))
+    })
+}
+
+fn expired(event: &WaitEvent, now: u64) -> bool {
+    match event {
+        WaitEvent::Ci(wait) => now.saturating_sub(wait.created_at) >= MAX_AGE_MS,
+    }
+}
+
+/// Removes waits whose producer never arrived, grouped by conversation for one wake note each.
+pub fn take_expired(dir: &Path, now: u64) -> Result<Vec<(String, Vec<String>)>, String> {
+    locked(dir, |state| {
+        let mut expired_by_conversation = Vec::new();
+        state.retain(|conversation, agents| {
+            let expired_agents: Vec<String> = agents
+                .iter()
+                .filter(|(_, event)| expired(event, now))
+                .map(|(agent, _)| agent.clone())
+                .collect();
+            for agent in &expired_agents {
+                agents.remove(agent);
+            }
+            if !expired_agents.is_empty() {
+                expired_by_conversation.push((conversation.clone(), expired_agents));
+            }
+            !agents.is_empty()
+        });
+        let changed = !expired_by_conversation.is_empty();
+        Ok((expired_by_conversation, changed))
     })
 }
 
@@ -168,6 +209,21 @@ mod tests {
         clear_agents(&dir, "chat", &["claude".into()]).unwrap();
         assert!(is_waiting(&dir, "chat", "gpt"));
         assert!(!is_waiting(&dir, "chat", "claude"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unreported_wait_expires_and_is_taken_for_a_wake() {
+        let dir = dir();
+        let now = crate::store::now_ms();
+        set_ci_at(&dir, "chat", "gpt", "abcdef1", now - MAX_AGE_MS).unwrap();
+        set_ci_at(&dir, "chat", "claude", "7654321", now - MAX_AGE_MS + 60_000).unwrap();
+
+        assert!(!is_waiting(&dir, "chat", "gpt"));
+        assert!(ci_waiters(&dir, "chat", "abcdef1").is_empty());
+        assert_eq!(take_expired(&dir, now).unwrap(), vec![("chat".into(), vec!["gpt".into()])]);
+        assert!(is_waiting(&dir, "chat", "claude"));
+        assert!(take_expired(&dir, now).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

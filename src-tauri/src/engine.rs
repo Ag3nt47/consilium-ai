@@ -918,6 +918,47 @@ don't repeat changes that are already made.",
         Ok(Some(event))
     }
 
+    /// Wakes agents whose durable CI wait reached its safety deadline without a terminal event.
+    /// The timeout note is addressed only to those agents, so unrelated council members do not
+    /// spend a turn on an event they did not ask to follow.
+    pub fn note_wait_expired(
+        self: &Arc<Self>,
+        conversation: &str,
+        waiters: Vec<String>,
+    ) -> Result<Option<Event>, String> {
+        if waiters.is_empty() {
+            return Ok(None);
+        }
+        let members = self.config.get().members;
+        let targets: Vec<String> = waiters
+            .into_iter()
+            .filter(|waiter| {
+                members.contains(waiter)
+                    && crate::agents::by_id(waiter).is_some()
+                    && !crate::switched::is_off(self.store.dir(), conversation, waiter)
+            })
+            .collect();
+        let text = "The saved CI wait expired after 90 minutes without a terminal result from the tracked commit. Recheck the current GitHub checks and continue the task if it is still relevant.";
+        let event = self.store.append(conversation, council::CONSILIUM, "system", targets.clone(), text)?;
+        self.ui.event(&event);
+
+        let mut running = self.running.lock().unwrap();
+        if let Some(active) = running.get(conversation) {
+            let council = active.council.clone();
+            drop(running);
+            if !targets.is_empty() {
+                council.mentioned(&event, &targets, self.spawn.as_ref());
+            }
+            return Ok(Some(event));
+        }
+        if targets.is_empty() {
+            return Ok(Some(event));
+        }
+        let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(Some(event)) };
+        self.begin(&mut running, Pending::new(conversation, targets, 1), Arc::new(lock), event.seq);
+        Ok(Some(event))
+    }
+
     /// A note from Consilium that also asks the council to act on it: posted like `note`, then,
     /// if nobody is answering in this conversation right now, it starts one round for every
     /// member. Used by non-CI callers that need a fresh council round.
@@ -1102,6 +1143,15 @@ impl RealHost {
             agent_slot_limit: engine.agent_slot_limit,
         }
     }
+
+    fn workspace(&self) -> Option<String> {
+        self.store
+            .meta(&self.conversation)
+            .ok()
+            .and_then(|m| m.workspace)
+            .or_else(|| self.config.get().default_workspace)
+            .filter(|workspace| std::path::Path::new(workspace).is_dir())
+    }
 }
 
 /// Reads the project folder's git summary for linked computers, off the async executor and
@@ -1119,13 +1169,7 @@ impl council::Host for RealHost {
         let conv = self.conversation.as_str();
         // Read the folder fresh each time, so a change in the UI applies from the next answer.
         // A conversation without its own folder uses the council's default one, if set.
-        let workspace = self
-            .store
-            .meta(conv)
-            .ok()
-            .and_then(|m| m.workspace)
-            .or_else(|| self.config.get().default_workspace)
-            .filter(|w| std::path::Path::new(w).is_dir());
+        let workspace = self.workspace();
         let access = agents::effective_access(
             agent.id,
             if workspace.is_some() { self.config.access(agent.id) } else { Access::Chat },
@@ -1363,6 +1407,19 @@ checking what it would remove (list the folder first), so everything else still 
 
     fn installed(&self, agent: &'static Agent) -> bool {
         agents::installed(agent)
+    }
+
+    fn validate_ci_wait(&self, commit: &str) -> Result<(), String> {
+        let tracked = self
+            .workspace()
+            .is_some_and(|workspace| crate::ci::tracks_commit(std::path::Path::new(&workspace), commit));
+        if tracked {
+            Ok(())
+        } else {
+            Err(format!(
+                "CI wait rejected: {commit} is not the default-branch commit Consilium is tracking. Use only the SHA shown under GitHub checks; PR, superseded, and no-check commits cannot wake a saved wait."
+            ))
+        }
     }
 
     fn remember(&self, agent: &'static Agent, reply: &str) -> Option<String> {
@@ -1622,6 +1679,21 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(app.store.load(&conv).unwrap().len(), before, "an old unrelated result adds no recovered note");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_expired_ci_wait_wakes_only_the_timed_out_agent() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("expired ci waiter").unwrap().id;
+        app.note_wait_expired(&conv, vec!["gpt".into()]).unwrap();
+        until_idle(&[&app, &term], &conv).await;
+
+        let events = app.store.load(&conv).unwrap();
+        let note = events.iter().find(|e| e.sender == council::CONSILIUM && e.text.contains("expired after 90 minutes")).unwrap();
+        assert_eq!(note.to, vec!["gpt"]);
+        assert!(events.iter().any(|e| e.sender == "gpt" && e.kind == "message"));
+        assert!(!events.iter().any(|e| e.sender == "claude" && e.kind == "message"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

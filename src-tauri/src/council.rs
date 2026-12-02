@@ -44,6 +44,10 @@ pub trait Host: Send + Sync + 'static {
     fn thinking(&self, agents: Vec<String>, round: u32);
     /// Whether this AI is installed, so it can stand in for one that can't answer.
     fn installed(&self, agent: &'static Agent) -> bool;
+    /// Whether a CI wait can be completed by the watcher this process is actually running.
+    fn validate_ci_wait(&self, _commit: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Saves an answer's REMEMBER: lines to council memory; returns the note to show, if any.
     fn remember(&self, agent: &'static Agent, reply: &str) -> Option<String>;
     /// Applies an answer's TASK: lines to the conversation's task board; returns the note to show.
@@ -652,12 +656,26 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (bool
             Ok(reply) if matches!(prompt::wait_reply(&reply.text), Some(prompt::WaitReply::Ci(_))) => {
                 s.bench.clear(&id);
                 answered_again(&s.turn.conversation, &id);
+                let Some(prompt::WaitReply::Ci(commit)) = prompt::wait_reply(&reply.text) else { unreachable!() };
+                if let Err(why) = s.host.validate_ci_wait(&commit) {
+                    if let Ok(e) = s.store.append_with_usage(&s.turn.conversation, &id, "error", vec![], &why, reply.usage) {
+                        s.host.event(&e);
+                        let mut st = s.state.lock().unwrap();
+                        if st.generation == asked_in {
+                            *st.answered.entry(id.clone()).or_default() += 1;
+                        }
+                        finish_thinking(&s, &mut st, &id);
+                        st.latest.insert(id.clone(), e.seq);
+                    } else {
+                        finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
+                    }
+                    break;
+                }
                 // The WAIT text stays out of the chat and future prompts, but its provider usage
                 // remains part of the conversation's accounting.
                 if let Ok(e) = s.store.append_hidden_usage(&s.turn.conversation, &id, reply.usage) {
                     s.host.event(&e);
                 }
-                let Some(prompt::WaitReply::Ci(commit)) = prompt::wait_reply(&reply.text) else { unreachable!() };
                 let mut st = s.state.lock().unwrap();
                 // A reply begun before the newest human message cannot put the AI back to sleep.
                 if st.generation == asked_in {
@@ -967,6 +985,7 @@ mod tests {
         asked: Mutex<Vec<(String, u32)>>,
         installed: HashSet<&'static str>,
         local: Option<&'static Agent>,
+        ci_wait_error: Option<String>,
     }
 
     impl Host for Fake {
@@ -1009,6 +1028,9 @@ mod tests {
         fn installed(&self, agent: &'static Agent) -> bool {
             self.installed.contains(agent.id)
         }
+        fn validate_ci_wait(&self, _commit: &str) -> Result<(), String> {
+            self.ci_wait_error.clone().map_or(Ok(()), Err)
+        }
         fn remember(&self, _agent: &'static Agent, _reply: &str) -> Option<String> {
             None
         }
@@ -1028,6 +1050,7 @@ mod tests {
             asked: Mutex::new(vec![]),
             installed: ["gpt", "claude", "gemini"].into_iter().collect(),
             local: None,
+            ci_wait_error: None,
         }
     }
 
@@ -1100,6 +1123,26 @@ mod tests {
         assert!(!store.is_waiting(&c, "gpt"));
         assert!(events.iter().any(|e| {
             e.sender == "gpt" && e.kind == "error" && e.text.contains("release and PR waits are not supported")
+        }));
+    }
+
+    #[tokio::test]
+    async fn an_untracked_commit_wait_is_visible_and_never_persisted() {
+        let (store, c) = setup();
+        let usage = crate::store::TokenUsage { input_tokens: 10, output_tokens: 4, total_tokens: 14, ..Default::default() };
+        let mut host = fake(|_, _, _| Ok("WAIT: ci deadbee".into()));
+        host.usage = Some(usage);
+        host.ci_wait_error = Some(
+            "CI wait rejected: deadbee is not the default-branch commit Consilium is tracking.".into(),
+        );
+        let events = go(&store, &c, Arc::new(host), &["gpt"], 1, Arc::new(Bench::new())).await;
+
+        assert!(!store.is_waiting(&c, "gpt"));
+        assert!(events.iter().any(|e| {
+            e.sender == "gpt"
+                && e.kind == "error"
+                && e.text.contains("not the default-branch commit")
+                && e.usage == Some(usage)
         }));
     }
 
