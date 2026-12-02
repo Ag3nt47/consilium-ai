@@ -81,10 +81,17 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 /// The app's bundle identifier; its data folder is named after it (see `data_dir`).
 pub const IDENTIFIER: &str = "io.github.ag3nt47.consilium";
 
+#[cfg(windows)]
+static ADMITTED_PROFILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
 /// Where conversations, settings and memory live: the same folder for the app and the terminal
 /// command. (This is how Tauri names an app's data folder.) CONSILIUM_DATA points both at another
 /// folder, for trying things out without touching real conversations.
 pub fn data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    if let Some(data) = ADMITTED_PROFILE.get() {
+        return Some(data.clone());
+    }
     data_override().or_else(|| dirs::data_dir().map(|d| d.join(IDENTIFIER)))
 }
 
@@ -1789,6 +1796,13 @@ pub fn run() {
             }
         }
     };
+    // The lock and all GUI reads and writes must refer to the same physical folder even
+    // if CONSILIUM_DATA included a junction that was changed after admission.
+    #[cfg(windows)]
+    if ADMITTED_PROFILE.set(profile_instance.profile().to_path_buf()).is_err() {
+        eprintln!("Consilium's profile was already selected for this process");
+        return;
+    }
     let mut context = tauri::generate_context!();
     if let Some(data) = data_dir() {
         // Read-only: a duplicate launch reaches this before the single-instance guard closes it,
@@ -1861,6 +1875,9 @@ pub fn run() {
             }
             bluetooth::initialize(app.handle().clone());
             app.manage(QuickSummon(register_quick_summon(app.handle())));
+            #[cfg(windows)]
+            let data = data_dir().ok_or("the admitted profile is missing")?;
+            #[cfg(not(windows))]
             let data = match data_override() {
                 Some(d) => d,
                 None => app.path().app_data_dir()?,

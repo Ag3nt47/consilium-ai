@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -40,6 +40,7 @@ pub enum Claim {
 /// Keep the directory open too, so its identity cannot be deleted and reused while we run.
 pub struct Instance {
     _directory: File,
+    profile: PathBuf,
     identity: String,
     _mutex: OwnedHandle,
     activation: Arc<OwnedHandle>,
@@ -188,7 +189,7 @@ pub fn claim(profile: &Path) -> io::Result<Claim> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         // Deny deletion of the profile root while its identity owns the lock.
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(profile)?;
+        .open(&profile)?;
     let key = folder_key(&directory)?;
     // Open the activation event before the mutex. Concurrent cold launches then share an
     // event even if the eventual primary has not started its listener yet.
@@ -216,6 +217,7 @@ pub fn claim(profile: &Path) -> io::Result<Claim> {
     }
     Ok(Claim::Primary(Instance {
         _directory: directory,
+        profile,
         identity: key,
         _mutex: mutex,
         activation: Arc::new(activation),
@@ -227,6 +229,10 @@ pub fn claim(profile: &Path) -> io::Result<Claim> {
 }
 
 impl Instance {
+    pub fn profile(&self) -> &Path {
+        &self.profile
+    }
+
     /// Compare a possible default folder without creating it. Physical identity preserves
     /// ordinary case aliases without conflating distinct case-sensitive Windows folders.
     pub fn matches_existing_folder(&self, profile: &Path) -> io::Result<bool> {
@@ -349,7 +355,6 @@ impl Drop for Instance {
 mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::AtomicUsize;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -435,6 +440,7 @@ mod tests {
         let scratch = Scratch::new();
         let profile = scratch.0.join("Profile");
         let first = primary(&profile);
+        assert_eq!(first.profile(), fs::canonicalize(&profile).unwrap());
         let aliases = [
             profile.clone(),
             profile.join("..\\Profile"),
