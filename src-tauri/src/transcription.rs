@@ -74,6 +74,7 @@ impl Transcriber {
     }
 
     pub async fn status(&self) -> Result<Status, String> {
+        cpu_check()?;
         let downloading = self.downloading.load(Ordering::Acquire);
         // Size alone cannot identify the pinned model: a truncated or replaced file can have the
         // expected length. Do not advertise capture as ready until the same digest check used by
@@ -96,6 +97,7 @@ impl Transcriber {
     /// Downloads the pinned model to a temporary file, verifies it, then publishes it.
     /// Repeated and concurrent calls are safe; only one download runs.
     pub async fn install_model(&self) -> Result<Status, String> {
+        cpu_check()?;
         let _one_install = self.install.lock().await;
         let path = self.model_path();
         if verified_model(&path).await? {
@@ -267,6 +269,7 @@ impl Transcriber {
     }
 
     async fn context(&self) -> Result<Arc<WhisperContext>, String> {
+        cpu_check()?;
         if let Some(context) = self
             .context
             .lock()
@@ -292,6 +295,40 @@ impl Transcriber {
             .map_err(|_| "transcription model cache is unavailable")? = Some(loaded.clone());
         Ok(loaded)
     }
+}
+
+/// Check the x86 extensions pinned in `.cargo/config.toml` before entering Whisper.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn cpu_check() -> Result<(), String> {
+    use std::arch::is_x86_feature_detected;
+    check_cpu_features([
+        ("SSE4.2", is_x86_feature_detected!("sse4.2")),
+        ("AVX", is_x86_feature_detected!("avx")),
+        ("AVX2", is_x86_feature_detected!("avx2")),
+        ("FMA", is_x86_feature_detected!("fma")),
+        ("F16C", is_x86_feature_detected!("f16c")),
+        ("BMI2", is_x86_feature_detected!("bmi2")),
+    ])
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn cpu_check() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+fn check_cpu_features(features: [(&str, bool); 6]) -> Result<(), String> {
+    let missing: Vec<_> = features
+        .into_iter()
+        .filter_map(|(name, supported)| (!supported).then_some(name))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Voice typing is unavailable because this processor is missing {}. Typing and read-aloud still work.",
+        missing.join(", ")
+    ))
 }
 
 struct RequestGuard {
@@ -493,6 +530,25 @@ fn run_whisper(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_check_names_missing_whisper_extensions() {
+        let mut features = [
+            ("SSE4.2", true),
+            ("AVX", true),
+            ("AVX2", true),
+            ("FMA", true),
+            ("F16C", true),
+            ("BMI2", true),
+        ];
+        assert!(check_cpu_features(features).is_ok());
+        features[4].1 = false;
+        features[5].1 = false;
+        assert_eq!(
+            check_cpu_features(features).unwrap_err(),
+            "Voice typing is unavailable because this processor is missing F16C, BMI2. Typing and read-aloud still work."
+        );
+    }
 
     #[test]
     fn validates_audio_bounds_and_request_ids() {

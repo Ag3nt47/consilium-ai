@@ -1,0 +1,19 @@
+[env]
+# whisper-rs-sys forwards GGML settings to CMake. Pin the x86 Whisper backend to
+# the AVX2 feature set checked in transcription.rs. GGML_NATIVE detected the
+# CI runner's AVX-512 and made the installer crash on CPUs without it.
+GGML_NATIVE = { value = "OFF", force = true }
+GGML_SSE42 = { value = "ON", force = true }
+GGML_AVX = { value = "ON", force = true }
+GGML_AVX2 = { value = "ON", force = true }
+GGML_AVX_VNNI = { value = "OFF", force = true }
+GGML_AVX512 = { value = "OFF", force = true }
+GGML_AVX512_VBMI = { value = "OFF", force = true }
+GGML_AVX512_VNNI = { value = "OFF", force = true }
+GGML_AVX512_BF16 = { value = "OFF", force = true }
+GGML_BMI2 = { value = "ON", force = true }
+GGML_FMA = { value = "ON", force = true }
+GGML_F16C = { value = "ON", force = true }
+GGML_AMX_TILE = { value = "OFF", force = true }
+GGML_AMX_INT8 = { value = "OFF", force = true }
+GGML_AMX_BF16 = { value = "OFF", force = true }
