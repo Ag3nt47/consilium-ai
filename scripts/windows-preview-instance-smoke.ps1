@@ -10,21 +10,134 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not $IsWindows) {
 
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
+
+public sealed class ConsiliumPreviewWindowInfo {
+    public IntPtr Handle { get; set; }
+    public uint ProcessId { get; set; }
+    public string Title { get; set; }
+    public string ClassName { get; set; }
+    public bool Visible { get; set; }
+    public bool Responsive { get; set; }
+    public long Style { get; set; }
+    public long ExtendedStyle { get; set; }
+    public int ClientLeft { get; set; }
+    public int ClientTop { get; set; }
+    public int ClientRight { get; set; }
+    public int ClientBottom { get; set; }
+    public int ClientWidth { get { return ClientRight - ClientLeft; } }
+    public int ClientHeight { get { return ClientBottom - ClientTop; } }
+    public bool ToolWindow { get { return (ExtendedStyle & 0x80L) != 0; } }
+}
+
 public static class ConsiliumPreviewWindow {
+    private const int GWL_STYLE = -16;
+    private const int GWL_EXSTYLE = -20;
+    private const uint WM_CLOSE = 0x0010;
+
+    private delegate bool EnumWindowsCallback(IntPtr window, IntPtr parameter);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr parameter);
     [DllImport("user32.dll")]
     public static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")]
     public static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")]
-    public static extern bool IsWindowVisible(IntPtr window);
+    private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    private static extern bool IsHungAppWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextLengthW(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr window, StringBuilder text, int maximum);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(IntPtr window, StringBuilder text, int maximum);
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+    private static string WindowText(IntPtr window) {
+        int length = GetWindowTextLengthW(window);
+        var text = new StringBuilder(Math.Max(length + 1, 1));
+        GetWindowTextW(window, text, text.Capacity);
+        return text.ToString();
+    }
+
+    private static string WindowClass(IntPtr window) {
+        var text = new StringBuilder(256);
+        GetClassNameW(window, text, text.Capacity);
+        return text.ToString();
+    }
+
+    private static ConsiliumPreviewWindowInfo Inspect(IntPtr window) {
+        uint processId;
+        if (GetWindowThreadProcessId(window, out processId) == 0) return null;
+        Rect client;
+        if (!GetClientRect(window, out client)) client = new Rect();
+        return new ConsiliumPreviewWindowInfo {
+            Handle = window,
+            ProcessId = processId,
+            Title = WindowText(window),
+            ClassName = WindowClass(window),
+            Visible = IsWindowVisible(window),
+            Responsive = !IsHungAppWindow(window),
+            Style = GetWindowLongPtr(window, GWL_STYLE).ToInt64(),
+            ExtendedStyle = GetWindowLongPtr(window, GWL_EXSTYLE).ToInt64(),
+            ClientLeft = client.Left,
+            ClientTop = client.Top,
+            ClientRight = client.Right,
+            ClientBottom = client.Bottom,
+        };
+    }
+
+    public static ConsiliumPreviewWindowInfo[] ForProcess(uint processId) {
+        var windows = new List<ConsiliumPreviewWindowInfo>();
+        EnumWindows(delegate(IntPtr window, IntPtr parameter) {
+            var info = Inspect(window);
+            if (info != null && info.ProcessId == processId) windows.Add(info);
+            return true;
+        }, IntPtr.Zero);
+        return windows.ToArray();
+    }
+
+    public static bool IsOwnedBy(IntPtr window, uint processId) {
+        var info = Inspect(window);
+        return info != null && info.ProcessId == processId;
+    }
+
+    public static bool IsRealMain(IntPtr window, uint processId) {
+        var info = Inspect(window);
+        return info != null && info.ProcessId == processId &&
+            String.Equals(info.Title, "Consilium", StringComparison.Ordinal) &&
+            info.Visible && info.Responsive && !info.ToolWindow &&
+            info.ClientWidth > 0 && info.ClientHeight > 0;
+    }
+
+    public static bool Close(IntPtr window) {
+        return PostMessageW(window, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+    }
 }
 '@
 
 $installed = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
 $children = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+$mainWindows = [System.Collections.Generic.Dictionary[int, System.IntPtr]]::new()
 
 function Wait-For([scriptblock]$Condition, [string]$Failure, [int]$Seconds = 20) {
     $deadline = [Diagnostics.Stopwatch]::StartNew()
@@ -59,13 +172,50 @@ function Start-App([string]$DataDirectory = '') {
     return $process
 }
 
+function Write-WindowInventory([System.Diagnostics.Process]$Process, [object[]]$Candidates) {
+    if ($Candidates.Count -eq 0) {
+        Write-Host "Window inventory for PID $($Process.Id): no owned top-level windows."
+        return
+    }
+    foreach ($candidate in $Candidates) {
+        $title = $candidate.Title.Replace("'", "''")
+        $class = $candidate.ClassName.Replace("'", "''")
+        Write-Host ("Window candidate: hwnd=0x{0:X} pid={1} title='{2}' class='{3}' visible={4} " +
+            "responsive={5} style=0x{6:X16} exStyle=0x{7:X16} toolWindow={8} " +
+            "client=({9},{10})-({11},{12}) size={13}x{14}" -f
+            $candidate.Handle.ToInt64(), $candidate.ProcessId, $title, $class,
+            $candidate.Visible, $candidate.Responsive, $candidate.Style, $candidate.ExtendedStyle,
+            $candidate.ToolWindow, $candidate.ClientLeft, $candidate.ClientTop,
+            $candidate.ClientRight, $candidate.ClientBottom, $candidate.ClientWidth, $candidate.ClientHeight)
+    }
+}
+
 function Get-ReadyWindow([System.Diagnostics.Process]$Process) {
-    Wait-For {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    $candidates = @()
+    do {
         $Process.Refresh()
         if ($Process.HasExited) { throw "The installed app exited while launching ($($Process.ExitCode))." }
-        $Process.MainWindowHandle -ne [IntPtr]::Zero -and $Process.Responding
-    } 'The installed app did not open a responsive desktop window.'
-    return $Process.MainWindowHandle
+        $candidates = @([ConsiliumPreviewWindow]::ForProcess([uint32]$Process.Id))
+        $main = @($candidates | Where-Object {
+            $_.Title -ceq 'Consilium' -and $_.Visible -and $_.Responsive -and -not $_.ToolWindow -and
+                $_.ClientWidth -gt 0 -and $_.ClientHeight -gt 0
+        })
+        if ($main.Count -gt 1) {
+            Write-WindowInventory $Process $candidates
+            throw "The installed app opened more than one qualifying Consilium window for PID $($Process.Id)."
+        }
+        if ($main.Count -eq 1) {
+            $window = [IntPtr]$main[0].Handle
+            $mainWindows[$Process.Id] = $window
+            Write-WindowInventory $Process $candidates
+            Write-Host ("Pinned real Consilium main window 0x{0:X} for PID {1}." -f $window.ToInt64(), $Process.Id)
+            return $window
+        }
+        Start-Sleep -Milliseconds 150
+    } while ($deadline.Elapsed.TotalSeconds -lt 20)
+    Write-WindowInventory $Process $candidates
+    throw 'The installed app did not open one visible, responsive, non-tool Consilium window with a nonzero client rectangle.'
 }
 
 function Test-Duplicate([System.Diagnostics.Process]$Primary, [string]$Alias = '') {
@@ -83,26 +233,32 @@ function Test-Duplicate([System.Diagnostics.Process]$Primary, [string]$Alias = '
     try {
         Wait-For {
             $Primary.Refresh()
-            [uint32]$owner = 0
-            $thread = [ConsiliumPreviewWindow]::GetWindowThreadProcessId($window, [ref]$owner)
-            -not $Primary.HasExited -and $thread -ne 0 -and $owner -eq $Primary.Id -and
-                [ConsiliumPreviewWindow]::IsWindowVisible($window) -and -not [ConsiliumPreviewWindow]::IsIconic($window)
+            -not $Primary.HasExited -and
+                [ConsiliumPreviewWindow]::IsRealMain($window, [uint32]$Primary.Id) -and
+                -not [ConsiliumPreviewWindow]::IsIconic($window)
         } 'The duplicate launch did not restore the original window.'
     } catch {
-        [uint32]$owner = 0
-        $null = [ConsiliumPreviewWindow]::GetWindowThreadProcessId($window, [ref]$owner)
-        $visible = [ConsiliumPreviewWindow]::IsWindowVisible($window)
         $minimized = [ConsiliumPreviewWindow]::IsIconic($window)
-        throw "$_ Primary $($Primary.Id), original window $window, owner $owner, visible $visible, minimized $minimized."
+        $candidates = @([ConsiliumPreviewWindow]::ForProcess([uint32]$Primary.Id))
+        Write-WindowInventory $Primary $candidates
+        throw "$_ Primary $($Primary.Id), pinned real main window $window, owned $([ConsiliumPreviewWindow]::IsOwnedBy($window, [uint32]$Primary.Id)), minimized $minimized."
     }
 }
 
 function Close-App([System.Diagnostics.Process]$Process) {
     $Process.Refresh()
     if ($Process.HasExited) { return }
-    if (-not $Process.CloseMainWindow() -or -not $Process.WaitForExit(15000)) {
+    [IntPtr]$window = [IntPtr]::Zero
+    if (-not $mainWindows.TryGetValue($Process.Id, [ref]$window)) {
+        throw "No verified Consilium main window was pinned for PID $($Process.Id)."
+    }
+    if (-not [ConsiliumPreviewWindow]::IsOwnedBy($window, [uint32]$Process.Id)) {
+        throw "The pinned Consilium main window no longer belongs to PID $($Process.Id)."
+    }
+    if (-not [ConsiliumPreviewWindow]::Close($window) -or -not $Process.WaitForExit(15000)) {
         throw 'The original app did not exit after a normal window close.'
     }
+    $mainWindows.Remove($Process.Id) | Out-Null
 }
 
 try {
@@ -146,7 +302,10 @@ try {
     foreach ($process in $children) {
         $process.Refresh()
         if (-not $process.HasExited) {
-            if (-not $process.CloseMainWindow() -or -not $process.WaitForExit(5000)) {
+            [IntPtr]$window = [IntPtr]::Zero
+            $pinned = $mainWindows.TryGetValue($process.Id, [ref]$window)
+            if (-not $pinned -or -not [ConsiliumPreviewWindow]::IsOwnedBy($window, [uint32]$process.Id) -or
+                -not [ConsiliumPreviewWindow]::Close($window) -or -not $process.WaitForExit(5000)) {
                 Stop-Process -InputObject $process -ErrorAction SilentlyContinue
             }
         }
