@@ -28,7 +28,7 @@ assert.ok(pcmFormat && samples?.length > 16000, "expected a 16 kHz mono speech f
 
 let target;
 let discovery;
-for (let tries = 0; tries < 70 && !target; tries++) {
+for (let tries = 0; tries < 120 && !target; tries++) {
   try {
     const response = await fetch("http://127.0.0.1:" + port + "/json/list", {
       signal: AbortSignal.timeout(1000),
@@ -90,11 +90,31 @@ async function testInstalledAudio(pcm) {
   const context = new AudioContext();
   let eventId;
   let lease;
+  let replacement;
   try {
     await context.resume();
     await runtime.invoke("transcription_install_model");
+
+    const cancelRequest = "hosted-windows-cancel";
+    const cancelPcm = Array.from({ length: 16_000 * 45 }, (_, index) => pcm[index % pcm.length]);
+    const pending = runtime.invoke("transcribe_pcm", {
+      requestId: cancelRequest, samples: cancelPcm, sampleRate: 16000,
+    });
+    let cancelled = false;
+    for (let attempt = 0; attempt < 50 && !cancelled; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      cancelled = await runtime.invoke("cancel_transcription", { requestId: cancelRequest });
+    }
+    let cancelRejected = false;
+    try {
+      await pending;
+    } catch {
+      cancelRejected = true;
+    }
+    if (!cancelled || !cancelRejected) throw new Error("The installed transcription request did not cancel cleanly");
+
     const completed = await runtime.invoke("transcribe_pcm", {
-      requestId: "hosted-windows-speech", samples: pcm, sampleRate: 16000,
+      requestId: "hosted-windows-retry", samples: pcm, sampleRate: 16000,
     });
     const callback = runtime.transformCallback(({ payload }) => frames.push(payload));
     eventId = await runtime.invoke("plugin:event|listen", {
@@ -113,7 +133,12 @@ async function testInstalledAudio(pcm) {
     await new Promise((resolve) => setTimeout(resolve, 900));
     const measured = frames.filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
     const stopped = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const terminal = frames.find(({ leaseId, state }) => leaseId === lease.leaseId && state === "stopped");
     const stoppedAgain = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
+    replacement = await runtime.invoke("start_app_audio_visualizer");
+    const staleStop = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
+    const replacementStop = await runtime.invoke("stop_app_audio_visualizer", { leaseId: replacement.leaseId });
     return {
       text: completed.text,
       bandCount: lease.bandCount,
@@ -122,12 +147,19 @@ async function testInstalledAudio(pcm) {
       spokenFrames: measured.filter(({ peak, bands }) => peak > 0.002 &&
         bands.length === 24 && bands.some((band) => band > 0.05)).length,
       lastPeak: measured.at(-1)?.peak ?? null,
+      cancelled,
+      cancelRejected,
       stopped,
       stoppedAgain,
+      terminalBands: terminal?.bands ?? null,
+      terminalPeak: terminal?.peak ?? null,
+      staleStop,
+      replacementStop,
     };
   } finally {
     await context.close().catch(() => {});
     if (lease) await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
+    if (replacement) await runtime.invoke("stop_app_audio_visualizer", { leaseId: replacement.leaseId });
     if (eventId !== undefined) {
       window.__TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener(event, eventId);
       await runtime.invoke("plugin:event|unlisten", { event, eventId });
@@ -249,10 +281,16 @@ try {
   assert.match(result.text.toLowerCase(), /the council verified the transcription/);
   assert.equal(result.bandCount, 24);
   assert.equal(result.source, "app-process-tree");
+  assert.equal(result.cancelled, true);
+  assert.equal(result.cancelRejected, true);
   assert.ok(result.spokenFrames >= 2, JSON.stringify(result));
   assert.ok(result.lastPeak !== null && result.lastPeak < 0.002, JSON.stringify(result));
   assert.equal(result.stopped, true);
   assert.equal(result.stoppedAgain, false);
+  assert.deepEqual(result.terminalBands, Array(24).fill(0));
+  assert.equal(result.terminalPeak, 0);
+  assert.equal(result.staleStop, false);
+  assert.equal(result.replacementStop, true);
   console.log("Verified local Whisper transcription in installed Windows Consilium:", result.text);
   console.log("Verified measured app speech followed by silence:", result.spokenFrames, "active frames");
 

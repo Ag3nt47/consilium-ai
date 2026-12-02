@@ -220,6 +220,35 @@ function Get-ReadyWindow([System.Diagnostics.Process]$Process) {
     throw 'The installed app did not open one visible, responsive, non-tool Consilium window with a nonzero client rectangle.'
 }
 
+function Get-WebViewDebugPort([string]$UserDataFolder, [System.Diagnostics.Process]$Process) {
+    $portFile = Join-Path $UserDataFolder 'EBWebView/DevToolsActivePort'
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $Process.Refresh()
+        if ($Process.HasExited) { throw "The installed audio-test app exited before WebView2 exposed DevTools ($($Process.ExitCode))." }
+        if (Test-Path -LiteralPath $portFile -PathType Leaf) {
+            $lines = @(Get-Content -LiteralPath $portFile -ErrorAction SilentlyContinue)
+            if ($lines.Count -gt 0 -and $lines[0] -match '^[0-9]+$') {
+                $port = [int]$lines[0]
+                if ($port -gt 0 -and $port -le 65535) {
+                    Write-Host "Discovered isolated WebView2 DevTools port $port from $portFile."
+                    return $port
+                }
+            }
+        }
+        Start-Sleep -Milliseconds 150
+    } while ($deadline.Elapsed.TotalSeconds -lt 20)
+
+    Write-Host "WebView2 DevToolsActivePort was not created at $portFile."
+    Get-ChildItem -LiteralPath $UserDataFolder -Recurse -Force -ErrorAction SilentlyContinue |
+        Select-Object -First 80 -ExpandProperty FullName |
+        ForEach-Object { Write-Host "WebView2 profile entry: $_" }
+    Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+        Select-Object ProcessId, ParentProcessId, CommandLine |
+        Format-List | Out-String | Write-Host
+    throw 'The isolated installed Consilium WebView2 did not expose a DevTools port.'
+}
+
 function Minimize-TestWindow([IntPtr]$Window) {
     $minimize = 6 # SW_MINIMIZE
     if (-not [ConsiliumPreviewWindow]::ShowWindowAsync($Window, $minimize)) {
@@ -270,13 +299,13 @@ function Test-NativeAudio {
     $audioDirectory = Join-Path $env:RUNNER_TEMP 'consilium-native-audio-profile'
     New-TestDirectory $audioDirectory
     $fixture = Join-Path $env:RUNNER_TEMP 'consilium-native-audio-fixture.wav'
+    $webViewData = Join-Path $audioDirectory 'WebView2'
     powershell.exe -NoProfile -NonInteractive -File ./scripts/windows-preview-audio-fixture.ps1 -WavePath $fixture
     if ($LASTEXITCODE -ne 0) { throw 'Could not make the Windows speech fixture.' }
 
-    $port = 47923
     try {
-        $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $audioDirectory 'WebView2'
-        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port " +
+        $env:WEBVIEW2_USER_DATA_FOLDER = $webViewData
+        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=0 " +
             "--use-fake-device-for-media-stream --use-fake-ui-for-media-stream " +
             "--use-file-for-fake-audio-capture=`"$fixture%noloop`""
         $audioApp = Start-App $audioDirectory
@@ -285,12 +314,13 @@ function Test-NativeAudio {
         $env:WEBVIEW2_USER_DATA_FOLDER = $null
     }
     $null = Get-ReadyWindow $audioApp
+    $port = Get-WebViewDebugPort $webViewData $audioApp
     node ./scripts/windows-preview-audio-smoke.mjs $port $fixture
     if ($LASTEXITCODE -ne 0) {
         $browsers = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='msedgewebview2.exe'" |
             Where-Object { $_.ParentProcessId -eq $audioApp.Id -or $_.CommandLine -like '*consilium-native-audio-profile*' })
         foreach ($browser in $browsers) {
-            $debugArgument = $browser.CommandLine -match "--remote-debugging-port=$port(?:\s|$)"
+            $debugArgument = $browser.CommandLine -match '--remote-debugging-port=0(?:\s|$)'
             $fakeArgument = $browser.CommandLine -match '--use-fake-device-for-media-stream(?:\s|$)'
             Write-Output "WebView2 PID $($browser.ProcessId), parent $($browser.ParentProcessId), debug argument $debugArgument, fake audio argument $fakeArgument."
         }
