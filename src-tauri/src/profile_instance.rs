@@ -40,6 +40,7 @@ pub enum Claim {
 /// Keep the directory open too, so its identity cannot be deleted and reused while we run.
 pub struct Instance {
     _directory: File,
+    identity: String,
     _mutex: OwnedHandle,
     activation: Arc<OwnedHandle>,
     stopping: Arc<AtomicBool>,
@@ -215,6 +216,7 @@ pub fn claim(profile: &Path) -> io::Result<Claim> {
     }
     Ok(Claim::Primary(Instance {
         _directory: directory,
+        identity: key,
         _mutex: mutex,
         activation: Arc::new(activation),
         stopping: Arc::new(AtomicBool::new(false)),
@@ -225,6 +227,25 @@ pub fn claim(profile: &Path) -> io::Result<Claim> {
 }
 
 impl Instance {
+    /// Compare a possible default folder without creating it. Physical identity preserves
+    /// ordinary case aliases without conflating distinct case-sensitive Windows folders.
+    pub fn matches_existing_folder(&self, profile: &Path) -> io::Result<bool> {
+        let directory = match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(profile)
+        {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !directory.metadata()?.is_dir() {
+            return Ok(false);
+        }
+        Ok(folder_key(&directory)? == self.identity)
+    }
+
     /// Publish only our own main HWND, so a secondary can transfer its foreground permission
     /// to the verified owner before signaling activation. The guard removes this tag on exit.
     pub fn publish_window(&mut self, window: isize) -> io::Result<()> {
@@ -413,13 +434,14 @@ mod tests {
     fn aliases_share_one_lock_and_different_profiles_coexist() {
         let scratch = Scratch::new();
         let profile = scratch.0.join("Profile");
-        let _first = primary(&profile);
+        let first = primary(&profile);
         let aliases = [
             profile.clone(),
             profile.join("..\\Profile"),
             fs::canonicalize(&profile).unwrap(),
         ];
         for alias in aliases {
+            assert!(first.matches_existing_folder(&alias).unwrap());
             assert!(
                 matches!(claim(&alias).unwrap(), Claim::Secondary),
                 "{}",
@@ -428,13 +450,81 @@ mod tests {
         }
         let case_variant = scratch.0.join("PROFILE");
         if case_variant.is_dir() {
+            assert!(first.matches_existing_folder(&case_variant).unwrap());
             assert!(matches!(claim(&case_variant).unwrap(), Claim::Secondary));
         } else {
             // Windows also permits directories explicitly marked case-sensitive. Their
             // distinct file IDs must coexist instead of being conflated by lowercasing.
             let _case_distinct = primary(&case_variant);
+            assert!(!first.matches_existing_folder(&case_variant).unwrap());
         }
         let _other = primary(&scratch.0.join("Other"));
+        assert!(!first
+            .matches_existing_folder(&scratch.0.join("Other"))
+            .unwrap());
+    }
+
+    #[test]
+    fn selecting_a_missing_default_does_not_create_an_unrelated_profile() {
+        let scratch = Scratch::new();
+        let selected = primary(&scratch.0.join("custom"));
+        let default = scratch.0.join("missing-parent/default");
+        assert!(!selected.matches_existing_folder(&default).unwrap());
+        assert!(!default.parent().unwrap().exists());
+        let file = scratch.0.join("file");
+        fs::write(&file, "not a profile directory").unwrap();
+        assert!(!selected.matches_existing_folder(&file).unwrap());
+    }
+
+    #[test]
+    fn case_sensitive_siblings_have_separate_default_selection_when_supported() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_PRIVILEGE_NOT_HELD,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileCaseSensitiveInfo, SetFileInformationByHandle, FILE_CASE_SENSITIVE_INFO,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_WRITE_ATTRIBUTES,
+        };
+        let scratch = Scratch::new();
+        let directory = OpenOptions::new()
+            .read(true)
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&scratch.0)
+            .unwrap();
+        // FILE_CS_FLAG_CASE_SENSITIVE_DIR from the Windows SDK's winnt.h; no extra feature
+        // dependency is needed solely to name this test fixture flag.
+        let info = FILE_CASE_SENSITIVE_INFO { Flags: 1 };
+        // SAFETY: change only this empty fixture directory with a live writable-attributes
+        // handle and correctly sized information structure. No privilege elevation is used.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                directory.as_raw_handle(),
+                FileCaseSensitiveInfo,
+                (&info as *const FILE_CASE_SENSITIVE_INFO).cast(),
+                std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            assert!(
+                matches!(error.raw_os_error(), Some(code) if [ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION,
+                ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD].contains(&(code as u32))),
+                "{error}"
+            );
+            eprintln!("case-sensitive fixture unavailable on this filesystem/account: {error}");
+            return;
+        }
+        let default = scratch.0.join("Profile");
+        let custom = scratch.0.join("PROFILE");
+        let first = primary(&default);
+        let second = primary(&custom);
+        assert!(first.matches_existing_folder(&default.join(".")).unwrap());
+        assert!(second.matches_existing_folder(&custom).unwrap());
+        assert!(!first.matches_existing_folder(&custom).unwrap());
+        assert!(!second.matches_existing_folder(&default).unwrap());
+        eprintln!("case-sensitive sibling exclusion and default selection exercised");
     }
 
     #[test]

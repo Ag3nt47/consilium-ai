@@ -91,21 +91,29 @@ fn data_override() -> Option<std::path::PathBuf> {
     std::env::var_os("CONSILIUM_DATA").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
 }
 
-/// Whether this launch uses the default profile folder, with or without a CONSILIUM_DATA
-/// override that points at it. Only that profile takes the single-instance lock.
+/// Whether this launch should also use the legacy default-profile plugin.
+#[cfg(windows)]
+fn is_default_profile(instance: &profile_instance::Instance) -> std::io::Result<bool> {
+    match dirs::data_dir() {
+        Some(data) => instance.matches_existing_folder(&data.join(IDENTIFIER)),
+        None => Ok(false),
+    }
+}
+
+#[cfg(not(windows))]
 fn is_default_profile() -> bool {
     let Some(chosen) = data_override() else { return true };
     let Some(default) = dirs::data_dir().map(|d| d.join(IDENTIFIER)) else { return false };
     same_folder(&chosen, &default)
 }
 
+#[cfg(not(windows))]
 fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
     let norm = |p: &std::path::Path| {
         let p = std::fs::canonicalize(p)
             .or_else(|_| std::path::absolute(p))
             .unwrap_or_else(|_| p.to_path_buf());
-        let s = p.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
-        if cfg!(windows) { s.to_lowercase() } else { s }
+        p.to_string_lossy().trim_end_matches(['\\', '/']).to_string()
     };
     norm(a) == norm(b)
 }
@@ -1794,7 +1802,17 @@ pub fn run() {
     // activation, a second double click) focuses the running window and exits, instead of
     // starting a second engine on the same store. The Windows folder guard above also protects
     // non-default profiles while permitting different folders, as `restart::app_pid` expects.
-    if is_default_profile() {
+    #[cfg(windows)]
+    let default_profile = match is_default_profile(&profile_instance) {
+        Ok(matches) => matches,
+        Err(error) => {
+            eprintln!("couldn't identify Consilium's default profile: {error}");
+            return;
+        }
+    };
+    #[cfg(not(windows))]
+    let default_profile = is_default_profile();
+    if default_profile {
         builder = builder.plugin(tauri_plugin_single_instance::init(
             |app: &tauri::AppHandle, _args: Vec<String>, _cwd: String| {
                 if let Some(window) = app.get_webview_window("main") {
