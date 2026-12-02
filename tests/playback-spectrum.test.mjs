@@ -86,3 +86,47 @@ test("a late listener is released without starting a native capture", async () =
   assert.equal(started, false);
   assert.equal(removed, true);
 });
+
+test("a rejected start makes the meter unavailable and releases the listener", async () => {
+  const actions = [];
+  const snapshots = [];
+  watchPlaybackSpectrum({
+    async listen() {
+      actions.push("listen");
+      return () => actions.push("unlisten");
+    },
+    async start() {
+      actions.push("start");
+      throw new Error("unsupported");
+    },
+    async stop() {
+      actions.push("unexpected stop");
+    },
+  }, (snapshot) => snapshots.push(snapshot));
+  await flush();
+  assert.deepEqual(actions, ["listen", "start", "unlisten"]);
+  assert.deepEqual(snapshots.map(({ state }) => state), ["waiting", "unavailable"]);
+  assert.equal(snapshots.at(-1).peak, 0);
+  assert.ok(snapshots.at(-1).bands.every((band) => band === 0));
+});
+
+test("an incompatible native lease is stopped before the meter falls back", async () => {
+  const actions = [];
+  const snapshots = [];
+  watchPlaybackSpectrum({
+    async listen() {
+      actions.push("listen");
+      return () => actions.push("unlisten");
+    },
+    async start() {
+      actions.push("start");
+      return { ...lease("wrong-shape"), bandCount: 12 };
+    },
+    async stop(id) {
+      actions.push(`stop ${id}`);
+    },
+  }, (snapshot) => snapshots.push(snapshot));
+  await flush();
+  assert.deepEqual(actions, ["listen", "start", "unlisten", "stop wrong-shape"]);
+  assert.deepEqual(snapshots.map(({ state }) => state), ["waiting", "unavailable"]);
+});
