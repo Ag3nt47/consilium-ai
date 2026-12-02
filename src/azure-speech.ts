@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { IN_APP } from "./api";
 import { OS } from "./platform";
+import { mediaPlayback } from "./media-playback-spectrum.mjs";
 
 const customVoices = ["amanda", "cora", "christopher", "brandon", "davis", "samuel"] as const;
 type Voice = "ava" | "ryan" | "andrew" | "brian" | "jenny" | typeof customVoices[number];
@@ -54,6 +55,7 @@ export class AzurePlayback {
   private paused = false;
   private begun = false;
   private failed = false;
+  private meter: ReturnType<typeof mediaPlayback.observe> | null = null;
 
   constructor(private readonly complete: (retryLocally: boolean) => void) {}
 
@@ -67,9 +69,11 @@ export class AzurePlayback {
       if (this.stopped) return;
       this.url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "audio/mpeg" }));
       const audio = this.audio = new Audio(this.url);
-      audio.onplaying = () => { this.begun = true; };
-      audio.onended = () => this.complete(false);
-      audio.onerror = () => this.handleError();
+      audio.onplaying = () => { if (!this.stopped && this.audio === audio) this.begun = true; };
+      audio.onended = () => { if (!this.stopped && this.audio === audio) this.complete(false); };
+      audio.onerror = () => { if (!this.stopped && this.audio === audio) this.handleError(); };
+      // Analysis observes a captured copy and must never delay or reroute playback.
+      try { this.meter = mediaPlayback.observe(audio); } catch {}
       if (!this.paused) this.play();
     } catch {
       this.handleError();
@@ -100,8 +104,7 @@ export class AzurePlayback {
     else this.play();
   }
 
-  stop() {
-    this.stopped = true;
+  private clearAudio() {
     if (this.audio) {
       this.audio.onplaying = this.audio.onended = this.audio.onerror = null;
       this.audio.pause();
@@ -109,6 +112,13 @@ export class AzurePlayback {
       this.audio.load();
       this.audio = null;
     }
+  }
+
+  stop() {
+    this.stopped = true;
+    this.clearAudio();
+    this.meter?.close();
+    this.meter = null;
     if (this.url) {
       URL.revokeObjectURL(this.url);
       this.url = null;
