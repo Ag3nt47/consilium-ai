@@ -2,3 +2,7 @@
 # and the app swapped it into a freeze (load average 130), so builds use two jobs at most.
 [build]
 jobs = 2
+
+# whisper-rs generates bindings for the build target. This matters on Windows: its bundled
+# bindings were generated on Linux and contain glibc layout assertions that do not compile under
+# MSVC. The supported build hosts already provide libclang alongside their C/C++ toolchains.

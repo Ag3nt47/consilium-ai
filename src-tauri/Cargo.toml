@@ -38,6 +38,7 @@ tauri-plugin-window-state = "2"
 tauri-plugin-global-shortcut = "=2.3.2"
 tauri-plugin-clipboard-manager = "=2.3.2"
 png = "0.18"
+whisper-rs = { version = "0.16.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

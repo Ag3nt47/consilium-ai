@@ -146,6 +146,25 @@ function playback({ voices, online = true, azure = false, choices = null, synthe
     require(id) {
       if (id === "./voice-pick.mjs") return picker;
       if (id === "./azure-speech") return azureModule.exports;
+      const unexpectedRecording = () => {
+        throw new Error("Playback must not start recording or transcription");
+      };
+      if (id === "./pcm-capture.worklet.js?worker&url") {
+        return { default: "capture.js" };
+      }
+      if (id === "./microphone.mjs") {
+        return { microphone: { acquire: unexpectedRecording } };
+      }
+      if (id === "./pcm-listener.mjs") {
+        return { createPcmListener: unexpectedRecording };
+      }
+      if (id === "./transcription") {
+        return {
+          cancelTranscription: unexpectedRecording,
+          getTranscriptionStatus: unexpectedRecording,
+          transcribePcm: unexpectedRecording,
+        };
+      }
       throw new Error(`Unexpected runtime import: ${id}`);
     },
     window,
