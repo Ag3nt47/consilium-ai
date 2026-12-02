@@ -458,7 +458,7 @@ code {
   display: grid;
   /* dot | name | PC share | state. Fixed columns so the optional PC share can't push the
      state into the dot column and overlap the rows below. */
-  grid-template-columns: 12px minmax(0, 1fr) auto auto;
+  grid-template-columns: 12px minmax(0, 1fr) 7ch 10ch;
   align-items: center;
   column-gap: 8px;
   background: var(--panel);
@@ -523,6 +523,16 @@ code {
   line-height: 1.25;
 }
 
+.usage-label > :last-child {
+  min-width: 0;
+  max-width: 65%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .usage-label b {
   color: var(--text);
   font-size: 11px;
@@ -581,6 +591,9 @@ code {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
+  /* Countdown and probability text keep the same footprint between polls. */
+  line-height: 1.3;
+  block-size: 3.9em;
   overflow: hidden;
   overflow-wrap: anywhere;
 }
@@ -2381,8 +2394,8 @@ button.attachment {
   font-size: 0.72em;
   font-variant-numeric: tabular-nums;
   font-weight: 600;
-  margin-left: 4px;
-  min-width: 6ch;
+  min-width: 0;
+  width: 7ch;
   text-align: right;
   transition: color 0.4s ease;
 }
@@ -3737,8 +3750,10 @@ button.attachment {
    of running past the card's edge. */
 .agents { container-type: inline-size; container-name: council; }
 .agent { min-width: 0; }
-.agent-state { white-space: normal; overflow-wrap: anywhere; line-height: 1.25; }
-.agent-state.benched { grid-column: 2 / -1; justify-self: start; text-align: left; }
+.agent-state, .agent > .setup-link { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25; max-width: 100%; }
+.agent-state.benched { grid-column: 2 / -1; justify-self: stretch; text-align: left; display: flex; align-items: baseline; gap: 4px; }
+.agent-reset { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-state.benched > .setup-link { flex-shrink: 0; }
 .agent .check { grid-column: 2 / -1; min-width: 0; overflow-wrap: anywhere; font-size: 10.5px; }
 .usage-label { gap: 6px; min-width: 0; }
 .usage-label b { white-space: nowrap; }
@@ -3747,7 +3762,7 @@ button.attachment {
 
 @container council (max-width: 230px) {
   /* Narrow sidebar: the state drops under the name so the name keeps its room. */
-  .agent { grid-template-columns: 12px minmax(0, 1fr) auto; }
+  .agent { grid-template-columns: 12px minmax(0, 1fr) 7ch; }
   .agent-state,
   .agent > .setup-link { grid-column: 2 / -1; justify-self: start; text-align: left; }
   .agent-exhausted-tag { display: block; margin-left: 0; }
@@ -3982,7 +3997,7 @@ button.attachment {
 .conversations { flex: 0 3 auto; }
 .sidebar .agents { flex: 1 1 auto; min-height: 90px; display: flex; flex-direction: column; }
 .sidebar .agents > .section-label { flex-shrink: 0; }
-.agent-list { flex: 0 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
+.agent-list { flex: 0 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .agent-list.scrolls { padding-right: 3px; scrollbar-gutter: stable; }
 /* Five or more AIs: the council takes all the height left between the conversation list and
    the footer (no fixed cap, so no gap above PC pressure) and scrolls inside it. A zero basis
@@ -3996,7 +4011,7 @@ button.attachment {
    conversation list gives up the room instead (down to a couple of rows), and on short
    windows the cards get more compact. From the fifth AI the list scrolls in its own box. */
 .sidebar .agents:not(.many) { flex: 0 0 auto; min-height: 0; }
-.agent-list:not(.scrolls) { flex: none; overflow: visible; }
+.agent-list:not(.scrolls) { flex: none; overflow: hidden; }
 .conversations { min-height: min(56px, 8vh); }
 @media (max-height: 820px) {
   .sidebar { gap: 8px; padding-top: 10px; padding-bottom: 10px; }
