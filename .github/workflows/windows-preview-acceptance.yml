@@ -90,13 +90,25 @@ jobs:
           CHECK_PROFILE_LOCKS: ${{ inputs.profile_locks }}
           CHECK_NATIVE_AUDIO: ${{ inputs.native_audio }}
           CHECK_REDUCED_MOTION: ${{ inputs.reduced_motion }}
+          CONSILIUM_ACCEPTANCE_SOURCE_SHA: ${{ inputs.source_sha }}
+          CONSILIUM_ACCEPTANCE_PREVIEW_RUN: ${{ inputs.preview_run }}
         run: |
           $installers = @(Get-ChildItem -LiteralPath $env:CONSILIUM_PREVIEW_DIR -Recurse -File -Filter 'Consilium-Windows-Setup.exe')
           if ($installers.Count -ne 1) { throw 'Expected exactly one Windows installer.' }
+          $receipt = Join-Path $env:RUNNER_TEMP 'consilium-windows-audio-receipt'
+          Write-Output "Preview installer SHA-256 $((Get-FileHash -Algorithm SHA256 -LiteralPath $installers[0].FullName).Hash.ToLowerInvariant())."
           $checks = @{
             Installer = $installers[0].FullName
             BaselineInstaller = $env:CONSILIUM_BASELINE_INSTALLER
+            ReceiptDirectory = $receipt
             CheckProfiles = $env:CHECK_PROFILE_LOCKS -eq 'true'
             CheckAudio = $env:CHECK_NATIVE_AUDIO -eq 'true'
           }
           ./scripts/windows-preview-instance-smoke.ps1 @checks
+
+      - uses: actions/upload-artifact@v7
+        if: always() && inputs.native_audio
+        with:
+          name: Consilium-windows-audio-receipt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}\consilium-windows-audio-receipt
+          if-no-files-found: warn

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
 const script = await readFile(new URL("../scripts/windows-preview-instance-smoke.ps1", import.meta.url), "utf8");
+const workflow = await readFile(new URL("../.github/workflows/windows-preview-acceptance.yml", import.meta.url), "utf8");
 
 test("Windows preview acceptance pins the real Consilium main window", () => {
   assert.match(script, /EnumWindows\(/);
@@ -25,4 +26,16 @@ test("Windows preview failure diagnostics identify every candidate HWND", () => 
   for (const field of ["title=", "class=", "style=", "exStyle=", "toolWindow=", "client="]) {
     assert.ok(script.includes(field), `missing ${field} from window diagnostics`);
   }
+});
+
+test("Windows audio acceptance preserves exact binary receipts", () => {
+  assert.match(script, /Write-AudioBinaryReceipt/);
+  assert.match(script, /Consilium-Windows-Setup\.exe/);
+  assert.match(script, /Get-FileHash -Algorithm SHA256/);
+  assert.match(script, /'consilium\.exe'/);
+  assert.match(script, /receipt\.json/);
+  assert.match(script, /audio-test app closed normally with exit code/);
+  assert.match(workflow, /Consilium-windows-audio-receipt/);
+  assert.match(workflow, /actions\/upload-artifact@v7/);
+  assert.match(workflow, /if: always\(\) && inputs\.native_audio/);
 });

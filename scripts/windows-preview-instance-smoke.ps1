@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Installer,
     [string]$BaselineInstaller,
+    [string]$ReceiptDirectory,
     [switch]$CheckProfiles,
     [switch]$CheckAudio
 )
@@ -157,6 +158,33 @@ function Install-Preview([string]$Package = $Installer) {
     }
 }
 
+function Write-AudioBinaryReceipt {
+    if (-not $ReceiptDirectory) { return }
+    New-Item -ItemType Directory -Path $ReceiptDirectory -Force | Out-Null
+    $installerCopy = Join-Path $ReceiptDirectory 'Consilium-Windows-Setup.exe'
+    $executableCopy = Join-Path $ReceiptDirectory 'consilium.exe'
+    Copy-Item -LiteralPath $Installer -Destination $installerCopy -Force
+    Copy-Item -LiteralPath $installed -Destination $executableCopy -Force
+    $installerFile = Get-Item -LiteralPath $installerCopy
+    $executableFile = Get-Item -LiteralPath $executableCopy
+    $receipt = [ordered]@{
+        source_sha = $env:CONSILIUM_ACCEPTANCE_SOURCE_SHA
+        preview_run = $env:CONSILIUM_ACCEPTANCE_PREVIEW_RUN
+        installer = [ordered]@{
+            file = $installerFile.Name
+            bytes = $installerFile.Length
+            sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $installerCopy).Hash.ToLowerInvariant()
+        }
+        executable = [ordered]@{
+            file = $executableFile.Name
+            bytes = $executableFile.Length
+            sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $executableCopy).Hash.ToLowerInvariant()
+        }
+    }
+    $receipt | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $ReceiptDirectory 'receipt.json') -Encoding utf8NoBOM
+    Write-Output "Preserved the audio-tested installer and executable: installer SHA-256 $($receipt.installer.sha256), executable SHA-256 $($receipt.executable.sha256)."
+}
+
 function New-TestDirectory([string]$Directory) {
     New-Item -ItemType Directory -Path $Directory -Force | Out-Null
     $settings = Join-Path $Directory 'council.json'
@@ -268,6 +296,7 @@ function Close-App([System.Diagnostics.Process]$Process) {
 
 function Test-NativeAudio {
     Write-Output "Runner CPU supports AVX2=$([System.Runtime.Intrinsics.X86.Avx2]::IsSupported), AVX512F=$([System.Runtime.Intrinsics.X86.Avx512F]::IsSupported)."
+    Write-AudioBinaryReceipt
     $audioDirectory = Join-Path $env:RUNNER_TEMP 'consilium-native-audio-profile'
     New-TestDirectory $audioDirectory
     $modelDirectory = Join-Path $audioDirectory 'transcription'
@@ -333,6 +362,8 @@ function Test-NativeAudio {
             throw 'The installed Windows audio checks failed.'
         }
         Close-App $audioApp
+        $audioApp.Refresh()
+        Write-Output "The installed audio-test app closed normally with exit code $($audioApp.ExitCode)."
     } finally {
         foreach ($path in $configured) {
             Remove-ItemProperty -LiteralPath $path -Name $application
