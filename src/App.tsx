@@ -5,7 +5,7 @@ import { hiddenFromTray } from "./tray-filter.mjs";
 import { resetAnnouncement } from "./reset-forecast.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
-import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -62,6 +62,7 @@ import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
 import { AgentProgress } from "./AgentProgress";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
+import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
@@ -249,64 +250,8 @@ function SeenLine({ receipts, agents }: { receipts: SeenReceipt[]; agents: Agent
   );
 }
 
-type TaskClaim = {
-  agent: string;
-  action: string;
-  task: string;
-};
-
-/** Extracts explicit or natural language task ownership from an AI's message. */
-function extractTaskClaims(text: string, defaultAgent: string, agents: AgentInfo[]): TaskClaim[] {
-  if (defaultAgent === "human") return [];
-  const claims: TaskClaim[] = [];
-  const seen = new Set<string>();
-
-  // Check multi-agent breakdown lines: e.g. "- **@claude:** <task>" or "@claude will handle <task>"
-  for (const line of text.split("\n")) {
-    const multiMatch = /^\s*(?:[-*]\s+)?(?:\*\*)?@([a-z0-9_-]+)(?:\*\*)?:?(?:\*\*)?\s*(.+)$/i.exec(line);
-    if (multiMatch) {
-      const targetId = multiMatch[1].toLowerCase();
-      const targetAgent = agents.find((a) => a.id.toLowerCase() === targetId || a.name.toLowerCase() === targetId);
-      const desc = multiMatch[2].replace(/\*\*/g, "").trim();
-      const assignsWork = /^(?:please\s+)?(?:take|taking|handle|own|implement|build|fix|review|work|proceed|connect|add|create|prepare|continue|finish|stage|commit|inspect|audit|monitor|capture|update|test)\b/i.test(desc);
-      if (targetAgent && assignsWork) {
-        const short = desc.slice(0, 160);
-        const key = `${targetAgent.id}:${short}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          claims.push({ agent: targetAgent.id, action: targetAgent.id === defaultAgent ? "is taking" : "was assigned", task: short });
-        }
-      }
-    }
-  }
-
-  // Check explicit author claim
-  const explicit = /^\s*(?:TAKING|OWNING|WORKING ON|CLAIM_TASK):\s*(.+)$/im.exec(text)?.[1];
-  if (explicit) {
-    const desc = explicit.trim().slice(0, 160);
-    const key = `${defaultAgent}:${desc}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      claims.push({ agent: defaultAgent, action: "claimed", task: desc });
-    }
-  }
-
-  // Natural language claim from author
-  const natural = /\bI(?:'ll|’ll| will| am|'m|’m)\s+(?:take|handle|own|implement|build|fix|review|work on)\s+([^.!?\n]{3,160})/i.exec(text)?.[1];
-  if (natural) {
-    const desc = natural.trim();
-    const key = `${defaultAgent}:${desc}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      claims.push({ agent: defaultAgent, action: "is taking", task: desc });
-    }
-  }
-
-  return claims;
-}
-
 function taskColor(agent: string): string {
-  return `var(--c-${agent}, var(--accent))`;
+  return participantColor(agent);
 }
 
 function ClaimedTask({ event, agents }: { event: ChatEvent; agents: AgentInfo[] }) {
@@ -361,12 +306,27 @@ function formatTokens(n: number): string {
   return num(n);
 }
 
-/** A line of text with `inline code` spans rendered as code. */
-function Inline({ text }: { text: string }) {
-  const parts = text.split(/(`[^`\n]+`)/g);
+/** A line of text with `inline code` spans and @participant mentions rendered cleanly. */
+function Inline({ text, agents = [] }: { text: string; agents?: readonly AgentInfo[] }) {
+  const tokens = tokenizeInline(text, agents);
   return (
     <>
-      {parts.map((p, i) => (p.length > 2 && p.startsWith("`") && p.endsWith("`") ? <code key={i}>{p.slice(1, -1)}</code> : p))}
+      {tokens.map((tok, i) => {
+        if (tok.type === "code") return <code key={i}>{tok.text}</code>;
+        if (tok.type === "mention") {
+          return (
+            <span
+              key={i}
+              className={`mention mention-${tok.id}`}
+              style={{ "--mention-color": tok.color } as CSSProperties}
+              title={tok.computer ? `${tok.id} on ${tok.computer}` : undefined}
+            >
+              {tok.text}
+            </span>
+          );
+        }
+        return tok.text;
+      })}
     </>
   );
 }
@@ -487,8 +447,8 @@ function requestElementId(key: string): string {
 type Decide = (key: string, request: string, requester: string, approved: boolean, always?: boolean) => void;
 type Respond = (key: string, request: string, requester: string, response: string) => Promise<void>;
 
-/** Message text with REQUEST: lines shown as red request callouts, with decision controls when supplied. */
-function MessageBody({ event, answered, deciding, decide, respond, commands }: { event: ChatEvent; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions }) {
+/** Message text with REQUEST:, ADD_AI:, TASK:, and directive lines highlighted, with decision controls when supplied. */
+function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions }) {
   const text = event.text;
   const lines = text.split("\n");
   const fences = fencedBlocks(text);
@@ -505,7 +465,26 @@ function MessageBody({ event, answered, deciding, decide, respond, commands }: {
         if (add && add[1].trim()) {
           return (
             <div key={i} className="addai-line">
-              <span className="addai-label">ADD AI:</span> {add[1]}
+              <span className="addai-label">ADD AI:</span> <Inline text={add[1]} agents={agents} />
+            </div>
+          );
+        }
+        const task = parseTaskLine(line);
+        if (task) {
+          return (
+            <div key={i} className={`task-line task-${task.kind}`}>
+              <span className="task-line-badge">{task.badge}</span>
+              <span className="task-line-text">
+                <span className="task-line-verb">{task.verb}</span> <Inline text={task.arg} agents={agents} />
+              </span>
+            </div>
+          );
+        }
+        const directive = parseDirectiveLine(line);
+        if (directive) {
+          return (
+            <div key={i} className={`directive-line directive-${directive.kind}`}>
+              <span className="directive-label">{directive.label}</span> <Inline text={directive.arg} agents={agents} />
             </div>
           );
         }
@@ -514,7 +493,7 @@ function MessageBody({ event, answered, deciding, decide, respond, commands }: {
           const key = requestKey(event.id, i);
           return (
             <div key={i} id={requestElementId(key)} className="request">
-              <span className="request-label">REQUEST:</span> <Inline text={m[1]} />
+              <span className="request-label">REQUEST:</span> <Inline text={m[1]} agents={agents} />
               {decide && (
                 <RequestActions
                   answer={answered?.get(key)}
@@ -527,9 +506,56 @@ function MessageBody({ event, answered, deciding, decide, respond, commands }: {
             </div>
           );
         }
-        return <div key={i} className={line.trim() ? "line" : "gap"}><Inline text={line} /></div>;
+        return <div key={i} className={line.trim() ? "line" : "gap"}><Inline text={line} agents={agents} /></div>;
       })}
     </div>
+  );
+}
+
+/** System note text with Tasks: board updates and @mentions color-coded. */
+function NoteBody({ text, agents }: { text: string; agents: readonly AgentInfo[] }) {
+  const tasksNote = parseTasksNote(text, agents);
+  if (!tasksNote) {
+    return <Inline text={text} agents={agents} />;
+  }
+  return (
+    <span className="note-tasks">
+      <span className="note-tasks-prefix">Tasks:</span>
+      {tasksNote.actor && (
+        <span
+          className="note-tasks-actor"
+          style={tasksNote.actor.color ? { color: tasksNote.actor.color } : undefined}
+        >
+          {tasksNote.actor.name}
+        </span>
+      )}
+      {tasksNote.clauses.map((clause, idx) => (
+        <span key={idx} className={`task-clause task-${clause.kind}`}>
+          <span className="task-clause-badge">{clause.badge}</span>
+          <span className="task-clause-text">
+            <Inline text={clause.text} agents={agents} />
+            {clause.target && (
+              <span
+                className="task-clause-target"
+                style={clause.target.color ? { color: clause.target.color } : undefined}
+              >
+                {clause.target.name}
+              </span>
+            )}
+          </span>
+        </span>
+      ))}
+      {tasksNote.progress && (
+        <span className="note-tasks-progress">
+          {tasksNote.progress.parts.map((part, idx) => (
+            <Fragment key={idx}>
+              {idx > 0 && " · "}
+              <span className={`note-progress-part task-progress-${part.kind}`}>{part.text}</span>
+            </Fragment>
+          ))}
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -739,7 +765,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
       </div>
       {!collapsed && item.kind === "request" && (
         <div className="request request-tray-body">
-          <div className="request-tray-text"><span className="request-label">REQUEST:</span> <Inline text={item.text} /></div>
+          <div className="request-tray-text"><span className="request-label">REQUEST:</span> <Inline text={item.text} agents={agents} /></div>
           <RequestActions
             key={item.key}
             answer={answered.get(item.key)}
@@ -3775,7 +3801,17 @@ export default function App() {
                 <div className="msg-head">
                   <span className="who">{senderName(e.sender, agents, e.via)}</span>
                   {e.to.length > 0 && e.sender === "human" && (
-                    <span className="to">→ {e.to.map((t) => senderName(t, agents)).join(", ")}</span>
+                    <span className="to">
+                      {"→ "}
+                      {e.to.map((t, idx) => (
+                        <Fragment key={t}>
+                          {idx > 0 && ", "}
+                          <span className="to-target" style={{ color: participantColor(t, agents) }}>
+                            {senderName(t, agents)}
+                          </span>
+                        </Fragment>
+                      ))}
+                    </span>
                   )}
                   <span className="when">{time(e.ts)}</span>
                   <button
@@ -3807,7 +3843,7 @@ export default function App() {
                     ))}
                   </div>
                 )}
-                <MessageBody event={e} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} />
+                <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} />
                 {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
                   <TaskOwnership ids={thinkingIds} objective={taskObjective(e.text)} agents={agents} />
                 )}
@@ -3828,11 +3864,11 @@ export default function App() {
             ) : e.kind === "seen" ? null : e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
               // A blocked turn asking for approval (e.g. one elevated command) gets the same buttons as a message.
               <div key={e.id} className={`note note-${e.kind}`}>
-                <MessageBody event={e} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} />
+                <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} />
               </div>
             ) : (
               <div key={e.id} className={`note note-${e.kind}`}>
-                {e.text}
+                <NoteBody text={e.text} agents={agents} />
               </div>
             ),
           )}
