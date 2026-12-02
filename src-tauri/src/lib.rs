@@ -89,6 +89,25 @@ fn data_override() -> Option<std::path::PathBuf> {
     std::env::var_os("CONSILIUM_DATA").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
 }
 
+/// Whether this launch uses the default profile folder, with or without a CONSILIUM_DATA
+/// override that points at it. Only that profile takes the single-instance lock.
+fn is_default_profile() -> bool {
+    let Some(chosen) = data_override() else { return true };
+    let Some(default) = dirs::data_dir().map(|d| d.join(IDENTIFIER)) else { return false };
+    same_folder(&chosen, &default)
+}
+
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| {
+        let p = std::fs::canonicalize(p)
+            .or_else(|_| std::path::absolute(p))
+            .unwrap_or_else(|_| p.to_path_buf());
+        let s = p.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    norm(a) == norm(b)
+}
+
 struct AppState {
     engine: Arc<Engine>,
     security: Arc<security_scan::Scanner>,
@@ -1747,7 +1766,23 @@ pub fn run() {
         context.set_assets(Box::new(liveui::LiveAssets { built_in, live: live.clone() }));
         let _ = LIVE.set(live);
     }
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::<tauri::Wry>::default();
+    // One app per profile: a second launch of the default profile (a toast or background
+    // activation, a second double click) focuses the running window and exits, instead of
+    // starting a second engine on the same store. Other profiles picked with CONSILIUM_DATA
+    // still run side by side, as `restart::app_pid` expects.
+    if is_default_profile() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(
+            |app: &tauri::AppHandle, _args: Vec<String>, _cwd: String| {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            },
+        ));
+    }
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
