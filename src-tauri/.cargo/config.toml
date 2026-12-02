@@ -2,3 +2,8 @@
 # and the app swapped it into a freeze (load average 130), so builds use two jobs at most.
 [build]
 jobs = 2
+
+# whisper-rs ships bindings for whisper.cpp. Reusing them keeps local and CI builds independent of
+# a dynamically installed libclang; CMake and a C/C++ compiler are still required for whisper.cpp.
+[env]
+WHISPER_DONT_GENERATE_BINDINGS = "1"
