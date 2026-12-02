@@ -64,26 +64,55 @@ impl Live {
     /// Picks up the live page from an earlier session, if it still matches this engine. A live
     /// page left over from before a full update is stale and removed. Records the engine's
     /// fingerprint so the staging script can tell whether a page needs a restart.
+    #[cfg(test)]
     pub fn open(data: &Path) -> Arc<Live> {
+        let live = Self::resolve(data);
+        live.tidy(data);
+        live
+    }
+
+    /// Picks the page to serve without touching the disk, so a second launch that the
+    /// single-instance guard is about to close can't disturb the running instance's folders.
+    /// A compatible `live.old` left by an interrupted swap is served in place until `tidy`.
+    pub fn resolve(data: &Path) -> Arc<Live> {
         let ui = ui_dir(data);
-        let _ = std::fs::create_dir_all(&ui);
-        let _ = std::fs::write(ui.join("backend.txt"), BACKEND);
-        let live = ui.join("live");
-        let old = ui.join("live.old");
-        let active = match compatible(&live) {
-            Some(_) => Some(live),
-            None => {
-                let _ = std::fs::remove_dir_all(&live);
-                if compatible(&old).is_some() && std::fs::rename(&old, &live).is_ok() {
-                    Some(live)
-                } else {
-                    let _ = std::fs::remove_dir_all(&old);
-                    None
-                }
-            }
+        let (live, old) = (ui.join("live"), ui.join("live.old"));
+        let active = if compatible(&live).is_some() {
+            Some(live)
+        } else if compatible(&old).is_some() {
+            Some(old)
+        } else {
+            None
         };
         let pending = active.as_ref().map(|_| Instant::now());
         Arc::new(Live { active: RwLock::new(active), pending: Mutex::new(pending) })
+    }
+
+    /// Records the engine's fingerprint, drops a stale live page and restores a compatible
+    /// `live.old`. Runs in plugin setup after the guard and before configured webviews exist.
+    pub fn tidy(&self, data: &Path) {
+        // Same lock order as `apply` and `check`.
+        let Ok(mut active) = self.active.write() else { return };
+        let ui = ui_dir(data);
+        let _ = std::fs::create_dir_all(&ui);
+        let _ = std::fs::write(ui.join("backend.txt"), BACKEND);
+        let (live, old) = (ui.join("live"), ui.join("live.old"));
+        if compatible(&live).is_some() {
+            *active = Some(live);
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&live);
+        *active = if compatible(&old).is_some() && std::fs::rename(&old, &live).is_ok() {
+            Some(live)
+        } else {
+            let _ = std::fs::remove_dir_all(&old);
+            None
+        };
+        if active.is_none() {
+            if let Ok(mut pending) = self.pending.lock() {
+                *pending = None;
+            }
+        }
     }
 
     pub fn version(&self) -> Option<String> {
@@ -289,6 +318,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    #[test]
+    fn resolving_a_missing_profile_does_not_create_it() {
+        let data = temp("resolve-missing");
+        assert!(!data.exists());
+        let live = Live::resolve(&data);
+        assert_eq!(live.version(), None);
+        assert!(!data.exists());
+    }
+
+    #[test]
+    fn resolving_a_live_page_preserves_fingerprints_and_the_previous_page() {
+        let data = temp("resolve-preserve");
+        page(&data.join("ui/live"), "current", BACKEND);
+        page(&data.join("ui/live.old"), "previous", BACKEND);
+        page(&data.join("ui/staged"), "next", BACKEND);
+        std::fs::write(data.join("ui/backend.txt"), "running-engine").unwrap();
+        let live = Live::resolve(&data);
+        assert_eq!(live.version().as_deref(), Some("current"));
+        assert_eq!(std::fs::read_to_string(data.join("ui/backend.txt")).unwrap(), "running-engine");
+        assert_eq!(read_live_asset(&data.join("ui/live.old"), "index.html"), Some(b"previous".to_vec()));
+        assert_eq!(read_live_asset(&data.join("ui/staged"), "index.html"), Some(b"next".to_vec()));
+        live.tidy(&data);
+        assert_eq!(live.version().as_deref(), Some("current"));
+        assert_eq!(std::fs::read_to_string(data.join("ui/backend.txt")).unwrap(), BACKEND);
+        assert!(data.join("ui/live.old").exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn resolve_leaves_the_folders_alone_until_tidy() {
+        let data = temp("resolve");
+        page(&data.join("ui/live"), "stale", "older-engine");
+        page(&data.join("ui/live.old"), "kept", BACKEND);
+        let live = Live::resolve(&data);
+        assert_eq!(live.version().as_deref(), Some("kept"));
+        assert!(data.join("ui/live").exists());
+        assert!(data.join("ui/live.old").exists());
+        assert_eq!(std::fs::read_to_string(data.join("ui/live/index.html")).unwrap(), "stale");
+        assert!(!data.join("ui/backend.txt").exists());
+        live.tidy(&data);
+        assert_eq!(live.version().as_deref(), Some("kept"));
+        assert_eq!(std::fs::read_to_string(data.join("ui/live/index.html")).unwrap(), "kept");
+        assert!(!data.join("ui/live.old").exists());
+        assert!(data.join("ui/backend.txt").exists());
+        let active = live.active.read().unwrap();
+        assert_eq!(active.as_deref(), Some(data.join("ui/live").as_path()));
+        assert_eq!(read_live_asset(active.as_ref().unwrap(), "index.html"), Some(b"kept".to_vec()));
+        let _ = std::fs::remove_dir_all(&data);
+    }
     #[test]
     fn an_unconfirmed_page_restores_the_previous_page_and_a_stale_one_is_dropped() {
         let data = temp("fallback");
