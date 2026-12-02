@@ -60,10 +60,13 @@ struct Entry {
     /// The model chosen from the account's own list, remembered so each turn needn't ask again.
     #[serde(default)]
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    region: Option<String>,
 }
 
 static PATH: OnceLock<PathBuf> = OnceLock::new();
 static LOCK: Mutex<()> = Mutex::new(());
+const AZURE_SPEECH: &str = ":azure-speech";
 
 /// Called once at startup with the app data folder's `api-keys.json`.
 pub fn init(path: PathBuf) {
@@ -133,7 +136,27 @@ pub fn set_key(agent: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         all.remove(agent);
     } else {
-        all.insert(agent.to_string(), Entry { key: value.to_string(), model: None });
+        all.insert(agent.to_string(), Entry { key: value.to_string(), ..Entry::default() });
+    }
+    save(&all)
+}
+
+pub(crate) fn azure_speech_config() -> Option<(String, String)> {
+    let mut entry = load().remove(AZURE_SPEECH)?;
+    let region = entry.region.take()?;
+    Some((region, entry.key))
+}
+
+pub(crate) fn set_azure_speech_config(config: Option<(String, String)>) -> Result<(), String> {
+    let _guard = LOCK.lock().unwrap();
+    let mut all = load();
+    match config {
+        Some((region, key)) => {
+            all.insert(AZURE_SPEECH.to_string(), Entry { key, region: Some(region), ..Entry::default() });
+        }
+        None => {
+            all.remove(AZURE_SPEECH);
+        }
     }
     save(&all)
 }
