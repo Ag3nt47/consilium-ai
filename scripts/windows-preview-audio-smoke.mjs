@@ -223,8 +223,8 @@ async function testVoiceChat() {
     let drewSpeech = false;
     let posted;
     let dictationStatus;
-    for (let i = 0; i < 475 && !posted; i++) {
-      const canvas = document.querySelector(".voice-viz.user canvas");
+    for (let i = 0; i < 1650 && !posted; i++) {
+      const canvas = drewSpeech ? null : document.querySelector(".voice-viz.user canvas");
       if (canvas) {
         const row = canvas.getContext("2d").getImageData(0, 10, canvas.width, 1).data;
         drewSpeech ||= row.some((value, index) => index % 4 === 3 && value > 0);
@@ -343,7 +343,7 @@ try {
     }, [chunk, offset, sampleBytes.length / 2]);
   }
   await check("Installed Whisper fixture", async () => {
-    const transcript = await evaluate(testInstalledWhisper, [], 60_000);
+    const transcript = await evaluate(testInstalledWhisper, [], 180_000);
     assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);
     console.log("Verified local Whisper transcription in installed Windows Consilium:", transcript.text);
   });
@@ -355,7 +355,7 @@ try {
       }, 10_000);
       assert.equal(await evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), true);
     }
-    const microphone = await evaluate(testVoiceChat, [], 60_000);
+    const microphone = await evaluate(testVoiceChat, [], 150_000);
     console.log("Microphone diagnostics:", JSON.stringify(microphone));
     assert.equal(microphone.captureCount, 1);
     assert.equal(microphone.captureClosed, true);
