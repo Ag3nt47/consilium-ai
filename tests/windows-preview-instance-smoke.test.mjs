@@ -81,7 +81,11 @@ test("Windows voice acceptance waits for the new chat and live worklet before sp
   assert.match(audio, /args\[1\] === "consilium-pcm-capture"/);
   assert.match(audio, /workletChunks >= 2/);
   assert.match(audio, /captureClockAdvancedMs < 250/);
+  assert.match(audio, /posted \|\|=/);
+  assert.match(audio, /while \(!fixture\.ended && Date\.now\(\) < playbackDeadline\)/);
+  assert.doesNotMatch(audio, /while \(!fixture\.ended && !posted/);
   assert.match(audio, /fixtureEndedAtUnixMs \+ 120_000/);
+  assert.match(audio, /evaluate\(testVoiceChat, \[\], 240_000\)/);
   assert.doesNotMatch(audio, /player\.start\(context\.currentTime \+ 1\.5\)/);
 });
 

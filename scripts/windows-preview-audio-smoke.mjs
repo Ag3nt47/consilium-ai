@@ -442,14 +442,14 @@ async function testVoiceChat() {
       const status = document.querySelector(".voice-heard[role='status']")?.textContent;
       if (status?.startsWith("Local dictation:")) throw new Error(status.trim());
       dictationStatus = document.querySelector(".voice-heard")?.textContent?.trim();
-      posted = [...document.querySelectorAll("article.msg.from-human")]
+      posted ||= [...document.querySelectorAll("article.msg.from-human")]
         .map((article) => article.textContent)
         .find((text) => /the council verified the transcription/i.test(text));
     };
     const playbackDeadline = Date.now() + 30_000;
-    while (!fixture.ended && !posted && Date.now() < playbackDeadline) {
+    while (!fixture.ended && Date.now() < playbackDeadline) {
       observe();
-      if (!posted) await pause();
+      if (!fixture.ended) await pause();
     }
     if (!fixture.ended) throw new Error("The microphone fixture did not finish playing");
     const fixtureEndedAtUnixMs = Date.now();
@@ -624,7 +624,7 @@ try {
         }, 10_000);
         assert.equal(await evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), true);
       }
-      const microphone = await evaluate(testVoiceChat, [], 180_000);
+      const microphone = await evaluate(testVoiceChat, [], 240_000);
       const result = { ...microphone, reducedMotion: reduce };
       saveResult(result);
       console.log("Microphone diagnostics:", JSON.stringify(microphone));
