@@ -159,12 +159,16 @@ async function testInstalledAudio() {
     }, 30);
     let endedAt;
     let postEndStart;
+    let playbackStartedAtUnixMs;
+    let playbackEndedAtUnixMs;
     await new Promise((resolve) => {
       player.onended = () => {
+        playbackEndedAtUnixMs = Date.now();
         endedAt = performance.now();
         postEndStart = frames.length;
         resolve();
       };
+      playbackStartedAtUnixMs = Date.now();
       player.start();
     });
     await new Promise((resolve) => setTimeout(resolve, 900));
@@ -176,6 +180,8 @@ async function testInstalledAudio() {
     const stoppedAgain = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
     return {
       contextState: context.state,
+      playbackStartedAtUnixMs,
+      playbackEndedAtUnixMs,
       graphPeak,
       bandCount: lease.bandCount,
       source: lease.source,
@@ -238,6 +244,8 @@ async function testHtmlAudioElement() {
   let ended = false;
   let endedAt;
   let postEndStart;
+  let playbackStartedAtUnixMs;
+  let playbackEndedAtUnixMs;
   try {
     const callback = runtime.transformCallback(({ payload }) => frames.push({
       ...payload, receivedAt: performance.now(),
@@ -246,7 +254,10 @@ async function testHtmlAudioElement() {
       event, handler: callback, target: { kind: "Any" },
     });
     lease = await runtime.invoke("start_app_audio_visualizer");
-    audio.addEventListener("playing", () => { started = true; }, { once: true });
+    audio.addEventListener("playing", () => {
+      started = true;
+      playbackStartedAtUnixMs = Date.now();
+    }, { once: true });
     progress = setInterval(() => { playedSeconds = Math.max(playedSeconds, audio.currentTime); }, 25);
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("HTMLAudioElement playback timed out")), 30_000);
@@ -254,6 +265,7 @@ async function testHtmlAudioElement() {
         clearTimeout(timer);
         playedSeconds = Math.max(playedSeconds, audio.currentTime);
         ended = true;
+        playbackEndedAtUnixMs = Date.now();
         endedAt = performance.now();
         postEndStart = frames.length;
         resolve();
@@ -275,6 +287,8 @@ async function testHtmlAudioElement() {
     return {
       started,
       ended,
+      playbackStartedAtUnixMs,
+      playbackEndedAtUnixMs,
       duration: audio.duration,
       playedSeconds,
       bandCount: lease.bandCount,
@@ -393,11 +407,17 @@ async function testLocalReadAloud(previewTitle) {
   let lease;
   let endedAt;
   let postEndStart;
+  let playbackStartedAtUnixMs;
+  let playbackEndedAtUnixMs;
   speech.speak = function (next) {
     utterance = next;
-    next.addEventListener("start", () => { started = true; }, { once: true });
+    next.addEventListener("start", () => {
+      started = true;
+      playbackStartedAtUnixMs = Date.now();
+    }, { once: true });
     next.addEventListener("end", () => {
       finished = true;
+      playbackEndedAtUnixMs = Date.now();
       endedAt = performance.now();
       postEndStart = frames.length;
     }, { once: true });
@@ -427,6 +447,8 @@ async function testLocalReadAloud(previewTitle) {
     return {
       started,
       finished,
+      playbackStartedAtUnixMs,
+      playbackEndedAtUnixMs,
       voice: utterance?.voice?.name ?? null,
       local: utterance?.voice?.localService ?? false,
       activeFrames: during.filter(({ peak }) => peak > 0.002).length,

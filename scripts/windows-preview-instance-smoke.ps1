@@ -138,6 +138,8 @@ public static class ConsiliumPreviewWindow {
 }
 '@
 
+Add-Type -Path (Join-Path $PSScriptRoot 'windows-audio-session-tracker.cs')
+
 $installed = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
 $children = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
 $mainWindows = [System.Collections.Generic.Dictionary[int, System.IntPtr]]::new()
@@ -207,10 +209,52 @@ function Get-AudioProcessTree([int]$RootProcessId) {
     })
 }
 
+function Get-AudioRouteSessions(
+    [object[]]$Samples,
+    [object[]]$ProcessTree,
+    [string]$ResultsFile
+) {
+    if (-not (Test-Path -LiteralPath $ResultsFile -PathType Leaf)) { return @() }
+    $treeIds = [System.Collections.Generic.HashSet[uint32]]::new()
+    foreach ($process in $ProcessTree) { $null = $treeIds.Add([uint32]$process.pid) }
+    $evidence = Get-Content -LiteralPath $ResultsFile -Raw | ConvertFrom-Json
+    $routes = [System.Collections.Generic.List[object]]::new()
+    foreach ($name in @(
+        'Installed local read-aloud',
+        'HTMLAudioElement and WASAPI playback',
+        'Web Audio and WASAPI playback'
+    )) {
+        $check = $evidence.checks.PSObject.Properties[$name].Value
+        if (-not $check -or -not $check.passed -or -not $check.result) { continue }
+        $started = [long]$check.result.playbackStartedAtUnixMs
+        $ended = [long]$check.result.playbackEndedAtUnixMs
+        if ($started -le 0 -or $ended -lt $started) { continue }
+        $routeSamples = @($Samples | Where-Object {
+            $treeIds.Contains([uint32]$_.ProcessId) -and
+            $_.State -eq 1 -and $_.Peak -gt 0.002 -and
+            $_.ObservedAtUnixMs -ge $started -and $_.ObservedAtUnixMs -le $ended
+        })
+        $processIds = @($routeSamples | ForEach-Object { [uint32]$_.ProcessId } | Sort-Object -Unique)
+        $routes.Add([ordered]@{
+            name = $name
+            playback_started_unix_ms = $started
+            playback_ended_unix_ms = $ended
+            active_session_process_ids = $processIds
+            active_session_samples = $routeSamples.Count
+            max_session_peak = if ($routeSamples.Count) {
+                ($routeSamples | Measure-Object -Property Peak -Maximum).Maximum
+            } else { 0 }
+        })
+    }
+    return @($routes)
+}
+
 function Complete-AudioBinaryReceipt(
     [System.Diagnostics.Process]$Process,
     [bool]$ClosedNormally,
-    [object[]]$ProcessTree
+    [object[]]$ProcessTree,
+    [object[]]$AudioSessionSamples,
+    [object[]]$AudioSessionRoutes
 ) {
     if (-not $ReceiptDirectory) { return }
     $Process.Refresh()
@@ -226,8 +270,19 @@ function Complete-AudioBinaryReceipt(
         tree = @($ProcessTree)
         webview_process_ids = @($ProcessTree | Where-Object { $_.name -eq 'msedgewebview2.exe' } |
             ForEach-Object { $_.pid })
+        active_audio_session_process_ids = @($AudioSessionRoutes |
+            ForEach-Object { $_.active_session_process_ids } | Sort-Object -Unique)
+        audio_session_routes = @($AudioSessionRoutes)
+        audio_session_samples = @($AudioSessionSamples | ForEach-Object {
+            [ordered]@{
+                observed_at_unix_ms = $_.ObservedAtUnixMs
+                process_id = $_.ProcessId
+                state = $_.State
+                peak = $_.Peak
+            }
+        })
     })
-    $receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $receiptFile -Encoding utf8NoBOM
+    $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $receiptFile -Encoding utf8NoBOM
 }
 
 function New-TestDirectory([string]$Directory) {
@@ -383,13 +438,44 @@ function Test-NativeAudio {
         }
         $audioApp = Start-App $audioDirectory
         $null = Get-ReadyWindow $audioApp
+        $audioResults = if ($ReceiptDirectory) {
+            Join-Path $ReceiptDirectory 'audio-results.json'
+        } else {
+            Join-Path $env:RUNNER_TEMP 'consilium-native-audio-results.json'
+        }
+        $audioSessionSamples = @()
+        [ConsiliumAudioSessionTracker]::Start()
+        try {
+            node ./scripts/windows-preview-audio-smoke.mjs $port $fixture $audioResults
+            $audioExitCode = $LASTEXITCODE
+        } finally {
+            $audioSessionSamples = @([ConsiliumAudioSessionTracker]::Stop())
+        }
         $audioProcessTree = @(Get-AudioProcessTree $audioApp.Id)
+        $treeIds = [System.Collections.Generic.HashSet[uint32]]::new()
+        foreach ($process in $audioProcessTree) { $null = $treeIds.Add([uint32]$process.pid) }
+        $processAudioSessionSamples = @($audioSessionSamples | Where-Object {
+            $treeIds.Contains([uint32]$_.ProcessId)
+        })
+        $audioSessionRoutes = @(Get-AudioRouteSessions $processAudioSessionSamples $audioProcessTree $audioResults)
         $webviewProcessIds = @($audioProcessTree | Where-Object { $_.name -eq 'msedgewebview2.exe' } |
             ForEach-Object { $_.pid })
+        $activeAudioSessionProcessIds = @($audioSessionRoutes |
+            ForEach-Object { $_.active_session_process_ids } | Sort-Object -Unique)
         Write-Output "Audio capture target PID $($audioApp.Id); WebView2 process-tree PIDs $($webviewProcessIds -join ', ')."
-        $audioResults = if ($ReceiptDirectory) { Join-Path $ReceiptDirectory 'audio-results.json' } else { '' }
-        node ./scripts/windows-preview-audio-smoke.mjs $port $fixture $audioResults
-        if ($LASTEXITCODE -ne 0) {
+        Write-Output "Measured active Windows audio-session PID(s) $($activeAudioSessionProcessIds -join ', ') in the Consilium process tree."
+        foreach ($route in $audioSessionRoutes) {
+            Write-Output "Audio route '$($route.name)' used active session PID(s) $($route.active_session_process_ids -join ', ') across $($route.active_session_samples) peak samples."
+        }
+        $missingRouteSession = @($audioSessionRoutes | Where-Object {
+            @($_.active_session_process_ids).Count -eq 0
+        }).Count -gt 0 -or $audioSessionRoutes.Count -ne 3
+        $trackerFailure = [ConsiliumAudioSessionTracker]::Failure
+        if ($audioExitCode -ne 0 -or $trackerFailure -or $missingRouteSession) {
+            if ($trackerFailure) { Write-Output "Windows audio-session tracking failed: $trackerFailure" }
+            if ($missingRouteSession) {
+                Write-Output 'One or more playback routes had no measured active Windows audio session in the Consilium process tree.'
+            }
             $audioApp.Refresh()
             if ($audioApp.HasExited) { Write-Output "The test app exited with code $($audioApp.ExitCode)." }
             else { Write-Output 'The test app process was still running.' }
@@ -409,12 +495,12 @@ function Test-NativeAudio {
             Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue |
                 Where-Object { $_.Message -match '\b(consilium|msedgewebview2)\.exe\b' } |
                 Select-Object -First 3 -ExpandProperty Message | Write-Output
-            Complete-AudioBinaryReceipt $audioApp $false $audioProcessTree
+            Complete-AudioBinaryReceipt $audioApp $false $audioProcessTree $processAudioSessionSamples $audioSessionRoutes
             throw 'The installed Windows audio checks failed.'
         }
         Close-App $audioApp
         $audioApp.Refresh()
-        Complete-AudioBinaryReceipt $audioApp $true $audioProcessTree
+        Complete-AudioBinaryReceipt $audioApp $true $audioProcessTree $processAudioSessionSamples $audioSessionRoutes
         Write-Output "The installed audio-test app closed normally with exit code $($audioApp.ExitCode)."
     } finally {
         foreach ($path in $configured) {

@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 const script = await readFile(new URL("../scripts/windows-preview-instance-smoke.ps1", import.meta.url), "utf8");
 const workflow = await readFile(new URL("../.github/workflows/windows-preview-acceptance.yml", import.meta.url), "utf8");
 const audio = await readFile(new URL("../scripts/windows-preview-audio-smoke.mjs", import.meta.url), "utf8");
+const sessions = await readFile(new URL("../scripts/windows-audio-session-tracker.cs", import.meta.url), "utf8");
 
 test("Windows preview acceptance pins the real Consilium main window", () => {
   assert.match(script, /EnumWindows\(/);
@@ -60,4 +61,16 @@ test("Windows audio acceptance requires fresh sustained silence after playback",
   assert.match(audio, /postEndFrames >= 4 && result\.postEndSpanMs >= 500/);
   assert.match(audio, /postEndFrames >= 4 && readAloud\.postEndSpanMs >= 500/);
   assert.match(audio, /postEndPeak < 0\.002/);
+});
+
+test("Windows audio acceptance identifies the active rendering-session PIDs", () => {
+  assert.match(sessions, /IConsiliumAudioSessionManager2/);
+  assert.match(sessions, /GetProcessId\(out uint processId\)/);
+  assert.match(sessions, /GetPeakValue\(out peak\)/);
+  assert.match(script, /Get-AudioRouteSessions/);
+  assert.match(script, /active_audio_session_process_ids/);
+  assert.match(script, /Measured active Windows audio-session PID\(s\)/);
+  assert.match(script, /\$audioSessionRoutes\.Count -ne 3/);
+  assert.match(audio, /playbackStartedAtUnixMs/);
+  assert.match(audio, /playbackEndedAtUnixMs/);
 });
