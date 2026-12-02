@@ -55,6 +55,17 @@ test("localOnly falls back to the best local voice for the same AI", () => {
   ];
   assert.equal(pickVoice("claude", voices).name, voices[0].name);
   assert.equal(pickVoice("claude", voices, "", true).name, "Daniel");
-  // With no local voice installed, an online one is still better than silence.
-  assert.equal(pickVoice("claude", voices.slice(0, 1), "", true).name, voices[0].name);
+  // Local-only mode must never return an online voice.
+  assert.equal(pickVoice("claude", voices.slice(0, 1), "", true), null);
+});
+
+test("local-only selection excludes an explicitly chosen online voice", () => {
+  const online = {
+    name: "Microsoft Ryan Online (Natural) - English (United Kingdom)",
+    localService: false,
+  };
+  const local = { name: "Daniel", localService: true };
+  assert.equal(pickVoice("claude", [online, local], online.name, true), local);
+  assert.equal(pickVoice("claude", [online], online.name, true), null);
+  assert.equal(pickVoice("claude", [], online.name, true), null);
 });

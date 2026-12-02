@@ -70,18 +70,20 @@ function localVoicesOnly(): boolean {
   return navigator.onLine === false || Date.now() < onlineVoicesFailedUntil;
 }
 
-export function voiceFor(agent: string): SpeechSynthesisVoice | null {
+export function voiceFor(agent: string, localOnly = localVoicesOnly()): SpeechSynthesisVoice | null {
   // Prefers Windows "Natural" and macOS Premium/Enhanced voices; see voice-pick.mjs. Windows
   // Natural voices run on Microsoft's servers, so offline the best local voice stands in.
-  return pickVoice(agent, availableVoices(), loadVoiceChoices()[agent], localVoicesOnly());
+  return pickVoice(agent, availableVoices(), loadVoiceChoices()[agent], localOnly);
 }
 
 /** Reads a short sample in an AI's voice, for the Settings picker. */
 export function previewVoice(agent: string, name: string) {
   if (!synth) return;
   synth.cancel();
+  const localOnly = localVoicesOnly();
+  const v = voiceFor(agent, localOnly);
+  if (localOnly && !v) return;
   const u = new SpeechSynthesisUtterance(`Hello, this is ${name}.`);
-  const v = voiceFor(agent);
   if (v) u.voice = v;
   u.pitch = PITCH[agent] ?? 1;
   synth.speak(u);
@@ -108,7 +110,7 @@ export interface VoicePlaybackState {
  * synthesiser has gone quiet, and a generation counter ignores late or duplicate end events.
  */
 export class Speaker {
-  private queue: { agent: string; name: string; text: string }[] = [];
+  private queue: { agent: string; name: string; text: string; localOnly?: boolean }[] = [];
   private current: VoicePlaybackItem | null = null;
   private utterance: SpeechSynthesisUtterance | null = null;
   private gen = 0;
@@ -136,8 +138,10 @@ export class Speaker {
     if (!synth || this.current || this.queue.length > 0) return;
     const phrases = ["Thinking…", "One moment…", "On it…", "Checking that…"];
     const phrase = phrases[Math.floor(Math.random() * phrases.length)];
+    const localOnly = localVoicesOnly();
+    const v = voiceFor(agent, localOnly);
+    if (localOnly && !v) return;
     const u = new SpeechSynthesisUtterance(phrase);
-    const v = voiceFor(agent);
     if (v) u.voice = v;
     u.rate = 1.15;
     u.pitch = PITCH[agent] ?? 1;
@@ -175,8 +179,14 @@ export class Speaker {
     this.current = { agent: item.agent, name: item.name };
     this.paused = false;
     this.report();
+    const localOnly = item.localOnly === true || localVoicesOnly();
+    const v = voiceFor(item.agent, localOnly);
+    if (localOnly && !v) {
+      // No local voice is available. An unspecified default could use the network.
+      this.next();
+      return;
+    }
     const u = new SpeechSynthesisUtterance(item.text);
-    const v = voiceFor(item.agent);
     if (v) u.voice = v;
     u.pitch = PITCH[item.agent] ?? 1;
     const done = () => {
@@ -190,10 +200,10 @@ export class Speaker {
     u.onerror = (ev: SpeechSynthesisErrorEvent) => {
       // An online voice that fails before making a sound (no connection, service down) is retried
       // once with the best local voice, and online voices are skipped for a minute.
-      const retry = !sounded && v && !v.localService && ev.error !== "canceled" && ev.error !== "interrupted";
+      const retry = !item.localOnly && !sounded && v && !v.localService && ev.error !== "canceled" && ev.error !== "interrupted";
       if (retry && gen === this.gen && this.utterance === u) {
         onlineVoicesFailedUntil = Date.now() + 60_000;
-        this.queue.unshift(item);
+        this.queue.unshift({ ...item, localOnly: true });
         this.next();
         return;
       }

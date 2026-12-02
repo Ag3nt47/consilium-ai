@@ -30,7 +30,7 @@ export function voiceBaseName(name) {
  */
 export function pickVoice(agent, voices, chosen = "", localOnly = false) {
   // Offline, or after an online voice failed: only voices that run on this computer.
-  if (localOnly && voices.some((v) => v.localService)) voices = voices.filter((v) => v.localService);
+  if (localOnly) voices = voices.filter((v) => v.localService);
   if (!voices.length) return null;
   if (chosen) {
     const exact = voices.find((v) => v.name === chosen);
