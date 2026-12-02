@@ -666,6 +666,7 @@ dependencies = [
 name = "consilium"
 version = "0.3.67"
 dependencies = [
+ "cc",
  "chacha20poly1305",
  "dirs",
  "flate2",
