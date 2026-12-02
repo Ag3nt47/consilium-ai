@@ -1787,7 +1787,7 @@ pub fn run() {
     builder
         // Plugin setup runs after the single-instance guard and before configured webviews.
         // Builder::setup runs after webview creation, too late to move the resolved live.old.
-        .plugin(tauri::plugin::Builder::new("live-ui-startup")
+        .plugin(tauri::plugin::Builder::<tauri::Wry, ()>::new("live-ui-startup")
             .setup(|_app, _api| {
                 if let (Some(live), Some(data)) = (LIVE.get(), data_dir()) {
                     live.tidy(&data);
