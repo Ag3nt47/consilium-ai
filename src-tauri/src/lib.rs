@@ -6,6 +6,7 @@ mod agents;
 mod apiagent;
 mod attach;
 mod autocontinue;
+mod azure_speech;
 mod bench;
 mod bluetooth;
 mod build_id;
@@ -2080,7 +2081,10 @@ pub fn run() {
             session_safety_restore,
             get_peer_resources,
             request_peer_resources,
-            broadcast_host_resources
+            broadcast_host_resources,
+            azure_speech::azure_speech_region,
+            azure_speech::set_azure_speech,
+            azure_speech::synthesize_azure_speech
         ])
         .build(context)
         .expect("error while starting Consilium")
