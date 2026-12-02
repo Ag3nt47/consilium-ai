@@ -205,7 +205,7 @@ async function testVoiceChat() {
     player.buffer = buffer;
     player.connect(destination);
     await context.resume();
-    player.start(context.currentTime + 0.5);
+    player.start(context.currentTime + 1.5);
     const stream = destination.stream;
     streams.push(stream);
     return stream;
@@ -222,7 +222,8 @@ async function testVoiceChat() {
     voiceToggle().click();
     let drewSpeech = false;
     let posted;
-    for (let i = 0; i < 220 && !posted; i++) {
+    let dictationStatus;
+    for (let i = 0; i < 475 && !posted; i++) {
       const canvas = document.querySelector(".voice-viz.user canvas");
       if (canvas) {
         const row = canvas.getContext("2d").getImageData(0, 10, canvas.width, 1).data;
@@ -230,15 +231,21 @@ async function testVoiceChat() {
       }
       const status = document.querySelector(".voice-heard[role='status']")?.textContent;
       if (status?.startsWith("Local dictation:")) throw new Error(status.trim());
+      dictationStatus = document.querySelector(".voice-heard")?.textContent?.trim();
       posted = [...document.querySelectorAll("article.msg.from-human")]
         .map((article) => article.textContent)
         .find((text) => /the council verified the transcription/i.test(text));
       if (!posted) await pause();
     }
-    if (!posted) throw new Error("The microphone fixture was not sent as a human chat message");
     voiceToggle().click();
     for (let i = 0; i < 30 && streams.some((stream) => stream.active); i++) await pause();
-    return { drewSpeech, captureCount: streams.length, captureClosed: streams.every((stream) => !stream.active) };
+    return {
+      posted: Boolean(posted),
+      drewSpeech,
+      dictationStatus,
+      captureCount: streams.length,
+      captureClosed: streams.every((stream) => !stream.active),
+    };
   } finally {
     if (voiceToggle()?.classList.contains("on")) voiceToggle().click();
     media.getUserMedia = original;
@@ -335,6 +342,11 @@ try {
       return true;
     }, [chunk, offset, sampleBytes.length / 2]);
   }
+  await check("Installed Whisper fixture", async () => {
+    const transcript = await evaluate(testInstalledWhisper, [], 60_000);
+    assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);
+    console.log("Verified local Whisper transcription in installed Windows Consilium:", transcript.text);
+  });
   await check("Installed voice chat", async () => {
     const reduce = process.env.CHECK_REDUCED_MOTION === "true";
     if (reduce) {
@@ -343,10 +355,11 @@ try {
       }, 10_000);
       assert.equal(await evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), true);
     }
-    const microphone = await evaluate(testVoiceChat);
+    const microphone = await evaluate(testVoiceChat, [], 60_000);
     console.log("Microphone diagnostics:", JSON.stringify(microphone));
     assert.equal(microphone.captureCount, 1);
     assert.equal(microphone.captureClosed, true);
+    assert.equal(microphone.posted, true);
     assert.equal(microphone.drewSpeech, true);
     console.log("Verified one shared microphone capture drove both the meter and a transcribed chat message, then closed.",
       reduce ? "(Reduced motion enabled.)" : "");
@@ -358,11 +371,6 @@ try {
     assert.ok(readAloud.started && readAloud.finished && readAloud.local, JSON.stringify(readAloud));
     assert.ok(readAloud.activeFrames >= 2, JSON.stringify(readAloud));
     console.log("Verified the installed Settings preview selected a local voice and produced measured speech:", readAloud.voice);
-  });
-  await check("Installed Whisper fixture", async () => {
-    const transcript = await evaluate(testInstalledWhisper, [], 60_000);
-    assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);
-    console.log("Verified local Whisper transcription in installed Windows Consilium:", transcript.text);
   });
   await check("Web Audio and WASAPI playback", async () => {
     const result = await evaluate(testInstalledAudio);

@@ -267,6 +267,7 @@ function Close-App([System.Diagnostics.Process]$Process) {
 }
 
 function Test-NativeAudio {
+    Write-Output "Runner CPU supports AVX2=$([System.Runtime.Intrinsics.X86.Avx2]::IsSupported), AVX512F=$([System.Runtime.Intrinsics.X86.Avx512F]::IsSupported)."
     $audioDirectory = Join-Path $env:RUNNER_TEMP 'consilium-native-audio-profile'
     New-TestDirectory $audioDirectory
     $modelDirectory = Join-Path $audioDirectory 'transcription'
