@@ -1761,7 +1761,9 @@ fn register_quick_summon(app: &AppHandle) -> bool {
 pub fn run() {
     let mut context = tauri::generate_context!();
     if let Some(data) = data_dir() {
-        let live = liveui::Live::open(&data);
+        // Read-only: a duplicate launch reaches this before the single-instance guard closes it,
+        // so disk cleanup waits for the plugin setup immediately after that guard.
+        let live = liveui::Live::resolve(&data);
         let built_in = context.set_assets(Box::new(NoAssets));
         context.set_assets(Box::new(liveui::LiveAssets { built_in, live: live.clone() }));
         let _ = LIVE.set(live);
@@ -1783,6 +1785,16 @@ pub fn run() {
         ));
     }
     builder
+        // Plugin setup runs after the single-instance guard and before configured webviews.
+        // Builder::setup runs after webview creation, too late to move the resolved live.old.
+        .plugin(tauri::plugin::Builder::new("live-ui-startup")
+            .setup(|_app, _api| {
+                if let (Some(live), Some(data)) = (LIVE.get(), data_dir()) {
+                    live.tidy(&data);
+                }
+                Ok(())
+            })
+            .build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
