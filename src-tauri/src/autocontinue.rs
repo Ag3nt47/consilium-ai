@@ -172,11 +172,14 @@ pub fn wake(events: &[Event], local: &Board, candidates: &[String], auto_run: bo
 /// Lines that make a message more than a status report.
 const ACTION_PREFIXES: [&str; 5] = ["TASK:", "REQUEST:", "REMEMBER:", "ADD_AI:", "WITHDRAW:"];
 
-/// How a short status-only reply opens. Matched at the start only, so "Merged #396; waiting on
-/// the release" (real progress) still wakes its author next round.
-const WAITING_OPENERS: [&str; 9] = [
-    "wait:", "waiting", "still waiting", "i'm waiting", "i'm still waiting", "i am still waiting",
-    "nothing has changed", "nothing changed", "nothing to act on",
+/// How each sentence of a status-only reply opens. Every sentence has to match, so "Merged #396;
+/// waiting on the release" or "Waiting on CI. I found a bug and will fix it" (real progress) still
+/// wakes its author next round. Bare "waiting" only counts as a whole sentence, so "Waiting
+/// detection is fixed" isn't a waiting line.
+const WAITING_OPENERS: [&str; 15] = [
+    "wait:", "waiting on ", "waiting for ", "waiting until ", "still waiting", "i'm waiting",
+    "i'm still waiting", "i am waiting", "i am still waiting", "nothing has changed",
+    "nothing changed", "nothing to act on", "nothing new", "no change", "holding until ",
 ];
 
 /// A reply that only reports waiting: PASS, a "had nothing to add" note, `WAIT: <event>`, or a
@@ -199,8 +202,16 @@ pub fn is_waiting_line(e: &Event) -> bool {
     {
         return false;
     }
-    let first = text.split(['.', '\n']).next().unwrap_or("").trim().to_ascii_lowercase().replace('’', "'");
-    WAITING_OPENERS.iter().any(|o| first.starts_with(o))
+    let lower = text.to_ascii_lowercase().replace('’', "'");
+    if let Some(event) = lower.strip_prefix("wait:") {
+        // `WAIT: <event>` names one event on one line; anything after it is a report.
+        return !event.trim().is_empty() && !lower.contains('\n');
+    }
+    // Sentences end at ". ", "! ", "? ", ";" or a line break; "v0.3.67" stays one word.
+    let flat = lower.replace(['\n', ';'], ". ").replace(['!', '?'], ".");
+    let mut sentences = flat.split(". ").map(|s| s.trim().trim_end_matches('.').trim()).filter(|s| !s.is_empty()).peekable();
+    sentences.peek().is_some()
+        && sentences.all(|s| s == "waiting" || WAITING_OPENERS.iter().any(|o| s.starts_with(o)))
 }
 
 /// `id`'s newest local word since the human wrote was a waiting line, and nothing after it is
@@ -884,10 +895,32 @@ mod tests {
         let members3 = ids(&["claude", "gpt", "gemini"]);
         let mut named = base.clone();
         named.push(ev(4, 40, "gemini", "message", "WAIT: ci abc", vec![]));
-        named.push(ev(5, 50, "gemini", "message", "Waiting. @claude please merge #397 now that it's green", vec![]));
+        named.push(ev(5, 50, "gemini", "message", "Still waiting on @claude to merge #397.", vec![]));
         let w = wake(&named, &b, &members3, true);
         assert_eq!(w.woken, ids(&["claude"]));
         assert_eq!(w.skipped_waiting, 2);
+    }
+
+    #[test]
+    fn command_output_wakes_an_owner_after_pass_or_wait() {
+        let members = ids(&["claude"]);
+        let b = board(Status::Doing, 1);
+        for quiet in ["PASS", "WAIT: cargo check"] {
+            let mut events = vec![
+                ev(1, 10, "human", "message", "go", vec![]),
+                ev(2, 20, "claude", "message", "Here is the check:\n```bash\ncargo check\n```", vec![]),
+                ev(3, 30, "claude", "message", quiet, vec![]),
+            ];
+            assert_eq!(wake(&events, &b, &members, true).skipped_waiting, 1, "{quiet} sleeps");
+            // A box's result arrives in the human's name but doesn't restart the round count.
+            let out = format!("{RAN}Claude's message (exit 0, succeeded, 4.0 s):\n```text\nFinished\n```");
+            events.push(ev(4, 40, "human", "message", &out, vec![]));
+            assert_eq!(since_human_start(&events), 1, "box output isn't the human writing");
+            assert_eq!(wake(&events, &b, &members, true).woken, members, "{quiet} then box output wakes");
+            let denied = format!("{DENIED}Claude's message.");
+            events[3] = ev(4, 40, "human", "message", &denied, vec![]);
+            assert_eq!(wake(&events, &b, &members, true).woken, members, "{quiet} then a Deny wakes");
+        }
     }
 
     #[test]
@@ -899,6 +932,14 @@ mod tests {
         assert!(!line("Merged #396 as ca5a003; waiting on the release next."));
         assert!(!line("Waiting on CI.\nTASK: done #4"));
         assert!(!line("Waiting on the box below:\n```bash\nls\n```"));
+        assert!(line("Waiting on v0.3.67 to publish."));
+        assert!(line("Waiting"));
+        // A waiting opener followed by real work is a progress report (#398 review).
+        assert!(!line("Waiting detection is fixed; tests passed. Next I'll review command routing."));
+        assert!(!line("Waiting on CI. I found a routing bug and will fix it next."));
+        assert!(!line("Waiting on CI; fixed the flaky test meanwhile."));
+        assert!(!line("WAIT: ci abc\nAlso pushed the fix."));
+        assert!(!line("WAIT:"));
         assert!(!is_waiting_line(&ev(1, 1, "claude", "message", "Waiting for you", vec!["ok?".into()])));
         assert!(is_waiting_line(&ev(1, 1, "gpt", "system", "ChatGPT had nothing to add.", vec![])));
     }
