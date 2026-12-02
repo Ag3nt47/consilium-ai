@@ -1,0 +1,141 @@
+param(
+    [Parameter(Mandatory)][string]$Installer,
+    [switch]$CheckProfiles
+)
+
+$ErrorActionPreference = 'Stop'
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not $IsWindows) {
+    throw 'This test uses the default Windows profile of a disposable hosted runner.'
+}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ConsiliumPreviewWindow {
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindowAsync(IntPtr window, int command);
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr window);
+}
+'@
+
+$installed = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+$children = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+
+function Wait-For([scriptblock]$Condition, [string]$Failure, [int]$Seconds = 20) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if (& $Condition) { return }
+        Start-Sleep -Milliseconds 150
+    } while ($deadline.Elapsed.TotalSeconds -lt $Seconds)
+    throw $Failure
+}
+
+function Install-Preview {
+    $setup = Start-Process -FilePath $Installer -ArgumentList '/S', '/UPDATE' -Wait -PassThru
+    if ($setup.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $installed -PathType Leaf)) {
+        throw "Windows preview installation failed with exit code $($setup.ExitCode)."
+    }
+}
+
+function New-TestDirectory([string]$Directory) {
+    New-Item -ItemType Directory -Path $Directory -Force | Out-Null
+    $settings = Join-Path $Directory 'council.json'
+    if (Test-Path -LiteralPath $settings) {
+        throw "A profile already exists in the hosted test directory: $Directory"
+    }
+    '{"auto_install_updates":false,"members":[]}' | Set-Content -LiteralPath $settings
+}
+
+function Start-App([string]$DataDirectory = '') {
+    if ($DataDirectory) { $env:CONSILIUM_DATA = $DataDirectory }
+    else { $env:CONSILIUM_DATA = $null }
+    $process = Start-Process -FilePath $installed -PassThru
+    $children.Add($process)
+    return $process
+}
+
+function Get-ReadyWindow([System.Diagnostics.Process]$Process) {
+    Wait-For {
+        $Process.Refresh()
+        if ($Process.HasExited) { throw "The installed app exited while launching ($($Process.ExitCode))." }
+        $Process.MainWindowHandle -ne [IntPtr]::Zero -and $Process.Responding
+    } 'The installed app did not open a responsive desktop window.'
+    return $Process.MainWindowHandle
+}
+
+function Test-Duplicate([System.Diagnostics.Process]$Primary, [string]$Alias = '') {
+    $window = Get-ReadyWindow $Primary
+    $minimize = 6 # SW_MINIMIZE
+    if (-not [ConsiliumPreviewWindow]::ShowWindowAsync($window, $minimize)) {
+        throw 'Could not minimize the original test window.'
+    }
+    Wait-For { [ConsiliumPreviewWindow]::IsIconic($window) } 'The original test window did not minimize.'
+
+    $duplicate = Start-App $Alias
+    if (-not $duplicate.WaitForExit(15000) -or $duplicate.ExitCode -ne 0) {
+        throw 'The second launch did not exit successfully.'
+    }
+    Wait-For {
+        $Primary.Refresh()
+        -not $Primary.HasExited -and $Primary.MainWindowHandle -eq $window -and
+            $Primary.Responding -and -not [ConsiliumPreviewWindow]::IsIconic($window)
+    } 'The duplicate launch did not restore the original window.'
+}
+
+function Close-App([System.Diagnostics.Process]$Process) {
+    $Process.Refresh()
+    if ($Process.HasExited) { return }
+    if (-not $Process.CloseMainWindow() -or -not $Process.WaitForExit(15000)) {
+        throw 'The original app did not exit after a normal window close.'
+    }
+}
+
+try {
+    $appData = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+    $defaultDirectory = Join-Path $appData 'io.github.ag3nt47.consilium'
+    New-TestDirectory $defaultDirectory
+    Install-Preview
+
+    $primary = Start-App
+    Test-Duplicate $primary
+    Close-App $primary
+    Write-Output 'The installed default-profile duplicate restored the original window and exited.'
+
+    $marker = Join-Path $defaultDirectory 'preview-acceptance-marker.txt'
+    'preserve this profile' | Set-Content -LiteralPath $marker
+    Install-Preview
+    if ((Get-Content -LiteralPath $marker) -ne 'preserve this profile') {
+        throw 'The update did not preserve the existing profile marker.'
+    }
+    $relaunched = Start-App
+    Test-Duplicate $relaunched
+    Write-Output 'The standard update install preserved the profile and the relaunched app restored its original window.'
+
+    if ($CheckProfiles) {
+        $profileA = Join-Path $env:RUNNER_TEMP 'consilium-instance-profile-a'
+        $profileB = Join-Path $env:RUNNER_TEMP 'consilium-instance-profile-b'
+        $aliasA = Join-Path $env:RUNNER_TEMP 'consilium-instance-profile-a-alias'
+        New-TestDirectory $profileA
+        New-TestDirectory $profileB
+        New-Item -ItemType Junction -Path $aliasA -Target $profileA | Out-Null
+        $first = Start-App $profileA
+        $second = Start-App $profileB
+        $null = Get-ReadyWindow $second
+        Test-Duplicate $first $aliasA
+        $null = Get-ReadyWindow $second
+        $null = Get-ReadyWindow $relaunched
+        Write-Output 'Distinct profiles coexisted and a junction activation restored its owning window.'
+    }
+} finally {
+    $env:CONSILIUM_DATA = $null
+    foreach ($process in $children) {
+        $process.Refresh()
+        if (-not $process.HasExited) {
+            if (-not $process.CloseMainWindow() -or -not $process.WaitForExit(5000)) {
+                Stop-Process -InputObject $process -ErrorAction SilentlyContinue
+            }
+        }
+        $process.Dispose()
+    }
+}
