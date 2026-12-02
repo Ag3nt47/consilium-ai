@@ -182,9 +182,9 @@ function Write-WindowInventory([System.Diagnostics.Process]$Process, [object[]]$
     foreach ($candidate in $Candidates) {
         $title = $candidate.Title.Replace("'", "''")
         $class = $candidate.ClassName.Replace("'", "''")
-        Write-Host ("Window candidate: hwnd=0x{0:X} pid={1} title='{2}' class='{3}' visible={4} " +
+        Write-Host (("Window candidate: hwnd=0x{0:X} pid={1} title='{2}' class='{3}' visible={4} " +
             "responsive={5} style=0x{6:X16} exStyle=0x{7:X16} toolWindow={8} " +
-            "client=({9},{10})-({11},{12}) size={13}x{14}" -f
+            "client=({9},{10})-({11},{12}) size={13}x{14}") -f
             $candidate.Handle.ToInt64(), $candidate.ProcessId, $title, $class,
             $candidate.Visible, $candidate.Responsive, $candidate.Style, $candidate.ExtendedStyle,
             $candidate.ToolWindow, $candidate.ClientLeft, $candidate.ClientTop,
