@@ -20,7 +20,7 @@
 
 use crate::peer_protocol::{PacketKind, PeerPacket, ReplayDisposition, ReplayLedger};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -3105,22 +3105,26 @@ fn seal_key(key: &[u8]) -> Vec<u8> {
 }
 
 fn seal(from: &str, key: &[u8], packet: &PeerPacket) -> Result<String, String> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&seal_key(key)));
+    let cipher = ChaCha20Poly1305::new_from_slice(&seal_key(key))
+        .map_err(|_| "bad frame key".to_string())?;
     let nonce_bytes = &uuid::Uuid::new_v4().into_bytes()[..12];
+    let nonce = <&Nonce>::try_from(nonce_bytes).map_err(|_| "bad frame nonce".to_string())?;
     let plain = serde_json::to_vec(packet).map_err(|e| e.to_string())?;
     let c = cipher
-        .encrypt(Nonce::from_slice(nonce_bytes), Payload { msg: &plain, aad: from.as_bytes() })
+        .encrypt(nonce, Payload { msg: &plain, aad: from.as_bytes() })
         .map_err(|_| "couldn't seal frame".to_string())?;
     serde_json::to_string(&Wire::Sealed { from: from.to_string(), n: hex(nonce_bytes), c: hex(&c) })
         .map_err(|e| e.to_string())
 }
 
 fn open(from: &str, key: &[u8], n: &str, c: &str) -> Result<PeerPacket, String> {
-    let nonce = decode_hex(n).filter(|n| n.len() == 12).ok_or("bad frame nonce")?;
+    let nonce_bytes = decode_hex(n).ok_or("bad frame nonce")?;
+    let nonce = <&Nonce>::try_from(nonce_bytes.as_slice()).map_err(|_| "bad frame nonce")?;
     let c = decode_hex(c).ok_or("bad frame")?;
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&seal_key(key)));
+    let cipher = ChaCha20Poly1305::new_from_slice(&seal_key(key))
+        .map_err(|_| "bad frame key".to_string())?;
     let plain = cipher
-        .decrypt(Nonce::from_slice(&nonce), Payload { msg: &c, aad: from.as_bytes() })
+        .decrypt(nonce, Payload { msg: &c, aad: from.as_bytes() })
         .map_err(|_| "frame failed authentication".to_string())?;
     serde_json::from_slice(&plain).map_err(|_| "malformed packet".into())
 }
@@ -4514,6 +4518,9 @@ mod tests {
         let mut bad = c.clone();
         bad.replace_range(0..2, if &c[0..2] == "00" { "01" } else { "00" });
         assert!(open(&from, &key, &n, &bad).is_err());
+        for bad_nonce in [String::new(), n[..n.len() - 2].to_string(), format!("{n}{n}"), format!("g{}", &n[1..])] {
+            assert_eq!(open(&from, &key, &bad_nonce, &c).unwrap_err(), "bad frame nonce");
+        }
         assert_eq!(with_port("192.168.1.5", PORT), "192.168.1.5:8470");
         assert_eq!(with_port("pc.local:9000", PORT), "pc.local:9000");
     }
