@@ -698,7 +698,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: after a restart or a switch to another chat and back, the council boxes show who is working again. A GitHub emblem now shows when Consilium is checking GitHub or downloading an update. On macOS one update button replaces the banner and the separate update buttons, and each release has a single Mac download. On Windows the idle security scan and opening apps no longer flash a console window.";
+const WHATS_NEW: &str = "What's new: Delete all conversations now stops active chats, waits for their files to be released, and reliably removes every conversation. Deleted conversations also stay deleted when linked computers send late updates, and file-removal failures are reported instead of silently leaving conversations behind.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
