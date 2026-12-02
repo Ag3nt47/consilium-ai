@@ -122,7 +122,7 @@ pub fn decision_board(local: &Board, targets: &[String]) -> Board {
 #[derive(Debug, Default, PartialEq)]
 pub struct Wake {
     pub woken: Vec<String>,
-    /// Their last word was "waiting" (or PASS) and nothing since has addressed them.
+    /// A durable wait is active or their last reply was a waiting line and nothing woke them.
     pub skipped_waiting: usize,
     /// No open task of theirs, no unowned task, and no approved request of theirs.
     pub skipped_no_task: usize,
@@ -140,18 +140,16 @@ impl Wake {
     }
 }
 
-/// Only a candidate with actionable work (or genuinely unassigned work) is asked
-/// again automatically. Auto-run's outstanding local approvals still resume their own asker,
-/// even if that request did not create a task. Direct human asks do not use this filter.
-pub fn targets(events: &[Event], local: &Board, candidates: &[String], auto_run: bool) -> Vec<String> {
-    wake(events, local, candidates, auto_run).woken
-}
-
-/// `targets`, with the skipped counts. A candidate whose newest message since the human wrote
-/// only said it is waiting is left asleep until something wakes it: a Consilium note (a CI or
-/// release result), a command box's output, or a message addressed to it. Rounds of every AI
-/// re-posting "still waiting" were the largest token cost of a long auto-continued chat.
-pub fn wake(events: &[Event], local: &Board, candidates: &[String], auto_run: bool) -> Wake {
+/// Selects candidates with actionable work, unassigned work, or an outstanding local approval.
+/// An approval can wake an agent after a conversational waiting line. A durable wait takes
+/// precedence because the council would skip that agent and leave its approval undelivered.
+pub fn wake(
+    events: &[Event],
+    local: &Board,
+    candidates: &[String],
+    auto_run: bool,
+    is_waiting: impl Fn(&str) -> bool,
+) -> Wake {
     let open: Vec<_> = local.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since = &events[since_human_start(events)..];
     let asking = if auto_run { unanswered_owned(since) } else { vec![] };
@@ -160,7 +158,7 @@ pub fn wake(events: &[Event], local: &Board, candidates: &[String], auto_run: bo
         let asks = asking.iter().any(|(asker, _)| asker == id);
         if !asks && !open.iter().any(|t| t.owner.as_ref().is_none_or(|owner| owner == id)) {
             wake.skipped_no_task += 1;
-        } else if !asks && asleep(since, id) {
+        } else if is_waiting(id) || (!asks && asleep(since, id)) {
             wake.skipped_waiting += 1;
         } else {
             wake.woken.push(id.clone());
@@ -407,6 +405,10 @@ mod tests {
         names.iter().map(|name| (*name).into()).collect()
     }
 
+    fn targets(events: &[Event], local: &Board, candidates: &[String], auto_run: bool) -> Vec<String> {
+        wake(events, local, candidates, auto_run, |_| false).woken
+    }
+
     #[test]
     fn foreign_only_open_work_never_restarts_this_computer() {
         let members = ids(&["gpt", "claude", "gemini"]);
@@ -548,6 +550,25 @@ mod tests {
         let mut imported = events;
         imported[1].via = Some("MSI".into());
         assert!(targets(&imported, &Board::default(), &members, true).is_empty());
+    }
+
+    #[test]
+    fn a_durable_wait_keeps_its_request_pending_while_other_approvals_proceed() {
+        let members = ids(&["gpt", "claude"]);
+        let events = vec![
+            ev(1, 1, "human", "message", "go", vec![]),
+            ev(2, 2, "gpt", "message", "REQUEST: first?", vec!["first?".into()]),
+            ev(3, 3, "claude", "message", "REQUEST: second?", vec!["second?".into()]),
+        ];
+        let board = Board::default();
+        let wake = wake(&events, &board, &members, true, |agent| agent == "gpt");
+        assert_eq!(wake.woken, ids(&["claude"]));
+        let eligible = local_events(&events, &wake.woken);
+        let Decision::Continue(note) = decide(&eligible, &board, true) else {
+            panic!("the available asker's approval should proceed");
+        };
+        assert!(!note.contains("first?"));
+        assert!(note.contains("second?"));
     }
 
     #[test]
@@ -853,7 +874,7 @@ mod tests {
             ev(2, 20, "claude", "message", "WAIT: ci b10275e", vec![]),
             ev(3, 30, "gpt", "message", "PASS", vec![]),
         ];
-        let w = wake(&base, &b, &members, true);
+        let w = wake(&base, &b, &members, true, |_| false);
         assert!(w.woken.is_empty());
         assert_eq!(w.skipped_waiting, 2);
         assert_eq!(w.tally(), "Woke 0; skipped 2 waiting and 0 with no open task.");
@@ -861,17 +882,17 @@ mod tests {
         // A CI note wakes everyone waiting; auto-continue's own note doesn't.
         let mut own = base.clone();
         own.push(ev(4, 40, CONSILIUM, "system", &format!("{PREFIX} (round 2)"), vec![]));
-        assert_eq!(wake(&own, &b, &members, true).skipped_waiting, 2);
+        assert_eq!(wake(&own, &b, &members, true, |_| false).skipped_waiting, 2);
         let mut ci = base.clone();
         ci.push(ev(4, 40, CONSILIUM, "system", "GitHub checks passed for x main @abc (1 workflow).", vec![]));
-        assert_eq!(wake(&ci, &b, &members, true).woken, members);
+        assert_eq!(wake(&ci, &b, &members, true, |_| false).woken, members);
 
         // An @mention from a third AI wakes only the AI it names.
         let members3 = ids(&["claude", "gpt", "gemini"]);
         let mut named = base.clone();
         named.push(ev(4, 40, "gemini", "message", "@claude please merge #397.", vec![]));
         named.push(ev(5, 50, "gemini", "message", "WAIT: ci abc", vec![]));
-        let w = wake(&named, &b, &members3, true);
+        let w = wake(&named, &b, &members3, true, |_| false);
         assert_eq!(w.woken, ids(&["claude"]));
         assert_eq!(w.skipped_waiting, 2);
     }
@@ -886,15 +907,15 @@ mod tests {
                 ev(2, 20, "claude", "message", "Here is the check:\n```bash\ncargo check\n```", vec![]),
                 ev(3, 30, "claude", "message", quiet, vec![]),
             ];
-            assert_eq!(wake(&events, &b, &members, true).skipped_waiting, 1, "{quiet} sleeps");
+            assert_eq!(wake(&events, &b, &members, true, |_| false).skipped_waiting, 1, "{quiet} sleeps");
             // A box's result arrives in the human's name but doesn't restart the round count.
             let out = format!("{RAN}Claude's message (exit 0, succeeded, 4.0 s):\n```text\nFinished\n```");
             events.push(ev(4, 40, "human", "message", &out, vec![]));
             assert_eq!(since_human_start(&events), 1, "box output isn't the human writing");
-            assert_eq!(wake(&events, &b, &members, true).woken, members, "{quiet} then box output wakes");
+            assert_eq!(wake(&events, &b, &members, true, |_| false).woken, members, "{quiet} then box output wakes");
             let denied = format!("{DENIED}Claude's message.");
             events[3] = ev(4, 40, "human", "message", &denied, vec![]);
-            assert_eq!(wake(&events, &b, &members, true).woken, members, "{quiet} then a Deny wakes");
+            assert_eq!(wake(&events, &b, &members, true, |_| false).woken, members, "{quiet} then a Deny wakes");
         }
     }
 
@@ -927,7 +948,7 @@ mod tests {
             ev(1, 10, "human", "message", "go", vec![]),
             ev(2, 20, "claude", "message", "PASS", vec![]),
         ];
-        let w = wake(&events, &board(Status::Doing, 1), &members, true);
+        let w = wake(&events, &board(Status::Doing, 1), &members, true, |_| false);
         assert_eq!((w.woken.len(), w.skipped_waiting, w.skipped_no_task), (0, 1, 1));
     }
 }
