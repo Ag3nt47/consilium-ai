@@ -6,6 +6,7 @@ import { IN_APP } from "./api";
 import { fillSpectrumBands, microphone, type MicrophoneSnapshot } from "./microphone.mjs";
 import { OS } from "./platform";
 import { SILENT_PLAYBACK_BANDS, watchPlaybackSpectrum, type PlaybackSnapshot } from "./playback-spectrum.mjs";
+import { runMeterDrawing } from "./visualizer-motion.mjs";
 
 export type VisualizerStyle = "bars" | "orb";
 const KEY = "consilium.visualizer";
@@ -81,7 +82,6 @@ export function AgentVoiceMeter({ id, name, mode, status, detail, playback }: {
     const speaking = mode === "speaking";
     const amp = mode === "working" ? 0.35 : mode === "queued" ? 0.15 : 0;
     const seed = [...id].reduce((h, c) => h + c.charCodeAt(0), 0);
-    let raf = 0;
     const draw = (t: number) => {
       const sample = speaking ? samples.current : null;
       const levels = speaking ? sample?.bands ?? SILENT_PLAYBACK_BANDS : Array.from({ length: 10 }, (_, i) => {
@@ -112,10 +112,14 @@ export function AgentVoiceMeter({ id, name, mode, status, detail, playback }: {
         orb.style.transform = `scale(${0.85 + vol * 0.5})`;
         orb.style.boxShadow = `0 0 ${4 + vol * 18}px rgba(139, 92, 246, ${0.3 + vol * 0.6})`;
       }
-      if (!reduce && (amp > 0 || (speaking && state === "running"))) raf = requestAnimationFrame(draw);
     };
-    raf = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(raf);
+    return runMeterDrawing({
+      draw,
+      continuous: !reduce && (amp > 0 || (speaking && state === "running")),
+      // Reduced-motion and eco modes still refresh real measurements at 5 Hz.
+      // They suppress only decorative interpolation, not changes in actual audio.
+      sampled: reduce && speaking && state === "running",
+    });
   }, [mode, style, id, samples, state]);
 
   const measurement = mode === "speaking" && state !== "running"
