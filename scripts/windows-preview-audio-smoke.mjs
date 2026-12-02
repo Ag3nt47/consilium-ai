@@ -328,7 +328,6 @@ async function testVoiceChat() {
   const runtime = window.__TAURI_INTERNALS__;
   const media = navigator.mediaDevices;
   const original = media.getUserMedia;
-  const originalInvoke = runtime.invoke;
   const audioWorkletDescriptor = Object.getOwnPropertyDescriptor(window, "AudioWorkletNode");
   const NativeAudioWorkletNode = window.AudioWorkletNode;
   const streams = [];
@@ -339,16 +338,6 @@ async function testVoiceChat() {
   let voiceConversationId;
   let workletNodeCount = 0;
   let workletChunks = 0;
-
-  runtime.invoke = async function (command, args, options) {
-    const result = await originalInvoke.call(this, command, args, options);
-    if (command === "new_conversation") createdConversationId = result?.id;
-    if (command === "load_conversation" && args?.id === createdConversationId) {
-      loadedConversationId = args.id;
-    }
-    if (command === "set_voice" && args?.on === true) voiceConversationId = args.id;
-    return result;
-  };
 
   const InstrumentedAudioWorkletNode = new Proxy(NativeAudioWorkletNode, {
     construct(Target, args) {
@@ -397,24 +386,62 @@ async function testVoiceChat() {
   const pause = () => new Promise((resolve) => setTimeout(resolve, 80));
   const voiceToggle = () => document.querySelector("button.voice-toggle");
   try {
+    const conversationsBefore = await runtime.invoke("list_conversations");
+    const previousIds = new Set(conversationsBefore.map(({ id }) => id));
+    const previousActive = document.querySelector(".conv.active");
+    if (!previousActive) throw new Error("The previous conversation is not visibly active");
+    const previousMatches = conversationsBefore.filter(({ title }) => title === previousActive.title);
+    if (previousMatches.length !== 1) {
+      throw new Error("The previous active conversation could not be identified unambiguously");
+    }
+    // Add a harmless note to the old chat so its removal proves that the new chat's events have
+    // rendered. The active sidebar button alone changes before load_conversation necessarily wins.
+    const sentinelEvent = await runtime.invoke("set_voice", { id: previousMatches[0].id, on: false });
+    let previousMessageSentinel;
+    for (let i = 0; i < 125 && !previousMessageSentinel; i++) {
+      previousMessageSentinel = [...document.querySelectorAll("article.msg")]
+        .find((article) => article.textContent.includes(sentinelEvent.text));
+      if (!previousMessageSentinel) await pause();
+    }
+    if (!previousMessageSentinel) throw new Error("The previous-chat message sentinel did not render");
+
     const newChat = [...document.querySelectorAll("button")]
       .find((button) => button.textContent.trim() === "+ New conversation");
     if (!newChat) throw new Error("New conversation control is missing");
     newChat.click();
-    for (let i = 0; i < 250 && (!createdConversationId || loadedConversationId !== createdConversationId); i++) {
+    let createdConversation;
+    for (let i = 0; i < 250 && !createdConversation; i++) {
+      const listed = await runtime.invoke("list_conversations");
+      const added = listed.filter(({ id }) => !previousIds.has(id));
+      if (added.length > 1) throw new Error("More than one conversation appeared during the acceptance test");
+      createdConversation = added[0];
+      if (!createdConversation) await pause();
+    }
+    createdConversationId = createdConversation?.id;
+    for (let i = 0; i < 250 && loadedConversationId !== createdConversationId; i++) {
+      const active = document.querySelector(".conv.active");
+      if (active && active !== previousActive && active.title === createdConversation?.title
+          && !previousMessageSentinel.isConnected) {
+        loadedConversationId = createdConversationId;
+        break;
+      }
       await pause();
     }
-    if (!createdConversationId) throw new Error("New conversation did not return an ID");
+    if (!createdConversationId) throw new Error("The new conversation did not appear in list_conversations");
     if (loadedConversationId !== createdConversationId) {
-      throw new Error("The created conversation did not finish loading");
+      throw new Error("The created conversation did not finish rendering after the previous chat");
     }
-    // Let React apply the loaded events before consulting controls that also existed in the old chat.
-    await pause();
     if (!voiceToggle() || voiceToggle().disabled) throw new Error("Voice chat cannot be enabled");
     voiceToggle().click();
-    for (let i = 0; i < 250 && voiceConversationId !== createdConversationId; i++) await pause();
+    for (let i = 0; i < 250 && voiceConversationId !== createdConversationId; i++) {
+      const loaded = await runtime.invoke("load_conversation", { id: createdConversationId });
+      const voiceEvent = [...loaded].reverse().find(({ sender, kind, text }) =>
+        sender === "consilium" && kind === "system" && text.startsWith("Voice chat is on"));
+      if (voiceEvent) voiceConversationId = createdConversationId;
+      if (voiceConversationId !== createdConversationId) await pause();
+    }
     if (voiceConversationId !== createdConversationId) {
-      throw new Error("Voice chat was not enabled for the newly loaded conversation");
+      throw new Error("Voice chat was not persisted in the newly loaded conversation");
     }
     for (let i = 0; i < 250; i++) {
       const fixture = fixtures[0];
@@ -479,7 +506,6 @@ async function testVoiceChat() {
   } finally {
     if (voiceToggle()?.classList.contains("on")) voiceToggle().click();
     media.getUserMedia = original;
-    runtime.invoke = originalInvoke;
     if (audioWorkletDescriptor) Object.defineProperty(window, "AudioWorkletNode", audioWorkletDescriptor);
     for (const context of contexts) await context.close();
   }
