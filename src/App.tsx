@@ -44,6 +44,7 @@ import {
   type LinkStatus,
 } from "./api";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
+import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
@@ -1900,6 +1901,7 @@ export default function App() {
 
     refreshAgents();
     refreshList().then(async (list) => {
+      void azureSpeechRegion();
       const first = list[0] ?? (await api.create());
       if (!list.length) await refreshList();
       setCurrent(first.id);
@@ -4441,7 +4443,7 @@ export default function App() {
             <div className="section-label">Messaging</div>
             <MessagingSettings />
             <div className="section-label">Voices</div>
-            <VoiceSettings agents={members.length ? members : agents} />
+            <VoiceSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
             <div className="section-label">Multi-Computer Sync (Mac &amp; Windows)</div>
             <LinkSettings />
             <div className="section-label">Security scans</div>
