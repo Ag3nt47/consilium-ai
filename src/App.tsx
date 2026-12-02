@@ -63,6 +63,13 @@ import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
 import { AgentProgress } from "./AgentProgress";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
+import {
+  EXPLAINABILITY_SETTLE_MS,
+  createSlotFloorState,
+  nextSlotFloor,
+  slotMinBlockSize,
+  type SlotFloorState,
+} from "./explainability-layout.mjs";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
@@ -1187,6 +1194,102 @@ function useSidebarFit(ref: { current: HTMLElement | null }) {
   }, [ref]);
 }
 
+function measureSlotContentHeight(slot: HTMLElement): number {
+  const children = Array.from(slot.children);
+  if (children.length === 0) return 0;
+  const style = getComputedStyle(slot);
+  const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+  let minTop = Infinity;
+  let maxBottom = -Infinity;
+  for (const child of children) {
+    if (!(child instanceof HTMLElement)) continue;
+    if (child.offsetHeight <= 0 && child.offsetWidth <= 0) continue;
+    // Measure layout boxes rather than getBoundingClientRect() so mount transforms
+    // like `@keyframes rise` (`translateY(4px)`) don't inflate the turn's height floor.
+    const top = child.offsetParent === slot ? child.offsetTop : child.offsetTop - slot.offsetTop;
+    const bottom = top + child.offsetHeight;
+    if (top < minTop) minTop = top;
+    if (bottom > maxBottom) maxBottom = bottom;
+  }
+  if (!Number.isFinite(minTop) || !Number.isFinite(maxBottom)) return 0;
+  return Math.ceil(padY + Math.max(0, maxBottom - minTop));
+}
+
+/**
+ * Holds the Explainability slot's peak height during an active turn (and across brief
+ * round gaps) so activity updates and typed-text restarts don't bounce messages up and down.
+ */
+function useExplainabilitySlotStability(
+  ref: { current: HTMLElement | null },
+  active: boolean,
+  conversation: string | null,
+) {
+  const floorRef = useRef<SlotFloorState>(createSlotFloorState());
+  const settleTimerRef = useRef<number | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    window.clearTimeout(settleTimerRef.current);
+    settleTimerRef.current = undefined;
+    floorRef.current = createSlotFloorState();
+    if (ref.current) ref.current.style.minBlockSize = "";
+  }, [ref, conversation]);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const apply = () => {
+      const next = nextSlotFloor(floorRef.current, {
+        active,
+        contentHeight: active ? measureSlotContentHeight(el) : 0,
+        width: el.clientWidth,
+      });
+      floorRef.current = next;
+      const target = slotMinBlockSize(next.floor);
+      if (el.style.minBlockSize !== target) el.style.minBlockSize = target;
+      if (next.floor === 0 && settleTimerRef.current !== undefined) {
+        window.clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = undefined;
+      }
+    };
+
+    if (active) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = undefined;
+      apply();
+    } else {
+      apply();
+      if (floorRef.current.floor > 0 && settleTimerRef.current === undefined) {
+        settleTimerRef.current = window.setTimeout(() => {
+          settleTimerRef.current = undefined;
+          floorRef.current = { floor: 0, width: el.clientWidth };
+          el.style.minBlockSize = "";
+        }, EXPLAINABILITY_SETTLE_MS);
+      }
+    }
+
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(apply);
+    ro.observe(el);
+    Array.from(el.children).forEach((child) => ro.observe(child));
+    const mo = new MutationObserver((records) => {
+      for (const record of records) {
+        record.addedNodes.forEach((node) => node instanceof Element && ro.observe(node));
+        record.removedNodes.forEach((node) => node instanceof Element && ro.unobserve(node));
+      }
+      apply();
+    });
+    mo.observe(el, { childList: true });
+    return () => {
+      ro.disconnect();
+      mo.disconnect();
+    };
+  }, [ref, active, conversation]);
+
+  useEffect(() => () => {
+    window.clearTimeout(settleTimerRef.current);
+  }, []);
+}
+
 function gib(mb: number): string {
   return `${(mb / 1024).toFixed(1)} GiB`;
 }
@@ -1626,6 +1729,7 @@ export default function App() {
   // Follow new messages only while the human is at the bottom of the chat. Scrolling up to read
   // (or jumping to a request) pins the view until they scroll back down or press "New messages".
   const messagesRef = useRef<HTMLElement>(null);
+  const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const seenCountRef = useRef(0);
@@ -2044,16 +2148,21 @@ export default function App() {
     const el = messagesRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     let frame = 0;
+    const syncScroll = () => {
+      if (!followRef.current) return;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    };
     const stick = () => {
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
-        if (!followRef.current) return;
-        el.scrollTop = el.scrollHeight;
-        lastScrollTopRef.current = el.scrollTop;
+        syncScroll();
       });
     };
-    const ro = new ResizeObserver(stick);
+    // Sync immediately inside ResizeObserver (before paint) so Explainability height
+    // changes don't leave a one-frame jump before scrollTop catches up.
+    const ro = new ResizeObserver(syncScroll);
     ro.observe(el);
     Array.from(el.children).forEach((c) => ro.observe(c));
     const mo = new MutationObserver((records) => {
@@ -2108,6 +2217,7 @@ export default function App() {
   const hasProgress = busy || peerProgress.length > 0;
   const hasReportedProgress = getProgressEntries(current, turn, activities).some((entry) => entry.percent !== null)
     || peerProgress.some((entry) => entry.percent !== null);
+  useExplainabilitySlotStability(thinkingSlotRef, hasProgress || hasReportedProgress, current);
   const nativeActivity = [...thinkingIds
     .map((id) => {
       const activity = activities[id];
@@ -3883,7 +3993,7 @@ export default function App() {
           )}
         </section>
 
-        <div className={`thinking-slot${hasReportedProgress ? " has-workers" : ""}`}>
+        <div ref={thinkingSlotRef} className={`thinking-slot${hasReportedProgress ? " has-workers" : ""}`}>
           {hasProgress && (
             <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}>
               <span className="pulse" aria-hidden="true" />

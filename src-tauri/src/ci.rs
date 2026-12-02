@@ -274,6 +274,25 @@ fn cached_in(workspace: &Path) -> Vec<CiStatus> {
     out
 }
 
+fn same_commit(expected: &str, actual: &str) -> bool {
+    let expected = expected.to_ascii_lowercase();
+    let actual = actual.to_ascii_lowercase();
+    expected == actual
+        || (expected.len() >= 7
+            && actual.len() >= 7
+            && (expected.starts_with(&actual) || actual.starts_with(&expected)))
+}
+
+/// Whether `commit` is the default-branch commit whose checks the watcher is currently following.
+/// A PR head, superseded or completed commit, or commit with no checks cannot produce a future
+/// watcher event and must not be allowed to put an agent to sleep.
+pub fn tracks_commit(workspace: &Path, commit: &str) -> bool {
+    cached_in(workspace).into_iter().any(|status| {
+        status.state == "running"
+            && status.commit.as_deref().is_some_and(|tracked| same_commit(tracked, commit))
+    })
+}
+
 /// Checks for each active project with a GitHub remote in `workspace`.
 pub fn for_workspace(workspace: &Path) -> Vec<CiStatus> {
     crate::projects::active(workspace)
@@ -365,6 +384,11 @@ pub async fn watch(engine: std::sync::Arc<crate::engine::Engine>) {
         let quiet = first;
         let result = tauri::async_runtime::spawn_blocking(move || {
             let now = now_ms();
+            if let Ok(expired) = crate::waiting::take_expired(e.store.dir(), now) {
+                for (conversation, waiters) in expired {
+                    let _ = e.note_wait_expired(&conversation, waiters);
+                }
+            }
             let default_ws = e.config.get().default_workspace;
             // Workspace → conversations using it.
             let mut by_ws: HashMap<PathBuf, Vec<String>> = HashMap::new();
@@ -387,18 +411,26 @@ pub async fn watch(engine: std::sync::Arc<crate::engine::Engine>) {
                     if s.state != "pass" && s.state != "fail" {
                         continue;
                     }
-                    if !quiet {
-                        if let Some(note) = transition_note(snapshot.get(&key), &s) {
-                            // On a failure, the most recently used conversation for this project
-                            // also asks its AIs to fix it; the others just get the note.
-                            for (i, c) in convs.iter().enumerate() {
-                                if s.state == "fail" && i == 0 {
-                                    let _ = e.note_for_council(c, &format!("{note}\n\n{FIX_ASK}"));
-                                } else {
-                                    let _ = e.note(c, &note);
-                                }
-                            }
-                        }
+                    let changed = (!quiet).then(|| transition_note(snapshot.get(&key), &s)).flatten();
+                    for (i, c) in convs.iter().enumerate() {
+                        let waiting = !crate::waiting::ci_waiters(e.store.dir(), c, &commit).is_empty();
+                        // A wait can be recorded after this terminal state was announced, or the
+                        // state can finish while Consilium is closed. In either case synthesize
+                        // the same terminal note for that waiter instead of waiting for a new CI
+                        // transition that will never come.
+                        let Some(note) = changed
+                            .clone()
+                            .or_else(|| waiting.then(|| transition_note(None, &s).expect("terminal CI state has a note")))
+                        else {
+                            continue;
+                        };
+                        let announce = changed.is_some();
+                        // On a fresh failure, the most recently used conversation for this
+                        // project also asks its council to fix it. A recovered wait wakes only
+                        // the AI that asked to sleep.
+                        let ask_council = announce && s.state == "fail" && i == 0;
+                        let text = if ask_council { format!("{note}\n\n{FIX_ASK}") } else { note };
+                        let _ = e.note_ci(c, &text, &commit, announce, ask_council);
                     }
                     updates.push((key, (commit, s.state.clone())));
                 }
@@ -499,6 +531,56 @@ mod tests {
         let note = for_prompt(&ws);
         assert!(note.contains("app main @abc1234: FAILING: CI › Front end"));
         assert!(for_prompt(Path::new("/nowhere-consilium")).is_empty());
+    }
+
+    #[test]
+    fn only_the_current_default_branch_commit_can_be_waited_on() {
+        let ws = std::env::temp_dir().join(format!("consilium-ci-wait-{}", uuid::Uuid::new_v4()));
+        let dir = ws.join("app");
+        let status = CiStatus {
+            project: "app".into(),
+            path: dir.display().to_string(),
+            branch: "main".into(),
+            commit: Some("abcdef1234567890".into()),
+            state: "running".into(),
+            failed: vec![],
+            runs: 2,
+            url: Some("https://github.com/o/r/actions/runs/1".into()),
+            detail: None,
+            checked_at: now_ms(),
+        };
+        CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(dir.clone(), (Instant::now(), status));
+
+        assert!(tracks_commit(&ws, "abcdef1"));
+        assert!(tracks_commit(&ws, "ABCDEF1234567890"));
+        assert!(!tracks_commit(&ws, "7654321"), "a PR head is not the tracked main commit");
+
+        for finished in ["pass", "fail"] {
+            {
+                let mut cache = CACHE.lock().unwrap();
+                let (_, status) = cache.as_mut().unwrap().get_mut(&dir).unwrap();
+                status.state = finished.into();
+            }
+            assert!(!tracks_commit(&ws, "abcdef1"), "a commit whose checks {finished} cannot produce another event");
+        }
+
+        {
+            let mut cache = CACHE.lock().unwrap();
+            let (_, status) = cache.as_mut().unwrap().get_mut(&dir).unwrap();
+            status.commit = Some("fedcba9876543210".into());
+            status.state = "running".into();
+        }
+        assert!(!tracks_commit(&ws, "abcdef1"), "a superseded main commit is no longer tracked");
+        {
+            let mut cache = CACHE.lock().unwrap();
+            let (_, status) = cache.as_mut().unwrap().get_mut(&dir).unwrap();
+            status.state = "none".into();
+        }
+        assert!(!tracks_commit(&ws, "fedcba9"), "a commit with no checks cannot produce a terminal event");
+
+        if let Some(cache) = CACHE.lock().unwrap().as_mut() {
+            cache.remove(&dir);
+        }
     }
 }
 
