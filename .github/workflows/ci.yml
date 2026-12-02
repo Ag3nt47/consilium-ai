@@ -57,6 +57,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          key: ${{ hashFiles('.cargo/config.toml') }}
       - name: Linux system libraries
         if: runner.os == 'Linux'
         run: |
@@ -67,6 +68,9 @@ jobs:
       - name: Tests
         working-directory: src-tauri
         run: cargo test --locked
+      - name: Verify the portable Windows Whisper build
+        if: runner.os == 'Windows'
+        run: node scripts/check-whisper-cpu.mjs debug
       - name: Lints
         working-directory: src-tauri
         run: cargo clippy --locked -- -D warnings

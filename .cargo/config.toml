@@ -1,0 +1,18 @@
+[env]
+# whisper-rs-sys forwards GGML settings to CMake. Use the generic CPU baseline
+# for installers, even when the build host supports newer instructions.
+GGML_NATIVE = { value = "OFF", force = true }
+GGML_SSE42 = { value = "OFF", force = true }
+GGML_AVX = { value = "OFF", force = true }
+GGML_AVX2 = { value = "OFF", force = true }
+GGML_AVX_VNNI = { value = "OFF", force = true }
+GGML_AVX512 = { value = "OFF", force = true }
+GGML_AVX512_VBMI = { value = "OFF", force = true }
+GGML_AVX512_VNNI = { value = "OFF", force = true }
+GGML_AVX512_BF16 = { value = "OFF", force = true }
+GGML_BMI2 = { value = "OFF", force = true }
+GGML_FMA = { value = "OFF", force = true }
+GGML_F16C = { value = "OFF", force = true }
+GGML_AMX_TILE = { value = "OFF", force = true }
+GGML_AMX_INT8 = { value = "OFF", force = true }
+GGML_AMX_BF16 = { value = "OFF", force = true }

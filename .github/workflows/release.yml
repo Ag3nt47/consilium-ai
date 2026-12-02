@@ -130,6 +130,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          key: ${{ hashFiles('.cargo/config.toml') }}
       - name: Linux system libraries
         if: runner.os == 'Linux'
         run: |
@@ -152,6 +153,9 @@ jobs:
         with:
           releaseId: ${{ needs.prepare.outputs.id }}
           args: ${{ matrix.args }}
+      - name: Verify the portable Windows Whisper package
+        if: runner.os == 'Windows'
+        run: node scripts/check-whisper-cpu.mjs release
       # Fixed-name copies, so the README's one-click links
       # (releases/latest/download/<name>) always fetch the newest installer.
       - name: Collect named installers
