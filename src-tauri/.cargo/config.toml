@@ -3,7 +3,6 @@
 [build]
 jobs = 2
 
-# whisper-rs ships bindings for whisper.cpp. Reusing them keeps local and CI builds independent of
-# a dynamically installed libclang; CMake and a C/C++ compiler are still required for whisper.cpp.
-[env]
-WHISPER_DONT_GENERATE_BINDINGS = "1"
+# whisper-rs generates bindings for the build target. This matters on Windows: its bundled
+# bindings were generated on Linux and contain glibc layout assertions that do not compile under
+# MSVC. The supported build hosts already provide libclang alongside their C/C++ toolchains.
