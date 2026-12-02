@@ -1025,8 +1025,10 @@ pub fn plan_with_files(
                 push("--add-dir");
                 args.push(d.into());
             }
-            args.push("--append-system-prompt".into());
-            args.push(system.into());
+            // System instructions grow with council memory and can exceed Windows' 32 K
+            // command-line limit. Keep their system role, but pass only a per-run file path.
+            args.push("--append-system-prompt-file".into());
+            args.push(reply_file.with_file_name("system-prompt.txt").into_os_string());
             prompt.to_string()
         }
         Kind::GeminiCli => {
@@ -1411,19 +1413,34 @@ async fn run_at_with_usage(
     // Antigravity in a real project folder: the next process starts as soon as this one is done
     // (see `take_spare`). Not for Chat, whose folder is this run's own temporary one.
     let warm_args = (kind == Kind::Antigravity && access != Access::Chat).then(|| plan.args.clone());
-    let result = execute(
-        path,
-        kind,
-        access,
-        &dir,
-        &reply_file,
-        plan,
-        cancel,
-        timeout,
-        activity,
-        elevated_commands,
-    )
-    .await;
+    let result = async {
+        if kind == Kind::ClaudeCode {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(work.join("system-prompt.txt"))
+                .map_err(|e| format!("couldn't create Claude's system prompt file: {e}"))?;
+            std::io::Write::write_all(&mut file, system.as_bytes())
+                .map_err(|e| format!("couldn't write Claude's system prompt file: {e}"))?;
+        }
+        execute(
+            path,
+            kind,
+            access,
+            &dir,
+            &reply_file,
+            plan,
+            cancel,
+            timeout,
+            activity,
+            elevated_commands,
+        )
+        .await
+    }.await;
     let _ = std::fs::remove_dir_all(&work);
     // Only after a run that worked: a sign-in or install problem shouldn't keep spawning spares.
     if let (Some(args), Ok(_)) = (&warm_args, &result) {
@@ -3122,7 +3139,9 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
     #[test]
     fn instructions_reach_every_tool() {
         let p = plan(Kind::ClaudeCode, Access::Chat, Path::new("/ws"), Path::new("/r"), "SYS", "P");
-        assert!(p.args.iter().any(|a| a == "SYS") && p.input == "P");
+        assert!(p.args.windows(2).any(|a| a[0] == "--append-system-prompt-file"
+            && a[1] == Path::new("/r").with_file_name("system-prompt.txt").as_os_str()));
+        assert!(!p.args.iter().any(|a| a == "SYS") && p.input == "P");
         let p = plan(Kind::GeminiCli, Access::Chat, Path::new("/ws"), Path::new("/r"), "SYS", "P");
         assert!(p.input.starts_with("SYS") && p.input.ends_with("P"));
     }
