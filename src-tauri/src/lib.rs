@@ -36,6 +36,7 @@ mod peer_sync;
 mod pressure;
 #[cfg(windows)]
 mod profile_instance;
+mod process_audio;
 mod projects;
 pub mod watchdog;
 mod prompt;
@@ -61,6 +62,7 @@ mod store;
 mod tasks;
 mod runbooks;
 mod toolbox;
+mod transcription;
 mod update;
 mod watchdog_power;
 mod watchdog_sleep;
@@ -129,8 +131,38 @@ fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
 struct AppState {
     engine: Arc<Engine>,
     security: Arc<security_scan::Scanner>,
+    transcription: Arc<transcription::Transcriber>,
     /// What the window was last told about each running turn (see `live_turn`).
     live: Arc<live_turns::LiveTurns>,
+}
+
+/// Whether the pinned local Whisper model is ready (and model-download progress, if any).
+#[tauri::command]
+async fn transcription_status(state: State<'_, AppState>) -> Result<transcription::Status, String> {
+    state.transcription.status().await
+}
+
+/// Explicit one-time install. Recording and transcription themselves never use the network.
+#[tauri::command]
+async fn transcription_install_model(state: State<'_, AppState>) -> Result<transcription::Status, String> {
+    state.transcription.install_model().await
+}
+
+/// Transcribes normalized mono PCM supplied by the webview's shared microphone capture.
+#[tauri::command]
+async fn transcribe_pcm(
+    state: State<'_, AppState>,
+    request_id: String,
+    samples: Vec<f32>,
+    sample_rate: u32,
+) -> Result<transcription::Transcript, String> {
+    state.transcription.transcribe(request_id, samples, sample_rate).await
+}
+
+/// Stops one queued or running transcription without affecting microphone capture or other work.
+#[tauri::command]
+fn cancel_transcription(state: State<'_, AppState>, request_id: String) -> bool {
+    state.transcription.cancel(&request_id)
 }
 
 /// Shows what the engine does in the app's window. The newest turn and activity updates are also
@@ -1849,6 +1881,7 @@ pub fn run() {
                 Ok(())
             })
             .build())
+        .plugin(process_audio::plugin())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -1912,6 +1945,7 @@ pub fn run() {
             });
             let engine = Arc::new(Engine::open(&data, ui, spawn)?);
             let security = security_scan::Scanner::open(&data);
+            let transcription = Arc::new(transcription::Transcriber::open(&data));
             announce_update(&engine, &data);
             // End AI turns orphaned by a force-quit or freeze, then resume them. Off the setup
             // thread: checking processes (and the 1.5 s grace period when one is found) used to
@@ -1946,7 +1980,7 @@ pub fn run() {
                     }
                 });
             }
-            app.manage(AppState { engine, security, live });
+            app.manage(AppState { engine, security, transcription, live });
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
             let handler: link::Handler = Arc::new(move |p: &peer_protocol::PeerPacket| {
@@ -2024,6 +2058,12 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            transcription_status,
+            transcription_install_model,
+            transcribe_pcm,
+            cancel_transcription,
+            process_audio::start_app_audio_visualizer,
+            process_audio::stop_app_audio_visualizer,
             running_commands,
             tasks_get,
             tasks_apply,

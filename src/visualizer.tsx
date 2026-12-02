@@ -1,8 +1,12 @@
-// Voice visualizer: spectrum bars or a pulsing orb, cyan while the human speaks, violet while an AI speaks.
-// The human's side uses real microphone levels when the window allows it (the microphone is never
-// connected to the speakers). The system's read-aloud voice exposes no audio samples, so the AI side
-// is a speaking-state animation rather than a measurement.
+// The human meter observes the shared microphone. On Windows the AI meter observes app playback.
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
+import { IN_APP } from "./api";
+import { fillSpectrumBands, microphone, type MicrophoneSnapshot } from "./microphone.mjs";
+import { OS } from "./platform";
+import { SILENT_PLAYBACK_BANDS, watchPlaybackSpectrum, type PlaybackSnapshot } from "./playback-spectrum.mjs";
+import { runMeterDrawing } from "./visualizer-motion.mjs";
 
 export type VisualizerStyle = "bars" | "orb";
 const KEY = "consilium.visualizer";
@@ -16,29 +20,6 @@ export function savedVisualizerStyle(): VisualizerStyle {
   }
 }
 
-/** Opens the microphone for levels only. Returns null if the window or the user doesn't allow it. */
-async function openMic(): Promise<{ analyser: AnalyserNode; close: () => void } | null> {
-  try {
-    if (!navigator.mediaDevices?.getUserMedia) return null;
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const Ctx = window.AudioContext ?? (window as any).webkitAudioContext;
-    const ctx: AudioContext = new Ctx();
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 64;
-    analyser.smoothingTimeConstant = 0.8;
-    ctx.createMediaStreamSource(stream).connect(analyser); // never to ctx.destination: no feedback
-    return {
-      analyser,
-      close: () => {
-        stream.getTracks().forEach((t) => t.stop());
-        void ctx.close();
-      },
-    };
-  } catch {
-    return null;
-  }
-}
 
 const STYLE_EVENT = "consilium-visualizer-style";
 
@@ -64,110 +45,134 @@ function useVisualizerStyle(): [VisualizerStyle, (s: VisualizerStyle) => void] {
 
 export type AgentVoiceMode = "speaking" | "working" | "queued" | "stalled" | "idle" | "off";
 
-/**
- * One AI's meter in the voice bar: violet bars or orb while it is read aloud, a soft shimmer
- * while it works, flat when idle; with its name and current status underneath.
- * Read-aloud exposes no samples, so the motion shows speaking state, not loudness.
- */
-export function AgentVoiceMeter({ id, name, mode, status, detail }: { id: string; name: string; mode: AgentVoiceMode; status: string; detail?: string }) {
+export function usePlaybackSpectrum(active: boolean, conversation: string | null) {
+  const samples = useRef<PlaybackSnapshot | null>(null);
+  const [state, setState] = useState<PlaybackSnapshot["state"]>("unavailable");
+  useEffect(() => {
+    if (!active || !conversation || !IN_APP || OS !== "windows") return;
+    const close = watchPlaybackSpectrum({
+      listen: (onFrame) => listen("consilium://app-audio", ({ payload }) => onFrame(payload)),
+      start: () => invoke("start_app_audio_visualizer"),
+      stop: (leaseId) => invoke("stop_app_audio_visualizer", { leaseId }),
+    }, (sample) => {
+      const previous = samples.current?.state;
+      samples.current = sample;
+      if (sample.state !== previous) setState(sample.state);
+    });
+    return () => {
+      close();
+      samples.current = null;
+    };
+  }, [active, conversation]);
+  return { samples, state };
+}
+
+/** One AI's measured playback or current council status. */
+export function AgentVoiceMeter({ id, name, mode, status, detail, playback }: {
+  id: string; name: string; mode: AgentVoiceMode; status: string; detail?: string;
+  playback: ReturnType<typeof usePlaybackSpectrum>;
+}) {
   const [style, setStyle] = useVisualizerStyle();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const orbRef = useRef<HTMLDivElement | null>(null);
-  const N = 10;
+  const { samples, state } = playback;
 
   useEffect(() => {
     const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || document.documentElement.dataset.performance === "eco";
-    const amp = mode === "speaking" ? 1 : mode === "working" ? 0.35 : mode === "queued" ? 0.15 : 0;
+    const speaking = mode === "speaking";
+    const amp = mode === "working" ? 0.35 : mode === "queued" ? 0.15 : 0;
     const seed = [...id].reduce((h, c) => h + c.charCodeAt(0), 0);
-    let raf = 0;
     const draw = (t: number) => {
-      const levels: number[] = [];
-      for (let i = 0; i < N; i++) {
+      const sample = speaking ? samples.current : null;
+      const levels = speaking ? sample?.bands ?? SILENT_PLAYBACK_BANDS : Array.from({ length: 10 }, (_, i) => {
         const v = Math.sin(t / 150 + i * 0.9 + seed) * 0.5 + Math.sin(t / 83 + i * 2.1) * 0.3 + Math.sin(t / 390 + seed) * 0.2;
-        levels.push(Math.max(0.08, amp * (0.55 + 0.45 * v)));
-      }
+        return Math.max(0.08, amp * (0.55 + 0.45 * v));
+      });
       const c = canvasRef.current;
       if (style === "bars" && c) {
         const g = c.getContext("2d");
         if (g) {
           const { width: w, height: h } = c;
           g.clearRect(0, 0, w, h);
-          const bw = w / N - 2;
+          const step = w / levels.length;
+          const bw = step - (speaking ? 1 : 2);
           const grad = g.createLinearGradient(0, h, 0, 0);
           grad.addColorStop(0, mode === "stalled" ? "#ef4444" : "#3b82f6");
           grad.addColorStop(1, mode === "stalled" ? "#f97316" : "#8b5cf6");
           g.fillStyle = grad;
           levels.forEach((l, i) => {
             const bh = Math.max(2, l * h);
-            g.fillRect(i * (bw + 2), h - bh, bw, bh);
+            g.fillRect(i * step, h - bh, bw, bh);
           });
         }
       }
       const orb = orbRef.current;
       if (style === "orb" && orb) {
-        const vol = levels.reduce((a, b) => a + b, 0) / N;
+        const vol = speaking ? sample?.peak ?? 0 : levels.reduce((a, b) => a + b, 0) / levels.length;
         orb.style.transform = `scale(${0.85 + vol * 0.5})`;
         orb.style.boxShadow = `0 0 ${4 + vol * 18}px rgba(139, 92, 246, ${0.3 + vol * 0.6})`;
       }
-      if (!reduce && amp > 0) raf = requestAnimationFrame(draw);
     };
-    raf = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(raf);
-  }, [mode, style, id]);
+    return runMeterDrawing({
+      draw,
+      continuous: !reduce && (amp > 0 || (speaking && state === "running")),
+      // Reduced-motion and eco modes still refresh real measurements at 5 Hz.
+      // They suppress only decorative interpolation, not changes in actual audio.
+      sampled: reduce && speaking && state === "running",
+    });
+  }, [mode, style, id, samples, state]);
 
-  const tip = `${name}: ${status}${detail ? ` · ${detail}` : ""}. Click to switch every meter to ${style === "bars" ? "pulsing orbs" : "spectrum bars"}.`;
+  const measurement = mode === "speaking" && state !== "running"
+    ? (state === "waiting" ? " · Waiting for playback audio" : " · Playback meter unavailable") : "";
+  const tip = `${name}: ${status}${detail ? ` · ${detail}` : ""}${measurement}. Click to switch every meter to ${style === "bars" ? "pulsing orbs" : "spectrum bars"}.`;
+  const visibleStatus = mode === "speaking" && state !== "running"
+    ? (state === "waiting" ? "Speaking · meter starting…" : "Speaking · meter unavailable")
+    : status;
   return (
     <button type="button" className={`agent-voice ${mode} ${style}`} title={tip} aria-label={tip} onClick={() => setStyle(style === "bars" ? "orb" : "bars")}>
       <span className="agent-voice-viz">{style === "bars" ? <canvas ref={canvasRef} width={60} height={18} /> : <span ref={orbRef} className="voice-orb" />}</span>
       <span className="agent-voice-name">{name}</span>
-      <span className="agent-voice-status">{status}</span>
+      <span className="agent-voice-status">{visibleStatus}</span>
     </button>
   );
 }
 
-export function VoiceVisualizer({ speaker, active }: { speaker: "user" | "ai"; active: boolean }) {
+export function VoiceVisualizer({ active }: { active: boolean }) {
   const [style, setStyle] = useVisualizerStyle();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const orbRef = useRef<HTMLDivElement | null>(null);
-  const micRef = useRef<{ analyser: AnalyserNode; close: () => void } | null>(null);
+  const micRef = useRef<MicrophoneSnapshot | null>(null);
   const [live, setLive] = useState(false);
 
-  // The microphone is open only while it's the human's turn to speak.
+  // Observe the transcription capture without opening another microphone stream.
   useEffect(() => {
-    if (!active || speaker !== "user") return;
-    let cancelled = false;
-    void openMic().then((m) => {
-      if (cancelled) return m?.close();
-      micRef.current = m;
-      setLive(m !== null);
+    if (!active) return;
+    const unsubscribe = microphone.subscribe((capture) => {
+      micRef.current = capture;
+      setLive(capture !== null);
     });
     return () => {
-      cancelled = true;
-      micRef.current?.close();
+      unsubscribe();
       micRef.current = null;
       setLive(false);
     };
-  }, [active, speaker]);
+  }, [active]);
 
   useEffect(() => {
     if (!active) return;
     const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || document.documentElement.dataset.performance === "eco";
     const data = new Uint8Array(BINS);
-    const rgb = speaker === "user" ? "6, 182, 212" : "139, 92, 246";
+    const rgb = "6, 182, 212";
     let id = 0;
-    const draw = (t: number) => {
+    const draw = () => {
       const mic = micRef.current;
       if (mic) {
         const full = new Uint8Array(mic.analyser.frequencyBinCount);
         mic.analyser.getByteFrequencyData(full);
-        for (let i = 0; i < BINS; i++) data[i] = full[Math.min(full.length - 1, i)];
+        fillSpectrumBands(full, data);
       } else {
-        // Speaking-state animation: smooth, speech-like motion, quieter for the idle microphone.
-        const amp = speaker === "ai" ? 150 : 40;
-        for (let i = 0; i < BINS; i++) {
-          const v = Math.sin(t / 180 + i * 0.7) * 0.5 + Math.sin(t / 97 + i * 1.9) * 0.3 + Math.sin(t / 410) * 0.2;
-          data[i] = Math.max(8, Math.min(255, amp * (0.55 + 0.45 * v) * (1 - i / (BINS * 1.6))));
-        }
+        // No capture means no measured microphone activity.
+        data.fill(0);
       }
       const canvas = canvasRef.current;
       if (style === "bars" && canvas) {
@@ -178,8 +183,8 @@ export function VoiceVisualizer({ speaker, active }: { speaker: "user" | "ai"; a
           g.clearRect(0, 0, w, h);
           const bw = w / BINS - 2;
           const grad = g.createLinearGradient(0, h, 0, 0);
-          grad.addColorStop(0, speaker === "user" ? "#06b6d4" : "#3b82f6");
-          grad.addColorStop(1, speaker === "user" ? "#3b82f6" : "#8b5cf6");
+          grad.addColorStop(0, "#06b6d4");
+          grad.addColorStop(1, "#3b82f6");
           g.fillStyle = grad;
           for (let i = 0; i < BINS; i++) {
             const bh = Math.max(2, (data[i] / 255) * h);
@@ -200,20 +205,20 @@ export function VoiceVisualizer({ speaker, active }: { speaker: "user" | "ai"; a
     };
     id = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(id);
-  }, [active, speaker, style]);
+  }, [active, style]);
 
   function toggle() {
     setStyle(style === "bars" ? "orb" : "bars");
   }
 
-  const who = speaker === "user" ? (live ? "your microphone level" : "listening") : "an AI speaking";
+  const who = live ? "your measured microphone level" : "waiting for microphone audio";
   return (
     <button
       type="button"
-      className={`voice-viz ${style} ${speaker}`}
+      className={`voice-viz ${style} user`}
       onClick={toggle}
       title={`Shows ${who}. Click to switch to ${style === "bars" ? "the pulsing orb" : "spectrum bars"}.`}
-      aria-label={`Voice visualizer (${style === "bars" ? "spectrum bars" : "pulsing orb"}); click to switch style`}
+      aria-label={`Voice visualizer: ${who} (${style === "bars" ? "spectrum bars" : "pulsing orb"}); click to switch style`}
     >
       {style === "bars" ? <canvas ref={canvasRef} width={96} height={22} /> : <div ref={orbRef} className="voice-orb" />}
     </button>
