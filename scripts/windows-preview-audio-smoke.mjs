@@ -83,6 +83,23 @@ async function evaluate(procedure, args = [], timeout = 30_000) {
   return reply.result.value;
 }
 
+async function waitForTauriRuntime() {
+  let state;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    state = await evaluate(() => ({
+      url: location.href,
+      title: document.title,
+      readyState: document.readyState,
+      isTauri: globalThis.isTauri === true,
+      hasInternals: typeof globalThis.__TAURI_INTERNALS__ === "object",
+      hasInvoke: typeof globalThis.__TAURI_INTERNALS__?.invoke === "function",
+    }));
+    if (state.hasInvoke) return state;
+    await sleep(250);
+  }
+  throw new Error("Tauri IPC did not initialize in the installed WebView: " + JSON.stringify(state));
+}
+
 async function testInstalledAudio(pcm) {
   const runtime = window.__TAURI_INTERNALS__;
   const event = "consilium://app-audio";
@@ -277,6 +294,8 @@ async function testLocalReadAloud(previewTitle) {
 }
 
 try {
+  const runtimeState = await waitForTauriRuntime();
+  console.log("Connected to installed Tauri WebView:", JSON.stringify(runtimeState));
   const result = await evaluate(testInstalledAudio, [samples], 180_000);
   assert.match(result.text.toLowerCase(), /the council verified the transcription/);
   assert.equal(result.bandCount, 24);

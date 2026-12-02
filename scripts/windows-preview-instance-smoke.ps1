@@ -303,32 +303,54 @@ function Test-NativeAudio {
     powershell.exe -NoProfile -NonInteractive -File ./scripts/windows-preview-audio-fixture.ps1 -WavePath $fixture
     if ($LASTEXITCODE -ne 0) { throw 'Could not make the Windows speech fixture.' }
 
+    $browserArguments = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=0 " +
+        "--use-fake-device-for-media-stream --use-fake-ui-for-media-stream " +
+        "--use-file-for-fake-audio-capture=`"$fixture%noloop`""
+    # GitHub's hosted Windows runner is elevated, so WebView2 ignores user-scoped
+    # environment overrides. These machine overrides are scoped to Consilium and
+    # are always removed before this disposable job exits.
+    $policyRoot = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2'
+    $application = 'consilium.exe'
+    $overrides = @{
+        AdditionalBrowserArguments = $browserArguments
+        UserDataFolder = $webViewData
+    }
+    $configured = [System.Collections.Generic.List[string]]::new()
+    $audioApp = $null
     try {
-        $env:WEBVIEW2_USER_DATA_FOLDER = $webViewData
-        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=0 " +
-            "--use-fake-device-for-media-stream --use-fake-ui-for-media-stream " +
-            "--use-file-for-fake-audio-capture=`"$fixture%noloop`""
-        $audioApp = Start-App $audioDirectory
-    } finally {
-        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
-        $env:WEBVIEW2_USER_DATA_FOLDER = $null
-    }
-    $null = Get-ReadyWindow $audioApp
-    $port = Get-WebViewDebugPort $webViewData $audioApp
-    node ./scripts/windows-preview-audio-smoke.mjs $port $fixture
-    if ($LASTEXITCODE -ne 0) {
-        $browsers = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='msedgewebview2.exe'" |
-            Where-Object { $_.ParentProcessId -eq $audioApp.Id -or $_.CommandLine -like '*consilium-native-audio-profile*' })
-        foreach ($browser in $browsers) {
-            $debugArgument = $browser.CommandLine -match '--remote-debugging-port=0(?:\s|$)'
-            $fakeArgument = $browser.CommandLine -match '--use-fake-device-for-media-stream(?:\s|$)'
-            Write-Output "WebView2 PID $($browser.ProcessId), parent $($browser.ParentProcessId), debug argument $debugArgument, fake audio argument $fakeArgument."
+        foreach ($policy in $overrides.GetEnumerator()) {
+            $path = Join-Path $policyRoot $policy.Key
+            if ($null -ne (Get-ItemPropertyValue -LiteralPath $path -Name $application -ErrorAction SilentlyContinue)) {
+                throw 'Unexpected pre-existing Consilium WebView2 policy on the disposable runner.'
+            }
+            if (-not (Test-Path -LiteralPath $path)) {
+                New-Item -Path $path -Force | Out-Null
+            }
+            New-ItemProperty -LiteralPath $path -Name $application -Value $policy.Value -PropertyType String | Out-Null
+            $configured.Add($path)
         }
-        $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
-        Write-Output "Observed $($browsers.Count) associated WebView2 processes and $($listeners.Count) debugger listeners."
-        throw 'The installed Windows audio checks failed.'
+        $audioApp = Start-App $audioDirectory
+        $null = Get-ReadyWindow $audioApp
+        $port = Get-WebViewDebugPort $webViewData $audioApp
+        node ./scripts/windows-preview-audio-smoke.mjs $port $fixture
+        if ($LASTEXITCODE -ne 0) {
+            $browsers = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='msedgewebview2.exe'" |
+                Where-Object { $_.ParentProcessId -eq $audioApp.Id -or $_.CommandLine -like '*consilium-native-audio-profile*' })
+            foreach ($browser in $browsers) {
+                $debugArgument = $browser.CommandLine -match '--remote-debugging-port=0(?:\s|$)'
+                $fakeArgument = $browser.CommandLine -match '--use-fake-device-for-media-stream(?:\s|$)'
+                Write-Output "WebView2 PID $($browser.ProcessId), parent $($browser.ParentProcessId), debug argument $debugArgument, fake audio argument $fakeArgument."
+            }
+            $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+            Write-Output "Observed $($browsers.Count) associated WebView2 processes and $($listeners.Count) debugger listeners."
+            throw 'The installed Windows audio checks failed.'
+        }
+        Close-App $audioApp
+    } finally {
+        foreach ($path in $configured) {
+            Remove-ItemProperty -LiteralPath $path -Name $application -ErrorAction SilentlyContinue
+        }
     }
-    Close-App $audioApp
 }
 
 try {
