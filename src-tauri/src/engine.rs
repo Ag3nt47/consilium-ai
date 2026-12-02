@@ -1417,7 +1417,7 @@ checking what it would remove (list the folder first), so everything else still 
             Ok(())
         } else {
             Err(format!(
-                "CI wait rejected: {commit} is not the default-branch commit Consilium is tracking. Use only the SHA shown under GitHub checks; PR, superseded, and no-check commits cannot wake a saved wait."
+                "CI wait rejected: {commit} is not the running default-branch commit Consilium is tracking. Use only the SHA shown with checks still running; PR, completed, superseded, and no-check commits cannot wake a saved wait."
             ))
         }
     }

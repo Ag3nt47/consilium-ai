@@ -283,12 +283,12 @@ fn same_commit(expected: &str, actual: &str) -> bool {
             && (expected.starts_with(&actual) || actual.starts_with(&expected)))
 }
 
-/// Whether `commit` is the default-branch commit the watcher currently follows in this workspace.
-/// A PR head, superseded main commit, or commit with no checks cannot produce a watcher event and
-/// must not be allowed to put an agent to sleep.
+/// Whether `commit` is the default-branch commit whose checks the watcher is currently following.
+/// A PR head, superseded or completed commit, or commit with no checks cannot produce a future
+/// watcher event and must not be allowed to put an agent to sleep.
 pub fn tracks_commit(workspace: &Path, commit: &str) -> bool {
     cached_in(workspace).into_iter().any(|status| {
-        matches!(status.state.as_str(), "running" | "pass" | "fail")
+        status.state == "running"
             && status.commit.as_deref().is_some_and(|tracked| same_commit(tracked, commit))
     })
 }
@@ -555,10 +555,20 @@ mod tests {
         assert!(tracks_commit(&ws, "ABCDEF1234567890"));
         assert!(!tracks_commit(&ws, "7654321"), "a PR head is not the tracked main commit");
 
+        for finished in ["pass", "fail"] {
+            {
+                let mut cache = CACHE.lock().unwrap();
+                let (_, status) = cache.as_mut().unwrap().get_mut(&dir).unwrap();
+                status.state = finished.into();
+            }
+            assert!(!tracks_commit(&ws, "abcdef1"), "a commit whose checks {finished} cannot produce another event");
+        }
+
         {
             let mut cache = CACHE.lock().unwrap();
             let (_, status) = cache.as_mut().unwrap().get_mut(&dir).unwrap();
             status.commit = Some("fedcba9876543210".into());
+            status.state = "running".into();
         }
         assert!(!tracks_commit(&ws, "abcdef1"), "a superseded main commit is no longer tracked");
         {
