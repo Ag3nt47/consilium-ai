@@ -58,6 +58,7 @@ function fixture() {
         effects.push(["send", currentRef.current, text]);
       },
     },
+    dictation: { fail: record("dictation-error") },
     setError: record("error"),
   });
 
@@ -119,3 +120,30 @@ test("an active conversation can still interrupt playback", () => {
     [["send", "chat-a", "please stop"]],
   );
 });
+
+
+test("chat A errors cannot affect chat B before effect cleanup", () => {
+  const f = fixture();
+  f.currentRef.current = "chat-b";
+  f.onError("Microphone disconnected");
+  assert.deepEqual(f.effects, []);
+});
+
+test("Voice-off rejects errors before effect cleanup", () => {
+  const f = fixture();
+  f.voiceRef.current = false;
+  f.onError("Transcription failed");
+  assert.deepEqual(f.effects, []);
+});
+
+for (const message of [
+  "Microphone permission denied",
+  "Microphone disconnected",
+  "Transcription failed",
+]) {
+  test(`active listener reports recoverable failure: ${message}`, () => {
+    const f = fixture();
+    f.onError(message);
+    assert.deepEqual(f.effects, [["dictation-error", message]]);
+  });
+}

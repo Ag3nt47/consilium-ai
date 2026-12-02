@@ -2678,7 +2678,10 @@ export default function App() {
         sp.sayThinking(members[0]?.id ?? "gemini", members[0]?.name ?? "Gemini");
         sendTextRef.current(t);
       },
-      (m) => setError(m),
+      (m) => {
+        if (currentRef.current !== current || !voiceRef.current) return;
+        dictation.fail(m);
+      },
     );
     l.start();
     return () => {
@@ -2688,7 +2691,7 @@ export default function App() {
       setInterrupting(false);
       setHeard("");
     };
-  }, [voice, current, dictation.ready]);
+  }, [voice, current, dictation.ready, dictation.fail]);
 
   // Leaving voice chat or the conversation stops any speech.
   useEffect(() => {
