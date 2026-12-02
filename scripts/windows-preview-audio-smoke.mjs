@@ -8,7 +8,7 @@ assert.match(port ?? "", /^[0-9]+$/);
 const fixture = await readFile(file);
 assert.equal(fixture.toString("ascii", 0, 4), "RIFF");
 assert.equal(fixture.toString("ascii", 8, 12), "WAVE");
-let samples;
+let sampleBytes;
 let pcmFormat = false;
 for (let offset = 12; offset + 8 <= fixture.length;) {
   const name = fixture.toString("ascii", offset, offset + 4);
@@ -20,11 +20,12 @@ for (let offset = 12; offset + 8 <= fixture.length;) {
       && fixture.readUInt32LE(data + 4) === 16000 && fixture.readUInt16LE(data + 14) === 16;
   }
   if (name === "data") {
-    samples = Array.from({ length: Math.floor(size / 2) }, (_, index) => fixture.readInt16LE(data + index * 2) / 32768);
+    sampleBytes = fixture.subarray(data, data + size);
   }
   offset = data + size + (size % 2);
 }
-assert.ok(pcmFormat && samples?.length > 16000, "expected a 16 kHz mono speech fixture");
+assert.ok(pcmFormat && sampleBytes?.length > 32000 && sampleBytes.length % 2 === 0,
+  "expected a 16 kHz mono speech fixture");
 
 let target;
 let discovery;
@@ -51,9 +52,18 @@ let nextRequest = 0;
 function command(method, params, timeout) {
   const id = ++nextRequest;
   return new Promise((resolve, reject) => {
+    if (socket.readyState !== WebSocket.OPEN) {
+      reject(new Error("The WebView2 debugger socket is closed."));
+      return;
+    }
     function cleanup() {
       clearTimeout(timer);
       socket.removeEventListener("message", receive);
+      socket.removeEventListener("close", disconnect);
+    }
+    function disconnect({ code }) {
+      cleanup();
+      reject(new Error("The WebView2 debugger disconnected (" + code + ")."));
     }
     function receive({ data }) {
       const reply = JSON.parse(data);
@@ -71,6 +81,7 @@ function command(method, params, timeout) {
       reject(new Error(method + " timed out"));
     }, timeout);
     socket.addEventListener("message", receive);
+    socket.addEventListener("close", disconnect);
     socket.send(JSON.stringify({ id, method, params }));
   });
 }
@@ -106,16 +117,17 @@ async function waitForAppBridge() {
   throw new Error("The installed Consilium UI and Tauri bridge did not become ready: " + JSON.stringify(context));
 }
 
-async function testInstalledWhisper(pcm) {
+async function testInstalledWhisper() {
   const runtime = window.__TAURI_INTERNALS__;
   const model = await runtime.invoke("transcription_status");
   if (!model.installed) throw new Error("The installed app did not recognize the verified test model.");
   return runtime.invoke("transcribe_pcm", {
-    requestId: "hosted-windows-speech", samples: pcm, sampleRate: 16000,
+    requestId: "hosted-windows-speech", samples: Array.from(window.acceptancePcm), sampleRate: 16000,
   });
 }
 
-async function testInstalledAudio(pcm) {
+async function testInstalledAudio() {
+  const pcm = window.acceptancePcm;
   const runtime = window.__TAURI_INTERNALS__;
   const event = "consilium://app-audio";
   const frames = [];
@@ -131,7 +143,7 @@ async function testInstalledAudio(pcm) {
     });
     lease = await runtime.invoke("start_app_audio_visualizer");
     const sound = context.createBuffer(1, pcm.length, 16000);
-    sound.copyToChannel(new Float32Array(pcm), 0);
+    sound.copyToChannel(pcm, 0);
     const player = context.createBufferSource();
     player.buffer = sound;
     const analyser = context.createAnalyser();
@@ -294,22 +306,6 @@ try {
       failures.push(new Error(name + ": " + error.message));
     }
   }
-  await check("Installed Whisper fixture", async () => {
-    const transcript = await evaluate(testInstalledWhisper, [samples], 60_000);
-    assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);
-    console.log("Verified local Whisper transcription in installed Windows Consilium:", transcript.text);
-  });
-  await check("Web Audio and WASAPI playback", async () => {
-    const result = await evaluate(testInstalledAudio, [samples]);
-    console.log("Playback diagnostics:", JSON.stringify(result));
-    assert.equal(result.bandCount, 24);
-    assert.equal(result.source, "app-process-tree");
-    assert.equal(result.stopped, true);
-    assert.equal(result.stoppedAgain, false);
-    assert.ok(result.spokenFrames >= 2, JSON.stringify(result));
-    assert.ok(result.lastPeak !== null && result.lastPeak < 0.002, JSON.stringify(result));
-    console.log("Verified measured app speech followed by silence:", result.spokenFrames, "active frames");
-  });
   await check("Installed voice chat", async () => {
     const reduce = process.env.CHECK_REDUCED_MOTION === "true";
     if (reduce) {
@@ -333,6 +329,35 @@ try {
     assert.ok(readAloud.started && readAloud.finished && readAloud.local, JSON.stringify(readAloud));
     assert.ok(readAloud.activeFrames >= 2, JSON.stringify(readAloud));
     console.log("Verified the installed Settings preview selected a local voice and produced measured speech:", readAloud.voice);
+  });
+  const chunkBytes = 2048;
+  for (let offset = 0; offset < sampleBytes.length; offset += chunkBytes) {
+    const chunk = sampleBytes.subarray(offset, offset + chunkBytes).toString("base64");
+    await evaluate((encoded, start, total) => {
+      window.acceptancePcm ??= new Float32Array(total);
+      const decoded = Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0));
+      const view = new DataView(decoded.buffer);
+      for (let byte = 0; byte < decoded.byteLength; byte += 2) {
+        window.acceptancePcm[(start + byte) / 2] = view.getInt16(byte, true) / 32768;
+      }
+      return true;
+    }, [chunk, offset, sampleBytes.length / 2]);
+  }
+  await check("Installed Whisper fixture", async () => {
+    const transcript = await evaluate(testInstalledWhisper, [], 60_000);
+    assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);
+    console.log("Verified local Whisper transcription in installed Windows Consilium:", transcript.text);
+  });
+  await check("Web Audio and WASAPI playback", async () => {
+    const result = await evaluate(testInstalledAudio);
+    console.log("Playback diagnostics:", JSON.stringify(result));
+    assert.equal(result.bandCount, 24);
+    assert.equal(result.source, "app-process-tree");
+    assert.equal(result.stopped, true);
+    assert.equal(result.stoppedAgain, false);
+    assert.ok(result.spokenFrames >= 2, JSON.stringify(result));
+    assert.ok(result.lastPeak !== null && result.lastPeak < 0.002, JSON.stringify(result));
+    console.log("Verified measured app speech followed by silence:", result.spokenFrames, "active frames");
   });
   if (failures.length) throw new AggregateError(failures, "Some installed audio checks failed");
 } finally {
