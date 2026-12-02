@@ -137,7 +137,9 @@ async function testInstalledAudio() {
   let sampler;
   try {
     await context.resume();
-    const callback = runtime.transformCallback(({ payload }) => frames.push(payload));
+    const callback = runtime.transformCallback(({ payload }) => frames.push({
+      ...payload, receivedAt: performance.now(),
+    }));
     eventId = await runtime.invoke("plugin:event|listen", {
       event, handler: callback, target: { kind: "Any" },
     });
@@ -155,12 +157,21 @@ async function testInstalledAudio() {
       analyser.getFloatTimeDomainData(waveform);
       for (const sample of waveform) graphPeak = Math.max(graphPeak, Math.abs(sample));
     }, 30);
+    let endedAt;
+    let postEndStart;
     await new Promise((resolve) => {
-      player.onended = resolve;
+      player.onended = () => {
+        endedAt = performance.now();
+        postEndStart = frames.length;
+        resolve();
+      };
       player.start();
     });
     await new Promise((resolve) => setTimeout(resolve, 900));
-    const measured = frames.filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
+    const during = frames.slice(0, postEndStart)
+      .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
+    const after = frames.slice(postEndStart)
+      .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
     const stopped = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
     const stoppedAgain = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
     return {
@@ -168,17 +179,119 @@ async function testInstalledAudio() {
       graphPeak,
       bandCount: lease.bandCount,
       source: lease.source,
-      measuredFrames: measured.length,
-      spokenFrames: measured.filter(({ peak, bands }) => peak > 0.002 &&
+      measuredFrames: during.length + after.length,
+      spokenFrames: during.filter(({ peak, bands }) => peak > 0.002 &&
         bands.length === 24 && bands.some((band) => band > 0.05)).length,
-      peak: measured.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
-      lastPeak: measured.at(-1)?.peak ?? null,
+      peak: during.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
+      postEndFrames: after.length,
+      postEndSpanMs: after.length ? after.at(-1).receivedAt - endedAt : 0,
+      postEndPeak: after.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
       stopped,
       stoppedAgain,
     };
   } finally {
     clearInterval(sampler);
     await context.close().catch(() => {});
+    if (lease) await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
+    if (eventId !== undefined) {
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener(event, eventId);
+      await runtime.invoke("plugin:event|unlisten", { event, eventId });
+    }
+  }
+}
+
+async function testHtmlAudioElement() {
+  const pcm = window.acceptancePcm;
+  const runtime = window.__TAURI_INTERNALS__;
+  const event = "consilium://app-audio";
+  const frames = [];
+  const wav = new ArrayBuffer(44 + pcm.length * 2);
+  const view = new DataView(wav);
+  const write = (offset, text) => {
+    for (let index = 0; index < text.length; index++) view.setUint8(offset + index, text.charCodeAt(index));
+  };
+  write(0, "RIFF");
+  view.setUint32(4, 36 + pcm.length * 2, true);
+  write(8, "WAVEfmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 16000, true);
+  view.setUint32(28, 32000, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  write(36, "data");
+  view.setUint32(40, pcm.length * 2, true);
+  for (let index = 0; index < pcm.length; index++) {
+    const sample = Math.max(-1, Math.min(1, pcm[index]));
+    view.setInt16(44 + index * 2, sample < 0 ? sample * 32768 : sample * 32767, true);
+  }
+
+  const url = URL.createObjectURL(new Blob([wav], { type: "audio/wav" }));
+  const audio = new Audio(url);
+  audio.preload = "auto";
+  let eventId;
+  let lease;
+  let progress;
+  let playedSeconds = 0;
+  let started = false;
+  let ended = false;
+  let endedAt;
+  let postEndStart;
+  try {
+    const callback = runtime.transformCallback(({ payload }) => frames.push({
+      ...payload, receivedAt: performance.now(),
+    }));
+    eventId = await runtime.invoke("plugin:event|listen", {
+      event, handler: callback, target: { kind: "Any" },
+    });
+    lease = await runtime.invoke("start_app_audio_visualizer");
+    audio.addEventListener("playing", () => { started = true; }, { once: true });
+    progress = setInterval(() => { playedSeconds = Math.max(playedSeconds, audio.currentTime); }, 25);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("HTMLAudioElement playback timed out")), 30_000);
+      audio.addEventListener("ended", () => {
+        clearTimeout(timer);
+        playedSeconds = Math.max(playedSeconds, audio.currentTime);
+        ended = true;
+        endedAt = performance.now();
+        postEndStart = frames.length;
+        resolve();
+      }, { once: true });
+      audio.addEventListener("error", () => {
+        clearTimeout(timer);
+        reject(new Error("HTMLAudioElement could not play the local blob fixture"));
+      }, { once: true });
+      void audio.play().catch((error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const during = frames.slice(0, postEndStart)
+      .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
+    const after = frames.slice(postEndStart)
+      .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
+    return {
+      started,
+      ended,
+      duration: audio.duration,
+      playedSeconds,
+      bandCount: lease.bandCount,
+      source: lease.source,
+      activeBandFrames: during.filter(({ peak, bands }) => peak > 0.002 &&
+        bands.length === 24 && bands.some((band) => band > 0.05)).length,
+      peak: during.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
+      postEndFrames: after.length,
+      postEndSpanMs: after.length ? after.at(-1).receivedAt - endedAt : 0,
+      postEndPeak: after.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
+    };
+  } finally {
+    clearInterval(progress);
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
+    URL.revokeObjectURL(url);
     if (lease) await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
     if (eventId !== undefined) {
       window.__TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener(event, eventId);
@@ -278,17 +391,25 @@ async function testLocalReadAloud(previewTitle) {
   let error;
   let eventId;
   let lease;
+  let endedAt;
+  let postEndStart;
   speech.speak = function (next) {
     utterance = next;
     next.addEventListener("start", () => { started = true; }, { once: true });
-    next.addEventListener("end", () => { finished = true; }, { once: true });
+    next.addEventListener("end", () => {
+      finished = true;
+      endedAt = performance.now();
+      postEndStart = frames.length;
+    }, { once: true });
     next.addEventListener("error", (event) => { error = event.error; }, { once: true });
     return speak.call(this, next);
   };
   try {
     const preview = [...document.querySelectorAll(".modal button")].find((button) => button.title === previewTitle);
     if (!preview) throw new Error("The installed local-preview button disappeared");
-    const callback = runtime.transformCallback(({ payload }) => frames.push(payload));
+    const callback = runtime.transformCallback(({ payload }) => frames.push({
+      ...payload, receivedAt: performance.now(),
+    }));
     eventId = await runtime.invoke("plugin:event|listen", {
       event, handler: callback, target: { kind: "Any" },
     });
@@ -298,13 +419,22 @@ async function testLocalReadAloud(previewTitle) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     if (error) throw new Error("System read-aloud failed: " + error);
+    if (finished) await new Promise((resolve) => setTimeout(resolve, 900));
+    const during = frames.slice(0, postEndStart ?? frames.length)
+      .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
+    const after = frames.slice(postEndStart ?? frames.length)
+      .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
     return {
       started,
       finished,
       voice: utterance?.voice?.name ?? null,
       local: utterance?.voice?.localService ?? false,
-      activeFrames: frames.filter(({ leaseId, state, peak }) =>
-        leaseId === lease.leaseId && state === "running" && peak > 0.002).length,
+      activeFrames: during.filter(({ peak }) => peak > 0.002).length,
+      activeBandFrames: during.filter(({ peak, bands }) => peak > 0.002 &&
+        bands.length === 24 && bands.some((band) => band > 0.05)).length,
+      postEndFrames: after.length,
+      postEndSpanMs: after.length ? after.at(-1).receivedAt - endedAt : 0,
+      postEndPeak: after.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
     };
   } finally {
     speech.speak = speak;
@@ -375,8 +505,24 @@ try {
       console.log("Local read-aloud diagnostics:", JSON.stringify(readAloud));
       assert.ok(readAloud.started && readAloud.finished && readAloud.local, JSON.stringify(readAloud));
       assert.ok(readAloud.activeFrames >= 2, JSON.stringify(readAloud));
+      assert.ok(readAloud.activeBandFrames >= 2, JSON.stringify(readAloud));
+      assert.ok(readAloud.postEndFrames >= 4 && readAloud.postEndSpanMs >= 500, JSON.stringify(readAloud));
+      assert.ok(readAloud.postEndPeak < 0.002, JSON.stringify(readAloud));
       console.log("Verified the installed Settings preview selected a local voice and produced measured speech:", readAloud.voice);
       return readAloud;
+    });
+    await check("HTMLAudioElement and WASAPI playback", async () => {
+      const result = await evaluate(testHtmlAudioElement);
+      console.log("HTMLAudioElement diagnostics:", JSON.stringify(result));
+      assert.ok(result.started && result.ended, JSON.stringify(result));
+      assert.ok(Number.isFinite(result.duration) && result.playedSeconds >= 0.5, JSON.stringify(result));
+      assert.equal(result.bandCount, 24);
+      assert.equal(result.source, "app-process-tree");
+      assert.ok(result.activeBandFrames >= 2, JSON.stringify(result));
+      assert.ok(result.postEndFrames >= 4 && result.postEndSpanMs >= 500, JSON.stringify(result));
+      assert.ok(result.postEndPeak < 0.002, JSON.stringify(result));
+      console.log("Verified blob-backed HTMLAudioElement playback, native bands, and fresh post-playback silence.");
+      return result;
     });
     await check("Web Audio and WASAPI playback", async () => {
       const result = await evaluate(testInstalledAudio);
@@ -386,7 +532,8 @@ try {
       assert.equal(result.stopped, true);
       assert.equal(result.stoppedAgain, false);
       assert.ok(result.spokenFrames >= 2, JSON.stringify(result));
-      assert.ok(result.lastPeak !== null && result.lastPeak < 0.002, JSON.stringify(result));
+      assert.ok(result.postEndFrames >= 4 && result.postEndSpanMs >= 500, JSON.stringify(result));
+      assert.ok(result.postEndPeak < 0.002, JSON.stringify(result));
       console.log("Verified measured app speech followed by silence:", result.spokenFrames, "active frames");
       return result;
     });

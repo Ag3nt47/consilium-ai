@@ -185,7 +185,33 @@ function Write-AudioBinaryReceipt {
     Write-Output "Preserved the audio-tested installer and executable: installer SHA-256 $($receipt.installer.sha256), executable SHA-256 $($receipt.executable.sha256)."
 }
 
-function Complete-AudioBinaryReceipt([System.Diagnostics.Process]$Process, [bool]$ClosedNormally) {
+function Get-AudioProcessTree([int]$RootProcessId) {
+    $all = @(Get-CimInstance -ClassName Win32_Process)
+    $ids = [System.Collections.Generic.HashSet[uint32]]::new()
+    $null = $ids.Add([uint32]$RootProcessId)
+    do {
+        $added = $false
+        foreach ($candidate in $all) {
+            if ($ids.Contains([uint32]$candidate.ParentProcessId) -and $ids.Add([uint32]$candidate.ProcessId)) {
+                $added = $true
+            }
+        }
+    } while ($added)
+    return @($all | Where-Object { $ids.Contains([uint32]$_.ProcessId) } | ForEach-Object {
+        [ordered]@{
+            pid = [uint32]$_.ProcessId
+            parent_pid = [uint32]$_.ParentProcessId
+            name = $_.Name
+            command_line = $_.CommandLine
+        }
+    })
+}
+
+function Complete-AudioBinaryReceipt(
+    [System.Diagnostics.Process]$Process,
+    [bool]$ClosedNormally,
+    [object[]]$ProcessTree
+) {
     if (-not $ReceiptDirectory) { return }
     $Process.Refresh()
     $hasExited = $Process.HasExited
@@ -197,8 +223,11 @@ function Complete-AudioBinaryReceipt([System.Diagnostics.Process]$Process, [bool
         has_exited = $hasExited
         exit_code = $exitCode
         closed_normally = $ClosedNormally -and $hasExited -and $exitCode -eq 0
+        tree = @($ProcessTree)
+        webview_process_ids = @($ProcessTree | Where-Object { $_.name -eq 'msedgewebview2.exe' } |
+            ForEach-Object { $_.pid })
     })
-    $receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receiptFile -Encoding utf8NoBOM
+    $receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $receiptFile -Encoding utf8NoBOM
 }
 
 function New-TestDirectory([string]$Directory) {
@@ -354,6 +383,10 @@ function Test-NativeAudio {
         }
         $audioApp = Start-App $audioDirectory
         $null = Get-ReadyWindow $audioApp
+        $audioProcessTree = @(Get-AudioProcessTree $audioApp.Id)
+        $webviewProcessIds = @($audioProcessTree | Where-Object { $_.name -eq 'msedgewebview2.exe' } |
+            ForEach-Object { $_.pid })
+        Write-Output "Audio capture target PID $($audioApp.Id); WebView2 process-tree PIDs $($webviewProcessIds -join ', ')."
         $audioResults = if ($ReceiptDirectory) { Join-Path $ReceiptDirectory 'audio-results.json' } else { '' }
         node ./scripts/windows-preview-audio-smoke.mjs $port $fixture $audioResults
         if ($LASTEXITCODE -ne 0) {
@@ -376,12 +409,12 @@ function Test-NativeAudio {
             Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue |
                 Where-Object { $_.Message -match '\b(consilium|msedgewebview2)\.exe\b' } |
                 Select-Object -First 3 -ExpandProperty Message | Write-Output
-            Complete-AudioBinaryReceipt $audioApp $false
+            Complete-AudioBinaryReceipt $audioApp $false $audioProcessTree
             throw 'The installed Windows audio checks failed.'
         }
         Close-App $audioApp
         $audioApp.Refresh()
-        Complete-AudioBinaryReceipt $audioApp $true
+        Complete-AudioBinaryReceipt $audioApp $true $audioProcessTree
         Write-Output "The installed audio-test app closed normally with exit code $($audioApp.ExitCode)."
     } finally {
         foreach ($path in $configured) {

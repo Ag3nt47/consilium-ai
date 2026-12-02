@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 
 const script = await readFile(new URL("../scripts/windows-preview-instance-smoke.ps1", import.meta.url), "utf8");
 const workflow = await readFile(new URL("../.github/workflows/windows-preview-acceptance.yml", import.meta.url), "utf8");
+const audio = await readFile(new URL("../scripts/windows-preview-audio-smoke.mjs", import.meta.url), "utf8");
 
 test("Windows preview acceptance pins the real Consilium main window", () => {
   assert.match(script, /EnumWindows\(/);
@@ -38,8 +39,25 @@ test("Windows audio acceptance preserves exact binary receipts", () => {
   assert.match(script, /Complete-AudioBinaryReceipt/);
   assert.match(script, /exit_code = \$exitCode/);
   assert.match(script, /closed_normally = \$ClosedNormally/);
+  assert.match(script, /Get-AudioProcessTree/);
+  assert.match(script, /webview_process_ids/);
+  assert.match(script, /Audio capture target PID/);
   assert.match(script, /audio-test app closed normally with exit code/);
   assert.match(workflow, /Consilium-windows-audio-receipt/);
   assert.match(workflow, /actions\/upload-artifact@v7/);
   assert.match(workflow, /if: always\(\) && inputs\.native_audio/);
+});
+
+test("Windows audio acceptance covers blob-backed media playback", () => {
+  assert.match(audio, /new Audio\(url\)/);
+  assert.match(audio, /HTMLAudioElement and WASAPI playback/);
+  assert.match(audio, /playedSeconds >= 0\.5/);
+  assert.match(audio, /activeBandFrames >= 2/);
+});
+
+test("Windows audio acceptance requires fresh sustained silence after playback", () => {
+  assert.match(audio, /postEndStart = frames\.length/);
+  assert.match(audio, /postEndFrames >= 4 && result\.postEndSpanMs >= 500/);
+  assert.match(audio, /postEndFrames >= 4 && readAloud\.postEndSpanMs >= 500/);
+  assert.match(audio, /postEndPeak < 0\.002/);
 });
