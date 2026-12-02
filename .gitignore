@@ -2,6 +2,7 @@
 node_modules/
 dist/
 .build-tmp/
+/test-artifacts/
 src-tauri/target/
 src-tauri/gen/schemas/
 

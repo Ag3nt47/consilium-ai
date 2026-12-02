@@ -233,6 +233,10 @@ impl Instance {
         &self.profile
     }
 
+    pub(crate) fn mutex_name(&self) -> String {
+        format!("{}.mutex", self.identity)
+    }
+
     /// Compare a possible default folder without creating it. Physical identity preserves
     /// ordinary case aliases without conflating distinct case-sensitive Windows folders.
     pub fn matches_existing_folder(&self, profile: &Path) -> io::Result<bool> {
