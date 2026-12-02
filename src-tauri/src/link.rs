@@ -3126,7 +3126,7 @@ fn open(from: &str, key: &[u8], n: &str, c: &str) -> Result<PeerPacket, String> 
 }
 
 fn hmac(key: &[u8], msg: &[u8]) -> Vec<u8> {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac takes any key");
+    let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key).expect("hmac takes any key");
     m.update(msg);
     m.finalize().into_bytes().to_vec()
 }
@@ -4501,6 +4501,19 @@ mod tests {
         host.stop();
         joiner.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc_4231_and_existing_seal_key() {
+        // RFC 4231 cases 1, 2 and 6 cover short, text and over-block-size keys.
+        for (key, message, expected) in [
+            (vec![0x0b; 20], b"Hi There".as_slice(), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"),
+            (b"Jefe".to_vec(), b"what do ya want for nothing?".as_slice(), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"),
+            (vec![0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First".as_slice(), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"),
+        ] {
+            assert_eq!(hex(&hmac(&key, message)), expected);
+        }
+        assert_eq!(hex(&seal_key(&[7; 32])), "66494319e098b239563968bc678f91d40e417b1aae344652abb211010d3da878");
     }
 
     #[test]
