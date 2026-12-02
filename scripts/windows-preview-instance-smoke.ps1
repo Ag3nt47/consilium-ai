@@ -220,14 +220,17 @@ function Get-ReadyWindow([System.Diagnostics.Process]$Process) {
     throw 'The installed app did not open one visible, responsive, non-tool Consilium window with a nonzero client rectangle.'
 }
 
+function Minimize-TestWindow([IntPtr]$Window) {
+    $minimize = 6 # SW_MINIMIZE
+    if (-not [ConsiliumPreviewWindow]::ShowWindowAsync($Window, $minimize)) {
+        throw 'Could not minimize the test window.'
+    }
+    Wait-For { [ConsiliumPreviewWindow]::IsIconic($Window) } 'The test window did not minimize.'
+}
+
 function Test-Duplicate([System.Diagnostics.Process]$Primary, [string]$Alias = '') {
     $window = Get-ReadyWindow $Primary
-    $minimize = 6 # SW_MINIMIZE
-    if (-not [ConsiliumPreviewWindow]::ShowWindowAsync($window, $minimize)) {
-        throw 'Could not minimize the original test window.'
-    }
-    Wait-For { [ConsiliumPreviewWindow]::IsIconic($window) } 'The original test window did not minimize.'
-
+    Minimize-TestWindow $window
     $duplicate = Start-App $Alias
     if (-not $duplicate.WaitForExit(15000) -or $duplicate.ExitCode -ne 0) {
         throw 'The second launch did not exit successfully.'
@@ -335,10 +338,18 @@ try {
         New-Item -ItemType Junction -Path $aliasA -Target $profileA | Out-Null
         $first = Start-App $profileA
         $second = Start-App $profileB
-        $null = Get-ReadyWindow $second
+        $secondWindow = Get-ReadyWindow $second
+        $defaultWindow = Get-ReadyWindow $relaunched
+        Minimize-TestWindow $secondWindow
+        Minimize-TestWindow $defaultWindow
         Test-Duplicate $first $aliasA
-        $null = Get-ReadyWindow $second
-        $null = Get-ReadyWindow $relaunched
+        Start-Sleep -Milliseconds 600
+        if (-not [ConsiliumPreviewWindow]::IsOwnedBy($secondWindow, [uint32]$second.Id) -or
+            -not [ConsiliumPreviewWindow]::IsIconic($secondWindow) -or
+            -not [ConsiliumPreviewWindow]::IsOwnedBy($defaultWindow, [uint32]$relaunched.Id) -or
+            -not [ConsiliumPreviewWindow]::IsIconic($defaultWindow)) {
+            throw 'A junction activation affected another profile window.'
+        }
         Write-Output 'Distinct profiles coexisted and a junction activation restored its owning window.'
     }
 } finally {
