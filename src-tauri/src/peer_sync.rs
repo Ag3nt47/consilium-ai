@@ -1162,8 +1162,16 @@ impl Sync {
         }
         let flooding = self.admit(&packet.node_id, packet.timestamp_ms);
         let key = format!("{}/{}", packet.node_id, shared.conversation);
-        let local = match m.map.get(&key).filter(|id| self.store.meta(id).is_ok()) {
-            Some(id) => id.clone(),
+        let local = match m.map.get(&key) {
+            Some(id) if self.store.meta(id).is_ok() => id.clone(),
+            // Keep a missing mapped mirror as a durable tombstone. Its files were deliberately
+            // deleted locally; a late AI answer or replay from its owner must not recreate it.
+            Some(_) => {
+                m.filed.insert(packet.id.clone());
+                self.save(&m)?;
+                self.discard_attachments(&packet.node_id, &shared.attachments);
+                return Ok(None);
+            }
             None => {
                 let title = if shared.title.trim().is_empty() { "Conversation".to_string() } else { shared.title.clone() };
                 let meta = self.store.create(&format!("{title} ({computer})"))?;
@@ -1781,6 +1789,36 @@ mod tests {
 
         let note = a.store.append(&conv.id, "system", "system", vec![], "note").unwrap();
         assert!(a.outgoing(&note).is_none(), "status notes stay local");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_deleted_mirror_stays_deleted_when_late_messages_arrive() {
+        let root = std::env::temp_dir().join(format!("peer-sync-deleted-mirror-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b_store = Arc::new(Store::new(b_dir.join("c")).unwrap());
+        let b = Sync::new(b_store.clone(), &b_dir);
+
+        let conv = a.store.create("Plans").unwrap();
+        let first = a.store.append(&conv.id, "human", "message", vec![], "hello").unwrap();
+        let mirror = b.file(&packet("node-a", "p1", a.outgoing(&first).unwrap()), "MacBook")
+            .unwrap()
+            .expect("first message creates the mirror")
+            .conversation;
+        b.store.delete(&mirror).unwrap();
+        assert!(b.store.list().is_empty());
+
+        let late = a.store.append(&conv.id, "claude", "message", vec![], "late answer").unwrap();
+        assert!(b.file(&packet("node-a", "p2", a.outgoing(&late).unwrap()), "MacBook").unwrap().is_none());
+        assert!(b.store.list().is_empty(), "a late packet cannot resurrect a deleted mirror");
+        drop(b);
+
+        // The mirror mapping is persisted, so restart-time inbox replay also keeps the deletion.
+        let reopened = Sync::new(b_store, &b_dir);
+        let later = a.store.append(&conv.id, "claude", "message", vec![], "later answer").unwrap();
+        assert!(reopened.file(&packet("node-a", "p3", a.outgoing(&later).unwrap()), "MacBook").unwrap().is_none());
+        assert!(reopened.store.list().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

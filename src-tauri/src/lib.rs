@@ -515,12 +515,10 @@ fn delete_conversation(state: State<AppState>, id: String) -> Result<(), String>
 }
 
 #[tauri::command]
-fn delete_all_conversations(state: State<AppState>) -> Result<usize, String> {
+async fn delete_all_conversations(state: State<'_, AppState>) -> Result<usize, String> {
     let conversations = state.engine.store.list();
     let ids: Vec<String> = conversations.into_iter().map(|conversation| conversation.id).collect();
-    if ids.iter().any(|id| state.engine.busy(id)) {
-        return Err("stop every running conversation before deleting them all".into());
-    }
+    state.engine.stop_many_and_wait(&ids).await?;
     state.engine.store.delete_many(&ids)
 }
 

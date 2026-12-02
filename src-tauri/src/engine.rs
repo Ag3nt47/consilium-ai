@@ -726,6 +726,28 @@ impl Engine {
         true
     }
 
+    /// Stops every named conversation, including turns owned by another process using this data
+    /// folder, and waits until all of their turn locks have been released. Bulk deletion uses this
+    /// after its final confirmation so one forgotten terminal or stuck turn cannot make Delete All
+    /// appear to do nothing.
+    pub async fn stop_many_and_wait(self: &Arc<Self>, conversations: &[String]) -> Result<(), String> {
+        for conversation in conversations {
+            self.stop(conversation);
+        }
+
+        // A turn in another process may take up to one watch interval to consume its stop request,
+        // then up to STOP_GRACE to release its lock. Keep a little scheduling slack beyond both.
+        let timeout = STOP_GRACE + WATCH_EVERY + Duration::from_secs(1);
+        let started = std::time::Instant::now();
+        while conversations.iter().any(|conversation| self.busy(conversation)) {
+            if started.elapsed() >= timeout {
+                return Err("one or more conversations did not stop; try Delete All again".into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
     /// Stops every turn this process is running (when the terminal command exits).
     pub async fn stop_all(&self) {
         let ids: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
@@ -1695,6 +1717,26 @@ mod tests {
         assert!(app.stop(&conv));
         until_idle(&[&app, &term], &conv).await;
         assert!(said(&term, &conv).iter().all(|m| m.starts_with("human")), "nobody answered after Stop");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulk_stop_waits_for_local_and_other_process_turns_before_deletion() {
+        let (app, term, dir) = pair(5_000);
+        let local = app.store.create("local turn").unwrap().id;
+        let other = app.store.create("terminal turn").unwrap().id;
+        app.send(&local, "local work", vec!["gpt".into()], 1).unwrap();
+        term.send(&other, "terminal work", vec!["claude".into()], 1).unwrap();
+        assert!(app.running_here(&local));
+        assert!(term.running_here(&other));
+
+        let ids = vec![local.clone(), other.clone()];
+        app.stop_many_and_wait(&ids).await.unwrap();
+        assert!(ids.iter().all(|conversation| !app.busy(conversation)));
+        assert_eq!(app.store.delete_many(&ids).unwrap(), 2);
+        assert!(app.store.list().is_empty());
+        assert!(said(&app, &local).is_empty());
+        assert!(said(&term, &other).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
