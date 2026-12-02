@@ -121,11 +121,14 @@ export function AgentVoiceMeter({ id, name, mode, status, detail, playback }: {
   const measurement = mode === "speaking" && state !== "running"
     ? (state === "waiting" ? " · Waiting for playback audio" : " · Playback meter unavailable") : "";
   const tip = `${name}: ${status}${detail ? ` · ${detail}` : ""}${measurement}. Click to switch every meter to ${style === "bars" ? "pulsing orbs" : "spectrum bars"}.`;
+  const visibleStatus = mode === "speaking" && state !== "running"
+    ? (state === "waiting" ? "Speaking · meter starting…" : "Speaking · meter unavailable")
+    : status;
   return (
     <button type="button" className={`agent-voice ${mode} ${style}`} title={tip} aria-label={tip} onClick={() => setStyle(style === "bars" ? "orb" : "bars")}>
       <span className="agent-voice-viz">{style === "bars" ? <canvas ref={canvasRef} width={60} height={18} /> : <span ref={orbRef} className="voice-orb" />}</span>
       <span className="agent-voice-name">{name}</span>
-      <span className="agent-voice-status">{status}</span>
+      <span className="agent-voice-status">{visibleStatus}</span>
     </button>
   );
 }
