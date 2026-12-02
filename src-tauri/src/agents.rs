@@ -3460,8 +3460,8 @@ exit 1"#,
 
     #[tokio::test]
     async fn arguments_are_passed_without_a_shell() {
-        // A system prompt full of shell syntax must arrive as one literal argument.
-        let p = fake(r#"cat >/dev/null; for a in "$@"; do last="$a"; done; printf '{"result":"%s"}' "$last""#);
+        // Shell syntax in the system file stays literal data when the provider reads it.
+        let p = fake(r#"cat >/dev/null; for a in "$@"; do last="$a"; done; printf '{"result":"%s"}' "$(cat "$last")""#);
         let tricky = "x; touch /tmp/consilium-pwned $(id) `id`";
         assert_eq!(go(&p, Kind::ClaudeCode, Access::Chat, None, tricky).await.unwrap(), tricky);
         assert!(!Path::new("/tmp/consilium-pwned").exists());
