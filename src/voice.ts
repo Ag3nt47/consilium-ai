@@ -1,6 +1,7 @@
 // Voice chat: replies read aloud with the system's speech synthesis, and the human's speech
 // transcribed locally with Whisper from the shared microphone capture.
 import type { ChatEvent } from "./api";
+import { AzurePlayback, azureVoiceFor } from "./azure-speech";
 import captureWorkletUrl from "./pcm-capture.worklet.js?worker&url";
 import { microphone } from "./microphone.mjs";
 import { createPcmListener, type PcmListener } from "./pcm-listener.mjs";
@@ -79,22 +80,8 @@ function localVoicesOnly(): boolean {
 }
 
 export function voiceFor(agent: string, localOnly = localVoicesOnly()): SpeechSynthesisVoice | null {
-  // Prefers Windows "Natural" and macOS Premium/Enhanced voices; see voice-pick.mjs. Windows
-  // Natural voices run on Microsoft's servers, so offline the best local voice stands in.
+  // Prefers installed Natural and Premium/Enhanced voices; see voice-pick.mjs.
   return pickVoice(agent, availableVoices(), loadVoiceChoices()[agent], localOnly);
-}
-
-/** Reads a short sample in an AI's voice, for the Settings picker. */
-export function previewVoice(agent: string, name: string) {
-  if (!synth) return;
-  synth.cancel();
-  const localOnly = localVoicesOnly();
-  const v = voiceFor(agent, localOnly);
-  if (localOnly && !v) return;
-  const u = new SpeechSynthesisUtterance(`Hello, this is ${name}.`);
-  if (v) u.voice = v;
-  u.pitch = PITCH[agent] ?? 1;
-  synth.speak(u);
 }
 
 export interface VoicePlaybackItem {
@@ -121,6 +108,7 @@ export class Speaker {
   private queue: { agent: string; name: string; text: string; localOnly?: boolean; rate?: number }[] = [];
   private current: VoicePlaybackItem | null = null;
   private utterance: SpeechSynthesisUtterance | null = null;
+  private azure: { playback: AzurePlayback; text: string } | null = null;
   private gen = 0;
   private watchdog: number | undefined;
   private paused = false;
@@ -136,7 +124,15 @@ export class Speaker {
   say(agent: string, name: string, text: string) {
     const t = speakable(text);
     if (!synth || !t) return;
-    this.queue.push({ agent, name, text: `${name}: ${t}` });
+    this.enqueue(agent, name, `${name}: ${t}`);
+  }
+
+  preview(agent: string, name: string) {
+    this.enqueue(agent, name, `Hello, this is ${name}.`);
+  }
+
+  private enqueue(agent: string, name: string, text: string) {
+    this.queue.push({ agent, name, text });
     if (!this.current) this.next();
     else this.report();
   }
@@ -157,10 +153,17 @@ export class Speaker {
     this.watchdog = undefined;
   }
 
+  private stopAzure() {
+    this.azure?.playback.stop();
+    this.azure = null;
+  }
+
   private next() {
     this.clearWatchdog();
+    this.stopAzure();
     const gen = ++this.gen;
     const item = this.queue.shift();
+    this.utterance = null;
     if (!synth || !item) {
       this.current = null;
       this.utterance = null;
@@ -171,6 +174,23 @@ export class Speaker {
     this.paused = false;
     this.report();
     const localOnly = item.localOnly === true || localVoicesOnly();
+    // Keep the quick acknowledgement on the system-speech path.
+    const cloudVoice = !localOnly && item.rate === undefined
+      ? azureVoiceFor(item.agent, loadVoiceChoices()[item.agent])
+      : null;
+    if (cloudVoice) {
+      const playback = new AzurePlayback((retryLocally) => {
+        if (gen !== this.gen || this.azure?.playback !== playback) return;
+        if (retryLocally) {
+          onlineVoicesFailedUntil = Date.now() + 60_000;
+          this.queue.unshift({ ...item, localOnly: true });
+        }
+        this.next();
+      });
+      this.azure = { playback, text: item.text };
+      void playback.start(cloudVoice, item.text);
+      return;
+    }
     const v = voiceFor(item.agent, localOnly);
     if (localOnly && !v) {
       // No local voice is available. An unspecified default could use the network.
@@ -212,7 +232,7 @@ export class Speaker {
     let heardSpeaking = false;
     let quiet = 0;
     this.watchdog = window.setInterval(() => {
-      if (gen !== this.gen) return this.clearWatchdog();
+      if (gen !== this.gen) return;
       // Paused for a possible interruption: the clock stops so the reply isn't cut short.
       if (this.paused) {
         started += 500;
@@ -235,6 +255,7 @@ export class Speaker {
 
   /** The text being read aloud now, so the listener can tell the AI's own voice from the human's. */
   get speakingText(): string {
+    if (this.azure?.playback.started) return this.azure.text;
     return this.utterance?.text ?? "";
   }
 
@@ -246,14 +267,16 @@ export class Speaker {
   pause() {
     if (!this.current || this.paused || !synth) return;
     this.paused = true;
-    synth.pause();
+    if (this.azure) this.azure.playback.pause();
+    else synth.pause();
   }
 
   /** Carries on reading where `pause` stopped. */
   resume() {
     if (!this.paused || !synth) return;
     this.paused = false;
-    synth.resume();
+    if (this.azure) this.azure.playback.resume();
+    else synth.resume();
   }
 
   /** Stops the reply being read now and moves on to the next one. */
@@ -261,7 +284,7 @@ export class Speaker {
     if (!this.current) return;
     this.gen++; // the cancelled utterance's end event must not advance twice
     this.paused = false;
-    synth?.cancel();
+    if (!this.azure) synth?.cancel();
     this.next();
   }
 
@@ -271,7 +294,8 @@ export class Speaker {
     this.paused = false;
     this.gen++;
     this.queue = [];
-    synth?.cancel();
+    if (this.azure) this.stopAzure();
+    else synth?.cancel();
     this.current = null;
     this.utterance = null;
     this.report();
