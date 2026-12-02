@@ -386,24 +386,43 @@ async function testVoiceChat() {
   const pause = () => new Promise((resolve) => setTimeout(resolve, 80));
   const voiceToggle = () => document.querySelector("button.voice-toggle");
   try {
-    const conversationsBefore = await runtime.invoke("list_conversations");
-    const previousIds = new Set(conversationsBefore.map(({ id }) => id));
-    const previousActive = document.querySelector(".conv.active");
-    if (!previousActive) throw new Error("The previous conversation is not visibly active");
-    const previousMatches = conversationsBefore.filter(({ title }) => title === previousActive.title);
-    if (previousMatches.length !== 1) {
-      throw new Error("The previous active conversation could not be identified unambiguously");
+    let conversationsBefore;
+    let previousActive;
+    let previousConversation;
+    // The sidebar can paint its initially active row before that conversation's events finish
+    // loading. First identify that row against the backend list, then use a rendered system note
+    // below to prove that the old conversation itself is present before switching away from it.
+    for (let i = 0; i < 125 && !previousConversation; i++) {
+      conversationsBefore = await runtime.invoke("list_conversations");
+      previousActive = document.querySelector(".conv.active");
+      const matches = previousActive
+        ? conversationsBefore.filter(({ title }) => title === previousActive.title)
+        : [];
+      if (matches.length > 1) {
+        throw new Error("The previous active conversation could not be identified unambiguously");
+      }
+      previousConversation = matches[0];
+      if (!previousConversation) await pause();
     }
+    if (!previousActive) throw new Error("The previous conversation is not visibly active");
+    if (!previousConversation) throw new Error("The previous active conversation did not finish loading");
+    const previousIds = new Set(conversationsBefore.map(({ id }) => id));
     // Add a harmless note to the old chat so its removal proves that the new chat's events have
     // rendered. The active sidebar button alone changes before load_conversation necessarily wins.
-    const sentinelEvent = await runtime.invoke("set_voice", { id: previousMatches[0].id, on: false });
-    let previousMessageSentinel;
-    for (let i = 0; i < 125 && !previousMessageSentinel; i++) {
-      previousMessageSentinel = [...document.querySelectorAll("article.msg")]
-        .find((article) => article.textContent.includes(sentinelEvent.text));
-      if (!previousMessageSentinel) await pause();
+    const previousEvents = await runtime.invoke("load_conversation", { id: previousConversation.id });
+    const sentinelEvent = await runtime.invoke("set_voice", { id: previousConversation.id, on: false });
+    const previousMatchingSentinels = previousEvents.filter(({ sender, kind, text }) =>
+      sender === sentinelEvent.sender && kind === sentinelEvent.kind && text === sentinelEvent.text).length;
+    let previousSystemSentinel;
+    for (let i = 0; i < 125 && !previousSystemSentinel; i++) {
+      const matchingSentinels = [...document.querySelectorAll(".messages .note.note-system")]
+        .filter((note) => note.textContent.includes(sentinelEvent.text));
+      if (matchingSentinels.length > previousMatchingSentinels) {
+        previousSystemSentinel = matchingSentinels.at(-1);
+      }
+      if (!previousSystemSentinel) await pause();
     }
-    if (!previousMessageSentinel) throw new Error("The previous-chat message sentinel did not render");
+    if (!previousSystemSentinel) throw new Error("The previous-chat system sentinel did not render");
 
     const newChat = [...document.querySelectorAll("button")]
       .find((button) => button.textContent.trim() === "+ New conversation");
@@ -421,7 +440,7 @@ async function testVoiceChat() {
     for (let i = 0; i < 250 && loadedConversationId !== createdConversationId; i++) {
       const active = document.querySelector(".conv.active");
       if (active && active !== previousActive && active.title === createdConversation?.title
-          && !previousMessageSentinel.isConnected) {
+          && !previousSystemSentinel.isConnected) {
         loadedConversationId = createdConversationId;
         break;
       }

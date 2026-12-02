@@ -75,8 +75,14 @@ test("Windows audio acceptance preserves measurements when assertions fail", () 
 
 test("Windows voice acceptance waits for the new chat and live worklet before speech", () => {
   assert.match(audio, /runtime\.invoke\("list_conversations"\)/);
-  assert.match(audio, /previousMessageSentinel\.isConnected/);
+  assert.match(audio, /document\.querySelectorAll\("\.messages \.note\.note-system"\)/);
+  assert.match(audio, /matchingSentinels\.length > previousMatchingSentinels/);
+  assert.match(audio, /previousSystemSentinel\.isConnected/);
   assert.match(audio, /document\.querySelector\("\.conv\.active"\)/);
+  assert.ok(
+    audio.indexOf('document.querySelectorAll(".messages .note.note-system")') < audio.indexOf("newChat.click()"),
+    "the old conversation sentinel must render before creating the new conversation",
+  );
   assert.match(audio, /runtime\.invoke\("load_conversation", \{ id: createdConversationId \}\)/);
   assert.match(audio, /text\.startsWith\("Voice chat is on"\)/);
   assert.match(audio, /voiceConversationId !== createdConversationId/);
