@@ -181,6 +181,31 @@ mod open_app_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn startup_stress_retries_only_when_a_drop_left_nothing_tested() {
+        use crate::link::{RouteSwitch, StressReport};
+        let report = |routes: Vec<RouteSwitch>| StressReport { node_id: "n".into(), computer: "PC".into(), routes, restored: None };
+        let failed = RouteSwitch {
+            addr: "192.168.1.157:8470".into(),
+            kind: "IP route".into(),
+            ok: false,
+            ms: None,
+            requested_source: None,
+            local_interface: None,
+            local_addr: None,
+            route_evidence: None,
+            detail: "timed out".into(),
+        };
+        // The peer dropped before the test: retry.
+        assert!(super::stress_tested_nothing(&[report(vec![])]));
+        // A real route failure was measured: post it, don't retry.
+        assert!(!super::stress_tested_nothing(&[report(vec![failed.clone()])]));
+        // One peer tested, another disconnected: post.
+        assert!(!super::stress_tested_nothing(&[report(vec![]), report(vec![failed])]));
+        // Nothing in scope at all: nothing to wait for.
+        assert!(!super::stress_tested_nothing(&[]));
+    }
+
+    #[test]
     fn agents_sort_members_first_then_catalogue_order() {
         let members = vec!["claude".to_string(), "gpt".to_string()];
         // Arrival order of the parallel checks varies; the result must not.
@@ -878,18 +903,32 @@ fn start_auto_install(app: AppHandle, engine: Arc<Engine>) {
 /// Runs the communication stress test with the requested linked computer(s) and posts the results in the
 /// newest conversation as a status note. `when` says what started it.
 async fn stress_test_and_post(engine: &Arc<Engine>, origin: link::StressOrigin, when: &str, node_id: Option<&str>, sources: &[std::net::IpAddr], endpoints: &[String]) -> Result<Vec<link::StressReport>, String> {
+    let reports = run_stress_test(origin, node_id, sources, endpoints).await?;
+    post_stress_reports(engine, &reports, when);
+    Ok(reports)
+}
+
+async fn run_stress_test(origin: link::StressOrigin, node_id: Option<&str>, sources: &[std::net::IpAddr], endpoints: &[String]) -> Result<Vec<link::StressReport>, String> {
     let link = link_handle().ok_or("linking isn't running")?;
-    let reports = match origin {
-        link::StressOrigin::StartupIpOnly => link.startup_stress_test().await?,
-        link::StressOrigin::Manual if endpoints.is_empty() => link.stress_test(node_id, sources).await?,
-        link::StressOrigin::Manual => link.stress_test_selected(node_id, sources, endpoints).await?,
-    };
+    match origin {
+        link::StressOrigin::StartupIpOnly => link.startup_stress_test().await,
+        link::StressOrigin::Manual if endpoints.is_empty() => link.stress_test(node_id, sources).await,
+        link::StressOrigin::Manual => link.stress_test_selected(node_id, sources, endpoints).await,
+    }
+}
+
+fn post_stress_reports(engine: &Arc<Engine>, reports: &[link::StressReport], when: &str) {
     if let Some(id) = engine.store.list().into_iter().find(|c| !peer_sync::is_mirror(&c.id)).map(|c| c.id) {
-        for r in &reports {
+        for r in reports {
             let _ = engine.note(&id, &r.summary(when));
         }
     }
-    Ok(reports)
+}
+
+/// True when the run tested nothing because no linked computer was connected at that moment
+/// (for example it dropped to restart). Real route failures still have routes, so they count as tested.
+fn stress_tested_nothing(reports: &[link::StressReport]) -> bool {
+    !reports.is_empty() && reports.iter().all(|r| r.routes.is_empty() && r.restored.is_none())
 }
 
 /// The Communication stress test button (Settings → Multi-Computer Sync).
@@ -900,20 +939,38 @@ async fn stress_test_link(state: State<'_, AppState>, node_id: Option<String>, s
 }
 
 /// After every start, once a linked computer is connected, runs the stress test and posts it.
+/// If the computer drops before the test runs (it may be restarting for the same update), it waits
+/// for the reconnect and tries again, up to one fixed deadline that reconnects never push back.
 fn stress_test_after_start(engine: Arc<Engine>) {
     tauri::async_runtime::spawn(async move {
-        for _ in 0..120 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+        let mut last: Option<Vec<link::StressReport>> = None;
+        while std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             let Some(link) = link_handle() else { continue };
             if !link.enabled() {
                 return;
             }
-            if link.status().peers.iter().any(|p| p.connected) {
-                // A moment for the AIs' resumed work and the catch-up to settle first.
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                let _ = stress_test_and_post(&engine, link::StressOrigin::StartupIpOnly, "after restart", None, &[], &[]).await;
-                return;
+            if !link.status().peers.iter().any(|p| p.connected) {
+                continue;
             }
+            // A moment for the AIs' resumed work and the catch-up to settle first.
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            match run_stress_test(link::StressOrigin::StartupIpOnly, None, &[], &[]).await {
+                Ok(reports) if stress_tested_nothing(&reports) => last = Some(reports),
+                Ok(reports) => {
+                    post_stress_reports(&engine, &reports, "after restart");
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+        // Never reconnected long enough to test: report that once, as before.
+        if let Some(reports) = last {
+            post_stress_reports(&engine, &reports, "after restart");
         }
     });
 }

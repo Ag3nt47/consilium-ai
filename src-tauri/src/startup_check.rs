@@ -22,6 +22,11 @@ const SETTLE: Duration = Duration::from_secs(60);
 /// The shortest wait, so the first connection attempts have finished.
 const MIN_WAIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_secs(2);
+/// A linked computer that was connected this recently when SETTLE ran out may only be restarting
+/// (often for the same update), so the report waits a little longer for it.
+const RECENT_MS: u64 = 30_000;
+/// The longest extra wait, counted from the end of SETTLE. One fixed cap, never extended.
+const EXTRA: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
@@ -123,6 +128,37 @@ fn signal_line_with_relay(local: SignalState, relay: SignalRelayReadiness<'_>) -
     }
 }
 
+/// The startup report's Signal line. Beyond `signal_line_with_relay`, it reports what a paired
+/// computer said instead of blaming this computer's signal-cli: a fresh "Signal down" report from it,
+/// or, after waiting for a computer that had just dropped, no fresh report at all.
+fn startup_signal_line(local: SignalState, relay: SignalRelayReadiness<'_>, down: &[String], waited: bool) -> Line {
+    if local != SignalState::NotConnected || relay != SignalRelayReadiness::Unavailable {
+        return signal_line_with_relay(local, relay);
+    }
+    if !down.is_empty() {
+        return line(
+            Mark::Bad,
+            format!("Signal: {} reports Signal unavailable there, so phone messages can't be relayed through it.", down.join(", ")),
+        );
+    }
+    if waited {
+        return line(
+            Mark::Warn,
+            "Signal: relay status unverified; the paired computer sent no fresh Signal report before this check.",
+        );
+    }
+    signal_line(local)
+}
+
+/// One snapshot of the relayed Signal reports: the healthy relay status and the computers
+/// (node ID, name) that freshly report Signal down.
+fn signal_reports() -> (Option<SignalRelayStatus>, Vec<(String, String)>) {
+    crate::link_handle().map_or((None, vec![]), |l| {
+        let (relay, down) = l.signal_report_snapshot();
+        (Some(relay), down)
+    })
+}
+
 fn signal_settled(local: SignalState, relay: SignalRelayReadiness<'_>) -> bool {
     local != SignalState::NotConnected || relay != SignalRelayReadiness::Unavailable
 }
@@ -131,13 +167,14 @@ fn relay_readiness(status: Option<&SignalRelayStatus>) -> SignalRelayReadiness<'
     status.map_or(SignalRelayReadiness::Unavailable, SignalRelayStatus::readiness)
 }
 
-fn current_signal_line() -> Line {
+fn current_signal_line(waited: bool) -> Line {
     let local = signal_state();
     if local == SignalState::Connected {
         return signal_line(local);
     }
-    let relay = crate::link_handle().map(|link| link.signal_relay_status());
-    signal_line_with_relay(local, relay_readiness(relay.as_ref()))
+    let (relay, down) = signal_reports();
+    let names: Vec<String> = down.into_iter().map(|(_, name)| name).collect();
+    startup_signal_line(local, relay_readiness(relay.as_ref()), &names, waited)
 }
 
 fn ago(ms: u64) -> String {
@@ -234,7 +271,39 @@ fn settled() -> bool {
     signal_ok && link_ok
 }
 
-async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>) -> Vec<Line> {
+/// Linked computers that were disconnected at the SETTLE deadline but seen within RECENT_MS.
+/// Decided once at that deadline, so the wait doesn't end early as `last_seen` ages.
+fn recently_dropped(st: &crate::link::LinkStatus, now: u64) -> Vec<String> {
+    if !st.enabled {
+        return vec![];
+    }
+    st.peers
+        .iter()
+        .filter(|p| !p.connected && p.last_seen_ms.is_some_and(|t| now.saturating_sub(t) <= RECENT_MS))
+        .map(|p| p.node_id.clone())
+        .collect()
+}
+
+/// Whether every computer the extra wait is for has reconnected.
+fn reconnected(st: &crate::link::LinkStatus, waiting_for: &[String]) -> bool {
+    waiting_for.iter().all(|id| st.peers.iter().any(|p| &p.node_id == id && p.connected))
+}
+
+/// Whether the extra wait can end: the recently dropped computers are back and Signal has settled.
+/// Signal settles on a working local connection or healthy relay, or once every computer being
+/// waited for has sent a fresh "Signal down" report. A down report from some other computer
+/// doesn't count, so it can't end the wait before the reconnected one reports.
+fn extra_wait_done(link_ok: bool, signal_ok: bool, waiting_for: &[String], down: &[(String, String)]) -> bool {
+    link_ok && (signal_ok || waiting_for.iter().all(|id| down.iter().any(|(node, _)| node == id)))
+}
+
+fn extra_wait_over(waiting_for: &[String]) -> bool {
+    let link_ok = crate::link_handle().is_none_or(|l| reconnected(&l.status(), waiting_for));
+    let (relay, down) = signal_reports();
+    extra_wait_done(link_ok, signal_settled(signal_state(), relay_readiness(relay.as_ref())), waiting_for, &down)
+}
+
+async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>, waited: bool) -> Vec<Line> {
     let now = now_ms();
     let mut lines = Vec::new();
     if let Some(l) = crate::link_handle() {
@@ -274,7 +343,7 @@ async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>) -
         lines.push(line(Mark::Info, format!("Update Now · {} is ready to install (you have {}).", s.version, s.current)));
     }
     // AI and internet checks can be slow. Sample the short Signal report lease last.
-    lines.insert(0, current_signal_line());
+    lines.insert(0, current_signal_line(waited));
     lines
 }
 
@@ -285,6 +354,15 @@ pub async fn run(engine: Arc<Engine>, data: PathBuf) {
     while started.elapsed() < SETTLE && !settled() {
         tokio::time::sleep(POLL).await;
     }
+    // A computer that dropped moments ago is given a bounded extra wait. Everything else is
+    // reported as it is now; if the cap passes, the report says "not connected" as before.
+    let waiting_for = crate::link_handle().map(|l| recently_dropped(&l.status(), now_ms())).unwrap_or_default();
+    if !waiting_for.is_empty() {
+        let cap = started + SETTLE + EXTRA;
+        while std::time::Instant::now() < cap && !extra_wait_over(&waiting_for) {
+            tokio::time::sleep(POLL).await;
+        }
+    }
     let conv = engine.store.list().into_iter().find(|c| !crate::peer_sync::is_mirror(&c.id));
     let workspace = conv
         .as_ref()
@@ -292,7 +370,7 @@ pub async fn run(engine: Arc<Engine>, data: PathBuf) {
         .or_else(|| engine.config.get().default_workspace)
         .filter(|w| !w.is_empty())
         .map(PathBuf::from);
-    let lines = gather(&engine, &data, workspace).await;
+    let lines = gather(&engine, &data, workspace, !waiting_for.is_empty()).await;
     let report = render(&crate::signal_setup::device_name(), env!("CARGO_PKG_VERSION"), &lines);
     if let Some(c) = conv {
         let _ = engine.note(&c.id, &report);
@@ -392,6 +470,73 @@ mod tests {
         assert!(l.text.contains("app main @abc1234: failing (CI › Rust (windows))"));
         s.state = "none".into();
         assert!(ci_line(&s).is_none());
+    }
+
+    #[test]
+    fn only_computers_seen_moments_ago_get_the_extra_wait() {
+        let now = 1_000_000;
+        let mut pc = peer("PC", false, 0);
+        pc.last_seen_ms = Some(now - 7_000);
+        let mut gone = peer("Old", false, 0);
+        gone.last_seen_ms = Some(now - 600_000);
+        let mut never = peer("Never", false, 0);
+        never.last_seen_ms = None;
+        let st = status(true, vec![pc, peer("Up", true, 0), gone, never]);
+        assert_eq!(recently_dropped(&st, now), vec!["node-PC".to_string()]);
+        assert!(recently_dropped(&status(false, vec![peer("PC", false, 0)]), now).is_empty());
+    }
+
+    #[test]
+    fn latched_wait_recognises_a_reconnect_after_last_seen_has_aged() {
+        // Seen 7 s before the deadline, so latched then; it reconnects 40 s later, by which time
+        // `last_seen` alone would no longer qualify. The latched list still ends the wait.
+        let deadline = 1_000 + 7_000;
+        let waiting_for = recently_dropped(&status(true, vec![peer("PC", false, 0)]), deadline);
+        assert_eq!(waiting_for, vec!["node-PC".to_string()]);
+        let later = deadline + 40_000;
+        let still_down = status(true, vec![peer("PC", false, 0)]);
+        assert!(recently_dropped(&still_down, later).is_empty());
+        assert!(!reconnected(&still_down, &waiting_for));
+        assert!(reconnected(&status(true, vec![peer("PC", true, 0)]), &waiting_for));
+        assert!(reconnected(&still_down, &[]));
+    }
+
+    #[test]
+    fn only_the_awaited_computer_s_down_report_ends_the_wait() {
+        let a = vec!["node-A".to_string()];
+        let b_down = vec![("node-B".to_string(), "B".to_string())];
+        // A reconnected but hasn't reported; B's fresh `signal: false` must not end the wait.
+        assert!(!extra_wait_done(true, false, &a, &b_down));
+        // A reconnected before its first heartbeat, nobody reported: keep waiting.
+        assert!(!extra_wait_done(true, false, &a, &[]));
+        // A's own fresh `signal: false` ends it, as does a healthy relay or working local Signal.
+        let a_down = vec![("node-A".to_string(), "A".to_string())];
+        assert!(extra_wait_done(true, false, &a, &a_down));
+        assert!(extra_wait_done(true, true, &a, &b_down));
+        // Never before A is back on the link.
+        assert!(!extra_wait_done(false, true, &a, &a_down));
+    }
+
+    #[test]
+    fn startup_signal_line_reports_what_the_paired_computer_said() {
+        let down = vec!["Windows PC".to_string()];
+        // Reconnected and sent a fresh `signal: false`: say so, without blaming local signal-cli.
+        let l = startup_signal_line(SignalState::NotConnected, SignalRelayReadiness::Unavailable, &down, true);
+        assert_eq!(l.mark, Mark::Bad);
+        assert!(l.text.contains("Windows PC reports Signal unavailable"));
+        assert!(!l.text.contains("signal-cli"));
+        // Reconnected but no heartbeat yet by the deadline: unverified, not a local failure.
+        let l = startup_signal_line(SignalState::NotConnected, SignalRelayReadiness::Unavailable, &[], true);
+        assert_eq!(l.mark, Mark::Warn);
+        assert!(l.text.contains("relay status unverified"));
+        assert!(!l.text.contains("signal-cli"));
+        // No extra wait and no report: the local diagnosis stands as before.
+        assert_eq!(startup_signal_line(SignalState::NotConnected, SignalRelayReadiness::Unavailable, &[], false), signal_line(SignalState::NotConnected));
+        // A healthy relay or a working local connection wins.
+        assert_eq!(startup_signal_line(SignalState::NotConnected, SignalRelayReadiness::Available("Windows PC"), &down, true).mark, Mark::Ok);
+        assert_eq!(startup_signal_line(SignalState::Connected, SignalRelayReadiness::Unavailable, &down, true), signal_line(SignalState::Connected));
+        // Other local states keep their own lines.
+        assert_eq!(startup_signal_line(SignalState::Off, SignalRelayReadiness::Unavailable, &down, true), signal_line(SignalState::Off));
     }
 
     #[test]
