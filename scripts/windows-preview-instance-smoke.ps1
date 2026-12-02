@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Installer,
-    [switch]$CheckProfiles
+    [switch]$CheckProfiles,
+    [switch]$CheckAudio
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,6 +106,27 @@ function Close-App([System.Diagnostics.Process]$Process) {
     }
 }
 
+function Test-NativeAudio {
+    $audioDirectory = Join-Path $env:RUNNER_TEMP 'consilium-native-audio-profile'
+    New-TestDirectory $audioDirectory
+    $fixture = Join-Path $env:RUNNER_TEMP 'consilium-native-audio-fixture.wav'
+    powershell.exe -NoProfile -NonInteractive -File ./scripts/windows-preview-audio-fixture.ps1 -WavePath $fixture
+    if ($LASTEXITCODE -ne 0) { throw 'Could not make the Windows speech fixture.' }
+
+    $port = 47923
+    try {
+        $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $audioDirectory 'WebView2'
+        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port"
+        $audioApp = Start-App $audioDirectory
+    } finally {
+        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
+        $env:WEBVIEW2_USER_DATA_FOLDER = $null
+    }
+    $null = Get-ReadyWindow $audioApp
+    node ./scripts/windows-preview-audio-smoke.mjs $port $fixture
+    if ($LASTEXITCODE -ne 0) { throw 'The installed Windows audio checks failed.' }
+}
+
 try {
     $appData = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
     $defaultDirectory = Join-Path $appData 'io.github.ag3nt47.consilium'
@@ -141,6 +163,7 @@ try {
         $null = Get-ReadyWindow $relaunched
         Write-Output 'Distinct profiles coexisted and a junction activation restored its owning window.'
     }
+    if ($CheckAudio) { Test-NativeAudio }
 } finally {
     $env:CONSILIUM_DATA = $null
     foreach ($process in $children) {

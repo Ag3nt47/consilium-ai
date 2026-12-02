@@ -15,6 +15,10 @@ on:
         description: Also test per-profile locks and junction routing
         default: false
         type: boolean
+      native_audio:
+        description: Also test installed Whisper and app playback using synthetic speech
+        default: false
+        type: boolean
 
 permissions:
   actions: read
@@ -23,8 +27,13 @@ permissions:
 jobs:
   installed-windows-preview:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        if: inputs.native_audio
+        with:
+          node-version: lts/*
       - name: Fetch the verified Windows preview
         shell: pwsh
         env:
@@ -60,7 +69,13 @@ jobs:
         shell: pwsh
         env:
           CHECK_PROFILE_LOCKS: ${{ inputs.profile_locks }}
+          CHECK_NATIVE_AUDIO: ${{ inputs.native_audio }}
         run: |
           $installers = @(Get-ChildItem -LiteralPath $env:CONSILIUM_PREVIEW_DIR -Recurse -File -Filter 'Consilium-Windows-Setup.exe')
           if ($installers.Count -ne 1) { throw 'Expected exactly one Windows installer.' }
-          ./scripts/windows-preview-instance-smoke.ps1 -Installer $installers[0].FullName -CheckProfiles:($env:CHECK_PROFILE_LOCKS -eq 'true')
+          $checks = @{
+            Installer = $installers[0].FullName
+            CheckProfiles = $env:CHECK_PROFILE_LOCKS -eq 'true'
+            CheckAudio = $env:CHECK_NATIVE_AUDIO -eq 'true'
+          }
+          ./scripts/windows-preview-instance-smoke.ps1 @checks
