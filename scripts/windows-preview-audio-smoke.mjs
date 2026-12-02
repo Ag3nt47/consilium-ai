@@ -27,15 +27,21 @@ for (let offset = 12; offset + 8 <= fixture.length;) {
 assert.ok(pcmFormat && samples?.length > 16000, "expected a 16 kHz mono speech fixture");
 
 let target;
-for (let tries = 0; tries < 40 && !target; tries++) {
-  const response = await fetch("http://127.0.0.1:" + port + "/json/list", {
-    signal: AbortSignal.timeout(1000),
-  }).catch(() => null);
-  const pages = response?.ok ? await response.json() : [];
-  target = pages.find(({ type, url }) => type === "page" && /^https?:\/\/tauri\.localhost(?:\/|$)/.test(url));
+let discovery;
+for (let tries = 0; tries < 70 && !target; tries++) {
+  try {
+    const response = await fetch("http://127.0.0.1:" + port + "/json/list", {
+      signal: AbortSignal.timeout(1000),
+    });
+    const pages = response.ok ? await response.json() : [];
+    discovery = { status: response.status, targets: pages.map(({ type, url, title }) => ({ type, url, title })) };
+    target = pages.find(({ type, url }) => type === "page" && /^https?:\/\/tauri\.localhost(?:\/|$)/.test(url));
+  } catch (error) {
+    discovery = error.cause?.code ?? error.message;
+  }
   if (!target) await sleep(250);
 }
-assert.ok(target, "the isolated installed Consilium webview did not appear");
+assert.ok(target, "the isolated installed Consilium webview did not appear: " + JSON.stringify(discovery));
 const address = new URL(target.webSocketDebuggerUrl);
 assert.ok(address.protocol === "ws:" && ["127.0.0.1", "localhost"].includes(address.hostname) && address.port === port);
 const socket = new WebSocket(address);

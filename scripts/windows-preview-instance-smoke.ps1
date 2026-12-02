@@ -286,7 +286,18 @@ function Test-NativeAudio {
     }
     $null = Get-ReadyWindow $audioApp
     node ./scripts/windows-preview-audio-smoke.mjs $port $fixture
-    if ($LASTEXITCODE -ne 0) { throw 'The installed Windows audio checks failed.' }
+    if ($LASTEXITCODE -ne 0) {
+        $browsers = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='msedgewebview2.exe'" |
+            Where-Object { $_.ParentProcessId -eq $audioApp.Id -or $_.CommandLine -like '*consilium-native-audio-profile*' })
+        foreach ($browser in $browsers) {
+            $debugArgument = $browser.CommandLine -match "--remote-debugging-port=$port(?:\s|$)"
+            $fakeArgument = $browser.CommandLine -match '--use-fake-device-for-media-stream(?:\s|$)'
+            Write-Output "WebView2 PID $($browser.ProcessId), parent $($browser.ParentProcessId), debug argument $debugArgument, fake audio argument $fakeArgument."
+        }
+        $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+        Write-Output "Observed $($browsers.Count) associated WebView2 processes and $($listeners.Count) debugger listeners."
+        throw 'The installed Windows audio checks failed.'
+    }
     Close-App $audioApp
 }
 
@@ -313,12 +324,12 @@ try {
     } else {
         Install-Preview
     }
-    if ($CheckAudio) { Test-NativeAudio }
-
     $primary = Start-App
     Test-Duplicate $primary
     Close-App $primary
     Write-Output 'The installed default-profile duplicate restored the original window and exited.'
+
+    if ($CheckAudio) { Test-NativeAudio }
 
     'preserve this profile' | Set-Content -LiteralPath $marker
     Install-Preview
