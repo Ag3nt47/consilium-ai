@@ -7,6 +7,7 @@ import { fillSpectrumBands, microphone, type MicrophoneSnapshot } from "./microp
 import { OS } from "./platform";
 import { SILENT_PLAYBACK_BANDS, watchPlaybackSpectrum, type PlaybackSnapshot } from "./playback-spectrum.mjs";
 import { measuredMeterCadence, runMeterDrawing } from "./visualizer-motion.mjs";
+import { mediaPlayback, measuredPlayback } from "./media-playback-spectrum.mjs";
 
 export type VisualizerStyle = "bars" | "orb";
 const KEY = "consilium.visualizer";
@@ -50,17 +51,26 @@ export function usePlaybackSpectrum(active: boolean, conversation: string | null
   const [state, setState] = useState<PlaybackSnapshot["state"]>("unavailable");
   useEffect(() => {
     if (!active || !conversation || !IN_APP || OS !== "windows") return;
+    let native: PlaybackSnapshot | null = null;
+    let media: PlaybackSnapshot | null = null;
+    const publish = () => {
+      const sample = measuredPlayback(native, media);
+      const previous = samples.current?.state;
+      samples.current = sample;
+      if (sample?.state !== previous) setState(sample?.state ?? "unavailable");
+    };
+    const unobserve = mediaPlayback.subscribe((sample) => { media = sample; publish(); });
     const close = watchPlaybackSpectrum({
       listen: (onFrame) => listen("consilium://app-audio", ({ payload }) => onFrame(payload)),
       start: () => invoke("start_app_audio_visualizer"),
       stop: (leaseId) => invoke("stop_app_audio_visualizer", { leaseId }),
     }, (sample) => {
-      const previous = samples.current?.state;
-      samples.current = sample;
-      if (sample.state !== previous) setState(sample.state);
+      native = sample;
+      publish();
     });
     return () => {
       close();
+      unobserve();
       samples.current = null;
     };
   }, [active, conversation]);

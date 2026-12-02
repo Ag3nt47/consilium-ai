@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import vm from "node:vm";
 import * as picker from "../src/voice-pick.mjs";
+import { createMediaPlaybackHub } from "../src/media-playback-spectrum.mjs";
 
 const source = await readFile(new URL("../src/voice.ts", import.meta.url), "utf8");
 const azureSource = await readFile(new URL("../src/azure-speech.ts", import.meta.url), "utf8");
@@ -55,12 +56,13 @@ try {
 
 const playbackTest = compiled === null ? test.skip : test;
 
-function playback({ voices, online = true, azure = false, choices = null, synthesize = () => new ArrayBuffer(8) }) {
+function playback({ voices, online = true, azure = false, choices = null, synthesize = () => new ArrayBuffer(8), meterReady = true, meterHub = null }) {
   const spoken = [];
   const requests = [];
   const audio = [];
   const revoked = [];
   const reports = [];
+  const meters = [];
   const timers = new Map();
   let timerId = 0;
   const schedule = (callback) => {
@@ -117,6 +119,10 @@ function playback({ voices, online = true, azure = false, choices = null, synthe
       } };
       if (id === "./api") return { IN_APP: azure };
       if (id === "./platform") return { OS: "windows" };
+      if (id === "./media-playback-spectrum.mjs") return { mediaPlayback: meterHub ?? { observe(element) {
+        const meter = { element, closed: false, ready: Promise.resolve(meterReady), close() { this.closed = true; } };
+        meters.push(meter); return meter;
+      } } };
       throw new Error(`Unexpected Azure import: ${id}`);
     },
     Blob,
@@ -128,12 +134,18 @@ function playback({ voices, online = true, azure = false, choices = null, synthe
       constructor(url) {
         this.url = url;
         this.paused = true;
+        this.plays = 0;
+        this.listeners = new Map();
         audio.push(this);
       }
       async play() {
+        this.plays++;
         this.paused = false;
         this.onplaying?.();
+        for (const fn of this.listeners.get("playing") ?? []) fn();
       }
+      addEventListener(name, fn) { if (!this.listeners.has(name)) this.listeners.set(name, new Set()); this.listeners.get(name).add(fn); }
+      removeEventListener(name, fn) { this.listeners.get(name)?.delete(fn); }
       pause() { this.paused = true; }
       removeAttribute() {}
       load() {}
@@ -180,7 +192,7 @@ function playback({ voices, online = true, azure = false, choices = null, synthe
   }, { filename: "voice.ts" });
   const api = module.exports;
   const speaker = new api.Speaker((state) => reports.push(state));
-  return { api, speaker, spoken, reports, requests, audio, revoked, azureReady: azureModule.exports.azureSpeechRegion() };
+  return { api, speaker, spoken, reports, requests, audio, revoked, meters, azureReady: azureModule.exports.azureSpeechRegion() };
 }
 
 const remote = {
@@ -191,6 +203,90 @@ const remote = {
 const local = { name: "Daniel", lang: "en-GB", localService: true };
 
 const settleMedia = () => new Promise((resolve) => setImmediate(resolve));
+
+playbackTest("analysis failure preserves plain Blob playback and its reply lifecycle", async () => {
+  const { speaker, audio, requests, meters, revoked, spoken, azureReady } = playback({ voices: [local], azure: true, meterReady: false });
+  await azureReady;
+  speaker.say("gpt", "GPT", "The same audio must still play.");
+  await settleMedia();
+  assert.equal(requests.length, 1);
+  assert.equal(audio.length, 2);
+  assert.equal(audio[0].paused, true);
+  assert.equal(audio[0].onended, null);
+  assert.equal(audio[1].url, audio[0].url);
+  assert.equal(audio[1].paused, false);
+  assert.equal(meters.length, 1);
+  audio[1].onended();
+  assert.equal(meters[0].closed, true);
+  assert.deepEqual(revoked, [audio[1].url]);
+  assert.equal(spoken.length, 0);
+});
+
+playbackTest("a connection error after the real media source commits still plays a fresh plain element", async () => {
+  let sourceElement, sourceCalls = 0, closed = 0, clock = 0;
+  const meterHub = createMediaPlaybackHub({ createContext: () => ({
+    state: "running", sampleRate: 44100, destination: {},
+    get currentTime() { return clock += 0.03; },
+    async resume() {},
+    createAnalyser() { return { fftSize: 4096, frequencyBinCount: 2048, disconnect() {} }; },
+    createMediaElementSource(audio) {
+      sourceCalls++; sourceElement = audio;
+      return { connect() { throw new Error("output connection failed after source creation"); }, disconnect() {} };
+    },
+    async close() { closed++; },
+  }) });
+  const { speaker, audio, azureReady } = playback({ voices: [local], azure: true, meterHub });
+  await azureReady; speaker.say("gpt", "GPT", "Keep the actual reply audible."); await settleMedia();
+  assert.equal(sourceCalls, 1); assert.equal(sourceElement, audio[0]);
+  assert.equal(audio.length, 2); assert.equal(audio[0].plays, 0); assert.equal(audio[1].plays, 1);
+  assert.equal(audio[1].url, audio[0].url); assert.equal(closed, 1);
+  audio[1].onended(); assert.equal(closed, 1);
+});
+
+playbackTest("cancel during analysis startup never plays or recreates a late element", async () => {
+  let ready;
+  const { speaker, audio, meters, revoked, azureReady } = playback({ voices: [local], azure: true, meterReady: new Promise(resolve => { ready = resolve; }) });
+  await azureReady;
+  speaker.say("gpt", "GPT", "Cancel before playback.");
+  await settleMedia();
+  assert.equal(audio.length, 1);
+  assert.equal(audio[0].paused, true);
+  speaker.stop();
+  ready(false);
+  await settleMedia();
+  assert.equal(audio.length, 1);
+  assert.equal(audio[0].paused, true);
+  assert.equal(meters[0].closed, true);
+  assert.deepEqual(revoked, [audio[0].url]);
+});
+
+playbackTest("pause and resume before analysis readiness cannot start an unrouted element", async () => {
+  for (const resumeEarly of [false, true]) {
+    let ready;
+    const { speaker, audio, azureReady } = playback({ voices: [local], azure: true, meterReady: new Promise(resolve => { ready = resolve; }) });
+    await azureReady; speaker.say("gpt", "GPT", "Wait for the playback graph."); await settleMedia();
+    speaker.pause(); if (resumeEarly) speaker.resume();
+    assert.equal(audio[0].plays, 0);
+    ready(true); await settleMedia();
+    assert.equal(audio[0].plays, resumeEarly ? 1 : 0);
+    if (!resumeEarly) { speaker.resume(); assert.equal(audio[0].plays, 1); }
+    speaker.stop();
+  }
+});
+
+playbackTest("late callbacks from an abandoned analysis element cannot finish its plain replacement", async () => {
+  let ready;
+  const { speaker, audio, requests, azureReady } = playback({ voices: [local], azure: true, meterReady: new Promise(resolve => { ready = resolve; }) });
+  await azureReady; speaker.say("gpt", "GPT", "Keep this reply playing."); await settleMedia();
+  const abandoned = { ended: audio[0].onended, error: audio[0].onerror, playing: audio[0].onplaying };
+  ready(false); await settleMedia();
+  assert.equal(audio[1].paused, false);
+  abandoned.ended(); abandoned.error(); abandoned.playing();
+  assert.equal(audio[1].paused, false);
+  assert.equal(speaker.speakingText, "GPT: Keep this reply playing.");
+  assert.equal(requests.length, 1);
+  audio[1].onended();
+});
 
 playbackTest("configured Azure uses per-agent voices and shares the reply and preview queue", async () => {
   const { speaker, spoken, reports, requests, audio, revoked, azureReady } = playback({ voices: [local], azure: true });

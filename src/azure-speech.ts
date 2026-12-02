@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { IN_APP } from "./api";
 import { OS } from "./platform";
+import { mediaPlayback } from "./media-playback-spectrum.mjs";
 
 const customVoices = ["amanda", "cora", "christopher", "brandon", "davis", "samuel"] as const;
 type Voice = "ava" | "ryan" | "andrew" | "brian" | "jenny" | typeof customVoices[number];
@@ -54,6 +55,8 @@ export class AzurePlayback {
   private paused = false;
   private begun = false;
   private failed = false;
+  private prepared = false;
+  private meter: ReturnType<typeof mediaPlayback.observe> | null = null;
 
   constructor(private readonly complete: (retryLocally: boolean) => void) {}
 
@@ -66,10 +69,24 @@ export class AzurePlayback {
       const bytes = await invoke<ArrayBuffer>("synthesize_azure_speech", { voice, text });
       if (this.stopped) return;
       this.url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "audio/mpeg" }));
-      const audio = this.audio = new Audio(this.url);
-      audio.onplaying = () => { this.begun = true; };
-      audio.onended = () => this.complete(false);
-      audio.onerror = () => this.handleError();
+      const makeAudio = () => {
+        const audio = new Audio(this.url!);
+        audio.onplaying = () => { if (!this.stopped && this.audio === audio) this.begun = true; };
+        audio.onended = () => { if (!this.stopped && this.audio === audio) this.complete(false); };
+        audio.onerror = () => { if (!this.stopped && this.audio === audio) this.handleError(); };
+        return audio;
+      };
+      this.audio = makeAudio();
+      const meter = this.meter = mediaPlayback.observe(this.audio);
+      const measured = await meter.ready;
+      if (this.stopped || this.meter !== meter) return;
+      if (!measured) {
+        // A MediaElementSource cannot be detached back into plain HTML playback.
+        // Discard the never-played element on analysis failure, preserving the Blob.
+        this.clearAudio();
+        this.audio = makeAudio();
+      }
+      this.prepared = true;
       if (!this.paused) this.play();
     } catch {
       this.handleError();
@@ -77,6 +94,7 @@ export class AzurePlayback {
   }
 
   private play() {
+    if (!this.prepared) return;
     void this.audio?.play().catch(() => {
       if (!this.paused) this.handleError();
     });
@@ -100,8 +118,7 @@ export class AzurePlayback {
     else this.play();
   }
 
-  stop() {
-    this.stopped = true;
+  private clearAudio() {
     if (this.audio) {
       this.audio.onplaying = this.audio.onended = this.audio.onerror = null;
       this.audio.pause();
@@ -109,6 +126,13 @@ export class AzurePlayback {
       this.audio.load();
       this.audio = null;
     }
+  }
+
+  stop() {
+    this.stopped = true;
+    this.clearAudio();
+    this.meter?.close();
+    this.meter = null;
     if (this.url) {
       URL.revokeObjectURL(this.url);
       this.url = null;
