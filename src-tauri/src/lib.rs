@@ -35,6 +35,7 @@ pub mod resources;
 mod peer_sync;
 mod pressure;
 mod projects;
+mod profile_instance;
 pub mod watchdog;
 mod prompt;
 mod reaper;
@@ -60,6 +61,12 @@ mod tasks;
 mod runbooks;
 mod toolbox;
 mod update;
+#[cfg(unix)]
+mod unix_handoff;
+#[cfg(unix)]
+mod startup_receipt;
+#[cfg(unix)]
+mod mac_update;
 mod watchdog_power;
 mod watchdog_sleep;
 mod usage;
@@ -79,11 +86,15 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 /// The app's bundle identifier; its data folder is named after it (see `data_dir`).
 pub const IDENTIFIER: &str = "io.github.ag3nt47.consilium";
 
+// GUI callers share the canonical profile selected before any engine or window starts.
+// Terminal commands never initialize this cell or take the GUI's lifetime lock.
+static GUI_DATA: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
 /// Where conversations, settings and memory live: the same folder for the app and the terminal
 /// command. (This is how Tauri names an app's data folder.) CONSILIUM_DATA points both at another
 /// folder, for trying things out without touching real conversations.
 pub fn data_dir() -> Option<std::path::PathBuf> {
-    data_override().or_else(|| dirs::data_dir().map(|d| d.join(IDENTIFIER)))
+    GUI_DATA.get().cloned().or_else(data_override).or_else(|| dirs::data_dir().map(|d| d.join(IDENTIFIER)))
 }
 
 fn data_override() -> Option<std::path::PathBuf> {
@@ -1053,6 +1064,12 @@ fn ui_update_apply() -> Result<String, String> {
 /// The page confirms it started; an unconfirmed new page is replaced by the built-in one.
 #[tauri::command]
 fn ui_loaded() -> Option<String> {
+    #[cfg(unix)]
+    if let Some(data) = GUI_DATA.get() {
+        if let Err(error) = startup_receipt::confirm(data) {
+            eprintln!("Update startup confirmation: {error}");
+        }
+    }
     let live = LIVE.get()?;
     live.confirm();
     live.version()
@@ -1740,7 +1757,85 @@ fn register_quick_summon(app: &AppHandle) -> bool {
     app.global_shortcut().register(shortcut).is_ok()
 }
 
+struct GuiFocusLifetime(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for GuiFocusLifetime {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn gui_focus_request(data: &std::path::Path) -> Option<String> {
+    let path = data.join("gui-focus.request");
+    if std::fs::metadata(&path).ok()?.len() > 64 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    (text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit())).then(|| text.to_string())
+}
+
+fn watch_gui_focus(
+    app: AppHandle,
+    data: std::path::PathBuf,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    mut previous: Option<String>,
+) {
+    std::thread::spawn(move || {
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if let Some(request) = gui_focus_request(&data) {
+                if previous.as_ref() != Some(&request) {
+                    previous = Some(request);
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub fn run() {
+    let Some(selected_data) = data_dir() else {
+        eprintln!("Couldn't locate Consilium's profile");
+        return;
+    };
+    // Ignore a request left by an earlier run, while retaining requests sent during startup.
+    let focus_baseline = gui_focus_request(&selected_data);
+    let instance = match profile_instance::ProfileInstance::acquire(&selected_data) {
+        Ok(profile_instance::Acquisition::Acquired(instance)) => instance,
+        Ok(profile_instance::Acquisition::Busy { profile }) => {
+            let request = uuid::Uuid::new_v4().simple().to_string();
+            if let Err(error) = std::fs::write(profile.join("gui-focus.request"), request) {
+                eprintln!("Couldn't focus the running Consilium window: {error}");
+            }
+            return;
+        }
+        Err(error) => {
+            eprintln!("Couldn't claim Consilium's profile: {error}");
+            return;
+        }
+    };
+    let data = instance.profile().to_path_buf();
+    #[cfg(windows)]
+    let data = profile_instance::windows_path(&data);
+    let _ = GUI_DATA.set(data.clone());
+    #[cfg(unix)]
+    if let Err(error) = startup_receipt::record_starting(&data) {
+        eprintln!("Update startup identity: {error}");
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = mac_update::migrate_legacy_staging(&data) {
+        // Preserve the old artifacts when migration is unavailable; opening the healthy
+        // installed app must not depend on cleanup succeeding.
+        eprintln!("Legacy update staging: {error}");
+    }
+    let focus_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _focus_lifetime = GuiFocusLifetime(focus_stop.clone());
     let mut context = tauri::generate_context!();
     if let Some(data) = data_dir() {
         let live = liveui::Live::open(&data);
@@ -1754,13 +1849,11 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         // Remembers the window's size, position, maximized and full-screen state across restarts.
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .setup(|app| {
+        .setup(move |app| {
             bluetooth::initialize(app.handle().clone());
             app.manage(QuickSummon(register_quick_summon(app.handle())));
-            let data = match data_override() {
-                Some(d) => d,
-                None => app.path().app_data_dir()?,
-            };
+            let data = data_dir().ok_or("couldn't locate Consilium's canonical profile")?;
+            watch_gui_focus(app.handle().clone(), data.clone(), focus_stop.clone(), focus_baseline);
             #[cfg(windows)]
             if signal_watchdog::configured(&data) {
                 let watchdog_data = data.clone();

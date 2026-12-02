@@ -88,7 +88,7 @@ mod tests {
             std::env::temp_dir().join(format!("consilium-runbooks-{}", uuid::Uuid::new_v4()));
         assert!(list_in(&directory).unwrap().is_empty());
         fs::create_dir(&directory).unwrap();
-        let result = (|| {
+        let result = {
             fs::write(directory.join("check.md"), "  # Check release\n").unwrap();
             fs::write(
                 directory.join("large.md"),
@@ -104,7 +104,7 @@ mod tests {
                 read_in(&directory, "large"),
                 read_in(&directory, "folder"),
             )
-        })();
+        };
         for name in ["check.md", "large.md", "ignored.txt"] {
             fs::remove_file(directory.join(name)).unwrap();
         }
