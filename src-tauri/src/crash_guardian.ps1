@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
-$watchdogDir = Join-Path $data 'watchdog'
-$logPath = Join-Path $watchdogDir 'crash.log'
-$coveragePath = Join-Path $watchdogDir ("crash-{0}-{1}.coverage.json" -f $oldPid, $oldStartedTicks)
-$budgetPath = Join-Path $watchdogDir 'crash-restarts.json'
+$watchdogDir = [IO.Path]::Combine($data, 'watchdog')
+$logPath = [IO.Path]::Combine($watchdogDir, 'crash.log')
+$coveragePath = [IO.Path]::Combine($watchdogDir, ("crash-{0}-{1}.coverage.json" -f $oldPid, $oldStartedTicks))
+$budgetPath = [IO.Path]::Combine($watchdogDir, 'crash-restarts.json')
 $profilePin = $null
 $watched = $null
 $exitLock = $null
@@ -80,17 +80,17 @@ public static class ConsiliumCrashNative {
 
 function Get-CrashBlock {
     if ([ConsiliumCrashNative]::SessionEnding()) { return 'session ending' }
-    if (Test-Path -LiteralPath (Join-Path $data 'update\installing.lock')) { return 'update in progress' }
-    if (Test-Path -LiteralPath (Join-Path $data 'deliberate_quit.flag')) { return 'deliberate quit' }
+    if (Test-Path -LiteralPath ([IO.Path]::Combine($data, 'update\installing.lock'))) { return 'update in progress' }
+    if (Test-Path -LiteralPath ([IO.Path]::Combine($data, 'deliberate_quit.flag'))) { return 'deliberate quit' }
     if ([ConsiliumCrashNative]::HasOwner($profileMutex)) { return 'profile already has a GUI owner' }
     return $null
 }
 
 function Take-ExitLocks {
     # These overlap Rust ExitClaim and the existing detached update/restart helper.
-    $script:exitLock = [IO.File]::Open((Join-Path $watchdogDir 'exit.lock'), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+    $script:exitLock = [IO.File]::Open(([IO.Path]::Combine($watchdogDir, 'exit.lock')), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
     $script:exitLock.Lock(0, 1)
-    $script:handoffLock = [IO.File]::Open((Join-Path $watchdogDir 'detached-exit.lock'), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+    $script:handoffLock = [IO.File]::Open(([IO.Path]::Combine($watchdogDir, 'detached-exit.lock')), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
     $script:handoffLock.Lock(0, 1)
 }
 
@@ -126,7 +126,7 @@ function Reserve-CrashAttempt {
 }
 
 function Has-ReplacementCoverage($process) {
-    $path = Join-Path $watchdogDir ("crash-{0}-{1}.coverage.json" -f $process.Id, $process.StartTime.ToUniversalTime().Ticks)
+    $path = [IO.Path]::Combine($watchdogDir, ("crash-{0}-{1}.coverage.json" -f $process.Id, $process.StartTime.ToUniversalTime().Ticks))
     if (-not (Test-Path -LiteralPath $path)) { return $false }
     $item = Get-Item -LiteralPath $path -Force
     if ($item.Length -gt 2048 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'invalid crash recovery handoff' }
