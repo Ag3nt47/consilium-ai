@@ -18,6 +18,8 @@ pub mod escalation;
 mod config;
 mod customai;
 mod council;
+#[cfg(windows)]
+mod crash_guardian;
 mod engine;
 mod environment_audit;
 mod follow;
@@ -1855,6 +1857,20 @@ pub fn run() {
     if ADMITTED_PROFILE.set(profile_instance.profile().to_path_buf()).is_err() {
         eprintln!("Consilium's profile was already selected for this process");
         return;
+    }
+    // Start arming recovery before webview work, without blocking the UI on WMI. Coverage
+    // begins when the detached helper logs "armed"; normal and managed exits stay closed.
+    #[cfg(windows)]
+    {
+        let data = profile_instance.profile().to_path_buf();
+        let mutex = profile_instance.mutex_name();
+        if let Err(error) = std::thread::Builder::new().name("crash-guardian-arm".into()).spawn(move || {
+            if let Err(error) = crash_guardian::start(&data, &mutex) {
+                eprintln!("Windows crash recovery: {error}");
+            }
+        }) {
+            eprintln!("Windows crash recovery could not start: {error}");
+        }
     }
     let mut context = tauri::generate_context!();
     if let Some(data) = data_dir() {
