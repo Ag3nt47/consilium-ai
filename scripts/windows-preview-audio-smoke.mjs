@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 
-const [, , port, file] = process.argv;
+const [, , port, file, resultFile] = process.argv;
 assert.match(port ?? "", /^[0-9]+$/);
 const fixture = await readFile(file);
 assert.equal(fixture.toString("ascii", 0, 4), "RIFF");
@@ -320,70 +320,81 @@ async function testLocalReadAloud(previewTitle) {
 
 try {
   await waitForAppBridge();
+  const evidence = { completed: false, checks: {} };
   const failures = [];
   async function check(name, run) {
     try {
-      await run();
+      evidence.checks[name] = { passed: true, result: await run() };
     } catch (error) {
       console.log(name + " did not pass:", error.message);
+      evidence.checks[name] = { passed: false, error: error.message };
       failures.push(new Error(name + ": " + error.message));
     }
   }
-  const chunkBytes = 2048;
-  for (let offset = 0; offset < sampleBytes.length; offset += chunkBytes) {
-    const chunk = sampleBytes.subarray(offset, offset + chunkBytes).toString("base64");
-    await evaluate((encoded, start, total) => {
-      window.acceptancePcm ??= new Float32Array(total);
-      const decoded = Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0));
-      const view = new DataView(decoded.buffer);
-      for (let byte = 0; byte < decoded.byteLength; byte += 2) {
-        window.acceptancePcm[(start + byte) / 2] = view.getInt16(byte, true) / 32768;
-      }
-      return true;
-    }, [chunk, offset, sampleBytes.length / 2]);
-  }
-  await check("Installed Whisper fixture", async () => {
-    const transcript = await evaluate(testInstalledWhisper, [], 180_000);
-    assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);
-    console.log("Verified local Whisper transcription in installed Windows Consilium:", transcript.text);
-  });
-  await check("Installed voice chat", async () => {
-    const reduce = process.env.CHECK_REDUCED_MOTION === "true";
-    if (reduce) {
-      await command("Emulation.setEmulatedMedia", {
-        features: [{ name: "prefers-reduced-motion", value: "reduce" }],
-      }, 10_000);
-      assert.equal(await evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), true);
+  try {
+    const chunkBytes = 2048;
+    for (let offset = 0; offset < sampleBytes.length; offset += chunkBytes) {
+      const chunk = sampleBytes.subarray(offset, offset + chunkBytes).toString("base64");
+      await evaluate((encoded, start, total) => {
+        window.acceptancePcm ??= new Float32Array(total);
+        const decoded = Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0));
+        const view = new DataView(decoded.buffer);
+        for (let byte = 0; byte < decoded.byteLength; byte += 2) {
+          window.acceptancePcm[(start + byte) / 2] = view.getInt16(byte, true) / 32768;
+        }
+        return true;
+      }, [chunk, offset, sampleBytes.length / 2]);
     }
-    const microphone = await evaluate(testVoiceChat, [], 150_000);
-    console.log("Microphone diagnostics:", JSON.stringify(microphone));
-    assert.equal(microphone.captureCount, 1);
-    assert.equal(microphone.captureClosed, true);
-    assert.equal(microphone.posted, true);
-    assert.equal(microphone.drewSpeech, true);
-    console.log("Verified one shared microphone capture drove both the meter and a transcribed chat message, then closed.",
-      reduce ? "(Reduced motion enabled.)" : "");
-  });
-  await check("Installed local read-aloud", async () => {
-    const previewTitle = await evaluate(openVoiceSettings);
-    const readAloud = await evaluate(testLocalReadAloud, [previewTitle]);
-    console.log("Local read-aloud diagnostics:", JSON.stringify(readAloud));
-    assert.ok(readAloud.started && readAloud.finished && readAloud.local, JSON.stringify(readAloud));
-    assert.ok(readAloud.activeFrames >= 2, JSON.stringify(readAloud));
-    console.log("Verified the installed Settings preview selected a local voice and produced measured speech:", readAloud.voice);
-  });
-  await check("Web Audio and WASAPI playback", async () => {
-    const result = await evaluate(testInstalledAudio);
-    console.log("Playback diagnostics:", JSON.stringify(result));
-    assert.equal(result.bandCount, 24);
-    assert.equal(result.source, "app-process-tree");
-    assert.equal(result.stopped, true);
-    assert.equal(result.stoppedAgain, false);
-    assert.ok(result.spokenFrames >= 2, JSON.stringify(result));
-    assert.ok(result.lastPeak !== null && result.lastPeak < 0.002, JSON.stringify(result));
-    console.log("Verified measured app speech followed by silence:", result.spokenFrames, "active frames");
-  });
-  if (failures.length) throw new AggregateError(failures, "Some installed audio checks failed");
+    await check("Installed Whisper fixture", async () => {
+      const transcript = await evaluate(testInstalledWhisper, [], 180_000);
+      assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);
+      console.log("Verified local Whisper transcription in installed Windows Consilium:", transcript.text);
+      return transcript;
+    });
+    await check("Installed voice chat", async () => {
+      const reduce = process.env.CHECK_REDUCED_MOTION === "true";
+      if (reduce) {
+        await command("Emulation.setEmulatedMedia", {
+          features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+        }, 10_000);
+        assert.equal(await evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), true);
+      }
+      const microphone = await evaluate(testVoiceChat, [], 150_000);
+      console.log("Microphone diagnostics:", JSON.stringify(microphone));
+      assert.equal(microphone.captureCount, 1);
+      assert.equal(microphone.captureClosed, true);
+      assert.equal(microphone.posted, true);
+      assert.equal(microphone.drewSpeech, true);
+      console.log("Verified one shared microphone capture drove both the meter and a transcribed chat message, then closed.",
+        reduce ? "(Reduced motion enabled.)" : "");
+      return { ...microphone, reducedMotion: reduce };
+    });
+    await check("Installed local read-aloud", async () => {
+      const previewTitle = await evaluate(openVoiceSettings);
+      const readAloud = await evaluate(testLocalReadAloud, [previewTitle]);
+      console.log("Local read-aloud diagnostics:", JSON.stringify(readAloud));
+      assert.ok(readAloud.started && readAloud.finished && readAloud.local, JSON.stringify(readAloud));
+      assert.ok(readAloud.activeFrames >= 2, JSON.stringify(readAloud));
+      console.log("Verified the installed Settings preview selected a local voice and produced measured speech:", readAloud.voice);
+      return readAloud;
+    });
+    await check("Web Audio and WASAPI playback", async () => {
+      const result = await evaluate(testInstalledAudio);
+      console.log("Playback diagnostics:", JSON.stringify(result));
+      assert.equal(result.bandCount, 24);
+      assert.equal(result.source, "app-process-tree");
+      assert.equal(result.stopped, true);
+      assert.equal(result.stoppedAgain, false);
+      assert.ok(result.spokenFrames >= 2, JSON.stringify(result));
+      assert.ok(result.lastPeak !== null && result.lastPeak < 0.002, JSON.stringify(result));
+      console.log("Verified measured app speech followed by silence:", result.spokenFrames, "active frames");
+      return result;
+    });
+    evidence.completed = true;
+    if (failures.length) throw new AggregateError(failures, "Some installed audio checks failed");
+  } finally {
+    if (resultFile) await writeFile(resultFile, JSON.stringify(evidence, null, 2) + "\n");
+  }
 } finally {
   socket.close();
 }

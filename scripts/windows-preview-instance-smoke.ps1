@@ -185,6 +185,22 @@ function Write-AudioBinaryReceipt {
     Write-Output "Preserved the audio-tested installer and executable: installer SHA-256 $($receipt.installer.sha256), executable SHA-256 $($receipt.executable.sha256)."
 }
 
+function Complete-AudioBinaryReceipt([System.Diagnostics.Process]$Process, [bool]$ClosedNormally) {
+    if (-not $ReceiptDirectory) { return }
+    $Process.Refresh()
+    $hasExited = $Process.HasExited
+    $exitCode = if ($hasExited) { $Process.ExitCode } else { $null }
+    $receiptFile = Join-Path $ReceiptDirectory 'receipt.json'
+    $receipt = Get-Content -LiteralPath $receiptFile -Raw | ConvertFrom-Json
+    $receipt | Add-Member -NotePropertyName process -NotePropertyValue ([ordered]@{
+        pid = $Process.Id
+        has_exited = $hasExited
+        exit_code = $exitCode
+        closed_normally = $ClosedNormally -and $hasExited -and $exitCode -eq 0
+    })
+    $receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receiptFile -Encoding utf8NoBOM
+}
+
 function New-TestDirectory([string]$Directory) {
     New-Item -ItemType Directory -Path $Directory -Force | Out-Null
     $settings = Join-Path $Directory 'council.json'
@@ -338,7 +354,8 @@ function Test-NativeAudio {
         }
         $audioApp = Start-App $audioDirectory
         $null = Get-ReadyWindow $audioApp
-        node ./scripts/windows-preview-audio-smoke.mjs $port $fixture
+        $audioResults = if ($ReceiptDirectory) { Join-Path $ReceiptDirectory 'audio-results.json' } else { '' }
+        node ./scripts/windows-preview-audio-smoke.mjs $port $fixture $audioResults
         if ($LASTEXITCODE -ne 0) {
             $audioApp.Refresh()
             if ($audioApp.HasExited) { Write-Output "The test app exited with code $($audioApp.ExitCode)." }
@@ -359,10 +376,12 @@ function Test-NativeAudio {
             Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue |
                 Where-Object { $_.Message -match '\b(consilium|msedgewebview2)\.exe\b' } |
                 Select-Object -First 3 -ExpandProperty Message | Write-Output
+            Complete-AudioBinaryReceipt $audioApp $false
             throw 'The installed Windows audio checks failed.'
         }
         Close-App $audioApp
         $audioApp.Refresh()
+        Complete-AudioBinaryReceipt $audioApp $true
         Write-Output "The installed audio-test app closed normally with exit code $($audioApp.ExitCode)."
     } finally {
         foreach ($path in $configured) {

@@ -34,6 +34,10 @@ test("Windows audio acceptance preserves exact binary receipts", () => {
   assert.match(script, /Get-FileHash -Algorithm SHA256/);
   assert.match(script, /'consilium\.exe'/);
   assert.match(script, /receipt\.json/);
+  assert.match(script, /audio-results\.json/);
+  assert.match(script, /Complete-AudioBinaryReceipt/);
+  assert.match(script, /exit_code = \$exitCode/);
+  assert.match(script, /closed_normally = \$ClosedNormally/);
   assert.match(script, /audio-test app closed normally with exit code/);
   assert.match(workflow, /Consilium-windows-audio-receipt/);
   assert.match(workflow, /actions\/upload-artifact@v7/);
