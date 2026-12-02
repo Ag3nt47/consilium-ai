@@ -10,39 +10,44 @@ import * as picker from "../src/voice-pick.mjs";
 
 const source = await readFile(new URL("../src/voice.ts", import.meta.url), "utf8");
 const require = createRequire(import.meta.url);
-const packagePath = require.resolve("typescript/package.json");
-const compilerPackage = JSON.parse(await readFile(packagePath, "utf8"));
-const compiler = resolve(dirname(packagePath), compilerPackage.bin.tsc);
-const temporaryRoot = resolve(tmpdir());
-const prefix = "consilium-voice-playback-";
-const scratch = await mkdtemp(join(temporaryRoot, prefix));
-let compiled;
-
+let compiled = null;
 try {
-  const entry = join(scratch, "voice.ts");
-  const output = join(scratch, "out");
-  await writeFile(entry, source, "utf8");
-  // Compile the unchanged module; runtime imports are supplied by the sandbox.
-  execFileSync(process.execPath, [
-    compiler,
-    "--target", "ES2022",
-    "--module", "CommonJS",
-    "--noCheck",
-    "--outDir", output,
-    entry,
-  ], {
-    cwd: scratch,
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: 60_000,
-  });
-  compiled = await readFile(join(output, "voice.js"), "utf8");
-} finally {
-  if (dirname(scratch) !== temporaryRoot || !basename(scratch).startsWith(prefix)) {
-    throw new Error("Unexpected temporary directory; refusing cleanup");
+  const packagePath = require.resolve("typescript/package.json");
+  const compilerPackage = JSON.parse(await readFile(packagePath, "utf8"));
+  const compiler = resolve(dirname(packagePath), compilerPackage.bin.tsc);
+  const temporaryRoot = resolve(tmpdir());
+  const prefix = "consilium-voice-playback-";
+  const scratch = await mkdtemp(join(temporaryRoot, prefix));
+  try {
+    const entry = join(scratch, "voice.ts");
+    const output = join(scratch, "out");
+    await writeFile(entry, source, "utf8");
+    // Compile the unchanged module; runtime imports are supplied by the sandbox.
+    execFileSync(process.execPath, [
+      compiler,
+      "--target", "ES2022",
+      "--module", "CommonJS",
+      "--noCheck",
+      "--outDir", output,
+      entry,
+    ], {
+      cwd: scratch,
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 60_000,
+    });
+    compiled = await readFile(join(output, "voice.js"), "utf8");
+  } finally {
+    if (dirname(scratch) !== temporaryRoot || !basename(scratch).startsWith(prefix)) {
+      throw new Error("Unexpected temporary directory; refusing cleanup");
+    }
+    await rm(scratch, { recursive: true, force: true });
   }
-  await rm(scratch, { recursive: true, force: true });
+} catch (error) {
+  if (error?.code !== "MODULE_NOT_FOUND") throw error;
 }
+
+const playbackTest = compiled === null ? test.skip : test;
 
 function playback({ voices, online = true }) {
   const spoken = [];
@@ -121,7 +126,7 @@ const remote = {
 };
 const local = { name: "Daniel", lang: "en-GB", localService: true };
 
-test("failed online playback retries locally and ignores stale callbacks", () => {
+playbackTest("failed online playback retries locally and ignores stale callbacks", () => {
   const { speaker, spoken, reports } = playback({ voices: [remote, local] });
   speaker.say("claude", "Claude", "First reply.");
   speaker.say("claude", "Claude", "Second reply.");
@@ -146,7 +151,7 @@ test("failed online playback retries locally and ignores stale callbacks", () =>
   speaker.stop();
 });
 
-test("failure of the local retry finishes without another attempt", () => {
+playbackTest("failure of the local retry finishes without another attempt", () => {
   const { speaker, spoken, reports } = playback({ voices: [remote, local] });
   speaker.say("claude", "Claude", "A reply.");
   spoken[0].onerror({ error: "network" });
@@ -157,7 +162,7 @@ test("failure of the local retry finishes without another attempt", () => {
   speaker.stop();
 });
 
-test("an unavailable local fallback never repeats the failed online voice", () => {
+playbackTest("an unavailable local fallback never repeats the failed online voice", () => {
   const { speaker, spoken, reports } = playback({ voices: [remote] });
   speaker.say("claude", "Claude", "A reply.");
   assert.equal(spoken.length, 1);
@@ -167,7 +172,7 @@ test("an unavailable local fallback never repeats the failed online voice", () =
   speaker.stop();
 });
 
-test("offline playback, previews and acknowledgements avoid unspecified voices", () => {
+playbackTest("offline playback, previews and acknowledgements avoid unspecified voices", () => {
   const { api, speaker, spoken } = playback({ voices: [remote], online: false });
   api.previewVoice("claude", "Claude");
   speaker.sayThinking("claude", "Claude");
@@ -176,7 +181,7 @@ test("offline playback, previews and acknowledgements avoid unspecified voices",
   speaker.stop();
 });
 
-test("failure after playback starts does not repeat the reply", () => {
+playbackTest("failure after playback starts does not repeat the reply", () => {
   const { speaker, spoken, reports } = playback({ voices: [remote, local] });
   speaker.say("claude", "Claude", "A reply.");
   spoken[0].onstart();
@@ -185,3 +190,31 @@ test("failure after playback starts does not repeat the reply", () => {
   assert.equal(reports.at(-1).current, null);
   speaker.stop();
 });
+
+playbackTest("a queued answer starts once after its Thinking acknowledgement", () => {
+  const { speaker, spoken, reports } = playback({ voices: [local] });
+  speaker.sayThinking("claude", "Claude");
+  assert.equal(spoken.length, 1);
+  assert.equal(spoken[0].rate, 1.15);
+
+  const acknowledgement = spoken[0];
+  speaker.say("claude", "Claude", "The actual answer.");
+  assert.equal(spoken.length, 1, "the answer waits for the acknowledgement");
+  assert.equal(reports.at(-1).queued.length, 1);
+
+  acknowledgement.onend();
+  assert.equal(spoken.length, 2, "the answer starts when the acknowledgement finishes");
+  assert.equal(spoken[1].text, "Claude: The actual answer.");
+
+  acknowledgement.onend();
+  assert.equal(spoken.length, 2, "a stale acknowledgement callback cannot start it twice");
+  spoken[1].onend();
+  assert.equal(reports.at(-1).current, null);
+  speaker.stop();
+});
+
+if (compiled === null) {
+  test("voice playback tests run after frontend dependencies are installed", {
+    skip: "TypeScript is unavailable before npm ci",
+  }, () => {});
+}

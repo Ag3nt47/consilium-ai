@@ -110,7 +110,7 @@ export interface VoicePlaybackState {
  * synthesiser has gone quiet, and a generation counter ignores late or duplicate end events.
  */
 export class Speaker {
-  private queue: { agent: string; name: string; text: string; localOnly?: boolean }[] = [];
+  private queue: { agent: string; name: string; text: string; localOnly?: boolean; rate?: number }[] = [];
   private current: VoicePlaybackItem | null = null;
   private utterance: SpeechSynthesisUtterance | null = null;
   private gen = 0;
@@ -138,27 +138,10 @@ export class Speaker {
     if (!synth || this.current || this.queue.length > 0) return;
     const phrases = ["Thinking…", "One moment…", "On it…", "Checking that…"];
     const phrase = phrases[Math.floor(Math.random() * phrases.length)];
-    const localOnly = localVoicesOnly();
-    const v = voiceFor(agent, localOnly);
-    if (localOnly && !v) return;
-    const u = new SpeechSynthesisUtterance(phrase);
-    if (v) u.voice = v;
-    u.rate = 1.15;
-    u.pitch = PITCH[agent] ?? 1;
-    this.current = { agent, name };
-    this.report();
-    u.onend = u.onerror = () => {
-      if (this.current?.name === name && this.queue.length === 0) {
-        this.current = null;
-        this.report();
-      }
-    };
-    try {
-      synth.speak(u);
-    } catch {
-      this.current = null;
-      this.report();
-    }
+    // Acknowledgements use the same generation, retry, watchdog and queue path as replies. If the
+    // answer arrives before this phrase ends, completing the phrase advances to that answer once.
+    this.queue.push({ agent, name, text: phrase, rate: 1.15 });
+    this.next();
   }
 
   private clearWatchdog() {
@@ -188,6 +171,7 @@ export class Speaker {
     }
     const u = new SpeechSynthesisUtterance(item.text);
     if (v) u.voice = v;
+    u.rate = item.rate ?? 1;
     u.pitch = PITCH[item.agent] ?? 1;
     const done = () => {
       if (gen === this.gen && this.utterance === u) this.next();
