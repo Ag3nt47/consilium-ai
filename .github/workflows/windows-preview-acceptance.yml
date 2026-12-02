@@ -1,0 +1,66 @@
+name: Windows Preview Acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      preview_run:
+        description: Release workflow run containing the Windows preview
+        required: true
+        type: string
+      source_sha:
+        description: Exact main commit used for that preview
+        required: true
+        type: string
+      profile_locks:
+        description: Also test per-profile locks and junction routing
+        default: false
+        type: boolean
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  installed-windows-preview:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch the verified Windows preview
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_RUN: ${{ inputs.preview_run }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PREVIEW_RUN -notmatch '^[0-9]+$' -or $env:SOURCE_SHA -notmatch '^[0-9a-f]{40}$') {
+            throw 'Provide a release run ID and its full source SHA.'
+          }
+          $runs = "repos/$env:GITHUB_REPOSITORY/actions/runs"
+          $metadata = gh api "$runs/$env:PREVIEW_RUN" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the preview run.' }
+          if ($metadata.path -ne '.github/workflows/release.yml' -or
+              $metadata.event -ne 'workflow_dispatch' -or
+              $metadata.head_branch -ne 'main' -or
+              $metadata.head_sha -ne $env:SOURCE_SHA) {
+            throw 'The preview run does not match the requested main commit.'
+          }
+          $jobs = gh api "$runs/$env:PREVIEW_RUN/jobs?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the preview jobs.' }
+          if (-not ($jobs.jobs | Where-Object { $_.name -eq 'build (windows-latest)' -and $_.conclusion -eq 'success' })) {
+            throw 'The Windows packaging and smoke checks must pass before acceptance.'
+          }
+          $output = Join-Path $env:RUNNER_TEMP 'consilium-preview-acceptance'
+          $artifact = "Consilium-preview-windows-latest-$($metadata.run_attempt)"
+          gh run download $env:PREVIEW_RUN --repo $env:GITHUB_REPOSITORY --name $artifact --dir $output
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the Windows preview.' }
+          "CONSILIUM_PREVIEW_DIR=$output" >> $env:GITHUB_ENV
+
+      - name: Verify installed instance behavior
+        shell: pwsh
+        env:
+          CHECK_PROFILE_LOCKS: ${{ inputs.profile_locks }}
+        run: |
+          $installers = @(Get-ChildItem -LiteralPath $env:CONSILIUM_PREVIEW_DIR -Recurse -File -Filter 'Consilium-Windows-Setup.exe')
+          if ($installers.Count -ne 1) { throw 'Expected exactly one Windows installer.' }
+          ./scripts/windows-preview-instance-smoke.ps1 -Installer $installers[0].FullName -CheckProfiles:($env:CHECK_PROFILE_LOCKS -eq 'true')
