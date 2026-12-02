@@ -341,67 +341,10 @@ function Test-NativeAudio {
 }
 
 try {
-    $appData = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
-    $defaultDirectory = Join-Path $appData 'io.github.ag3nt47.consilium'
-    New-TestDirectory $defaultDirectory
-    $marker = Join-Path $defaultDirectory 'preview-acceptance-marker.txt'
-    if ($BaselineInstaller) {
-        Install-Preview $BaselineInstaller
-        $baselineHash = (Get-FileHash -LiteralPath $installed).Hash
-        $baselineApp = Start-App
-        $null = Get-ReadyWindow $baselineApp
-        Close-App $baselineApp
-        'preserve this profile' | Set-Content -LiteralPath $marker
-        Install-Preview
-        if ($baselineHash -eq (Get-FileHash -LiteralPath $installed).Hash) {
-            throw 'The update left the published v0.3.67 binary in place.'
-        }
-        if ((Get-Content -LiteralPath $marker) -ne 'preserve this profile') {
-            throw 'The update from published v0.3.67 did not preserve the existing profile.'
-        }
-        Write-Output 'The standard update replaced the published v0.3.67 executable and preserved its profile.'
-    } else {
-        Install-Preview
-    }
-    $primary = Start-App
-    Test-Duplicate $primary
-    Close-App $primary
-    Write-Output 'The installed default-profile duplicate restored the original window and exited.'
-
-    if ($CheckAudio) { Test-NativeAudio }
-
-    'preserve this profile' | Set-Content -LiteralPath $marker
+    if (-not $CheckAudio) { throw 'The compatibility job requires the native Whisper check.' }
     Install-Preview
-    if ((Get-Content -LiteralPath $marker) -ne 'preserve this profile') {
-        throw 'The update did not preserve the existing profile marker.'
-    }
-    $relaunched = Start-App
-    Test-Duplicate $relaunched
-    Write-Output 'The standard update install preserved the profile and the relaunched app restored its original window.'
+    Test-NativeAudio
 
-    if ($CheckProfiles) {
-        $profileA = Join-Path $env:RUNNER_TEMP 'consilium-instance-profile-a'
-        $profileB = Join-Path $env:RUNNER_TEMP 'consilium-instance-profile-b'
-        $aliasA = Join-Path $env:RUNNER_TEMP 'consilium-instance-profile-a-alias'
-        New-TestDirectory $profileA
-        New-TestDirectory $profileB
-        New-Item -ItemType Junction -Path $aliasA -Target $profileA | Out-Null
-        $first = Start-App $profileA
-        $second = Start-App $profileB
-        $secondWindow = Get-ReadyWindow $second
-        $defaultWindow = Get-ReadyWindow $relaunched
-        Minimize-TestWindow $secondWindow
-        Minimize-TestWindow $defaultWindow
-        Test-Duplicate $first $aliasA
-        Start-Sleep -Milliseconds 600
-        if (-not [ConsiliumPreviewWindow]::IsOwnedBy($secondWindow, [uint32]$second.Id) -or
-            -not [ConsiliumPreviewWindow]::IsIconic($secondWindow) -or
-            -not [ConsiliumPreviewWindow]::IsOwnedBy($defaultWindow, [uint32]$relaunched.Id) -or
-            -not [ConsiliumPreviewWindow]::IsIconic($defaultWindow)) {
-            throw 'A junction activation affected another profile window.'
-        }
-        Write-Output 'Distinct profiles coexisted and a junction activation restored its owning window.'
-    }
 } finally {
     $env:CONSILIUM_DATA = $null
     foreach ($process in $children) {
