@@ -21,32 +21,46 @@ export function createMicrophoneHub({
 } = {}) {
   let current = null;
   let opening = null;
-  const owners = new Set();
   const observers = new Set();
 
   const notify = () => {
     for (const observer of observers) {
       try {
-        observer(current?.snapshot ?? null);
+        observer(current?.capture.snapshot ?? null);
       } catch (error) {
         console.warn("Microphone observer failed", error);
       }
     }
   };
 
-  async function open() {
+  function invalidate(generation) {
+    generation.ended = true;
+    if (opening === generation) opening = null;
+    const wasCurrent = current === generation;
+    if (wasCurrent) current = null;
+    generation.capture?.close();
+    if (wasCurrent) notify();
+  }
+
+  async function open(onEnded) {
     let stream, context, source, analyser;
+    let tracks = [];
     let closed = false;
+    const isLive = () => !closed && tracks.some((track) => track.readyState !== "ended");
+    const ended = () => { if (!isLive()) onEnded(); };
     const close = () => {
       if (closed) return;
       closed = true;
+      tracks.forEach((track) => track.removeEventListener?.("ended", ended));
       source?.disconnect();
       analyser?.disconnect();
-      stream?.getTracks().forEach((track) => track.stop());
+      tracks.forEach((track) => track.stop());
       if (context) void context.close().catch(() => {});
     };
     try {
       stream = await getUserMedia();
+      tracks = stream.getTracks();
+      tracks.forEach((track) => track.addEventListener?.("ended", ended));
       context = createContext();
       analyser = context.createAnalyser();
       analyser.fftSize = 1024;
@@ -58,6 +72,7 @@ export function createMicrophoneHub({
       return {
         snapshot: Object.freeze({ stream, context, analyser }),
         close,
+        isLive,
       };
     } catch (error) {
       close();
@@ -65,25 +80,36 @@ export function createMicrophoneHub({
     }
   }
 
-  function resource() {
-    if (current) return Promise.resolve(current);
-    if (!opening) {
-      opening = open();
-      opening.then(
+  function resource(owner) {
+    if (current && !current.capture.isLive()) invalidate(current);
+    let generation = current ?? opening;
+    if (!generation) {
+      // Stale leases belong to the ended capture, never to its replacement.
+      generation = { owners: new Set(), capture: null, ended: false, promise: null };
+      opening = generation;
+      generation.promise = open(() => invalidate(generation)).then(
         (capture) => {
-          opening = null;
-          if (owners.size) {
-            current = capture;
+          generation.capture = capture;
+          if (opening === generation) opening = null;
+          if (!generation.ended && capture.isLive() && generation.owners.size) {
+            current = generation;
             notify();
           } else {
             // Permission may arrive after every requester has cancelled.
+            generation.ended = true;
             capture.close();
           }
+          return capture;
         },
-        () => { opening = null; },
+        (error) => {
+          if (opening === generation) opening = null;
+          generation.ended = true;
+          throw error;
+        },
       );
     }
-    return opening;
+    generation.owners.add(owner);
+    return generation;
   }
 
   function acquire(signal) {
@@ -91,18 +117,20 @@ export function createMicrophoneHub({
     if (signal?.aborted) return Promise.reject(aborted());
     return new Promise((resolve, reject) => {
       const owner = {};
+      let generation;
       let released = false;
       let settled = false;
       const release = () => {
         if (released) return;
         released = true;
         signal?.removeEventListener("abort", cancel);
-        owners.delete(owner);
-        if (!owners.size && current) {
-          const previous = current;
-          current = null;
-          previous.close();
-          notify();
+        generation?.owners.delete(owner);
+        if (generation && !generation.owners.size) {
+          generation.capture?.close();
+          if (current === generation) {
+            current = null;
+            notify();
+          }
         }
       };
       const cancel = () => {
@@ -112,12 +140,17 @@ export function createMicrophoneHub({
           reject(aborted());
         }
       };
-      owners.add(owner);
       signal?.addEventListener("abort", cancel, { once: true });
-      resource().then(
+      generation = resource(owner);
+      generation.promise.then(
         (capture) => {
           if (released) return;
           settled = true;
+          if (generation.ended || !capture.isLive()) {
+            release();
+            reject(new DOMException("Microphone capture ended.", "NotReadableError"));
+            return;
+          }
           resolve(Object.freeze({ ...capture.snapshot, release }));
         },
         (error) => {
@@ -132,11 +165,11 @@ export function createMicrophoneHub({
 
   return {
     acquire,
-    getCurrent: () => current?.snapshot ?? null,
+    getCurrent: () => current?.capture.snapshot ?? null,
     subscribe(observer) {
       observers.add(observer);
       try {
-        observer(current?.snapshot ?? null);
+        observer(current?.capture.snapshot ?? null);
       } catch (error) {
         observers.delete(observer);
         throw error;
@@ -144,6 +177,17 @@ export function createMicrophoneHub({
       return () => { observers.delete(observer); };
     },
   };
+}
+
+/** Reduce the entire FFT to display bands without discarding narrow peaks. */
+export function fillSpectrumBands(frequencies, levels) {
+  levels.fill(0);
+  if (!frequencies.length) return;
+  for (let i = 0; i < levels.length; i++) {
+    const start = Math.floor(i * frequencies.length / levels.length);
+    const end = Math.min(frequencies.length, Math.max(start + 1, Math.floor((i + 1) * frequencies.length / levels.length)));
+    for (let bin = start; bin < end; bin++) levels[i] = Math.max(levels[i], frequencies[bin]);
+  }
 }
 
 export const microphone = createMicrophoneHub();

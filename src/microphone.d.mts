@@ -16,3 +16,4 @@ export function createMicrophoneHub(options?: {
   createContext?: () => AudioContext;
 }): MicrophoneHub;
 export const microphone: MicrophoneHub;
+export function fillSpectrumBands(frequencies: Uint8Array, levels: Uint8Array): void;

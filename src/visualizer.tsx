@@ -3,7 +3,7 @@
 // connected to the speakers). The system's read-aloud voice exposes no audio samples, so the AI side
 // is a speaking-state animation rather than a measurement.
 import { useEffect, useRef, useState } from "react";
-import { microphone, type MicrophoneSnapshot } from "./microphone.mjs";
+import { fillSpectrumBands, microphone, type MicrophoneSnapshot } from "./microphone.mjs";
 
 export type VisualizerStyle = "bars" | "orb";
 const KEY = "consilium.visualizer";
@@ -135,7 +135,7 @@ export function VoiceVisualizer({ speaker, active }: { speaker: "user" | "ai"; a
       if (mic) {
         const full = new Uint8Array(mic.analyser.frequencyBinCount);
         mic.analyser.getByteFrequencyData(full);
-        for (let i = 0; i < BINS; i++) data[i] = full[Math.min(full.length - 1, i)];
+        fillSpectrumBands(full, data);
       } else if (speaker === "ai") {
         // Speaking-state animation; system speech exposes no audio samples.
         const amp = 150;
