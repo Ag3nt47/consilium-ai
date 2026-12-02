@@ -19,6 +19,10 @@ on:
         description: Also test installed Whisper and app playback using synthetic speech
         default: false
         type: boolean
+      reduced_motion:
+        description: Also run the microphone meter in reduced-motion mode
+        default: false
+        type: boolean
 
 permissions:
   actions: read
@@ -85,6 +89,7 @@ jobs:
         env:
           CHECK_PROFILE_LOCKS: ${{ inputs.profile_locks }}
           CHECK_NATIVE_AUDIO: ${{ inputs.native_audio }}
+          CHECK_REDUCED_MOTION: ${{ inputs.reduced_motion }}
         run: |
           $installers = @(Get-ChildItem -LiteralPath $env:CONSILIUM_PREVIEW_DIR -Recurse -File -Filter 'Consilium-Windows-Setup.exe')
           if ($installers.Count -ne 1) { throw 'Expected exactly one Windows installer.' }

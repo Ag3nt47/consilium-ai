@@ -42,9 +42,8 @@ const socket = new WebSocket(address);
 await once(socket, "open", { signal: AbortSignal.timeout(10_000) });
 
 let nextRequest = 0;
-function evaluate(procedure, args = [], timeout = 30_000) {
+function command(method, params, timeout) {
   const id = ++nextRequest;
-  const expression = "(" + procedure.toString() + ")(..." + JSON.stringify(args) + ")";
   return new Promise((resolve, reject) => {
     function cleanup() {
       clearTimeout(timer);
@@ -58,20 +57,24 @@ function evaluate(procedure, args = [], timeout = 30_000) {
       if (reply.error || exception) {
         reject(new Error(reply.error?.message ?? exception.exception?.description ?? exception.text));
       } else {
-        resolve(reply.result.result.value);
+        resolve(reply.result);
       }
     }
     const timer = setTimeout(() => {
       cleanup();
-      reject(new Error(procedure.name + " timed out"));
+      reject(new Error(method + " timed out"));
     }, timeout);
     socket.addEventListener("message", receive);
-    socket.send(JSON.stringify({
-      id,
-      method: "Runtime.evaluate",
-      params: { expression, awaitPromise: true, returnByValue: true, userGesture: true },
-    }));
+    socket.send(JSON.stringify({ id, method, params }));
   });
+}
+
+async function evaluate(procedure, args = [], timeout = 30_000) {
+  const expression = "(" + procedure.toString() + ")(..." + JSON.stringify(args) + ")";
+  const reply = await command("Runtime.evaluate", {
+    expression, awaitPromise: true, returnByValue: true, userGesture: true,
+  }, timeout);
+  return reply.result.value;
 }
 
 async function testInstalledAudio(pcm) {
@@ -247,11 +250,19 @@ try {
   console.log("Verified local Whisper transcription in installed Windows Consilium:", result.text);
   console.log("Verified measured app speech followed by silence:", result.spokenFrames, "active frames");
 
+  const reduce = process.env.CHECK_REDUCED_MOTION === "true";
+  if (reduce) {
+    await command("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    }, 10_000);
+    assert.equal(await evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), true);
+  }
   const microphone = await evaluate(testVoiceChat);
   assert.equal(microphone.captureCount, 1);
   assert.equal(microphone.captureClosed, true);
   assert.equal(microphone.drewSpeech, true);
-  console.log("Verified one shared microphone capture drove both the meter and a transcribed chat message, then closed.");
+  console.log("Verified one shared microphone capture drove both the meter and a transcribed chat message, then closed.",
+    reduce ? "(Reduced motion enabled.)" : "");
 
   const previewTitle = await evaluate(openVoiceSettings);
   const readAloud = await evaluate(testLocalReadAloud, [previewTitle]);
