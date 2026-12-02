@@ -1,13 +1,17 @@
-param([string]$OutputDirectory)
+param([string]$OutputDirectory, [switch]$OrdinaryProfilePaths, [string]$GuardianTemplate)
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'This fixture needs Windows.' }
+if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5) {
+    throw 'Run this fixture with the native WindowsPowerShell/v1.0/powershell.exe (5.1).'
+}
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $root 'test-artifacts' }
 $base = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($OutputDirectory)).FullName
 $output = Join-Path $base ('crash-guardian-' + [Guid]::NewGuid().ToString('N'))
 if (Test-Path -LiteralPath $output) { throw 'The disposable fixture directory already exists.' }
 $output = [IO.Directory]::CreateDirectory($output).FullName
-$template = [IO.File]::ReadAllText((Join-Path $root 'src-tauri\src\crash_guardian.ps1'))
+if (-not $GuardianTemplate) { $GuardianTemplate = Join-Path $root 'src-tauri\src\crash_guardian.ps1' }
+$template = [IO.File]::ReadAllText($GuardianTemplate)
 # Compile the production native identity/session probes in the test driver too.
 $native = [regex]::Match($template, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@").Groups[1].Value
 Add-Type -TypeDefinition $native
@@ -15,6 +19,8 @@ $fixture = Join-Path $output 'CrashGuardianFixture.exe'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 & $compiler /nologo /target:winexe "/out:$fixture" (Join-Path $root 'tests\fixtures\crash-guardian-process.cs')
 if ($LASTEXITCODE -ne 0) { throw 'The separate native fixture did not compile.' }
+# Match Rust's extended Win32 path support instead of the .NET fixture's legacy default.
+[IO.File]::WriteAllText(($fixture + '.config'), '<configuration><runtime><AppContextSwitchOverrides value="Switch.System.IO.UseLegacyPathHandling=false;Switch.System.IO.BlockLongPaths=false" /></runtime></configuration>')
 $nativePowerShell = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
 $originalProfile = $env:CONSILIUM_DATA
 $cases = [Collections.Generic.List[object]]::new()
@@ -49,26 +55,35 @@ function Start-Guardian($case, [long]$ticksOffset = 0, [string]$targetOverride =
     $generation = [Guid]::NewGuid().ToString('N')
     $case.ready = Join-Path $case.data ("guardian-$generation.ready")
     $case.arm = Join-Path $case.data ("guardian-$generation.arm")
+    # Production Rust supplies canonical paths. WinPS5 -File and WMI accept these,
+    # but its provider-specific Join-Path throws before a guardian can log or arm.
+    $scriptData = if ($OrdinaryProfilePaths) { $case.data } else { '\\?\' + $case.data }
+    $scriptReady = if ($OrdinaryProfilePaths) { $case.ready } else { '\\?\' + $case.ready }
+    $scriptArm = if ($OrdinaryProfilePaths) { $case.arm } else { '\\?\' + $case.arm }
+    $case.script_data = $scriptData
     $target = if ($targetOverride) { $targetOverride } else { $fixture }
     $ticks = $case.process.StartTime.ToUniversalTime().Ticks + $ticksOffset
     $prefix = @(
         ('$oldPid = ' + $case.process.Id),
         ('$oldStartedTicks = [int64]' + $ticks),
         ('$target = ' + (Quote $target)),
-        ('$data = ' + (Quote $case.data)),
+        ('$data = ' + (Quote $scriptData)),
         ('$profileMutex = ' + (Quote $case.key)),
-        ('$readyPath = ' + (Quote $case.ready)),
-        ('$armPath = ' + (Quote $case.arm))
+        ('$readyPath = ' + (Quote $scriptReady)),
+        ('$armPath = ' + (Quote $scriptArm))
     ) -join [Environment]::NewLine
     $helper = Join-Path $case.data ("guardian-$generation.ps1")
+    if (-not $OrdinaryProfilePaths) { $helper = '\\?\' + $helper }
     [IO.File]::WriteAllText($helper, $prefix + [Environment]::NewLine + $template, [Text.UTF8Encoding]::new($true))
     if ($ThroughJob) {
         $launcher = Join-Path $case.data 'launcher.ps1'
+        if (-not $OrdinaryProfilePaths) { $launcher = '\\?\' + $launcher }
+        $workingDirectory = [IO.Path]::GetDirectoryName($helper)
         $command = '"' + $nativePowerShell + '" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $helper + '"'
         $launchScript = @"
 `$ErrorActionPreference='Stop'
 `$si=New-CimInstance -CimClass (Get-CimClass -ClassName Win32_ProcessStartup) -ClientOnly -Property @{ShowWindow=[uint16]0}
-`$result=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$(Quote $command);CurrentDirectory=$(Quote $case.data);ProcessStartupInformation=`$si}
+`$result=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$(Quote $command);CurrentDirectory=$(Quote $workingDirectory);ProcessStartupInformation=`$si}
 if(`$result.ReturnValue -ne 0){throw 'WMI rejected fixture guardian launch.'}
 "@
         [IO.File]::WriteAllText($launcher, $launchScript, [Text.UTF8Encoding]::new($true))
@@ -127,7 +142,7 @@ try {
     Finish-Original $case
     Wait-For { @(Starts $case).Count -eq 1 } 15 'Abnormal exit did not start a replacement.'
     $line = @(Starts $case)[0] -split '\|', 3
-    Assert ($line[1] -eq $case.data) 'Replacement inherited a different profile.'
+    Assert ($line[1] -eq $case.script_data -and [ConsiliumCrashNative]::ProfileKey($line[1]) -eq $case.key) 'Replacement inherited a different physical profile.'
     Assert ([int]$line[2] -eq [Diagnostics.Process]::GetCurrentProcess().SessionId) 'Replacement was outside the interactive user session.'
     Stop-Replacements $case
     Assert ($case.guardian.WaitForExit(5000)) 'Guardian did not stop after replacement clean exit.'
@@ -245,7 +260,7 @@ try {
     Assert ([int]$jobLine[2] -eq [Diagnostics.Process]::GetCurrentProcess().SessionId) 'WMI recovery launched the replacement outside the original user session.'
     Passed $case 1
 
-    $receipt = @{status='passed';powershell=$PSVersionTable.PSVersion.ToString();fixture=$fixture;cases=@($cases);production_template_sha256=(Get-FileHash -LiteralPath (Join-Path $root 'src-tauri\src\crash_guardian.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()}
+    $receipt = @{status='passed';powershell=$PSVersionTable.PSVersion.ToString();profile_paths=if($OrdinaryProfilePaths){'ordinary'}else{'canonical extended data/helper/launcher/ready/arm and WMI cwd'};fixture=$fixture;cases=@($cases);production_template_sha256=(Get-FileHash -LiteralPath $GuardianTemplate -Algorithm SHA256).Hash.ToLowerInvariant()}
     [IO.File]::WriteAllText((Join-Path $output 'receipt.json'), ($receipt | ConvertTo-Json -Depth 5))
     $receipt | ConvertTo-Json -Depth 5
 } finally {
