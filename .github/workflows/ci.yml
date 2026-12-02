@@ -70,3 +70,6 @@ jobs:
       - name: Lints
         working-directory: src-tauri
         run: cargo clippy --locked -- -D warnings
+      - name: Windows crash guardian fixtures
+        if: runner.os == 'Windows'
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/windows-crash-guardian-smoke.ps1
