@@ -12,6 +12,12 @@ export type ParsedTaskLine = {
   arg: string;
 };
 
+export type ParsedDirectiveLine = {
+  kind: "withdraw" | "remember" | "title";
+  label: string;
+  arg: string;
+};
+
 export type ParsedTasksNote = {
   actor: { name: string; color: string | null } | null;
   clauses: {
@@ -35,5 +41,7 @@ export function resolveActorColor(displayName: string, agents?: readonly Partici
 export function tokenizeInline(text: string, agents?: readonly ParticipantRef[]): InlineToken[];
 
 export function parseTaskLine(line: string): ParsedTaskLine | null;
+
+export function parseDirectiveLine(line: string): ParsedDirectiveLine | null;
 
 export function parseTasksNote(text: string, agents?: readonly ParticipantRef[]): ParsedTasksNote | null;

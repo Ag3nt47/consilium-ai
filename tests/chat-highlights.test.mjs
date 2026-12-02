@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  parseDirectiveLine,
   parseTaskLine,
   parseTasksNote,
   participantColor,
@@ -51,9 +52,9 @@ test("resolveMention handles built-in AIs, @human, @all, remote handles, and hyp
   assert.equal(resolveMention("example", customAgents), null);
 });
 
-test("tokenizeInline highlights mentions outside code spans and ignores emails or unknown handles", () => {
+test("tokenizeInline highlights mentions outside code spans and ignores emails, npm scopes, or unknown handles", () => {
   const tokens = tokenizeInline(
-    "Ask @human, @claude-msi-agent47, @qwen, and @all; skip `@gpt` and user@claude.com and @unknown.", // consilium-allow-secret-scan (synthetic email boundary test)
+    "Ask @human, @claude-msi-agent47, @qwen, @all, and @claude. Skip `@gpt`, a@b.com, user.name@claude.com, @types/react, @claude/pkg, @claude.com, and @unknown.", // consilium-allow-secret-scan (synthetic email boundary test)
     customAgents,
   );
 
@@ -65,6 +66,7 @@ test("tokenizeInline highlights mentions outside code spans and ignores emails o
       { text: "@claude-msi-agent47", id: "claude", computer: "msi-agent47", color: "var(--c-claude)" },
       { text: "@qwen", id: "qwen", computer: null, color: participantColor("qwen", customAgents) },
       { text: "@all", id: "all", computer: null, color: "var(--accent)" },
+      { text: "@claude", id: "claude", computer: null, color: "var(--c-claude)" },
     ],
   );
 
@@ -75,8 +77,32 @@ test("tokenizeInline highlights mentions outside code spans and ignores emails o
     .filter((t) => t.type === "text")
     .map((t) => t.text)
     .join("");
-  assert.match(plain, /user@claude\.com/); // consilium-allow-secret-scan (synthetic email boundary test)
+  assert.match(plain, /a@b\.com/); // consilium-allow-secret-scan (synthetic email boundary test)
+  assert.match(plain, /user\.name@claude\.com/); // consilium-allow-secret-scan (synthetic email boundary test)
+  assert.match(plain, /@types\/react/);
+  assert.match(plain, /@claude\/pkg/);
+  assert.match(plain, /@claude\.com/);
   assert.match(plain, /@unknown\./);
+});
+
+test("parseDirectiveLine classifies WITHDRAW, REMEMBER, and TITLE lines", () => {
+  assert.deepEqual(parseDirectiveLine("WITHDRAW: all"), {
+    kind: "withdraw",
+    label: "WITHDRAW:",
+    arg: "all",
+  });
+  assert.deepEqual(parseDirectiveLine("  remember: @claude owns CI checks"), {
+    kind: "remember",
+    label: "REMEMBER:",
+    arg: "@claude owns CI checks",
+  });
+  assert.deepEqual(parseDirectiveLine("TITLE: Chat color codes"), {
+    kind: "title",
+    label: "TITLE:",
+    arg: "Chat color codes",
+  });
+  assert.equal(parseDirectiveLine("WITHDRAW:   "), null);
+  assert.equal(parseDirectiveLine("REQUEST: approve build"), null);
 });
 
 test("parseTaskLine classifies task taking, handoff, completion, blockers, and other actions", () => {
@@ -185,18 +211,32 @@ test("resolveActorColor maps display names and ignores unknown strings", () => {
   assert.equal(resolveActorColor("Unknown Actor", customAgents), null);
 });
 
-test("styles.css defines mention and task semantic color classes", () => {
+test("styles.css defines mention, directive, and amber blocked semantic colors, and MessageBody guards fenced blocks", () => {
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
   for (const token of [
     "--task-take:",
     "--task-hand:",
     "--task-done:",
-    "--task-blocked:",
+    "--task-blocked: #fbbf24;",
+    "--directive-withdraw:",
+    "--directive-remember:",
+    "--directive-title:",
     ".mention {",
+    ".directive-line {",
     ".task-line {",
     ".task-clause {",
     ".note-tasks {",
   ]) {
     assert.ok(css.includes(token), `Expected CSS to define ${token}`);
   }
+  assert.doesNotMatch(css, /--task-blocked:\s*#ff6b6b/i);
+
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const bodyIdx = app.indexOf("function MessageBody(");
+  assert.ok(bodyIdx >= 0);
+  const bodySlice = app.slice(bodyIdx, bodyIdx + 2400);
+  const fenceCheckIdx = bodySlice.indexOf("if (inside.has(i)) return null;");
+  const taskIdx = bodySlice.indexOf("parseTaskLine(line)");
+  const directiveIdx = bodySlice.indexOf("parseDirectiveLine(line)");
+  assert.ok(fenceCheckIdx > 0 && taskIdx > fenceCheckIdx && directiveIdx > fenceCheckIdx);
 });

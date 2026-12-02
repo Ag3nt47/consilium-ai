@@ -19,12 +19,15 @@
   --task-take: #38bdf8;
   --task-hand: #c084fc;
   --task-done: #4ade80;
-  --task-blocked: #ff6b6b;
+  --task-blocked: #fbbf24;
   --task-add: #2dd4bf;
-  --task-priority: #fbbf24;
+  --task-priority: #f472b6;
   --task-reopen: #fb923c;
   --task-drop: #94a3b8;
   --task-sync: var(--accent);
+  --directive-withdraw: #94a3b8;
+  --directive-remember: #93c5fd;
+  --directive-title: #c4b5fd;
   --radius: 12px;
   --radius-sm: 7px;
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "DM Sans", "Helvetica Neue", Arial, sans-serif;
@@ -1868,7 +1871,7 @@ pre {
 /* Inline @participant mention chips */
 .mention {
   display: inline;
-  color: var(--mention-color, var(--accent));
+  color: color-mix(in srgb, var(--mention-color, var(--accent)) 78%, var(--text));
   font-weight: 650;
   background: color-mix(in srgb, var(--mention-color, var(--accent)) 13%, transparent);
   border: 1px solid color-mix(in srgb, var(--mention-color, var(--accent)) 30%, transparent);
@@ -1878,6 +1881,26 @@ pre {
 
 .to-target {
   font-weight: 650;
+}
+
+/* Muted directive lines (WITHDRAW:, REMEMBER:, TITLE:) */
+.directive-withdraw { --directive-color: var(--directive-withdraw); }
+.directive-remember { --directive-color: var(--directive-remember); }
+.directive-title { --directive-color: var(--directive-title); }
+
+.directive-line {
+  margin: 5px 0;
+  padding: 4px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--directive-color, var(--muted)) 65%, transparent);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: color-mix(in srgb, var(--directive-color, var(--muted)) 8%, transparent);
+  color: color-mix(in srgb, var(--text) 82%, var(--muted));
+}
+
+.directive-label {
+  color: color-mix(in srgb, var(--directive-color, var(--muted)) 82%, var(--text));
+  font-weight: 750;
+  letter-spacing: 0.4px;
 }
 
 /* Semantic color tokens for TASK: lines and Tasks: system notes */
@@ -1912,7 +1935,7 @@ pre {
   line-height: 1.4;
   padding: 1px 6px;
   border-radius: 999px;
-  color: var(--task-color, var(--accent));
+  color: color-mix(in srgb, var(--task-color, var(--accent)) 82%, var(--text));
   background: color-mix(in srgb, var(--task-color, var(--accent)) 16%, transparent);
   border: 1px solid color-mix(in srgb, var(--task-color, var(--accent)) 38%, transparent);
   flex: 0 0 auto;
@@ -1924,7 +1947,7 @@ pre {
 }
 
 .task-line-verb {
-  color: var(--task-color, var(--accent));
+  color: color-mix(in srgb, var(--task-color, var(--accent)) 82%, var(--text));
   font-weight: 700;
 }
 
@@ -1952,7 +1975,7 @@ pre {
   flex-wrap: wrap;
   gap: 5px;
   padding: 1px 7px 1px 3px;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--task-color, var(--accent)) 9%, transparent);
   border: 1px solid color-mix(in srgb, var(--task-color, var(--accent)) 24%, transparent);
 }

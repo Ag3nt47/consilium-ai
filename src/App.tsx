@@ -62,7 +62,7 @@ import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
 import { AgentProgress } from "./AgentProgress";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
-import { parseTaskLine, parseTasksNote, participantColor, resolveMention, tokenizeInline } from "./chat-highlights.mjs";
+import { parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, resolveMention, tokenizeInline } from "./chat-highlights.mjs";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
@@ -503,7 +503,7 @@ function requestElementId(key: string): string {
 type Decide = (key: string, request: string, requester: string, approved: boolean, always?: boolean) => void;
 type Respond = (key: string, request: string, requester: string, response: string) => Promise<void>;
 
-/** Message text with REQUEST:, ADD_AI:, and TASK: lines highlighted, with decision controls when supplied. */
+/** Message text with REQUEST:, ADD_AI:, TASK:, and directive lines highlighted, with decision controls when supplied. */
 function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions }) {
   const text = event.text;
   const lines = text.split("\n");
@@ -533,6 +533,14 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
               <span className="task-line-text">
                 <span className="task-line-verb">{task.verb}</span> <Inline text={task.arg} agents={agents} />
               </span>
+            </div>
+          );
+        }
+        const directive = parseDirectiveLine(line);
+        if (directive) {
+          return (
+            <div key={i} className={`directive-line directive-${directive.kind}`}>
+              <span className="directive-label">{directive.label}</span> <Inline text={directive.arg} agents={agents} />
             </div>
           );
         }

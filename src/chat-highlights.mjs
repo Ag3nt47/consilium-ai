@@ -166,12 +166,15 @@ export function tokenizeInline(text, agents = []) {
     let cursor = 0;
     for (let i = 0; i < part.length; i += 1) {
       if (part[i] !== "@") continue;
-      if (i > 0 && /[a-z0-9]/i.test(part[i - 1])) continue;
+      if (i > 0 && /[a-z0-9._%+-/]/i.test(part[i - 1])) continue;
       const tail = part.slice(i + 1);
       const match = /^([a-z0-9_-]+)/i.exec(tail);
       if (!match) continue;
       const rawToken = match[1].replace(/[-_]+$/, "");
       if (!rawToken) continue;
+      const nextChar = tail[rawToken.length] ?? "";
+      const afterNext = tail[rawToken.length + 1] ?? "";
+      if (nextChar === "/" || (nextChar === "." && /[a-z0-9]/i.test(afterNext))) continue;
       const resolved = resolveMention(rawToken, agents);
       if (!resolved) continue;
 
@@ -221,6 +224,30 @@ export function parseTaskLine(line) {
   const matched = TASK_VERBS.find((entry) => entry.verbs.includes(cleanVerb));
   if (!matched) return null;
   return { kind: matched.kind, badge: matched.badge, verb, arg: cleanArg };
+}
+
+const DIRECTIVE_LINES = [
+  { kind: "withdraw", label: "WITHDRAW:", prefix: "WITHDRAW:" },
+  { kind: "remember", label: "REMEMBER:", prefix: "REMEMBER:" },
+  { kind: "title", label: "TITLE:", prefix: "TITLE:" },
+];
+
+/**
+ * Parses a non-REQUEST protocol directive line (`WITHDRAW:`, `REMEMBER:`, `TITLE:`) outside fenced blocks.
+ * @param {string} line
+ * @returns {{ kind: "withdraw" | "remember" | "title"; label: string; arg: string } | null}
+ */
+export function parseDirectiveLine(line) {
+  const trimmed = line.trimStart();
+  const upper = trimmed.toUpperCase();
+  for (const entry of DIRECTIVE_LINES) {
+    if (upper.startsWith(entry.prefix)) {
+      const arg = trimmed.slice(entry.prefix.length).trim();
+      if (!arg) return null;
+      return { kind: entry.kind, label: entry.label, arg };
+    }
+  }
+  return null;
 }
 
 const NOTE_CLAUSE_VERBS = [
