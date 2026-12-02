@@ -2813,9 +2813,9 @@ export default function App() {
     }
   }
 
-  // Bulk cleanup is deliberately protected by two separate in-app prompts. The backend checks
-  // every conversation before deleting the first one, so a running chat cannot leave a partial
-  // cleanup behind.
+  // Bulk cleanup is deliberately protected by two separate in-app prompts. After the final one,
+  // the backend stops any turns still running before deleting the first conversation, so one old
+  // or stuck turn cannot make the confirmed cleanup appear to do nothing.
   const [deleteAllStep, setDeleteAllStep] = useState<0 | 1 | 2>(0);
   const [deleteAllText, setDeleteAllText] = useState("");
   const [deletingAll, setDeletingAll] = useState(false);
