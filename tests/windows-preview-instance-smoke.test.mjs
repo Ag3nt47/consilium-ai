@@ -26,7 +26,6 @@ test("Windows preview failure diagnostics identify every candidate HWND", () => 
     assert.ok(script.includes(field), `missing ${field} from window diagnostics`);
   }
 });
-
 test("Windows audio acceptance discovers an isolated ephemeral WebView2 port", () => {
   assert.match(script, /--remote-debugging-port=0/);
   assert.match(script, /EBWebView\/DevToolsActivePort/);
