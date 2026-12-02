@@ -51,9 +51,11 @@ jobs:
             echo "::error::Build installers from main after the changes merge."
             exit 1
           fi
-          ci="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
-            --commit "$GITHUB_SHA" --event push --limit 1 --json status,conclusion \
-            --jq '.[0] | .status == "completed" and .conclusion == "success"')"
+          # GitHub's filtered runs endpoint can omit a completed run. Filter the recent CI runs
+          # here and require the latest push run for this exact main commit to have passed.
+          ci="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?per_page=100" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$GITHUB_SHA\" and .head_branch == \"main\" and .event == \"push\")] \
+              | max_by(.run_number) | .status == \"completed\" and .conclusion == \"success\"")"
           if [ "$ci" != "true" ]; then
             echo "::error::The latest CI run for $GITHUB_SHA must pass before an installer build."
             exit 1
