@@ -4,6 +4,7 @@ import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCom
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { resetAnnouncement } from "./reset-forecast.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
+import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
@@ -63,6 +64,13 @@ import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
 import { AgentProgress } from "./AgentProgress";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
+import {
+  EXPLAINABILITY_SETTLE_MS,
+  createSlotFloorState,
+  nextSlotFloor,
+  slotMinBlockSize,
+  type SlotFloorState,
+} from "./explainability-layout.mjs";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
@@ -963,9 +971,10 @@ function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forec
           className="usage-forecast"
           title={`Claude Code resets announced by Anthropic${claudeResets.reset_count != null ? ` (${claudeResets.reset_count} so far)` : ""}. History only, not a forecast. Data: claude-resets.com, CC BY 4.0. Not affiliated with Anthropic.`}
         >
-          {`Last reset ${((Date.now() - claudeResets.last_reset_at) / 86_400_000).toFixed(1)} days ago`}
-          {claudeResets.mean_gap_days != null ? ` \u00b7 avg gap ${claudeResets.mean_gap_days.toFixed(1)} days` : ""}
-          {" \u00b7 "}
+          <span className="usage-forecast-summary">
+            {`Last reset ${((Date.now() - claudeResets.last_reset_at) / 86_400_000).toFixed(1)} days ago`}
+            {claudeResets.mean_gap_days != null ? ` \u00b7 avg gap ${claudeResets.mean_gap_days.toFixed(1)} days` : ""}
+          </span>
           <button title="Open claude-resets.com, the unofficial source of the Claude reset history" className="link" onClick={() => openUrl(CLAUDE_RESETS_SITE)}>
             data: claude-resets.com
           </button>
@@ -1068,14 +1077,16 @@ function AgentDot({
         <span className="agent-state">{label}</span>
       ) : state === "benched" ? (
         <span className="agent-state benched" title="It ran out of usage. The council carries on without it until its limit resets.">
-          {agent.reset_known && agent.benched_until
-            ? <>Out of usage · back {resetTime(agent.benched_until)}</>
-            : <>Out of usage</>}
-          {agent.id === "gpt" && forecast && forecast.chance_24h != null && (
-            <span className="forecast-chance" title={`codex-reset.com forecast: ${forecast.chance_24h}% chance in 24h, ${forecast.chance_48h ?? "?"}% in 48h`}>
-              {" "}· {forecast.chance_24h}% reset chance
-            </span>
-          )}{" "}
+          <span className="agent-reset" title={agent.reset_known && agent.benched_until ? `Out of usage · back ${resetTime(agent.benched_until)}` : "Out of usage"}>
+            {agent.reset_known && agent.benched_until
+              ? <>Out of usage · back {resetTime(agent.benched_until)}</>
+              : <>Out of usage</>}
+            {agent.id === "gpt" && forecast && forecast.chance_24h != null && (
+              <span className="forecast-chance" title={`codex-reset.com forecast: ${forecast.chance_24h}% chance in 24h, ${forecast.chance_48h ?? "?"}% in 48h`}>
+                {" "}· {forecast.chance_24h}% reset chance
+              </span>
+            )}
+          </span>
           <button className="link setup-link" onClick={() => onRetry(agent)} title="Ask it again now, without waiting for the reset">
             Retry
           </button>
@@ -1115,76 +1126,108 @@ function ordinal(n: number): string {
   return n === 2 ? "2nd" : n === 3 ? "3rd" : `${n}th`;
 }
 
-/** Sidebar fit: steps the sidebar through compactness levels (0 = full, 4 = council list scrolls;
- *  no level hides the usage meters)
- *  until PC pressure, Add AI and Settings fit on screen. Re-measures on resize and content change. */
-const SIDEBAR_FIT_MAX = 4;
+/** Live text may tighten the sidebar; only size or card/list changes expand it again. */
 function useSidebarFit(ref: { current: HTMLElement | null }) {
   useLayoutEffect(() => {
     const el = ref.current;
+    if (el) return observeSidebarFit(el);
+  }, [ref]);
+}
+
+function measureSlotContentHeight(slot: HTMLElement): number {
+  const children = Array.from(slot.children);
+  if (children.length === 0) return 0;
+  const style = getComputedStyle(slot);
+  const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+  let minTop = Infinity;
+  let maxBottom = -Infinity;
+  for (const child of children) {
+    if (!(child instanceof HTMLElement)) continue;
+    if (child.offsetHeight <= 0 && child.offsetWidth <= 0) continue;
+    // Measure layout boxes rather than getBoundingClientRect() so mount transforms
+    // like `@keyframes rise` (`translateY(4px)`) don't inflate the turn's height floor.
+    const top = child.offsetParent === slot ? child.offsetTop : child.offsetTop - slot.offsetTop;
+    const bottom = top + child.offsetHeight;
+    if (top < minTop) minTop = top;
+    if (bottom > maxBottom) maxBottom = bottom;
+  }
+  if (!Number.isFinite(minTop) || !Number.isFinite(maxBottom)) return 0;
+  return Math.ceil(padY + Math.max(0, maxBottom - minTop));
+}
+
+/**
+ * Holds the Explainability slot's peak height during an active turn (and across brief
+ * round gaps) so activity updates and typed-text restarts don't bounce messages up and down.
+ */
+function useExplainabilitySlotStability(
+  ref: { current: HTMLElement | null },
+  active: boolean,
+  conversation: string | null,
+) {
+  const floorRef = useRef<SlotFloorState>(createSlotFloorState());
+  const settleTimerRef = useRef<number | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    window.clearTimeout(settleTimerRef.current);
+    settleTimerRef.current = undefined;
+    floorRef.current = createSlotFloorState();
+    if (ref.current) ref.current.style.minBlockSize = "";
+  }, [ref, conversation]);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
     if (!el) return;
-    let frame = 0;
-    let relax = 0;
-    let lastWidth = -1;
-    let lastHeight = -1;
-    const overflows = () => el.scrollHeight > el.clientHeight + 1;
-    const level = () => Number(el.dataset.fit ?? 0) || 0;
-    // Writes the level only when it changes: rewriting the same value still restyles the sidebar.
-    const setLevel = (n: number) => {
-      if (el.dataset.fit !== String(n)) el.dataset.fit = String(n);
-    };
-    // Full refit: the least compact level that fits. Used on real window resizes.
-    const refit = () => {
-      for (let n = 0; n <= SIDEBAR_FIT_MAX; n++) {
-        setLevel(n);
-        if (!overflows()) return;
+    const apply = () => {
+      const next = nextSlotFloor(floorRef.current, {
+        active,
+        contentHeight: active ? measureSlotContentHeight(el) : 0,
+        width: el.clientWidth,
+      });
+      floorRef.current = next;
+      const target = slotMinBlockSize(next.floor);
+      if (el.style.minBlockSize !== target) el.style.minBlockSize = target;
+      if (next.floor === 0 && settleTimerRef.current !== undefined) {
+        window.clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = undefined;
       }
     };
-    // Growing back, throttled: try one level less compact and keep it only if it fits. A full
-    // refit here forced up to five layouts every 4 s for as long as usage meters and countdowns
-    // kept ticking, which they always do.
-    const loosen = () => {
-      const now = level();
-      if (now === 0) return;
-      setLevel(now - 1);
-      if (overflows()) setLevel(now);
-    };
-    // Content changes (usage polls, Working…, load badges) only ever make the sidebar more
-    // compact straight away. Re-testing every lower level on each change made the council
-    // cards flip between levels, showing and hiding meters several times a second.
-    const tighten = () => {
-      let n = level();
-      while (overflows() && n < SIDEBAR_FIT_MAX) setLevel(++n);
-    };
-    // The sidebar's outer size, scrollbar included. A scrollbar appearing or going away changes
-    // clientWidth but not this, so it no longer counts as a window resize that sets off a full
-    // refit, which could flip the scrollbar back and keep the window busy.
-    const size = () => [el.offsetWidth, el.offsetHeight] as const;
-    const run = () => {
-      frame = 0;
-      const [w, h] = size();
-      const resized = w !== lastWidth || h !== lastHeight;
-      lastWidth = w;
-      lastHeight = h;
-      if (resized) refit(); else tighten();
-    };
-    const schedule = () => {
-      if (!frame) frame = requestAnimationFrame(run);
-      // At most one step back toward full size every 4 s, and none when already at full size.
-      if (!relax && level() > 0) relax = window.setTimeout(() => { relax = 0; loosen(); }, 4000);
-    };
-    refit();
-    [lastWidth, lastHeight] = size();
-    const ro = new ResizeObserver(schedule);
+
+    if (active) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = undefined;
+      apply();
+    } else {
+      apply();
+      if (floorRef.current.floor > 0 && settleTimerRef.current === undefined) {
+        settleTimerRef.current = window.setTimeout(() => {
+          settleTimerRef.current = undefined;
+          floorRef.current = { floor: 0, width: el.clientWidth };
+          el.style.minBlockSize = "";
+        }, EXPLAINABILITY_SETTLE_MS);
+      }
+    }
+
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(apply);
     ro.observe(el);
-    const mo = new MutationObserver(schedule);
-    mo.observe(el, { childList: true, subtree: true, characterData: true });
+    Array.from(el.children).forEach((child) => ro.observe(child));
+    const mo = new MutationObserver((records) => {
+      for (const record of records) {
+        record.addedNodes.forEach((node) => node instanceof Element && ro.observe(node));
+        record.removedNodes.forEach((node) => node instanceof Element && ro.unobserve(node));
+      }
+      apply();
+    });
+    mo.observe(el, { childList: true });
     return () => {
-      ro.disconnect(); mo.disconnect();
-      if (frame) cancelAnimationFrame(frame);
-      window.clearTimeout(relax);
+      ro.disconnect();
+      mo.disconnect();
     };
-  }, [ref]);
+  }, [ref, active, conversation]);
+
+  useEffect(() => () => {
+    window.clearTimeout(settleTimerRef.current);
+  }, []);
 }
 
 function gib(mb: number): string {
@@ -1626,6 +1669,7 @@ export default function App() {
   // Follow new messages only while the human is at the bottom of the chat. Scrolling up to read
   // (or jumping to a request) pins the view until they scroll back down or press "New messages".
   const messagesRef = useRef<HTMLElement>(null);
+  const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const seenCountRef = useRef(0);
@@ -2044,16 +2088,21 @@ export default function App() {
     const el = messagesRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     let frame = 0;
+    const syncScroll = () => {
+      if (!followRef.current) return;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    };
     const stick = () => {
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
-        if (!followRef.current) return;
-        el.scrollTop = el.scrollHeight;
-        lastScrollTopRef.current = el.scrollTop;
+        syncScroll();
       });
     };
-    const ro = new ResizeObserver(stick);
+    // Sync immediately inside ResizeObserver (before paint) so Explainability height
+    // changes don't leave a one-frame jump before scrollTop catches up.
+    const ro = new ResizeObserver(syncScroll);
     ro.observe(el);
     Array.from(el.children).forEach((c) => ro.observe(c));
     const mo = new MutationObserver((records) => {
@@ -2108,6 +2157,7 @@ export default function App() {
   const hasProgress = busy || peerProgress.length > 0;
   const hasReportedProgress = getProgressEntries(current, turn, activities).some((entry) => entry.percent !== null)
     || peerProgress.some((entry) => entry.percent !== null);
+  useExplainabilitySlotStability(thinkingSlotRef, hasProgress || hasReportedProgress, current);
   const nativeActivity = [...thinkingIds
     .map((id) => {
       const activity = activities[id];
@@ -3883,7 +3933,7 @@ export default function App() {
           )}
         </section>
 
-        <div className={`thinking-slot${hasReportedProgress ? " has-workers" : ""}`}>
+        <div ref={thinkingSlotRef} className={`thinking-slot${hasReportedProgress ? " has-workers" : ""}`}>
           {hasProgress && (
             <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}>
               <span className="pulse" aria-hidden="true" />

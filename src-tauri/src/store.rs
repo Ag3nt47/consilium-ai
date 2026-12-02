@@ -220,6 +220,12 @@ impl Store {
         &self.dir
     }
 
+    /// Whether `agent` asked to sleep in this conversation until an external event arrives.
+    /// Conversation scope matters: waiting in one chat must not disable the AI in another.
+    pub fn is_waiting(&self, conversation: &str, agent: &str) -> bool {
+        crate::waiting::is_waiting(&self.dir, conversation, agent)
+    }
+
     /// Locked while a process appends to the conversation. A file of its own, not the log itself:
     /// Windows locks are mandatory, so a locked log couldn't be read meanwhile.
     fn append_lock_path(&self, id: &str) -> PathBuf {
@@ -451,6 +457,7 @@ impl Store {
         let _ = fs::remove_file(self.stop_path(id));
         let _ = fs::remove_dir_all(self.files_dir(id));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks.json")));
+        let _ = crate::waiting::clear_conversation(&self.dir, id);
         if let Some(path) = self.handoff_path(id) {
             let _ = fs::remove_file(path);
         }
@@ -575,6 +582,13 @@ impl Store {
     /// Records the messages that were handed to an AI in one compact, hidden receipt event.
     pub fn append_seen(&self, id: &str, sender: &str, seen: Vec<String>) -> Result<Event, String> {
         self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None)
+    }
+
+    /// Records the provider usage for a deliberately hidden reply such as `WAIT:`. Reusing the
+    /// hidden receipt kind keeps it out of the UI and AI transcript while usage reports still sum
+    /// it. An empty `seen` list distinguishes it from a read receipt.
+    pub fn append_hidden_usage(&self, id: &str, sender: &str, usage: Option<TokenUsage>) -> Result<Event, String> {
+        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -904,6 +918,7 @@ mod tests {
         fs::write(store.files_dir(&one.id).join("attachment.txt"), "kept until confirmed").unwrap();
         fs::write(store.dir.join(format!("{}.tasks.json", one.id)), "{}").unwrap();
         fs::write(store.handoff_path(&one.id).unwrap(), "handoff").unwrap();
+        crate::waiting::set_ci(store.dir(), &one.id, "gpt", "abcdef1").unwrap();
         let ids = vec![one.id.clone(), two.id.clone()];
 
         let running = store.try_turn_lock(&two.id).unwrap();
@@ -917,6 +932,7 @@ mod tests {
         assert!(!store.files_dir(&one.id).exists());
         assert!(!store.dir.join(format!("{}.tasks.json", one.id)).exists());
         assert!(!store.handoff_path(&one.id).unwrap().exists());
+        assert!(!store.is_waiting(&one.id, "gpt"));
         fs::remove_dir_all(dir).unwrap();
     }
 

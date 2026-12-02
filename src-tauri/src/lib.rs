@@ -67,6 +67,7 @@ mod watchdog_sleep;
 mod usage;
 mod claude_resets;
 mod switched;
+mod waiting;
 pub mod wallpaper;
 mod worktree;
 
