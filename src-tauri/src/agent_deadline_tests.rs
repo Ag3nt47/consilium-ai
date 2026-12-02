@@ -144,3 +144,54 @@ async fn stop_still_ends_an_active_turn() {
         .unwrap_err();
     assert_eq!(error, "stopped");
 }
+
+async fn large_claude_prompt(is_error: bool) -> Result<AgentReply, String> {
+    let system = "Glass 🧊 \"quoted\" C:\\synthetic\\path\r\n".repeat(4096);
+    let prompt = format!(
+        "{}\nfixture-{}",
+        "Transcript 🐧 with quotes \" and newlines\r\n".repeat(8192),
+        if is_error { "error" } else { "ok" }
+    );
+    assert!(system.encode_utf16().count() > 32_767);
+    assert!(prompt.encode_utf16().count() > 32_767);
+    run_at_with_usage(
+        native_fixture(),
+        Kind::ClaudeCode,
+        Access::Chat,
+        None,
+        &system,
+        &prompt,
+        &crate::attach::Files::default(),
+        &CancellationToken::new(),
+        Duration::from_secs(20),
+        None,
+        vec![],
+        Some("fixture-model"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn claude_large_system_file_and_stdin_survive_native_launch_and_are_cleaned() {
+    let reply = large_claude_prompt(false).await.unwrap();
+    let file = Path::new(&reply.text);
+    assert_eq!(file.file_name().unwrap(), "system-prompt.txt");
+    assert!(
+        !file.parent().unwrap().exists(),
+        "remove the per-run file and folder after success"
+    );
+}
+
+#[tokio::test]
+async fn claude_system_file_is_cleaned_after_a_provider_error() {
+    let error = large_claude_prompt(true)
+        .await
+        .map(|reply| reply.text)
+        .unwrap_err();
+    let file = Path::new(&error);
+    assert_eq!(file.file_name().unwrap(), "system-prompt.txt");
+    assert!(
+        !file.parent().unwrap().exists(),
+        "remove the per-run file and folder after failure"
+    );
+}

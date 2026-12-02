@@ -25,6 +25,43 @@ fn framed_progress(large: bool, stderr_between_chunks: bool) {
 fn main() {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).unwrap();
+    let args: Vec<_> = std::env::args_os().collect();
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--append-system-prompt-file")
+    {
+        // Exercise actual process launch, file loading and stdin without contacting a provider.
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--model" && pair[1] == "fixture-model"));
+        assert!(!args.iter().any(|arg| arg == "--append-system-prompt"));
+        let path = std::path::Path::new(&args[index + 1]);
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "Glass 🧊 \"quoted\" C:\\synthetic\\path\r\n".repeat(4096)
+        );
+        let expected = "Transcript 🐧 with quotes \" and newlines\r\n".repeat(8192);
+        let is_error = input.ends_with("\nfixture-error");
+        assert_eq!(
+            input,
+            format!(
+                "{expected}\nfixture-{}",
+                if is_error { "error" } else { "ok" }
+            )
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // Forward slashes make this synthetic path a valid JSON string on every platform.
+        let path = path.to_str().unwrap().replace('\\', "/");
+        println!(r#"{{"type":"result","is_error":{is_error},"result":"{path}"}}"#);
+        return;
+    }
     match std::env::args().nth(1).as_deref() {
         Some("progress") => {
             for _ in 0..6 {
