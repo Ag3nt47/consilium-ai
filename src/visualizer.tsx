@@ -6,7 +6,7 @@ import { IN_APP } from "./api";
 import { fillSpectrumBands, microphone, type MicrophoneSnapshot } from "./microphone.mjs";
 import { OS } from "./platform";
 import { SILENT_PLAYBACK_BANDS, watchPlaybackSpectrum, type PlaybackSnapshot } from "./playback-spectrum.mjs";
-import { runMeterDrawing } from "./visualizer-motion.mjs";
+import { measuredMeterCadence, runMeterDrawing } from "./visualizer-motion.mjs";
 
 export type VisualizerStyle = "bars" | "orb";
 const KEY = "consilium.visualizer";
@@ -68,9 +68,10 @@ export function usePlaybackSpectrum(active: boolean, conversation: string | null
 }
 
 /** One AI's measured playback or current council status. */
-export function AgentVoiceMeter({ id, name, mode, status, detail, playback }: {
+export function AgentVoiceMeter({ id, name, mode, status, detail, playback, eco }: {
   id: string; name: string; mode: AgentVoiceMode; status: string; detail?: string;
   playback: ReturnType<typeof usePlaybackSpectrum>;
+  eco: boolean;
 }) {
   const [style, setStyle] = useVisualizerStyle();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -78,7 +79,7 @@ export function AgentVoiceMeter({ id, name, mode, status, detail, playback }: {
   const { samples, state } = playback;
 
   useEffect(() => {
-    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || document.documentElement.dataset.performance === "eco";
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || eco;
     const speaking = mode === "speaking";
     const amp = mode === "working" ? 0.35 : mode === "queued" ? 0.15 : 0;
     const seed = [...id].reduce((h, c) => h + c.charCodeAt(0), 0);
@@ -120,7 +121,7 @@ export function AgentVoiceMeter({ id, name, mode, status, detail, playback }: {
       // They suppress only decorative interpolation, not changes in actual audio.
       sampled: reduce && speaking && state === "running",
     });
-  }, [mode, style, id, samples, state]);
+  }, [mode, style, id, samples, state, eco]);
 
   const measurement = mode === "speaking" && state !== "running"
     ? (state === "waiting" ? " · Waiting for playback audio" : " · Playback meter unavailable") : "";
@@ -137,7 +138,7 @@ export function AgentVoiceMeter({ id, name, mode, status, detail, playback }: {
   );
 }
 
-export function VoiceVisualizer({ active }: { active: boolean }) {
+export function VoiceVisualizer({ active, eco }: { active: boolean; eco: boolean }) {
   const [style, setStyle] = useVisualizerStyle();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const orbRef = useRef<HTMLDivElement | null>(null);
@@ -160,10 +161,9 @@ export function VoiceVisualizer({ active }: { active: boolean }) {
 
   useEffect(() => {
     if (!active) return;
-    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || document.documentElement.dataset.performance === "eco";
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || eco;
     const data = new Uint8Array(BINS);
     const rgb = "6, 182, 212";
-    let id = 0;
     const draw = () => {
       const mic = micRef.current;
       if (mic) {
@@ -201,11 +201,9 @@ export function VoiceVisualizer({ active }: { active: boolean }) {
         orb.style.transform = `scale(${1 + (vol / 128) * 0.35})`;
         orb.style.boxShadow = `0 0 ${glow}px rgba(${rgb}, 0.8), inset 0 0 ${glow / 2}px rgba(${rgb}, 0.6)`;
       }
-      if (!reduce) id = requestAnimationFrame(draw);
     };
-    id = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(id);
-  }, [active, style]);
+    return runMeterDrawing({ draw, ...measuredMeterCadence(reduce, live) });
+  }, [active, style, live, eco]);
 
   function toggle() {
     setStyle(style === "bars" ? "orb" : "bars");

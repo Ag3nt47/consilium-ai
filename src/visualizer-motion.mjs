@@ -2,6 +2,13 @@
  * Paint once, continuously for ordinary animation, or periodically for measured
  * audio when reduced-motion/eco mode has disabled decorative animation.
  */
+export function measuredMeterCadence(reduced, live) {
+  return {
+    continuous: !reduced && live,
+    sampled: reduced && live,
+  };
+}
+
 export function runMeterDrawing({
   draw,
   continuous,

@@ -4116,7 +4116,7 @@ export default function App() {
           )}
           {voice && (
             <div className={`voice-bar ${speaking ? "voice-speaking" : "voice-listening"}`}>
-              {(!speaking || interrupting) && <VoiceVisualizer active={voice} />}
+              {(!speaking || interrupting) && <VoiceVisualizer active={voice} eco={adaptiveMode === "eco"} />}
               {speaking && interrupting ? (
                 <span className="voice-heard">
                   {heard || "Paused. Listening…"} <em>(reading carries on in 5 seconds if you say nothing)</em>
@@ -4165,6 +4165,7 @@ export default function App() {
                       status={status}
                       detail={activity?.detail}
                       playback={playbackSpectrum}
+                      eco={adaptiveMode === "eco"}
                     />
                   );
                 })}
