@@ -447,8 +447,10 @@ impl Engine {
                 let candidates = self.automatic_members(id, &members);
                 let board = crate::tasks::load(self.store.dir(), id);
                 let local = crate::autocontinue::local_board(&board, &candidates, &prompt::here_slug());
-                let requested = crate::autocontinue::targets(&[], &local, &candidates, false);
-                select_tier_targets(&requested, agents::is_local_id, |_| true)
+                let wake = crate::autocontinue::wake(&[], &local, &candidates, false, |agent| {
+                    self.store.is_waiting(id, agent)
+                });
+                select_tier_targets(&wake.woken, agents::is_local_id, |_| true)
             };
             if targets.is_empty() {
                 return;
@@ -628,10 +630,12 @@ impl Engine {
         let members = self.automatic_members(conv, &self.config.get().members);
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
-        let requested = crate::autocontinue::targets(&events, &local, &members, auto_run);
+        let wake = crate::autocontinue::wake(&events, &local, &members, auto_run, |agent| {
+            self.store.is_waiting(conv, agent)
+        });
         // Apply standby-model tiering after ownership: an unrelated flagship AI must not
         // displace a local model that already owns the only actionable task.
-        let targets = select_tier_targets(&requested, agents::is_local_id, |_| true);
+        let targets = select_tier_targets(&wake.woken, agents::is_local_id, |_| true);
         let board = crate::autocontinue::decision_board(&local, &targets);
         // An approval note is an acknowledgement. Only acknowledge requesters receiving this
         // round; a standby AI omitted by tiering must keep its request for a later round.
@@ -644,6 +648,7 @@ impl Engine {
         match crate::autocontinue::decide_with(&decision_events, &board, auto_run, pending) {
             crate::autocontinue::Decision::Continue(note) => {
                 if !targets.is_empty() {
+                    let note = format!("{note}\n{}", wake.tally());
                     let _ = self.note_for_targets(conv, &note, targets);
                 }
             }
@@ -1794,6 +1799,28 @@ mod tests {
         assert!(!app.busy(&conv));
         assert_eq!(said(&app, &conv).len(), 1);
         assert!(app.config.get().auto_continue, "never change the user's global preference");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn durable_wait_blocks_automatic_turns_until_the_matching_check() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("waiting automatic owner").unwrap().id;
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        crate::waiting::set_ci(app.store.dir(), &conv, "claude", "abc1234").unwrap();
+        let peer = app.store.append_imported(
+            &conv, "gpt", "message", vec![], "Progress on another task.", Some("Mac".into()), None,
+        ).unwrap();
+        app.from_linked(&conv, &peer, &|| panic!("a durable waiter must not use a passive reaction"));
+        app.auto_continue(&conv);
+        assert!(!app.busy(&conv));
+        assert_eq!(app.store.load(&conv).unwrap().len(), 1, "no automatic turn note");
+
+        assert!(app.note_ci(&conv, "Checks passed for @fedcba9.", "fedcba9", false, false).unwrap().is_none());
+        assert!(app.store.is_waiting(&conv, "claude"));
+        assert!(app.note_ci(&conv, "Checks passed for @abc1234.", "abc1234", false, false).unwrap().is_some());
+        until_idle(&[&app, &term], &conv).await;
+        assert_eq!(said(&app, &conv), vec!["gpt: Progress on another task.", "claude: Claude heard: "]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
