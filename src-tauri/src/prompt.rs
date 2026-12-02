@@ -603,22 +603,54 @@ pub fn grants_in_request(request: &str) -> Vec<String> {
         .collect()
 }
 
-/// Prompt text listing the exact commands the human chose to always allow on this computer, so an
-/// AI runs them without asking again. Empty when there are none.
+/// Saved approvals can grow without bound and otherwise consume every AI's input tokens on every
+/// turn. Keep a few recent exact commands visible for deliberate reuse; the engine still receives
+/// and enforces the complete list separately from this prompt text.
+const SAVED_GRANTS_SHOWN: usize = 3;
+const SAVED_GRANTS_PROMPT_CHARS: usize = 2_000;
+
+fn saved_grant_line(grant: &str) -> String {
+    match grant.strip_prefix(INSTALL_GRANT_PREFIX) {
+        Some(command) => format!("- install: {}\n", serde_json::to_string(command).unwrap_or_default()),
+        None => format!("- elevated: {}\n", serde_json::to_string(grant).unwrap_or_default()),
+    }
+}
+
+/// Prompt text listing a bounded recent subset of the exact commands the human chose to always
+/// allow on this computer. Empty when there are none. Hidden grants remain active in the execution
+/// guard and visible in Settings; they are omitted here only to avoid recurring prompt cost.
 pub fn saved_grants_note(grants: &[String]) -> String {
     if grants.is_empty() {
         return String::new();
     }
-    let mut s = String::from(
-        "\n\nSaved approvals: the human chose \"Always allow\" for these exact commands on this computer. \
-You may run them without a new REQUEST, as written, character for character. Any other command, or any \
-change to one of these, still needs its own REQUEST.\n",
-    );
-    for grant in grants {
-        match grant.strip_prefix(INSTALL_GRANT_PREFIX) {
-            Some(command) => s.push_str(&format!("- install: {}\n", serde_json::to_string(command).unwrap_or_default())),
-            None => s.push_str(&format!("- elevated: {}\n", serde_json::to_string(grant).unwrap_or_default())),
+    let mut shown: Vec<String> = Vec::new();
+    let mut payload_chars = 0;
+    for grant in grants.iter().rev() {
+        let line = saved_grant_line(grant);
+        let line_chars = line.chars().count();
+        if shown.len() >= SAVED_GRANTS_SHOWN || payload_chars + line_chars > SAVED_GRANTS_PROMPT_CHARS {
+            break;
         }
+        payload_chars += line_chars;
+        shown.push(line);
+    }
+    shown.reverse();
+    let hidden = grants.len().saturating_sub(shown.len());
+    let mut s = String::from(
+        "\n\nSaved approvals: the human chose \"Always allow\" for exact commands on this computer. \
+You may run any command shown below without a new REQUEST, as written, character for character. ",
+    );
+    if hidden > 0 {
+        s.push_str(&format!(
+            "The engine also checks {hidden} older saved approval(s) automatically; they are omitted here to save prompt \
+tokens and remain visible in Settings -> Saved approvals. "
+        ));
+    }
+    s.push_str(
+        "A command that matches neither a shown nor hidden saved approval, or any change to a saved command, still needs its own REQUEST.\n",
+    );
+    for line in shown {
+        s.push_str(&line);
     }
     s
 }
@@ -1784,6 +1816,25 @@ mod tests {
         assert_eq!(saved_grants_note(&[]), "");
         let note = saved_grants_note(&[format!("{INSTALL_GRANT_PREFIX}brew install jq"), "sudo true".into()]);
         assert!(note.contains("- install: \"brew install jq\"") && note.contains("- elevated: \"sudo true\""));
+        assert!(!note.contains("older saved approval"));
+    }
+
+    #[test]
+    fn saved_grants_prompt_is_bounded_to_recent_commands_without_disabling_older_grants() {
+        let grants: Vec<String> = (0..10)
+            .map(|i| format!("{INSTALL_GRANT_PREFIX}tool-{i}-{}", "x".repeat(500)))
+            .collect();
+        let note = saved_grants_note(&grants);
+
+        assert!(note.contains("7 older saved approval(s)"));
+        for i in 7..10 {
+            assert!(note.contains(&format!("tool-{i}-")), "newest grant {i} should be shown");
+        }
+        for i in 0..7 {
+            assert!(!note.contains(&format!("tool-{i}-")), "older grant {i} should be omitted");
+        }
+        assert!(note.chars().count() < 2_500, "header plus bounded command payload stays compact");
+        assert_eq!(grants.len(), 10, "prompt compaction never mutates the authoritative grant list");
     }
 
     #[test]
