@@ -436,8 +436,16 @@ impl Store {
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
         Self::check(id)?;
-        let _ = fs::remove_file(self.log_path(id));
-        fs::remove_file(self.meta_path(id)).map_err(|e| e.to_string())?;
+        // A surviving log is rediscovered by list(), so do not hide it by deleting metadata after
+        // its removal failed. Missing files are harmless: either half may already have been lost
+        // or removed, and deleting the remaining half should still complete the cleanup.
+        for path in [self.log_path(id), self.meta_path(id)] {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("Could not delete {}: {error}", path.display())),
+            }
+        }
         let _ = fs::remove_file(self.turn_lock_path(id));
         let _ = fs::remove_file(self.append_lock_path(id));
         let _ = fs::remove_file(self.stop_path(id));
@@ -844,6 +852,44 @@ mod tests {
         drop(lock);
         assert!(!b.turn_locked(&c.id));
         assert!(b.try_turn_lock(&c.id).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bulk_delete_reports_a_log_removal_failure_without_hiding_the_conversation() {
+        let (store, dir) = temp_store();
+        let conversation = store.create("cannot remove log").unwrap();
+        store.append(&conversation.id, "human", "message", vec![], "retained").unwrap();
+        let log = store.log_path(&conversation.id);
+        fs::remove_file(&log).unwrap();
+        // A directory at the log path makes remove_file fail consistently on every supported OS.
+        fs::create_dir(&log).unwrap();
+
+        let error = store.delete_many(&[conversation.id.clone()]).unwrap_err();
+        assert!(error.contains(&format!("{}.jsonl", conversation.id)), "{error}");
+        assert!(
+            store.meta_path(&conversation.id).exists(),
+            "a failed log removal must leave the conversation visible for retry"
+        );
+        assert_eq!(store.list().len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bulk_delete_tolerates_a_missing_log_or_metadata_file() {
+        let (store, dir) = temp_store();
+        let without_log = store.create("missing log").unwrap();
+        store.append(&without_log.id, "human", "message", vec![], "remove metadata").unwrap();
+        fs::remove_file(store.log_path(&without_log.id)).unwrap();
+        let without_meta = store.create("missing metadata").unwrap();
+        store.append(&without_meta.id, "human", "message", vec![], "remove log").unwrap();
+        fs::remove_file(store.meta_path(&without_meta.id)).unwrap();
+
+        let ids = vec![without_log.id.clone(), without_meta.id.clone()];
+        assert_eq!(store.delete_many(&ids).unwrap(), 2);
+        assert!(!store.meta_path(&without_log.id).exists());
+        assert!(!store.log_path(&without_meta.id).exists());
+        assert!(store.list().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
