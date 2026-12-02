@@ -58,9 +58,19 @@ test("Windows audio acceptance covers blob-backed media playback", () => {
 
 test("Windows audio acceptance requires fresh sustained silence after playback", () => {
   assert.match(audio, /postEndStart = frames\.length/);
+  assert.match(audio, /postEndLastAt - postEndFirstAt/);
+  assert.match(audio, /postEndElapsedMs: after\.length \? postEndLastAt - endedAt : 0/);
   assert.match(audio, /postEndFrames >= 4 && result\.postEndSpanMs >= 500/);
   assert.match(audio, /postEndFrames >= 4 && readAloud\.postEndSpanMs >= 500/);
   assert.match(audio, /postEndPeak < 0\.002/);
+});
+
+test("Windows audio acceptance preserves measurements when assertions fail", () => {
+  assert.match(audio, /const record = evidence\.checks\[name\] = \{ passed: false \}/);
+  assert.match(audio, /const saveResult = \(result\) => \{ record\.result = result; \}/);
+  assert.match(audio, /saveResult\(readAloud\)/);
+  assert.match(audio, /saveResult\(result\)/);
+  assert.match(script, /if \(-not \$check -or -not \$check\.result\) \{ continue \}/);
 });
 
 test("Windows audio acceptance identifies the active rendering-session PIDs", () => {

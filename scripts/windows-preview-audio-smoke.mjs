@@ -176,6 +176,8 @@ async function testInstalledAudio() {
       .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
     const after = frames.slice(postEndStart)
       .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
+    const postEndFirstAt = after.at(0)?.receivedAt;
+    const postEndLastAt = after.at(-1)?.receivedAt;
     const stopped = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
     const stoppedAgain = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
     return {
@@ -190,7 +192,8 @@ async function testInstalledAudio() {
         bands.length === 24 && bands.some((band) => band > 0.05)).length,
       peak: during.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
       postEndFrames: after.length,
-      postEndSpanMs: after.length ? after.at(-1).receivedAt - endedAt : 0,
+      postEndSpanMs: after.length > 1 ? postEndLastAt - postEndFirstAt : 0,
+      postEndElapsedMs: after.length ? postEndLastAt - endedAt : 0,
       postEndPeak: after.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
       stopped,
       stoppedAgain,
@@ -246,6 +249,7 @@ async function testHtmlAudioElement() {
   let postEndStart;
   let playbackStartedAtUnixMs;
   let playbackEndedAtUnixMs;
+  let playbackError = null;
   try {
     const callback = runtime.transformCallback(({ payload }) => frames.push({
       ...payload, receivedAt: performance.now(),
@@ -278,15 +282,20 @@ async function testHtmlAudioElement() {
         clearTimeout(timer);
         reject(error);
       });
+    }).catch((error) => {
+      playbackError = error instanceof Error ? error.message : String(error);
     });
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    const during = frames.slice(0, postEndStart)
+    if (ended) await new Promise((resolve) => setTimeout(resolve, 900));
+    const during = frames.slice(0, postEndStart ?? frames.length)
       .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
-    const after = frames.slice(postEndStart)
+    const after = frames.slice(postEndStart ?? frames.length)
       .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
+    const postEndFirstAt = after.at(0)?.receivedAt;
+    const postEndLastAt = after.at(-1)?.receivedAt;
     return {
       started,
       ended,
+      playbackError,
       playbackStartedAtUnixMs,
       playbackEndedAtUnixMs,
       duration: audio.duration,
@@ -297,7 +306,8 @@ async function testHtmlAudioElement() {
         bands.length === 24 && bands.some((band) => band > 0.05)).length,
       peak: during.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
       postEndFrames: after.length,
-      postEndSpanMs: after.length ? after.at(-1).receivedAt - endedAt : 0,
+      postEndSpanMs: after.length > 1 ? postEndLastAt - postEndFirstAt : 0,
+      postEndElapsedMs: after.length ? postEndLastAt - endedAt : 0,
       postEndPeak: after.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
     };
   } finally {
@@ -438,15 +448,17 @@ async function testLocalReadAloud(previewTitle) {
     for (let i = 0; i < 80 && !finished && !error; i++) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    if (error) throw new Error("System read-aloud failed: " + error);
     if (finished) await new Promise((resolve) => setTimeout(resolve, 900));
     const during = frames.slice(0, postEndStart ?? frames.length)
       .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
     const after = frames.slice(postEndStart ?? frames.length)
       .filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
+    const postEndFirstAt = after.at(0)?.receivedAt;
+    const postEndLastAt = after.at(-1)?.receivedAt;
     return {
       started,
       finished,
+      playbackError: error ? "System read-aloud failed: " + error : null,
       playbackStartedAtUnixMs,
       playbackEndedAtUnixMs,
       voice: utterance?.voice?.name ?? null,
@@ -455,7 +467,8 @@ async function testLocalReadAloud(previewTitle) {
       activeBandFrames: during.filter(({ peak, bands }) => peak > 0.002 &&
         bands.length === 24 && bands.some((band) => band > 0.05)).length,
       postEndFrames: after.length,
-      postEndSpanMs: after.length ? after.at(-1).receivedAt - endedAt : 0,
+      postEndSpanMs: after.length > 1 ? postEndLastAt - postEndFirstAt : 0,
+      postEndElapsedMs: after.length ? postEndLastAt - endedAt : 0,
       postEndPeak: after.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
     };
   } finally {
@@ -475,11 +488,15 @@ try {
   const evidence = { completed: false, checks: {} };
   const failures = [];
   async function check(name, run) {
+    const record = evidence.checks[name] = { passed: false };
+    const saveResult = (result) => { record.result = result; };
     try {
-      evidence.checks[name] = { passed: true, result: await run() };
+      const result = await run(saveResult);
+      if (record.result === undefined && result !== undefined) record.result = result;
+      record.passed = true;
     } catch (error) {
       console.log(name + " did not pass:", error.message);
-      evidence.checks[name] = { passed: false, error: error.message };
+      record.error = error.message;
       failures.push(new Error(name + ": " + error.message));
     }
   }
@@ -497,13 +514,14 @@ try {
         return true;
       }, [chunk, offset, sampleBytes.length / 2]);
     }
-    await check("Installed Whisper fixture", async () => {
+    await check("Installed Whisper fixture", async (saveResult) => {
       const transcript = await evaluate(testInstalledWhisper, [], 180_000);
+      saveResult(transcript);
       assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);
       console.log("Verified local Whisper transcription in installed Windows Consilium:", transcript.text);
       return transcript;
     });
-    await check("Installed voice chat", async () => {
+    await check("Installed voice chat", async (saveResult) => {
       const reduce = process.env.CHECK_REDUCED_MOTION === "true";
       if (reduce) {
         await command("Emulation.setEmulatedMedia", {
@@ -512,6 +530,8 @@ try {
         assert.equal(await evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), true);
       }
       const microphone = await evaluate(testVoiceChat, [], 150_000);
+      const result = { ...microphone, reducedMotion: reduce };
+      saveResult(result);
       console.log("Microphone diagnostics:", JSON.stringify(microphone));
       assert.equal(microphone.captureCount, 1);
       assert.equal(microphone.captureClosed, true);
@@ -519,12 +539,14 @@ try {
       assert.equal(microphone.drewSpeech, true);
       console.log("Verified one shared microphone capture drove both the meter and a transcribed chat message, then closed.",
         reduce ? "(Reduced motion enabled.)" : "");
-      return { ...microphone, reducedMotion: reduce };
+      return result;
     });
-    await check("Installed local read-aloud", async () => {
+    await check("Installed local read-aloud", async (saveResult) => {
       const previewTitle = await evaluate(openVoiceSettings);
       const readAloud = await evaluate(testLocalReadAloud, [previewTitle]);
+      saveResult(readAloud);
       console.log("Local read-aloud diagnostics:", JSON.stringify(readAloud));
+      assert.equal(readAloud.playbackError, null, JSON.stringify(readAloud));
       assert.ok(readAloud.started && readAloud.finished && readAloud.local, JSON.stringify(readAloud));
       assert.ok(readAloud.activeFrames >= 2, JSON.stringify(readAloud));
       assert.ok(readAloud.activeBandFrames >= 2, JSON.stringify(readAloud));
@@ -533,9 +555,11 @@ try {
       console.log("Verified the installed Settings preview selected a local voice and produced measured speech:", readAloud.voice);
       return readAloud;
     });
-    await check("HTMLAudioElement and WASAPI playback", async () => {
+    await check("HTMLAudioElement and WASAPI playback", async (saveResult) => {
       const result = await evaluate(testHtmlAudioElement);
+      saveResult(result);
       console.log("HTMLAudioElement diagnostics:", JSON.stringify(result));
+      assert.equal(result.playbackError, null, JSON.stringify(result));
       assert.ok(result.started && result.ended, JSON.stringify(result));
       assert.ok(Number.isFinite(result.duration) && result.playedSeconds >= 0.5, JSON.stringify(result));
       assert.equal(result.bandCount, 24);
@@ -546,8 +570,9 @@ try {
       console.log("Verified blob-backed HTMLAudioElement playback, native bands, and fresh post-playback silence.");
       return result;
     });
-    await check("Web Audio and WASAPI playback", async () => {
+    await check("Web Audio and WASAPI playback", async (saveResult) => {
       const result = await evaluate(testInstalledAudio);
+      saveResult(result);
       console.log("Playback diagnostics:", JSON.stringify(result));
       assert.equal(result.bandCount, 24);
       assert.equal(result.source, "app-process-tree");

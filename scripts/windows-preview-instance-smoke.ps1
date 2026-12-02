@@ -225,7 +225,9 @@ function Get-AudioRouteSessions(
         'Web Audio and WASAPI playback'
     )) {
         $check = $evidence.checks.PSObject.Properties[$name].Value
-        if (-not $check -or -not $check.passed -or -not $check.result) { continue }
+        # Keep route/session evidence even when a later assertion failed. The
+        # result is saved before assertions by the browser harness.
+        if (-not $check -or -not $check.result) { continue }
         $started = [long]$check.result.playbackStartedAtUnixMs
         $ended = [long]$check.result.playbackEndedAtUnixMs
         if ($started -le 0 -or $ended -lt $started) { continue }
