@@ -169,49 +169,24 @@ pub fn wake(events: &[Event], local: &Board, candidates: &[String], auto_run: bo
     wake
 }
 
-/// Lines that make a message more than a status report.
-const ACTION_PREFIXES: [&str; 5] = ["TASK:", "REQUEST:", "REMEMBER:", "ADD_AI:", "WITHDRAW:"];
-
-/// How each sentence of a status-only reply opens. Every sentence has to match, so "Merged #396;
-/// waiting on the release" or "Waiting on CI. I found a bug and will fix it" (real progress) still
-/// wakes its author next round. Bare "waiting" only counts as a whole sentence, so "Waiting
-/// detection is fixed" isn't a waiting line.
-const WAITING_OPENERS: [&str; 15] = [
-    "wait:", "waiting on ", "waiting for ", "waiting until ", "still waiting", "i'm waiting",
-    "i'm still waiting", "i am waiting", "i am still waiting", "nothing has changed",
-    "nothing changed", "nothing to act on", "nothing new", "no change", "holding until ",
-];
-
-/// A reply that only reports waiting: PASS, a "had nothing to add" note, `WAIT: <event>`, or a
-/// short message whose first sentence says it is waiting or that nothing changed.
+/// A reply that only reports waiting: PASS, a "had nothing to add" note, or a one-line
+/// `WAIT: <event>`. Prose is never classified, so "Waiting on CI while I fix routing" (real work)
+/// still wakes its author next round (#398 review).
 pub fn is_waiting_line(e: &Event) -> bool {
     if e.kind == "system" {
         return e.sender != CONSILIUM && e.text.ends_with("had nothing to add.");
     }
-    if e.kind != "message" {
+    if e.kind != "message" || !e.requests.is_empty() {
         return false;
     }
     let text = e.text.trim();
     if crate::prompt::is_pass(text) {
         return true;
     }
-    if text.len() > 600
-        || text.contains("```")
-        || !e.requests.is_empty()
-        || text.lines().any(|l| ACTION_PREFIXES.iter().any(|p| l.trim_start().starts_with(p)))
-    {
-        return false;
-    }
-    let lower = text.to_ascii_lowercase().replace('’', "'");
-    if let Some(event) = lower.strip_prefix("wait:") {
-        // `WAIT: <event>` names one event on one line; anything after it is a report.
-        return !event.trim().is_empty() && !lower.contains('\n');
-    }
-    // Sentences end at ". ", "! ", "? ", ";" or a line break; "v0.3.67" stays one word.
-    let flat = lower.replace(['\n', ';'], ". ").replace(['!', '?'], ".");
-    let mut sentences = flat.split(". ").map(|s| s.trim().trim_end_matches('.').trim()).filter(|s| !s.is_empty()).peekable();
-    sentences.peek().is_some()
-        && sentences.all(|s| s == "waiting" || WAITING_OPENERS.iter().any(|o| s.starts_with(o)))
+    // `WAIT: <event>` names one event on one line; anything after it is a report.
+    text.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("wait:"))
+        && !text[5..].trim().is_empty()
+        && !text.contains('\n')
 }
 
 /// `id`'s newest local word since the human wrote was a waiting line, and nothing after it is
@@ -875,7 +850,7 @@ mod tests {
         b.tasks[0].owner = None; // unowned: both are candidates
         let base = vec![
             ev(1, 10, "human", "message", "go", vec![]),
-            ev(2, 20, "claude", "message", "Waiting on CI for b10275e; nothing changed.", vec![]),
+            ev(2, 20, "claude", "message", "WAIT: ci b10275e", vec![]),
             ev(3, 30, "gpt", "message", "PASS", vec![]),
         ];
         let w = wake(&base, &b, &members, true);
@@ -894,8 +869,8 @@ mod tests {
         // An @mention from a third AI wakes only the AI it names.
         let members3 = ids(&["claude", "gpt", "gemini"]);
         let mut named = base.clone();
-        named.push(ev(4, 40, "gemini", "message", "WAIT: ci abc", vec![]));
-        named.push(ev(5, 50, "gemini", "message", "Still waiting on @claude to merge #397.", vec![]));
+        named.push(ev(4, 40, "gemini", "message", "@claude please merge #397.", vec![]));
+        named.push(ev(5, 50, "gemini", "message", "WAIT: ci abc", vec![]));
         let w = wake(&named, &b, &members3, true);
         assert_eq!(w.woken, ids(&["claude"]));
         assert_eq!(w.skipped_waiting, 2);
@@ -924,24 +899,25 @@ mod tests {
     }
 
     #[test]
-    fn work_and_actions_are_never_waiting_lines() {
+    fn only_pass_wait_and_nothing_to_add_are_waiting_lines() {
         let line = |t: &str| is_waiting_line(&ev(1, 1, "claude", "message", t, vec![]));
         assert!(line("PASS"));
         assert!(line("WAIT: ci b10275e"));
-        assert!(line("Still waiting for main's CI to pass. Nothing has changed."));
-        assert!(!line("Merged #396 as ca5a003; waiting on the release next."));
-        assert!(!line("Waiting on CI.\nTASK: done #4"));
-        assert!(!line("Waiting on the box below:\n```bash\nls\n```"));
-        assert!(line("Waiting on v0.3.67 to publish."));
-        assert!(line("Waiting"));
-        // A waiting opener followed by real work is a progress report (#398 review).
-        assert!(!line("Waiting detection is fixed; tests passed. Next I'll review command routing."));
-        assert!(!line("Waiting on CI. I found a routing bug and will fix it next."));
-        assert!(!line("Waiting on CI; fixed the flaky test meanwhile."));
-        assert!(!line("WAIT: ci abc\nAlso pushed the fix."));
-        assert!(!line("WAIT:"));
-        assert!(!is_waiting_line(&ev(1, 1, "claude", "message", "Waiting for you", vec!["ok?".into()])));
         assert!(is_waiting_line(&ev(1, 1, "gpt", "system", "ChatGPT had nothing to add.", vec![])));
+        // Prose is never a waiting line, however it opens (#398 review).
+        for t in [
+            "Still waiting for main's CI to pass. Nothing has changed.",
+            "Waiting on CI while I fix command routing.",
+            "Still waiting on CI, but the fix is ready and I'll push it now.",
+            "Waiting detection is fixed; tests passed. Next I'll review command routing.",
+            "Waiting on CI. I found a routing bug and will fix it next.",
+            "Merged #396 as ca5a003; waiting on the release next.",
+            "WAIT: ci abc\nAlso pushed the fix.",
+            "WAIT:",
+        ] {
+            assert!(!line(t), "{t}");
+        }
+        assert!(!is_waiting_line(&ev(1, 1, "claude", "message", "WAIT: ci abc", vec!["ok?".into()])));
     }
 
     #[test]
