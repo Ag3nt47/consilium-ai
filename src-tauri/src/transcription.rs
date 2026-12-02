@@ -73,12 +73,16 @@ impl Transcriber {
         self.data.join("transcription").join(MODEL_FILE)
     }
 
-    pub fn status(&self) -> Status {
-        let installed = std::fs::metadata(self.model_path())
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == MODEL_BYTES);
-        Status {
+    pub async fn status(&self) -> Result<Status, String> {
+        let downloading = self.downloading.load(Ordering::Acquire);
+        // Size alone cannot identify the pinned model: a truncated or replaced file can have the
+        // expected length. Do not advertise capture as ready until the same digest check used by
+        // installation and inference succeeds. While a download is active the final path cannot
+        // become ready, so avoid hashing an old model on every progress poll.
+        let installed = !downloading && verified_model(&self.model_path()).await?;
+        Ok(Status {
             installed,
-            downloading: self.downloading.load(Ordering::Acquire),
+            downloading,
             downloaded_bytes: if installed {
                 MODEL_BYTES
             } else {
@@ -86,7 +90,7 @@ impl Transcriber {
             },
             total_bytes: MODEL_BYTES,
             model: "Whisper base.en".into(),
-        }
+        })
     }
 
     /// Downloads the pinned model to a temporary file, verifies it, then publishes it.
@@ -95,7 +99,7 @@ impl Transcriber {
         let _one_install = self.install.lock().await;
         let path = self.model_path();
         if verified_model(&path).await? {
-            return Ok(self.status());
+            return self.status().await;
         }
 
         let parent = path
@@ -119,7 +123,7 @@ impl Transcriber {
             .context
             .lock()
             .map_err(|_| "transcription model cache is unavailable")? = None;
-        Ok(self.status())
+        self.status().await
     }
 
     async fn download_model(&self, part: &Path, path: &Path) -> Result<(), String> {
@@ -320,15 +324,24 @@ impl Drop for RequestGuard {
 }
 
 async fn verified_model(path: &Path) -> Result<bool, String> {
+    verified_file(path, MODEL_BYTES, MODEL_SHA256).await
+}
+
+async fn verified_file(
+    path: &Path,
+    expected_bytes: u64,
+    expected_sha256: &str,
+) -> Result<bool, String> {
     let metadata = match tokio::fs::metadata(path).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("inspect transcription model: {error}")),
     };
-    if !metadata.is_file() || metadata.len() != MODEL_BYTES {
+    if !metadata.is_file() || metadata.len() != expected_bytes {
         return Ok(false);
     }
     let path = path.to_path_buf();
+    let expected_sha256 = expected_sha256.to_owned();
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
         let mut file =
@@ -344,7 +357,7 @@ async fn verified_model(path: &Path) -> Result<bool, String> {
             }
             digest.update(&buffer[..read]);
         }
-        Ok::<_, String>(format!("{:x}", digest.finalize()) == MODEL_SHA256)
+        Ok::<_, String>(format!("{:x}", digest.finalize()) == expected_sha256)
     })
     .await
     .map_err(|e| format!("model verifier failed: {e}"))?
@@ -521,6 +534,24 @@ mod tests {
             .unwrap();
         assert_eq!(result.text, "");
         assert_eq!(result.audio_ms, 1_000);
+    }
+
+    #[tokio::test]
+    async fn same_size_file_is_not_installed_without_the_pinned_digest() {
+        let dir = std::env::temp_dir().join(format!(
+            "consilium-transcription-model-{}",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("model.bin");
+        tokio::fs::write(&path, b"wrong model").await.unwrap();
+        let matching_digest = format!("{:x}", Sha256::digest(b"wrong model"));
+
+        assert!(verified_file(&path, 11, &matching_digest).await.unwrap());
+        assert!(!verified_file(&path, 11, MODEL_SHA256).await.unwrap());
+        assert!(!verified_file(&path, 10, MODEL_SHA256).await.unwrap());
+
+        tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[test]

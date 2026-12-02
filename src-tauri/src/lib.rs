@@ -100,8 +100,8 @@ struct AppState {
 
 /// Whether the pinned local Whisper model is ready (and model-download progress, if any).
 #[tauri::command]
-fn transcription_status(state: State<'_, AppState>) -> transcription::Status {
-    state.transcription.status()
+async fn transcription_status(state: State<'_, AppState>) -> Result<transcription::Status, String> {
+    state.transcription.status().await
 }
 
 /// Explicit one-time install. Recording and transcription themselves never use the network.
