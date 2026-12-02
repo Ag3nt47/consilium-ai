@@ -27,7 +27,9 @@ concurrency:
 
 jobs:
   prepare:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     permissions:
       contents: write # to create the release
@@ -45,16 +47,18 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACCEPT_MANUAL_CI: ${{ inputs.draft_only }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF" != "refs/heads/main" ]; then
             echo "::error::Build installers from main after the changes merge."
             exit 1
           fi
-          # GitHub's filtered runs endpoint can omit a completed run. Filter the recent CI runs
-          # here and require the latest push run for this exact main commit to have passed.
+          # GitHub's filtered runs endpoint can omit a completed run. Match the exact main
+          # commit here. A draft build can also use a manually dispatched CI run.
           ci="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?per_page=100" \
-            --jq "[.workflow_runs[] | select(.head_sha == \"$GITHUB_SHA\" and .head_branch == \"main\" and .event == \"push\")] \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$GITHUB_SHA\" and .head_branch == \"main\" \
+              and (.event == \"push\" or (\"$ACCEPT_MANUAL_CI\" == \"true\" and .event == \"workflow_dispatch\")))] \
               | max_by(.run_number) | .status == \"completed\" and .conclusion == \"success\"")"
           if [ "$ci" != "true" ]; then
             echo "::error::The latest CI run for $GITHUB_SHA must pass before an installer build."
