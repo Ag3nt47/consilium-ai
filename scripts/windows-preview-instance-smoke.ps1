@@ -188,7 +188,9 @@ function Write-AudioBinaryReceipt {
 }
 
 function Get-AudioProcessTree([int]$RootProcessId) {
+    $observedFrom = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $all = @(Get-CimInstance -ClassName Win32_Process)
+    $observedTo = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $ids = [System.Collections.Generic.HashSet[uint32]]::new()
     $null = $ids.Add([uint32]$RootProcessId)
     do {
@@ -201,6 +203,8 @@ function Get-AudioProcessTree([int]$RootProcessId) {
     } while ($added)
     return @($all | Where-Object { $ids.Contains([uint32]$_.ProcessId) } | ForEach-Object {
         [ordered]@{
+            observed_from_unix_ms = $observedFrom
+            observed_to_unix_ms = $observedTo
             pid = [uint32]$_.ProcessId
             parent_pid = [uint32]$_.ParentProcessId
             name = $_.Name
@@ -209,14 +213,28 @@ function Get-AudioProcessTree([int]$RootProcessId) {
     })
 }
 
+function Test-AudioProcessMembership(
+    [object[]]$ProcessHistory,
+    [uint32]$ProcessId,
+    [long]$ObservedAtUnixMs,
+    [int]$ToleranceMs = 750
+) {
+    foreach ($membership in $ProcessHistory) {
+        if ([uint32]$membership.pid -eq $ProcessId -and
+            $ObservedAtUnixMs -ge ([long]$membership.observed_from_unix_ms - $ToleranceMs) -and
+            $ObservedAtUnixMs -le ([long]$membership.observed_to_unix_ms + $ToleranceMs)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Get-AudioRouteSessions(
     [object[]]$Samples,
-    [object[]]$ProcessTree,
+    [object[]]$ProcessHistory,
     [string]$ResultsFile
 ) {
     if (-not (Test-Path -LiteralPath $ResultsFile -PathType Leaf)) { return @() }
-    $treeIds = [System.Collections.Generic.HashSet[uint32]]::new()
-    foreach ($process in $ProcessTree) { $null = $treeIds.Add([uint32]$process.pid) }
     $evidence = Get-Content -LiteralPath $ResultsFile -Raw | ConvertFrom-Json
     $routes = [System.Collections.Generic.List[object]]::new()
     foreach ($name in @(
@@ -232,9 +250,9 @@ function Get-AudioRouteSessions(
         $ended = [long]$check.result.playbackEndedAtUnixMs
         if ($started -le 0 -or $ended -lt $started) { continue }
         $routeSamples = @($Samples | Where-Object {
-            $treeIds.Contains([uint32]$_.ProcessId) -and
             $_.State -eq 1 -and $_.Peak -gt 0.002 -and
-            $_.ObservedAtUnixMs -ge $started -and $_.ObservedAtUnixMs -le $ended
+            $_.ObservedAtUnixMs -ge $started -and $_.ObservedAtUnixMs -le $ended -and
+            (Test-AudioProcessMembership $ProcessHistory ([uint32]$_.ProcessId) ([long]$_.ObservedAtUnixMs))
         })
         $processIds = @($routeSamples | ForEach-Object { [uint32]$_.ProcessId } | Sort-Object -Unique)
         $routes.Add([ordered]@{
@@ -254,14 +272,29 @@ function Get-AudioRouteSessions(
 function Complete-AudioBinaryReceipt(
     [System.Diagnostics.Process]$Process,
     [bool]$ClosedNormally,
-    [object[]]$ProcessTree,
+    [object[]]$ProcessHistory,
     [object[]]$AudioSessionSamples,
-    [object[]]$AudioSessionRoutes
+    [object[]]$AudioSessionRoutes,
+    [string]$MonitoredEndpointId
 ) {
     if (-not $ReceiptDirectory) { return }
     $Process.Refresh()
     $hasExited = $Process.HasExited
     $exitCode = if ($hasExited) { $Process.ExitCode } else { $null }
+    $processTree = @($ProcessHistory | Group-Object -Property pid | ForEach-Object {
+        $observations = @($_.Group | Sort-Object -Property observed_from_unix_ms)
+        $first = $observations[0]
+        $last = $observations[-1]
+        [ordered]@{
+            pid = [uint32]$first.pid
+            parent_pid = [uint32]$first.parent_pid
+            name = $first.name
+            command_line = $first.command_line
+            first_observed_unix_ms = [long]$first.observed_from_unix_ms
+            last_observed_unix_ms = [long]$last.observed_to_unix_ms
+            observations = $observations.Count
+        }
+    })
     $receiptFile = Join-Path $ReceiptDirectory 'receipt.json'
     $receipt = Get-Content -LiteralPath $receiptFile -Raw | ConvertFrom-Json
     $receipt | Add-Member -NotePropertyName process -NotePropertyValue ([ordered]@{
@@ -269,9 +302,17 @@ function Complete-AudioBinaryReceipt(
         has_exited = $hasExited
         exit_code = $exitCode
         closed_normally = $ClosedNormally -and $hasExited -and $exitCode -eq 0
-        tree = @($ProcessTree)
-        webview_process_ids = @($ProcessTree | Where-Object { $_.name -eq 'msedgewebview2.exe' } |
-            ForEach-Object { $_.pid })
+        monitored_render_endpoint_id = $MonitoredEndpointId
+        tree = $processTree
+        process_membership = @($ProcessHistory | ForEach-Object {
+            [ordered]@{
+                observed_from_unix_ms = [long]$_.observed_from_unix_ms
+                observed_to_unix_ms = [long]$_.observed_to_unix_ms
+                process_id = [uint32]$_.pid
+            }
+        })
+        webview_process_ids = @($ProcessHistory | Where-Object { $_.name -eq 'msedgewebview2.exe' } |
+            ForEach-Object { $_.pid } | Sort-Object -Unique)
         active_audio_session_process_ids = @($AudioSessionRoutes |
             ForEach-Object { $_.active_session_process_ids } | Sort-Object -Unique)
         audio_session_routes = @($AudioSessionRoutes)
@@ -396,6 +437,14 @@ function Close-App([System.Diagnostics.Process]$Process) {
     $mainWindows.Remove($Process.Id) | Out-Null
 }
 
+function ConvertTo-NativeCommandArgument([string]$Argument) {
+    if ($null -eq $Argument -or $Argument.Length -eq 0) { return '""' }
+    if ($Argument -notmatch '[\s"]') { return $Argument }
+    $escaped = $Argument -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
 function Test-NativeAudio {
     Write-Output "Runner CPU supports AVX2=$([System.Runtime.Intrinsics.X86.Avx2]::IsSupported), AVX512F=$([System.Runtime.Intrinsics.X86.Avx512F]::IsSupported)."
     Write-AudioBinaryReceipt
@@ -446,25 +495,60 @@ function Test-NativeAudio {
             Join-Path $env:RUNNER_TEMP 'consilium-native-audio-results.json'
         }
         $audioSessionSamples = @()
+        $audioProcessHistory = [System.Collections.Generic.List[object]]::new()
+        $audioExitCode = 1
+        $nodeProcess = $null
+        $nodeStdout = Join-Path $env:RUNNER_TEMP 'consilium-native-audio-node.stdout.log'
+        $nodeStderr = Join-Path $env:RUNNER_TEMP 'consilium-native-audio-node.stderr.log'
+        $nodeArguments = @(
+            (ConvertTo-NativeCommandArgument (Join-Path $PSScriptRoot 'windows-preview-audio-smoke.mjs'))
+            [string]$port
+            (ConvertTo-NativeCommandArgument $fixture)
+            (ConvertTo-NativeCommandArgument $audioResults)
+        ) -join ' '
         [ConsiliumAudioSessionTracker]::Start()
         try {
-            node ./scripts/windows-preview-audio-smoke.mjs $port $fixture $audioResults
-            $audioExitCode = $LASTEXITCODE
+            $nodeCommand = (Get-Command node -ErrorAction Stop).Source
+            $nodeProcess = Start-Process -FilePath $nodeCommand -ArgumentList $nodeArguments -NoNewWindow -PassThru `
+                -RedirectStandardOutput $nodeStdout -RedirectStandardError $nodeStderr
+            do {
+                foreach ($membership in @(Get-AudioProcessTree $audioApp.Id)) {
+                    $audioProcessHistory.Add($membership)
+                }
+            } while (-not $nodeProcess.WaitForExit(250))
+            $nodeProcess.WaitForExit()
+            $audioExitCode = $nodeProcess.ExitCode
         } finally {
+            try {
+                foreach ($membership in @(Get-AudioProcessTree $audioApp.Id)) {
+                    $audioProcessHistory.Add($membership)
+                }
+            } catch {
+                Write-Output "Final audio process-tree snapshot failed: $($_.Exception.Message)"
+            }
+            if ($nodeProcess -and -not $nodeProcess.HasExited) {
+                $nodeProcess.Kill()
+                $nodeProcess.WaitForExit()
+            }
             $audioSessionSamples = @([ConsiliumAudioSessionTracker]::Stop())
         }
-        $audioProcessTree = @(Get-AudioProcessTree $audioApp.Id)
-        $treeIds = [System.Collections.Generic.HashSet[uint32]]::new()
-        foreach ($process in $audioProcessTree) { $null = $treeIds.Add([uint32]$process.pid) }
+        if (Test-Path -LiteralPath $nodeStdout -PathType Leaf) {
+            Get-Content -LiteralPath $nodeStdout | Write-Output
+        }
+        if (Test-Path -LiteralPath $nodeStderr -PathType Leaf) {
+            Get-Content -LiteralPath $nodeStderr | ForEach-Object { Write-Output "Audio harness stderr: $_" }
+        }
         $processAudioSessionSamples = @($audioSessionSamples | Where-Object {
-            $treeIds.Contains([uint32]$_.ProcessId)
+            Test-AudioProcessMembership $audioProcessHistory ([uint32]$_.ProcessId) ([long]$_.ObservedAtUnixMs)
         })
-        $audioSessionRoutes = @(Get-AudioRouteSessions $processAudioSessionSamples $audioProcessTree $audioResults)
-        $webviewProcessIds = @($audioProcessTree | Where-Object { $_.name -eq 'msedgewebview2.exe' } |
-            ForEach-Object { $_.pid })
+        $audioSessionRoutes = @(Get-AudioRouteSessions $processAudioSessionSamples $audioProcessHistory $audioResults)
+        $webviewProcessIds = @($audioProcessHistory | Where-Object { $_.name -eq 'msedgewebview2.exe' } |
+            ForEach-Object { $_.pid } | Sort-Object -Unique)
         $activeAudioSessionProcessIds = @($audioSessionRoutes |
             ForEach-Object { $_.active_session_process_ids } | Sort-Object -Unique)
+        $monitoredEndpointId = [ConsiliumAudioSessionTracker]::MonitoredEndpointId
         Write-Output "Audio capture target PID $($audioApp.Id); WebView2 process-tree PIDs $($webviewProcessIds -join ', ')."
+        Write-Output "Monitored default multimedia render endpoint '$monitoredEndpointId' across $($audioProcessHistory.Count) timestamped process-membership observations."
         Write-Output "Measured active Windows audio-session PID(s) $($activeAudioSessionProcessIds -join ', ') in the Consilium process tree."
         foreach ($route in $audioSessionRoutes) {
             Write-Output "Audio route '$($route.name)' used active session PID(s) $($route.active_session_process_ids -join ', ') across $($route.active_session_samples) peak samples."
@@ -473,8 +557,10 @@ function Test-NativeAudio {
             @($_.active_session_process_ids).Count -eq 0
         }).Count -gt 0 -or $audioSessionRoutes.Count -ne 3
         $trackerFailure = [ConsiliumAudioSessionTracker]::Failure
-        if ($audioExitCode -ne 0 -or $trackerFailure -or $missingRouteSession) {
+        $missingEndpoint = [string]::IsNullOrWhiteSpace($monitoredEndpointId)
+        if ($audioExitCode -ne 0 -or $trackerFailure -or $missingEndpoint -or $missingRouteSession) {
             if ($trackerFailure) { Write-Output "Windows audio-session tracking failed: $trackerFailure" }
+            if ($missingEndpoint) { Write-Output 'Windows audio-session tracking did not identify its render endpoint.' }
             if ($missingRouteSession) {
                 Write-Output 'One or more playback routes had no measured active Windows audio session in the Consilium process tree.'
             }
@@ -497,12 +583,12 @@ function Test-NativeAudio {
             Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue |
                 Where-Object { $_.Message -match '\b(consilium|msedgewebview2)\.exe\b' } |
                 Select-Object -First 3 -ExpandProperty Message | Write-Output
-            Complete-AudioBinaryReceipt $audioApp $false $audioProcessTree $processAudioSessionSamples $audioSessionRoutes
+            Complete-AudioBinaryReceipt $audioApp $false $audioProcessHistory $processAudioSessionSamples $audioSessionRoutes $monitoredEndpointId
             throw 'The installed Windows audio checks failed.'
         }
         Close-App $audioApp
         $audioApp.Refresh()
-        Complete-AudioBinaryReceipt $audioApp $true $audioProcessTree $processAudioSessionSamples $audioSessionRoutes
+        Complete-AudioBinaryReceipt $audioApp $true $audioProcessHistory $processAudioSessionSamples $audioSessionRoutes $monitoredEndpointId
         Write-Output "The installed audio-test app closed normally with exit code $($audioApp.ExitCode)."
     } finally {
         foreach ($path in $configured) {

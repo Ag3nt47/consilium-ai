@@ -23,10 +23,16 @@ public static class ConsiliumAudioSessionTracker
     private static Thread worker;
     private static volatile bool running;
     private static string failure;
+    private static string monitoredEndpointId;
 
     public static string Failure
     {
         get { lock (Gate) return failure; }
+    }
+
+    public static string MonitoredEndpointId
+    {
+        get { lock (Gate) return monitoredEndpointId; }
     }
 
     public static void Start()
@@ -36,6 +42,7 @@ public static class ConsiliumAudioSessionTracker
             if (worker != null) throw new InvalidOperationException("The Windows audio-session tracker is already running.");
             Samples.Clear();
             failure = null;
+            monitoredEndpointId = null;
             running = true;
             worker = new Thread(Run) { IsBackground = true, Name = "Consilium audio-session tracker" };
             worker.SetApartmentState(ApartmentState.MTA);
@@ -72,6 +79,17 @@ public static class ConsiliumAudioSessionTracker
             deviceEnumeratorObject = new ConsiliumMMDeviceEnumeratorComObject();
             var deviceEnumerator = (IConsiliumMMDeviceEnumerator)deviceEnumeratorObject;
             Marshal.ThrowExceptionForHR(deviceEnumerator.GetDefaultAudioEndpoint(ERender, EMultimedia, out endpoint));
+            IntPtr endpointIdPointer = IntPtr.Zero;
+            try
+            {
+                Marshal.ThrowExceptionForHR(endpoint.GetId(out endpointIdPointer));
+                var endpointId = Marshal.PtrToStringUni(endpointIdPointer);
+                lock (Gate) monitoredEndpointId = endpointId;
+            }
+            finally
+            {
+                if (endpointIdPointer != IntPtr.Zero) Marshal.FreeCoTaskMem(endpointIdPointer);
+            }
 
             var managerId = typeof(IConsiliumAudioSessionManager2).GUID;
             Marshal.ThrowExceptionForHR(endpoint.Activate(ref managerId, ClsCtxAll, IntPtr.Zero, out managerObject));

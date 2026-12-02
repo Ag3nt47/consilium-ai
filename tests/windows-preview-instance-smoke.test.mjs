@@ -84,3 +84,20 @@ test("Windows audio acceptance identifies the active rendering-session PIDs", ()
   assert.match(audio, /playbackStartedAtUnixMs/);
   assert.match(audio, /playbackEndedAtUnixMs/);
 });
+
+test("Windows audio acceptance correlates sessions with live process membership", () => {
+  assert.match(script, /observed_from_unix_ms/);
+  assert.match(script, /observed_to_unix_ms/);
+  assert.match(script, /Test-AudioProcessMembership/);
+  assert.match(script, /WaitForExit\(250\)/);
+  assert.match(script, /process_membership/);
+  assert.match(script, /timestamped process-membership observations/);
+});
+
+test("Windows audio acceptance records the monitored render endpoint", () => {
+  assert.match(sessions, /public static string MonitoredEndpointId/);
+  assert.match(sessions, /endpoint\.GetId\(out endpointIdPointer\)/);
+  assert.match(script, /monitored_render_endpoint_id/);
+  assert.match(script, /Monitored default multimedia render endpoint/);
+  assert.match(script, /Windows audio-session tracking did not identify its render endpoint/);
+});
