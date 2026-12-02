@@ -9,6 +9,7 @@ import {
   getTranscriptionStatus,
   transcribePcm,
 } from "./transcription";
+import { pickVoice } from "./voice-pick.mjs";
 
 /** Whether voice chat is on in a conversation: the latest "Voice chat is on/off" note from Consilium decides. */
 export function voiceOn(events: ChatEvent[]): boolean {
@@ -41,12 +42,6 @@ export const canSpeak = synth !== null;
 
 // Each AI keeps the same voice; pitch differs too in case the system has only one voice.
 const PITCH: Record<string, number> = { gpt: 1.0, claude: 0.9, gemini: 1.12 };
-// Preferred system voices per AI, best first, so each sounds distinct without any setup.
-const PREFERRED: Record<string, string[]> = {
-  claude: ["Daniel", "Arthur", "Oliver", "Rishi", "Fred"],
-  gpt: ["Samantha", "Ava", "Allison", "Susan", "Victoria"],
-  gemini: ["Reed", "Evan", "Nathan", "Aaron", "Tom", "Alex"],
-};
 const VOICES_KEY = "consilium.voices";
 
 /** The human's chosen voice per AI (voice name), or none for automatic. */
@@ -75,32 +70,28 @@ export function availableVoices(): SpeechSynthesisVoice[] {
   return (synth?.getVoices() ?? []).filter((v) => v.lang.startsWith(lang));
 }
 
-export function voiceFor(agent: string): SpeechSynthesisVoice | null {
-  const voices = availableVoices();
-  if (!voices.length) return null;
-  const chosen = loadVoiceChoices()[agent];
-  const byName = (n: string) => voices.find((v) => v.name === n || v.name.startsWith(n + " "));
-  if (chosen) {
-    const v = byName(chosen);
-    if (v) return v;
-  }
-  for (const n of PREFERRED[agent] ?? []) {
-    const v = byName(n);
-    if (v) return v;
-  }
-  const local = voices.filter((v) => v.localService);
-  const pool = local.length ? local : voices;
-  let h = 0;
-  for (const c of agent) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return pool[h % pool.length];
+/** Until this time (ms), online voices are skipped because one just failed to speak. */
+let onlineVoicesFailedUntil = 0;
+
+/** True while online voices shouldn't be used: offline, or one failed in the last minute. */
+function localVoicesOnly(): boolean {
+  return navigator.onLine === false || Date.now() < onlineVoicesFailedUntil;
+}
+
+export function voiceFor(agent: string, localOnly = localVoicesOnly()): SpeechSynthesisVoice | null {
+  // Prefers Windows "Natural" and macOS Premium/Enhanced voices; see voice-pick.mjs. Windows
+  // Natural voices run on Microsoft's servers, so offline the best local voice stands in.
+  return pickVoice(agent, availableVoices(), loadVoiceChoices()[agent], localOnly);
 }
 
 /** Reads a short sample in an AI's voice, for the Settings picker. */
 export function previewVoice(agent: string, name: string) {
   if (!synth) return;
   synth.cancel();
+  const localOnly = localVoicesOnly();
+  const v = voiceFor(agent, localOnly);
+  if (localOnly && !v) return;
   const u = new SpeechSynthesisUtterance(`Hello, this is ${name}.`);
-  const v = voiceFor(agent);
   if (v) u.voice = v;
   u.pitch = PITCH[agent] ?? 1;
   synth.speak(u);
@@ -127,7 +118,7 @@ export interface VoicePlaybackState {
  * synthesiser has gone quiet, and a generation counter ignores late or duplicate end events.
  */
 export class Speaker {
-  private queue: { agent: string; name: string; text: string }[] = [];
+  private queue: { agent: string; name: string; text: string; localOnly?: boolean; rate?: number }[] = [];
   private current: VoicePlaybackItem | null = null;
   private utterance: SpeechSynthesisUtterance | null = null;
   private gen = 0;
@@ -155,25 +146,10 @@ export class Speaker {
     if (!synth || this.current || this.queue.length > 0) return;
     const phrases = ["Thinking…", "One moment…", "On it…", "Checking that…"];
     const phrase = phrases[Math.floor(Math.random() * phrases.length)];
-    const u = new SpeechSynthesisUtterance(phrase);
-    const v = voiceFor(agent);
-    if (v) u.voice = v;
-    u.rate = 1.15;
-    u.pitch = PITCH[agent] ?? 1;
-    this.current = { agent, name };
-    this.report();
-    u.onend = u.onerror = () => {
-      if (this.current?.name === name && this.queue.length === 0) {
-        this.current = null;
-        this.report();
-      }
-    };
-    try {
-      synth.speak(u);
-    } catch {
-      this.current = null;
-      this.report();
-    }
+    // Acknowledgements use the same generation, retry, watchdog and queue path as replies. If the
+    // answer arrives before this phrase ends, completing the phrase advances to that answer once.
+    this.queue.push({ agent, name, text: phrase, rate: 1.15 });
+    this.next();
   }
 
   private clearWatchdog() {
@@ -194,14 +170,37 @@ export class Speaker {
     this.current = { agent: item.agent, name: item.name };
     this.paused = false;
     this.report();
+    const localOnly = item.localOnly === true || localVoicesOnly();
+    const v = voiceFor(item.agent, localOnly);
+    if (localOnly && !v) {
+      // No local voice is available. An unspecified default could use the network.
+      this.next();
+      return;
+    }
     const u = new SpeechSynthesisUtterance(item.text);
-    const v = voiceFor(item.agent);
     if (v) u.voice = v;
+    u.rate = item.rate ?? 1;
     u.pitch = PITCH[item.agent] ?? 1;
     const done = () => {
       if (gen === this.gen && this.utterance === u) this.next();
     };
-    u.onend = u.onerror = done;
+    let sounded = false;
+    u.onstart = () => {
+      sounded = true;
+    };
+    u.onend = done;
+    u.onerror = (ev: SpeechSynthesisErrorEvent) => {
+      // An online voice that fails before making a sound (no connection, service down) is retried
+      // once with the best local voice, and online voices are skipped for a minute.
+      const retry = !item.localOnly && !sounded && v && !v.localService && ev.error !== "canceled" && ev.error !== "interrupted";
+      if (retry && gen === this.gen && this.utterance === u) {
+        onlineVoicesFailedUntil = Date.now() + 60_000;
+        this.queue.unshift({ ...item, localOnly: true });
+        this.next();
+        return;
+      }
+      done();
+    };
     this.utterance = u;
     synth.speak(u);
     // Advance if the synthesiser has been silent for two checks in a row without telling us.

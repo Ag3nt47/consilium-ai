@@ -35,7 +35,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: node --test scripts/symbol-map.test.mjs scripts/local-preflight.test.mjs scripts/peer-sync-doctor.test.mjs scripts/usage-ready-effect.test.mjs tests/agent-progress-ui.test.mjs
+      - run: node --test scripts/symbol-map.test.mjs scripts/local-preflight.test.mjs scripts/peer-sync-doctor.test.mjs scripts/usage-ready-effect.test.mjs tests/agent-progress-ui.test.mjs tests/voice-pick.test.mjs tests/voice-playback.test.mjs
       - run: npm audit --omit=dev --audit-level=high
 
   core:
