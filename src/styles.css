@@ -1243,6 +1243,37 @@ pre {
 
 .thinking .pulse { margin-top: 5px; }
 
+/* Current task progress sits directly to the right of Explainability. */
+.thinking-slot.has-workers {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: auto;
+  gap: 10px;
+  block-size: auto;
+  min-block-size: 104px;
+  max-block-size: none;
+}
+.thinking-slot.has-workers > .thinking {
+  width: auto;
+  max-width: none;
+  min-height: 0;
+}
+.thinking-title { color: var(--text); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; margin-bottom: 4px; }
+.agent-progress { min-width: 0; min-height: 0; max-block-size: 197px; display: flex; flex-direction: column; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 8px 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
+.agent-progress-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.agent-progress-list:focus-visible,
+.thinking-text:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.agent-progress-item { display: grid; grid-template-columns: minmax(56px, auto) minmax(0, 1fr) auto; align-items: baseline; gap: 10px; font-size: 12px; line-height: 17px; }
+.agent-progress-item + .agent-progress-item { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--border); }
+.agent-progress-name { min-width: 0; overflow-wrap: anywhere; font-size: 11px; }
+.agent-progress-task { min-width: 0; overflow-wrap: anywhere; }
+.agent-progress-value { color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 760px) {
+  .thinking-slot.has-workers { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; max-block-size: none; }
+  .thinking-slot.has-workers > .thinking { max-block-size: none; }
+  .agent-progress { max-block-size: 174px; }
+}
+
 .pulse {
   width: 8px;
   height: 8px;
@@ -4272,9 +4303,9 @@ button.attachment {
 
 /* The explainability boxes (the activity line, task pills and the audit drawer) use the same
    dark frosted glass as the chat messages, in every Glass mode, with brighter text. */
-[data-theme="glass"] :is(.thinking, .task-pill, .task-claim-italic),
-[data-theme="glass"] .main.has-wallpaper :is(.thinking, .task-pill, .task-claim-italic),
-[data-theme="glass"] .app[data-backdrop]:not([data-backdrop="stealth"]) :is(.thinking, .task-pill, .task-claim-italic) {
+[data-theme="glass"] :is(.thinking, .agent-progress, .task-pill, .task-claim-italic),
+[data-theme="glass"] .main.has-wallpaper :is(.thinking, .agent-progress, .task-pill, .task-claim-italic),
+[data-theme="glass"] .app[data-backdrop]:not([data-backdrop="stealth"]) :is(.thinking, .agent-progress, .task-pill, .task-claim-italic) {
   background: rgba(16, 20, 34, 0.65);
   color: #d5d9e3;
   backdrop-filter: blur(14px) saturate(1.2);

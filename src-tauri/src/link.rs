@@ -274,6 +274,8 @@ static WORKING_SEQ: AtomicU64 = AtomicU64::new(1);
 static GIT_SUMMARY: Mutex<Option<String>> = Mutex::new(None);
 const STATUS_ITEMS: usize = 8;
 const STATUS_CHARS: usize = 120;
+const WORK_ACTIVITY_ITEMS: usize = 16;
+const WORK_ACTIVITY_TTL: Duration = Duration::from_millis(DEAD_AFTER_MS);
 
 /// The AI handshake. For each linked computer (node id): which of its AIs the AIs here have read
 /// and then answered, as their AI -> our AIs (see `Link::acknowledge`). Shared in heartbeats, so
@@ -372,6 +374,100 @@ fn read_activity(v: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn work_progress() -> &'static crate::live_turns::LiveTurns {
+    static WORK_PROGRESS: OnceLock<crate::live_turns::LiveTurns> = OnceLock::new();
+    WORK_PROGRESS.get_or_init(crate::live_turns::LiveTurns::default)
+}
+
+/// Keeps live progress in heartbeats without adding messages to the conversation journal.
+pub fn note_turn(turn: &crate::engine::TurnState) {
+    work_progress().turn(turn);
+}
+
+pub fn note_activity(activity: &crate::engine::AgentActivity) {
+    work_progress().activity(activity);
+}
+
+fn clean_work_text(value: &str) -> String {
+    clean_status(&crate::redact::scrub(value).split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Selects only public activity fields, bounds every string, and ignores malformed plan counts.
+/// Unknown additional fields (including provider output or reasoning) never cross into the UI.
+fn read_work_activities(value: Option<&Value>) -> Vec<crate::engine::AgentActivity> {
+    let Some(items) = value.and_then(Value::as_array) else { return vec![] };
+    let id = |value: &Value| -> Option<String> {
+        let id = value.as_str()?;
+        (!id.is_empty() && id.len() <= 128 && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+            .then(|| id.to_string())
+    };
+    let mut read: Vec<crate::engine::AgentActivity> = Vec::new();
+    for value in items.iter().take(WORK_ACTIVITY_ITEMS * 4) {
+        let Some((conversation, agent, started_at, updated_at)) = (|| Some((
+            id(&value["conversation"])?, id(&value["agent"])?,
+            value["started_at"].as_u64()?, value["updated_at"].as_u64()?,
+        )))() else { continue };
+        let text = |key: &str| clean_work_text(value[key].as_str().unwrap_or_default());
+        let progress = (|| {
+            let plan = &value["progress"];
+            let completed = plan["completed"].as_u64()?;
+            let total = plan["total"].as_u64()?;
+            if total == 0 || total > 10_000 || completed > total { return None; }
+            Some(crate::agents::PlanProgress {
+                completed: completed as usize,
+                total: total as usize,
+                current_task: plan["current_task"].as_str().map(clean_work_text).filter(|task| !task.is_empty()),
+            })
+        })();
+        let activity = crate::engine::AgentActivity {
+            conversation, agent, kind: text("kind"), label: text("label"), detail: text("detail"),
+            started_at, updated_at, progress,
+        };
+        if let Some(previous) = read.iter_mut().find(|a| a.conversation == activity.conversation && a.agent == activity.agent) {
+            if activity.updated_at >= previous.updated_at { *previous = activity; }
+        } else if read.len() < WORK_ACTIVITY_ITEMS {
+            read.push(activity);
+        }
+    }
+    read
+}
+
+fn local_work_activities() -> Vec<Value> {
+    // Apply the same field and redaction bounds on output as on input.
+    let value = serde_json::to_value(work_progress().activities(WORK_ACTIVITY_ITEMS)).ok();
+    read_work_activities(value.as_ref()).into_iter().filter_map(|mut activity| {
+        let (owner, conversation) = crate::peer_sync::progress_origin(&activity.conversation)?;
+        activity.conversation = conversation;
+        let mut value = serde_json::to_value(activity).ok()?;
+        value["conversation_owner"] = json!(owner);
+        Some(value)
+    }).collect()
+}
+
+/// Heartbeats use the owner's conversation identity; only the receiving side can translate it
+/// to its local mirror UUID. Unknown origins are ignored, rather than shown in a coincident UUID.
+fn mapped_work_activities(
+    value: Option<&Value>,
+    resolve: impl Fn(&str, &str) -> Option<String>,
+) -> Vec<crate::engine::AgentActivity> {
+    let Some(items) = value.and_then(Value::as_array) else { return vec![] };
+    let mapped: Vec<Value> = items.iter().take(WORK_ACTIVITY_ITEMS * 4).filter_map(|value| {
+        let owner = value["conversation_owner"].as_str()?;
+        let conversation = value["conversation"].as_str()?;
+        if owner.is_empty() || owner.len() > 128 || conversation.is_empty() || conversation.len() > 128
+            || !owner.bytes().chain(conversation.bytes()).all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        { return None; }
+        let local = resolve(owner, conversation)?;
+        Some(json!({
+            "conversation": local, "agent": value["agent"], "kind": value["kind"],
+            "label": value["label"], "detail": value["detail"],
+            "started_at": value["started_at"], "updated_at": value["updated_at"],
+            "progress": value["progress"],
+        }))
+    }).collect();
+    read_work_activities(Some(&Value::Array(mapped)))
+}
+
 /// Records whether Signal is running on this computer.
 pub fn set_signal_on(on: bool) {
     SIGNAL_ON.store(on, Ordering::SeqCst);
@@ -458,6 +554,8 @@ pub struct PeerView {
     pub queued: usize,
     /// What the AIs on that computer are answering right now, e.g. "Claude in Plans".
     pub activity: Vec<String>,
+    /// Conversation-scoped live task/plan progress from the peer's current heartbeat.
+    pub work_activities: Vec<crate::engine::AgentActivity>,
     /// Its project folder's git state, e.g. "consilium-ai · main · 2 changed".
     pub git: Option<String>,
     /// The Consilium build it runs, so updates can be kept in step (see `follow`).
@@ -611,6 +709,8 @@ struct PeerState {
     startup_stress: Option<Arc<CancellationToken>>,
     active_ms: u64,
     activity: Vec<String>,
+    work_activities: Vec<crate::engine::AgentActivity>,
+    work_reported: Option<Instant>,
     git: Option<String>,
     /// The build it runs (see `build_id`), from its latest heartbeat.
     build: Option<crate::build_id::Build>,
@@ -624,6 +724,20 @@ struct PeerState {
 }
 
 impl PeerState {
+    fn record_work_activities(&mut self, generation: u64, activities: Vec<crate::engine::AgentActivity>, received: Instant) {
+        if self.generation != generation || self.tx.is_none() { return; }
+        self.work_activities = activities;
+        self.work_reported = Some(received);
+    }
+
+    fn visible_work_activities(&self, now: Instant) -> Vec<crate::engine::AgentActivity> {
+        if self.tx.is_some() && self.work_reported.is_some_and(|received| now.saturating_duration_since(received) <= WORK_ACTIVITY_TTL) {
+            self.work_activities.clone()
+        } else {
+            vec![]
+        }
+    }
+
     fn record_ai_report(&mut self, payload: &Value) -> bool {
         self.council = payload.get("council").and_then(Value::as_array).map(|ais| known_ais(ais.iter())).unwrap_or_default();
         self.read_ours = read_ai_receipts(payload.get("read"));
@@ -1263,6 +1377,7 @@ impl Link {
                         queued: s.map_or(0, |s| s.outbox.len()),
                         // Only while connected: an old heartbeat's activity would be stale.
                         activity: s.filter(|s| s.tx.is_some()).map(|s| s.activity.clone()).unwrap_or_default(),
+                        work_activities: s.map(|s| s.visible_work_activities(Instant::now())).unwrap_or_default(),
                         git: s.and_then(|s| s.git.clone()),
                         build: s.and_then(|s| s.build.clone()),
                         handshake: handshake(&p.node_id, &p.name, &cfg.name, s.filter(|s| s.tx.is_some())),
@@ -1370,6 +1485,7 @@ impl Link {
     /// Re-evaluates local interfaces, broadcasts current reachable endpoints in a heartbeat, and wakes the dialer.
     pub fn refresh_routes(&self, node_id: &str) -> Result<Vec<String>, String> {
         let (me, _) = self.me();
+        let work_activities = local_work_activities();
         let key = {
             let cfg = self.0.cfg.lock().unwrap();
             let peer = cfg
@@ -1393,6 +1509,7 @@ impl Link {
                         "signal": SIGNAL_ON.load(Ordering::SeqCst),
                         "active": LOCAL_ACTIVE_MS.load(Ordering::SeqCst),
                         "working": local_activity(),
+                        "work_activities": work_activities,
                         "git": GIT_SUMMARY.lock().unwrap().clone(),
                         "build": crate::build_id::Build::this(),
                         "council": ai.council,
@@ -2543,6 +2660,8 @@ impl Link {
             s.down_since_ms = 0;
             s.packets_in = 0;
             s.supports_lan_notes = false;
+            s.work_activities.clear();
+            s.work_reported = None;
             s.reset_signal_report();
             s.bluetooth_advertisement = None;
             // Re-send everything not yet acknowledged, re-stamped so it is still fresh.
@@ -2607,6 +2726,7 @@ impl Link {
                             "signal": SIGNAL_ON.load(Ordering::SeqCst),
                             "active": LOCAL_ACTIVE_MS.load(Ordering::SeqCst),
                             "working": local_activity(),
+                            "work_activities": local_work_activities(),
                             "git": GIT_SUMMARY.lock().unwrap().clone(),
                             "build": crate::build_id::Build::this(),
                             "lan_notes": true,
@@ -2640,9 +2760,13 @@ impl Link {
     fn receive(&self, me: &str, key: &[u8], from: &str, generation: u64, packet: PeerPacket, tx: &mpsc::UnboundedSender<String>) {
         match packet.kind {
             PacketKind::Heartbeat => {
+                let work_activities = mapped_work_activities(packet.payload.get("work_activities"), |owner, conversation| {
+                    crate::peer_sync::progress_conversation(from, owner, conversation)
+                });
                 if let Some(state) = self.0.peers.lock().unwrap().get_mut(from) {
                     state.record_signal_report(generation, &packet.payload, Instant::now());
                     state.record_bluetooth_advertisement(generation, &packet.payload, Instant::now());
+                    state.record_work_activities(generation, work_activities, Instant::now());
                 }
                 if packet.payload.get("ping").is_some() {
                     if let Some(s) = self.0.peers.lock().unwrap().get_mut(from).filter(|state| state.generation == generation) {
@@ -3454,6 +3578,96 @@ mod tests {
         assert_eq!(read.len(), STATUS_ITEMS);
         assert!(read.iter().all(|l| l.chars().count() <= STATUS_CHARS && !l.contains('\u{1b}')));
         assert!(read_activity(Some(&json!("not a list"))).is_empty());
+    }
+
+    fn work_activity(conversation: &str, agent: &str, updated_at: u64) -> Value {
+        json!({
+            "conversation": conversation, "agent": agent, "kind": "running", "label": "Running command",
+            "detail": "cargo test", "started_at": 1, "updated_at": updated_at,
+            "progress": { "completed": 2, "total": 5, "current_task": "Verify the installation" },
+        })
+    }
+
+    #[test]
+    fn heartbeat_work_progress_is_bounded_redacted_and_conversation_scoped() {
+        let secret = format!("sk-{}", "a".repeat(28));
+        let mut a = work_activity("chat-a", "gpt", 2);
+        a["progress"]["current_task"] = json!(format!("Checking\n{secret}\u{1b}"));
+        a["detail"] = json!("x".repeat(500));
+        a["reasoning"] = json!("Never copy provider reasoning");
+        let b = work_activity("chat-b", "gpt", 3);
+        let mut newer = work_activity("chat-a", "gpt", 4);
+        newer["progress"]["current_task"] = a["progress"]["current_task"].clone();
+        let got = read_work_activities(Some(&json!([a, b, newer])));
+        assert_eq!(got.len(), 2, "same agent in different conversations stays distinct");
+        let a = got.iter().find(|a| a.conversation == "chat-a").unwrap();
+        assert_eq!(a.updated_at, 4);
+        let task = a.progress.as_ref().unwrap().current_task.as_ref().unwrap();
+        assert!(task.contains("[REDACTED OpenAI key]"));
+        assert!(!task.contains(&secret) && !task.contains('\u{1b}') && !task.contains('\n'));
+        assert!(!serde_json::to_string(&got).unwrap().contains("Never copy provider reasoning"));
+        let many: Vec<_> = (0..100).map(|i| work_activity(&format!("chat-{i}"), "gpt", i)).collect();
+        assert_eq!(read_work_activities(Some(&json!(many))).len(), WORK_ACTIVITY_ITEMS);
+        let mut invalid = work_activity("chat-a", "gpt", 2);
+        invalid["agent"] = json!("gpt\nforged label");
+        assert!(read_work_activities(Some(&json!([invalid]))).is_empty());
+        assert!(read_work_activities(None).is_empty(), "older peers remain compatible");
+        assert!(read_work_activities(Some(&json!({}))).is_empty());
+    }
+
+    #[test]
+    fn invalid_plan_counts_do_not_become_peer_percentages() {
+        for (completed, total) in [(0, 0), (6, 5), (1, 10_001)] {
+            let mut activity = work_activity("chat-a", "gpt", 2);
+            activity["progress"] = json!({"completed": completed, "total": total, "current_task": "Testing"});
+            let got = read_work_activities(Some(&json!([activity])));
+            assert_eq!(got.len(), 1);
+            assert!(got[0].progress.is_none());
+        }
+    }
+
+    #[test]
+    fn peer_progress_maps_canonical_owners_before_deduplicating_conversations() {
+        let mut a = work_activity("shared-origin-id", "gpt", 2);
+        a["conversation_owner"] = json!("node-a");
+        let mut b = a.clone();
+        b["conversation_owner"] = json!("node-b");
+        let unmapped = work_activity("local-mirror-a", "gpt", 3);
+        let got = mapped_work_activities(Some(&json!([a, b, unmapped])), |owner, conversation| {
+            if conversation != "shared-origin-id" { return None; }
+            match owner {
+                "node-a" => Some("local-mirror-a".into()),
+                "node-b" => Some("local-mirror-b".into()),
+                _ => None,
+            }
+        });
+        assert_eq!(got.len(), 2, "equal UUIDs from different owners cannot collide");
+        assert_eq!(got[0].conversation, "local-mirror-a");
+        assert_eq!(got[1].conversation, "local-mirror-b");
+        assert!(got.iter().all(|a| a.progress.as_ref().unwrap().completed == 2));
+    }
+
+    #[test]
+    fn peer_work_progress_expires_independently_of_other_traffic_and_disconnects() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut state = PeerState { tx: Some(tx), generation: 4, ..Default::default() };
+        let received = Instant::now();
+        let payload = json!({"work_activities": [work_activity("chat-a", "gpt", 2)]});
+        let activities = read_work_activities(payload.get("work_activities"));
+        state.record_work_activities(3, activities.clone(), received);
+        assert!(state.visible_work_activities(received).is_empty(), "old session cannot publish progress");
+        state.record_work_activities(4, activities.clone(), received);
+        assert_eq!(state.visible_work_activities(received).len(), 1);
+        state.last_seen_ms = now_ms() + 60_000;
+        assert!(state.visible_work_activities(received + WORK_ACTIVITY_TTL + Duration::from_millis(1)).is_empty(),
+            "unrelated authenticated packets do not renew a stale progress snapshot");
+        state.record_work_activities(4, vec![], received);
+        assert!(state.visible_work_activities(received).is_empty(), "an idle/old peer clears previous progress");
+        state.record_work_activities(4, activities.clone(), received);
+        state.tx = None;
+        assert!(state.visible_work_activities(received).is_empty(), "disconnect hides progress immediately");
+        state.record_work_activities(4, activities, received);
+        assert!(state.visible_work_activities(received).is_empty());
     }
 
     #[test]

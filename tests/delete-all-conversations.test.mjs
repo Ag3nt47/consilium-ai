@@ -19,7 +19,7 @@ test("delete-all requires two distinct confirmations before invoking the backend
 
 test("delete-all is a dedicated registered command with a typed API", () => {
   assert.match(api, /removeAll: \(\) => invoke<number>\("delete_all_conversations"\)/);
-  assert.match(backend, /fn delete_all_conversations\(state: State<AppState>\) -> Result<usize, String>/);
+  assert.match(backend, /async fn delete_all_conversations\(state: State<'_, AppState>\) -> Result<usize, String>/);
   assert.match(backend, /delete_all_conversations,\n/);
-  assert.match(backend, /stop every running conversation before deleting them all/);
+  assert.match(backend, /state\.engine\.stop_many_and_wait\(&ids\)\.await\?/);
 });

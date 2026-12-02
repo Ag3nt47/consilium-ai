@@ -311,6 +311,38 @@ impl Sync {
         key.split_once('/').map(|(n, c)| (n.to_string(), c.to_string()))
     }
 
+    /// A live task uses the same canonical identity as shared chat messages: the owning node
+    /// and its conversation id. Local mirror UUIDs are never meaningful on another computer.
+    fn progress_origin(&self, conversation: &str) -> Option<(String, String)> {
+        if let Some(origin) = self.origin(conversation) {
+            return Some(origin);
+        }
+        let me = self.me.lock().unwrap().clone();
+        if me.is_empty() { return None; }
+        let mirrors = self.mirrors.lock().unwrap();
+        (mirrors.backfilled.contains(conversation) || mirrors.shared_with.contains_key(conversation))
+            .then(|| (me, conversation.to_string()))
+    }
+
+    /// Resolves a canonical live-task identity without opening chat files or creating mirrors.
+    /// A progress heartbeat that arrives before its chat history will resolve on a later beat.
+    fn progress_conversation(&self, sender: &str, owner: &str, conversation: &str) -> Option<String> {
+        let me = self.me.lock().unwrap().clone();
+        if me.is_empty() || sender == me { return None; }
+        let mirrors = self.mirrors.lock().unwrap();
+        if owner == me {
+            // A peer is working in its mirror of a conversation owned here. `backfilled`
+            // also covers first live broadcasts and mirrors created before per-peer tracking.
+            if mirrors.backfilled.contains(conversation)
+                || mirrors.shared_with.get(conversation).is_some_and(|peers| peers.contains(sender))
+            {
+                return Some(conversation.to_string());
+            }
+            return None;
+        }
+        mirrors.map.get(&format!("{owner}/{conversation}")).cloned()
+    }
+
     /// Shows the human's `text` in `mirror` and returns it with the packet that carries it to
     /// the owning computer. Nothing runs here.
     fn reply(&self, mirror: &str, text: &str, targets: &[String]) -> Result<(Event, Value), String> {
@@ -1130,8 +1162,16 @@ impl Sync {
         }
         let flooding = self.admit(&packet.node_id, packet.timestamp_ms);
         let key = format!("{}/{}", packet.node_id, shared.conversation);
-        let local = match m.map.get(&key).filter(|id| self.store.meta(id).is_ok()) {
-            Some(id) => id.clone(),
+        let local = match m.map.get(&key) {
+            Some(id) if self.store.meta(id).is_ok() => id.clone(),
+            // Keep a missing mapped mirror as a durable tombstone. Its files were deliberately
+            // deleted locally; a late AI answer or replay from its owner must not recreate it.
+            Some(_) => {
+                m.filed.insert(packet.id.clone());
+                self.save(&m)?;
+                self.discard_attachments(&packet.node_id, &shared.attachments);
+                return Ok(None);
+            }
             None => {
                 let title = if shared.title.trim().is_empty() { "Conversation".to_string() } else { shared.title.clone() };
                 let meta = self.store.create(&format!("{title} ({computer})"))?;
@@ -1454,6 +1494,16 @@ pub fn is_mirror(conversation: &str) -> bool {
     SYNC.get().is_some_and(|s| s.is_mirror(conversation))
 }
 
+/// Canonical conversation identity for transient peer progress, from the in-memory mirror map.
+pub fn progress_origin(conversation: &str) -> Option<(String, String)> {
+    SYNC.get()?.progress_origin(conversation)
+}
+
+/// Translates peer progress to this computer's conversation UUID, never guessing from raw UUIDs.
+pub fn progress_conversation(sender: &str, owner: &str, conversation: &str) -> Option<String> {
+    SYNC.get()?.progress_conversation(sender, owner, conversation)
+}
+
 /// Sends `e` to the paired computers if it belongs there. Never blocks on the network.
 pub fn share(e: &Event) {
     let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) else { return };
@@ -1740,6 +1790,71 @@ mod tests {
         let note = a.store.append(&conv.id, "system", "system", vec![], "note").unwrap();
         assert!(a.outgoing(&note).is_none(), "status notes stay local");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_deleted_mirror_stays_deleted_when_late_messages_arrive() {
+        let root = std::env::temp_dir().join(format!("peer-sync-deleted-mirror-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b_store = Arc::new(Store::new(b_dir.join("c")).unwrap());
+        let b = Sync::new(b_store.clone(), &b_dir);
+
+        let conv = a.store.create("Plans").unwrap();
+        let first = a.store.append(&conv.id, "human", "message", vec![], "hello").unwrap();
+        let mirror = b.file(&packet("node-a", "p1", a.outgoing(&first).unwrap()), "MacBook")
+            .unwrap()
+            .expect("first message creates the mirror")
+            .conversation;
+        b.store.delete(&mirror).unwrap();
+        assert!(b.store.list().is_empty());
+
+        let late = a.store.append(&conv.id, "claude", "message", vec![], "late answer").unwrap();
+        assert!(b.file(&packet("node-a", "p2", a.outgoing(&late).unwrap()), "MacBook").unwrap().is_none());
+        assert!(b.store.list().is_empty(), "a late packet cannot resurrect a deleted mirror");
+        drop(b);
+
+        // The mirror mapping is persisted, so restart-time inbox replay also keeps the deletion.
+        let reopened = Sync::new(b_store, &b_dir);
+        let later = a.store.append(&conv.id, "claude", "message", vec![], "later answer").unwrap();
+        assert!(reopened.file(&packet("node-a", "p3", a.outgoing(&later).unwrap()), "MacBook").unwrap().is_none());
+        assert!(reopened.store.list().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_progress_uses_owner_identity_across_distinct_mirror_uuids() {
+        let root = std::env::temp_dir().join(format!("peer-sync-progress-{}", uuid::Uuid::new_v4()));
+        let make = |node: &str| {
+            let dir = root.join(node);
+            let sync = Sync::new(Arc::new(Store::new(dir.join("c")).unwrap()), &dir);
+            *sync.me.lock().unwrap() = node.into();
+            sync
+        };
+        let a = make("node-a");
+        let b = make("node-b");
+        let c = make("node-c");
+        let own = a.store.create("Deployment").unwrap();
+        let event = a.store.append(&own.id, "human", "message", vec![], "Install the update").unwrap();
+        // The first broadcast is remembered as shared even before per-peer catch-up runs.
+        let _ = a.history_for(&event);
+        let payload = a.outgoing(&event).unwrap();
+        let b_mirror = b.file(&packet("node-a", "progress-b", payload.clone()), "A").unwrap().unwrap().conversation;
+        let c_mirror = c.file(&packet("node-a", "progress-c", payload), "A").unwrap().unwrap().conversation;
+        assert_ne!(b_mirror, own.id);
+        assert_ne!(c_mirror, b_mirror);
+        assert_eq!(a.progress_origin(&own.id), Some(("node-a".into(), own.id.clone())));
+        assert_eq!(b.progress_origin(&b_mirror), Some(("node-a".into(), own.id.clone())));
+        assert_eq!(b.progress_conversation("node-a", "node-a", &own.id), Some(b_mirror.clone()), "owner progress appears in its local mirror");
+        assert_eq!(a.progress_conversation("node-b", "node-a", &own.id), Some(own.id.clone()), "mirror agent progress returns to the owner");
+        assert_eq!(c.progress_conversation("node-b", "node-a", &own.id), Some(c_mirror), "two mirrors resolve the same origin independently");
+        assert_eq!(b.progress_conversation("node-a", "node-a", &b_mirror), None, "a remote raw mirror UUID is not guessed");
+        assert_eq!(b.progress_conversation("node-a", "unknown-owner", &own.id), None, "owner identity prevents UUID collisions");
+        assert_eq!(b.progress_conversation("node-b", "node-a", &own.id), None, "cannot report this computer's own work as remote");
+        let private = a.store.create("Not shared").unwrap();
+        assert_eq!(a.progress_origin(&private.id), None);
+        assert_eq!(a.progress_conversation("node-b", "node-a", &private.id), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

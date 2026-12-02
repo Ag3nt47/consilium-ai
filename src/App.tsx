@@ -39,6 +39,7 @@ import {
   type UpdateDownloadStatus,
   type UsageWindow,
   type ModelChoice,
+  type LinkStatus,
 } from "./api";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { VoiceSettings } from "./voicesettings";
@@ -59,6 +60,8 @@ import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
+import { AgentProgress } from "./AgentProgress";
+import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
@@ -1357,6 +1360,7 @@ function saveCachedAgents(agents: AgentInfo[]) {
 export default function App() {
   const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
   const [meshPeers, setMeshPeers] = useState(0);
+  const [linkStatus, setLinkStatus] = useState<LinkStatus | null>(null);
   const updateBackdrop = (change: Partial<BackdropPrefs>) =>
     setPrefs((current) => ({ ...current, backdrop: { ...current.backdrop, ...change } }));
   const cycleBackdrop = useCallback(() => setPrefs((current) => ({
@@ -1686,7 +1690,7 @@ export default function App() {
         const started = live.activities.map((a) => a.started_at).filter((t) => t > 0);
         setTurnStartTime((prev) => (started.length ? Math.min(...started) : prev ?? Date.now()));
         // Activity that arrived meanwhile is newer than the snapshot's.
-        setActivities((previous) => ({ ...Object.fromEntries(live.activities.map((a) => [a.agent, a])), ...previous }));
+        setActivities((previous) => mergeActivitySnapshot(id, previous, live.activities));
       })
       .catch(() => undefined);
   }, []);
@@ -1864,7 +1868,7 @@ export default function App() {
     });
     const un3 = onActivity((activity) => {
       if (activity.conversation !== currentRef.current) return;
-      setActivities((previous) => ({ ...previous, [activity.agent]: activity }));
+      setActivities((previous) => mergeActivitySnapshot(activity.conversation, previous, [activity]));
     });
     // Updates sent before these listeners were ready are gone, so ask once more what is running.
     void Promise.all([un2, un3]).then(() => {
@@ -2069,18 +2073,25 @@ export default function App() {
   }, [showUsage, current, loadTokenUsage]);
 
   const meta = conversations.find((c) => c.id === current);
-  const busy = turn !== null;
+  const busy = turn?.state === "running" && turn.conversation === current;
   // Every AI answers at the same time, so several can be thinking at once.
-  const thinkingIds = turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : [];
+  const thinkingIds = busy ? (turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : []) : [];
   const thinkingNames = thinkingIds.map((id) => senderName(id, agents));
-  const nativeActivity = thinkingIds
+  const progressPeers = linkStatus?.enabled ? linkStatus.peers : [];
+  const peerProgress = getPeerProgressEntries(current, progressPeers);
+  const hasProgress = busy || peerProgress.length > 0;
+  const hasReportedProgress = getProgressEntries(current, turn, activities).some((entry) => entry.percent !== null)
+    || peerProgress.some((entry) => entry.percent !== null);
+  const nativeActivity = [...thinkingIds
     .map((id) => {
       const activity = activities[id];
-      if (!activity) return null;
+      if (!activity || activity.conversation !== current) return null;
       const name = senderName(id, agents);
       return `${name}: ${activity.label}${activity.detail ? ` · ${activity.detail}` : ""}`;
     })
-    .filter((line): line is string => Boolean(line));
+    .filter((line): line is string => Boolean(line)),
+    ...peerProgress.map(({ id, computer, activity }) => `${senderName(id, agents)} (${computer}): ${activity?.label || "Working"}${activity?.detail ? ` · ${activity.detail}` : ""}`),
+  ];
   const thinking = nativeActivity.length
     ? nativeActivity.join("  •  ")
     : thinkingNames.length
@@ -2802,9 +2813,9 @@ export default function App() {
     }
   }
 
-  // Bulk cleanup is deliberately protected by two separate in-app prompts. The backend checks
-  // every conversation before deleting the first one, so a running chat cannot leave a partial
-  // cleanup behind.
+  // Bulk cleanup is deliberately protected by two separate in-app prompts. After the final one,
+  // the backend stops any turns still running before deleting the first conversation, so one old
+  // or stuck turn cannot make the confirmed cleanup appear to do nothing.
   const [deleteAllStep, setDeleteAllStep] = useState<0 | 1 | 2>(0);
   const [deleteAllText, setDeleteAllText] = useState("");
   const [deletingAll, setDeletingAll] = useState(false);
@@ -3587,7 +3598,7 @@ export default function App() {
           <div className="topbar-actions">
             <div className="topbar-status">
               <MessagingIndicator />
-              <LinkIndicator onConnectedCount={prefs.backdrop.enabled && prefs.backdrop.mode === "rain" ? setMeshPeers : undefined} />
+              <LinkIndicator onConnectedCount={prefs.backdrop.enabled && prefs.backdrop.mode === "rain" ? setMeshPeers : undefined} onStatus={setLinkStatus} />
               {wallpaper && prefs.bingWallpaper && wallpaper.title && (
                 <span
                   className="wallpaper-pill"
@@ -3836,17 +3847,19 @@ export default function App() {
           )}
         </section>
 
-        <div className="thinking-slot">
-          {busy && (
-            <div className={`thinking ${turn?.agent ? `from-${turn.agent}` : ""}`}>
+        <div className={`thinking-slot${hasReportedProgress ? " has-workers" : ""}`}>
+          {hasProgress && (
+            <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}>
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
+                <div className="thinking-title">Explainability</div>
                 <TypedText text={thinking ?? "Working"} enabled={typedActivity} />
                 {turn && turn.rounds > 1 ? ` · round ${turn.round} of ${turn.rounds}` : ""}
                 <span className="cursor" aria-hidden="true">▍</span>
               </div>
             </div>
           )}
+          {hasReportedProgress && <AgentProgress conversation={current} turn={turn} activities={activities} agents={agents} peers={progressPeers} />}
         </div>
 
         <footer className={`composer ${dropping ? "dropping" : ""}`}>

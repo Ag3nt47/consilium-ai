@@ -401,6 +401,7 @@ mod tests {
             last_seen_ms: Some(1_000),
             queued,
             activity: vec![],
+            work_activities: vec![],
             git: None,
             build: None,
             handshake: vec![],
