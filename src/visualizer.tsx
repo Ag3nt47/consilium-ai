@@ -163,7 +163,6 @@ export function VoiceVisualizer({ active }: { active: boolean }) {
     const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || document.documentElement.dataset.performance === "eco";
     const data = new Uint8Array(BINS);
     const rgb = "6, 182, 212";
-    let id = 0;
     const draw = () => {
       const mic = micRef.current;
       if (mic) {
@@ -201,11 +200,13 @@ export function VoiceVisualizer({ active }: { active: boolean }) {
         orb.style.transform = `scale(${1 + (vol / 128) * 0.35})`;
         orb.style.boxShadow = `0 0 ${glow}px rgba(${rgb}, 0.8), inset 0 0 ${glow / 2}px rgba(${rgb}, 0.6)`;
       }
-      if (!reduce) id = requestAnimationFrame(draw);
     };
-    id = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(id);
-  }, [active, style]);
+    return runMeterDrawing({
+      draw,
+      continuous: live && !reduce,
+      sampled: live && reduce,
+    });
+  }, [active, live, style]);
 
   function toggle() {
     setStyle(style === "bars" ? "orb" : "bars");
