@@ -73,6 +73,18 @@ test("Windows audio acceptance preserves measurements when assertions fail", () 
   assert.match(script, /if \(-not \$check -or -not \$check\.result\) \{ continue \}/);
 });
 
+test("Windows voice acceptance waits for the new chat and live worklet before speech", () => {
+  assert.match(audio, /command === "new_conversation"/);
+  assert.match(audio, /command === "load_conversation" && args\?\.id === createdConversationId/);
+  assert.match(audio, /command === "set_voice" && args\?\.on === true/);
+  assert.match(audio, /voiceConversationId !== createdConversationId/);
+  assert.match(audio, /args\[1\] === "consilium-pcm-capture"/);
+  assert.match(audio, /workletChunks >= 2/);
+  assert.match(audio, /captureClockAdvancedMs < 250/);
+  assert.match(audio, /fixtureEndedAtUnixMs \+ 120_000/);
+  assert.doesNotMatch(audio, /player\.start\(context\.currentTime \+ 1\.5\)/);
+});
+
 test("Windows audio acceptance identifies the active rendering-session PIDs", () => {
   assert.match(sessions, /IConsiliumAudioSessionManager2/);
   assert.match(sessions, /GetProcessId\(out uint processId\)/);

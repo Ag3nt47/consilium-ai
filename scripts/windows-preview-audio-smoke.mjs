@@ -325,10 +325,49 @@ async function testHtmlAudioElement() {
 }
 
 async function testVoiceChat() {
+  const runtime = window.__TAURI_INTERNALS__;
   const media = navigator.mediaDevices;
   const original = media.getUserMedia;
+  const originalInvoke = runtime.invoke;
+  const audioWorkletDescriptor = Object.getOwnPropertyDescriptor(window, "AudioWorkletNode");
+  const NativeAudioWorkletNode = window.AudioWorkletNode;
   const streams = [];
   const contexts = [];
+  const fixtures = [];
+  let createdConversationId;
+  let loadedConversationId;
+  let voiceConversationId;
+  let workletNodeCount = 0;
+  let workletChunks = 0;
+
+  runtime.invoke = async function (command, args, options) {
+    const result = await originalInvoke.call(this, command, args, options);
+    if (command === "new_conversation") createdConversationId = result?.id;
+    if (command === "load_conversation" && args?.id === createdConversationId) {
+      loadedConversationId = args.id;
+    }
+    if (command === "set_voice" && args?.on === true) voiceConversationId = args.id;
+    return result;
+  };
+
+  const InstrumentedAudioWorkletNode = new Proxy(NativeAudioWorkletNode, {
+    construct(Target, args) {
+      const node = Reflect.construct(Target, args, Target);
+      if (args[1] === "consilium-pcm-capture") {
+        workletNodeCount++;
+        node.port.addEventListener("message", (event) => {
+          if (event.data instanceof Float32Array && event.data.length > 0) workletChunks++;
+        });
+        node.port.start();
+      }
+      return node;
+    },
+  });
+  Object.defineProperty(window, "AudioWorkletNode", {
+    ...audioWorkletDescriptor,
+    value: InstrumentedAudioWorkletNode,
+  });
+
   media.getUserMedia = async function ({ audio, video }) {
     if (!audio || video) throw new Error("Voice chat requested an unexpected media device.");
     // Feed the renderer where the capture stream normally enters. The disposable runner
@@ -341,10 +380,18 @@ async function testVoiceChat() {
     buffer.copyToChannel(window.acceptancePcm, 0);
     player.buffer = buffer;
     player.connect(destination);
+    // Keep the stream clock running with silence. The speech fixture starts only after the
+    // app's real capture worklet has emitted chunks, proving that the listener is attached.
+    const silence = context.createConstantSource();
+    silence.offset.value = 0;
+    silence.connect(destination);
     await context.resume();
-    player.start(context.currentTime + 1.5);
+    silence.start();
     const stream = destination.stream;
     streams.push(stream);
+    const fixture = { context, player, silence, openedAt: context.currentTime, ended: false };
+    fixtures.push(fixture);
+    player.addEventListener("ended", () => { fixture.ended = true; }, { once: true });
     return stream;
   };
   const pause = () => new Promise((resolve) => setTimeout(resolve, 80));
@@ -354,13 +401,39 @@ async function testVoiceChat() {
       .find((button) => button.textContent.trim() === "+ New conversation");
     if (!newChat) throw new Error("New conversation control is missing");
     newChat.click();
-    for (let i = 0; i < 40 && (!voiceToggle() || voiceToggle().disabled); i++) await pause();
+    for (let i = 0; i < 250 && (!createdConversationId || loadedConversationId !== createdConversationId); i++) {
+      await pause();
+    }
+    if (!createdConversationId) throw new Error("New conversation did not return an ID");
+    if (loadedConversationId !== createdConversationId) {
+      throw new Error("The created conversation did not finish loading");
+    }
+    // Let React apply the loaded events before consulting controls that also existed in the old chat.
+    await pause();
     if (!voiceToggle() || voiceToggle().disabled) throw new Error("Voice chat cannot be enabled");
     voiceToggle().click();
+    for (let i = 0; i < 250 && voiceConversationId !== createdConversationId; i++) await pause();
+    if (voiceConversationId !== createdConversationId) {
+      throw new Error("Voice chat was not enabled for the newly loaded conversation");
+    }
+    for (let i = 0; i < 250; i++) {
+      const fixture = fixtures[0];
+      if (fixture && workletChunks >= 2 && fixture.context.currentTime - fixture.openedAt >= 0.25) break;
+      const status = document.querySelector(".voice-heard[role='status']")?.textContent;
+      if (status?.startsWith("Local dictation:")) throw new Error(status.trim());
+      await pause();
+    }
+    const fixture = fixtures[0];
+    if (!fixture || workletChunks < 2) throw new Error("The real microphone worklet did not emit capture chunks");
+    const captureClockAdvancedMs = (fixture.context.currentTime - fixture.openedAt) * 1000;
+    if (captureClockAdvancedMs < 250) throw new Error("The fixture AudioContext clock did not advance");
+    const workletChunksBeforeFixture = workletChunks;
+    const fixtureStartedAtUnixMs = Date.now();
+    fixture.player.start(fixture.context.currentTime + 0.05);
     let drewSpeech = false;
     let posted;
     let dictationStatus;
-    for (let i = 0; i < 1650 && !posted; i++) {
+    const observe = () => {
       const canvas = drewSpeech ? null : document.querySelector(".voice-viz.user canvas");
       if (canvas) {
         const row = canvas.getContext("2d").getImageData(0, 10, canvas.width, 1).data;
@@ -372,20 +445,42 @@ async function testVoiceChat() {
       posted = [...document.querySelectorAll("article.msg.from-human")]
         .map((article) => article.textContent)
         .find((text) => /the council verified the transcription/i.test(text));
+    };
+    const playbackDeadline = Date.now() + 30_000;
+    while (!fixture.ended && !posted && Date.now() < playbackDeadline) {
+      observe();
+      if (!posted) await pause();
+    }
+    if (!fixture.ended) throw new Error("The microphone fixture did not finish playing");
+    const fixtureEndedAtUnixMs = Date.now();
+    const inferenceDeadline = fixtureEndedAtUnixMs + 120_000;
+    while (!posted && Date.now() < inferenceDeadline) {
+      observe();
       if (!posted) await pause();
     }
     voiceToggle().click();
     for (let i = 0; i < 30 && streams.some((stream) => stream.active); i++) await pause();
     return {
+      createdConversationId,
+      loadedConversationId,
+      voiceConversationId,
       posted: Boolean(posted),
       drewSpeech,
       dictationStatus,
       captureCount: streams.length,
       captureClosed: streams.every((stream) => !stream.active),
+      workletNodeCount,
+      workletChunksBeforeFixture,
+      captureClockAdvancedMs,
+      fixtureStartedAtUnixMs,
+      fixtureEndedAtUnixMs,
+      inferenceWaitMs: Date.now() - fixtureEndedAtUnixMs,
     };
   } finally {
     if (voiceToggle()?.classList.contains("on")) voiceToggle().click();
     media.getUserMedia = original;
+    runtime.invoke = originalInvoke;
+    if (audioWorkletDescriptor) Object.defineProperty(window, "AudioWorkletNode", audioWorkletDescriptor);
     for (const context of contexts) await context.close();
   }
 }
@@ -529,12 +624,18 @@ try {
         }, 10_000);
         assert.equal(await evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), true);
       }
-      const microphone = await evaluate(testVoiceChat, [], 150_000);
+      const microphone = await evaluate(testVoiceChat, [], 180_000);
       const result = { ...microphone, reducedMotion: reduce };
       saveResult(result);
       console.log("Microphone diagnostics:", JSON.stringify(microphone));
+      assert.ok(microphone.createdConversationId, JSON.stringify(microphone));
+      assert.equal(microphone.loadedConversationId, microphone.createdConversationId);
+      assert.equal(microphone.voiceConversationId, microphone.createdConversationId);
       assert.equal(microphone.captureCount, 1);
       assert.equal(microphone.captureClosed, true);
+      assert.equal(microphone.workletNodeCount, 1);
+      assert.ok(microphone.workletChunksBeforeFixture >= 2, JSON.stringify(microphone));
+      assert.ok(microphone.captureClockAdvancedMs >= 250, JSON.stringify(microphone));
       assert.equal(microphone.posted, true);
       assert.equal(microphone.drewSpeech, true);
       console.log("Verified one shared microphone capture drove both the meter and a transcribed chat message, then closed.",
