@@ -35,6 +35,8 @@ pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;
 mod pressure;
+#[cfg(windows)]
+mod profile_instance;
 mod process_audio;
 mod projects;
 pub mod watchdog;
@@ -82,10 +84,17 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 /// The app's bundle identifier; its data folder is named after it (see `data_dir`).
 pub const IDENTIFIER: &str = "io.github.ag3nt47.consilium";
 
+#[cfg(windows)]
+static ADMITTED_PROFILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
 /// Where conversations, settings and memory live: the same folder for the app and the terminal
 /// command. (This is how Tauri names an app's data folder.) CONSILIUM_DATA points both at another
 /// folder, for trying things out without touching real conversations.
 pub fn data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    if let Some(data) = ADMITTED_PROFILE.get() {
+        return Some(data.clone());
+    }
     data_override().or_else(|| dirs::data_dir().map(|d| d.join(IDENTIFIER)))
 }
 
@@ -93,21 +102,29 @@ fn data_override() -> Option<std::path::PathBuf> {
     std::env::var_os("CONSILIUM_DATA").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
 }
 
-/// Whether this launch uses the default profile folder, with or without a CONSILIUM_DATA
-/// override that points at it. Only that profile takes the single-instance lock.
+/// Whether this launch should also use the legacy default-profile plugin.
+#[cfg(windows)]
+fn is_default_profile(instance: &profile_instance::Instance) -> std::io::Result<bool> {
+    match dirs::data_dir() {
+        Some(data) => instance.matches_existing_folder(&data.join(IDENTIFIER)),
+        None => Ok(false),
+    }
+}
+
+#[cfg(not(windows))]
 fn is_default_profile() -> bool {
     let Some(chosen) = data_override() else { return true };
     let Some(default) = dirs::data_dir().map(|d| d.join(IDENTIFIER)) else { return false };
     same_folder(&chosen, &default)
 }
 
+#[cfg(not(windows))]
 fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
     let norm = |p: &std::path::Path| {
         let p = std::fs::canonicalize(p)
             .or_else(|_| std::path::absolute(p))
             .unwrap_or_else(|_| p.to_path_buf());
-        let s = p.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
-        if cfg!(windows) { s.to_lowercase() } else { s }
+        p.to_string_lossy().trim_end_matches(['\\', '/']).to_string()
     };
     norm(a) == norm(b)
 }
@@ -1792,7 +1809,53 @@ fn register_quick_summon(app: &AppHandle) -> bool {
     app.global_shortcut().register(shortcut).is_ok()
 }
 
+#[cfg(windows)]
+impl tauri::Resource for profile_instance::Instance {}
+
+fn activate_main_window(handle: &AppHandle) {
+    let app = handle.clone();
+    let _ = handle.run_on_main_thread(move || {
+        let Some(window) = app.get_webview_window("main") else { return };
+        let _ = window.show();
+        #[cfg(windows)]
+        if let Ok(hwnd) = window.hwnd() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_RESTORE};
+            // SAFETY: this is our live main HWND and the callback is on its UI thread.
+            unsafe {
+                if IsIconic(hwnd.0) != 0 {
+                    ShowWindow(hwnd.0, SW_RESTORE);
+                }
+            }
+        }
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    });
+}
+
 pub fn run() {
+    // Admit one GUI per physical folder before any assets or engine code touch it. The
+    // default-profile Tauri guard below also interoperates with builds predating this lock.
+    #[cfg(windows)]
+    let mut profile_instance = {
+        let result = data_dir()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "couldn't locate Consilium's profile"))
+            .and_then(|data| profile_instance::claim(&data));
+        match result {
+            Ok(profile_instance::Claim::Primary(instance)) => instance,
+            Ok(profile_instance::Claim::Secondary) => return,
+            Err(error) => {
+                eprintln!("couldn't protect Consilium's profile from a second instance: {error}");
+                return;
+            }
+        }
+    };
+    // The lock and all GUI reads and writes must refer to the same physical folder even
+    // if CONSILIUM_DATA included a junction that was changed after admission.
+    #[cfg(windows)]
+    if ADMITTED_PROFILE.set(profile_instance.profile().to_path_buf()).is_err() {
+        eprintln!("Consilium's profile was already selected for this process");
+        return;
+    }
     let mut context = tauri::generate_context!();
     if let Some(data) = data_dir() {
         // Read-only: a duplicate launch reaches this before the single-instance guard closes it,
@@ -1805,17 +1868,21 @@ pub fn run() {
     let mut builder = tauri::Builder::<tauri::Wry>::default();
     // One app per profile: a second launch of the default profile (a toast or background
     // activation, a second double click) focuses the running window and exits, instead of
-    // starting a second engine on the same store. Other profiles picked with CONSILIUM_DATA
-    // still run side by side, as `restart::app_pid` expects.
-    if is_default_profile() {
+    // starting a second engine on the same store. The Windows folder guard above also protects
+    // non-default profiles while permitting different folders, as `restart::app_pid` expects.
+    #[cfg(windows)]
+    let default_profile = match is_default_profile(&profile_instance) {
+        Ok(matches) => matches,
+        Err(error) => {
+            eprintln!("couldn't identify Consilium's default profile: {error}");
+            return;
+        }
+    };
+    #[cfg(not(windows))]
+    let default_profile = is_default_profile();
+    if default_profile {
         builder = builder.plugin(tauri_plugin_single_instance::init(
-            |app: &tauri::AppHandle, _args: Vec<String>, _cwd: String| {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
-            },
+            |app, _args, _cwd| activate_main_window(app),
         ));
     }
     builder
@@ -1835,9 +1902,21 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         // Remembers the window's size, position, maximized and full-screen state across restarts.
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .setup(|app| {
+        .setup(move |app| {
+            #[cfg(windows)]
+            {
+                let window = app.get_webview_window("main").ok_or("main profile window is missing")?;
+                profile_instance.publish_window(window.hwnd()?.0 as isize)?;
+                let handle = app.handle().clone();
+                profile_instance.on_activation(move || activate_main_window(&handle))?;
+                // Cleanup stops the waiter before closing handles or releasing admission.
+                app.resources_table().add(profile_instance);
+            }
             bluetooth::initialize(app.handle().clone());
             app.manage(QuickSummon(register_quick_summon(app.handle())));
+            #[cfg(windows)]
+            let data = data_dir().ok_or("the admitted profile is missing")?;
+            #[cfg(not(windows))]
             let data = match data_override() {
                 Some(d) => d,
                 None => app.path().app_data_dir()?,

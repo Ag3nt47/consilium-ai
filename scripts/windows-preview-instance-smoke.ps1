@@ -16,6 +16,10 @@ public static class ConsiliumPreviewWindow {
     public static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")]
     public static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
 }
 '@
 
@@ -76,11 +80,21 @@ function Test-Duplicate([System.Diagnostics.Process]$Primary, [string]$Alias = '
     if (-not $duplicate.WaitForExit(15000) -or $duplicate.ExitCode -ne 0) {
         throw 'The second launch did not exit successfully.'
     }
-    Wait-For {
-        $Primary.Refresh()
-        -not $Primary.HasExited -and $Primary.MainWindowHandle -eq $window -and
-            $Primary.Responding -and -not [ConsiliumPreviewWindow]::IsIconic($window)
-    } 'The duplicate launch did not restore the original window.'
+    try {
+        Wait-For {
+            $Primary.Refresh()
+            [uint32]$owner = 0
+            $thread = [ConsiliumPreviewWindow]::GetWindowThreadProcessId($window, [ref]$owner)
+            -not $Primary.HasExited -and $thread -ne 0 -and $owner -eq $Primary.Id -and
+                [ConsiliumPreviewWindow]::IsWindowVisible($window) -and -not [ConsiliumPreviewWindow]::IsIconic($window)
+        } 'The duplicate launch did not restore the original window.'
+    } catch {
+        [uint32]$owner = 0
+        $null = [ConsiliumPreviewWindow]::GetWindowThreadProcessId($window, [ref]$owner)
+        $visible = [ConsiliumPreviewWindow]::IsWindowVisible($window)
+        $minimized = [ConsiliumPreviewWindow]::IsIconic($window)
+        throw "$_ Primary $($Primary.Id), original window $window, owner $owner, visible $visible, minimized $minimized."
+    }
 }
 
 function Close-App([System.Diagnostics.Process]$Process) {
