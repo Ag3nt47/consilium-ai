@@ -1,18 +1,21 @@
 [env]
-# whisper-rs-sys forwards GGML settings to CMake. Use the generic CPU baseline
-# for installers, even when the build host supports newer instructions.
+# whisper-rs-sys forwards GGML settings to CMake. Pin installers to the x86-64-v3
+# level (AVX2/FMA/F16C/BMI2: Intel Haswell 2013+, AMD Zen+) whatever the build
+# host supports: GGML_NATIVE would otherwise bake in the CI runner's AVX-512, which
+# crashed with 0xC000001D on CPUs without it. Older CPUs get a clear error from
+# `transcription::cpu_supported` instead of a crash.
 GGML_NATIVE = { value = "OFF", force = true }
-GGML_SSE42 = { value = "OFF", force = true }
-GGML_AVX = { value = "OFF", force = true }
-GGML_AVX2 = { value = "OFF", force = true }
+GGML_SSE42 = { value = "ON", force = true }
+GGML_AVX = { value = "ON", force = true }
+GGML_AVX2 = { value = "ON", force = true }
 GGML_AVX_VNNI = { value = "OFF", force = true }
 GGML_AVX512 = { value = "OFF", force = true }
 GGML_AVX512_VBMI = { value = "OFF", force = true }
 GGML_AVX512_VNNI = { value = "OFF", force = true }
 GGML_AVX512_BF16 = { value = "OFF", force = true }
-GGML_BMI2 = { value = "OFF", force = true }
-GGML_FMA = { value = "OFF", force = true }
-GGML_F16C = { value = "OFF", force = true }
+GGML_BMI2 = { value = "ON", force = true }
+GGML_FMA = { value = "ON", force = true }
+GGML_F16C = { value = "ON", force = true }
 GGML_AMX_TILE = { value = "OFF", force = true }
 GGML_AMX_INT8 = { value = "OFF", force = true }
 GGML_AMX_BF16 = { value = "OFF", force = true }

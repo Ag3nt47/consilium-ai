@@ -267,6 +267,9 @@ impl Transcriber {
     }
 
     async fn context(&self) -> Result<Arc<WhisperContext>, String> {
+        if !cpu_supported() {
+            return Err(UNSUPPORTED_CPU.into());
+        }
         if let Some(context) = self
             .context
             .lock()
@@ -291,6 +294,26 @@ impl Transcriber {
             .lock()
             .map_err(|_| "transcription model cache is unavailable")? = Some(loaded.clone());
         Ok(loaded)
+    }
+}
+
+const UNSUPPORTED_CPU: &str = "Voice typing needs a processor from 2013 or newer (with AVX2), and this computer's processor doesn't have it. Typing and read-aloud still work.";
+
+/// Whether this CPU runs the bundled Whisper build, which uses the x86-64-v3 instructions
+/// pinned in `.cargo/config.toml`. Checked before loading so an older CPU gets an error
+/// message instead of the process dying with an illegal instruction.
+pub fn cpu_supported() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("sse4.2")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        true
     }
 }
 

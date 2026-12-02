@@ -13,11 +13,14 @@ if (entries.some((entry) => entry.isDirectory() && entry.name === crate)) {
   const hashes = await readdir(new URL(`${crate}/`, root), { withFileTypes: true });
   builds.push(...hashes.filter((entry) => entry.isDirectory()).map((entry) => `${crate}/${entry.name}`));
 }
-const flagNames = [
-  "GGML_NATIVE", "GGML_SSE42", "GGML_AVX", "GGML_AVX2", "GGML_AVX_VNNI",
-  "GGML_AVX512", "GGML_AVX512_VBMI", "GGML_AVX512_VNNI", "GGML_AVX512_BF16",
-  "GGML_BMI2", "GGML_FMA", "GGML_F16C", "GGML_AMX_TILE", "GGML_AMX_INT8", "GGML_AMX_BF16",
-];
+// x86-64-v3 on (matches the runtime check in transcription.rs); host-specific and
+// AVX-512/AMX paths off, so the installer never depends on the build runner's CPU.
+const expected = {
+  GGML_SSE42: "ON", GGML_AVX: "ON", GGML_AVX2: "ON", GGML_BMI2: "ON", GGML_FMA: "ON", GGML_F16C: "ON",
+  GGML_NATIVE: "OFF", GGML_AVX_VNNI: "OFF", GGML_AVX512: "OFF", GGML_AVX512_VBMI: "OFF",
+  GGML_AVX512_VNNI: "OFF", GGML_AVX512_BF16: "OFF",
+  GGML_AMX_TILE: "OFF", GGML_AMX_INT8: "OFF", GGML_AMX_BF16: "OFF",
+};
 let checked = 0;
 for (const build of builds) {
   const file = new URL(`${build}/out/build/CMakeCache.txt`, root);
@@ -28,10 +31,10 @@ for (const build of builds) {
   if (cache === null) continue;
   const values = new Map(Array.from(cache.matchAll(/^(GGML_\w+):\w+=(\w+)\r?$/gm),
     ([, flag, value]) => [flag, value]));
-  for (const flag of flagNames) {
-    assert.equal(values.get(flag), "OFF", `${build} must build Whisper with ${flag}=OFF`);
+  for (const [flag, value] of Object.entries(expected)) {
+    assert.equal(values.get(flag), value, `${build} must build Whisper with ${flag}=${value}`);
   }
   checked++;
 }
 assert.ok(checked, `No native Whisper CMake configuration found for Cargo ${profile}.`);
-console.log(`Verified the portable Whisper CPU settings in ${checked} Cargo ${profile} build(s).`);
+console.log(`Verified the x86-64-v3 Whisper CPU settings in ${checked} Cargo ${profile} build(s).`);
