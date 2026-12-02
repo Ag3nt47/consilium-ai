@@ -191,8 +191,22 @@ async function testVoiceChat() {
   const media = navigator.mediaDevices;
   const original = media.getUserMedia;
   const streams = [];
-  media.getUserMedia = async function (constraints) {
-    const stream = await original.call(this, constraints);
+  const contexts = [];
+  media.getUserMedia = async function ({ audio, video }) {
+    if (!audio || video) throw new Error("Voice chat requested an unexpected media device.");
+    // Feed the renderer where the capture stream normally enters. The disposable runner
+    // has no installed sound devices or physical microphone.
+    const context = new AudioContext();
+    contexts.push(context);
+    const destination = context.createMediaStreamDestination();
+    const player = context.createBufferSource();
+    const buffer = context.createBuffer(1, window.acceptancePcm.length, 16000);
+    buffer.copyToChannel(window.acceptancePcm, 0);
+    player.buffer = buffer;
+    player.connect(destination);
+    await context.resume();
+    player.start(context.currentTime + 0.5);
+    const stream = destination.stream;
     streams.push(stream);
     return stream;
   };
@@ -228,6 +242,7 @@ async function testVoiceChat() {
   } finally {
     if (voiceToggle()?.classList.contains("on")) voiceToggle().click();
     media.getUserMedia = original;
+    for (const context of contexts) await context.close();
   }
 }
 
@@ -303,8 +318,22 @@ try {
     try {
       await run();
     } catch (error) {
+      console.log(name + " did not pass:", error.message);
       failures.push(new Error(name + ": " + error.message));
     }
+  }
+  const chunkBytes = 2048;
+  for (let offset = 0; offset < sampleBytes.length; offset += chunkBytes) {
+    const chunk = sampleBytes.subarray(offset, offset + chunkBytes).toString("base64");
+    await evaluate((encoded, start, total) => {
+      window.acceptancePcm ??= new Float32Array(total);
+      const decoded = Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0));
+      const view = new DataView(decoded.buffer);
+      for (let byte = 0; byte < decoded.byteLength; byte += 2) {
+        window.acceptancePcm[(start + byte) / 2] = view.getInt16(byte, true) / 32768;
+      }
+      return true;
+    }, [chunk, offset, sampleBytes.length / 2]);
   }
   await check("Installed voice chat", async () => {
     const reduce = process.env.CHECK_REDUCED_MOTION === "true";
@@ -330,19 +359,6 @@ try {
     assert.ok(readAloud.activeFrames >= 2, JSON.stringify(readAloud));
     console.log("Verified the installed Settings preview selected a local voice and produced measured speech:", readAloud.voice);
   });
-  const chunkBytes = 2048;
-  for (let offset = 0; offset < sampleBytes.length; offset += chunkBytes) {
-    const chunk = sampleBytes.subarray(offset, offset + chunkBytes).toString("base64");
-    await evaluate((encoded, start, total) => {
-      window.acceptancePcm ??= new Float32Array(total);
-      const decoded = Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0));
-      const view = new DataView(decoded.buffer);
-      for (let byte = 0; byte < decoded.byteLength; byte += 2) {
-        window.acceptancePcm[(start + byte) / 2] = view.getInt16(byte, true) / 32768;
-      }
-      return true;
-    }, [chunk, offset, sampleBytes.length / 2]);
-  }
   await check("Installed Whisper fixture", async () => {
     const transcript = await evaluate(testInstalledWhisper, [], 60_000);
     assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);

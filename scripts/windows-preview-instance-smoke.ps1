@@ -284,9 +284,7 @@ function Test-NativeAudio {
     if ($LASTEXITCODE -ne 0) { throw 'Could not make the Windows speech fixture.' }
 
     $port = 47923
-    $browserArguments = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port " +
-        "--use-fake-device-for-media-stream --use-fake-ui-for-media-stream " +
-        "--use-file-for-fake-audio-capture=`"$fixture%noloop`""
+    $browserArguments = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port"
     # The disposable Windows runner is elevated, so WebView2 reads these overrides
     # from machine policy. Both values are scoped to the installed Consilium executable.
     $policyRoot = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2'
@@ -312,6 +310,9 @@ function Test-NativeAudio {
         $null = Get-ReadyWindow $audioApp
         node ./scripts/windows-preview-audio-smoke.mjs $port $fixture
         if ($LASTEXITCODE -ne 0) {
+            $audioApp.Refresh()
+            if ($audioApp.HasExited) { Write-Output "The test app exited with code $($audioApp.ExitCode)." }
+            else { Write-Output 'The test app process was still running.' }
             $browsers = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='msedgewebview2.exe'" |
                 Where-Object { $_.ParentProcessId -eq $audioApp.Id -or $_.CommandLine -like '*consilium-native-audio-profile*' })
             foreach ($browser in $browsers) {
@@ -325,6 +326,9 @@ function Test-NativeAudio {
             $services = @(Get-Service -Name Audiosrv, AudioEndpointBuilder | ForEach-Object { "$($_.Name)=$($_.Status)" })
             Write-Output "Runner audio devices: $($sounds.Count); services: $($services -join ', ')."
             foreach ($device in $sounds) { Write-Output "Audio device $($device.Name): $($device.Status)." }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue |
+                Where-Object { $_.Message -match '\b(consilium|msedgewebview2)\.exe\b' } |
+                Select-Object -First 3 -ExpandProperty Message | Write-Output
             throw 'The installed Windows audio checks failed.'
         }
         Close-App $audioApp
