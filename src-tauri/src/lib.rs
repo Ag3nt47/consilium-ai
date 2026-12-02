@@ -22,6 +22,7 @@ mod environment_audit;
 mod follow;
 mod link;
 mod lan_notes;
+mod live_turns;
 mod liveui;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
@@ -91,10 +92,13 @@ fn data_override() -> Option<std::path::PathBuf> {
 struct AppState {
     engine: Arc<Engine>,
     security: Arc<security_scan::Scanner>,
+    /// What the window was last told about each running turn (see `live_turn`).
+    live: Arc<live_turns::LiveTurns>,
 }
 
-/// Shows what the engine does in the app's window.
-struct Window(AppHandle);
+/// Shows what the engine does in the app's window. The newest turn and activity updates are also
+/// kept, for a window that wasn't listening when they were sent.
+struct Window(AppHandle, Arc<live_turns::LiveTurns>);
 
 impl engine::Ui for Window {
     fn event(&self, e: &Event) {
@@ -105,9 +109,13 @@ impl engine::Ui for Window {
         }
     }
     fn turn(&self, t: TurnState) {
+        link::note_turn(&t);
+        self.1.turn(&t);
         let _ = self.0.emit(TURN, t);
     }
     fn activity(&self, activity: &engine::AgentActivity) {
+        link::note_activity(activity);
+        self.1.activity(activity);
         let _ = self.0.emit(ACTIVITY, activity);
     }
 }
@@ -507,12 +515,10 @@ fn delete_conversation(state: State<AppState>, id: String) -> Result<(), String>
 }
 
 #[tauri::command]
-fn delete_all_conversations(state: State<AppState>) -> Result<usize, String> {
+async fn delete_all_conversations(state: State<'_, AppState>) -> Result<usize, String> {
     let conversations = state.engine.store.list();
     let ids: Vec<String> = conversations.into_iter().map(|conversation| conversation.id).collect();
-    if ids.iter().any(|id| state.engine.busy(id)) {
-        return Err("stop every running conversation before deleting them all".into());
-    }
+    state.engine.stop_many_and_wait(&ids).await?;
     state.engine.store.delete_many(&ids)
 }
 
@@ -673,6 +679,8 @@ fn open_app(name: String) -> Result<(), String> {
     let mut cmd = {
         let mut c = std::process::Command::new("powershell");
         c.args(["-NoProfile", "-Command", "Start-Process", "-FilePath", &format!("'{name}'")]);
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: only the opened app should appear
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -690,7 +698,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: click PC pressure in the sidebar for a detailed, live summary: CPU and memory in use, free memory, how Consilium is adapting, and each AI's share of this computer. The pressure meter and council member boxes now glow when you hover over them.";
+const WHATS_NEW: &str = "What's new: Delete all conversations now stops active chats, waits for their files to be released, and reliably removes every conversation. Deleted conversations also stay deleted when linked computers send late updates, and file-removal failures are reported instead of silently leaving conversations behind.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
@@ -1029,6 +1037,27 @@ fn stop(state: State<AppState>, id: String) -> bool {
 #[tauri::command]
 fn running(state: State<AppState>) -> Vec<String> {
     state.engine.running_ids()
+}
+
+/// Who is answering in a conversation right now and what each AI is doing, or nothing when its
+/// AIs aren't working. The window asks when it opens a conversation and once its listeners are
+/// ready: the updates themselves are sent only once, and after a restart the resumed turn starts
+/// before the page has loaded, which left every council box idle while the AIs worked.
+#[tauri::command]
+fn live_turn(state: State<AppState>, id: String) -> Option<live_turns::LiveTurn> {
+    if !store::valid_id(&id) {
+        return None;
+    }
+    if !state.engine.busy(&id) {
+        // The turn ended without the window being told (it should always be told).
+        state.live.forget(&id);
+        return None;
+    }
+    // A turn nothing was heard about is still shown as running, without names.
+    Some(state.live.get(&id).unwrap_or_else(|| live_turns::LiveTurn {
+        turn: TurnState { state: "running".into(), ..TurnState::idle(&id) },
+        activities: vec![],
+    }))
 }
 
 /// Whether the `consilium` terminal command is installed, and where.
@@ -1697,7 +1726,8 @@ pub fn run() {
                 let _ = handle.save_window_state(StateFlags::all());
                 restart::request(&handle, &restart_data, false)
             }));
-            let ui = Arc::new(Window(app.handle().clone()));
+            let live = Arc::new(live_turns::LiveTurns::default());
+            let ui = Arc::new(Window(app.handle().clone(), live.clone()));
             let spawn = Box::new(|task: engine::Task| {
                 tauri::async_runtime::spawn(task);
             });
@@ -1737,7 +1767,7 @@ pub fn run() {
                     }
                 });
             }
-            app.manage(AppState { engine, security });
+            app.manage(AppState { engine, security, live });
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
             let handler: link::Handler = Arc::new(move |p: &peer_protocol::PeerPacket| {
@@ -1844,6 +1874,7 @@ pub fn run() {
             send_message,
             stop,
             running,
+            live_turn,
             setup_agent,
             set_api_key,
             add_custom_ai,

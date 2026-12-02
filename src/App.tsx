@@ -2,6 +2,8 @@ import { TypedText, TYPED_THEMES } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
+import { resetAnnouncement } from "./reset-forecast.mjs";
+import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -37,11 +39,14 @@ import {
   type UpdateDownloadStatus,
   type UsageWindow,
   type ModelChoice,
+  type LinkStatus,
 } from "./api";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { VoiceSettings } from "./voicesettings";
 import { AgentVoiceMeter, VoiceVisualizer } from "./visualizer";
-import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateInfo } from "./updates";
+import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
+import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
+import { updateControl } from "./update-control.mjs";
 import { installHoverTips } from "./tooltip";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
@@ -54,7 +59,9 @@ import { TaskBoardPanel } from "./tasks";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
-import { demoAddAi, demoDraft, demoSettings, demoTheme, demoTurn } from "./demo";
+import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
+import { AgentProgress } from "./AgentProgress";
+import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
@@ -93,6 +100,9 @@ const nextBackdrop = (mode: BackdropMode): BackdropMode => mode === "rain" ? "st
 
 type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs };
 const PREFS_KEY = "consilium.prefs";
+/** macOS shows one update button in the main window: no banner, no separate Request / Apply /
+ *  Update Now buttons and no sidebar emblem. Updates there come from GitHub's releases. */
+const ONE_UPDATE_CONTROL = OS === "mac";
 const REQUEST_FLOOR_KEY = "consilium.request-floor.v2";
 
 function loadPrefs(): Prefs {
@@ -891,6 +901,7 @@ function UsagePeriod({ agent, label, windows }: { agent: AgentInfo; label: strin
 
 function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forecast?: ResetForecast | null; claudeResets?: ClaudeResetHistory | null }) {
   const usage = agent.usage;
+  const announcement = resetAnnouncement(forecast?.official);
   const model = usage?.model;
   const plan = usage?.overall?.windows ?? (model ? [] : usage?.windows ?? []);
   return (
@@ -911,10 +922,11 @@ function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forec
       )}
       {forecast && (
         <div className="usage-forecast" title={`Unofficial estimate${forecast.confidence ? `, ${forecast.confidence} confidence` : ""}. Not affiliated with OpenAI.`}>
-          {forecast.official
-            ? `Reset announced: ${forecast.official}`
-            : `Global reset: ${forecast.chance_24h ?? "?"}% chance in 24 h${forecast.chance_48h != null ? ` (${forecast.chance_48h}% in 48 h)` : ""}`}
-          {" · "}
+          <span className="usage-forecast-summary" title={announcement ?? undefined}>
+            {announcement
+              ? `Reset announced: ${announcement}`
+              : `Global reset: ${forecast.chance_24h ?? "?"}% chance in 24 h${forecast.chance_48h != null ? ` (${forecast.chance_48h}% in 48 h)` : ""}`}
+          </span>
           <button title="Open codex-reset.com, the unofficial source of the reset forecast" className="link" onClick={() => openUrl(FORECAST_SITE)}>
             data: codex-reset.com
           </button>
@@ -1077,7 +1089,8 @@ function ordinal(n: number): string {
   return n === 2 ? "2nd" : n === 3 ? "3rd" : `${n}th`;
 }
 
-/** Sidebar fit: steps the sidebar through compactness levels (0 = full, 4 = council list scrolls)
+/** Sidebar fit: steps the sidebar through compactness levels (0 = full, 4 = council list scrolls;
+ *  no level hides the usage meters)
  *  until PC pressure, Add AI and Settings fit on screen. Re-measures on resize and content change. */
 const SIDEBAR_FIT_MAX = 4;
 function useSidebarFit(ref: { current: HTMLElement | null }) {
@@ -1347,6 +1360,7 @@ function saveCachedAgents(agents: AgentInfo[]) {
 export default function App() {
   const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
   const [meshPeers, setMeshPeers] = useState(0);
+  const [linkStatus, setLinkStatus] = useState<LinkStatus | null>(null);
   const updateBackdrop = (change: Partial<BackdropPrefs>) =>
     setPrefs((current) => ({ ...current, backdrop: { ...current.backdrop, ...change } }));
   const cycleBackdrop = useCallback(() => setPrefs((current) => ({
@@ -1459,8 +1473,10 @@ export default function App() {
   const [decidingRequests, setDecidingRequests] = useState<Set<string>>(() => new Set());
   const [requestFloor, setRequestFloor] = useState<number | null>(null);
   const currentRef = useRef<string | null>(null);
+  /** Turn updates received for the open conversation, to tell a snapshot from a newer update. */
+  const turnUpdatesRef = useRef(0);
   const agentRefreshRef = useRef<Promise<void> | null>(null);
-  const usageRefreshRef = useRef(false);
+  const usageRefreshRef = useRef<Promise<void> | null>(null);
   const [forecast, setForecast] = useState<ResetForecast | null>(null);
   const [claudeResets, setClaudeResets] = useState<ClaudeResetHistory | null>(null);
   const [pressure, setPressure] = useState<SystemPressure | null>(null);
@@ -1488,14 +1504,35 @@ export default function App() {
       setRequestingInstallers(false);
     }
   }
-  const markDownloadStarting = useCallback((version: string) => {
-    setDownloadError("");
-    setDownloadStatus({ active: true, version: version.replace(/^v/i, "") });
-  }, []);
-  const markDownloadFailed = useCallback((error: unknown) => {
-    setDownloadStatus({ active: false, version: "" });
-    setDownloadError(`Couldn't prepare the GitHub update: ${String(error)}`);
-  }, []);
+  // What the update emblem shows. A download this window started counts from the moment it is
+  // requested until that request ends: the app's own report (`downloadStatus`, polled) lags a
+  // little behind and also covers downloads started for a linked computer's update.
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [stagingVersion, setStagingVersion] = useState<string | null>(null);
+  const updateChecks = useRef({ running: 0, since: 0, hide: 0 });
+  const updateHooks = useMemo<UpdateCheckHooks>(() => ({
+    onChecking: (active) => {
+      const checks = updateChecks.current;
+      window.clearTimeout(checks.hide);
+      if (active) {
+        if (checks.running++ === 0) checks.since = Date.now();
+        setCheckingUpdate(true);
+      } else if (--checks.running <= 0) {
+        checks.running = 0;
+        // GitHub usually answers within a moment: keep the emblem up long enough to be seen.
+        checks.hide = window.setTimeout(() => setCheckingUpdate(false), Math.max(0, 1200 - (Date.now() - checks.since)));
+      }
+    },
+    onDownloadStart: (version) => {
+      setDownloadError("");
+      setStagingVersion(version.replace(/^v/i, ""));
+    },
+    onDownloadEnd: () => setStagingVersion(null),
+    onDownloadFailure: (error) => setDownloadError(`Couldn't prepare the GitHub update: ${String(error)}`),
+  }), []);
+  const downloadingUpdate = downloadStatus.active || stagingVersion !== null;
+  const downloadingVersion = (downloadStatus.active && downloadStatus.version) || stagingVersion || "";
+  const updatePhase: UpdatePhase | null = downloadingUpdate ? "downloading" : checkingUpdate ? "checking" : null;
 
   // Quick hover explanations for every control that has a title.
   useEffect(() => installHoverTips(), []);
@@ -1513,9 +1550,9 @@ export default function App() {
     api.uiUpdateAvailable().then(setStagedUi).catch(() => undefined);
     // A linked computer is installing an update: look for the release now, so this one follows.
     api.releaseCheckRequested()
-      .then((now) => (now ? checkForUpdate(true, markDownloadStarting, markDownloadFailed).then(setUpdate) : undefined))
+      .then((now) => (now ? checkForUpdate(true, updateHooks).then(setUpdate) : undefined))
       .catch(() => undefined);
-  }, [markDownloadStarting, markDownloadFailed]);
+  }, [updateHooks]);
   useEffect(() => {
     pollStaged();
     const t = setInterval(pollStaged, 4000);
@@ -1533,9 +1570,9 @@ export default function App() {
 
   useEffect(() => {
     const poll = () => api.updateDownloadStatus().then(setDownloadStatus).catch(() => undefined);
-    const t = window.setInterval(poll, downloadStatus.active ? 500 : 4000);
+    const t = window.setInterval(poll, downloadingUpdate ? 500 : 4000);
     return () => window.clearInterval(t);
-  }, [downloadStatus.active]);
+  }, [downloadingUpdate]);
 
   // Screen-only update: swap the page in place; the AIs' work carries on untouched.
   const applyUi = async () => {
@@ -1639,6 +1676,25 @@ export default function App() {
     };
   }, [prefs.bingWallpaper, wallpaperRefresh]);
 
+  /** Shows who is answering in `id` and what each AI is doing, as the app knows it now. Turn and
+   *  activity updates are sent once, when they happen: a window that was still loading (after a
+   *  restart the resumed turn starts first) or was showing another conversation missed them, and
+   *  every council box looked idle while the AIs worked. An update that arrives while this
+   *  snapshot is on its way is newer, so the snapshot is dropped. */
+  const restoreTurn = useCallback((id: string) => {
+    const updatesBefore = turnUpdatesRef.current;
+    api.liveTurn(id)
+      .then((live) => {
+        if (!live || currentRef.current !== id || turnUpdatesRef.current !== updatesBefore) return;
+        setTurn(live.turn);
+        const started = live.activities.map((a) => a.started_at).filter((t) => t > 0);
+        setTurnStartTime((prev) => (started.length ? Math.min(...started) : prev ?? Date.now()));
+        // Activity that arrived meanwhile is newer than the snapshot's.
+        setActivities((previous) => mergeActivitySnapshot(id, previous, live.activities));
+      })
+      .catch(() => undefined);
+  }, []);
+
   const refreshAgents = useCallback(() => {
     // Focus, turn completion and the refresh button can all fire together. Share one request so
     // the provider CLIs are never probed more than once at a time, and update both snapshots as a
@@ -1667,8 +1723,7 @@ export default function App() {
         // Usage probes take several seconds; they update the meters when done without holding up
         // sign-in state or the refresh spinner.
         if (usageRefreshRef.current) return;
-        usageRefreshRef.current = true;
-        api
+        const usageRequest = api
           .usage()
           .then((byId) => setAgents((prev) => prev.map((a) => ({ ...a, usage: byId[a.id] ?? null }))))
           .then(() => api.resetForecast())
@@ -1677,8 +1732,9 @@ export default function App() {
           .then((r) => setClaudeResets(r ?? null))
           .catch(() => undefined)
           .finally(() => {
-            usageRefreshRef.current = false;
+            if (usageRefreshRef.current === usageRequest) usageRefreshRef.current = null;
           });
+        usageRefreshRef.current = usageRequest;
       })
       .catch((e) => setError(`Couldn't refresh the council: ${e}`))
       .finally(() => {
@@ -1688,6 +1744,33 @@ export default function App() {
     agentRefreshRef.current = request;
     return request;
   }, []);
+
+  const agentReadyScheduler = useRef<ReturnType<typeof createAgentReadyScheduler> | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    const scheduler = createAgentReadyScheduler(async () => {
+      // A focus/turn refresh may have started just before the reset. Let it finish, including its
+      // usage probe, then make one genuinely post-reset request instead of coalescing into it.
+      const statusInFlight = agentRefreshRef.current;
+      if (statusInFlight) await statusInFlight.catch(() => undefined);
+      const usageInFlight = usageRefreshRef.current;
+      if (usageInFlight) await usageInFlight.catch(() => undefined);
+      if (disposed) return;
+      await refreshAgents();
+      const refreshedUsage = usageRefreshRef.current;
+      if (refreshedUsage) await refreshedUsage.catch(() => undefined);
+    });
+    agentReadyScheduler.current = scheduler;
+    scheduler.update(agentsRef.current);
+    return () => {
+      disposed = true;
+      scheduler.stop();
+      if (agentReadyScheduler.current === scheduler) agentReadyScheduler.current = null;
+    };
+  }, [refreshAgents]);
+  useEffect(() => {
+    agentReadyScheduler.current?.update(agents);
+  }, [agents]);
 
   const refreshList = useCallback(async () => {
     const reads = conversationReads.current;
@@ -1769,6 +1852,7 @@ export default function App() {
     });
     const un2 = onTurn((t) => {
       if (t.conversation === currentRef.current) {
+        turnUpdatesRef.current += 1;
         setTurn(t.state === "running" ? t : null);
         if (t.state === "running") {
           setTurnStartTime((prev) => prev ?? Date.now());
@@ -1784,7 +1868,11 @@ export default function App() {
     });
     const un3 = onActivity((activity) => {
       if (activity.conversation !== currentRef.current) return;
-      setActivities((previous) => ({ ...previous, [activity.agent]: activity }));
+      setActivities((previous) => mergeActivitySnapshot(activity.conversation, previous, [activity]));
+    });
+    // Updates sent before these listeners were ready are gone, so ask once more what is running.
+    void Promise.all([un2, un3]).then(() => {
+      if (!disposed && currentRef.current) restoreTurn(currentRef.current);
     });
     // Coming back to the window (for example after signing in from the Setup terminal) re-checks
     // the AIs, at most once every 10 seconds.
@@ -1803,7 +1891,7 @@ export default function App() {
       un3.then((f) => f());
       window.removeEventListener("focus", onFocus);
     };
-  }, [refreshAgents, refreshList]);
+  }, [refreshAgents, refreshList, restoreTurn]);
 
   // Checks GitHub at launch and every 30 minutes; a newer release is downloaded and staged, and
   // with automatic install on (Settings → Updates) Consilium installs it and restarts by itself.
@@ -1818,7 +1906,7 @@ export default function App() {
       clearTimeout(timer);
       checking = true;
       lastCheck = Date.now();
-      void checkForUpdate(false, markDownloadStarting, markDownloadFailed)
+      void checkForUpdate(false, updateHooks)
         .then((result) => { if (!disposed) setUpdate(result); })
         .catch(() => undefined)
         .finally(() => {
@@ -1840,11 +1928,12 @@ export default function App() {
       window.removeEventListener("online", onResume);
       document.removeEventListener("visibilitychange", onResume);
     };
-  }, [prefs.autoUpdate, markDownloadStarting, markDownloadFailed]);
+  }, [prefs.autoUpdate, updateHooks]);
 
   useEffect(() => {
     if (!current) return;
     setTurn(null);
+    setTurnStartTime(null);
     setActivities({});
     setRequestFloor(null);
     api.load(current)
@@ -1853,10 +1942,8 @@ export default function App() {
         setRequestFloor(initializeRequestFloor(current, loaded));
       })
       .catch((e) => setError(String(e)));
-    api.running().then((ids) => {
-      if (ids.includes(current)) setTurn(IN_APP ? { conversation: current, state: "running", agent: null, round: 0, rounds: 0 } : demoTurn);
-    });
-  }, [current]);
+    restoreTurn(current);
+  }, [current, restoreTurn]);
 
   useEffect(() => {
     followRef.current = true;
@@ -1986,18 +2073,25 @@ export default function App() {
   }, [showUsage, current, loadTokenUsage]);
 
   const meta = conversations.find((c) => c.id === current);
-  const busy = turn !== null;
+  const busy = turn?.state === "running" && turn.conversation === current;
   // Every AI answers at the same time, so several can be thinking at once.
-  const thinkingIds = turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : [];
+  const thinkingIds = busy ? (turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : []) : [];
   const thinkingNames = thinkingIds.map((id) => senderName(id, agents));
-  const nativeActivity = thinkingIds
+  const progressPeers = linkStatus?.enabled ? linkStatus.peers : [];
+  const peerProgress = getPeerProgressEntries(current, progressPeers);
+  const hasProgress = busy || peerProgress.length > 0;
+  const hasReportedProgress = getProgressEntries(current, turn, activities).some((entry) => entry.percent !== null)
+    || peerProgress.some((entry) => entry.percent !== null);
+  const nativeActivity = [...thinkingIds
     .map((id) => {
       const activity = activities[id];
-      if (!activity) return null;
+      if (!activity || activity.conversation !== current) return null;
       const name = senderName(id, agents);
       return `${name}: ${activity.label}${activity.detail ? ` · ${activity.detail}` : ""}`;
     })
-    .filter((line): line is string => Boolean(line));
+    .filter((line): line is string => Boolean(line)),
+    ...peerProgress.map(({ id, computer, activity }) => `${senderName(id, agents)} (${computer}): ${activity?.label || "Working"}${activity?.detail ? ` · ${activity.detail}` : ""}`),
+  ];
   const thinking = nativeActivity.length
     ? nativeActivity.join("  •  ")
     : thinkingNames.length
@@ -2511,7 +2605,8 @@ export default function App() {
   // The chat whose auto-run setting has arrived. Until it matches `current` the request tray stays
   // hidden, so switching into an auto-run chat never flashes the tray open before it minimizes.
   const [chatAutoRunFor, setChatAutoRunFor] = useState<string | null>(null);
-  const [autoRunAsk, setAutoRunAsk] = useState<{ eventId: string; index: number } | null>(null);
+  // The box that asked for auto-run, or `{}` when it was asked from the composer with no box waiting.
+  const [autoRunAsk, setAutoRunAsk] = useState<{ eventId?: string; index?: number } | null>(null);
   useEffect(() => {
     setChatAutoRunState(false);
     setChatAutoRunFor(null);
@@ -2531,7 +2626,7 @@ export default function App() {
     api.setChatAutoRun(current, true)
       .then((on) => {
         setChatAutoRunState(on);
-        commandActions.run(ask.eventId, ask.index);
+        if (ask.eventId !== undefined && ask.index !== undefined) commandActions.run(ask.eventId, ask.index);
       })
       .catch((err) => setError(`Couldn't turn on auto-run: ${err}`));
   };
@@ -2718,9 +2813,9 @@ export default function App() {
     }
   }
 
-  // Bulk cleanup is deliberately protected by two separate in-app prompts. The backend checks
-  // every conversation before deleting the first one, so a running chat cannot leave a partial
-  // cleanup behind.
+  // Bulk cleanup is deliberately protected by two separate in-app prompts. After the final one,
+  // the backend stops any turns still running before deleting the first conversation, so one old
+  // or stuck turn cannot make the confirmed cleanup appear to do nothing.
   const [deleteAllStep, setDeleteAllStep] = useState<0 | 1 | 2>(0);
   const [deleteAllText, setDeleteAllText] = useState("");
   const [deletingAll, setDeletingAll] = useState(false);
@@ -2801,19 +2896,40 @@ export default function App() {
     }
   }
 
-  async function checkNow() {
+  async function checkNow(): Promise<string> {
     setUpdateNote("Checking…");
+    let note: string;
     try {
-      const u = await checkForUpdate(true, markDownloadStarting, markDownloadFailed);
+      const u = await checkForUpdate(true, updateHooks);
       setUpdate(u);
-      setUpdateNote(
-        !u ? "You're up to date."
-          : u.unreleased ? `Version ${u.latest} is on GitHub but has no installer yet (you have ${u.current}). Build it from source, or ask the AIs to publish a release.`
-          : `Version ${u.latest} is available (you have ${u.current}).`,
-      );
+      note = !u ? "You're up to date."
+        : u.unreleased ? `Version ${u.latest} is on GitHub but has no installer yet (you have ${u.current}). Build it from source, or ask the AIs to publish a release.`
+        : `Version ${u.latest} is available (you have ${u.current}).`;
     } catch (error) {
-      setUpdateNote(`Couldn't check GitHub for updates: ${String(error)}`);
+      note = `Couldn't check GitHub for updates: ${String(error)}`;
     }
+    setUpdateNote(note);
+    return note;
+  }
+
+  // The one update button (macOS): what it shows now, and what a click does.
+  const oneUpdate = updateControl({
+    updating,
+    staged: staged?.version ?? null,
+    screenUpdate: Boolean(stagedUi),
+    phase: updatePhase,
+    downloading: downloadingVersion,
+    available: update ? { version: update.latest, unreleased: Boolean(update.unreleased) } : null,
+  });
+  async function useOneUpdate() {
+    if (oneUpdate.action === "install") return requestUpdate();
+    if (oneUpdate.action === "open" && update) return void openUrl(update.url);
+    if (oneUpdate.action !== "check") return;
+    // As Request App Update does: the linked computers look for the update too.
+    void api.requestPeerUpdate().catch(() => 0);
+    const note = await checkNow();
+    setToast(note);
+    setTimeout(() => setToast(null), 4000);
   }
 
   const notReady = members.filter((a) => !a.available);
@@ -3131,19 +3247,15 @@ export default function App() {
       <div className="fx-scanlines" aria-hidden />
       <aside className="sidebar" ref={sidebarRef}>
         <div className="brand">
-          <img
-            src="/icon.png"
-            alt=""
-            className={`brand-icon${downloadStatus.active ? " update-downloading" : ""}`}
-            title={downloadStatus.active ? `Downloading Consilium ${downloadStatus.version || "update"} from GitHub` : undefined}
-          />
+          <img src="/icon.png" alt="" className="brand-icon" />
           <div>
             <div className="brand-name">Consilium</div>
             <div className="brand-tagline">A council of minds</div>
           </div>
-          {downloadStatus.active && (
+          {updatePhase && !ONE_UPDATE_CONTROL && <UpdateEmblem phase={updatePhase} version={downloadingVersion} className="brand-update" />}
+          {downloadingUpdate && (
             <span className="visually-hidden" role="status">
-              Downloading Consilium {downloadStatus.version || "update"} from GitHub
+              {updateEmblemLabel("downloading", downloadingVersion)}
             </span>
           )}
         </div>
@@ -3442,7 +3554,7 @@ export default function App() {
         className={`main ${wallpaper && prefs.bingWallpaper && !prefs.backdrop.enabled ? "has-wallpaper" : ""}`}
         style={wallpaper && prefs.bingWallpaper ? ({ "--bing-wallpaper": `url(${wallpaper.data_url})` } as React.CSSProperties) : undefined}
       >
-        {update && (
+        {update && !ONE_UPDATE_CONTROL && (
           <div className="banner">
             Consilium {update.latest} {update.unreleased ? "is on GitHub, with no installer yet" : "is available"} (you have {update.current}).
             <button title="Open the new version on GitHub" className="link" onClick={() => openUrl(update.url)}>
@@ -3486,7 +3598,7 @@ export default function App() {
           <div className="topbar-actions">
             <div className="topbar-status">
               <MessagingIndicator />
-              <LinkIndicator onConnectedCount={prefs.backdrop.enabled && prefs.backdrop.mode === "rain" ? setMeshPeers : undefined} />
+              <LinkIndicator onConnectedCount={prefs.backdrop.enabled && prefs.backdrop.mode === "rain" ? setMeshPeers : undefined} onStatus={setLinkStatus} />
               {wallpaper && prefs.bingWallpaper && wallpaper.title && (
                 <span
                   className="wallpaper-pill"
@@ -3604,11 +3716,15 @@ export default function App() {
         {autoRunAsk && (
           <div className="autorun-overlay" role="dialog" aria-modal="true">
             <div className="autorun-dialog">
-              <h3>Auto-run every command in this chat?</h3>
+              <h3>Turn on Auto-run and auto-approve?</h3>
               <p>
                 Every command box an AI posts in this chat will run right away, without asking. That includes
                 commands that delete or overwrite files, rewrite git history, install or uninstall software,
                 stop programs or need admin rights (your computer still shows its own password prompt).
+              </p>
+              <p>
+                With auto-continue enabled, Consilium also approves ordinary REQUEST prompts for you
+                after the AI turn. This setting applies only to this chat on this computer.
               </p>
               <p>
                 Anything that reaches this chat can propose a command, such as a pasted log or a web page an AI
@@ -3617,7 +3733,9 @@ export default function App() {
               </p>
               <div className="autorun-buttons">
                 <button type="button" className="btn deny" onClick={() => setAutoRunAsk(null)}>Cancel</button>
-                <button type="button" className="btn approve" onClick={confirmAutoRun}>Turn on and run this box</button>
+                <button type="button" className="btn approve" onClick={confirmAutoRun}>
+                  {autoRunAsk.eventId !== undefined ? "Turn on and run this box" : "Turn on auto-run"}
+                </button>
               </div>
             </div>
           </div>
@@ -3729,17 +3847,19 @@ export default function App() {
           )}
         </section>
 
-        <div className="thinking-slot">
-          {busy && (
-            <div className={`thinking ${turn?.agent ? `from-${turn.agent}` : ""}`}>
+        <div className={`thinking-slot${hasReportedProgress ? " has-workers" : ""}`}>
+          {hasProgress && (
+            <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}>
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
+                <div className="thinking-title">Explainability</div>
                 <TypedText text={thinking ?? "Working"} enabled={typedActivity} />
                 {turn && turn.rounds > 1 ? ` · round ${turn.round} of ${turn.rounds}` : ""}
                 <span className="cursor" aria-hidden="true">▍</span>
               </div>
             </div>
           )}
+          {hasReportedProgress && <AgentProgress conversation={current} turn={turn} activities={activities} agents={agents} peers={progressPeers} />}
         </div>
 
         <footer className={`composer ${dropping ? "dropping" : ""}`}>
@@ -3787,49 +3907,78 @@ export default function App() {
             >
               Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
             </button>
-            <button
-              type="button"
-              className="btn small request-update"
-              disabled={updating || requestingUpdate || (!staged && !stagedUi && (!current || !members.length))}
-              onClick={requestUpdate}
-              title={
-                staged
-                  ? `Install ${staged.version} now (pauses the AIs and restarts; their work resumes after)`
-                  : stagedUi
-                    ? "Load the staged screen update in place, with no restart"
-                    : "Nothing is staged: ask the AIs to find, build and stage the next update"
-              }
-            >
-              {requestingUpdate ? "Requesting…" : "Request App Update"}
-            </button>
-            {stagedUi && !staged && (
+            {ONE_UPDATE_CONTROL ? (
               <button
-                className="btn small update-now"
-                disabled={updating}
-                onClick={applyUi}
-                title="Load the new screen in place, with no restart. The AIs keep working; if the new screen doesn't start, the previous one comes back by itself."
+                type="button"
+                className={`btn small update-control update-control-${oneUpdate.tone}`}
+                disabled={!oneUpdate.action || requestingUpdate}
+                onClick={() => void useOneUpdate()}
+                title={oneUpdate.title}
               >
-                {updating ? "Applying…" : "Apply Now · instant"}
+                <UpdateEmblem phase={oneUpdate.emblem} version={downloadingVersion} />
+                <span>{oneUpdate.label}</span>
               </button>
-            )}
-            {staged && (
+            ) : (
+              <>
               <button
-                className="btn small update-now"
-                disabled={updating}
-                onClick={updateNow}
-                title={`Pause the AIs, install ${staged.version} (now ${staged.current}) and restart. Their work resumes after the restart.`}
+                type="button"
+                className="btn small request-update"
+                disabled={updating || requestingUpdate || (!staged && !stagedUi && (!current || !members.length))}
+                onClick={requestUpdate}
+                title={
+                  staged
+                    ? `Install ${staged.version} now (pauses the AIs and restarts; their work resumes after)`
+                    : stagedUi
+                      ? "Load the staged screen update in place, with no restart"
+                      : "Nothing is staged: ask the AIs to find, build and stage the next update"
+                }
               >
-                {updating ? "Updating…" : `Update Now · ${staged.version}`}
+                {requestingUpdate ? "Requesting…" : "Request App Update"}
               </button>
+              {stagedUi && !staged && (
+                <button
+                  className="btn small update-now"
+                  disabled={updating}
+                  onClick={applyUi}
+                  title="Load the new screen in place, with no restart. The AIs keep working; if the new screen doesn't start, the previous one comes back by itself."
+                >
+                  {updating ? "Applying…" : "Apply Now · instant"}
+                </button>
+              )}
+              {staged && (
+                <button
+                  className="btn small update-now"
+                  disabled={updating}
+                  onClick={updateNow}
+                  title={`Pause the AIs, install ${staged.version} (now ${staged.current}) and restart. Their work resumes after the restart.`}
+                >
+                  {updating ? "Updating…" : `Update Now · ${staged.version}`}
+                </button>
+              )}
+              </>
             )}
             {current && chatAutoRun && (
               <button
                 type="button"
                 className="btn small autorun-toggle"
+                aria-pressed={true}
                 onClick={stopAutoRun}
-                title="Every command box in this chat runs without asking, and Consilium approves ordinary requests for you. Click to turn auto-run off."
+                title={autoApproves
+                  ? "Auto-run and auto-approve are on for this chat. Click to turn them off."
+                  : "Auto-run is on. Auto-approve is paused because auto-continue is off. Click to turn auto-run off."}
               >
-                Auto-run on · stop
+                {autoApproves ? "Auto-run / auto-approve on · stop" : "Auto-run on · auto-approve paused · stop"}
+              </button>
+            )}
+            {current && !chatAutoRun && chatAutoRunFor === current && (
+              <button
+                type="button"
+                className="btn small autorun-off"
+                aria-pressed={false}
+                onClick={() => setAutoRunAsk({})}
+                title="Auto-run is off in this chat. Click to run every command box here without asking and have Consilium approve ordinary requests for you, after a warning."
+              >
+                Auto-run / auto-approve off · turn on
               </button>
             )}
             <button
@@ -4252,19 +4401,20 @@ export default function App() {
               <button title="Open the list of all Consilium releases on GitHub" className="link" onClick={() => openUrl(RELEASES_URL)}>
                 All releases
               </button>
-              <span className="muted">
-                {downloadStatus.active ? `Downloading Consilium ${downloadStatus.version || "update"} from GitHub…` : updateNote}
+              <span className="muted update-status">
+                {updatePhase && <UpdateEmblem phase={updatePhase} version={downloadingVersion} />}
+                {downloadingUpdate ? `${updateEmblemLabel("downloading", downloadingVersion)}…` : updateNote}
               </span>
             </div>
             {downloadError && <p className="error small" role="status">{downloadError}</p>}
-            <div className="row wrap">
+            {!ONE_UPDATE_CONTROL && <div className="row wrap">
               <button className="btn ghost" disabled={requestingInstallers} onClick={() => void buildInstallers()}>
                 {requestingInstallers ? "Requesting installer builds…" : "Build draft installers"}
               </button>
               <button className="link" onClick={() => openUrl("https://github.com/Ag3nt47/consilium-ai/actions/workflows/release.yml")}>
                 Installer builds
               </button>
-            </div>
+            </div>}
             {installerRequest && (
               <p className="muted small" role="status">
                 {installerRequest.message}{" "}

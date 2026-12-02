@@ -1,0 +1,14 @@
+import type { AgentActivity, LinkPeer, TurnState } from "./api";
+
+export interface ProgressEntry {
+  id: string;
+  activity: AgentActivity | undefined;
+  task: string;
+  percent: number | null;
+  completed: number | null;
+  total: number | null;
+}
+
+export function getProgressEntries(conversation: string | null, turn: TurnState | null, activities: Record<string, AgentActivity>): ProgressEntry[];
+export function getPeerProgressEntries(conversation: string | null, peers: LinkPeer[]): (ProgressEntry & { node: string; computer: string })[];
+export function mergeActivitySnapshot(conversation: string, previous: Record<string, AgentActivity>, snapshot: AgentActivity[]): Record<string, AgentActivity>;

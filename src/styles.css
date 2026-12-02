@@ -217,15 +217,117 @@ code {
   height: 40px;
 }
 
-.brand-icon.update-downloading {
-  animation: update-emblem-pulse 1.15s ease-in-out infinite;
+/* The update emblem: GitHub's mark, with a download arrow while a release is downloading. */
+.update-emblem {
+  display: inline-flex;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  color: var(--text);
+  vertical-align: middle;
 }
 
-@keyframes update-emblem-pulse {
+.update-emblem svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.update-emblem-mark {
+  fill: currentColor;
+}
+
+.update-emblem-badge {
+  fill: var(--accent);
+  stroke: var(--panel);
+  stroke-width: 1.5;
+}
+
+.update-emblem-arrow path,
+.update-emblem-tray {
+  fill: none;
+  stroke: var(--accent-text);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.update-emblem-checking {
+  animation: update-emblem-check 1.2s ease-in-out infinite;
+}
+
+.update-emblem-downloading {
+  animation: update-emblem-glow 1.3s ease-in-out infinite;
+}
+
+.update-emblem-downloading .update-emblem-arrow {
+  animation: update-emblem-arrow 1.3s ease-in-out infinite;
+}
+
+.brand-update {
+  margin-left: auto;
+}
+
+/* The one update button (macOS): the emblem and what it stands for now. */
+.btn.update-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.btn.update-control .update-emblem {
+  width: 16px;
+  height: 16px;
+  color: inherit;
+}
+
+.btn.update-control-ready {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.btn.update-control-busy:disabled {
+  opacity: 1;
+  cursor: progress;
+}
+
+.update-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.update-status .update-emblem {
+  width: 20px;
+  height: 20px;
+}
+
+@keyframes update-emblem-check {
   50% {
-    opacity: 0.72;
-    transform: scale(0.91);
-    filter: drop-shadow(0 0 9px var(--accent));
+    opacity: 0.45;
+  }
+}
+
+@keyframes update-emblem-glow {
+  0%, 100% {
+    filter: drop-shadow(0 0 1px var(--accent));
+  }
+  50% {
+    filter: drop-shadow(0 0 4px var(--accent)) drop-shadow(0 0 10px var(--accent));
+    transform: scale(1.08);
+  }
+}
+
+@keyframes update-emblem-arrow {
+  0%, 100% {
+    transform: translateY(-1.1px);
+  }
+  55% {
+    transform: translateY(0.9px);
   }
 }
 
@@ -242,10 +344,26 @@ code {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .brand-icon.update-downloading {
+  .update-emblem-checking,
+  .update-emblem-downloading,
+  .update-emblem-downloading .update-emblem-arrow {
     animation: none;
-    filter: drop-shadow(0 0 7px var(--accent));
   }
+
+  .update-emblem-downloading {
+    filter: drop-shadow(0 0 5px var(--accent));
+  }
+}
+
+/* "Effects" switched off in Settings: the emblem stays, lit but still. */
+[data-effects="off"] .update-emblem-checking,
+[data-effects="off"] .update-emblem-downloading,
+[data-effects="off"] .update-emblem-downloading .update-emblem-arrow {
+  animation: none;
+}
+
+[data-effects="off"] .update-emblem-downloading {
+  filter: drop-shadow(0 0 5px var(--accent));
 }
 
 .brand-name {
@@ -445,6 +563,14 @@ code {
 
 .usage-forecast .link {
   font-size: inherit;
+}
+
+.usage-forecast-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .cli-note {
@@ -1083,7 +1209,7 @@ pre {
 
 .thinking-slot {
   flex: none;
-  block-size: 56px;
+  min-block-size: 56px;
   padding: 2px clamp(12px, 3vw, 24px) 6px;
   display: flex;
 }
@@ -1111,13 +1237,42 @@ pre {
 .thinking-text {
   min-width: 0;
   align-self: stretch;
-  overflow: auto;
-  overscroll-behavior: contain;
   line-height: 18px;
-  scrollbar-width: thin;
+  white-space: normal;
 }
 
 .thinking .pulse { margin-top: 5px; }
+
+/* Current task progress sits directly to the right of Explainability. */
+.thinking-slot.has-workers {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: auto;
+  gap: 10px;
+  block-size: auto;
+  min-block-size: 104px;
+  max-block-size: none;
+}
+.thinking-slot.has-workers > .thinking {
+  width: auto;
+  max-width: none;
+  min-height: 0;
+}
+.thinking-title { color: var(--text); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; margin-bottom: 4px; }
+.agent-progress { min-width: 0; min-height: 0; max-block-size: 197px; display: flex; flex-direction: column; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 8px 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
+.agent-progress-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.agent-progress-list:focus-visible,
+.thinking-text:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.agent-progress-item { display: grid; grid-template-columns: minmax(56px, auto) minmax(0, 1fr) auto; align-items: baseline; gap: 10px; font-size: 12px; line-height: 17px; }
+.agent-progress-item + .agent-progress-item { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--border); }
+.agent-progress-name { min-width: 0; overflow-wrap: anywhere; font-size: 11px; }
+.agent-progress-task { min-width: 0; overflow-wrap: anywhere; }
+.agent-progress-value { color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 760px) {
+  .thinking-slot.has-workers { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; max-block-size: none; }
+  .thinking-slot.has-workers > .thinking { max-block-size: none; }
+  .agent-progress { max-block-size: 174px; }
+}
 
 .pulse {
   width: 8px;
@@ -1529,8 +1684,13 @@ pre {
 /* ---------- council: Add AI, access, project folder ---------- */
 .sidebar-actions {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
+}
+
+.sidebar-actions .btn {
+  min-width: 0;
+  padding-inline: 8px;
 }
 
 .agent-gemini .agent-name,
@@ -2233,9 +2393,6 @@ button.attachment {
 
 @media (max-height: 600px) {
   .brand-tagline,
-  .agent-kind,
-  .usage-meter,
-  .usage-unavailable,
   .pc-pressure-sub {
     display: none;
   }
@@ -3456,7 +3613,6 @@ button.attachment {
   .agent > .setup-link { grid-column: 2 / -1; justify-self: start; text-align: left; }
   .agent-exhausted-tag { display: block; margin-left: 0; }
   .forecast-pill { display: block; margin-left: 0; margin-top: 2px; width: fit-content; }
-  .usage-label small { display: none; }
 }
 
 /* Shared task checklist in the sidebar. */
@@ -3712,9 +3868,7 @@ button.attachment {
 .conv { flex-shrink: 0; }
 @media (max-height: 760px) {
   .brand-tagline { display: none; }
-  .usage-label small { display: none; }
   .agent { padding: 4px 8px; }
-  .agent-kind { display: none; }
   .pc-pressure-sub { display: none; }
   .sidebar-foot { gap: 4px; }
 }
@@ -3723,18 +3877,14 @@ button.attachment {
    the PC pressure box more compact, until PC pressure, Add AI and Settings fit on screen.
    Level 4 is the last resort: the council list scrolls in its own box instead of being cut off. */
 .sidebar[data-fit="1"], .sidebar[data-fit="2"], .sidebar[data-fit="3"], .sidebar[data-fit="4"] { gap: 6px; padding-top: 8px; padding-bottom: 8px; }
-.sidebar:not([data-fit="0"]) .brand-tagline,
-.sidebar:not([data-fit="0"]) .usage-label small,
-.sidebar:not([data-fit="0"]) .agent-kind { display: none; }
+.sidebar:not([data-fit="0"]) .brand-tagline { display: none; }
 .sidebar:not([data-fit="0"]) .agent { padding: 4px 8px; }
 .sidebar:not([data-fit="0"]) .agent-list { gap: 3px; }
 .sidebar:not([data-fit="0"]) .sidebar-foot { gap: 4px; }
 .sidebar[data-fit="2"] .pc-pressure-sub, .sidebar[data-fit="3"] .pc-pressure-sub, .sidebar[data-fit="4"] .pc-pressure-sub { display: none; }
-.sidebar[data-fit="2"] .usage-row + .usage-row, .sidebar[data-fit="3"] .usage-row + .usage-row, .sidebar[data-fit="4"] .usage-row + .usage-row { display: none; }
 .sidebar[data-fit="2"] .brand-icon, .sidebar[data-fit="3"] .brand-icon, .sidebar[data-fit="4"] .brand-icon { width: 24px; height: 24px; }
-.sidebar[data-fit="3"] .usage-forecast, .sidebar[data-fit="4"] .usage-forecast { display: none; }
-.sidebar[data-fit="3"] .usage-meter, .sidebar[data-fit="3"] .usage-unavailable,
-.sidebar[data-fit="4"] .usage-meter, .sidebar[data-fit="4"] .usage-unavailable { display: none; }
+/* Usage meters and the reset line always stay visible: when space runs out the council list
+   scrolls (level 4) rather than collapsing every card to its name. */
 .sidebar[data-fit="3"] .agent, .sidebar[data-fit="4"] .agent { padding: 3px 8px; }
 .sidebar[data-fit="4"] .agents { flex: 1 1 auto; min-height: 60px; }
 .sidebar[data-fit="4"] .agent-list { flex: 0 1 auto; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }
@@ -4071,6 +4221,8 @@ button.attachment {
 .btn.small-btn.autorun-chat { border-color: #d92d20; color: #f04438; }
 .btn.small.autorun-toggle { border-color: #b42318; background: #d92d20; color: #fff; font-weight: 600; }
 .btn.small.autorun-toggle:hover { background: #b42318; }
+.btn.small.autorun-off { border-color: #d92d20; color: #f04438; }
+.btn.small.autorun-off:hover { background: rgba(217, 45, 32, 0.12); }
 .autorun-overlay { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.55); }
 .autorun-dialog { max-width: 540px; margin: 16px; padding: 20px 22px; border-radius: 10px; background: #1f1f1f; color: #f5f5f5; border: 2px solid #d92d20; }
 .autorun-dialog h3 { margin: 0 0 10px; color: #f04438; }
@@ -4151,9 +4303,9 @@ button.attachment {
 
 /* The explainability boxes (the activity line, task pills and the audit drawer) use the same
    dark frosted glass as the chat messages, in every Glass mode, with brighter text. */
-[data-theme="glass"] :is(.thinking, .task-pill, .task-claim-italic),
-[data-theme="glass"] .main.has-wallpaper :is(.thinking, .task-pill, .task-claim-italic),
-[data-theme="glass"] .app[data-backdrop]:not([data-backdrop="stealth"]) :is(.thinking, .task-pill, .task-claim-italic) {
+[data-theme="glass"] :is(.thinking, .agent-progress, .task-pill, .task-claim-italic),
+[data-theme="glass"] .main.has-wallpaper :is(.thinking, .agent-progress, .task-pill, .task-claim-italic),
+[data-theme="glass"] .app[data-backdrop]:not([data-backdrop="stealth"]) :is(.thinking, .agent-progress, .task-pill, .task-claim-italic) {
   background: rgba(16, 20, 34, 0.65);
   color: #d5d9e3;
   backdrop-filter: blur(14px) saturate(1.2);
