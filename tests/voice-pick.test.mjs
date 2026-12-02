@@ -46,3 +46,15 @@ test("the person's choice wins, and an old base-name choice gets the best varian
   assert.equal(name(pickVoice("claude", [v("Ava (Premium)"), v("Fred")], "Ava")), "Ava (Premium)");
   assert.equal(pickVoice("gpt", []), null);
 });
+
+test("localOnly falls back to the best local voice for the same AI", () => {
+  const voices = [
+    { name: "Microsoft Ryan Online (Natural) - English (United Kingdom)", localService: false },
+    { name: "Microsoft George - English (United Kingdom)", localService: true },
+    { name: "Daniel", localService: true },
+  ];
+  assert.equal(pickVoice("claude", voices).name, voices[0].name);
+  assert.equal(pickVoice("claude", voices, "", true).name, "Daniel");
+  // With no local voice installed, an online one is still better than silence.
+  assert.equal(pickVoice("claude", voices.slice(0, 1), "", true).name, voices[0].name);
+});

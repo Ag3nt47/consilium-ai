@@ -28,7 +28,9 @@ export function voiceBaseName(name) {
  * best quality tier installed: a preferred voice in that tier, then any voice in it, so a Premium
  * or Natural voice beats a basic preferred one. Ties within a tier keep the preference order.
  */
-export function pickVoice(agent, voices, chosen = "") {
+export function pickVoice(agent, voices, chosen = "", localOnly = false) {
+  // Offline, or after an online voice failed: only voices that run on this computer.
+  if (localOnly && voices.some((v) => v.localService)) voices = voices.filter((v) => v.localService);
   if (!voices.length) return null;
   if (chosen) {
     const exact = voices.find((v) => v.name === chosen);

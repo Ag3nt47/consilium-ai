@@ -62,9 +62,18 @@ export function availableVoices(): SpeechSynthesisVoice[] {
   return (synth?.getVoices() ?? []).filter((v) => v.lang.startsWith(lang));
 }
 
+/** Until this time (ms), online voices are skipped because one just failed to speak. */
+let onlineVoicesFailedUntil = 0;
+
+/** True while online voices shouldn't be used: offline, or one failed in the last minute. */
+function localVoicesOnly(): boolean {
+  return navigator.onLine === false || Date.now() < onlineVoicesFailedUntil;
+}
+
 export function voiceFor(agent: string): SpeechSynthesisVoice | null {
-  // Prefers Windows "Natural" and macOS Premium/Enhanced voices; see voice-pick.mjs.
-  return pickVoice(agent, availableVoices(), loadVoiceChoices()[agent]);
+  // Prefers Windows "Natural" and macOS Premium/Enhanced voices; see voice-pick.mjs. Windows
+  // Natural voices run on Microsoft's servers, so offline the best local voice stands in.
+  return pickVoice(agent, availableVoices(), loadVoiceChoices()[agent], localVoicesOnly());
 }
 
 /** Reads a short sample in an AI's voice, for the Settings picker. */
@@ -173,7 +182,23 @@ export class Speaker {
     const done = () => {
       if (gen === this.gen && this.utterance === u) this.next();
     };
-    u.onend = u.onerror = done;
+    let sounded = false;
+    u.onstart = () => {
+      sounded = true;
+    };
+    u.onend = done;
+    u.onerror = (ev: SpeechSynthesisErrorEvent) => {
+      // An online voice that fails before making a sound (no connection, service down) is retried
+      // once with the best local voice, and online voices are skipped for a minute.
+      const retry = !sounded && v && !v.localService && ev.error !== "canceled" && ev.error !== "interrupted";
+      if (retry && gen === this.gen && this.utterance === u) {
+        onlineVoicesFailedUntil = Date.now() + 60_000;
+        this.queue.unshift(item);
+        this.next();
+        return;
+      }
+      done();
+    };
     this.utterance = u;
     synth.speak(u);
     // Advance if the synthesiser has been silent for two checks in a row without telling us.
