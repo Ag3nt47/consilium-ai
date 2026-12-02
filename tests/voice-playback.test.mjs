@@ -206,6 +206,20 @@ playbackTest("offline and explicit installed choices never send a reply to Azure
   }
 });
 
+playbackTest("Azure has distinct built-in voices and stable custom presets", async () => {
+  const { speaker, requests, audio, azureReady } = playback({ voices: [local], azure: true });
+  await azureReady;
+  for (const agent of ["gpt", "claude", "gemini", "grok", "deepseek", "planner", "proofreader", "planner"]) {
+    speaker.say(agent, agent, "A reply.");
+    await settleMedia();
+    audio.at(-1).onended();
+  }
+  const presets = requests.map(({ voice }) => voice);
+  assert.deepEqual(presets.slice(0, 5), ["ava", "ryan", "andrew", "brian", "jenny"]);
+  assert.equal(new Set(presets.slice(0, 7)).size, 7);
+  assert.equal(presets[5], presets[7]);
+});
+
 playbackTest("an Azure failure before playback retries the same reply on-device", async () => {
   let fail;
   const { speaker, spoken, requests, azureReady } = playback({

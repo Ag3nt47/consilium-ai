@@ -2,8 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { IN_APP } from "./api";
 import { OS } from "./platform";
 
-type Voice = "ava" | "ryan" | "andrew";
-const labels: Record<Voice, string> = { ava: "Ava", ryan: "Ryan", andrew: "Andrew" };
+const customVoices = ["amanda", "cora", "christopher", "brandon", "davis", "samuel"] as const;
+type Voice = "ava" | "ryan" | "andrew" | "brian" | "jenny" | typeof customVoices[number];
+const providerVoices = new Map<string, Voice>([
+  ["gpt", "ava"], ["claude", "ryan"], ["gemini", "andrew"], ["grok", "brian"], ["deepseek", "jenny"],
+]);
 
 export const azureSpeechAvailable = IN_APP && OS === "windows";
 let speechRegion: string | null = null;
@@ -25,14 +28,18 @@ export async function saveAzureSpeech(region: string | null, key?: string): Prom
 }
 
 function presetFor(agent: string): Voice {
-  const family = agent.split("-", 1)[0];
-  if (family === "claude") return "ryan";
-  if (family === "gemini") return "andrew";
-  return "ava";
+  const preferred = providerVoices.get(agent.split("-", 1)[0]);
+  if (preferred) return preferred;
+  let hash = 0;
+  for (const character of agent) {
+    hash = (hash * 31 + (character.codePointAt(0) ?? 0)) >>> 0;
+  }
+  return customVoices[hash % customVoices.length];
 }
 
 export function azureVoiceName(agent: string): string {
-  return labels[presetFor(agent)];
+  const name = presetFor(agent);
+  return name[0].toUpperCase() + name.slice(1);
 }
 
 export function azureVoiceFor(agent: string, chosen: string | undefined): Voice | null {

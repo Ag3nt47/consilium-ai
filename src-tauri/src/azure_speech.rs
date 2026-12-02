@@ -13,6 +13,14 @@ pub enum Voice {
     Ava,
     Ryan,
     Andrew,
+    Brian,
+    Jenny,
+    Amanda,
+    Cora,
+    Christopher,
+    Brandon,
+    Davis,
+    Samuel,
 }
 
 impl Voice {
@@ -21,6 +29,14 @@ impl Voice {
             Self::Ava => "en-US-AvaMultilingualNeural",
             Self::Ryan => "en-US-RyanMultilingualNeural",
             Self::Andrew => "en-US-AndrewMultilingualNeural",
+            Self::Brian => "en-US-BrianMultilingualNeural",
+            Self::Jenny => "en-US-JennyMultilingualNeural",
+            Self::Amanda => "en-US-AmandaMultilingualNeural",
+            Self::Cora => "en-US-CoraMultilingualNeural",
+            Self::Christopher => "en-US-ChristopherMultilingualNeural",
+            Self::Brandon => "en-US-BrandonMultilingualNeural",
+            Self::Davis => "en-US-DavisMultilingualNeural",
+            Self::Samuel => "en-US-SamuelMultilingualNeural",
         }
     }
 }
