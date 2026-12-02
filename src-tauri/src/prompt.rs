@@ -790,6 +790,12 @@ finishes. Consilium shows these completed steps and the current task in its live
 never invent a percentage or post repeated progress messages to the conversation.",
         );
     }
+    s.push_str(
+        "\n\nWhen the only useful action is waiting for GitHub checks on a commit, reply with exactly \
+`WAIT: ci <commit SHA>`. Consilium hides that reply and does not call you again in this conversation until \
+those checks finish, the human writes, or someone explicitly @mentions you. Only `ci` waits are supported; \
+never use `WAIT:` for a release, PR, timer, reset, or any other event.",
+    );
     if rounds > 1 {
         s.push_str(&format!(
             "\n\nThis is round {round} of {rounds} of a discussion among the AI participants. Build on, \
@@ -1189,6 +1195,33 @@ fn command_boxes_note(events: &[Event], me: &str, running: impl Fn(&str, usize) 
 /// True when a reply is just "PASS" (nothing to add in a discussion round).
 pub fn is_pass(text: &str) -> bool {
     text.trim().trim_end_matches('.').eq_ignore_ascii_case("pass")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WaitReply {
+    Ci(String),
+    Invalid(String),
+}
+
+/// A whole-reply `WAIT:` directive. Restricting this to CI commits is deliberate: CI has a
+/// terminal-event producer, while release and PR waits would otherwise leave an AI asleep forever.
+pub fn wait_reply(text: &str) -> Option<WaitReply> {
+    let text = text.trim();
+    let rest = crate::store::strip_prefix_ignore_ascii_case(text, "WAIT:")?.trim();
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    if fields.len() != 2 || !fields[0].eq_ignore_ascii_case("ci") {
+        return Some(WaitReply::Invalid(
+            "Unsupported WAIT reply. Use exactly `WAIT: ci <7-40 character commit SHA>`; release and PR waits are not supported."
+                .into(),
+        ));
+    }
+    let commit = fields[1];
+    if !(7..=40).contains(&commit.len()) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(WaitReply::Invalid(
+            "Invalid CI wait. Use exactly `WAIT: ci <7-40 character hexadecimal commit SHA>`.".into(),
+        ));
+    }
+    Some(WaitReply::Ci(commit.to_ascii_lowercase()))
 }
 
 /// Every @mention in `text`, in order: (agent id, the computer it names, if any). "@claude" is
@@ -1675,6 +1708,16 @@ mod tests {
         assert!(!is_pass("PASS on this, but..."));
     }
 
+    #[test]
+    fn wait_detection_accepts_only_a_whole_ci_commit_directive() {
+        assert_eq!(wait_reply(" WAIT: ci AbC1234 "), Some(WaitReply::Ci("abc1234".into())));
+        assert!(matches!(wait_reply("WAIT: release v0.3.68"), Some(WaitReply::Invalid(_))));
+        assert!(matches!(wait_reply("WAIT: pr 397"), Some(WaitReply::Invalid(_))));
+        assert!(matches!(wait_reply("WAIT: ci not-a-sha"), Some(WaitReply::Invalid(_))));
+        assert!(matches!(wait_reply("WAIT: ci abc1234\nchanged nothing"), Some(WaitReply::Invalid(_))));
+        assert_eq!(wait_reply("Still waiting on CI"), None);
+    }
+
     fn members(ids: &[&str]) -> Vec<String> {
         ids.iter().map(|s| s.to_string()).collect()
     }
@@ -1687,6 +1730,7 @@ mod tests {
         assert!(s.contains("You are ChatGPT"));
         assert!(s.contains("Claude (@claude), Gemini (@gemini)"));
         assert!(s.contains("round 2 of 3"));
+        assert!(s.contains("WAIT: ci <commit SHA>") && s.contains("Only `ci` waits are supported"));
         assert!(s.contains("no tools of your own") && s.contains("command box"));
         assert!(!system("gpt", 1, 1, &ctx).contains("round"));
         let m = members(&["gpt", "claude"]);

@@ -387,18 +387,26 @@ pub async fn watch(engine: std::sync::Arc<crate::engine::Engine>) {
                     if s.state != "pass" && s.state != "fail" {
                         continue;
                     }
-                    if !quiet {
-                        if let Some(note) = transition_note(snapshot.get(&key), &s) {
-                            // On a failure, the most recently used conversation for this project
-                            // also asks its AIs to fix it; the others just get the note.
-                            for (i, c) in convs.iter().enumerate() {
-                                if s.state == "fail" && i == 0 {
-                                    let _ = e.note_for_council(c, &format!("{note}\n\n{FIX_ASK}"));
-                                } else {
-                                    let _ = e.note(c, &note);
-                                }
-                            }
-                        }
+                    let changed = (!quiet).then(|| transition_note(snapshot.get(&key), &s)).flatten();
+                    for (i, c) in convs.iter().enumerate() {
+                        let waiting = !crate::waiting::ci_waiters(e.store.dir(), c, &commit).is_empty();
+                        // A wait can be recorded after this terminal state was announced, or the
+                        // state can finish while Consilium is closed. In either case synthesize
+                        // the same terminal note for that waiter instead of waiting for a new CI
+                        // transition that will never come.
+                        let Some(note) = changed
+                            .clone()
+                            .or_else(|| waiting.then(|| transition_note(None, &s).expect("terminal CI state has a note")))
+                        else {
+                            continue;
+                        };
+                        let announce = changed.is_some();
+                        // On a fresh failure, the most recently used conversation for this
+                        // project also asks its council to fix it. A recovered wait wakes only
+                        // the AI that asked to sleep.
+                        let ask_council = announce && s.state == "fail" && i == 0;
+                        let text = if ask_council { format!("{note}\n\n{FIX_ASK}") } else { note };
+                        let _ = e.note_ci(c, &text, &commit, announce, ask_council);
                     }
                     updates.push((key, (commit, s.state.clone())));
                 }

@@ -303,6 +303,7 @@ impl Council {
             !done.passed.contains(a)
                 && agents::by_id(a).is_some()
                 && !crate::switched::is_off(store.dir(), &turn.conversation, a)
+                && !store.is_waiting(&turn.conversation, a)
         });
         for (a, _) in &who {
             state.live.insert(a.clone());
@@ -337,6 +338,9 @@ impl Council {
             st.paused = false;
             st.generation += 1;
             st.latest.insert(message.sender.clone(), message.seq);
+            // A human message always supersedes every external wait in this conversation. Keep
+            // this under the generation lock so an old in-flight WAIT cannot race it back in.
+            let _ = crate::waiting::clear_conversation(s.store.dir(), &s.turn.conversation);
             for t in targets {
                 if agents::by_id(t).is_some()
                     && s.bench.until(t, now_ms()).is_none()
@@ -395,6 +399,8 @@ impl Council {
             let limit = MAX_PULLED_IN * rounds as usize;
             let now = now_ms();
             let mut allowance_changed = false;
+            // An explicit mention is a wake event even when this turn is already running.
+            let _ = crate::waiting::clear_agents(s.store.dir(), &s.turn.conversation, ids);
             for m in ids {
                 if st.pulled_in >= limit {
                     break;
@@ -643,6 +649,49 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (bool
             }
         }
         match result {
+            Ok(reply) if matches!(prompt::wait_reply(&reply.text), Some(prompt::WaitReply::Ci(_))) => {
+                s.bench.clear(&id);
+                answered_again(&s.turn.conversation, &id);
+                // The WAIT text stays out of the chat and future prompts, but its provider usage
+                // remains part of the conversation's accounting.
+                if let Ok(e) = s.store.append_hidden_usage(&s.turn.conversation, &id, reply.usage) {
+                    s.host.event(&e);
+                }
+                let Some(prompt::WaitReply::Ci(commit)) = prompt::wait_reply(&reply.text) else { unreachable!() };
+                let mut st = s.state.lock().unwrap();
+                // A reply begun before the newest human message cannot put the AI back to sleep.
+                if st.generation == asked_in {
+                    *st.answered.entry(id.clone()).or_default() += 1;
+                    if let Err(why) = crate::waiting::set_ci(s.store.dir(), &s.turn.conversation, &id, &commit) {
+                        drop(st);
+                        note_as(&s, CONSILIUM, &format!("Couldn't save {}'s CI wait: {why}", agent.name));
+                        let mut st = s.state.lock().unwrap();
+                        finish_thinking(&s, &mut st, &id);
+                    } else {
+                        finish_thinking(&s, &mut st, &id);
+                    }
+                } else {
+                    finish_thinking(&s, &mut st, &id);
+                }
+                break;
+            }
+            Ok(reply) if matches!(prompt::wait_reply(&reply.text), Some(prompt::WaitReply::Invalid(_))) => {
+                s.bench.clear(&id);
+                answered_again(&s.turn.conversation, &id);
+                let Some(prompt::WaitReply::Invalid(why)) = prompt::wait_reply(&reply.text) else { unreachable!() };
+                if let Ok(e) = s.store.append_with_usage(&s.turn.conversation, &id, "error", vec![], &why, reply.usage) {
+                    s.host.event(&e);
+                    let mut st = s.state.lock().unwrap();
+                    if st.generation == asked_in {
+                        *st.answered.entry(id.clone()).or_default() += 1;
+                    }
+                    finish_thinking(&s, &mut st, &id);
+                    st.latest.insert(id.clone(), e.seq);
+                } else {
+                    finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
+                }
+                break;
+            }
             Ok(reply) if rounds > 1 && prompt::is_pass(&reply.text) => {
                 s.bench.clear(&id);
                 answered_again(&s.turn.conversation, &id);
@@ -680,6 +729,8 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (bool
                 let mut start = Vec::new();
                 {
                     let mut st = s.state.lock().unwrap();
+                    // A local AI's explicit @mention wakes that participant in this conversation.
+                    let _ = crate::waiting::clear_agents(s.store.dir(), &s.turn.conversation, &to);
                     // An answer begun before the human's newest message doesn't use up the
                     // answers that message gave.
                     if st.generation == asked_in {
@@ -907,6 +958,7 @@ mod tests {
 
     struct Fake {
         script: Box<Script>,
+        usage: Option<crate::store::TokenUsage>,
         /// How long each AI takes to answer, in ms.
         delay: HashMap<&'static str, u64>,
         wait_for_gpt: Option<Arc<tokio::sync::Notify>>,
@@ -924,7 +976,8 @@ mod tests {
 
         fn ask(&self, agent: &'static Agent, answer: u32, _rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
             self.asked.lock().unwrap().push((agent.id.to_string(), answer));
-            let r = (self.script)(agent.id, answer, &events).map(|text| AgentReply { text, usage: None, model: None });
+            let usage = self.usage;
+            let r = (self.script)(agent.id, answer, &events).map(|text| AgentReply { text, usage, model: None });
             let d = self.delay.get(agent.id).copied().unwrap_or(10);
             let gate = self.wait_for_gpt.clone().filter(|_| agent.id == "claude");
             let answer_gate = self.answer_gates.iter().find(|gate| gate.agent == agent.id && gate.answer == answer).cloned();
@@ -967,6 +1020,7 @@ mod tests {
     fn fake(script: impl Fn(&str, u32, &[Event]) -> Result<String, String> + Send + Sync + 'static) -> Fake {
         Fake {
             script: Box::new(script),
+            usage: None,
             delay: HashMap::new(),
             wait_for_gpt: None,
             answer_gates: vec![],
@@ -1011,6 +1065,85 @@ mod tests {
 
     fn said(events: &[Event]) -> Vec<(String, String)> {
         events.iter().filter(|e| e.kind == "message" && e.sender != "human").map(|e| (e.sender.clone(), e.text.clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_ci_wait_is_hidden_accounted_and_survives_a_restart() {
+        let (store, c) = setup();
+        let usage = crate::store::TokenUsage { input_tokens: 100, output_tokens: 4, total_tokens: 104, ..Default::default() };
+        let mut first = fake(|_, _, _| Ok("WAIT: ci AbC1234".into()));
+        first.usage = Some(usage);
+        let events = go(&store, &c, Arc::new(first), &["gpt"], 1, Arc::new(Bench::new())).await;
+        assert!(store.is_waiting(&c, "gpt"));
+        assert!(!events.iter().any(|e| e.sender == "gpt" && (e.kind == "message" || e.kind == "system" || e.kind == "error")));
+        assert!(events.iter().any(|e| e.sender == "gpt" && e.kind == "seen" && e.seen.is_empty() && e.usage == Some(usage)));
+
+        let host = Arc::new(fake(|_, _, _| Ok("must not run".into())));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt"]) };
+        let resumed = Council::new(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new());
+        tokio::time::timeout(Duration::from_secs(5), resumed.run()).await.expect("the filtered restart ends");
+        assert!(host.asked.lock().unwrap().is_empty(), "a restart must not invoke a waiting AI");
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_wait_is_visible_and_never_persisted() {
+        let (store, c) = setup();
+        let events = go(
+            &store,
+            &c,
+            Arc::new(fake(|_, _, _| Ok("WAIT: release v0.3.68".into()))),
+            &["gpt"],
+            1,
+            Arc::new(Bench::new()),
+        )
+        .await;
+        assert!(!store.is_waiting(&c, "gpt"));
+        assert!(events.iter().any(|e| {
+            e.sender == "gpt" && e.kind == "error" && e.text.contains("release and PR waits are not supported")
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_new_human_message_clears_wait_and_a_stale_reply_cannot_restore_it() {
+        let (store, c) = setup();
+        let gate = AnswerGate::new("gpt", 1);
+        let mut host = fake(|_, _, events| {
+            let latest = events.iter().rev().find(|e| e.sender == "human").map(|e| e.text.as_str()).unwrap_or("");
+            Ok(if latest == "hello" { "WAIT: ci abc1234" } else { "answered the follow-up" }.into())
+        });
+        host.answer_gates.push(gate.clone());
+        let host = Arc::new(host);
+        let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt"]) };
+        let council = Arc::new(Council::new(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new()));
+        let runner = council.clone();
+        let done = tokio::spawn(async move { runner.run().await });
+
+        gate.wait_started().await;
+        crate::waiting::set_ci(store.dir(), &c, "gpt", "deadbee").unwrap();
+        let human = store.append(&c, "human", "message", vec!["gpt".into()], "follow-up").unwrap();
+        assert!(council.join(&human, &["gpt".into()], &spawn_here));
+        assert!(!store.is_waiting(&c, "gpt"), "the human wakes every waiter in the conversation");
+        gate.release.notify_one();
+        gate.wait_started().await;
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), done).await.expect("the fresh message is answered").unwrap();
+
+        assert!(!store.is_waiting(&c, "gpt"), "the stale WAIT cannot race the human message back in");
+        assert!(said(&store.load(&c).unwrap()).iter().any(|(_, text)| text == "answered the follow-up"));
+    }
+
+    #[tokio::test]
+    async fn an_explicit_ai_mention_clears_and_wakes_that_waiter() {
+        let (store, c) = setup();
+        crate::waiting::set_ci(store.dir(), &c, "claude", "abc1234").unwrap();
+        let host = Arc::new(fake(|id, _, _| {
+            Ok(if id == "gpt" { "@claude check the result" } else { "checked" }.into())
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt", "claude"]) };
+        let council = Council::new(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new());
+        tokio::time::timeout(Duration::from_secs(5), council.run()).await.expect("the mention is answered");
+        assert!(!store.is_waiting(&c, "claude"));
+        assert!(host.asked.lock().unwrap().iter().any(|(id, _)| id == "claude"));
     }
 
     #[tokio::test]

@@ -291,6 +291,9 @@ impl Engine {
             mine.insert(event.id.clone());
             event
         };
+        // A human message is always a wake event. Clear this before a new Council is built, or
+        // its restart-safe wait filter would correctly (but now stale-ly) omit the addressed AI.
+        let _ = crate::waiting::clear_conversation(self.store.dir(), id);
         self.ui.event(&event);
         if !stopped.is_empty() {
             let names: Vec<String> = stopped.iter().map(|s| format!("@{s}")).collect();
@@ -374,6 +377,7 @@ impl Engine {
             t => t.to_string(),
         };
         let event = self.store.append_with_attachments(id, vec![], &text, attachments)?;
+        let _ = crate::waiting::clear_conversation(self.store.dir(), id);
         self.mine.lock().unwrap().insert(event.id.clone());
         self.ui.event(&event);
         Ok(event)
@@ -385,6 +389,9 @@ impl Engine {
     /// `join` and an AI's as `heard`. Otherwise this computer's council members answer it in a
     /// turn of their own, if `may_start` allows (it limits how often AIs alone can start one).
     pub fn from_linked(self: &Arc<Self>, id: &str, event: &Event, may_start: &dyn Fn() -> bool) {
+        if event.sender == "human" {
+            let _ = crate::waiting::clear_conversation(self.store.dir(), id);
+        }
         let members: Vec<String> = self
             .config
             .get()
@@ -401,6 +408,9 @@ impl Engine {
                 .filter(|m| members.contains(m) && !crate::switched::is_off(self.store.dir(), id, m))
                 .collect()
         };
+        if !addressed.is_empty() {
+            let _ = crate::waiting::clear_agents(self.store.dir(), id, &addressed);
+        }
         // As in `send_via`: the turn table is never held while the council takes the message in.
         let mut tried: Option<String> = None;
         let mut allowed: Option<bool> = None;
@@ -834,10 +844,83 @@ don't repeat changes that are already made.",
         }
     }
 
+    /// Posts a terminal CI note, clears matching durable waits, and wakes those waiters. `announce`
+    /// is false when the watcher is recovering a wait for a result it already knew about; in that
+    /// case no note is posted unless a matching waiter exists. A fresh failure can also ask the
+    /// ordinary council to fix it through `ask_council`.
+    pub fn note_ci(
+        self: &Arc<Self>,
+        conversation: &str,
+        text: &str,
+        commit: &str,
+        announce: bool,
+        ask_council: bool,
+    ) -> Result<Option<Event>, String> {
+        let waiters = crate::waiting::take_ci(self.store.dir(), conversation, commit)?;
+        if !announce && waiters.is_empty() {
+            return Ok(None);
+        }
+
+        let mut targets = if announce && ask_council {
+            let members: Vec<String> = self
+                .config
+                .get()
+                .members
+                .into_iter()
+                .filter(|m| !crate::switched::is_off(self.store.dir(), conversation, m))
+                .collect();
+            self.tier_targets(&members)
+        } else {
+            vec![]
+        };
+        let members = self.config.get().members;
+        let wake_waiters: Vec<String> = waiters
+            .iter()
+            .filter(|waiter| {
+                members.contains(waiter)
+                    && crate::agents::by_id(waiter).is_some()
+                    && !crate::switched::is_off(self.store.dir(), conversation, waiter)
+            })
+            .cloned()
+            .collect();
+        for waiter in &wake_waiters {
+            if !targets.contains(waiter) {
+                targets.push(waiter.clone());
+            }
+        }
+
+        let event = match self.store.append(conversation, council::CONSILIUM, "system", targets.clone(), text) {
+            Ok(event) => event,
+            Err(error) => {
+                // Losing the note must not lose the durable wait. A later watcher pass can retry.
+                for waiter in waiters {
+                    let _ = crate::waiting::set_ci(self.store.dir(), conversation, &waiter, commit);
+                }
+                return Err(error);
+            }
+        };
+        self.ui.event(&event);
+
+        let mut running = self.running.lock().unwrap();
+        if let Some(active) = running.get(conversation) {
+            let council = active.council.clone();
+            drop(running);
+            if !wake_waiters.is_empty() {
+                council.mentioned(&event, &wake_waiters, self.spawn.as_ref());
+            }
+            return Ok(Some(event));
+        }
+        if targets.is_empty() {
+            return Ok(Some(event));
+        }
+        let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(Some(event)) };
+        self.begin(&mut running, Pending::new(conversation, targets, 1), Arc::new(lock), event.seq);
+        Ok(Some(event))
+    }
+
     /// A note from Consilium that also asks the council to act on it: posted like `note`, then,
     /// if nobody is answering in this conversation right now, it starts one round for every
-    /// member. Used when GitHub's checks fail, so the AIs pick up the fix without being asked.
-    /// When a turn is already running the note is only posted; the AIs read it in that turn.
+    /// member. Used by non-CI callers that need a fresh council round.
     pub fn note_for_council(self: &Arc<Self>, conversation: &str, text: &str) -> Result<Event, String> {
         // Auto-continue and failed-check rounds skip AIs switched off in this chat.
         let members: Vec<String> = self
@@ -1503,6 +1586,43 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(10), "the turn never ended");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_matching_ci_note_wakes_only_its_durable_waiter() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("ci waiter").unwrap().id;
+        crate::waiting::set_ci(app.store.dir(), &conv, "gpt", "abcdef123456").unwrap();
+        crate::waiting::set_ci(app.store.dir(), &conv, "claude", "7654321").unwrap();
+
+        assert!(app
+            .note_ci(&conv, "GitHub checks passed for app main @abcdef1.", "abcdef1", false, false)
+            .unwrap()
+            .is_some());
+        until_idle(&[&app, &term], &conv).await;
+        assert!(!app.store.is_waiting(&conv, "gpt"));
+        assert!(app.store.is_waiting(&conv, "claude"), "an unrelated commit remains asleep");
+        let events = app.store.load(&conv).unwrap();
+        let note = events.iter().find(|e| e.sender == council::CONSILIUM && e.text.contains("@abcdef1")).unwrap();
+        assert_eq!(note.to, vec!["gpt"]);
+        assert!(events.iter().any(|e| e.sender == "gpt" && e.kind == "message"));
+        assert!(!events.iter().any(|e| e.sender == "claude" && e.kind == "message"));
+
+        assert!(app
+            .note_ci(&conv, "GitHub checks failed for app main @7654321.", "7654321", false, false)
+            .unwrap()
+            .is_some());
+        until_idle(&[&app, &term], &conv).await;
+        assert!(!app.store.is_waiting(&conv, "claude"), "terminal failure wakes the waiter too");
+        assert!(app.store.load(&conv).unwrap().iter().any(|e| e.sender == "claude" && e.kind == "message"));
+
+        let before = app.store.load(&conv).unwrap().len();
+        assert!(app
+            .note_ci(&conv, "GitHub checks failed for app main @deadbee.", "deadbee", false, false)
+            .unwrap()
+            .is_none());
+        assert_eq!(app.store.load(&conv).unwrap().len(), before, "an old unrelated result adds no recovered note");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
