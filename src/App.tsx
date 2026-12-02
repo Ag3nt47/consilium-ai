@@ -1,3 +1,4 @@
+import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
 import { TypedText, TYPED_THEMES } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
@@ -2613,6 +2614,7 @@ export default function App() {
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
+  const dictation = useLocalDictation(voice && canListen);
   voiceRef.current = voice;
   agentsRef.current = agents;
 
@@ -2632,7 +2634,7 @@ export default function App() {
   // and is ignored. Anything else pauses the reply; if a message follows, the reading stops and the
   // message is sent, and if nothing does within five seconds, the reply carries on.
   useEffect(() => {
-    if (!voice || !canListen) return;
+    if (!voice || !canListen || !dictation.ready) return;
     const sp = speakerRef.current!;
     const clearResume = () => {
       window.clearTimeout(resumeTimer.current);
@@ -2649,6 +2651,7 @@ export default function App() {
     };
     const l = new Listener(
       (t) => {
+        if (currentRef.current !== current || !voiceRef.current) return;
         const spoken = sp.speakingText;
         if (spoken) {
           if (!sp.isPaused && !startsInterrupt(t, spoken)) return;
@@ -2661,6 +2664,7 @@ export default function App() {
         setHeard(t);
       },
       (t) => {
+        if (currentRef.current !== current || !voiceRef.current) return;
         const spoken = sp.speakingText;
         if (spoken) {
           if (!sp.isPaused || isEcho(t, spoken)) return;
@@ -2684,7 +2688,7 @@ export default function App() {
       setInterrupting(false);
       setHeard("");
     };
-  }, [voice, current]);
+  }, [voice, current, dictation.ready]);
 
   // Leaving voice chat or the conversation stops any speech.
   useEffect(() => {
@@ -4179,7 +4183,7 @@ export default function App() {
                   </button>
                 </>
               ) : canListen ? (
-                <span className="voice-heard">{heard || "Listening… speak, and your message is sent when you pause. Talk over a reply to interrupt it. Commands start with “Consilium”, like “Consilium, open settings”."}</span>
+                <LocalDictationStatus dictation={dictation} heard={heard} />
               ) : (
                 <span>
                   Speech recognition isn't available in this window. {dictationHint}, then Enter to send.

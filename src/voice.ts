@@ -1,6 +1,14 @@
 // Voice chat: replies read aloud with the system's speech synthesis, and the human's speech
-// transcribed with the WebKit speech recogniser when the window offers one.
+// transcribed locally with Whisper from the shared microphone capture.
 import type { ChatEvent } from "./api";
+import captureWorkletUrl from "./pcm-capture.worklet.js?worker&url";
+import { microphone } from "./microphone.mjs";
+import { createPcmListener, type PcmListener } from "./pcm-listener.mjs";
+import {
+  cancelTranscription,
+  getTranscriptionStatus,
+  transcribePcm,
+} from "./transcription";
 
 /** Whether voice chat is on in a conversation: the latest "Voice chat is on/off" note from Consilium decides. */
 export function voiceOn(events: ChatEvent[]): boolean {
@@ -271,22 +279,19 @@ export class Speaker {
   }
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Recognition = any;
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const RecognitionCtor: (new () => Recognition) | undefined =
-  typeof window !== "undefined" ? (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition : undefined;
-export const canListen = RecognitionCtor !== undefined;
+export const canListen =
+  typeof window !== "undefined" &&
+  "__TAURI_INTERNALS__" in window &&
+  typeof globalThis.navigator?.mediaDevices?.getUserMedia === "function" &&
+  typeof globalThis.AudioWorkletNode === "function";
 
-/**
- * Listens continuously. Interim text goes to `onInterim`; once the human has been quiet for
- * `pauseMs` after speaking, the whole utterance goes to `onUtterance`.
- */
+interface ListenerRun {
+  recorder: PcmListener | null;
+}
+
+/** Local speech recognition. Stopping discards pending audio and late results. */
 export class Listener {
-  private rec: Recognition | null = null;
-  private wanted = false;
-  private final = "";
-  private timer: number | undefined;
+  private run: ListenerRun | null = null;
 
   constructor(
     private onInterim: (text: string) => void,
@@ -296,64 +301,58 @@ export class Listener {
   ) {}
 
   start() {
-    if (!RecognitionCtor || this.wanted) return;
-    this.wanted = true;
-    this.open();
+    if (this.run) return;
+    if (!canListen) {
+      this.onError("Local microphone recording is unavailable in this window.");
+      return;
+    }
+    const run: ListenerRun = { recorder: null };
+    this.run = run;
+    void this.open(run);
   }
 
-  private open() {
-    if (!RecognitionCtor) return;
-    const rec = new RecognitionCtor();
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.lang = navigator.language || "en-US";
-    rec.onresult = (ev: Recognition) => {
-      let interim = "";
-      for (let i = ev.resultIndex; i < ev.results.length; i++) {
-        const r = ev.results[i];
-        if (r.isFinal) this.final += r[0].transcript + " ";
-        else interim += r[0].transcript;
-      }
-      this.onInterim((this.final + interim).trim());
-      window.clearTimeout(this.timer);
-      this.timer = window.setTimeout(() => this.flush(), this.pauseMs);
-    };
-    rec.onerror = (ev: Recognition) => {
-      if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-        this.wanted = false;
-        this.onError("Consilium isn't allowed to use the microphone or speech recognition. Allow it in System Settings → Privacy & Security, then switch voice chat on again.");
-      }
-    };
-    // The recogniser stops by itself after a while; keep it going while voice chat wants it.
-    rec.onend = () => {
-      if (this.wanted && this.rec === rec) setTimeout(() => this.wanted && this.rec === rec && this.open(), 250);
-    };
-    this.rec = rec;
+  private fail(run: ListenerRun, error: unknown) {
+    if (this.run !== run) return;
+    this.stop();
+    this.onError(error instanceof Error ? error.message : String(error));
+  }
+
+  private async open(run: ListenerRun) {
     try {
-      rec.start();
-    } catch {
-      /* already started */
+      const status = await getTranscriptionStatus();
+      if (this.run !== run) return;
+      if (!status.installed) {
+        throw new Error(
+          "Choose Download local speech model in the voice controls first.",
+        );
+      }
+
+      run.recorder = createPcmListener({
+        microphone,
+        transcribe: transcribePcm,
+        cancel: cancelTranscription,
+        workletUrl: captureWorkletUrl,
+        pauseMs: this.pauseMs,
+      }, {
+        onTranscript: (text) => {
+          if (this.run !== run) return;
+          // Whisper supplies final words. Run the existing interruption check
+          // with those words before delivering the completed utterance.
+          this.onInterim(text);
+          if (this.run === run) this.onUtterance(text);
+        },
+        onError: (message) => this.fail(run, message),
+      });
+      await run.recorder.start();
+    } catch (error) {
+      this.fail(run, error);
     }
   }
 
-  private flush() {
-    const text = this.final.trim();
-    this.final = "";
-    if (text) this.onUtterance(text);
-  }
-
-  /** Stops listening. Anything heard but not yet sent is dropped. */
   stop() {
-    this.wanted = false;
-    window.clearTimeout(this.timer);
-    this.final = "";
-    const rec = this.rec;
-    this.rec = null;
-    try {
-      rec?.abort();
-    } catch {
-      /* not running */
-    }
+    const run = this.run;
+    this.run = null;
+    run?.recorder?.stop();
   }
 }
 
