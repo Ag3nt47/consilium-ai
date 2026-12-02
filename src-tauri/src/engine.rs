@@ -618,7 +618,8 @@ impl Engine {
         let members = self.automatic_members(conv, &self.config.get().members);
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
-        let requested = crate::autocontinue::targets(&events, &local, &members, auto_run);
+        let wake = crate::autocontinue::wake(&events, &local, &members, auto_run);
+        let requested = wake.woken.clone();
         // Apply standby-model tiering after ownership: an unrelated flagship AI must not
         // displace a local model that already owns the only actionable task.
         let targets = select_tier_targets(&requested, agents::is_local_id, |_| true);
@@ -634,6 +635,7 @@ impl Engine {
         match crate::autocontinue::decide_with(&decision_events, &board, auto_run, pending) {
             crate::autocontinue::Decision::Continue(note) => {
                 if !targets.is_empty() {
+                    let note = format!("{note}\n{}", wake.tally());
                     let _ = self.note_for_targets(conv, &note, targets);
                 }
             }

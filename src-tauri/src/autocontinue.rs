@@ -118,16 +118,103 @@ pub fn decision_board(local: &Board, targets: &[String]) -> Board {
     board
 }
 
+/// Who one automatic round wakes, and how many candidates it leaves asleep and why.
+#[derive(Debug, Default, PartialEq)]
+pub struct Wake {
+    pub woken: Vec<String>,
+    /// Their last word was "waiting" (or PASS) and nothing since has addressed them.
+    pub skipped_waiting: usize,
+    /// No open task of theirs, no unowned task, and no approved request of theirs.
+    pub skipped_no_task: usize,
+}
+
+impl Wake {
+    /// A short tally for the round's note, so idle invocations saved can be measured.
+    pub fn tally(&self) -> String {
+        format!(
+            "Woke {}; skipped {} waiting and {} with no open task.",
+            self.woken.len(),
+            self.skipped_waiting,
+            self.skipped_no_task
+        )
+    }
+}
+
 /// Only a candidate with actionable work (or genuinely unassigned work) is asked
 /// again automatically. Auto-run's outstanding local approvals still resume their own asker,
 /// even if that request did not create a task. Direct human asks do not use this filter.
 pub fn targets(events: &[Event], local: &Board, candidates: &[String], auto_run: bool) -> Vec<String> {
+    wake(events, local, candidates, auto_run).woken
+}
+
+/// `targets`, with the skipped counts. A candidate whose newest message since the human wrote
+/// only said it is waiting is left asleep until something wakes it: a Consilium note (a CI or
+/// release result), a command box's output, or a message addressed to it. Rounds of every AI
+/// re-posting "still waiting" were the largest token cost of a long auto-continued chat.
+pub fn wake(events: &[Event], local: &Board, candidates: &[String], auto_run: bool) -> Wake {
     let open: Vec<_> = local.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
-    let waiting = if auto_run { unanswered_owned(&events[since_human_start(events)..]) } else { vec![] };
-    candidates.iter().filter(|id| {
-        open.iter().any(|t| t.owner.as_ref().is_none_or(|owner| owner == *id))
-            || waiting.iter().any(|(asker, _)| asker == *id)
-    }).cloned().collect()
+    let since = &events[since_human_start(events)..];
+    let asking = if auto_run { unanswered_owned(since) } else { vec![] };
+    let mut wake = Wake::default();
+    for id in candidates {
+        let asks = asking.iter().any(|(asker, _)| asker == id);
+        if !asks && !open.iter().any(|t| t.owner.as_ref().is_none_or(|owner| owner == id)) {
+            wake.skipped_no_task += 1;
+        } else if !asks && asleep(since, id) {
+            wake.skipped_waiting += 1;
+        } else {
+            wake.woken.push(id.clone());
+        }
+    }
+    wake
+}
+
+/// Lines that make a message more than a status report.
+const ACTION_PREFIXES: [&str; 5] = ["TASK:", "REQUEST:", "REMEMBER:", "ADD_AI:", "WITHDRAW:"];
+
+/// How a short status-only reply opens. Matched at the start only, so "Merged #396; waiting on
+/// the release" (real progress) still wakes its author next round.
+const WAITING_OPENERS: [&str; 9] = [
+    "wait:", "waiting", "still waiting", "i'm waiting", "i'm still waiting", "i am still waiting",
+    "nothing has changed", "nothing changed", "nothing to act on",
+];
+
+/// A reply that only reports waiting: PASS, a "had nothing to add" note, `WAIT: <event>`, or a
+/// short message whose first sentence says it is waiting or that nothing changed.
+pub fn is_waiting_line(e: &Event) -> bool {
+    if e.kind == "system" {
+        return e.sender != CONSILIUM && e.text.ends_with("had nothing to add.");
+    }
+    if e.kind != "message" {
+        return false;
+    }
+    let text = e.text.trim();
+    if crate::prompt::is_pass(text) {
+        return true;
+    }
+    if text.len() > 600
+        || text.contains("```")
+        || !e.requests.is_empty()
+        || text.lines().any(|l| ACTION_PREFIXES.iter().any(|p| l.trim_start().starts_with(p)))
+    {
+        return false;
+    }
+    let first = text.split(['.', '\n']).next().unwrap_or("").trim().to_ascii_lowercase().replace('’', "'");
+    WAITING_OPENERS.iter().any(|o| first.starts_with(o))
+}
+
+/// `id`'s newest local word since the human wrote was a waiting line, and nothing after it is
+/// for them: no Consilium note other than auto-continue's own, no human event (a box's output),
+/// and no message addressed to them.
+fn asleep(since_human: &[Event], id: &str) -> bool {
+    let mine = |e: &Event| e.sender == id && e.via.is_none() && (e.kind == "message" || e.kind == "system");
+    let Some(i) = since_human.iter().rposition(mine) else { return false };
+    is_waiting_line(&since_human[i])
+        && !since_human[i + 1..].iter().any(|e| {
+            e.sender == "human"
+                || (e.sender == CONSILIUM && !is_auto_note(e))
+                || (e.kind == "message" && e.sender != id && (e.to.iter().any(|t| t == id) || crate::prompt::mentioned_agents(&e.text).iter().any(|t| t == id)))
+        })
 }
 
 /// Switched-off or foreign AIs' approvals must not hold up or restart this local council.
@@ -768,5 +855,62 @@ mod tests {
         }
         many.push(ev(99, 99, "claude", "message", "REQUEST: again?", vec!["again?".into()]));
         assert!(matches!(decide(&many, &empty, true), Decision::Continue(t) if t.contains("Approved: again?")));
+    }
+
+    #[test]
+    fn a_waiting_owner_sleeps_until_something_is_for_it() {
+        let members = ids(&["claude", "gpt"]);
+        let mut b = board(Status::Doing, 1);
+        b.tasks[0].owner = None; // unowned: both are candidates
+        let base = vec![
+            ev(1, 10, "human", "message", "go", vec![]),
+            ev(2, 20, "claude", "message", "Waiting on CI for b10275e; nothing changed.", vec![]),
+            ev(3, 30, "gpt", "message", "PASS", vec![]),
+        ];
+        let w = wake(&base, &b, &members, true);
+        assert!(w.woken.is_empty());
+        assert_eq!(w.skipped_waiting, 2);
+        assert_eq!(w.tally(), "Woke 0; skipped 2 waiting and 0 with no open task.");
+
+        // A CI note wakes everyone waiting; auto-continue's own note doesn't.
+        let mut own = base.clone();
+        own.push(ev(4, 40, CONSILIUM, "system", &format!("{PREFIX} (round 2)"), vec![]));
+        assert_eq!(wake(&own, &b, &members, true).skipped_waiting, 2);
+        let mut ci = base.clone();
+        ci.push(ev(4, 40, CONSILIUM, "system", "GitHub checks passed for x main @abc (1 workflow).", vec![]));
+        assert_eq!(wake(&ci, &b, &members, true).woken, members);
+
+        // An @mention from a third AI wakes only the AI it names.
+        let members3 = ids(&["claude", "gpt", "gemini"]);
+        let mut named = base.clone();
+        named.push(ev(4, 40, "gemini", "message", "WAIT: ci abc", vec![]));
+        named.push(ev(5, 50, "gemini", "message", "Waiting. @claude please merge #397 now that it's green", vec![]));
+        let w = wake(&named, &b, &members3, true);
+        assert_eq!(w.woken, ids(&["claude"]));
+        assert_eq!(w.skipped_waiting, 2);
+    }
+
+    #[test]
+    fn work_and_actions_are_never_waiting_lines() {
+        let line = |t: &str| is_waiting_line(&ev(1, 1, "claude", "message", t, vec![]));
+        assert!(line("PASS"));
+        assert!(line("WAIT: ci b10275e"));
+        assert!(line("Still waiting for main's CI to pass. Nothing has changed."));
+        assert!(!line("Merged #396 as ca5a003; waiting on the release next."));
+        assert!(!line("Waiting on CI.\nTASK: done #4"));
+        assert!(!line("Waiting on the box below:\n```bash\nls\n```"));
+        assert!(!is_waiting_line(&ev(1, 1, "claude", "message", "Waiting for you", vec!["ok?".into()])));
+        assert!(is_waiting_line(&ev(1, 1, "gpt", "system", "ChatGPT had nothing to add.", vec![])));
+    }
+
+    #[test]
+    fn no_task_and_waiting_are_counted_apart() {
+        let members = ids(&["claude", "gemini"]);
+        let events = vec![
+            ev(1, 10, "human", "message", "go", vec![]),
+            ev(2, 20, "claude", "message", "PASS", vec![]),
+        ];
+        let w = wake(&events, &board(Status::Doing, 1), &members, true);
+        assert_eq!((w.woken.len(), w.skipped_waiting, w.skipped_no_task), (0, 1, 1));
     }
 }
