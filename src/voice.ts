@@ -1,6 +1,7 @@
 // Voice chat: replies read aloud with the system's speech synthesis, and the human's speech
 // transcribed with the WebKit speech recogniser when the window offers one.
 import type { ChatEvent } from "./api";
+import { pickVoice } from "./voice-pick.mjs";
 
 /** Whether voice chat is on in a conversation: the latest "Voice chat is on/off" note from Consilium decides. */
 export function voiceOn(events: ChatEvent[]): boolean {
@@ -33,12 +34,6 @@ export const canSpeak = synth !== null;
 
 // Each AI keeps the same voice; pitch differs too in case the system has only one voice.
 const PITCH: Record<string, number> = { gpt: 1.0, claude: 0.9, gemini: 1.12 };
-// Preferred system voices per AI, best first, so each sounds distinct without any setup.
-const PREFERRED: Record<string, string[]> = {
-  claude: ["Daniel", "Arthur", "Oliver", "Rishi", "Fred"],
-  gpt: ["Samantha", "Ava", "Allison", "Susan", "Victoria"],
-  gemini: ["Reed", "Evan", "Nathan", "Aaron", "Tom", "Alex"],
-};
 const VOICES_KEY = "consilium.voices";
 
 /** The human's chosen voice per AI (voice name), or none for automatic. */
@@ -68,23 +63,8 @@ export function availableVoices(): SpeechSynthesisVoice[] {
 }
 
 export function voiceFor(agent: string): SpeechSynthesisVoice | null {
-  const voices = availableVoices();
-  if (!voices.length) return null;
-  const chosen = loadVoiceChoices()[agent];
-  const byName = (n: string) => voices.find((v) => v.name === n || v.name.startsWith(n + " "));
-  if (chosen) {
-    const v = byName(chosen);
-    if (v) return v;
-  }
-  for (const n of PREFERRED[agent] ?? []) {
-    const v = byName(n);
-    if (v) return v;
-  }
-  const local = voices.filter((v) => v.localService);
-  const pool = local.length ? local : voices;
-  let h = 0;
-  for (const c of agent) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return pool[h % pool.length];
+  // Prefers Windows "Natural" and macOS Premium/Enhanced voices; see voice-pick.mjs.
+  return pickVoice(agent, availableVoices(), loadVoiceChoices()[agent]);
 }
 
 /** Reads a short sample in an AI's voice, for the Settings picker. */
