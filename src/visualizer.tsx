@@ -3,6 +3,7 @@
 // connected to the speakers). The system's read-aloud voice exposes no audio samples, so the AI side
 // is a speaking-state animation rather than a measurement.
 import { useEffect, useRef, useState } from "react";
+import { fillSpectrumBands, microphone, type MicrophoneSnapshot } from "./microphone.mjs";
 
 export type VisualizerStyle = "bars" | "orb";
 const KEY = "consilium.visualizer";
@@ -16,29 +17,6 @@ export function savedVisualizerStyle(): VisualizerStyle {
   }
 }
 
-/** Opens the microphone for levels only. Returns null if the window or the user doesn't allow it. */
-async function openMic(): Promise<{ analyser: AnalyserNode; close: () => void } | null> {
-  try {
-    if (!navigator.mediaDevices?.getUserMedia) return null;
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const Ctx = window.AudioContext ?? (window as any).webkitAudioContext;
-    const ctx: AudioContext = new Ctx();
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 64;
-    analyser.smoothingTimeConstant = 0.8;
-    ctx.createMediaStreamSource(stream).connect(analyser); // never to ctx.destination: no feedback
-    return {
-      analyser,
-      close: () => {
-        stream.getTracks().forEach((t) => t.stop());
-        void ctx.close();
-      },
-    };
-  } catch {
-    return null;
-  }
-}
 
 const STYLE_EVENT = "consilium-visualizer-style";
 
@@ -129,21 +107,18 @@ export function VoiceVisualizer({ speaker, active }: { speaker: "user" | "ai"; a
   const [style, setStyle] = useVisualizerStyle();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const orbRef = useRef<HTMLDivElement | null>(null);
-  const micRef = useRef<{ analyser: AnalyserNode; close: () => void } | null>(null);
+  const micRef = useRef<MicrophoneSnapshot | null>(null);
   const [live, setLive] = useState(false);
 
-  // The microphone is open only while it's the human's turn to speak.
+  // Observe the transcription capture without opening another microphone stream.
   useEffect(() => {
     if (!active || speaker !== "user") return;
-    let cancelled = false;
-    void openMic().then((m) => {
-      if (cancelled) return m?.close();
-      micRef.current = m;
-      setLive(m !== null);
+    const unsubscribe = microphone.subscribe((capture) => {
+      micRef.current = capture;
+      setLive(capture !== null);
     });
     return () => {
-      cancelled = true;
-      micRef.current?.close();
+      unsubscribe();
       micRef.current = null;
       setLive(false);
     };
@@ -160,14 +135,17 @@ export function VoiceVisualizer({ speaker, active }: { speaker: "user" | "ai"; a
       if (mic) {
         const full = new Uint8Array(mic.analyser.frequencyBinCount);
         mic.analyser.getByteFrequencyData(full);
-        for (let i = 0; i < BINS; i++) data[i] = full[Math.min(full.length - 1, i)];
-      } else {
-        // Speaking-state animation: smooth, speech-like motion, quieter for the idle microphone.
-        const amp = speaker === "ai" ? 150 : 40;
+        fillSpectrumBands(full, data);
+      } else if (speaker === "ai") {
+        // Speaking-state animation; system speech exposes no audio samples.
+        const amp = 150;
         for (let i = 0; i < BINS; i++) {
           const v = Math.sin(t / 180 + i * 0.7) * 0.5 + Math.sin(t / 97 + i * 1.9) * 0.3 + Math.sin(t / 410) * 0.2;
           data[i] = Math.max(8, Math.min(255, amp * (0.55 + 0.45 * v) * (1 - i / (BINS * 1.6))));
         }
+      } else {
+        // No capture means no measured microphone activity.
+        data.fill(0);
       }
       const canvas = canvasRef.current;
       if (style === "bars" && canvas) {
@@ -206,14 +184,14 @@ export function VoiceVisualizer({ speaker, active }: { speaker: "user" | "ai"; a
     setStyle(style === "bars" ? "orb" : "bars");
   }
 
-  const who = speaker === "user" ? (live ? "your microphone level" : "listening") : "an AI speaking";
+  const who = speaker === "user" ? (live ? "your measured microphone level" : "waiting for microphone audio") : "AI speaking animation (not measured audio)";
   return (
     <button
       type="button"
       className={`voice-viz ${style} ${speaker}`}
       onClick={toggle}
       title={`Shows ${who}. Click to switch to ${style === "bars" ? "the pulsing orb" : "spectrum bars"}.`}
-      aria-label={`Voice visualizer (${style === "bars" ? "spectrum bars" : "pulsing orb"}); click to switch style`}
+      aria-label={`Voice visualizer: ${who} (${style === "bars" ? "spectrum bars" : "pulsing orb"}); click to switch style`}
     >
       {style === "bars" ? <canvas ref={canvasRef} width={96} height={22} /> : <div ref={orbRef} className="voice-orb" />}
     </button>
