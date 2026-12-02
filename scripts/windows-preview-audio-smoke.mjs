@@ -386,10 +386,14 @@ async function testVoiceChat() {
   const pause = () => new Promise((resolve) => setTimeout(resolve, 80));
   const voiceToggle = () => document.querySelector("button.voice-toggle");
   try {
+    let previousActive;
+    for (let i = 0; i < 125 && !previousActive; i++) {
+      previousActive = document.querySelector(".conv.active");
+      if (!previousActive) await pause();
+    }
+    if (!previousActive) throw new Error("The previous conversation is not visibly active");
     const conversationsBefore = await runtime.invoke("list_conversations");
     const previousIds = new Set(conversationsBefore.map(({ id }) => id));
-    const previousActive = document.querySelector(".conv.active");
-    if (!previousActive) throw new Error("The previous conversation is not visibly active");
     const previousMatches = conversationsBefore.filter(({ title }) => title === previousActive.title);
     if (previousMatches.length !== 1) {
       throw new Error("The previous active conversation could not be identified unambiguously");
@@ -399,8 +403,8 @@ async function testVoiceChat() {
     const sentinelEvent = await runtime.invoke("set_voice", { id: previousMatches[0].id, on: false });
     let previousMessageSentinel;
     for (let i = 0; i < 125 && !previousMessageSentinel; i++) {
-      previousMessageSentinel = [...document.querySelectorAll("article.msg")]
-        .find((article) => article.textContent.includes(sentinelEvent.text));
+      previousMessageSentinel = [...document.querySelectorAll(".messages .note.note-system")]
+        .find((note) => note.textContent.includes(sentinelEvent.text));
       if (!previousMessageSentinel) await pause();
     }
     if (!previousMessageSentinel) throw new Error("The previous-chat message sentinel did not render");
