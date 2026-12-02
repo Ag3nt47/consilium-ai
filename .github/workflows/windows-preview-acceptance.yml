@@ -65,6 +65,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not download the Windows preview.' }
           "CONSILIUM_PREVIEW_DIR=$output" >> $env:GITHUB_ENV
 
+      - name: Fetch the published update baseline
+        if: inputs.native_audio
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'consilium-published-baseline'
+          gh release download v0.3.67 --repo $env:GITHUB_REPOSITORY --pattern 'Consilium-Windows-Setup.exe' --dir $directory
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the published Windows baseline.' }
+          $baseline = Join-Path $directory 'Consilium-Windows-Setup.exe'
+          if ((Get-FileHash -LiteralPath $baseline).Hash -ne 'fb8206ff7a6f3c0db88da06d5f025949c975ce17b4ed41b044bd90795ca18c47') {
+            throw 'The published v0.3.67 installer did not match its release checksum.'
+          }
+          "CONSILIUM_BASELINE_INSTALLER=$baseline" >> $env:GITHUB_ENV
+
       - name: Verify installed instance behavior
         shell: pwsh
         env:
@@ -75,6 +90,7 @@ jobs:
           if ($installers.Count -ne 1) { throw 'Expected exactly one Windows installer.' }
           $checks = @{
             Installer = $installers[0].FullName
+            BaselineInstaller = $env:CONSILIUM_BASELINE_INSTALLER
             CheckProfiles = $env:CHECK_PROFILE_LOCKS -eq 'true'
             CheckAudio = $env:CHECK_NATIVE_AUDIO -eq 'true'
           }

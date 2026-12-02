@@ -1,5 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$Installer,
+    [string]$BaselineInstaller,
     [switch]$CheckProfiles,
     [switch]$CheckAudio
 )
@@ -36,8 +37,8 @@ function Wait-For([scriptblock]$Condition, [string]$Failure, [int]$Seconds = 20)
     throw $Failure
 }
 
-function Install-Preview {
-    $setup = Start-Process -FilePath $Installer -ArgumentList '/S', '/UPDATE' -Wait -PassThru
+function Install-Preview([string]$Package = $Installer) {
+    $setup = Start-Process -FilePath $Package -ArgumentList '/S', '/UPDATE' -Wait -PassThru
     if ($setup.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $installed -PathType Leaf)) {
         throw "Windows preview installation failed with exit code $($setup.ExitCode)."
     }
@@ -134,7 +135,25 @@ try {
     $appData = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
     $defaultDirectory = Join-Path $appData 'io.github.ag3nt47.consilium'
     New-TestDirectory $defaultDirectory
-    Install-Preview
+    $marker = Join-Path $defaultDirectory 'preview-acceptance-marker.txt'
+    if ($BaselineInstaller) {
+        Install-Preview $BaselineInstaller
+        $baselineHash = (Get-FileHash -LiteralPath $installed).Hash
+        $baselineApp = Start-App
+        $null = Get-ReadyWindow $baselineApp
+        Close-App $baselineApp
+        'preserve this profile' | Set-Content -LiteralPath $marker
+        Install-Preview
+        if ($baselineHash -eq (Get-FileHash -LiteralPath $installed).Hash) {
+            throw 'The update left the published v0.3.67 binary in place.'
+        }
+        if ((Get-Content -LiteralPath $marker) -ne 'preserve this profile') {
+            throw 'The update from published v0.3.67 did not preserve the existing profile.'
+        }
+        Write-Output 'The standard update replaced the published v0.3.67 executable and preserved its profile.'
+    } else {
+        Install-Preview
+    }
     if ($CheckAudio) { Test-NativeAudio }
 
     $primary = Start-App
@@ -142,7 +161,6 @@ try {
     Close-App $primary
     Write-Output 'The installed default-profile duplicate restored the original window and exited.'
 
-    $marker = Join-Path $defaultDirectory 'preview-acceptance-marker.txt'
     'preserve this profile' | Set-Content -LiteralPath $marker
     Install-Preview
     if ((Get-Content -LiteralPath $marker) -ne 'preserve this profile') {
