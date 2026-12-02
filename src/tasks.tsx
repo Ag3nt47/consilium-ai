@@ -1,5 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { api, type TaskBoard, type TaskItem, type TaskOp, type TaskPriority } from "./api";
+import { participantColor } from "./chat-highlights.mjs";
 
 const STATUS_LABEL: Record<TaskItem["status"], string> = {
   todo: "open",
@@ -185,7 +186,7 @@ export function TaskBoardPanel({
                     #{t.id} {t.title}
                   </span>
                   <span className="task-meta">
-                    {t.owner && <span className="task-dot" style={{ backgroundColor: `var(--c-${t.owner}, var(--accent))` }} />}
+                    {t.owner && <span className="task-dot" style={{ backgroundColor: participantColor(t.owner, people) }} />}
                     {STATUS_LABEL[t.status]}
                     {t.priority && t.priority !== "normal" ? ` · ${t.priority} priority` : ""}
                     {t.owner ? ` · ${nameOf(t.owner)}` : ""}
