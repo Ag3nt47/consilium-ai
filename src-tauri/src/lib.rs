@@ -1811,6 +1811,26 @@ fn register_quick_summon(app: &AppHandle) -> bool {
 #[cfg(windows)]
 impl tauri::Resource for profile_instance::Instance {}
 
+fn activate_main_window(handle: &AppHandle) {
+    let app = handle.clone();
+    let _ = handle.run_on_main_thread(move || {
+        let Some(window) = app.get_webview_window("main") else { return };
+        let _ = window.show();
+        #[cfg(windows)]
+        if let Ok(hwnd) = window.hwnd() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_RESTORE};
+            // SAFETY: this is our live main HWND and the callback is on its UI thread.
+            unsafe {
+                if IsIconic(hwnd.0) != 0 {
+                    ShowWindow(hwnd.0, SW_RESTORE);
+                }
+            }
+        }
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    });
+}
+
 pub fn run() {
     // Admit one GUI per physical folder before any assets or engine code touch it. The
     // default-profile Tauri guard below also interoperates with builds predating this lock.
@@ -1861,13 +1881,7 @@ pub fn run() {
     let default_profile = is_default_profile();
     if default_profile {
         builder = builder.plugin(tauri_plugin_single_instance::init(
-            |app: &tauri::AppHandle, _args: Vec<String>, _cwd: String| {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
-            },
+            |app, _args, _cwd| activate_main_window(app),
         ));
     }
     builder
@@ -1893,16 +1907,7 @@ pub fn run() {
                 let window = app.get_webview_window("main").ok_or("main profile window is missing")?;
                 profile_instance.publish_window(window.hwnd()?.0 as isize)?;
                 let handle = app.handle().clone();
-                profile_instance.on_activation(move || {
-                    let app = handle.clone();
-                    let _ = handle.run_on_main_thread(move || {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                        }
-                    });
-                })?;
+                profile_instance.on_activation(move || activate_main_window(&handle))?;
                 // Cleanup stops the waiter before closing handles or releasing admission.
                 app.resources_table().add(profile_instance);
             }
