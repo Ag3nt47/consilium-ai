@@ -400,20 +400,50 @@ fn piped_interpreter(part: &str) -> bool {
     }
 }
 
+fn downloader_program(program: &str) -> bool {
+    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let program = program.trim_end_matches(".exe").trim_end_matches(".cmd");
+    matches!(program, "curl" | "wget" | "iwr" | "invoke-webrequest" | "irm" | "invoke-restmethod")
+}
+
+fn starts_downloader(segment: &str) -> bool {
+    if let Some((variable, value)) = segment.split_once('=') {
+        if variable.trim_start().starts_with('$') && starts_downloader(value) {
+            return true;
+        }
+    }
+    let words = words(segment);
+    let mut start = 0;
+    while start < words.len() && matches!(words[start].as_str(), "sudo" | "doas" | "env" | "command" | "gsudo") {
+        start += 1;
+        while start < words.len() && (words[start].starts_with('-') || words[start].contains('=')) {
+            start += 1;
+        }
+    }
+    let Some(program) = words.get(start) else { return false };
+    if downloader_program(program) {
+        return true;
+    }
+    if matches!(program.as_str(), "powershell" | "pwsh" | "sh" | "bash" | "zsh" | "cmd") {
+        let args = &words[start + 1..];
+        return args
+            .iter()
+            .position(|arg| matches!(arg.as_str(), "-c" | "/c" | "-command" | "-lc"))
+            .is_some_and(|index| starts_downloader(&args[index + 1..].join(" ")));
+    }
+    false
+}
+
 /// Whether a command installs software onto the computer (not a project-local dependency).
 /// `curl … | sh` style installers count too.
 pub fn install_command(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     // Match complete tool names, including executable paths and Windows suffixes.
-    // Substring matching treats ordinary text such as "CONFIRMED" as the `irm` alias.
+    // Match only command positions: substring or argument matching treats ordinary
+    // text such as "CONFIRMED" or `Write-Output 'curl'` as a downloader.
     let has_downloader = lower
-        .split(['&', ';', '\n', '|', '(', ')', '{', '}', '='])
-        .flat_map(words)
-        .any(|word| {
-            let program = word.rsplit(['/', '\\']).next().unwrap_or(&word);
-            let program = program.trim_end_matches(".exe").trim_end_matches(".cmd");
-            matches!(program, "curl" | "wget" | "iwr" | "invoke-webrequest" | "irm" | "invoke-restmethod")
-        });
+        .split(['&', ';', '\n', '|', '(', ')', '{', '}'])
+        .any(starts_downloader);
     let piped_installer = has_downloader
         && lower.split('|').skip(1).any(|part| {
             let w = words(part);
@@ -492,6 +522,8 @@ mod tests {
             r#"Write-Output 'softwareUpdateEnable=false CONFIRMED'; $script | ssh root@tv 'tr -d "\r" | sh'"#,
             r#"Get-Content firmware-check.txt | ssh root@tv 'sh'"#,
             r#"Write-Output 'curling firmware confirmed'; printf ok | sh"#,
+            r#"Write-Output 'curl' | sh"#,
+            "printf curl | sh",
             r#"Get-Content curl-output.txt | sh"#,
         ] {
             assert!(!install_command(command), "maintenance is not an install: {command}");
