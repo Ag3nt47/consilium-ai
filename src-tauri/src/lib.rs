@@ -1812,6 +1812,8 @@ pub fn run() {
         .setup(move |app| {
             #[cfg(windows)]
             {
+                let window = app.get_webview_window("main").ok_or("main profile window is missing")?;
+                profile_instance.publish_window(window.hwnd()?.0 as isize)?;
                 let handle = app.handle().clone();
                 profile_instance.on_activation(move || {
                     let app = handle.clone();

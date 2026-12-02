@@ -13,11 +13,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 #[cfg(test)]
 use std::time::Duration;
-#[cfg(test)]
-use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
-    WAIT_OBJECT_0,
+    GetLastError, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE, HWND,
+    LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
@@ -25,7 +23,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetProcessId, OpenProcess, SetEvent, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, EnumWindows, GetPropW, GetWindowThreadProcessId, RemovePropW,
+    SetPropW,
 };
 
 pub enum Claim {
@@ -41,6 +44,8 @@ pub struct Instance {
     activation: Arc<OwnedHandle>,
     stopping: Arc<AtomicBool>,
     listener: Option<JoinHandle<()>>,
+    window_property: Vec<u16>,
+    window: Option<isize>,
 }
 
 fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
@@ -53,6 +58,75 @@ fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
+}
+
+struct WindowSearch<'a> {
+    property: &'a [u16],
+    window: HWND,
+}
+
+unsafe extern "system" fn find_profile_window(window: HWND, state: LPARAM) -> i32 {
+    // SAFETY: EnumWindows is synchronous and receives our live, uniquely borrowed search.
+    let search = unsafe { &mut *(state as *mut WindowSearch<'_>) };
+    let mut pid = 0;
+    // SAFETY: EnumWindows supplied the HWND; the output and NUL-terminated key are valid.
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    if pid != 0 && unsafe { GetPropW(window, search.property.as_ptr()) } as usize == pid as usize {
+        search.window = window;
+        return 0;
+    }
+    1
+}
+
+struct ForegroundOwner {
+    // Pin the process object so the verified PID cannot be recycled before permission is passed.
+    _process: OwnedHandle,
+    pid: u32,
+}
+
+fn foreground_owner(property: &[u16]) -> Option<ForegroundOwner> {
+    let mut search = WindowSearch {
+        property,
+        window: std::ptr::null_mut(),
+    };
+    // SAFETY: the callback only uses this search during the synchronous enumeration.
+    unsafe {
+        EnumWindows(
+            Some(find_profile_window),
+            (&mut search as *mut WindowSearch<'_>) as LPARAM,
+        )
+    };
+    if search.window.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    // SAFETY: the output pointer is valid; a window destroyed since enumeration gives PID zero.
+    unsafe { GetWindowThreadProcessId(search.window, &mut pid) };
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: query/synchronize rights only, no inheritance or process mutation.
+    let process = owned(unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    })
+    .ok()?;
+    let mut current_pid = 0;
+    // SAFETY: the process handle remains owned, and all HWND/property reads are revalidated.
+    let matches = unsafe {
+        GetProcessId(process.as_raw_handle()) == pid
+            && WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT
+            && GetWindowThreadProcessId(search.window, &mut current_pid) != 0
+            && current_pid == pid
+            && GetPropW(search.window, property.as_ptr()) as usize == pid as usize
+    };
+    matches.then_some(ForegroundOwner {
+        _process: process,
+        pid,
+    })
 }
 
 fn folder_key(directory: &File) -> io::Result<String> {
@@ -126,7 +200,13 @@ pub fn claim(profile: &Path) -> io::Result<Claim> {
     // Save this immediately: converting handles must not overwrite CreateMutexW's status.
     let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let mutex = owned(raw_mutex)?;
+    let window_property = wide(&format!("{key}.window"));
     if existed {
+        if let Some(owner) = foreground_owner(&window_property) {
+            // SAFETY: grant only the live process owning this profile's tagged HWND. Do this
+            // before the event, so its UI callback cannot race ahead of the permission grant.
+            unsafe { AllowSetForegroundWindow(owner.pid) };
+        }
         // SAFETY: activation is a live event handle. Its signal persists until a waiter starts.
         if unsafe { SetEvent(activation.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
@@ -139,10 +219,46 @@ pub fn claim(profile: &Path) -> io::Result<Claim> {
         activation: Arc::new(activation),
         stopping: Arc::new(AtomicBool::new(false)),
         listener: None,
+        window_property,
+        window: None,
     }))
 }
 
 impl Instance {
+    /// Publish only our own main HWND, so a secondary can transfer its foreground permission
+    /// to the verified owner before signaling activation. The guard removes this tag on exit.
+    pub fn publish_window(&mut self, window: isize) -> io::Result<()> {
+        if self.window.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "profile window already published",
+            ));
+        }
+        let window = window as HWND;
+        let mut pid = 0;
+        // SAFETY: Windows validates the supplied HWND; the PID output pointer is valid.
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        if pid != std::process::id() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "profile window belongs to another process",
+            ));
+        }
+        // SAFETY: this process owns the HWND. Store an integer tag, never a dereferenced pointer.
+        if unsafe {
+            SetPropW(
+                window,
+                self.window_property.as_ptr(),
+                pid as usize as HANDLE,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        self.window = Some(window as isize);
+        Ok(())
+    }
+
     /// Queue UI work from this callback; it runs on a dedicated event-waiting thread.
     pub fn on_activation(&mut self, callback: impl Fn() + Send + 'static) -> io::Result<()> {
         if self.listener.is_some() {
@@ -185,6 +301,20 @@ impl Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        if let Some(window) = self.window.take() {
+            let window = window as HWND;
+            let mut pid = 0;
+            // SAFETY: revalidate the HWND and our tag before removing it. A destroyed or
+            // replaced window is left alone; RemovePropW never destroys a window.
+            unsafe {
+                GetWindowThreadProcessId(window, &mut pid);
+                if pid == std::process::id()
+                    && GetPropW(window, self.window_property.as_ptr()) as usize == pid as usize
+                {
+                    RemovePropW(window, self.window_property.as_ptr());
+                }
+            }
+        }
         self.stopping.store(true, Ordering::Release);
         // SAFETY: wake the listener before joining it, and close the handles only afterwards.
         unsafe { SetEvent(self.activation.as_raw_handle()) };
@@ -202,6 +332,43 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::AtomicUsize;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+
+    struct HiddenWindow(HWND);
+
+    impl HiddenWindow {
+        fn new() -> Self {
+            let class = wide("STATIC");
+            let title = wide("Consilium profile-instance test");
+            // SAFETY: STATIC is a predefined class; style zero creates a hidden top-level
+            // test window. No user window is shown, focused or modified.
+            let window = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    title.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!window.is_null(), "{}", io::Error::last_os_error());
+            Self(window)
+        }
+    }
+
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            // SAFETY: this fixture owns the window and drops it on its creating test thread.
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
 
     struct Scratch(PathBuf);
 
@@ -295,6 +462,33 @@ mod tests {
         assert!(claim(&path).is_err());
     }
 
+    #[test]
+    fn window_tag_verifies_the_kernel_pid_and_is_removed_before_unlock() {
+        let scratch = Scratch::new();
+        let mut first = primary(&scratch.0);
+        let window = HiddenWindow::new();
+        assert!(first.publish_window(0).is_err());
+        first.publish_window(window.0 as isize).unwrap();
+        let property = first.window_property.clone();
+        assert_eq!(foreground_owner(&property).unwrap().pid, std::process::id());
+        let other = primary(&scratch.0.join("other"));
+        assert!(foreground_owner(&other.window_property).is_none());
+        // SAFETY: deliberately corrupt only our own fixture's property; lookup must reject
+        // a supplied PID that disagrees with the actual HWND owner.
+        unsafe { SetPropW(window.0, property.as_ptr(), usize::MAX as HANDLE) };
+        assert!(foreground_owner(&property).is_none());
+        unsafe {
+            SetPropW(
+                window.0,
+                property.as_ptr(),
+                std::process::id() as usize as HANDLE,
+            )
+        };
+        drop(first);
+        assert!(foreground_owner(&property).is_none());
+        let _replacement = primary(&scratch.0);
+    }
+
     const CHILD_PROFILE: &str = "CONSILIUM_PROFILE_INSTANCE_TEST_PROFILE";
     const CHILD_RESULT: &str = "CONSILIUM_PROFILE_INSTANCE_TEST_RESULT";
     const CHILD_START: &str = "CONSILIUM_PROFILE_INSTANCE_TEST_START";
@@ -372,7 +566,9 @@ mod tests {
         let result = PathBuf::from(std::env::var_os(CHILD_RESULT).unwrap());
         wait_file(&PathBuf::from(std::env::var_os(CHILD_START).unwrap()));
         match claim(Path::new(&profile)).unwrap() {
-            Claim::Primary(instance) => {
+            Claim::Primary(mut instance) => {
+                let window = HiddenWindow::new();
+                instance.publish_window(window.0 as isize).unwrap();
                 write_result(&result, "primary");
                 wait_file(&PathBuf::from(std::env::var_os(CHILD_RELEASE).unwrap()));
                 assert!(instance
@@ -422,5 +618,32 @@ mod tests {
         first.0.kill().unwrap();
         first.0.wait().unwrap();
         let _replacement = primary(&profile);
+    }
+
+    #[test]
+    fn activation_targets_the_child_process_owning_this_profile() {
+        let scratch = Scratch::new();
+        let profile = scratch.0.join("profile");
+        let start = scratch.0.join("start");
+        let release = scratch.0.join("release");
+        let result = scratch.0.join("result");
+        let mut first = child(&profile, &result, &start, &release);
+        fs::write(start, "go").unwrap();
+        wait_file(&result);
+        assert_eq!(fs::read_to_string(result).unwrap(), "primary");
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&profile)
+            .unwrap();
+        let property = wide(&format!("{}.window", folder_key(&directory).unwrap()));
+        let owner = foreground_owner(&property).unwrap();
+        assert_eq!(owner.pid, first.0.id());
+        assert_ne!(owner.pid, std::process::id());
+        // claim transfers permission to that verified PID before it signals this event.
+        assert!(matches!(claim(&profile).unwrap(), Claim::Secondary));
+        fs::write(release, "go").unwrap();
+        first.finish();
+        assert!(foreground_owner(&property).is_none());
     }
 }
