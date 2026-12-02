@@ -106,6 +106,14 @@ async function waitForAppBridge() {
   throw new Error("The installed Consilium UI and Tauri bridge did not become ready: " + JSON.stringify(context));
 }
 
+async function testInstalledWhisper(pcm) {
+  const runtime = window.__TAURI_INTERNALS__;
+  await runtime.invoke("transcription_install_model");
+  return runtime.invoke("transcribe_pcm", {
+    requestId: "hosted-windows-speech", samples: pcm, sampleRate: 16000,
+  });
+}
+
 async function testInstalledAudio(pcm) {
   const runtime = window.__TAURI_INTERNALS__;
   const event = "consilium://app-audio";
@@ -113,12 +121,9 @@ async function testInstalledAudio(pcm) {
   const context = new AudioContext();
   let eventId;
   let lease;
+  let sampler;
   try {
     await context.resume();
-    await runtime.invoke("transcription_install_model");
-    const completed = await runtime.invoke("transcribe_pcm", {
-      requestId: "hosted-windows-speech", samples: pcm, sampleRate: 16000,
-    });
     const callback = runtime.transformCallback(({ payload }) => frames.push(payload));
     eventId = await runtime.invoke("plugin:event|listen", {
       event, handler: callback, target: { kind: "Any" },
@@ -128,7 +133,15 @@ async function testInstalledAudio(pcm) {
     sound.copyToChannel(new Float32Array(pcm), 0);
     const player = context.createBufferSource();
     player.buffer = sound;
-    player.connect(context.destination);
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 1024;
+    player.connect(analyser).connect(context.destination);
+    const waveform = new Float32Array(analyser.fftSize);
+    let graphPeak = 0;
+    sampler = setInterval(() => {
+      analyser.getFloatTimeDomainData(waveform);
+      for (const sample of waveform) graphPeak = Math.max(graphPeak, Math.abs(sample));
+    }, 30);
     await new Promise((resolve) => {
       player.onended = resolve;
       player.start();
@@ -138,17 +151,20 @@ async function testInstalledAudio(pcm) {
     const stopped = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
     const stoppedAgain = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
     return {
-      text: completed.text,
+      contextState: context.state,
+      graphPeak,
       bandCount: lease.bandCount,
       source: lease.source,
       measuredFrames: measured.length,
       spokenFrames: measured.filter(({ peak, bands }) => peak > 0.002 &&
         bands.length === 24 && bands.some((band) => band > 0.05)).length,
+      peak: measured.reduce((highest, frame) => Math.max(highest, frame.peak), 0),
       lastPeak: measured.at(-1)?.peak ?? null,
       stopped,
       stoppedAgain,
     };
   } finally {
+    clearInterval(sampler);
     await context.close().catch(() => {});
     if (lease) await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
     if (eventId !== undefined) {
@@ -269,36 +285,54 @@ async function testLocalReadAloud(previewTitle) {
 
 try {
   await waitForAppBridge();
-  const result = await evaluate(testInstalledAudio, [samples], 180_000);
-  assert.match(result.text.toLowerCase(), /the council verified the transcription/);
-  assert.equal(result.bandCount, 24);
-  assert.equal(result.source, "app-process-tree");
-  assert.ok(result.spokenFrames >= 2, JSON.stringify(result));
-  assert.ok(result.lastPeak !== null && result.lastPeak < 0.002, JSON.stringify(result));
-  assert.equal(result.stopped, true);
-  assert.equal(result.stoppedAgain, false);
-  console.log("Verified local Whisper transcription in installed Windows Consilium:", result.text);
-  console.log("Verified measured app speech followed by silence:", result.spokenFrames, "active frames");
+  const transcript = await evaluate(testInstalledWhisper, [samples], 180_000);
+  assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);
+  console.log("Verified local Whisper transcription in installed Windows Consilium:", transcript.text);
 
-  const reduce = process.env.CHECK_REDUCED_MOTION === "true";
-  if (reduce) {
-    await command("Emulation.setEmulatedMedia", {
-      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
-    }, 10_000);
-    assert.equal(await evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), true);
+  const failures = [];
+  async function check(name, run) {
+    try {
+      await run();
+    } catch (error) {
+      failures.push(new Error(name + ": " + error.message));
+    }
   }
-  const microphone = await evaluate(testVoiceChat);
-  assert.equal(microphone.captureCount, 1);
-  assert.equal(microphone.captureClosed, true);
-  assert.equal(microphone.drewSpeech, true);
-  console.log("Verified one shared microphone capture drove both the meter and a transcribed chat message, then closed.",
-    reduce ? "(Reduced motion enabled.)" : "");
-
-  const previewTitle = await evaluate(openVoiceSettings);
-  const readAloud = await evaluate(testLocalReadAloud, [previewTitle]);
-  assert.ok(readAloud.started && readAloud.finished && readAloud.local, JSON.stringify(readAloud));
-  assert.ok(readAloud.activeFrames >= 2, JSON.stringify(readAloud));
-  console.log("Verified the installed Settings preview selected a local voice and produced measured speech:", readAloud.voice);
+  await check("Web Audio and WASAPI playback", async () => {
+    const result = await evaluate(testInstalledAudio, [samples]);
+    console.log("Playback diagnostics:", JSON.stringify(result));
+    assert.equal(result.bandCount, 24);
+    assert.equal(result.source, "app-process-tree");
+    assert.equal(result.stopped, true);
+    assert.equal(result.stoppedAgain, false);
+    assert.ok(result.spokenFrames >= 2, JSON.stringify(result));
+    assert.ok(result.lastPeak !== null && result.lastPeak < 0.002, JSON.stringify(result));
+    console.log("Verified measured app speech followed by silence:", result.spokenFrames, "active frames");
+  });
+  await check("Installed voice chat", async () => {
+    const reduce = process.env.CHECK_REDUCED_MOTION === "true";
+    if (reduce) {
+      await command("Emulation.setEmulatedMedia", {
+        features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+      }, 10_000);
+      assert.equal(await evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), true);
+    }
+    const microphone = await evaluate(testVoiceChat);
+    console.log("Microphone diagnostics:", JSON.stringify(microphone));
+    assert.equal(microphone.captureCount, 1);
+    assert.equal(microphone.captureClosed, true);
+    assert.equal(microphone.drewSpeech, true);
+    console.log("Verified one shared microphone capture drove both the meter and a transcribed chat message, then closed.",
+      reduce ? "(Reduced motion enabled.)" : "");
+  });
+  await check("Installed local read-aloud", async () => {
+    const previewTitle = await evaluate(openVoiceSettings);
+    const readAloud = await evaluate(testLocalReadAloud, [previewTitle]);
+    console.log("Local read-aloud diagnostics:", JSON.stringify(readAloud));
+    assert.ok(readAloud.started && readAloud.finished && readAloud.local, JSON.stringify(readAloud));
+    assert.ok(readAloud.activeFrames >= 2, JSON.stringify(readAloud));
+    console.log("Verified the installed Settings preview selected a local voice and produced measured speech:", readAloud.voice);
+  });
+  if (failures.length) throw new AggregateError(failures, "Some installed audio checks failed");
 } finally {
   socket.close();
 }

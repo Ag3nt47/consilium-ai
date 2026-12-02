@@ -311,6 +311,10 @@ function Test-NativeAudio {
             }
             $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
             Write-Output "Observed $($browsers.Count) associated WebView2 processes and $($listeners.Count) debugger listeners."
+            $sounds = @(Get-CimInstance -ClassName Win32_SoundDevice)
+            $services = @(Get-Service -Name Audiosrv, AudioEndpointBuilder | ForEach-Object { "$($_.Name)=$($_.Status)" })
+            Write-Output "Runner audio devices: $($sounds.Count); services: $($services -join ', ')."
+            foreach ($device in $sounds) { Write-Output "Audio device $($device.Name): $($device.Status)." }
             throw 'The installed Windows audio checks failed.'
         }
         Close-App $audioApp
