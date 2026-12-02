@@ -13,8 +13,7 @@ if (entries.some((entry) => entry.isDirectory() && entry.name === crate)) {
   const hashes = await readdir(new URL(`${crate}/`, root), { withFileTypes: true });
   builds.push(...hashes.filter((entry) => entry.isDirectory()).map((entry) => `${crate}/${entry.name}`));
 }
-// x86-64-v3 on (matches the runtime check in transcription.rs); host-specific and
-// AVX-512/AMX paths off, so the installer never depends on the build runner's CPU.
+// Match the runtime feature check in transcription.rs and exclude build-host detection.
 const expected = {
   GGML_SSE42: "ON", GGML_AVX: "ON", GGML_AVX2: "ON", GGML_BMI2: "ON", GGML_FMA: "ON", GGML_F16C: "ON",
   GGML_NATIVE: "OFF", GGML_AVX_VNNI: "OFF", GGML_AVX512: "OFF", GGML_AVX512_VBMI: "OFF",
@@ -37,4 +36,4 @@ for (const build of builds) {
   checked++;
 }
 assert.ok(checked, `No native Whisper CMake configuration found for Cargo ${profile}.`);
-console.log(`Verified the x86-64-v3 Whisper CPU settings in ${checked} Cargo ${profile} build(s).`);
+console.log(`Verified the fixed AVX2 Whisper settings in ${checked} Cargo ${profile} build(s).`);
