@@ -35,6 +35,7 @@ pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;
 mod pressure;
+mod process_audio;
 mod projects;
 pub mod watchdog;
 mod prompt;
@@ -1828,6 +1829,7 @@ pub fn run() {
                 Ok(())
             })
             .build())
+        .plugin(process_audio::plugin())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -1987,6 +1989,8 @@ pub fn run() {
             transcription_install_model,
             transcribe_pcm,
             cancel_transcription,
+            process_audio::start_app_audio_visualizer,
+            process_audio::stop_app_audio_visualizer,
             running_commands,
             tasks_get,
             tasks_apply,
