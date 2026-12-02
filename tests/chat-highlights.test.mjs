@@ -68,7 +68,7 @@ test("resolveMention handles built-in AIs, @human, @all, remote handles, and lon
 
 test("tokenizeInline highlights mentions outside code spans and ignores emails, package scopes, or unknown handles", () => {
   const tokens = tokenizeInline(
-    "Ask @human, (@claude), @claude:, @claude-msi-agent47, @qwen, @all, and @claude. Skip `@gpt`, a@b.com, user.name@claude.com, build+@claude.com, ops_@claude.com, @gpt/tools, @types/react, @claude/pkg, @claude.com, and @unknown.", // consilium-allow-secret-scan (synthetic email boundary test)
+    "Ask @human, (@claude), ,@claude, @claude:, @claude-msi-agent47, @qwen, @all, and @claude. Skip `@gpt`, a@b.com, user.name@claude.com, build+@claude.com, ops_@claude.com, @gpt/tools, @types/react, @claude/pkg, @claude.com, and @unknown.", // consilium-allow-secret-scan (synthetic email boundary test)
     customAgents,
   );
 
@@ -77,6 +77,7 @@ test("tokenizeInline highlights mentions outside code spans and ignores emails, 
     mentions.map((m) => ({ text: m.text, id: m.id, computer: m.computer, color: m.color })),
     [
       { text: "@human", id: "human", computer: null, color: "var(--c-human, #f1eadb)" },
+      { text: "@claude", id: "claude", computer: null, color: "var(--c-claude, #e9a36b)" },
       { text: "@claude", id: "claude", computer: null, color: "var(--c-claude, #e9a36b)" },
       { text: "@claude", id: "claude", computer: null, color: "var(--c-claude, #e9a36b)" },
       { text: "@claude-msi-agent47", id: "claude", computer: "msi-agent47", color: "var(--c-claude, #e9a36b)" },

@@ -172,7 +172,7 @@ export function tokenizeInline(text, agents = []) {
     let cursor = 0;
     for (let i = 0; i < part.length; i += 1) {
       if (part[i] !== "@") continue;
-      if (i > 0 && !/[\s(\[{"']/.test(part[i - 1])) continue;
+      if (i > 0 && !/[\s,(\[{"']/.test(part[i - 1])) continue;
       const tail = part.slice(i + 1);
       const match = /^([a-z0-9_-]+)/i.exec(tail);
       if (!match) continue;
