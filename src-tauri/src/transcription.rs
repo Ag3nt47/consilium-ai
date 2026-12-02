@@ -267,9 +267,7 @@ impl Transcriber {
     }
 
     async fn context(&self) -> Result<Arc<WhisperContext>, String> {
-        if !cpu_supported() {
-            return Err(UNSUPPORTED_CPU.into());
-        }
+        cpu_check()?;
         if let Some(context) = self
             .context
             .lock()
@@ -297,24 +295,47 @@ impl Transcriber {
     }
 }
 
-const UNSUPPORTED_CPU: &str = "Voice typing needs a processor from 2013 or newer (with AVX2), and this computer's processor doesn't have it. Typing and read-aloud still work.";
+/// The x86 extensions the bundled Whisper build uses, as pinned in `.cargo/config.toml`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn missing_cpu_features() -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !std::arch::is_x86_feature_detected!("sse4.2") {
+        missing.push("SSE4.2");
+    }
+    if !std::arch::is_x86_feature_detected!("avx") {
+        missing.push("AVX");
+    }
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        missing.push("AVX2");
+    }
+    if !std::arch::is_x86_feature_detected!("fma") {
+        missing.push("FMA");
+    }
+    if !std::arch::is_x86_feature_detected!("f16c") {
+        missing.push("F16C");
+    }
+    if !std::arch::is_x86_feature_detected!("bmi2") {
+        missing.push("BMI2");
+    }
+    missing
+}
 
-/// Whether this CPU runs the bundled Whisper build, which uses the x86-64-v3 instructions
-/// pinned in `.cargo/config.toml`. Checked before loading so an older CPU gets an error
-/// message instead of the process dying with an illegal instruction.
-pub fn cpu_supported() -> bool {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-            && std::arch::is_x86_feature_detected!("f16c")
-            && std::arch::is_x86_feature_detected!("bmi2")
-            && std::arch::is_x86_feature_detected!("sse4.2")
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn missing_cpu_features() -> Vec<&'static str> {
+    Vec::new()
+}
+
+/// Checked before any Whisper call so an older CPU gets an error message
+/// instead of the process dying with an illegal instruction.
+pub fn cpu_check() -> Result<(), String> {
+    let missing = missing_cpu_features();
+    if missing.is_empty() {
+        return Ok(());
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        true
-    }
+    Err(format!(
+        "Voice typing needs a processor with SSE4.2, AVX, AVX2, FMA, F16C and BMI2 (this one is missing {}). Typing and read-aloud still work.",
+        missing.join(", ")
+    ))
 }
 
 struct RequestGuard {
