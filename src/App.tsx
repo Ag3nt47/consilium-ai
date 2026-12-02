@@ -1202,10 +1202,14 @@ function measureSlotContentHeight(slot: HTMLElement): number {
   let minTop = Infinity;
   let maxBottom = -Infinity;
   for (const child of children) {
-    const rect = child.getBoundingClientRect();
-    if (rect.height <= 0 && rect.width <= 0) continue;
-    if (rect.top < minTop) minTop = rect.top;
-    if (rect.bottom > maxBottom) maxBottom = rect.bottom;
+    if (!(child instanceof HTMLElement)) continue;
+    if (child.offsetHeight <= 0 && child.offsetWidth <= 0) continue;
+    // Measure layout boxes rather than getBoundingClientRect() so mount transforms
+    // like `@keyframes rise` (`translateY(4px)`) don't inflate the turn's height floor.
+    const top = child.offsetParent === slot ? child.offsetTop : child.offsetTop - slot.offsetTop;
+    const bottom = top + child.offsetHeight;
+    if (top < minTop) minTop = top;
+    if (bottom > maxBottom) maxBottom = bottom;
   }
   if (!Number.isFinite(minTop) || !Number.isFinite(maxBottom)) return 0;
   return Math.ceil(padY + Math.max(0, maxBottom - minTop));
