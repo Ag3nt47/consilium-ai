@@ -34,6 +34,8 @@ pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;
 mod pressure;
+#[cfg(windows)]
+mod profile_instance;
 mod projects;
 pub mod watchdog;
 mod prompt;
@@ -1758,7 +1760,26 @@ fn register_quick_summon(app: &AppHandle) -> bool {
     app.global_shortcut().register(shortcut).is_ok()
 }
 
+#[cfg(windows)]
+impl tauri::Resource for profile_instance::Instance {}
+
 pub fn run() {
+    // Admit one GUI per physical folder before any assets or engine code touch it. The
+    // default-profile Tauri guard below also interoperates with builds predating this lock.
+    #[cfg(windows)]
+    let mut profile_instance = {
+        let result = data_dir()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "couldn't locate Consilium's profile"))
+            .and_then(|data| profile_instance::claim(&data));
+        match result {
+            Ok(profile_instance::Claim::Primary(instance)) => instance,
+            Ok(profile_instance::Claim::Secondary) => return,
+            Err(error) => {
+                eprintln!("couldn't protect Consilium's profile from a second instance: {error}");
+                return;
+            }
+        }
+    };
     let mut context = tauri::generate_context!();
     if let Some(data) = data_dir() {
         let live = liveui::Live::open(&data);
@@ -1769,8 +1790,8 @@ pub fn run() {
     let mut builder = tauri::Builder::<tauri::Wry>::default();
     // One app per profile: a second launch of the default profile (a toast or background
     // activation, a second double click) focuses the running window and exits, instead of
-    // starting a second engine on the same store. Other profiles picked with CONSILIUM_DATA
-    // still run side by side, as `restart::app_pid` expects.
+    // starting a second engine on the same store. The Windows folder guard above also protects
+    // non-default profiles while permitting different folders, as `restart::app_pid` expects.
     if is_default_profile() {
         builder = builder.plugin(tauri_plugin_single_instance::init(
             |app: &tauri::AppHandle, _args: Vec<String>, _cwd: String| {
@@ -1788,7 +1809,23 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         // Remembers the window's size, position, maximized and full-screen state across restarts.
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .setup(|app| {
+        .setup(move |app| {
+            #[cfg(windows)]
+            {
+                let handle = app.handle().clone();
+                profile_instance.on_activation(move || {
+                    let app = handle.clone();
+                    let _ = handle.run_on_main_thread(move || {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    });
+                })?;
+                // Cleanup stops the waiter before closing handles or releasing admission.
+                app.resources_table().add(profile_instance);
+            }
             bluetooth::initialize(app.handle().clone());
             app.manage(QuickSummon(register_quick_summon(app.handle())));
             let data = match data_override() {
