@@ -1,15 +1,15 @@
 // Pure parsing and color-resolution helpers for chat @mentions and TASK:/Tasks: status highlights.
 
-/** Built-in participants with dedicated `--c-<id>` CSS variables across themes. */
-const CSS_PARTICIPANT_IDS = new Set([
-  "human",
-  "gpt",
-  "claude",
-  "gemini",
-  "grok",
-  "deepseek",
-  "llama",
-]);
+/** Default `:root` hex fallbacks for built-in participant CSS variables. */
+const DEFAULT_PARTICIPANT_COLORS = {
+  human: "#f1eadb",
+  gpt: "#6fd6b4",
+  claude: "#e9a36b",
+  gemini: "#7aa7ff",
+  grok: "#c4c9d4",
+  deepseek: "#6b8cff",
+  llama: "#b07cff",
+};
 
 /** Known participant aliases that resolve even before an agent catalogue loads. */
 const BUILTIN_PARTICIPANTS = [
@@ -94,25 +94,31 @@ export function resolveMention(rawToken, agents = []) {
     return { id: token === "everyone" ? "all" : token, computer: null };
   }
 
+  let bestMatch = null;
   for (const matcher of matchers) {
     for (const alias of matcher.aliases) {
       if (token.startsWith(`${alias}-`)) {
         const rest = token.slice(alias.length + 1);
-        if (rest) return { id: matcher.id, computer: rest };
+        if (rest && (!bestMatch || alias.length > bestMatch.aliasLength)) {
+          bestMatch = { id: matcher.id, computer: rest, aliasLength: alias.length };
+        }
       }
     }
   }
   for (const broadcast of ["all", "everyone"]) {
     if (token.startsWith(`${broadcast}-`)) {
       const rest = token.slice(broadcast.length + 1);
-      if (rest) return { id: "all", computer: rest };
+      if (rest && (!bestMatch || broadcast.length > bestMatch.aliasLength)) {
+        bestMatch = { id: "all", computer: rest, aliasLength: broadcast.length };
+      }
     }
   }
-  return null;
+  return bestMatch ? { id: bestMatch.id, computer: bestMatch.computer } : null;
 }
 
 /**
  * CSS color expression for a participant id (including remote `<id>-<computer>` handles).
+ * Always emits a `var(--c-<id>, <fallback>)` expression so unknown or overridden themes stay colored.
  * @param {string} idOrHandle
  * @param {readonly { id: string; name: string }[]} agents
  * @returns {string}
@@ -120,8 +126,8 @@ export function resolveMention(rawToken, agents = []) {
 export function participantColor(idOrHandle, agents = []) {
   const normalized = (resolveMention(idOrHandle, agents)?.id ?? idOrHandle).toLowerCase();
   if (BROADCAST_IDS.has(normalized)) return "var(--accent)";
-  if (CSS_PARTICIPANT_IDS.has(normalized)) return `var(--c-${normalized})`;
-  return `var(--c-${normalized}, ${fallbackColor(normalized)})`;
+  const fallback = DEFAULT_PARTICIPANT_COLORS[normalized] ?? fallbackColor(normalized);
+  return `var(--c-${normalized}, ${fallback})`;
 }
 
 /**
@@ -166,7 +172,7 @@ export function tokenizeInline(text, agents = []) {
     let cursor = 0;
     for (let i = 0; i < part.length; i += 1) {
       if (part[i] !== "@") continue;
-      if (i > 0 && /[a-z0-9._%+-/]/i.test(part[i - 1])) continue;
+      if (i > 0 && !/[\s(\[{"']/.test(part[i - 1])) continue;
       const tail = part.slice(i + 1);
       const match = /^([a-z0-9_-]+)/i.exec(tail);
       if (!match) continue;
@@ -174,7 +180,7 @@ export function tokenizeInline(text, agents = []) {
       if (!rawToken) continue;
       const nextChar = tail[rawToken.length] ?? "";
       const afterNext = tail[rawToken.length + 1] ?? "";
-      if (nextChar === "/" || (nextChar === "." && /[a-z0-9]/i.test(afterNext))) continue;
+      if (nextChar === "/" || (nextChar === "." && /\w/.test(afterNext))) continue;
       const resolved = resolveMention(rawToken, agents);
       if (!resolved) continue;
 
@@ -194,6 +200,7 @@ export function tokenizeInline(text, agents = []) {
   return out;
 }
 
+// Kept in exact parity with the backend TASK parser in src-tauri/src/tasks.rs:565-596.
 const TASK_VERBS = [
   { kind: "take", badge: "TAKING", verbs: ["take", "taking", "took", "claim", "start", "starting", "doing"] },
   { kind: "hand", badge: "HANDOFF", verbs: ["hand", "handoff", "give"] },
@@ -376,4 +383,68 @@ export function parseTasksNote(text, agents = []) {
     clauses,
     progress,
   };
+}
+
+/**
+ * Extracts explicit or natural language task ownership claims from an AI's message.
+ * Remote handles (e.g. `@claude-lukes-mbp`) do not create local task claims.
+ * @param {string} text
+ * @param {string} defaultAgent
+ * @param {readonly { id: string; name: string }[]} agents
+ * @returns {{ agent: string; action: string; task: string }[]}
+ */
+export function extractTaskClaims(text, defaultAgent, agents = []) {
+  if (defaultAgent === "human") return [];
+  const claims = [];
+  const seen = new Set();
+
+  // Check multi-agent breakdown lines: e.g. "- **@claude:** <task>" or "@claude will handle <task>"
+  for (const line of text.split("\n")) {
+    const multiMatch = /^\s*(?:[-*]\s+)?(?:\*\*)?@([a-z0-9_-]+)(?:\*\*)?:?(?:\*\*)?\s*(.+)$/i.exec(line);
+    if (multiMatch) {
+      const resolved = resolveMention(multiMatch[1], agents);
+      const targetAgent =
+        resolved && resolved.computer === null
+          ? agents.find((a) => a.id.toLowerCase() === resolved.id)
+          : undefined;
+      const desc = multiMatch[2].replace(/\*\*/g, "").trim();
+      const assignsWork = /^(?:please\s+)?(?:take|taking|handle|own|implement|build|fix|review|work|proceed|connect|add|create|prepare|continue|finish|stage|commit|inspect|audit|monitor|capture|update|test)\b/i.test(desc);
+      if (targetAgent && assignsWork) {
+        const short = desc.slice(0, 160);
+        const key = `${targetAgent.id}:${short}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          claims.push({
+            agent: targetAgent.id,
+            action: targetAgent.id === defaultAgent ? "is taking" : "was assigned",
+            task: short,
+          });
+        }
+      }
+    }
+  }
+
+  // Check explicit author claim
+  const explicit = /^\s*(?:TAKING|OWNING|WORKING ON|CLAIM_TASK):\s*(.+)$/im.exec(text)?.[1];
+  if (explicit) {
+    const desc = explicit.trim().slice(0, 160);
+    const key = `${defaultAgent}:${desc}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      claims.push({ agent: defaultAgent, action: "claimed", task: desc });
+    }
+  }
+
+  // Natural language claim from author
+  const natural = /\bI(?:'ll|’ll| will| am|'m|’m)\s+(?:take|handle|own|implement|build|fix|review|work on)\s+([^.!?\n]{3,160})/i.exec(text)?.[1];
+  if (natural) {
+    const desc = natural.trim();
+    const key = `${defaultAgent}:${desc}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      claims.push({ agent: defaultAgent, action: "is taking", task: desc });
+    }
+  }
+
+  return claims;
 }

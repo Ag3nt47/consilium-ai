@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  extractTaskClaims,
   parseDirectiveLine,
   parseTaskLine,
   parseTasksNote,
@@ -15,11 +16,12 @@ const customAgents = [
   { id: "gpt", name: "ChatGPT" },
   { id: "claude", name: "Claude" },
   { id: "gemini", name: "Gemini" },
+  { id: "mistral", name: "Mistral" },
   { id: "mistral-large", name: "Mistral Large" },
   { id: "qwen", name: "Qwen" },
 ];
 
-test("resolveMention handles built-in AIs, @human, @all, remote handles, and hyphenated custom IDs", () => {
+test("resolveMention handles built-in AIs, @human, @all, remote handles, and longest-alias overlap", () => {
   assert.deepEqual(resolveMention("human", customAgents), { id: "human", computer: null });
   assert.deepEqual(resolveMention("claude", customAgents), { id: "claude", computer: null });
   assert.deepEqual(resolveMention("ChatGPT", customAgents), { id: "gpt", computer: null });
@@ -38,7 +40,19 @@ test("resolveMention handles built-in AIs, @human, @all, remote handles, and hyp
     computer: "msi-agent47",
   });
 
-  // Exact hyphenated custom AI id matches whole before prefix split
+  // Longest-alias match wins over shorter prefix participant IDs
+  assert.deepEqual(resolveMention("deepseek-r1-8b-msi-agent47", customAgents), {
+    id: "deepseekr18b",
+    computer: "msi-agent47",
+  });
+  assert.deepEqual(resolveMention("mistral", customAgents), {
+    id: "mistral",
+    computer: null,
+  });
+  assert.deepEqual(resolveMention("mistral-mac", customAgents), {
+    id: "mistral",
+    computer: "mac",
+  });
   assert.deepEqual(resolveMention("mistral-large", customAgents), {
     id: "mistral-large",
     computer: null,
@@ -52,9 +66,9 @@ test("resolveMention handles built-in AIs, @human, @all, remote handles, and hyp
   assert.equal(resolveMention("example", customAgents), null);
 });
 
-test("tokenizeInline highlights mentions outside code spans and ignores emails, npm scopes, or unknown handles", () => {
+test("tokenizeInline highlights mentions outside code spans and ignores emails, package scopes, or unknown handles", () => {
   const tokens = tokenizeInline(
-    "Ask @human, @claude-msi-agent47, @qwen, @all, and @claude. Skip `@gpt`, a@b.com, user.name@claude.com, @types/react, @claude/pkg, @claude.com, and @unknown.", // consilium-allow-secret-scan (synthetic email boundary test)
+    "Ask @human, (@claude), @claude:, @claude-msi-agent47, @qwen, @all, and @claude. Skip `@gpt`, a@b.com, user.name@claude.com, build+@claude.com, ops_@claude.com, @gpt/tools, @types/react, @claude/pkg, @claude.com, and @unknown.", // consilium-allow-secret-scan (synthetic email boundary test)
     customAgents,
   );
 
@@ -62,11 +76,13 @@ test("tokenizeInline highlights mentions outside code spans and ignores emails, 
   assert.deepEqual(
     mentions.map((m) => ({ text: m.text, id: m.id, computer: m.computer, color: m.color })),
     [
-      { text: "@human", id: "human", computer: null, color: "var(--c-human)" },
-      { text: "@claude-msi-agent47", id: "claude", computer: "msi-agent47", color: "var(--c-claude)" },
+      { text: "@human", id: "human", computer: null, color: "var(--c-human, #f1eadb)" },
+      { text: "@claude", id: "claude", computer: null, color: "var(--c-claude, #e9a36b)" },
+      { text: "@claude", id: "claude", computer: null, color: "var(--c-claude, #e9a36b)" },
+      { text: "@claude-msi-agent47", id: "claude", computer: "msi-agent47", color: "var(--c-claude, #e9a36b)" },
       { text: "@qwen", id: "qwen", computer: null, color: participantColor("qwen", customAgents) },
       { text: "@all", id: "all", computer: null, color: "var(--accent)" },
-      { text: "@claude", id: "claude", computer: null, color: "var(--c-claude)" },
+      { text: "@claude", id: "claude", computer: null, color: "var(--c-claude, #e9a36b)" },
     ],
   );
 
@@ -79,10 +95,30 @@ test("tokenizeInline highlights mentions outside code spans and ignores emails, 
     .join("");
   assert.match(plain, /a@b\.com/); // consilium-allow-secret-scan (synthetic email boundary test)
   assert.match(plain, /user\.name@claude\.com/); // consilium-allow-secret-scan (synthetic email boundary test)
+  assert.match(plain, /build\+@claude\.com/); // consilium-allow-secret-scan (synthetic email boundary test)
+  assert.match(plain, /ops_@claude\.com/); // consilium-allow-secret-scan (synthetic email boundary test)
+  assert.match(plain, /@gpt\/tools/);
   assert.match(plain, /@types\/react/);
   assert.match(plain, /@claude\/pkg/);
   assert.match(plain, /@claude\.com/);
   assert.match(plain, /@unknown\./);
+});
+
+test("participantColor always emits a fallback for CSS variables", () => {
+  for (const id of ["human", "gpt", "claude", "gemini", "grok", "deepseek", "llama", "qwen"]) {
+    assert.match(participantColor(id, customAgents), new RegExp(`^var\\(--c-${id}, #[0-9a-f]{6}\\)$`));
+  }
+  assert.equal(participantColor("all", customAgents), "var(--accent)");
+});
+
+test("extractTaskClaims ignores remote handles and keeps local participant claims", () => {
+  assert.deepEqual(extractTaskClaims("@claude-lukes-mbp: take Fix PR #396", "gpt", customAgents), []);
+  assert.deepEqual(extractTaskClaims("- **@claude:** take Fix PR #396", "gpt", customAgents), [
+    { agent: "claude", action: "was assigned", task: "take Fix PR #396" },
+  ]);
+  assert.deepEqual(extractTaskClaims("@ChatGPT: fix deadline test", "gpt", customAgents), [
+    { agent: "gpt", action: "is taking", task: "fix deadline test" },
+  ]);
 });
 
 test("parseDirectiveLine classifies WITHDRAW, REMEMBER, and TITLE lines", () => {
@@ -155,6 +191,7 @@ test("parseTaskLine classifies task taking, handoff, completion, blockers, and o
     arg: "#5",
   });
 
+  assert.equal(parseTaskLine("TASK: assign #1 to @claude"), null);
   assert.equal(parseTaskLine("TASK: unknown #1"), null);
   assert.equal(parseTaskLine("TASK: take   "), null);
   assert.equal(parseTaskLine("Not a task line"), null);
@@ -166,14 +203,14 @@ test("parseTasksNote parses multi-clause board notes, handoffs, staged plans, sy
     customAgents,
   );
   assert.ok(multi);
-  assert.deepEqual(multi.actor, { name: "Claude (MSI-AGENT47)", color: "var(--c-claude)" });
+  assert.deepEqual(multi.actor, { name: "Claude (MSI-AGENT47)", color: "var(--c-claude, #e9a36b)" });
   assert.deepEqual(multi.clauses, [
     { kind: "take", badge: "TAKING", text: "took #1 Fix login" },
     {
       kind: "hand",
       badge: "HANDOFF",
       text: "handed #2 Review docs to ",
-      target: { name: "Gemini", color: "var(--c-gemini)" },
+      target: { name: "Gemini", color: "var(--c-gemini, #7aa7ff)" },
     },
     { kind: "blocked", badge: "BLOCKED", text: "is blocked on #3 Deploy (needs token)" },
     { kind: "done", badge: "COMPLETED", text: "finished #4 Cleanup" },
@@ -195,7 +232,7 @@ test("parseTasksNote parses multi-clause board notes, handoffs, staged plans, sy
 
   const staged = parseTasksNote("Tasks: The human staged 3 unassigned tasks. Progress: 0 of 3 done (0%).", customAgents);
   assert.ok(staged);
-  assert.deepEqual(staged.actor, { name: "The human", color: "var(--c-human)" });
+  assert.deepEqual(staged.actor, { name: "The human", color: "var(--c-human, #f1eadb)" });
   assert.deepEqual(staged.clauses, [{ kind: "add", badge: "STAGED", text: "staged 3 unassigned tasks" }]);
 
   const synced = parseTasksNote("Tasks: the shared board was updated on MSI-AGENT47. The task list is empty.", customAgents);
@@ -206,8 +243,8 @@ test("parseTasksNote parses multi-clause board notes, handoffs, staged plans, sy
 });
 
 test("resolveActorColor maps display names and ignores unknown strings", () => {
-  assert.equal(resolveActorColor("The human", customAgents), "var(--c-human)");
-  assert.equal(resolveActorColor("ChatGPT (Lukes-MBP)", customAgents), "var(--c-gpt)");
+  assert.equal(resolveActorColor("The human", customAgents), "var(--c-human, #f1eadb)");
+  assert.equal(resolveActorColor("ChatGPT (Lukes-MBP)", customAgents), "var(--c-gpt, #6fd6b4)");
   assert.equal(resolveActorColor("Unknown Actor", customAgents), null);
 });
 
@@ -217,7 +254,8 @@ test("styles.css defines mention, directive, and amber blocked semantic colors, 
     "--task-take:",
     "--task-hand:",
     "--task-done:",
-    "--task-blocked: #fbbf24;",
+    "--task-blocked: #f59e0b;",
+    "--task-priority: #f472b6;",
     "--directive-withdraw:",
     "--directive-remember:",
     "--directive-title:",
@@ -233,10 +271,19 @@ test("styles.css defines mention, directive, and amber blocked semantic colors, 
 
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const bodyIdx = app.indexOf("function MessageBody(");
-  assert.ok(bodyIdx >= 0);
-  const bodySlice = app.slice(bodyIdx, bodyIdx + 2400);
+  const noteIdx = app.indexOf("function NoteBody(", bodyIdx);
+  assert.ok(bodyIdx >= 0 && noteIdx > bodyIdx);
+  const bodySlice = app.slice(bodyIdx, noteIdx);
+  const fenceStartIdx = bodySlice.indexOf("if (fi !== undefined) return <CommandBox");
   const fenceCheckIdx = bodySlice.indexOf("if (inside.has(i)) return null;");
   const taskIdx = bodySlice.indexOf("parseTaskLine(line)");
   const directiveIdx = bodySlice.indexOf("parseDirectiveLine(line)");
-  assert.ok(fenceCheckIdx > 0 && taskIdx > fenceCheckIdx && directiveIdx > fenceCheckIdx);
+  const inlineIdx = bodySlice.indexOf("<Inline text={line}");
+  assert.ok(
+    fenceStartIdx > 0 &&
+      fenceCheckIdx > fenceStartIdx &&
+      taskIdx > fenceCheckIdx &&
+      directiveIdx > fenceCheckIdx &&
+      inlineIdx > fenceCheckIdx,
+  );
 });

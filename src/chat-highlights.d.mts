@@ -29,6 +29,12 @@ export type ParsedTasksNote = {
   progress: { raw: string; parts: { kind: string; text: string }[] } | null;
 };
 
+export type TaskClaim = {
+  agent: string;
+  action: string;
+  task: string;
+};
+
 export function resolveMention(
   rawToken: string,
   agents?: readonly ParticipantRef[],
@@ -45,3 +51,5 @@ export function parseTaskLine(line: string): ParsedTaskLine | null;
 export function parseDirectiveLine(line: string): ParsedDirectiveLine | null;
 
 export function parseTasksNote(text: string, agents?: readonly ParticipantRef[]): ParsedTasksNote | null;
+
+export function extractTaskClaims(text: string, defaultAgent: string, agents?: readonly ParticipantRef[]): TaskClaim[];

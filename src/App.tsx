@@ -62,7 +62,7 @@ import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
 import { AgentProgress } from "./AgentProgress";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
-import { parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, resolveMention, tokenizeInline } from "./chat-highlights.mjs";
+import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
@@ -248,62 +248,6 @@ function SeenLine({ receipts, agents }: { receipts: SeenReceipt[]; agents: Agent
         .join(" · ")}
     </div>
   );
-}
-
-type TaskClaim = {
-  agent: string;
-  action: string;
-  task: string;
-};
-
-/** Extracts explicit or natural language task ownership from an AI's message. */
-function extractTaskClaims(text: string, defaultAgent: string, agents: AgentInfo[]): TaskClaim[] {
-  if (defaultAgent === "human") return [];
-  const claims: TaskClaim[] = [];
-  const seen = new Set<string>();
-
-  // Check multi-agent breakdown lines: e.g. "- **@claude:** <task>" or "@claude will handle <task>"
-  for (const line of text.split("\n")) {
-    const multiMatch = /^\s*(?:[-*]\s+)?(?:\*\*)?@([a-z0-9_-]+)(?:\*\*)?:?(?:\*\*)?\s*(.+)$/i.exec(line);
-    if (multiMatch) {
-      const resolved = resolveMention(multiMatch[1], agents);
-      const targetAgent = resolved ? agents.find((a) => a.id.toLowerCase() === resolved.id) : undefined;
-      const desc = multiMatch[2].replace(/\*\*/g, "").trim();
-      const assignsWork = /^(?:please\s+)?(?:take|taking|handle|own|implement|build|fix|review|work|proceed|connect|add|create|prepare|continue|finish|stage|commit|inspect|audit|monitor|capture|update|test)\b/i.test(desc);
-      if (targetAgent && assignsWork) {
-        const short = desc.slice(0, 160);
-        const key = `${targetAgent.id}:${short}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          claims.push({ agent: targetAgent.id, action: targetAgent.id === defaultAgent ? "is taking" : "was assigned", task: short });
-        }
-      }
-    }
-  }
-
-  // Check explicit author claim
-  const explicit = /^\s*(?:TAKING|OWNING|WORKING ON|CLAIM_TASK):\s*(.+)$/im.exec(text)?.[1];
-  if (explicit) {
-    const desc = explicit.trim().slice(0, 160);
-    const key = `${defaultAgent}:${desc}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      claims.push({ agent: defaultAgent, action: "claimed", task: desc });
-    }
-  }
-
-  // Natural language claim from author
-  const natural = /\bI(?:'ll|’ll| will| am|'m|’m)\s+(?:take|handle|own|implement|build|fix|review|work on)\s+([^.!?\n]{3,160})/i.exec(text)?.[1];
-  if (natural) {
-    const desc = natural.trim();
-    const key = `${defaultAgent}:${desc}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      claims.push({ agent: defaultAgent, action: "is taking", task: desc });
-    }
-  }
-
-  return claims;
 }
 
 function taskColor(agent: string): string {
