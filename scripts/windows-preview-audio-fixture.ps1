@@ -9,7 +9,12 @@ try {
         [System.Speech.AudioFormat.AudioChannel]::Mono
     )
     $voice.SetOutputToWaveFile($WavePath, $format)
-    $voice.Speak('The council verified the transcription.')
+    $speech = @'
+<speak version="1.0" xml:lang="en-US" xmlns="http://www.w3.org/2001/10/synthesis">
+    <break time="1000ms"/>The council verified the transcription.<break time="1200ms"/>
+</speak>
+'@
+    $voice.SpeakSsml($speech)
     $voice.SetOutputToNull()
 } finally {
     $voice.Dispose()

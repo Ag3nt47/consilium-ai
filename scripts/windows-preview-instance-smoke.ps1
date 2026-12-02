@@ -116,7 +116,9 @@ function Test-NativeAudio {
     $port = 47923
     try {
         $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $audioDirectory 'WebView2'
-        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port"
+        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port " +
+            "--use-fake-device-for-media-stream --use-fake-ui-for-media-stream " +
+            "--use-file-for-fake-audio-capture=`"$fixture%noloop`""
         $audioApp = Start-App $audioDirectory
     } finally {
         $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
@@ -125,6 +127,7 @@ function Test-NativeAudio {
     $null = Get-ReadyWindow $audioApp
     node ./scripts/windows-preview-audio-smoke.mjs $port $fixture
     if ($LASTEXITCODE -ne 0) { throw 'The installed Windows audio checks failed.' }
+    Close-App $audioApp
 }
 
 try {
@@ -132,6 +135,7 @@ try {
     $defaultDirectory = Join-Path $appData 'io.github.ag3nt47.consilium'
     New-TestDirectory $defaultDirectory
     Install-Preview
+    if ($CheckAudio) { Test-NativeAudio }
 
     $primary = Start-App
     Test-Duplicate $primary
@@ -163,7 +167,6 @@ try {
         $null = Get-ReadyWindow $relaunched
         Write-Output 'Distinct profiles coexisted and a junction activation restored its owning window.'
     }
-    if ($CheckAudio) { Test-NativeAudio }
 } finally {
     $env:CONSILIUM_DATA = $null
     foreach ($process in $children) {

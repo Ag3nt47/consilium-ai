@@ -41,6 +41,39 @@ assert.ok(address.protocol === "ws:" && ["127.0.0.1", "localhost"].includes(addr
 const socket = new WebSocket(address);
 await once(socket, "open", { signal: AbortSignal.timeout(10_000) });
 
+let nextRequest = 0;
+function evaluate(procedure, args = [], timeout = 30_000) {
+  const id = ++nextRequest;
+  const expression = "(" + procedure.toString() + ")(..." + JSON.stringify(args) + ")";
+  return new Promise((resolve, reject) => {
+    function cleanup() {
+      clearTimeout(timer);
+      socket.removeEventListener("message", receive);
+    }
+    function receive({ data }) {
+      const reply = JSON.parse(data);
+      if (reply.id !== id) return;
+      cleanup();
+      const exception = reply.result?.exceptionDetails;
+      if (reply.error || exception) {
+        reject(new Error(reply.error?.message ?? exception.exception?.description ?? exception.text));
+      } else {
+        resolve(reply.result.result.value);
+      }
+    }
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(procedure.name + " timed out"));
+    }, timeout);
+    socket.addEventListener("message", receive);
+    socket.send(JSON.stringify({
+      id,
+      method: "Runtime.evaluate",
+      params: { expression, awaitPromise: true, returnByValue: true, userGesture: true },
+    }));
+  });
+}
+
 async function testInstalledAudio(pcm) {
   const runtime = window.__TAURI_INTERNALS__;
   const event = "consilium://app-audio";
@@ -70,6 +103,8 @@ async function testInstalledAudio(pcm) {
     });
     await new Promise((resolve) => setTimeout(resolve, 900));
     const measured = frames.filter(({ leaseId, state }) => leaseId === lease.leaseId && state === "running");
+    const stopped = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
+    const stoppedAgain = await runtime.invoke("stop_app_audio_visualizer", { leaseId: lease.leaseId });
     return {
       text: completed.text,
       bandCount: lease.bandCount,
@@ -78,6 +113,8 @@ async function testInstalledAudio(pcm) {
       spokenFrames: measured.filter(({ peak, bands }) => peak > 0.002 &&
         bands.length === 24 && bands.some((band) => band > 0.05)).length,
       lastPeak: measured.at(-1)?.peak ?? null,
+      stopped,
+      stoppedAgain,
     };
   } finally {
     await context.close().catch(() => {});
@@ -89,37 +126,67 @@ async function testInstalledAudio(pcm) {
   }
 }
 
-let result;
-try {
-  result = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("installed audio check timed out")), 180_000);
-    socket.addEventListener("message", ({ data }) => {
-      const reply = JSON.parse(data);
-      if (reply.id !== 1) return;
-      clearTimeout(timer);
-      const exception = reply.result?.exceptionDetails;
-      if (reply.error || exception) {
-        reject(new Error(reply.error?.message ?? exception.exception?.description ?? exception.text));
-      } else {
-        resolve(reply.result.result.value);
+async function testVoiceChat() {
+  const media = navigator.mediaDevices;
+  const original = media.getUserMedia;
+  const streams = [];
+  media.getUserMedia = async function (constraints) {
+    const stream = await original.call(this, constraints);
+    streams.push(stream);
+    return stream;
+  };
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 80));
+  const voiceToggle = () => document.querySelector("button.voice-toggle");
+  try {
+    const newChat = [...document.querySelectorAll("button")]
+      .find((button) => button.textContent.trim() === "+ New conversation");
+    if (!newChat) throw new Error("New conversation control is missing");
+    newChat.click();
+    for (let i = 0; i < 40 && (!voiceToggle() || voiceToggle().disabled); i++) await pause();
+    if (!voiceToggle() || voiceToggle().disabled) throw new Error("Voice chat cannot be enabled");
+    voiceToggle().click();
+    let drewSpeech = false;
+    let posted;
+    for (let i = 0; i < 220 && !posted; i++) {
+      const canvas = document.querySelector(".voice-viz.user canvas");
+      if (canvas) {
+        const row = canvas.getContext("2d").getImageData(0, 10, canvas.width, 1).data;
+        drewSpeech ||= row.some((value, index) => index % 4 === 3 && value > 0);
       }
-    });
-    socket.send(JSON.stringify({
-      id: 1,
-      method: "Runtime.evaluate",
-      params: {
-        expression: "(" + testInstalledAudio.toString() + ")(" + JSON.stringify(samples) + ")",
-        awaitPromise: true, returnByValue: true, userGesture: true,
-      },
-    }));
-  });
+      const status = document.querySelector(".voice-heard[role='status']")?.textContent;
+      if (status?.startsWith("Local dictation:")) throw new Error(status.trim());
+      posted = [...document.querySelectorAll("article.msg.from-human")]
+        .map((article) => article.textContent)
+        .find((text) => /the council verified the transcription/i.test(text));
+      if (!posted) await pause();
+    }
+    if (!posted) throw new Error("The microphone fixture was not sent as a human chat message");
+    voiceToggle().click();
+    for (let i = 0; i < 30 && streams.some((stream) => stream.active); i++) await pause();
+    return { drewSpeech, captureCount: streams.length, captureClosed: streams.every((stream) => !stream.active) };
+  } finally {
+    if (voiceToggle()?.classList.contains("on")) voiceToggle().click();
+    media.getUserMedia = original;
+  }
+}
+
+try {
+  const result = await evaluate(testInstalledAudio, [samples], 180_000);
+  assert.match(result.text.toLowerCase(), /the council verified the transcription/);
+  assert.equal(result.bandCount, 24);
+  assert.equal(result.source, "app-process-tree");
+  assert.ok(result.spokenFrames >= 2, JSON.stringify(result));
+  assert.ok(result.lastPeak !== null && result.lastPeak < 0.002, JSON.stringify(result));
+  assert.equal(result.stopped, true);
+  assert.equal(result.stoppedAgain, false);
+  console.log("Verified local Whisper transcription in installed Windows Consilium:", result.text);
+  console.log("Verified measured app speech followed by silence:", result.spokenFrames, "active frames");
+
+  const microphone = await evaluate(testVoiceChat);
+  assert.equal(microphone.captureCount, 1);
+  assert.equal(microphone.captureClosed, true);
+  assert.equal(microphone.drewSpeech, true);
+  console.log("Verified one shared microphone capture drove both the meter and a transcribed chat message, then closed.");
 } finally {
   socket.close();
 }
-assert.match(result.text.toLowerCase(), /the council verified the transcription/);
-assert.equal(result.bandCount, 24);
-assert.equal(result.source, "app-process-tree");
-assert.ok(result.spokenFrames >= 2, JSON.stringify(result));
-assert.ok(result.lastPeak !== null && result.lastPeak < 0.002, JSON.stringify(result));
-console.log("Verified local Whisper transcription in installed Windows Consilium:", result.text);
-console.log("Verified measured app speech followed by silence:", result.spokenFrames, "active frames");
