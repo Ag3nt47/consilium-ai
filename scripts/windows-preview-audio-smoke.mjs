@@ -83,6 +83,29 @@ async function evaluate(procedure, args = [], timeout = 30_000) {
   return reply.result.value;
 }
 
+async function waitForAppBridge() {
+  let context;
+  for (let i = 0; i < 80; i++) {
+    try {
+      context = await evaluate(() => ({
+        origin: location.origin,
+        title: document.title,
+        state: document.readyState,
+        app: Boolean(document.querySelector(".sidebar")),
+        bridge: typeof window.__TAURI_INTERNALS__?.invoke === "function",
+      }), [], 2000);
+      if (context.bridge && context.app) {
+        console.log("Attached to the installed Consilium webview.");
+        return;
+      }
+    } catch (error) {
+      context = { error: error.message };
+    }
+    await sleep(250);
+  }
+  throw new Error("The installed Consilium UI and Tauri bridge did not become ready: " + JSON.stringify(context));
+}
+
 async function testInstalledAudio(pcm) {
   const runtime = window.__TAURI_INTERNALS__;
   const event = "consilium://app-audio";
@@ -245,6 +268,7 @@ async function testLocalReadAloud(previewTitle) {
 }
 
 try {
+  await waitForAppBridge();
   const result = await evaluate(testInstalledAudio, [samples], 180_000);
   assert.match(result.text.toLowerCase(), /the council verified the transcription/);
   assert.equal(result.bandCount, 24);
