@@ -1224,11 +1224,12 @@ pre {
   min-block-size: 56px;
   padding: 2px clamp(12px, 3vw, 24px) 6px;
   display: flex;
+  align-items: flex-start;
 }
 
 .thinking {
   width: fit-content;
-  max-width: min(820px, 92%);
+  max-width: 100%;
   background: var(--panel);
   border: 1px solid var(--border);
   border-left: 3px solid var(--sender, var(--accent));
@@ -1260,6 +1261,7 @@ pre {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   grid-template-rows: auto;
+  align-items: start;
   gap: 10px;
   block-size: auto;
   min-block-size: 104px;
