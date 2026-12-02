@@ -108,7 +108,8 @@ async function waitForAppBridge() {
 
 async function testInstalledWhisper(pcm) {
   const runtime = window.__TAURI_INTERNALS__;
-  await runtime.invoke("transcription_install_model");
+  const model = await runtime.invoke("transcription_status");
+  if (!model.installed) throw new Error("The installed app did not recognize the verified test model.");
   return runtime.invoke("transcribe_pcm", {
     requestId: "hosted-windows-speech", samples: pcm, sampleRate: 16000,
   });
@@ -285,10 +286,6 @@ async function testLocalReadAloud(previewTitle) {
 
 try {
   await waitForAppBridge();
-  const transcript = await evaluate(testInstalledWhisper, [samples], 180_000);
-  assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);
-  console.log("Verified local Whisper transcription in installed Windows Consilium:", transcript.text);
-
   const failures = [];
   async function check(name, run) {
     try {
@@ -297,6 +294,11 @@ try {
       failures.push(new Error(name + ": " + error.message));
     }
   }
+  await check("Installed Whisper fixture", async () => {
+    const transcript = await evaluate(testInstalledWhisper, [samples], 60_000);
+    assert.match(transcript.text.toLowerCase(), /the council verified the transcription/);
+    console.log("Verified local Whisper transcription in installed Windows Consilium:", transcript.text);
+  });
   await check("Web Audio and WASAPI playback", async () => {
     const result = await evaluate(testInstalledAudio, [samples]);
     console.log("Playback diagnostics:", JSON.stringify(result));

@@ -269,6 +269,16 @@ function Close-App([System.Diagnostics.Process]$Process) {
 function Test-NativeAudio {
     $audioDirectory = Join-Path $env:RUNNER_TEMP 'consilium-native-audio-profile'
     New-TestDirectory $audioDirectory
+    $modelDirectory = Join-Path $audioDirectory 'transcription'
+    New-Item -ItemType Directory -Path $modelDirectory | Out-Null
+    $model = Join-Path $modelDirectory 'ggml-base.en.bin'
+    $modelUrl = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin'
+    curl.exe --fail --silent --show-error --location --connect-timeout 15 --max-time 100 --retry 2 --output $model $modelUrl
+    if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $model).Length -ne 147964211 -or
+        (Get-FileHash -LiteralPath $model).Hash -ne 'a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002') {
+        throw 'The pinned Whisper model could not be prepared for the disposable test profile.'
+    }
+    Write-Output 'Prepared the verified model in the disposable Windows profile.'
     $fixture = Join-Path $env:RUNNER_TEMP 'consilium-native-audio-fixture.wav'
     powershell.exe -NoProfile -NonInteractive -File ./scripts/windows-preview-audio-fixture.ps1 -WavePath $fixture
     if ($LASTEXITCODE -ne 0) { throw 'Could not make the Windows speech fixture.' }
