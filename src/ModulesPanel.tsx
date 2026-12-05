@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type Attachment, type InstalledModule, type ModuleAction, type ModuleCatalog } from "./api";
+import {
+  api,
+  type Attachment,
+  type InstalledModule,
+  type ModuleAction,
+  type ModuleCatalog,
+  type ModulePackageInspection,
+  type TrustedPublisher,
+} from "./api";
 import { moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "./module-launch.mjs";
 
 type Launch = (prompt: string, attachments: Attachment[]) => Promise<void>;
@@ -14,22 +22,48 @@ function connectorLabel(state: string): string {
   return "Not detected";
 }
 
+function installLabel(inspection: ModulePackageInspection): string {
+  if (inspection.install_action === "update") {
+    return `Update ${inspection.existing_version ?? ""} → v${inspection.module_version}`.trim();
+  }
+  if (inspection.install_action === "reinstall") return `Reinstall v${inspection.module_version}`;
+  if (inspection.install_action === "replace_local") return `Replace local folder with v${inspection.module_version}`;
+  return `Install v${inspection.module_version}`;
+}
+
 export default function ModulesPanel({ conversation, launch, close }: {
   conversation: string | null;
   launch: Launch;
   close: () => void;
 }) {
   const [catalog, setCatalog] = useState<ModuleCatalog | null>(null);
+  const [publishers, setPublishers] = useState<TrustedPublisher[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const [running, setRunning] = useState<string | null>(null);
+  const [busyPackage, setBusyPackage] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [packageNotice, setPackageNotice] = useState<string | null>(null);
+  const [inspection, setInspection] = useState<ModulePackageInspection | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [showPublishers, setShowPublishers] = useState(false);
+  const [publisherId, setPublisherId] = useState("");
+  const [keyId, setKeyId] = useState("");
+  const [publicKey, setPublicKey] = useState("");
+  const [publisherNote, setPublisherNote] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
     let live = true;
-    api.modulesCatalog()
-      .then((result) => { if (live) setCatalog(result); })
+    Promise.all([
+      api.modulesCatalog(),
+      api.modulePublishers().catch(() => [] as TrustedPublisher[]),
+    ])
+      .then(([loadedCatalog, loadedPublishers]) => {
+        if (!live) return;
+        setCatalog(loadedCatalog);
+        setPublishers(loadedPublishers);
+      })
       .catch((error) => { if (live) setLoadError(String(error)); });
     heading.current?.focus({ preventScroll: true });
     return () => { live = false; };
@@ -39,6 +73,113 @@ export default function ModulesPanel({ conversation, launch, close }: {
     () => catalog?.modules.reduce((count, module) => count + module.actions.length, 0) ?? 0,
     [catalog],
   );
+
+  const busy = Boolean(running) || busyPackage;
+
+  async function pickAndInspect(expectedModuleId?: string) {
+    setActionError(null);
+    setPackageNotice(null);
+    setConfirmRemoveId(null);
+    try {
+      const path = await api.pickModulePackage();
+      if (!path) return;
+      setBusyPackage(true);
+      const result = await api.inspectModulePackage(path);
+      if (expectedModuleId && result.module_id !== expectedModuleId) {
+        setActionError(`Selected package is for "${result.module_id}", not "${expectedModuleId}".`);
+        return;
+      }
+      setInspection(result);
+    } catch (error) {
+      setActionError(`Couldn't inspect package: ${error}`);
+    } finally {
+      setBusyPackage(false);
+    }
+  }
+
+  async function installInspected() {
+    if (!inspection || !inspection.can_install || !inspection.key_fingerprint) return;
+    setActionError(null);
+    setPackageNotice(null);
+    setBusyPackage(true);
+    try {
+      const allowReplace = inspection.install_action !== "install";
+      const updated = await api.installModulePackage(inspection.package_path, allowReplace, {
+        module_id: inspection.module_id,
+        module_version: inspection.module_version,
+        publisher_id: inspection.publisher_id,
+        key_id: inspection.key_id,
+        key_fingerprint: inspection.key_fingerprint,
+        manifest_sha256: inspection.manifest_sha256,
+        install_action: inspection.install_action,
+        existing_version: inspection.existing_version,
+        existing_publisher_id: inspection.existing_publisher_id,
+        existing_manifest_sha256: inspection.existing_manifest_sha256,
+      });
+      setCatalog(updated);
+      setPackageNotice(`Installed ${inspection.module_name} v${inspection.module_version} (${inspection.publisher_id}).`);
+      setInspection(null);
+    } catch (error) {
+      setActionError(`Couldn't install module package: ${error}`);
+    } finally {
+      setBusyPackage(false);
+    }
+  }
+
+  async function removeInstalled(module: InstalledModule) {
+    setActionError(null);
+    setPackageNotice(null);
+    setBusyPackage(true);
+    try {
+      const updated = await api.removeModule(module.id);
+      setCatalog(updated);
+      setConfirmRemoveId(null);
+      setInspection((current) => (current?.module_id === module.id ? null : current));
+      setPackageNotice(`Removed ${module.name} (${module.id}).`);
+    } catch (error) {
+      setActionError(`Couldn't remove ${module.name}: ${error}`);
+    } finally {
+      setBusyPackage(false);
+    }
+  }
+
+  async function addPublisher(event: React.FormEvent) {
+    event.preventDefault();
+    setActionError(null);
+    setPackageNotice(null);
+    setBusyPackage(true);
+    try {
+      const next = await api.addModulePublisher(publisherId, keyId, publicKey, publisherNote);
+      setPublishers(next);
+      setPublisherId("");
+      setKeyId("");
+      setPublicKey("");
+      setPublisherNote("");
+      if (inspection) {
+        setInspection(await api.inspectModulePackage(inspection.package_path));
+      }
+    } catch (error) {
+      setActionError(`Couldn't add trusted publisher: ${error}`);
+    } finally {
+      setBusyPackage(false);
+    }
+  }
+
+  async function removePublisher(entry: TrustedPublisher) {
+    setActionError(null);
+    setBusyPackage(true);
+    try {
+      const next = await api.removeModulePublisher(entry.publisher_id, entry.key_id);
+      setPublishers(next);
+      if (inspection) {
+        setInspection(await api.inspectModulePackage(inspection.package_path));
+      }
+    } catch (error) {
+      setActionError(`Couldn't remove trusted publisher: ${error}`);
+    } finally {
+      setBusyPackage(false);
+    }
+  }
 
   async function choose(module: InstalledModule, action: ModuleAction) {
     setActionError(null);
@@ -72,14 +213,14 @@ export default function ModulesPanel({ conversation, launch, close }: {
   }
 
   return (
-    <div className="modal-backdrop" onClick={() => !running && close()}>
+    <div className="modal-backdrop" onClick={() => !busy && close()}>
       <div
         className="modal modules-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="modules-title"
         onClick={(event) => event.stopPropagation()}
-        onKeyDown={(event) => { if (event.key === "Escape" && !running) close(); }}
+        onKeyDown={(event) => { if (event.key === "Escape" && !busy) close(); }}
       >
         <div className="modules-heading">
           <div>
@@ -89,12 +230,136 @@ export default function ModulesPanel({ conversation, launch, close }: {
           <span className="module-count" aria-label={`${actionCount} module actions`}>{actionCount}</span>
         </div>
 
+        <div className="module-toolbar">
+          <button type="button" className="btn ghost small-btn" disabled={busy} onClick={() => void pickAndInspect()}>
+            Install package…
+          </button>
+          <button
+            type="button"
+            className="btn ghost small-btn"
+            disabled={busy}
+            aria-expanded={showPublishers}
+            onClick={() => setShowPublishers((open) => !open)}
+          >
+            Trusted publishers ({publishers.length})
+          </button>
+        </div>
+
+        {showPublishers && (
+          <section className="module-publishers" aria-label="Trusted module publishers">
+            <div className="module-publishers-header">
+              <b>Trusted publishers</b>
+              <span className="muted small">Signed module packages verify Ed25519 signatures against these keys.</span>
+            </div>
+            {publishers.length === 0 ? (
+              <p className="muted small">No publisher keys added yet.</p>
+            ) : (
+              <ul className="module-publisher-list">
+                {publishers.map((entry) => (
+                  <li key={`${entry.publisher_id}:${entry.key_id}`}>
+                    <div>
+                      <code>{entry.publisher_id} · {entry.key_id}</code>
+                      <span className="muted small" title={entry.fingerprint}>{entry.fingerprint.slice(0, 23)}…</span>
+                      {entry.note && <span className="muted small">{entry.note}</span>}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn ghost small-btn"
+                      disabled={busy}
+                      onClick={() => void removePublisher(entry)}
+                    >
+                      Remove key
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <form className="module-publisher-form" onSubmit={(event) => void addPublisher(event)}>
+              <input
+                type="text"
+                placeholder="Publisher ID (e.g. ag3nt47)"
+                value={publisherId}
+                onChange={(event) => setPublisherId(event.target.value)}
+                required
+              />
+              <input
+                type="text"
+                placeholder="Key ID (e.g. main-2026)"
+                value={keyId}
+                onChange={(event) => setKeyId(event.target.value)}
+                required
+              />
+              <input
+                type="text"
+                placeholder="Ed25519 public key (base64 or 64 hex)"
+                value={publicKey}
+                onChange={(event) => setPublicKey(event.target.value)}
+                required
+              />
+              <input
+                type="text"
+                placeholder="Note (optional)"
+                value={publisherNote}
+                onChange={(event) => setPublisherNote(event.target.value)}
+              />
+              <button type="submit" className="btn primary small-btn" disabled={busy}>Add key</button>
+            </form>
+          </section>
+        )}
+
+        {inspection && (
+          <section
+            className={`module-package-preview ${inspection.can_install ? "verified" : "blocked"}`}
+            aria-label="Signed module package preview"
+          >
+            <header>
+              <div>
+                <h3>{inspection.module_name}</h3>
+                <span className="module-id">{inspection.module_id} · v{inspection.module_version}</span>
+              </div>
+              <span className={`module-badge ${inspection.signature_valid && inspection.trusted ? "signed" : "untrusted"}`}>
+                {inspection.signature_valid && inspection.trusted ? "Verified signature" : "Not verified"}
+              </span>
+            </header>
+            <p>{inspection.description}</p>
+            <div className="module-package-meta">
+              <span>Publisher: <code>{inspection.publisher_id}</code> (key <code>{inspection.key_id}</code>)</span>
+              <span>Manifest SHA-256: <code title={inspection.manifest_sha256}>{inspection.manifest_sha256.slice(0, 16)}…</code></span>
+              {inspection.key_fingerprint && (
+                <span>Key fingerprint: <code title={inspection.key_fingerprint}>{inspection.key_fingerprint.slice(0, 23)}…</code></span>
+              )}
+              <span>Actions ({inspection.actions.length}): {inspection.actions.join(", ")}</span>
+              {inspection.connector_adapter && <span>Connector: <code>{inspection.connector_adapter}</code></span>}
+            </div>
+            {inspection.block_reason && (
+              <p className="error small" role="alert">
+                {inspection.block_reason}
+                {!inspection.trusted && " Open Trusted publishers above to add this publisher's public key first."}
+              </p>
+            )}
+            <div className="row end">
+              <button type="button" className="btn ghost small-btn" disabled={busy} onClick={() => setInspection(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn primary small-btn"
+                disabled={busy || !inspection.can_install}
+                onClick={() => void installInspected()}
+              >
+                {busyPackage ? "Installing…" : installLabel(inspection)}
+              </button>
+            </div>
+          </section>
+        )}
+
+        {packageNotice && <p className="muted small" role="status">{packageNotice}</p>}
         {!catalog && !loadError && <p className="muted" role="status">Reading installed modules…</p>}
         {loadError && <p className="error" role="alert">Couldn't read installed modules: {loadError}</p>}
         {catalog && catalog.modules.length === 0 && (
           <div className="module-empty">
             <b>No modules installed yet</b>
-            <p className="muted small">Put each module in its own folder here, with a <code>module.json</code> manifest:</p>
+            <p className="muted small">Install a signed <code>.consilium-module.json</code> package above, or put a folder with a <code>module.json</code> manifest here:</p>
             <code className="module-directory">{catalog.directory}</code>
           </div>
         )}
@@ -105,8 +370,52 @@ export default function ModulesPanel({ conversation, launch, close }: {
               <div>
                 <h3 id={`module-${module.id}`}>{module.name}</h3>
                 <span className="module-id">{module.id} · v{module.version}</span>
+                <span
+                  className={`module-badge ${module.package ? "signed" : "local"}`}
+                  title={module.package ? `Key ${module.package.key_id} · ${module.package.manifest_sha256}` : "Manually placed local module.json"}
+                >
+                  {module.package ? `Signed · ${module.package.publisher_id}` : "Local folder"}
+                </span>
               </div>
-              <span aria-hidden="true" className="module-mark">◇</span>
+              <div className="module-card-controls">
+                <button
+                  type="button"
+                  className="btn ghost small-btn"
+                  disabled={busy}
+                  onClick={() => void pickAndInspect(module.id)}
+                >
+                  Update…
+                </button>
+                {confirmRemoveId === module.id ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn danger small-btn"
+                      disabled={busy}
+                      onClick={() => void removeInstalled(module)}
+                    >
+                      Confirm remove
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ghost small-btn"
+                      disabled={busy}
+                      onClick={() => setConfirmRemoveId(null)}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn ghost small-btn"
+                    disabled={busy}
+                    onClick={() => setConfirmRemoveId(module.id)}
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
             </header>
             <p>{module.description}</p>
             {module.connector && (
@@ -128,7 +437,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
               {module.actions.map((action) => {
                 const key = actionKey(module, action);
                 const paths = picked[key] ?? [];
-                const busy = running === key;
+                const actionBusy = running === key;
                 return (
                   <article className="module-action" key={action.id}>
                     <div className="module-action-copy">
@@ -143,7 +452,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
                     </div>
                     {action.files && (
                       <div className="module-files">
-                        <button type="button" className="btn ghost small-btn" disabled={Boolean(running)} onClick={() => void choose(module, action)}>
+                        <button type="button" className="btn ghost small-btn" disabled={busy} onClick={() => void choose(module, action)}>
                           {paths.length ? "Change files" : action.files.multiple ? "Choose files" : "Choose file"}
                         </button>
                         {paths.length > 0 && (
@@ -156,8 +465,8 @@ export default function ModulesPanel({ conversation, launch, close }: {
                         <summary>Workflow prompt</summary>
                         <pre>{action.prompt}</pre>
                       </details>
-                      <button type="button" className="btn primary" disabled={Boolean(running) || !conversation} onClick={() => void run(module, action)}>
-                        {busy ? "Starting…" : "Run"}
+                      <button type="button" className="btn primary" disabled={busy || !conversation} onClick={() => void run(module, action)}>
+                        {actionBusy ? "Starting…" : "Run"}
                       </button>
                     </div>
                   </article>
@@ -175,7 +484,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
         )}
         {actionError && <p className="error small" role="alert">{actionError}</p>}
         <div className="row end">
-          <button type="button" className="btn ghost" disabled={Boolean(running)} onClick={close}>Close</button>
+          <button type="button" className="btn ghost" disabled={busy} onClick={close}>Close</button>
         </div>
       </div>
     </div>

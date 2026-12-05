@@ -661,6 +661,7 @@ dependencies = [
 name = "consilium"
 version = "0.3.70"
 dependencies = [
+ "base64 0.22.1",
  "cc",
  "chacha20poly1305",
  "dirs",
@@ -675,6 +676,7 @@ dependencies = [
  "png",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.11.1",
