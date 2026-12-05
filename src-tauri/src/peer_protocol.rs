@@ -138,7 +138,7 @@ impl PeerPacket {
         let signature =
             decode_hex(&self.mac).ok_or_else(|| "invalid peer packet MAC encoding".to_string())?;
         let bytes = self.authenticated_bytes()?;
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key)
             .map_err(|_| "invalid peer key".to_string())?;
         mac.update(&bytes);
         mac.verify_slice(&signature)
@@ -160,7 +160,7 @@ impl PeerPacket {
     }
 
     fn expected_mac(&self, key: &[u8]) -> Result<String, String> {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key)
             .map_err(|_| "invalid peer key".to_string())?;
         mac.update(&self.authenticated_bytes()?);
         Ok(hex(mac.finalize().into_bytes().as_slice()))
@@ -438,6 +438,25 @@ mod tests {
             KEY,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn fixed_v1_packet_keeps_its_payload_hash_and_authentication_bytes() {
+        // Fixed wire fixture, checked independently with Python hashlib/hmac.
+        let frame = PeerPacket {
+            version: PROTOCOL_VERSION,
+            id: "00112233-4455-6677-8899-aabbccddeeff".into(),
+            node_id: "mac-host".into(),
+            timestamp_ms: NOW,
+            kind: PacketKind::Chat,
+            seq: 1,
+            payload: json!({"text": "hello"}),
+            payload_sha256: "cbbbdcd27692344de5dbab3abcaba413fb0f45307267de7081401576df1cb176".into(),
+            mac: "90802943e04c4ca5e7e411e52cfef7c33ee6d9de6301867ddd5fb70551991858".into(),
+        };
+        assert_eq!(hash_payload(&frame.payload).unwrap(), frame.payload_sha256);
+        assert_eq!(frame.expected_mac(KEY).unwrap(), frame.mac);
+        assert!(frame.validate("mac-host", KEY, NOW).is_ok());
     }
 
     #[test]

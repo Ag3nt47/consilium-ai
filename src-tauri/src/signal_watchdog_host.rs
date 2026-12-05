@@ -18,7 +18,7 @@ fn fingerprint(path: &Path) -> io::Result<String> {
         }
         digest.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(crate::watchdog::hex_encode(&digest.finalize()))
 }
 
 fn copy_worker(dir: &Path) -> Result<PathBuf, String> {
@@ -148,4 +148,33 @@ pub(crate) fn start(data: &Path, target: &Path) -> Result<(), String> {
     }
     let _ = fs::remove_file(arm);
     Err("the Signal watchdog didn't acquire its profile lock; see the watchdog logs".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_keeps_standard_sha256_and_multibuffer_hex_digests() {
+        let path =
+            std::env::temp_dir().join(format!("consilium-watchdog-hash-{}", uuid::Uuid::new_v4()));
+        for (bytes, expected) in [
+            (
+                Vec::new(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc".to_vec(),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                vec![b'a'; 70_000],
+                "66915c0872933db504e7578828dd85b7e74a4e0a061f9756793b89c4151bd4b5",
+            ),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(fingerprint(&path).unwrap(), expected);
+        }
+        fs::remove_file(path).unwrap();
+    }
 }

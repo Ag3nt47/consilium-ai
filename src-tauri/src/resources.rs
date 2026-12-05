@@ -85,7 +85,11 @@ impl HostResources {
 
 /// Samples disk space for the volume containing `target_path`, or the root/system disk.
 fn sample_disk(target_path: Option<&Path>) -> (u64, u64) {
-    let disks = Disks::new_with_refreshed_list();
+    sample_disk_with(Disks::new_with_refreshed_list(), target_path)
+}
+
+fn sample_disk_with(disks: Result<Disks, sysinfo::Error>, target_path: Option<&Path>) -> (u64, u64) {
+    let Ok(disks) = disks else { return (0, 0) };
     if disks.is_empty() {
         return (0, 0);
     }
@@ -110,6 +114,13 @@ fn sample_disk(target_path: Option<&Path>) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_disk_inventory_keeps_the_unknown_capacity_fallback() {
+        assert_eq!(sample_disk_with(Err(sysinfo::Error::Unsupported), None), (0, 0));
+        let denied = sysinfo::Error::Io(std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(sample_disk_with(Err(denied), Some(Path::new("/tmp"))), (0, 0));
+    }
 
     #[test]
     fn test_sample_host_resources() {
