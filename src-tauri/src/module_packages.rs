@@ -171,7 +171,7 @@ fn decode_base64_flexible(input: &str) -> Result<Vec<u8>, String> {
 
 fn decode_hex(input: &str) -> Option<Vec<u8>> {
     let trimmed = input.trim();
-    if !trimmed.len().is_multiple_of(2) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if trimmed.len() % 2 != 0 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..trimmed.len())
@@ -317,7 +317,9 @@ fn add_publisher_in(
     let publisher_id = publisher_id.trim();
     let key_id = key_id.trim();
     if !modules::valid_id(publisher_id) {
-        return Err("Publisher ID must use lowercase letters, digits, and interior hyphens.".into());
+        return Err(
+            "Publisher ID must use lowercase letters, digits, and interior hyphens.".into(),
+        );
     }
     if !modules::valid_id(key_id) {
         return Err("Key ID must use lowercase letters, digits, and interior hyphens.".into());
@@ -382,18 +384,25 @@ fn remove_publisher_in(
 }
 
 fn compare_semver(left: &str, right: &str) -> Option<Ordering> {
-    let parse = |value: &str| -> Option<Vec<u64>> {
+    fn parse(value: &str) -> Option<(Vec<u64>, Option<Vec<&str>>)> {
         let trimmed = value.trim().strip_prefix('v').unwrap_or(value.trim());
         if trimmed.is_empty() {
             return None;
         }
-        trimmed
+        let no_build = trimmed.split('+').next()?;
+        let (core, pre) = match no_build.split_once('-') {
+            Some((core, pre)) if !pre.is_empty() => (core, Some(pre.split('.').collect())),
+            Some(_) => return None,
+            None => (no_build, None),
+        };
+        let nums = core
             .split('.')
             .map(|part| part.parse::<u64>().ok())
-            .collect()
-    };
-    let a = parse(left)?;
-    let b = parse(right)?;
+            .collect::<Option<Vec<_>>>()?;
+        Some((nums, pre))
+    }
+    let (a, a_pre) = parse(left)?;
+    let (b, b_pre) = parse(right)?;
     let len = a.len().max(b.len());
     for index in 0..len {
         let av = *a.get(index).unwrap_or(&0);
@@ -403,7 +412,25 @@ fn compare_semver(left: &str, right: &str) -> Option<Ordering> {
             non_eq => return Some(non_eq),
         }
     }
-    Some(Ordering::Equal)
+    match (a_pre, b_pre) {
+        (None, None) => Some(Ordering::Equal),
+        (None, Some(_)) => Some(Ordering::Greater),
+        (Some(_), None) => Some(Ordering::Less),
+        (Some(pa), Some(pb)) => {
+            for (ia, ib) in pa.iter().zip(pb.iter()) {
+                let ord = match (ia.parse::<u64>(), ib.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => ia.cmp(ib),
+                };
+                if ord != Ordering::Equal {
+                    return Some(ord);
+                }
+            }
+            Some(pa.len().cmp(&pb.len()))
+        }
+    }
 }
 
 struct VerifiedPackageBytes {
@@ -441,10 +468,17 @@ fn classify_existing(
     .ok()
     .and_then(|raw| modules::validate_manifest_bytes(&raw).ok())
     .map(|existing| existing.version);
-    let existing_pub = read_installed_metadata(existing_dir)
-        .ok()
-        .flatten()
-        .map(|installed| installed.publisher_id);
+    let existing_pub = match read_installed_metadata(existing_dir) {
+        Ok(installed) => installed.map(|meta| meta.publisher_id),
+        Err(error) => {
+            return Ok((
+                existing_version,
+                None,
+                "blocked".to_string(),
+                Some(format!("Installed package metadata is unreadable: {error}")),
+            ));
+        }
+    };
 
     let Some(owner) = existing_pub else {
         return Ok((existing_version, None, "replace_local".to_string(), None));
@@ -811,7 +845,13 @@ mod tests {
         let (pair_a, pub_a) = generate_keypair();
         let (pair_b, pub_b) = generate_keypair();
         let pkg_v2 = root.join("v2.consilium-module.json");
-        write_signed_package(&pkg_v2, &pair_a, "pub-a", "k1", &manifest_json("mod-x", "0.2.0"));
+        write_signed_package(
+            &pkg_v2,
+            &pair_a,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-x", "0.2.0"),
+        );
 
         let untrusted = inspect_package_in(&modules_dir, &store_path, &pkg_v2).unwrap();
         assert!(!untrusted.trusted);
@@ -825,24 +865,56 @@ mod tests {
         assert_eq!(catalog.modules[0].version, "0.2.0");
 
         let pkg_v1 = root.join("v1.consilium-module.json");
-        write_signed_package(&pkg_v1, &pair_a, "pub-a", "k1", &manifest_json("mod-x", "0.1.0"));
+        write_signed_package(
+            &pkg_v1,
+            &pair_a,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-x", "0.1.0"),
+        );
         let downgrade = inspect_package_in(&modules_dir, &store_path, &pkg_v1).unwrap();
         assert_eq!(downgrade.install_action, "blocked");
         assert!(!downgrade.can_install);
 
+        let pkg_pre = root.join("v2pre.consilium-module.json");
+        write_signed_package(
+            &pkg_pre,
+            &pair_a,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-x", "0.2.0-rc.1"),
+        );
+        let pre_downgrade = inspect_package_in(&modules_dir, &store_path, &pkg_pre).unwrap();
+        assert_eq!(pre_downgrade.install_action, "blocked");
+        assert!(!pre_downgrade.can_install);
+
         let pkg_b = root.join("b.consilium-module.json");
-        write_signed_package(&pkg_b, &pair_b, "pub-b", "k1", &manifest_json("mod-x", "0.3.0"));
+        write_signed_package(
+            &pkg_b,
+            &pair_b,
+            "pub-b",
+            "k1",
+            &manifest_json("mod-x", "0.3.0"),
+        );
         let hijack = inspect_package_in(&modules_dir, &store_path, &pkg_b).unwrap();
         assert_eq!(hijack.install_action, "blocked");
         assert!(!hijack.can_install);
 
-        let tampered_raw = fs::read_to_string(&pkg_v2).unwrap().replace("0.2.0", "0.9.0");
+        let tampered_raw = fs::read_to_string(&pkg_v2)
+            .unwrap()
+            .replace("0.2.0", "0.9.0");
         let pkg_tampered = root.join("tampered.consilium-module.json");
         fs::write(&pkg_tampered, tampered_raw).unwrap();
         assert!(inspect_package_in(&modules_dir, &store_path, &pkg_tampered).is_err());
 
         let pkg_v3 = root.join("v3.consilium-module.json");
-        write_signed_package(&pkg_v3, &pair_a, "pub-a", "k1", &manifest_json("mod-x", "0.3.0"));
+        write_signed_package(
+            &pkg_v3,
+            &pair_a,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-x", "0.3.0"),
+        );
         let update_check = inspect_package_in(&modules_dir, &store_path, &pkg_v3).unwrap();
         assert_eq!(update_check.install_action, "update");
         assert!(update_check.can_install);
@@ -863,14 +935,24 @@ mod tests {
         let store_path = modules_dir.join(TRUSTED_PUBLISHERS_FILE);
         let local_mod = modules_dir.join("mod-local");
         fs::create_dir_all(&local_mod).unwrap();
-        fs::write(local_mod.join(MANIFEST), manifest_json("mod-local", "0.1.0")).unwrap();
+        fs::write(
+            local_mod.join(MANIFEST),
+            manifest_json("mod-local", "0.1.0"),
+        )
+        .unwrap();
 
         let (pair, pub_b64) = generate_keypair();
         assert!(add_publisher_in(&store_path, "pub-a", "k1", "not-base64", "").is_err());
         add_publisher_in(&store_path, "pub-a", "k1", &pub_b64, "Primary key").unwrap();
 
         let pkg = root.join("mod-local.consilium-module.json");
-        write_signed_package(&pkg, &pair, "pub-a", "k1", &manifest_json("mod-local", "0.2.0"));
+        write_signed_package(
+            &pkg,
+            &pair,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-local", "0.2.0"),
+        );
         let check = inspect_package_in(&modules_dir, &store_path, &pkg).unwrap();
         assert_eq!(check.install_action, "replace_local");
         assert!(check.can_install);
@@ -887,7 +969,18 @@ mod tests {
             Some("pub-a")
         );
 
-        assert!(remove_publisher_in(&store_path, "pub-a", "k1").unwrap().is_empty());
+        assert!(remove_publisher_in(&store_path, "pub-a", "k1")
+            .unwrap()
+            .is_empty());
+
+        fs::write(
+            modules_dir.join("mod-local").join(PACKAGE_META_FILE),
+            "{corrupt",
+        )
+        .unwrap();
+        let corrupt = inspect_package_in(&modules_dir, &store_path, &pkg).unwrap();
+        assert_eq!(corrupt.install_action, "blocked");
+        assert!(!corrupt.can_install);
         fs::remove_dir_all(&root).unwrap();
     }
 }

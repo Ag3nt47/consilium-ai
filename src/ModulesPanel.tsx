@@ -79,6 +79,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
   async function pickAndInspect(expectedModuleId?: string) {
     setActionError(null);
     setPackageNotice(null);
+    setConfirmRemoveId(null);
     try {
       const path = await api.pickModulePackage();
       if (!path) return;
@@ -122,6 +123,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
       const updated = await api.removeModule(module.id);
       setCatalog(updated);
       setConfirmRemoveId(null);
+      setInspection((current) => (current?.module_id === module.id ? null : current));
       setPackageNotice(`Removed ${module.name} (${module.id}).`);
     } catch (error) {
       setActionError(`Couldn't remove ${module.name}: ${error}`);
