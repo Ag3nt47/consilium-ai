@@ -75,7 +75,7 @@ fn optimus_status_with(
                 && process
                     .executable
                     .as_ref()
-                    .map_or(true, |path| same_path(path, installed))
+                    .is_none_or(|path| same_path(path, installed))
         })
     });
     let installed = executable.is_some();
