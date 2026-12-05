@@ -290,6 +290,24 @@ export interface SystemPressure {
   agents?: Record<string, number>;
 }
 
+/** Authenticated capacity report from one linked computer. */
+export type PeerResourceReport = {
+  computer?: string;
+  os?: string;
+  build_arch?: string;
+  free_disk_bytes?: number;
+  total_disk_bytes?: number;
+  cpu_percent?: number;
+  memory_percent: number;
+  cores?: number;
+  total_memory_mb?: number;
+  available_memory_mb?: number;
+  tools?: string[];
+  updated_at: number;
+  supports_request_id?: boolean;
+  request_id?: string | null;
+};
+
 export interface SecurityScanStatus {
   installed: boolean;
   verified: boolean;
@@ -709,17 +727,7 @@ const appApi = {
   /** Samples host PC CPU and memory pressure (0-100%). */
   systemPressure: () => invoke<SystemPressure>("system_pressure"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
-  peerResources: () => invoke<Record<string, {
-    os?: string;
-    build_arch?: string;
-    total_memory_mb?: number;
-    available_memory_mb?: number;
-    memory_percent: number;
-    tools?: string[];
-    updated_at: number;
-    supports_request_id?: boolean;
-    request_id?: string | null;
-  }>>("get_peer_resources"),
+  peerResources: () => invoke<Record<string, PeerResourceReport>>("get_peer_resources"),
   securityScanStatus: () => invoke<SecurityScanStatus>("security_scan_status"),
   securityScanSave: (settings: {
     enabled: boolean;
