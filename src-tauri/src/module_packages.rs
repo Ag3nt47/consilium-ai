@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PACKAGE_VERSION: u32 = 1;
@@ -187,7 +187,7 @@ fn decode_base64_flexible(input: &str) -> Result<Vec<u8>, String> {
 
 fn decode_hex(input: &str) -> Option<Vec<u8>> {
     let trimmed = input.trim();
-    if trimmed.len() % 2 != 0 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !trimmed.len().is_multiple_of(2) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..trimmed.len())
@@ -519,25 +519,37 @@ struct VerifiedPackageBytes {
     meta: InstalledModulePackage,
 }
 
+struct ExistingModuleClassification {
+    existing_version: Option<String>,
+    existing_publisher_id: Option<String>,
+    install_action: String,
+    block_reason: Option<String>,
+}
+
 fn classify_existing(
     existing_dir: &Path,
     publisher_id: &str,
     package_version: &str,
-) -> Result<(Option<String>, Option<String>, String, Option<String>), String> {
+) -> Result<ExistingModuleClassification, String> {
     let meta = match fs::symlink_metadata(existing_dir) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok((None, None, "install".to_string(), None));
+            return Ok(ExistingModuleClassification {
+                existing_version: None,
+                existing_publisher_id: None,
+                install_action: "install".to_string(),
+                block_reason: None,
+            });
         }
         Err(error) => return Err(error.to_string()),
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok((
-            None,
-            None,
-            "blocked".to_string(),
-            Some("Existing module path is not an ordinary directory.".into()),
-        ));
+        return Ok(ExistingModuleClassification {
+            existing_version: None,
+            existing_publisher_id: None,
+            install_action: "blocked".to_string(),
+            block_reason: Some("Existing module path is not an ordinary directory.".into()),
+        });
     }
 
     let existing_version = read_regular_bytes(
@@ -551,29 +563,34 @@ fn classify_existing(
     let existing_meta = match read_installed_metadata(existing_dir) {
         Ok(installed) => installed,
         Err(error) => {
-            return Ok((
+            return Ok(ExistingModuleClassification {
                 existing_version,
-                None,
-                "blocked".to_string(),
-                Some(format!("Installed package metadata is unreadable: {error}")),
-            ));
+                existing_publisher_id: None,
+                install_action: "blocked".to_string(),
+                block_reason: Some(format!("Installed package metadata is unreadable: {error}")),
+            });
         }
     };
 
     let Some(installed_meta) = existing_meta else {
-        return Ok((existing_version, None, "replace_local".to_string(), None));
+        return Ok(ExistingModuleClassification {
+            existing_version,
+            existing_publisher_id: None,
+            install_action: "replace_local".to_string(),
+            block_reason: None,
+        });
     };
     let owner = installed_meta.publisher_id;
     if owner != publisher_id {
         let reason = format!(
             "Installed module belongs to publisher `{owner}`. Remove it before installing from `{publisher_id}`."
         );
-        return Ok((
+        return Ok(ExistingModuleClassification {
             existing_version,
-            Some(owner),
-            "blocked".to_string(),
-            Some(reason),
-        ));
+            existing_publisher_id: Some(owner),
+            install_action: "blocked".to_string(),
+            block_reason: Some(reason),
+        });
     }
     let cur_ver = existing_version.unwrap_or(installed_meta.installed_version);
     match compare_semver(package_version, &cur_ver) {
@@ -581,25 +598,35 @@ fn classify_existing(
             let reason = format!(
                 "Package version {package_version} is older than installed version {cur_ver}. Remove the installed module first to downgrade."
             );
-            Ok((
-                Some(cur_ver),
-                Some(owner),
-                "blocked".to_string(),
-                Some(reason),
-            ))
+            Ok(ExistingModuleClassification {
+                existing_version: Some(cur_ver),
+                existing_publisher_id: Some(owner),
+                install_action: "blocked".to_string(),
+                block_reason: Some(reason),
+            })
         }
-        Some(Ordering::Equal) => Ok((Some(cur_ver), Some(owner), "reinstall".to_string(), None)),
-        Some(Ordering::Greater) => Ok((Some(cur_ver), Some(owner), "update".to_string(), None)),
+        Some(Ordering::Equal) => Ok(ExistingModuleClassification {
+            existing_version: Some(cur_ver),
+            existing_publisher_id: Some(owner),
+            install_action: "reinstall".to_string(),
+            block_reason: None,
+        }),
+        Some(Ordering::Greater) => Ok(ExistingModuleClassification {
+            existing_version: Some(cur_ver),
+            existing_publisher_id: Some(owner),
+            install_action: "update".to_string(),
+            block_reason: None,
+        }),
         None => {
             let reason = format!(
                 "Cannot compare package version `{package_version}` against installed version `{cur_ver}`; remove the installed module first."
             );
-            Ok((
-                Some(cur_ver),
-                Some(owner),
-                "blocked".to_string(),
-                Some(reason),
-            ))
+            Ok(ExistingModuleClassification {
+                existing_version: Some(cur_ver),
+                existing_publisher_id: Some(owner),
+                install_action: "blocked".to_string(),
+                block_reason: Some(reason),
+            })
         }
     }
 }
@@ -677,8 +704,12 @@ fn inspect_and_prepare(
     };
 
     let existing_dir = modules_dir.join(&module.id);
-    let (existing_version, existing_publisher_id, install_action, existing_block) =
-        classify_existing(&existing_dir, &pkg.publisher_id, &module.version)?;
+    let ExistingModuleClassification {
+        existing_version,
+        existing_publisher_id,
+        install_action,
+        block_reason: existing_block,
+    } = classify_existing(&existing_dir, &pkg.publisher_id, &module.version)?;
 
     let block_reason = trust_error.clone().or(existing_block);
     let can_install = trusted && signature_valid && block_reason.is_none();
@@ -842,6 +873,7 @@ mod tests {
     use super::*;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::path::PathBuf;
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("consilium-pkg-test-{}", uuid::Uuid::new_v4()))
