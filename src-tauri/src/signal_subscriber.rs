@@ -244,7 +244,17 @@ fn connection<T>(endpoint: SocketAddr, mut delivery: Delivery<'_, T>,
         }
         let deadline = if !subscribed { Some(subscribe_until) } else { Some(health.as_ref().map_or(next_health + options.rpc_timeout, |(_, until)| *until)) };
         offer(delivery.pending, delivery.queue, control, current, deadline, options.poll)?;
-        let Some(line) = read_frame(&mut reader, &mut bytes, options.frame_limit).map_err(socket_failure)? else { continue };
+        let Some(line) = read_frame(&mut reader, &mut bytes, options.frame_limit).map_err(
+            |error| match error {
+                FrameReadError::Io(error) => socket_failure(error),
+                FrameReadError::LimitExceeded => {
+                    Failure::Retry("Signal frame exceeded its size limit".into())
+                }
+            },
+        )?
+        else {
+            continue;
+        };
         let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
         if value.get("id").and_then(Value::as_str) == Some(SUBSCRIBE_ID) {
             if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || value.get("error").is_some()
@@ -279,23 +289,81 @@ fn connection<T>(endpoint: SocketAddr, mut delivery: Delivery<'_, T>,
 
 /// Read one available fragment, retaining incomplete frames across timeouts.
 /// Returning between fragments also bounds RPC deadlines under constant output.
-pub(super) fn read_frame(reader: &mut impl BufRead, bytes: &mut Vec<u8>, limit: usize) -> std::io::Result<Option<String>> {
+#[derive(Debug)]
+pub(super) enum FrameReadError {
+    Io(std::io::Error),
+    LimitExceeded,
+}
+
+impl std::fmt::Display for FrameReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(formatter),
+            Self::LimitExceeded => formatter.write_str("Signal frame exceeded its size limit"),
+        }
+    }
+}
+
+impl std::error::Error for FrameReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::LimitExceeded => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for FrameReadError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+pub(super) fn read_frame(
+    reader: &mut impl BufRead,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> Result<Option<String>, FrameReadError> {
     let input = match reader.fill_buf() {
-        Ok([]) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Signal closed the connection")),
+        Ok([]) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Signal closed the connection",
+            )
+            .into())
+        }
         Ok(input) => input,
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.into()),
     };
-    let length = input.iter().position(|byte| *byte == b'\n').map_or(input.len(), |index| index + 1);
+    let length = input
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(input.len(), |index| index + 1);
     if bytes.len().saturating_add(length) > limit {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Signal frame exceeded its size limit"));
+        return Err(FrameReadError::LimitExceeded);
     }
     let complete = input[length - 1] == b'\n';
     bytes.extend_from_slice(&input[..length]);
     reader.consume(length);
-    if !complete { return Ok(None); }
-    let line = String::from_utf8(std::mem::take(bytes))
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Signal frame is not UTF-8"))?;
+    if !complete {
+        return Ok(None);
+    }
+    let line = String::from_utf8(std::mem::take(bytes)).map_err(|_| {
+        FrameReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Signal frame is not UTF-8",
+        ))
+    })?;
     Ok(Some(line))
 }
 
@@ -599,7 +667,10 @@ mod tests {
         for _ in 0..30 { if let Some(frame) = read_frame(&mut reader, &mut bytes, 100).unwrap() { received = Some(frame); break; } }
         assert_eq!(received.as_deref(), Some(expected));
         let mut reader = Cursor::new(vec![b'x'; 101]);
-        assert_eq!(read_frame(&mut reader, &mut Vec::new(), 100).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(matches!(
+            read_frame(&mut reader, &mut Vec::new(), 100),
+            Err(FrameReadError::LimitExceeded)
+        ));
     }
 
     #[test]
