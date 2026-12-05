@@ -367,7 +367,10 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
             let provider = crate::agents::provider_of(agent)
                 .filter(|provider| provider.local)
                 .ok_or("The selected host does not have that local model endpoint.")?;
-            let window = crate::apiagent::local_window(provider).await;
+            let window = tokio::select! {
+                window = crate::apiagent::local_window(provider) => window,
+                _ = cancel.cancelled() => return Err("stopped".into()),
+            };
             crate::apiagent::run_here(
                 agent.id,
                 agent.name,
@@ -385,6 +388,9 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
             .lock()
             .unwrap()
             .finish(&node_id, &request.request_id);
+        if cancel.is_cancelled() {
+            return;
+        }
         let response = match result {
             Ok((text, usage, model)) if text.chars().count() <= MAX_REPLY_CHARS => ModelResponse {
                 request_id: request.request_id,
