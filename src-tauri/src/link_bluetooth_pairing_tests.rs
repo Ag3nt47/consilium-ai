@@ -5,13 +5,22 @@ impl Drop for TestDir {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
+fn random_test_key() -> Vec<u8> {
+    uuid::Uuid::new_v4()
+        .as_bytes()
+        .iter()
+        .chain(uuid::Uuid::new_v4().as_bytes())
+        .copied()
+        .collect()
+}
+
 fn fixture() -> (TestDir, Link, mpsc::UnboundedReceiver<String>, Instant) {
     let dir = TestDir(std::env::temp_dir().join(format!("link-bluetooth-pairing-{}", uuid::Uuid::new_v4())));
     let link = Link::open(&dir.0, 0, Arc::new(|_| Ok(()))).unwrap();
     {
         let mut cfg = link.0.cfg.lock().unwrap();
         cfg.enabled = true;
-        cfg.peers.push(Peer { node_id: "saved-mac".into(), name: "Saved Mac".into(), key: hex(&[7; 32]),
+        cfg.peers.push(Peer { node_id: "saved-mac".into(), name: "Saved Mac".into(), key: hex(&random_test_key()),
             // A persisted candidate alone is deliberately insufficient.
             addrs: vec!["rfcomm://020000000001".into()],
         });
@@ -39,8 +48,9 @@ fn saved_routes_cannot_authorize_pairing_but_an_authenticated_live_announcement_
     let (_dir, link, _receiver, now) = fixture();
     assert!(link.bluetooth_pairing_binding_at("saved-mac", now).is_err());
     let tx = link.0.peers.lock().unwrap()["saved-mac"].tx.clone().unwrap();
-    let packet = PeerPacket::signed("saved-mac", now_ms(), PacketKind::Heartbeat, 1, announcement(), &[7; 32]).unwrap();
-    link.receive("local", &[7; 32], "saved-mac", 3, packet, &tx);
+    let key = decode_hex(&link.0.cfg.lock().unwrap().peers[0].key).unwrap();
+    let packet = PeerPacket::signed("saved-mac", now_ms(), PacketKind::Heartbeat, 1, announcement(), &key).unwrap();
+    link.receive("local", &key, "saved-mac", 3, packet, &tx);
     let (binding, name) = link.bluetooth_pairing_binding_at("saved-mac", Instant::now()).unwrap();
     assert_eq!(name, "Saved Mac");
     assert_eq!(binding.address, "020000000001");
@@ -86,7 +96,7 @@ fn attempts_cannot_migrate_between_peer_keys_radios_or_connection_generations() 
         report(&link, announcement(), now);
         let (binding, _) = link.bluetooth_pairing_binding_at("saved-mac", now).unwrap();
         match change {
-            0 => link.0.cfg.lock().unwrap().peers[0].key = hex(&[8; 32]),
+            0 => link.0.cfg.lock().unwrap().peers[0].key = hex(&random_test_key()),
             1 => link.0.cfg.lock().unwrap().peers.clear(),
             2 => link.0.cfg.lock().unwrap().enabled = false,
             3 => link.0.running.lock().unwrap().as_ref().unwrap().cancel(),

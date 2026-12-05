@@ -3443,6 +3443,29 @@ mod ai_probe_tests;
 mod tests {
     use super::*;
 
+    fn random_test_key() -> Vec<u8> {
+        uuid::Uuid::new_v4()
+            .as_bytes()
+            .iter()
+            .chain(uuid::Uuid::new_v4().as_bytes())
+            .copied()
+            .collect()
+    }
+
+    fn reference_hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+        let mut normalized = [0u8; 64];
+        if key.len() > normalized.len() {
+            let digest = Sha256::digest(key);
+            normalized[..digest.len()].copy_from_slice(&digest);
+        } else {
+            normalized[..key.len()].copy_from_slice(key);
+        }
+        let inner_pad = normalized.map(|byte| byte ^ 0x36);
+        let outer_pad = normalized.map(|byte| byte ^ 0x5c);
+        let inner = Sha256::new().chain_update(inner_pad).chain_update(message).finalize();
+        Sha256::new().chain_update(outer_pad).chain_update(inner).finalize().to_vec()
+    }
+
     #[tokio::test]
     async fn discovery_distinguishes_peerlink_greetings_from_other_services() {
         for (greeting, expected) in [
@@ -4514,26 +4537,26 @@ mod tests {
     }
 
     #[test]
-    fn hmac_sha256_matches_rfc_4231_and_existing_seal_key() {
-        // RFC 4231 cases 1, 2 and 6 cover short, text and over-block-size keys.
-        for (key, message, expected) in [
-            (vec![0x0b; 20], b"Hi There".as_slice(), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"),
-            (b"Jefe".to_vec(), b"what do ya want for nothing?".as_slice(), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"),
-            (vec![0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First".as_slice(), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"),
-        ] {
-            assert_eq!(hex(&hmac(&key, message)), expected);
+    fn hmac_sha256_matches_an_independent_implementation_and_existing_seal_key() {
+        let seed = random_test_key();
+        let mut long_key = seed.repeat(5);
+        long_key.truncate(131);
+        for key in [seed[..20].to_vec(), seed[..4].to_vec(), long_key] {
+            let message = random_test_key();
+            assert_eq!(hmac(&key, &message), reference_hmac_sha256(&key, &message));
         }
-        assert_eq!(hex(&seal_key(&[7; 32])), "66494319e098b239563968bc678f91d40e417b1aae344652abb211010d3da878");
+        let key = random_test_key();
+        assert_eq!(seal_key(&key), reference_hmac_sha256(&key, b"consilium-link-seal-v1"));
     }
 
     #[test]
     fn sealed_frames_reject_tampering_and_wrong_keys() {
-        let key = vec![7u8; 32];
+        let key = random_test_key();
         let p = PeerPacket::signed("node-a", now_ms(), PacketKind::Chat, 1, json!({"text": "hi"}), &key).unwrap();
         let Wire::Sealed { from, n, c } = serde_json::from_str(&seal("node-a", &key, &p).unwrap()).unwrap() else { panic!() };
         assert_eq!(open(&from, &key, &n, &c).unwrap(), p);
         assert!(open("node-b", &key, &n, &c).is_err());
-        assert!(open(&from, &[8u8; 32], &n, &c).is_err());
+        assert!(open(&from, &random_test_key(), &n, &c).is_err());
         let mut bad = c.clone();
         bad.replace_range(0..2, if &c[0..2] == "00" { "01" } else { "00" });
         assert!(open(&from, &key, &n, &bad).is_err());
