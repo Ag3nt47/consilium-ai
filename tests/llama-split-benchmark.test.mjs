@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+function workspace(t, { mismatch = false } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), "consilium-split-benchmark-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const fixture = join(directory, "fixture.mjs");
+  writeFileSync(fixture, `
+const args = process.argv.slice(2);
+const value = (name) => args[args.indexOf(name) + 1];
+const model = value("-m");
+const id = value("--fixture-case");
+const split = id === "split";
+const wrong = ${JSON.stringify(mismatch)} && split;
+const rows = [
+  { n_prompt: Number(value("-p")), n_gen: 0, n_gpu_layers: split ? 13 : 12,
+    n_threads: Number(value("-t")), model_filename: model, avg_ts: split ? 50 : 100,
+    stddev_ts: 1, repack: false },
+  { n_prompt: 0, n_gen: Number(value("-n")), n_gpu_layers: split ? 13 : 12,
+    n_threads: Number(value("-t")), model_filename: model, avg_ts: split ? 5 : 6,
+    stddev_ts: 0.2, repack: false },
+];
+for (let layer = 0; layer <= 32; layer++) {
+  const device = split
+    ? (layer < 20 ? "CPU" : layer === 20 ? (wrong ? "CPU" : "RPC0") : "Vulkan0")
+    : (layer <= 20 ? "CPU" : "Vulkan0");
+  console.error(\`load_tensors: layer \${String(layer).padStart(3)} assigned to device \${device}, is_swa = 0\`);
+}
+console.error("load_tensors: CPU_Mapped model buffer size = 2500.00 MiB");
+if (split) console.error("load_tensors: RPC0 model buffer size = 117.03 MiB");
+console.error("load_tensors: Vulkan0 model buffer size = 1698.34 MiB");
+console.log(JSON.stringify(rows));
+`);
+  const config = join(directory, "plan.json");
+  writeFileSync(config, JSON.stringify({
+    schemaVersion: 1,
+    executable: process.execPath,
+    executableArgs: [fixture],
+    model: join(directory, "model.gguf"),
+    settings: {
+      promptTokens: 128,
+      generationTokens: 32,
+      repetitions: 3,
+      threads: 4,
+      timeoutMs: 10_000,
+      flashAttention: false,
+      loadMode: "mmap",
+      repack: false,
+    },
+    cases: [
+      {
+        id: "direct",
+        baseline: true,
+        args: ["-ngl", "12", "--device", "Vulkan0", "--split-mode", "none", "--fixture-case", "direct"],
+        expected: {
+          nGpuLayers: 12,
+          layers: [
+            { from: 0, to: 20, device: "CPU" },
+            { from: 21, to: 32, device: "Vulkan0" },
+          ],
+          requiredModelBuffers: ["CPU_Mapped", "Vulkan0"],
+          forbiddenModelBuffers: ["CPU_REPACK"],
+        },
+      },
+      {
+        id: "split",
+        args: ["-ngl", "13", "--device", "RPC0/Vulkan0", "--fixture-case", "split"],
+        expected: {
+          nGpuLayers: 13,
+          layers: [
+            { from: 0, to: 19, device: "CPU" },
+            { from: 20, to: 20, device: "RPC0" },
+            { from: 21, to: 32, device: "Vulkan0" },
+          ],
+          requiredModelBuffers: ["CPU_Mapped", "RPC0", "Vulkan0"],
+          forbiddenModelBuffers: ["CPU_REPACK"],
+        },
+      },
+    ],
+  }, null, 2));
+  return { directory, config };
+}
+
+function invoke(...args) {
+  return spawnSync(process.execPath, ["scripts/llama-split-benchmark.mjs", ...args], {
+    cwd: process.cwd(),
+    encoding: "utf8",
+  });
+}
+
+test("plan mode prints exact commands without launching the executable", (t) => {
+  const { config } = workspace(t);
+  const result = invoke("--config", config);
+  assert.equal(result.status, 0, result.stderr);
+  const plan = JSON.parse(result.stdout);
+  assert.equal(plan.length, 2);
+  assert.deepEqual(plan.map((item) => item.id), ["direct", "split"]);
+  assert.deepEqual(plan[0].arguments.slice(-2), ["--fixture-case", "direct"]);
+  assert.ok(plan[0].arguments.includes("--repack"));
+  assert.equal(plan[0].arguments[plan[0].arguments.indexOf("--repack") + 1], "0");
+  assert.equal(plan[0].arguments[plan[0].arguments.indexOf("--load-mode") + 1], "mmap");
+});
+
+test("live mode records validated evidence and baseline deltas", (t) => {
+  const { directory, config } = workspace(t);
+  const output = join(directory, "output");
+  const result = invoke("--config", config, "--run", "--output", output);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(readFileSync(join(output, "report.json"), "utf8"));
+  assert.equal(report.cases.length, 2);
+  assert.deepEqual(report.cases[1].changeFromBaselinePercent, { prompt: -50, generation: -16.7 });
+  assert.equal(report.cases[1].layers.find((row) => row.layer === 20).device, "RPC0");
+  assert.equal(report.cases[1].modelBuffersMiB.RPC0, 117.03);
+  assert.match(readFileSync(join(output, "report.md"), "utf8"), /measured throughput only/i);
+  for (const name of ["command.json", "stdout.json", "stderr.log", "receipt.json", "validated.json"]) {
+    assert.equal(existsSync(join(output, "split", name)), true, name);
+  }
+});
+
+test("live mode rejects a layer assignment that differs from the plan", (t) => {
+  const { directory, config } = workspace(t, { mismatch: true });
+  const output = join(directory, "output");
+  const result = invoke("--config", config, "--run", "--output", output);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /assigned layer 20.*expected RPC0/);
+  assert.equal(existsSync(join(output, "report.json")), false);
+});
+
+test("configuration rejects overlapping layers and needs exactly one baseline", (t) => {
+  const { config } = workspace(t);
+  const value = JSON.parse(readFileSync(config, "utf8"));
+  value.cases[1].expected.layers.push({ from: 20, to: 20, device: "RPC1" });
+  writeFileSync(config, JSON.stringify(value));
+  const overlap = invoke("--config", config);
+  assert.equal(overlap.status, 1);
+  assert.match(overlap.stderr, /assigns layer 20 more than once/);
+
+  value.cases[1].expected.layers.pop();
+  value.cases[0].baseline = false;
+  writeFileSync(config, JSON.stringify(value));
+  const baseline = invoke("--config", config);
+  assert.equal(baseline.status, 1);
+  assert.match(baseline.stderr, /Exactly one benchmark case/);
+});
+
+test("configuration cannot override controlled settings and live output is immutable", (t) => {
+  const { directory, config } = workspace(t);
+  const output = join(directory, "existing");
+  writeFileSync(output, "do not replace");
+  const existing = invoke("--config", config, "--run", "--output", output);
+  assert.equal(existing.status, 1);
+  assert.match(existing.stderr, /new output directory/);
+  assert.equal(readFileSync(output, "utf8"), "do not replace");
+
+  const value = JSON.parse(readFileSync(config, "utf8"));
+  value.cases[0].args.push("--repack", "1");
+  writeFileSync(config, JSON.stringify(value));
+  const override = invoke("--config", config);
+  assert.equal(override.status, 1);
+  assert.match(override.stderr, /cannot override controlled benchmark settings/);
+});

@@ -269,6 +269,12 @@ the saved report and inventory. Bind each RPC worker to loopback and forward it 
 authenticated tunnel during the authorized trial.
 [llama.cpp b12621 RPC setup](https://github.com/ggml-org/llama.cpp/blob/b12621/tools/rpc/README.md).
 
+For a sequential, assignment-checked comparison, use
+`scripts/llama-split-benchmark.mjs`. It defaults to printing the exact plan and
+requires both `--run` and an output directory before it launches llama-bench.
+The December 2026 matched Llama 3 sweep and its Windows plan are recorded in
+[the split benchmark report](LLAMA_SPLIT_BENCHMARK_2026-12-05.md).
+
 The following dry run uses an installed Qwen model and example free-memory readings. Replace
 the two memory readings with fresh samples before planning a live load. Replace the example
 runner device names with the actual names in the desired order.
