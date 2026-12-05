@@ -748,16 +748,18 @@ fn receipt_text(board: &crate::tasks::Board, usage: &crate::usage::Snapshot, mem
     let mut text = notice::RECEIVED.to_string();
     let total = board.tasks.len();
     let done = board.tasks.iter().filter(|t| t.status == crate::tasks::Status::Done).count();
-    if let Some(pct) = (done * 100).checked_div(total) {
-        text.push_str(&format!("\nTasks: {done} of {total} done ({pct}%)."));
-    }
+    // An empty board reads 0%, the same figure the board itself shows.
+    let pct = (done * 100).checked_div(total).unwrap_or(0);
+    text.push_str(&format!("\nTasks: {done} of {total} done ({pct}%)."));
     let left: Vec<String> = members
         .iter()
-        .filter_map(|id| {
-            // The lowest remaining limit: the one that stops this AI first.
-            let pct = usage.agents.get(id)?.remaining_percent;
+        .map(|id| {
             let name = crate::agents::by_id(id).map_or(id.as_str(), |a| a.name);
-            Some(format!("{name} {pct}%"))
+            // The lowest remaining limit: the one that stops this AI first.
+            match usage.agents.get(id) {
+                Some(status) => format!("{name} {}%", status.remaining_percent),
+                None => format!("{name} not reported"),
+            }
         })
         .collect();
     if !left.is_empty() {
@@ -1136,9 +1138,12 @@ mod tests {
         }
         let members = vec!["claude".to_string(), "gemini".to_string(), "grok".to_string()];
         let text = receipt_text(&board, &usage, &members);
-        assert_eq!(text, format!("{}\nTasks: 2 of 3 done (66%).\nUsage left: Claude 34%, Gemini 1%.", notice::RECEIVED));
+        assert_eq!(text, format!("{}\nTasks: 2 of 3 done (66%).\nUsage left: Claude 34%, Gemini 1%, Grok not reported.", notice::RECEIVED));
         assert!(generated_notice(&text), "the longer receipt must not echo back into the chat");
-        assert_eq!(receipt_text(&crate::tasks::Board::default(), &Default::default(), &members), notice::RECEIVED);
+        assert_eq!(
+            receipt_text(&crate::tasks::Board::default(), &Default::default(), &members),
+            format!("{}\nTasks: 0 of 0 done (0%).\nUsage left: Claude not reported, Gemini not reported, Grok not reported.", notice::RECEIVED)
+        );
     }
 
     #[test]
