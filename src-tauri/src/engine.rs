@@ -875,19 +875,23 @@ impl Engine {
     /// after its final confirmation so one forgotten terminal or stuck turn cannot make Delete All
     /// appear to do nothing.
     pub async fn stop_many_and_wait(self: &Arc<Self>, conversations: &[String]) -> Result<(), String> {
-        let mut stopped_any = false;
-        for conversation in conversations {
-            if self.stop(conversation) {
-                stopped_any = true;
-            }
-        }
-        if !stopped_any {
-            return Ok(());
-        }
-
         // A turn in another process may take up to one watch interval to consume its stop request,
         // then up to STOP_GRACE to release its lock. Keep a little scheduling slack beyond both.
         let timeout = STOP_GRACE + (WATCH_EVERY * 2) + Duration::from_secs(1);
+        self.stop_many_and_wait_for(conversations, timeout).await
+    }
+
+    async fn stop_many_and_wait_for(
+        self: &Arc<Self>,
+        conversations: &[String],
+        timeout: Duration,
+    ) -> Result<(), String> {
+        for conversation in conversations {
+            self.stop(conversation);
+        }
+
+        // Always observe stable idle, even when every stop request failed. A failed request can
+        // still leave a turn locked in another process, and bulk deletion must not report success.
         let started = std::time::Instant::now();
         let mut idle_since = None;
         loop {
@@ -2219,6 +2223,26 @@ mod tests {
         assert!(app.store.list().is_empty());
         assert!(said(&app, &local).is_empty());
         assert!(said(&term, &other).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulk_stop_errors_when_a_foreign_lock_survives_a_failed_stop_request() {
+        let (app, term, dir) = pair(1);
+        let conversation = app.store.create("foreign turn with unwritable stop request").unwrap().id;
+        let held = term.store.try_turn_lock(&conversation).expect("the other process owns the turn");
+        let stop_path = dir.join(format!("{conversation}.stop"));
+        std::fs::create_dir(&stop_path).unwrap();
+        assert!(!app.stop(&conversation), "writing the stop request must fail");
+
+        let error = app
+            .stop_many_and_wait_for(std::slice::from_ref(&conversation), Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "one or more conversations did not stop; try Delete All again");
+        assert!(app.busy(&conversation), "the surviving foreign lock is still reported as busy");
+
+        drop(held);
         let _ = std::fs::remove_dir_all(dir);
     }
 
