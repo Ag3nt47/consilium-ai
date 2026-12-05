@@ -105,9 +105,11 @@ try {
     }
     throw Error("Browser fixture condition failed: " + expression);
   };
-  const click = text => evaluate(`Array.from(document.querySelectorAll('button')).find(button=>button.textContent.trim()===${JSON.stringify(text)}).click()`);
-  const fill = code => evaluate(`(()=>{const input=document.querySelector('input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(code)});input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
-  const announce = (id = "challenge-one", code = "012345", remaining = 30_000) => evaluate(`window.fixture.reply=window.fixture.snapshot("awaiting_code",{challenge_id:${JSON.stringify(id)},code:${JSON.stringify(code)},remaining_ms:${remaining}})`);
+  // Escape characters CodeQL treats as unsafe when a value is embedded in evaluated source.
+  const literal = value => JSON.stringify(value).replace(/[<>\b\f\n\r\t\0\u2028\u2029]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const click = text => evaluate(`Array.from(document.querySelectorAll('button')).find(button=>button.textContent.trim()===${literal(text)}).click()`);
+  const fill = code => evaluate(`(()=>{const input=document.querySelector('input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${literal(code)});input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  const announce = (id = "challenge-one", code = "012345", remaining = 30_000) => evaluate(`window.fixture.reply=window.fixture.snapshot("awaiting_code",{challenge_id:${literal(id)},code:${literal(code)},remaining_ms:${remaining}})`);
   const mount = async () => { await evaluate("window.fixture.mount()"); await until("document.querySelector('button')?.textContent==='Show Bluetooth code'"); };
   const begin = async () => { await click("Show Bluetooth code"); await until("window.fixture.calls.some(call=>call.cmd==='bluetooth_pairing_begin')"); };
 

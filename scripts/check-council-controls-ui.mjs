@@ -150,8 +150,10 @@ async function check(name,body) {
   try {const metrics=await body();results.push({name,passed:true,metrics});console.log("PASS "+name);}
   catch(error) {failures.push({name,error:error.stack||String(error)});results.push({name,passed:false,error:error.message});console.log("FAIL "+name+": "+error.message);}
 }
+// Escape characters CodeQL treats as unsafe when a value is embedded in evaluated source.
+const literal = value => JSON.stringify(value).replace(/[<>\b\f\n\r\t\0\u2028\u2029]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 async function click(selector) {
-  await evaluate(`(() => {const element=document.querySelector(${JSON.stringify(selector)});if(!element || !element.checkVisibility() || element.disabled) throw Error("Unclickable "+${JSON.stringify(selector)});element.click();})()`);
+  await evaluate(`(() => {const element=document.querySelector(${literal(selector)});if(!element || !element.checkVisibility() || element.disabled) throw Error("Unclickable "+${literal(selector)});element.click();})()`);
 }
 async function navigate(width,height,count,autoContinue=true) {
   await page.call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
@@ -234,7 +236,7 @@ try {
           return metrics;
         });
       }
-      await evaluate(`document.querySelector('.sidebar').dataset.fit=${JSON.stringify(naturalFit)}`);
+      await evaluate(`document.querySelector('.sidebar').dataset.fit=${literal(naturalFit)}`);
       await check(`${label}-natural-scroll-and-footer`,async()=>{
         const metrics=await evaluate(`(() => {
           const list=document.querySelector('.agent-list');list.scrollTop=list.scrollHeight;
