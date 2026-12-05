@@ -2090,13 +2090,19 @@ pub(crate) fn elevated_command(command: &str) -> bool {
 }
 
 fn elevated_segment(segment: String) -> bool {
-    let words: Vec<String> = segment
+    let plain: Vec<String> = segment
         .split_whitespace()
         .map(|word| {
             word.trim_matches(|ch: char| matches!(ch, '\'' | '"' | ',' | '(' | ')'))
                 .to_ascii_lowercase()
         })
         .collect();
+    // Conservative: either tokenization finding elevation counts, so a quoted executable path
+    // with spaces cannot hide the wrapper and plain splitting cannot hide a quoted payload.
+    elevated_words(plain) || elevated_words(crate::toolbox::quoted_words(&segment))
+}
+
+fn elevated_words(words: Vec<String>) -> bool {
     if words.is_empty() {
         return false;
     }
@@ -2114,6 +2120,10 @@ fn elevated_segment(segment: String) -> bool {
         if joined.contains("start-process") && run_as_verb {
             return true;
         }
+        return args
+            .iter()
+            .position(|arg| crate::toolbox::powershell_command_flag(arg))
+            .is_some_and(|index| elevated_command(&args[index + 1..].join(" ")));
     }
     if matches!(program, "osascript" | "osascript.exe") {
         return args.join(" ").contains("with administrator privileges");
@@ -3475,11 +3485,17 @@ mod plan_tests {
             "powershell.exe -Command Start-Process cmd.exe -Verb RunAs",
             "osascript -e 'do shell script \"installer\" with administrator privileges'",
             "cmd.exe /c gsudo.exe winget install Widget",
+            r#"pwsh -NoProfile -Command "sudo apt-get install widget""#,
+            r#"powershell.exe -c "gsudo winget install Widget""#,
+            r#"pwsh -Com 'sudo apt-get install widget'"#,
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "gsudo winget install Widget""#,
+            r#""C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "sudo apt-get install widget""#,
         ] {
             assert!(elevated_command(command), "should require approval: {command}");
         }
         for command in [
             "powershell.exe -NoProfile -Command Get-ChildItem",
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "Get-ChildItem""#,
             "cmd.exe /d /s /c npm test",
             "bash -lc 'cargo test'",
             "winget search Widget",
