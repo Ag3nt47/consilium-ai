@@ -4525,3 +4525,68 @@ button.attachment {
 }
 @media (hover: none) { .collapsible-toolbar > .toolbar-handle { display: none; } }
 @media (prefers-reduced-motion: reduce) { .collapsible-toolbar > .btn, .collapsible-ask > .chip { transition: none; } }
+
+/* Settings: simultaneous panels with independent scrolling. */
+.modal.settings-modal {
+  width: min(1480px, 100%);
+  height: min(920px, calc(100dvh - 24px));
+  max-height: calc(100dvh - 24px);
+  overflow: hidden;
+}
+.settings-modal > h2,
+.settings-footer {
+  flex-shrink: 0;
+}
+.settings-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.settings-pane {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.settings-pane > * {
+  flex-shrink: 0;
+}
+.settings-pane > h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.settings-pane:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -3px;
+}
+.settings-pane .row {
+  flex-wrap: wrap;
+}
+@media (max-width: 1050px) {
+  .settings-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 700px) {
+  .settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    grid-auto-rows: max-content;
+    overflow-y: auto;
+  }
+  .settings-pane {
+    min-height: 200px;
+    max-height: 65dvh;
+  }
+}
