@@ -1482,7 +1482,7 @@ checking what it would remove (list the folder first), so everything else still 
             }
             let local_window = match agents::provider_of(agent) {
                 Some(provider) => tokio::select! {
-                    window = crate::apiagent::local_window(provider) => window,
+                    window = crate::apiagent::routed_local_window(agent.id, provider) => window,
                     _ = cancel.cancelled() => return Err("stopped".into()),
                 },
                 None => None,

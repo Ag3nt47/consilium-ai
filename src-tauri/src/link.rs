@@ -2020,6 +2020,12 @@ impl Link {
         self.send_packet(None, true, kind, payload)
     }
 
+    /// Sends an on-demand request to one peer only when its authenticated session is live at
+    /// admission. Unlike ordinary reliable chat, compute requests never wait for an offline host.
+    pub fn send_connected_to(&self, node_id: &str, kind: PacketKind, payload: Value) -> Result<String, String> {
+        self.send_packet(Some(node_id), true, kind, payload)
+    }
+
     pub(crate) fn send_lan_note(&self, node_id: &str, payload: Value) -> Result<String, String> {
         let supported = self.0.peers.lock().unwrap().get(node_id)
             .is_some_and(|state| state.tx.is_some() && state.supports_lan_notes);
@@ -4566,8 +4572,11 @@ mod tests {
         host.0.peers.lock().unwrap().get_mut(requester).unwrap().tx = Some(tx);
         host.send_connected(PacketKind::Chat, scan).unwrap();
         assert!(receiver.try_recv().is_ok(), "connected peer received the request");
+        assert!(host.send_connected_to(bystander, PacketKind::Chat, json!({ "kind": "model_request" })).is_err());
+        host.send_connected_to(requester, PacketKind::Chat, json!({ "kind": "model_request" })).unwrap();
+        assert!(receiver.try_recv().is_ok(), "only the selected connected peer received model work");
         let status = host.status();
-        assert_eq!(status.peers.iter().find(|peer| peer.node_id == requester).unwrap().queued, 2);
+        assert_eq!(status.peers.iter().find(|peer| peer.node_id == requester).unwrap().queued, 3);
         assert_eq!(status.peers.iter().find(|peer| peer.node_id == bystander).unwrap().queued, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

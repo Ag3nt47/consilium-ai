@@ -328,6 +328,22 @@ pub async fn run(
     timeout: Duration,
     window: Option<usize>,
 ) -> Result<(String, Option<TokenUsage>, String), String> {
+    if provider.local {
+        let requested_model = provider.prefer.first().copied().unwrap_or_default();
+        if let Some(peer) = crate::peer_model::selected_peer(agent, requested_model)? {
+            return crate::peer_model::run(&peer, agent, requested_model, system, prompt, cancel, timeout).await;
+        }
+    }
+    run_here(agent, name, provider, system, prompt, cancel, timeout, window).await
+}
+
+/// Runs against the endpoint configured on this computer. Peer request handling calls this
+/// directly so a host preference can never bounce the same request back across the link.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_here(
+    agent: &str, name: &str, provider: &Provider, system: &str, prompt: &str,
+    cancel: &CancellationToken, timeout: Duration, window: Option<usize>,
+) -> Result<(String, Option<TokenUsage>, String), String> {
     let key = key(agent, provider).ok_or_else(|| format!("No {name} API key. Add one in Add AI."))?;
     let model = model_for(agent, name, provider, &key).await?;
     // A local model's window is small: fit the prompt to the size its server reports.
@@ -366,6 +382,17 @@ pub async fn run(
             Ok((r.0, r.1, model))
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Context probing belongs on the selected model host. A remote host measures and fits the
+/// request immediately before inference, so the caller never probes its own loopback endpoint.
+pub async fn routed_local_window(agent: &str, provider: &Provider) -> Option<usize> {
+    let model = provider.prefer.first().copied().unwrap_or_default();
+    if provider.local && crate::peer_model::selected_peer(agent, model).ok().flatten().is_some() {
+        None
+    } else {
+        local_window(provider).await
     }
 }
 

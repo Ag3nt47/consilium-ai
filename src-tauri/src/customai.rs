@@ -30,6 +30,19 @@ pub struct CustomAi {
     /// Runs on this computer or the home network, so no key is needed.
     #[serde(default)]
     pub local: bool,
+    /// Where this complete local model currently runs. `None` and `"local"` mean this computer;
+    /// any other value is the stable node id of an authenticated PeerLink computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+/// A local OpenAI-compatible model endpoint that this computer can serve for an authenticated
+/// linked computer. The URL never leaves this computer; inference is proxied through PeerLink.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCapability {
+    pub agent: String,
+    pub model: String,
+    pub runner: String,
 }
 
 static PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -163,10 +176,59 @@ fn validate(c: &CustomAi) -> Result<(), String> {
     if c.model.len() > 120 || c.model.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return Err("The model name can't contain spaces.".into());
     }
+    if c.host.as_deref().is_some_and(|host| !valid_host(host)) {
+        return Err("Choose this computer or a paired computer for the model host.".into());
+    }
     if check_url(&c.base_url)? != c.base_url {
         return Err("unexpected address form".into());
     }
     Ok(())
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 64
+        && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn runner(base_url: &str) -> String {
+    let port = reqwest::Url::parse(base_url).ok().and_then(|url| url.port_or_known_default());
+    match port {
+        Some(11434) => "ollama",
+        Some(1234) => "lm-studio",
+        _ => "openai-compatible",
+    }.into()
+}
+
+/// The selected whole-model host. Missing values retain the historical local-only behavior.
+pub fn model_host(id: &str) -> Option<String> {
+    load().into_iter().find(|model| model.id == id).and_then(|model| model.host)
+}
+
+/// Persists the host chosen by the placement UI. It does not move weights or start a runner.
+#[allow(dead_code)] // Used by the stacked #14 placement UI; keep #13 independently lint-clean.
+pub fn set_model_host(id: &str, host: Option<&str>) -> Result<(), String> {
+    let host = host.map(str::trim).filter(|host| !host.is_empty()).map(str::to_owned);
+    if host.as_deref().is_some_and(|host| !valid_host(host)) {
+        return Err("Choose this computer or a paired computer for the model host.".into());
+    }
+    let _guard = WRITE.lock().unwrap();
+    let mut all = load();
+    let model = all.iter_mut().find(|model| model.id == id).ok_or("unknown custom AI")?;
+    if !model.local {
+        return Err("Only local models can be assigned to another computer.".into());
+    }
+    model.host = host;
+    save(&all)
+}
+
+/// Bounded, credential-free capabilities safe to include in an authenticated peer report.
+pub fn local_model_capabilities() -> Vec<ModelCapability> {
+    load().into_iter()
+        .filter(|entry| entry.local && !entry.model.is_empty() && validate(entry).is_ok())
+        .take(MAX_AIS)
+        .map(|entry| ModelCapability { agent: entry.id, model: entry.model, runner: runner(&entry.base_url) })
+        .collect()
 }
 
 /// Adds an AI and returns its @mention id.
@@ -178,6 +240,7 @@ pub fn add(name: &str, base_url: &str, model: &str, local: bool) -> Result<Strin
         base_url: check_url(base_url)?,
         model: model.trim().to_string(),
         local,
+        host: None,
     };
     validate(&c)?;
     if crate::agents::builtin(&c.id).is_some() || by_id(&c.id).is_some() {
@@ -235,11 +298,25 @@ mod tests {
             base_url: "https://api.mistral.ai/v1".into(),
             model: String::new(),
             local: false,
+            host: None,
         };
         assert!(validate(&ok("Mistral")).is_ok());
         assert!(validate(&ok("All")).is_err());
         assert!(validate(&ok("@x")).is_err());
         assert!(validate(&ok("Q")).is_err());
         assert!(validate(&CustomAi { model: "two words".into(), ..ok("Mistral") }).is_err());
+    }
+
+    #[test]
+    fn model_hosts_and_shared_capabilities_are_bounded_and_credential_free() {
+        assert!(valid_host("peer-node_47"));
+        assert!(!valid_host("") && !valid_host("peer node") && !valid_host("../peer"));
+        assert_eq!(runner("http://127.0.0.1:11434/v1"), "ollama");
+        assert_eq!(runner("http://localhost:1234/v1"), "lm-studio");
+        assert_eq!(runner("http://127.0.0.1:8080/v1"), "openai-compatible");
+        let encoded = serde_json::to_string(&ModelCapability {
+            agent: "qwen".into(), model: "qwen2.5:3b".into(), runner: "ollama".into(),
+        }).unwrap();
+        assert!(!encoded.contains("http") && !encoded.contains("key"));
     }
 }
