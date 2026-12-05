@@ -79,17 +79,6 @@ impl HostedRequests {
     fn prune_early_cancels(&mut self, now_ms: u64) {
         self.early_cancels
             .retain(|_, received_ms| now_ms.saturating_sub(*received_ms) <= MAX_REQUEST_AGE_MS);
-        while self.early_cancels.len() >= MAX_EARLY_CANCELS {
-            let Some(oldest) = self
-                .early_cancels
-                .iter()
-                .min_by_key(|(_, received_ms)| **received_ms)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            self.early_cancels.remove(&oldest);
-        }
     }
 
     fn register(
@@ -115,6 +104,19 @@ impl HostedRequests {
             cancel.cancel();
             true
         } else {
+            while !self.early_cancels.contains_key(&key)
+                && self.early_cancels.len() >= MAX_EARLY_CANCELS
+            {
+                let Some(oldest) = self
+                    .early_cancels
+                    .iter()
+                    .min_by_key(|(_, received_ms)| **received_ms)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                self.early_cancels.remove(&oldest);
+            }
             self.early_cancels.insert(key, now_ms);
             false
         }
@@ -534,6 +536,22 @@ mod tests {
         assert!(hosted.register(&node, &request, 1_001).is_none());
         assert!(hosted.active.is_empty());
         assert!(hosted.early_cancels.is_empty());
+    }
+
+    #[test]
+    fn a_full_early_cancel_cache_never_evicts_the_request_being_admitted() {
+        let mut hosted = HostedRequests::default();
+        let target = uuid::Uuid::new_v4().to_string();
+        assert!(!hosted.cancel("requester", &target, 1_000));
+        for index in 1..MAX_EARLY_CANCELS {
+            assert!(!hosted.cancel("requester", &format!("cancel-{index}"), 1_000));
+        }
+
+        assert_eq!(hosted.early_cancels.len(), MAX_EARLY_CANCELS);
+        assert!(hosted.register("requester", &target, 1_001).is_none());
+        assert!(!hosted
+            .early_cancels
+            .contains_key(&("requester".into(), target)));
     }
 
     #[test]
