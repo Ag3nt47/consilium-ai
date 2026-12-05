@@ -1,15 +1,15 @@
-// Checks GitHub Releases for a newer Consilium every 30 minutes (or when asked). A newer release's
+// Checks GitHub Releases for a newer Consilium every 30 minutes, or every 5 minutes while main
+// carries a version whose release is still being built (see update-schedule.mjs), or when asked. A newer release's
 // installer is downloaded in the background and checked against GitHub's published SHA-256. The
 // existing automatic installer applies it when enabled; Update Now remains available otherwise.
 // Only the public releases API is contacted, with no identifying data.
 import { getVersion } from "@tauri-apps/api/app";
 import { OS } from "./platform";
 import { api } from "./api";
+import { checkInterval, nextCheckDelay, recordExpected } from "./update-schedule.mjs";
 
 export const REPO = "Ag3nt47/consilium-ai";
 export const RELEASES_URL = `https://github.com/${REPO}/releases`;
-// Successful metadata checks remain fresh for 25 minutes across app restarts.
-const CACHE_FRESH_MS = 25 * 60 * 1000;
 const RELEASE_METADATA_TIMEOUT_MS = 15_000;
 const KEY = "consilium.updates";
 
@@ -29,6 +29,10 @@ interface Cache {
   latest?: Omit<UpdateInfo, "current">;
   /** The installer for this computer, retained so a failed or interrupted staging can retry. */
   asset?: ReleaseAsset;
+  /** A version on main newer than the latest release and this build: its release is expected. */
+  expected?: string;
+  /** Written by earlier builds; always cleared now. */
+  expectedSince?: number;
 }
 
 interface ReleaseAsset {
@@ -59,9 +63,7 @@ function readCache(): Cache {
 }
 
 export function nextUpdateCheckDelay(): number {
-  const remaining = CACHE_FRESH_MS - (Date.now() - readCache().lastCheck);
-  // Back off after a failed check. For a usable cache, check again as soon as it expires.
-  return remaining > 0 && remaining <= CACHE_FRESH_MS ? Math.max(remaining, 1000) : 30 * 60 * 1000;
+  return nextCheckDelay(readCache());
 }
 
 function writeCache(c: Cache) {
@@ -145,7 +147,8 @@ function stageRelease(
 export async function checkForUpdate(force = false, hooks: UpdateCheckHooks = {}): Promise<UpdateInfo | null> {
   const current = await getVersion();
   const cache = readCache();
-  const fresh = Date.now() - cache.lastCheck < CACHE_FRESH_MS;
+  const age = Date.now() - cache.lastCheck;
+  const fresh = age >= 0 && age < checkInterval(cache);
   if (!force && fresh) {
     stageRelease(current, cache.latest, cache.asset, hooks);
     return cache.latest && compareVersions(cache.latest.latest, current) > 0 ? { current, ...cache.latest } : null;
@@ -180,7 +183,7 @@ async function askGitHub(force: boolean, current: string, cache: Cache, hooks: U
       };
       const pkg = OS === "linux" ? await api.linuxPackageKind().catch(() => null) : null;
       const asset = Array.isArray(r.assets) ? releaseAsset(r.assets, pkg) : undefined;
-      writeCache({ lastCheck: Date.now(), etag: res.headers.get("ETag") || undefined, latest, asset });
+      writeCache({ ...cache, lastCheck: Date.now(), etag: res.headers.get("ETag") || undefined, latest, asset });
     } else {
       // Keep rate-limit and missing-release checks on schedule. Retry server failures on reconnect.
       if (res.status < 500) writeCache({ ...cache, lastCheck: Date.now() });
@@ -194,24 +197,35 @@ async function askGitHub(force: boolean, current: string, cache: Cache, hooks: U
   }
   const c = readCache();
   stageRelease(current, c.latest, c.asset, hooks);
-  if (c.latest && compareVersions(c.latest.latest, current) > 0) return { current, ...c.latest };
-  // Releases can lag behind the source: report a newer version on main too, marked unreleased,
-  // so "up to date" is never claimed while GitHub has something newer.
-  if (!force) return null;
-  const fallback = new AbortController();
-  const fallbackTimer = setTimeout(() => fallback.abort(), RELEASE_METADATA_TIMEOUT_MS);
+  if (c.latest && compareVersions(c.latest.latest, current) > 0) {
+    if (c.expected) writeCache({ ...c, ...recordExpected(undefined) });
+    return { current, ...c.latest };
+  }
+  // Releases lag behind the source while the release build runs. A newer version on main means an
+  // installer is expected soon, so checks speed up until it is published; a manual check also
+  // reports it, marked unreleased, so "up to date" is never claimed while GitHub has something newer.
+  const main = await mainVersion();
+  const pending = main && compareVersions(main, current) > 0 &&
+    (!c.latest || compareVersions(main, c.latest.latest) > 0) ? main : undefined;
+  if (main !== null) writeCache({ ...readCache(), ...recordExpected(pending) });
+  if (!force || !pending) return null;
+  return { current, latest: pending, url: `https://github.com/${REPO}`, notes: "", publishedAt: "", unreleased: true };
+}
+
+/** The version in main's package.json, or null when GitHub can't be read. */
+async function mainVersion(): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), RELEASE_METADATA_TIMEOUT_MS);
   try {
     const res = await fetch(`https://api.github.com/repos/${REPO}/contents/package.json?ref=main`, {
       headers: { Accept: "application/vnd.github.raw+json" },
-      signal: fallback.signal,
+      signal: controller.signal,
     });
     if (!res.ok) return null;
-    const main = String((await res.json()).version || "");
-    if (compareVersions(main, current) <= 0) return null;
-    return { current, latest: main, url: `https://github.com/${REPO}`, notes: "", publishedAt: "", unreleased: true };
+    return String((await res.json()).version || "");
   } catch {
     return null;
   } finally {
-    clearTimeout(fallbackTimer);
+    clearTimeout(timer);
   }
 }
