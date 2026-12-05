@@ -264,7 +264,7 @@ fn windows_shortcut_targets() -> Vec<PathBuf> {
     if child
         .stdout
         .take()
-        .is_none_or(|mut stream| stream.take(4097).read_to_end(&mut stdout).is_err())
+        .is_none_or(|stream| stream.take(4097).read_to_end(&mut stdout).is_err())
         || stdout.len() > 4096
     {
         return Vec::new();
