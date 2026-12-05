@@ -106,18 +106,33 @@ fn attachment_name(a: &Value, id: &str) -> String {
 
 /// Decodes standard base64 (as signal-cli returns attachment data); None if it isn't valid.
 fn decode_base64(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
     let (mut acc, mut bits) = (0u32, 0u32);
+    let mut symbols = 0usize;
+    let mut padding = 0usize;
     for c in s.bytes() {
+        if matches!(c, b'\n' | b'\r' | b' ') {
+            continue;
+        }
+        if c == b'=' {
+            if symbols % 4 < 2 || padding >= 4 - symbols % 4 {
+                return None;
+            }
+            padding += 1;
+            continue;
+        }
+        if padding != 0 {
+            return None;
+        }
         let v = match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
             b'0'..=b'9' => c - b'0' + 52,
             b'+' | b'-' => 62,
             b'/' | b'_' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
             _ => return None,
         };
+        symbols += 1;
         acc = (acc << 6) | u32::from(v);
         bits += 6;
         if bits >= 8 {
@@ -125,6 +140,13 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
             out.push((acc >> bits) as u8);
             acc &= (1 << bits) - 1;
         }
+    }
+    // Valid unpadded tails are accepted; unused tail bits must be zero.
+    if symbols % 4 == 1
+        || acc != 0
+        || (padding != 0 && !(symbols + padding).is_multiple_of(4))
+    {
+        return None;
     }
     Some(out)
 }
@@ -1037,6 +1059,47 @@ fn outbound_group<'a>(groups: &'a bridge::SignalGroups, origin: Option<&Origin>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_base64_accepts_valid_padded_and_unpadded_data() {
+        let cases: &[(&str, &[u8])] = &[
+            ("", b""),
+            (" \r\n", b""),
+            ("TQ", b"M"),
+            ("TQ==", b"M"),
+            ("TWE", b"Ma"),
+            ("TWE=", b"Ma"),
+            ("TWFu", b"Man"),
+            ("T Q=\r\n=", b"M"),
+            (" TWE= \r\n", b"Ma"),
+            ("+/8=", &[0xfb, 0xff]),
+            ("-_8=", &[0xfb, 0xff]),
+            ("AAAA", &[0, 0, 0]),
+        ];
+        for &(encoded, expected) in cases {
+            assert_eq!(
+                decode_base64(encoded).as_deref(),
+                Some(expected),
+                "valid base64 rejected: {encoded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_base64_rejects_invalid_padding_and_tail_bits() {
+        for encoded in [
+            "A", "T", "AAAAA", "TQ=", "TWE==", "TQ===",
+            "TWFu=", "TQ=A", "AA=A", "=TQ=", "T=Q=",
+            "====", "TQ==AA", "TQ==TQ==", "TQ=\r\nA",
+            "TR", "TR==", "TWF", "TWF=", "AB==", "AAB=",
+            "TQ==\t", "TQ==\0", "TQ$=",
+        ] {
+            assert!(
+                decode_base64(encoded).is_none(),
+                "invalid base64 accepted: {encoded:?}"
+            );
+        }
+    }
 
     #[test]
     fn attachment_failure_preserves_successful_files_and_message() {
