@@ -306,6 +306,7 @@ export type PeerResourceReport = {
   updated_at: number;
   supports_request_id?: boolean;
   request_id?: string | null;
+  model_capabilities?: { agent: string; model: string; runner: string }[];
 };
 
 export interface SecurityScanStatus {

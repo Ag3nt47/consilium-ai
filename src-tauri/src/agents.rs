@@ -1193,7 +1193,7 @@ pub async fn run_with_files(
     cancel: &CancellationToken,
 ) -> Result<AgentReply, String> {
     let window = match provider_of(agent) {
-        Some(provider) => crate::apiagent::local_window(provider).await,
+        Some(provider) => crate::apiagent::routed_local_window(agent.id, provider).await,
         None => None,
     };
     run_with_files_observed(agent, access, workspace, system, prompt, files, cancel, None, Vec::new(), None, window).await

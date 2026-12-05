@@ -154,6 +154,7 @@ pub fn to_custom_ai(model: &OllamaTagModel, base_url: Option<&str>) -> Result<cr
         base_url: open_ai_url,
         model: model.name.clone(),
         local: true,
+        host: None,
     })
 }
 

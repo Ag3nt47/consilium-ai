@@ -36,6 +36,7 @@ pub mod ollama;
 pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;
+mod peer_model;
 mod pressure;
 #[cfg(windows)]
 mod profile_instance;

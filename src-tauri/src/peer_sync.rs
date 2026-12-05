@@ -132,6 +132,8 @@ pub struct PeerResourceReport {
     resources: crate::resources::HostResources,
     supports_request_id: bool,
     request_id: Option<String>,
+    /// Credential-free local model routes learned from this authenticated peer packet.
+    model_capabilities: Vec<crate::customai::ModelCapability>,
 }
 
 /// Why an incoming message was turned away.
@@ -238,6 +240,18 @@ impl Sync {
             addressed: Mutex::new(HashMap::new()),
             resources: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Records an authenticated control packet before it starts any side effect. Reliable
+    /// delivery can replay an inbox after restart; model inference must never run twice for it.
+    fn take_control_once(&self, packet: &PeerPacket) -> Result<bool, String> {
+        let mut mirrors = self.mirrors.lock().unwrap();
+        if !mirrors.filed.insert(packet.id.clone()) { return Ok(false); }
+        if let Err(error) = self.save(&mirrors) {
+            mirrors.filed.remove(&packet.id);
+            return Err(error);
+        }
+        Ok(true)
     }
 
     /// The newest human message in `conversation` (its sequence number).
@@ -596,10 +610,15 @@ impl Sync {
         if let Ok(res) = serde_json::from_str::<crate::resources::HostResources>(&shared.text) {
             let mut r = self.resources.lock().unwrap();
             let correlation = packet.payload.get("resource_request_id");
+            let model_capabilities = packet.payload.get("model_capabilities")
+                .and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|value| serde_json::from_value(value.clone()).ok())
+                .filter(valid_model_capability).take(16).collect();
             r.insert(packet.node_id.clone(), PeerResourceReport {
                 resources: res,
                 supports_request_id: correlation.is_some(),
                 request_id: correlation.and_then(Value::as_str).map(str::to_owned),
+                model_capabilities,
             });
         }
         Ok(None)
@@ -709,6 +728,7 @@ impl Sync {
             "sender": "system",
             "kind": "resources",
             "resource_request_id": request.map(|(_, id)| id),
+            "model_capabilities": crate::customai::local_model_capabilities(),
             "to": [],
             "text": serialized,
         });
@@ -727,6 +747,11 @@ impl Sync {
 
     fn peer_resource_reports(&self) -> HashMap<String, PeerResourceReport> {
         self.resources.lock().unwrap().clone()
+    }
+
+    fn peer_model_capabilities(&self) -> HashMap<String, Vec<crate::customai::ModelCapability>> {
+        self.resources.lock().unwrap().iter()
+            .map(|(node, report)| (node.clone(), report.model_capabilities.clone())).collect()
     }
 
     /// Records that event `id` is being sent; false if it already was.
@@ -1142,6 +1167,14 @@ impl Sync {
                 let data = crate::data_dir();
                 self.send_resources(data.as_deref(), Some((&packet.node_id, &packet.id)))?;
             }
+            return Ok(None);
+        }
+        if shared.kind == crate::peer_model::REQUEST_KIND {
+            if self.take_control_once(packet)? { crate::peer_model::take_request(packet, &shared.text); }
+            return Ok(None);
+        }
+        if shared.kind == crate::peer_model::RESPONSE_KIND {
+            if self.take_control_once(packet)? { crate::peer_model::take_response(packet, &shared.text); }
             return Ok(None);
         }
         if shared.kind == "switched" {
@@ -1688,6 +1721,19 @@ pub fn peer_resources() -> HashMap<String, crate::resources::HostResources> {
 
 pub fn peer_resource_reports() -> HashMap<String, PeerResourceReport> {
     SYNC.get().map(|s| s.peer_resource_reports()).unwrap_or_default()
+}
+
+pub fn peer_model_capabilities() -> HashMap<String, Vec<crate::customai::ModelCapability>> {
+    SYNC.get().map(|sync| sync.peer_model_capabilities()).unwrap_or_default()
+}
+
+fn valid_model_capability(capability: &crate::customai::ModelCapability) -> bool {
+    let safe_agent = !capability.agent.is_empty() && capability.agent.len() <= 64
+        && capability.agent.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    let safe_model = !capability.model.is_empty() && capability.model.len() <= 120
+        && !capability.model.chars().any(|character| character.is_control() || character.is_whitespace());
+    safe_agent && safe_model
+        && matches!(capability.runner.as_str(), "ollama" | "lm-studio" | "openai-compatible")
 }
 
 #[cfg(test)]
@@ -2374,6 +2420,10 @@ mod tests {
                 "id": "res1",
                 "sender": "system",
                 "kind": "resources",
+                "model_capabilities": [
+                    { "agent": "qwen", "model": "Qwen/Qwen2.5:3b", "runner": "ollama" },
+                    { "agent": "unsafe agent", "model": "bad", "runner": "shell" }
+                ],
                 "text": serde_json::to_string(&sample).unwrap(),
             }),
         );
@@ -2388,6 +2438,10 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded.get("node-windows"), Some(&sample));
         assert_eq!(recorded.get("node-second"), Some(&sample));
+        let capabilities = b.peer_model_capabilities();
+        assert_eq!(capabilities["node-windows"], vec![crate::customai::ModelCapability {
+            agent: "qwen".into(), model: "Qwen/Qwen2.5:3b".into(), runner: "ollama".into(),
+        }]);
         let reports = b.peer_resource_reports();
         assert!(!reports["node-windows"].supports_request_id);
         assert!(reports["node-second"].supports_request_id);
