@@ -98,13 +98,20 @@ export default function ModulesPanel({ conversation, launch, close }: {
   }
 
   async function installInspected() {
-    if (!inspection || !inspection.can_install) return;
+    if (!inspection || !inspection.can_install || !inspection.key_fingerprint) return;
     setActionError(null);
     setPackageNotice(null);
     setBusyPackage(true);
     try {
       const allowReplace = inspection.install_action !== "install";
-      const updated = await api.installModulePackage(inspection.package_path, allowReplace);
+      const updated = await api.installModulePackage(inspection.package_path, allowReplace, {
+        module_id: inspection.module_id,
+        module_version: inspection.module_version,
+        publisher_id: inspection.publisher_id,
+        key_id: inspection.key_id,
+        key_fingerprint: inspection.key_fingerprint,
+        manifest_sha256: inspection.manifest_sha256,
+      });
       setCatalog(updated);
       setPackageNotice(`Installed ${inspection.module_name} v${inspection.module_version} (${inspection.publisher_id}).`);
       setInspection(null);

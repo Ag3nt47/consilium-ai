@@ -19,6 +19,15 @@ export function isValidId(value) {
   return typeof value === "string" && /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(value);
 }
 
+export function isValidSemver(value) {
+  return (
+    typeof value === "string" &&
+    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/.test(
+      value,
+    )
+  );
+}
+
 export function sha256Hex(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
@@ -72,7 +81,9 @@ function validateManifestBasic(manifestJson) {
   if (parsed.schema_version !== 1) throw new Error("manifest schema_version must be 1.");
   if (!isValidId(parsed.id)) throw new Error(`invalid manifest id: ${parsed.id}`);
   if (typeof parsed.name !== "string" || !parsed.name.trim()) throw new Error("manifest name is empty.");
-  if (typeof parsed.version !== "string" || !parsed.version.trim()) throw new Error("manifest version is empty.");
+  if (typeof parsed.version !== "string" || !isValidSemver(parsed.version)) {
+    throw new Error(`manifest version must be valid SemVer (e.g. 1.0.0): ${parsed.version}`);
+  }
   if (typeof parsed.description !== "string" || !parsed.description.trim()) throw new Error("manifest description is empty.");
   if (!Array.isArray(parsed.actions) || parsed.actions.length === 0 || parsed.actions.length > 16) {
     throw new Error("manifest actions must have 1 to 16 entries.");

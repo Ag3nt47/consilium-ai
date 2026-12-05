@@ -67,6 +67,17 @@ struct SignedModulePackage {
     signature: String,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InspectedPackageExpectation {
+    pub module_id: String,
+    pub module_version: String,
+    pub publisher_id: String,
+    pub key_id: String,
+    pub key_fingerprint: String,
+    pub manifest_sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ModulePackageInspection {
     pub package_path: String,
@@ -129,13 +140,18 @@ pub fn inspect_module_package(path: String) -> Result<ModulePackageInspection, S
 }
 
 #[tauri::command]
-pub fn install_module_package(path: String, allow_replace: bool) -> Result<ModuleCatalog, String> {
+pub fn install_module_package(
+    path: String,
+    allow_replace: bool,
+    expected: InspectedPackageExpectation,
+) -> Result<ModuleCatalog, String> {
     let dir = modules::directory()?;
     install_package_in(
         &dir,
         &dir.join(TRUSTED_PUBLISHERS_FILE),
         Path::new(&path),
         allow_replace,
+        &expected,
     )
 }
 
@@ -383,46 +399,110 @@ fn remove_publisher_in(
     Ok(publishers)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SemVerPreIdent<'a> {
+    Numeric(u64),
+    Alpha(&'a str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer<'a> {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<Vec<SemVerPreIdent<'a>>>,
+}
+
+fn is_semver_ident_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-'
+}
+
+fn parse_semver_u64(part: &str) -> Option<u64> {
+    if part.is_empty()
+        || !part.bytes().all(|byte| byte.is_ascii_digit())
+        || (part.len() > 1 && part.starts_with('0'))
+    {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+fn parse_semver(value: &str) -> Option<SemVer<'_>> {
+    if value.is_empty() || value != value.trim() {
+        return None;
+    }
+    let without_build = match value.split_once('+') {
+        Some((rest, build)) => {
+            if build.is_empty()
+                || build
+                    .split('.')
+                    .any(|part| part.is_empty() || !part.bytes().all(is_semver_ident_char))
+            {
+                return None;
+            }
+            rest
+        }
+        None => value,
+    };
+    let (core, pre_str) = match without_build.split_once('-') {
+        Some((core, pre)) => {
+            if pre.is_empty() {
+                return None;
+            }
+            (core, Some(pre))
+        }
+        None => (without_build, None),
+    };
+    let mut core_parts = core.split('.');
+    let major = parse_semver_u64(core_parts.next()?)?;
+    let minor = parse_semver_u64(core_parts.next()?)?;
+    let patch = parse_semver_u64(core_parts.next()?)?;
+    if core_parts.next().is_some() {
+        return None;
+    }
+    let pre = match pre_str {
+        None => None,
+        Some(raw) => {
+            let mut idents = Vec::new();
+            for part in raw.split('.') {
+                if part.is_empty() || !part.bytes().all(is_semver_ident_char) {
+                    return None;
+                }
+                if part.bytes().all(|byte| byte.is_ascii_digit()) {
+                    idents.push(SemVerPreIdent::Numeric(parse_semver_u64(part)?));
+                } else {
+                    idents.push(SemVerPreIdent::Alpha(part));
+                }
+            }
+            Some(idents)
+        }
+    };
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
 fn compare_semver(left: &str, right: &str) -> Option<Ordering> {
-    fn parse(value: &str) -> Option<(Vec<u64>, Option<Vec<&str>>)> {
-        let trimmed = value.trim().strip_prefix('v').unwrap_or(value.trim());
-        if trimmed.is_empty() {
-            return None;
-        }
-        let no_build = trimmed.split('+').next()?;
-        let (core, pre) = match no_build.split_once('-') {
-            Some((core, pre)) if !pre.is_empty() => (core, Some(pre.split('.').collect())),
-            Some(_) => return None,
-            None => (no_build, None),
-        };
-        let nums = core
-            .split('.')
-            .map(|part| part.parse::<u64>().ok())
-            .collect::<Option<Vec<_>>>()?;
-        Some((nums, pre))
+    let a = parse_semver(left)?;
+    let b = parse_semver(right)?;
+    match (a.major, a.minor, a.patch).cmp(&(b.major, b.minor, b.patch)) {
+        Ordering::Equal => {}
+        non_eq => return Some(non_eq),
     }
-    let (a, a_pre) = parse(left)?;
-    let (b, b_pre) = parse(right)?;
-    let len = a.len().max(b.len());
-    for index in 0..len {
-        let av = *a.get(index).unwrap_or(&0);
-        let bv = *b.get(index).unwrap_or(&0);
-        match av.cmp(&bv) {
-            Ordering::Equal => continue,
-            non_eq => return Some(non_eq),
-        }
-    }
-    match (a_pre, b_pre) {
+    match (a.pre, b.pre) {
         (None, None) => Some(Ordering::Equal),
         (None, Some(_)) => Some(Ordering::Greater),
         (Some(_), None) => Some(Ordering::Less),
         (Some(pa), Some(pb)) => {
             for (ia, ib) in pa.iter().zip(pb.iter()) {
-                let ord = match (ia.parse::<u64>(), ib.parse::<u64>()) {
-                    (Ok(na), Ok(nb)) => na.cmp(&nb),
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    (Err(_), Err(_)) => ia.cmp(ib),
+                let ord = match (ia, ib) {
+                    (SemVerPreIdent::Numeric(na), SemVerPreIdent::Numeric(nb)) => na.cmp(nb),
+                    (SemVerPreIdent::Numeric(_), SemVerPreIdent::Alpha(_)) => Ordering::Less,
+                    (SemVerPreIdent::Alpha(_), SemVerPreIdent::Numeric(_)) => Ordering::Greater,
+                    (SemVerPreIdent::Alpha(sa), SemVerPreIdent::Alpha(sb)) => sa.cmp(sb),
                 };
                 if ord != Ordering::Equal {
                     return Some(ord);
@@ -468,8 +548,8 @@ fn classify_existing(
     .ok()
     .and_then(|raw| modules::validate_manifest_bytes(&raw).ok())
     .map(|existing| existing.version);
-    let existing_pub = match read_installed_metadata(existing_dir) {
-        Ok(installed) => installed.map(|meta| meta.publisher_id),
+    let existing_meta = match read_installed_metadata(existing_dir) {
+        Ok(installed) => installed,
         Err(error) => {
             return Ok((
                 existing_version,
@@ -480,9 +560,10 @@ fn classify_existing(
         }
     };
 
-    let Some(owner) = existing_pub else {
+    let Some(installed_meta) = existing_meta else {
         return Ok((existing_version, None, "replace_local".to_string(), None));
     };
+    let owner = installed_meta.publisher_id;
     if owner != publisher_id {
         let reason = format!(
             "Installed module belongs to publisher `{owner}`. Remove it before installing from `{publisher_id}`."
@@ -494,24 +575,33 @@ fn classify_existing(
             Some(reason),
         ));
     }
-    let Some(cur_ver) = existing_version else {
-        return Ok((None, Some(owner), "update".to_string(), None));
-    };
-    if cur_ver == package_version {
-        return Ok((Some(cur_ver), Some(owner), "reinstall".to_string(), None));
+    let cur_ver = existing_version.unwrap_or(installed_meta.installed_version);
+    match compare_semver(package_version, &cur_ver) {
+        Some(Ordering::Less) => {
+            let reason = format!(
+                "Package version {package_version} is older than installed version {cur_ver}. Remove the installed module first to downgrade."
+            );
+            Ok((
+                Some(cur_ver),
+                Some(owner),
+                "blocked".to_string(),
+                Some(reason),
+            ))
+        }
+        Some(Ordering::Equal) => Ok((Some(cur_ver), Some(owner), "reinstall".to_string(), None)),
+        Some(Ordering::Greater) => Ok((Some(cur_ver), Some(owner), "update".to_string(), None)),
+        None => {
+            let reason = format!(
+                "Cannot compare package version `{package_version}` against installed version `{cur_ver}`; remove the installed module first."
+            );
+            Ok((
+                Some(cur_ver),
+                Some(owner),
+                "blocked".to_string(),
+                Some(reason),
+            ))
+        }
     }
-    if compare_semver(package_version, &cur_ver) == Some(Ordering::Less) {
-        let reason = format!(
-            "Package version {package_version} is older than installed version {cur_ver}. Remove the installed module first to downgrade."
-        );
-        return Ok((
-            Some(cur_ver),
-            Some(owner),
-            "blocked".to_string(),
-            Some(reason),
-        ));
-    }
-    Ok((Some(cur_ver), Some(owner), "update".to_string(), None))
 }
 
 fn inspect_and_prepare(
@@ -548,6 +638,12 @@ fn inspect_and_prepare(
     }
     let signature = decode_signature_64(&pkg.signature)?;
     let module = modules::validate_manifest_bytes(pkg.manifest_json.as_bytes())?;
+    if parse_semver(&module.version).is_none() {
+        return Err(format!(
+            "Signed module package version `{}` must be valid SemVer (for example 1.0.0 or 1.0.0-rc.1).",
+            module.version
+        ));
+    }
 
     let publishers = list_publishers_in(store_path)?;
     let trusted_entry = publishers
@@ -647,13 +743,31 @@ fn install_package_in(
     store_path: &Path,
     package_path: &Path,
     allow_replace: bool,
+    expected: &InspectedPackageExpectation,
 ) -> Result<ModuleCatalog, String> {
     let prepared = inspect_and_prepare(modules_dir, store_path, package_path)?;
+    if prepared.inspection.manifest_sha256 != expected.manifest_sha256
+        || prepared.inspection.module_id != expected.module_id
+        || prepared.inspection.module_version != expected.module_version
+        || prepared.inspection.publisher_id != expected.publisher_id
+        || prepared.inspection.key_id != expected.key_id
+    {
+        return Err(
+            "Package contents changed since inspection; inspect the package again before installing."
+                .into(),
+        );
+    }
     if !prepared.inspection.can_install {
         return Err(prepared
             .inspection
             .block_reason
             .unwrap_or_else(|| "Module package cannot be installed.".into()));
+    }
+    if prepared.inspection.key_fingerprint.as_deref() != Some(expected.key_fingerprint.as_str()) {
+        return Err(
+            "Trusted publisher key fingerprint changed since inspection; inspect the package again before installing."
+                .into(),
+        );
     }
     if prepared.inspection.install_action != "install" && !allow_replace {
         return Err(format!(
@@ -781,6 +895,17 @@ mod tests {
         fs::write(path, serde_json::to_vec_pretty(&pkg).unwrap()).unwrap();
     }
 
+    fn expectation_for(inspection: &ModulePackageInspection) -> InspectedPackageExpectation {
+        InspectedPackageExpectation {
+            module_id: inspection.module_id.clone(),
+            module_version: inspection.module_version.clone(),
+            publisher_id: inspection.publisher_id.clone(),
+            key_id: inspection.key_id.clone(),
+            key_fingerprint: inspection.key_fingerprint.clone().unwrap_or_default(),
+            manifest_sha256: inspection.manifest_sha256.clone(),
+        }
+    }
+
     #[test]
     fn verifies_cross_language_ed25519_package_from_node_cli() {
         let root = temp_dir();
@@ -822,7 +947,14 @@ mod tests {
             Some("sha256:2d04736f025efd203b853d7ebbc61f1ecfeece9e2732f98c8cc8ceb8d79106f5")
         );
 
-        let catalog = install_package_in(&modules_dir, &store_path, &pkg_path, false).unwrap();
+        let catalog = install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg_path,
+            false,
+            &expectation_for(&inspection),
+        )
+        .unwrap();
         assert_eq!(catalog.modules.len(), 1);
         assert_eq!(catalog.modules[0].version, "0.2.0");
         assert_eq!(
@@ -856,12 +988,27 @@ mod tests {
         let untrusted = inspect_package_in(&modules_dir, &store_path, &pkg_v2).unwrap();
         assert!(!untrusted.trusted);
         assert!(!untrusted.can_install);
-        assert!(install_package_in(&modules_dir, &store_path, &pkg_v2, false).is_err());
+        assert!(install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg_v2,
+            false,
+            &expectation_for(&untrusted)
+        )
+        .is_err());
 
         add_publisher_in(&store_path, "pub-a", "k1", &pub_a, "").unwrap();
         add_publisher_in(&store_path, "pub-b", "k1", &pub_b, "").unwrap();
 
-        let catalog = install_package_in(&modules_dir, &store_path, &pkg_v2, false).unwrap();
+        let trusted_v2 = inspect_package_in(&modules_dir, &store_path, &pkg_v2).unwrap();
+        let catalog = install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg_v2,
+            false,
+            &expectation_for(&trusted_v2),
+        )
+        .unwrap();
         assert_eq!(catalog.modules[0].version, "0.2.0");
 
         let pkg_v1 = root.join("v1.consilium-module.json");
@@ -918,8 +1065,22 @@ mod tests {
         let update_check = inspect_package_in(&modules_dir, &store_path, &pkg_v3).unwrap();
         assert_eq!(update_check.install_action, "update");
         assert!(update_check.can_install);
-        assert!(install_package_in(&modules_dir, &store_path, &pkg_v3, false).is_err());
-        let updated = install_package_in(&modules_dir, &store_path, &pkg_v3, true).unwrap();
+        assert!(install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg_v3,
+            false,
+            &expectation_for(&update_check)
+        )
+        .is_err());
+        let updated = install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg_v3,
+            true,
+            &expectation_for(&update_check),
+        )
+        .unwrap();
         assert_eq!(updated.modules[0].version, "0.3.0");
 
         let after_remove = remove_module_in(&modules_dir, "mod-x").unwrap();
@@ -956,9 +1117,23 @@ mod tests {
         let check = inspect_package_in(&modules_dir, &store_path, &pkg).unwrap();
         assert_eq!(check.install_action, "replace_local");
         assert!(check.can_install);
-        assert!(install_package_in(&modules_dir, &store_path, &pkg, false).is_err());
+        assert!(install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg,
+            false,
+            &expectation_for(&check)
+        )
+        .is_err());
 
-        let replaced = install_package_in(&modules_dir, &store_path, &pkg, true).unwrap();
+        let replaced = install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg,
+            true,
+            &expectation_for(&check),
+        )
+        .unwrap();
         assert_eq!(replaced.modules.len(), 1);
         assert_eq!(replaced.modules[0].version, "0.2.0");
         assert_eq!(
@@ -981,6 +1156,203 @@ mod tests {
         let corrupt = inspect_package_in(&modules_dir, &store_path, &pkg).unwrap();
         assert_eq!(corrupt.install_action, "blocked");
         assert!(!corrupt.can_install);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_package_swap_or_key_change_after_inspection() {
+        let root = temp_dir();
+        let modules_dir = root.join("modules");
+        let store_path = modules_dir.join(TRUSTED_PUBLISHERS_FILE);
+        fs::create_dir_all(&modules_dir).unwrap();
+
+        let (pair_a, pub_a) = generate_keypair();
+        let (pair_a_rotated, pub_a_rotated) = generate_keypair();
+        let (pair_b, pub_b) = generate_keypair();
+        add_publisher_in(&store_path, "pub-a", "k1", &pub_a, "").unwrap();
+        add_publisher_in(&store_path, "pub-b", "k1", &pub_b, "").unwrap();
+
+        let pkg_path = root.join("candidate.consilium-module.json");
+        let initial_manifest = manifest_json("mod-a", "0.1.0");
+        write_signed_package(&pkg_path, &pair_a, "pub-a", "k1", &initial_manifest);
+        let initial = inspect_package_in(&modules_dir, &store_path, &pkg_path).unwrap();
+        install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg_path,
+            false,
+            &expectation_for(&initial),
+        )
+        .unwrap();
+        let original_installed_manifest =
+            fs::read_to_string(modules_dir.join("mod-a").join(MANIFEST)).unwrap();
+
+        // Inspect v0.2.0 from pub-a, then swap the file on disk to a different trusted package.
+        let v2_manifest = manifest_json("mod-a", "0.2.0");
+        write_signed_package(&pkg_path, &pair_a, "pub-a", "k1", &v2_manifest);
+        let preview = inspect_package_in(&modules_dir, &store_path, &pkg_path).unwrap();
+        assert!(preview.can_install);
+        let expected = expectation_for(&preview);
+
+        write_signed_package(
+            &pkg_path,
+            &pair_b,
+            "pub-b",
+            "k1",
+            &manifest_json("mod-b", "1.0.0"),
+        );
+        let swap_err =
+            install_package_in(&modules_dir, &store_path, &pkg_path, true, &expected).unwrap_err();
+        assert!(swap_err.contains("changed since inspection"), "{swap_err}");
+        assert!(!modules_dir.join("mod-b").exists());
+        assert_eq!(
+            fs::read_to_string(modules_dir.join("mod-a").join(MANIFEST)).unwrap(),
+            original_installed_manifest
+        );
+
+        // Same module/version/publisher/key_id, but manifest actions changed -> manifest_sha256 mismatch.
+        let mutated_manifest = v2_manifest.replace(
+            "Review the attached release notes.",
+            "Different action prompt after preview.",
+        );
+        write_signed_package(&pkg_path, &pair_a, "pub-a", "k1", &mutated_manifest);
+        let prompt_swap_err =
+            install_package_in(&modules_dir, &store_path, &pkg_path, true, &expected).unwrap_err();
+        assert!(
+            prompt_swap_err.contains("changed since inspection"),
+            "{prompt_swap_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(modules_dir.join("mod-a").join(MANIFEST)).unwrap(),
+            original_installed_manifest
+        );
+
+        // Same manifest/publisher/key_id, but trusted key rotated and file re-signed -> fingerprint mismatch.
+        remove_publisher_in(&store_path, "pub-a", "k1").unwrap();
+        add_publisher_in(&store_path, "pub-a", "k1", &pub_a_rotated, "").unwrap();
+        write_signed_package(&pkg_path, &pair_a_rotated, "pub-a", "k1", &v2_manifest);
+        let key_err =
+            install_package_in(&modules_dir, &store_path, &pkg_path, true, &expected).unwrap_err();
+        assert!(
+            key_err.contains("fingerprint changed since inspection"),
+            "{key_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(modules_dir.join("mod-a").join(MANIFEST)).unwrap(),
+            original_installed_manifest
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn enforces_strict_semver_for_signed_packages_and_downgrade_checks() {
+        assert_eq!(compare_semver("0.2.0-2", "0.2.0-10"), Some(Ordering::Less));
+        assert_eq!(
+            compare_semver("0.2.0-10", "0.2.0-rc.1"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_semver("0.2.0-rc.1", "0.2.0"), Some(Ordering::Less));
+        assert_eq!(
+            compare_semver("0.2.0+build.1", "0.2.0+build.2"),
+            Some(Ordering::Equal)
+        );
+
+        for invalid in [
+            "latest",
+            "1.0",
+            "v1.0.0",
+            "01.0.0",
+            "1.02.0",
+            "1.0.00",
+            "1.0.0-01",
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0+a+b",
+            "18446744073709551616.0.0",
+            "1.0.0-18446744073709551616",
+        ] {
+            assert_eq!(parse_semver(invalid), None, "{invalid}");
+        }
+
+        let root = temp_dir();
+        let modules_dir = root.join("modules");
+        let store_path = modules_dir.join(TRUSTED_PUBLISHERS_FILE);
+        fs::create_dir_all(&modules_dir).unwrap();
+
+        let (pair_a, pub_a) = generate_keypair();
+        add_publisher_in(&store_path, "pub-a", "k1", &pub_a, "").unwrap();
+
+        let pkg_bad = root.join("bad-ver.consilium-module.json");
+        for bad_version in [
+            "latest",
+            "01.2.3",
+            "v0.2.0",
+            "1.0.0-01",
+            "18446744073709551616.0.0",
+            "1.0.0-18446744073709551616",
+        ] {
+            write_signed_package(
+                &pkg_bad,
+                &pair_a,
+                "pub-a",
+                "k1",
+                &manifest_json("mod-ver", bad_version),
+            );
+            let err = inspect_package_in(&modules_dir, &store_path, &pkg_bad).unwrap_err();
+            assert!(err.contains("SemVer"), "{bad_version}: {err}");
+        }
+
+        let pkg_v2 = root.join("v2.consilium-module.json");
+        write_signed_package(
+            &pkg_v2,
+            &pair_a,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-ver", "0.2.0"),
+        );
+        let check_v2 = inspect_package_in(&modules_dir, &store_path, &pkg_v2).unwrap();
+        install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg_v2,
+            false,
+            &expectation_for(&check_v2),
+        )
+        .unwrap();
+
+        // If an installed signed module has an unparsable version on disk, updates must block
+        // rather than silently bypassing downgrade protection.
+        let installed_manifest = modules_dir.join("mod-ver").join(MANIFEST);
+        fs::write(
+            &installed_manifest,
+            manifest_json("mod-ver", "legacy-custom"),
+        )
+        .unwrap();
+        let pkg_v3 = root.join("v3.consilium-module.json");
+        write_signed_package(
+            &pkg_v3,
+            &pair_a,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-ver", "0.3.0"),
+        );
+        let incomparable = inspect_package_in(&modules_dir, &store_path, &pkg_v3).unwrap();
+        assert_eq!(incomparable.install_action, "blocked");
+        assert!(!incomparable.can_install);
+        assert!(install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg_v3,
+            true,
+            &expectation_for(&incomparable),
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(&installed_manifest).unwrap(),
+            manifest_json("mod-ver", "legacy-custom")
+        );
+
         fs::remove_dir_all(&root).unwrap();
     }
 }

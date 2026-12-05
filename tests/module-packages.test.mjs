@@ -126,6 +126,24 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
       keyId: "main-1",
     });
     assert.equal(verifyModulePackage(signed, pubJson.public_key).manifest.version, "1.0.0");
+
+    assert.throws(
+      () =>
+        signModulePackage({
+          manifestJson: JSON.stringify({
+            schema_version: 1,
+            id: "demo-tool",
+            name: "Demo Tool",
+            version: "01.0.0",
+            description: "Demo workflow.",
+            actions: [{ id: "run", name: "Run check", prompt: "Run check." }],
+          }),
+          privateKeyPem: readFileSync(keyOut.privatePath, "utf8"),
+          publisherId: "acme",
+          keyId: "main-1",
+        }),
+      /SemVer/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -82,6 +82,15 @@ export interface ModulePackageInspection {
   block_reason: string | null;
 }
 
+export interface ModulePackageInstallExpectation {
+  module_id: string;
+  module_version: string;
+  publisher_id: string;
+  key_id: string;
+  key_fingerprint: string;
+  manifest_sha256: string;
+}
+
 export interface InstalledModule {
   id: string;
   name: string;
@@ -786,8 +795,11 @@ const appApi = {
     return typeof r === "string" ? r : null;
   },
   inspectModulePackage: (path: string) => invoke<ModulePackageInspection>("inspect_module_package", { path }),
-  installModulePackage: (path: string, allowReplace: boolean) =>
-    invoke<ModuleCatalog>("install_module_package", { path, allowReplace }),
+  installModulePackage: (
+    path: string,
+    allowReplace: boolean,
+    expected: ModulePackageInstallExpectation,
+  ) => invoke<ModuleCatalog>("install_module_package", { path, allowReplace, expected }),
   removeModule: (id: string) => invoke<ModuleCatalog>("remove_module", { id }),
   modulePublishers: () => invoke<TrustedPublisher[]>("module_publishers_list"),
   addModulePublisher: (publisherId: string, keyId: string, publicKey: string, note: string) =>
