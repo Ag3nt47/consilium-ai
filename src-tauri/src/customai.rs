@@ -206,6 +206,7 @@ pub fn model_host(id: &str) -> Option<String> {
 }
 
 /// Persists the host chosen by the placement UI. It does not move weights or start a runner.
+#[allow(dead_code)] // Used by the stacked #14 placement UI; keep #13 independently lint-clean.
 pub fn set_model_host(id: &str, host: Option<&str>) -> Result<(), String> {
     let host = host.map(str::trim).filter(|host| !host.is_empty()).map(str::to_owned);
     if host.as_deref().is_some_and(|host| !valid_host(host)) {
