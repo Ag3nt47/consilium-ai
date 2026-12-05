@@ -47,6 +47,10 @@ test("a disconnected peer fails closed and deterministic fallback uses the best 
 
 test("a compatible current host stays stable before automatic fallback", () => {
   assert.equal(planWholeModelPlacement(qwen, hosts, { currentHostId: "windows" }).hostId, "windows");
+  assert.equal(planWholeModelPlacement(qwen, hosts, {
+    currentHostId: "windows",
+    preferredHostId: "mac",
+  }).hostId, "mac", "an explicit compatible preference overrides the saved automatic placement");
   const tooSmall = hosts.map((host) => host.id === "windows" ? { ...host, availableMemoryGiB: 3 } : host);
   assert.equal(planWholeModelPlacement(qwen, tooSmall, { currentHostId: "windows" }).hostId, "mac");
 });
