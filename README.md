@@ -75,10 +75,11 @@ install approvals, and administrator boundaries still apply. Modules do not rece
 or an automatic network installer.
 
 See [the module authoring guide](docs/MODULES.md), the checked
-[JSON schema](docs/module.schema.json), plus copy-ready
-[release-readiness](examples/modules/release-readiness/module.json),
-[Athena review](examples/modules/athena/module.json), and
-[Optimus connector](examples/modules/optimus/module.json) examples.
+[JSON schema](docs/module.schema.json), and copy-ready examples for
+[release readiness](examples/modules/release-readiness/module.json),
+[Athena review](examples/modules/athena/module.json),
+[Angerona](examples/modules/angerona/module.json), and
+[Optimus](examples/modules/optimus/module.json).
 
 ## Downloads
 

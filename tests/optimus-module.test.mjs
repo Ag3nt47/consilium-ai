@@ -26,6 +26,6 @@ test("Optimus manifest cannot supply executable or process authority", () => {
   assert.equal("command" in manifest.connector, false);
   assert.equal("arguments" in manifest.connector, false);
   assert.match(text, /Never force-kill Optimus or an installer/i);
-  assert.deepEqual(schema.$defs.connector.properties.adapter.enum, ["optimus"]);
+  assert.deepEqual(schema.$defs.connector.properties.adapter.enum, ["angerona", "optimus"]);
   assert.equal(schema.$defs.connector.additionalProperties, false);
 });

@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "angerona",
+  "name": "Angerona",
+  "version": "0.1.0",
+  "description": "Detect an existing Angerona installation and operate it through bounded council workflows. The connector never installs Angerona or accepts launcher paths from this manifest.",
+  "connector": {
+    "adapter": "angerona"
+  },
+  "actions": [
+    {
+      "id": "inspect-status",
+      "name": "Inspect status",
+      "description": "Confirm the supported installation entry, running state, installed version evidence and update scopes.",
+      "prompt": "Inspect the Angerona connector status supplied by Consilium. If more verification is needed, use read-only checks only. Report whether a supported installation is detected and running, the exact installed version when available, the detected entry path, and the update scopes Angerona itself governs. Do not install, launch, stop, repair, update, or alter Angerona for this action."
+    },
+    {
+      "id": "open",
+      "name": "Open Angerona",
+      "description": "Open the detected supported installation without changing its configuration or startup policy.",
+      "prompt": "Open only the detected Angerona installation entry after revalidating that it is the same supported ordinary file reported by the connector. Do not install or repair Angerona, guess a path, modify settings, enable startup, request administrator access, or run an update. Report the launched path or the precise reason opening was held."
+    },
+    {
+      "id": "safe-stop",
+      "name": "Safely stop Angerona",
+      "description": "Use Angerona's existing STOP or tray-Quit workflow and preserve its native retirement checks.",
+      "prompt": "Safely stop only the detected running Angerona instance through its supported STOP or tray-Quit workflow. Revalidate the current instance first. Never kill by process name, force-terminate a process, delete a lock, stop a foreign helper, bypass shutdown custody, or treat a requested stop as proof of complete native retirement. Report the observed shutdown and any unresolved child or native-operation evidence."
+    },
+    {
+      "id": "review-updates",
+      "name": "Review updates",
+      "description": "Review Angerona's own bounded application and curated-tool update evidence without approving or applying it.",
+      "prompt": "Use only Angerona's existing in-app update review workflow for the detected installation. Report available application-release and curated-tool update evidence, including identity, version, trust, scope, holds, and restart implications. Do not approve, download, install, activate, retry, change update preferences, modify source, or bypass Angerona's package, custody, rollback, and activation safeguards."
+    }
+  ]
+}

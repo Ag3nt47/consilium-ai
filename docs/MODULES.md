@@ -69,16 +69,17 @@ Rules enforced by the app:
 
 ### Built-in connector adapters
 
-A manifest may select a built-in read-only connector with a `connector` object. The only supported
-adapter in schema v1 is `optimus`. Consilium, not the manifest, owns its bounded installation and process
-detection. A manifest cannot supply an executable, arguments, environment, shell command, or update URL.
+A manifest may select a built-in read-only connector with a `connector` object. The supported schema-v1
+adapters are `angerona` and `optimus`. Consilium, not the manifest, owns their bounded installation and
+process detection. A manifest cannot supply an executable, arguments, environment, shell command, or
+update URL.
 
 Connector status appears above that module's actions. Actions are still ordinary prompts sent to the
-council: opening, safe stopping, or continuing saved-approved updates uses the same permissions and exact
-approval gates as any other message. Detection is evidence, not authority to install software or broaden
-the application's saved scope.
+council: opening, safe stopping, reviewing updates, or continuing saved-approved updates uses the same
+permissions and exact approval gates as any other message. Detection is evidence, not authority to install
+software or broaden the application's saved scope.
 
-The repository includes three copy-ready examples:
+The repository includes four copy-ready examples:
 
 - [`examples/modules/release-readiness/module.json`](../examples/modules/release-readiness/module.json)
   reviews release evidence.
@@ -86,6 +87,9 @@ The repository includes three copy-ready examples:
   Harness plans, practice evidence, candidate lessons, and Windows preflight evidence. It intentionally has
   no launch or input-control action while Athena's standalone runtime is not available. Its boundaries are
   mapped to the source plan in the [Athena requirements audit](athena-module-requirements.md).
+- [`examples/modules/angerona/module.json`](../examples/modules/angerona/module.json) detects a supported
+  Angerona installation and provides council workflows for status, open, safe stop, and read-only update
+  review. Angerona's own STOP, package custody, rollback, and activation safeguards remain authoritative.
 - [`examples/modules/optimus/module.json`](../examples/modules/optimus/module.json) detects an existing
   Optimus installation and provides council workflows for status, open, safe stop, and only the app/driver
   updates already approved inside Optimus. It does not install Optimus or run cleanup/debloat.
