@@ -129,14 +129,71 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+enum IncomingAttachmentFailure {
+    Download(String),
+    Storage(String),
+}
+
+fn attachment_failure_detail(position: usize, failure: &IncomingAttachmentFailure) -> String {
+    let message = match failure {
+        IncomingAttachmentFailure::Download(_) =>
+            "Signal download failed; try resending this attachment.",
+        IncomingAttachmentFailure::Storage(_) =>
+            "Local attachment storage failed; check Consilium's data-directory permissions and free space.",
+    };
+    format!("- Attachment {position}: {message}")
+}
+
+fn collect_incoming_attachments<T>(
+    text: &str,
+    files: &[RemoteFile],
+    mut receive: impl FnMut(&RemoteFile) -> Result<T, IncomingAttachmentFailure>,
+) -> (String, Vec<T>) {
+    let mut attachments = Vec::new();
+    let mut failed = Vec::new();
+    for (position, file) in files.iter().enumerate() {
+        match receive(file) {
+            Ok(attachment) => attachments.push(attachment),
+            Err(failure) => {
+                let diagnostic = match &failure {
+                    IncomingAttachmentFailure::Download(error)
+                    | IncomingAttachmentFailure::Storage(error) => error,
+                };
+                eprintln!(
+                    "signal chat: attachment {} failed: {diagnostic:?}",
+                    position + 1
+                );
+                failed.push(attachment_failure_detail(position + 1, &failure));
+            }
+        }
+    }
+    let mut text = text.to_string();
+    if !failed.is_empty() {
+        text.push_str(&format!(
+            "\n\n({} file(s) sent from the phone could not be added.)\n{}",
+            failed.len(),
+            failed.join("\n")
+        ));
+    }
+    (text.trim().to_string(), attachments)
+}
+
 /// Downloads one attachment of a phone message from signal-cli.
 fn fetch_file(cfg: &BridgeConfig, group: &str, f: &RemoteFile) -> Result<Vec<u8>, String> {
-    let r = call(cfg, "getAttachment", json!({"id": f.id, "groupId": group}))?;
-    let data = r.get("data").and_then(Value::as_str).or_else(|| r.as_str()).ok_or("no data")?;
+    let r = call(cfg, "getAttachment", json!({"id": f.id, "groupId": group}))
+        .map_err(|e| format!("Signal download failed: {e}"))?;
+    let data = r
+        .get("data")
+        .and_then(Value::as_str)
+        .or_else(|| r.as_str())
+        .ok_or("Signal returned no attachment data")?;
     if data.len() as u64 > crate::attach::MAX_BYTES * 4 / 3 + 16 {
-        return Err("too large".into());
+        return Err(format!(
+            "Attachment exceeds the {} MB limit",
+            crate::attach::MAX_BYTES / (1024 * 1024)
+        ));
     }
-    decode_base64(data).ok_or_else(|| "bad data".to_string())
+    decode_base64(data).ok_or_else(|| "Signal returned invalid base64 attachment data".to_string())
 }
 
 /// The envelope of a daemon `receive` notification. A client that sent `subscribeReceive` (as
@@ -760,22 +817,15 @@ fn deliver(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox, msg: Inco
     let targets: Vec<String> = targets.into_iter().filter(|t| members.contains(t)).collect();
     // Pictures and documents sent from the phone are saved into the conversation, so every AI
     // sees them like files attached in the app.
-    let mut attachments = Vec::new();
-    let mut failed = 0;
-    for f in &msg.files {
-        match fetch_file(cfg, &msg.group, f).and_then(|b| engine.attach_bytes(&conv.id, &f.name, &b)) {
-            Ok(a) => attachments.push(a),
-            Err(e) => {
-                eprintln!("signal chat: couldn't take {} from Signal: {e}", f.name);
-                failed += 1;
-            }
-        }
-    }
-    let mut text = text;
-    if failed > 0 {
-        text.push_str(&format!("\n\n({failed} file(s) sent from the phone couldn't be downloaded from Signal.)"));
-    }
-    let text = text.trim().to_string();
+    let (text, attachments) = collect_incoming_attachments(&text, &msg.files, |file| {
+        fetch_file(cfg, &msg.group, file)
+            .map_err(IncomingAttachmentFailure::Download)
+            .and_then(|bytes| {
+                engine
+                    .attach_bytes(&conv.id, &file.name, &bytes)
+                    .map_err(IncomingAttachmentFailure::Storage)
+            })
+    });
     if text.is_empty() && attachments.is_empty() {
         return Some(notice::NOT_POSTED.to_string());
     }
@@ -891,6 +941,129 @@ fn outbound_group<'a>(groups: &'a bridge::SignalGroups, origin: Option<&Origin>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_failure_preserves_successful_files_and_message() {
+        let files = vec![
+            RemoteFile {
+                id: "good".into(),
+                name: "picture.png".into(),
+            },
+            RemoteFile {
+                id: "bad".into(),
+                name: "private-name.txt".into(),
+            },
+        ];
+        let (text, attachments) = collect_incoming_attachments("Please inspect", &files, |file| {
+            if file.id == "good" {
+                Ok(vec![1_u8, 2, 3])
+            } else {
+                Err(IncomingAttachmentFailure::Storage(
+                    "private diagnostic".into(),
+                ))
+            }
+        });
+        assert_eq!(attachments, vec![vec![1_u8, 2, 3]]);
+        assert!(text.starts_with("Please inspect"));
+        assert!(text.contains("1 file(s)"));
+        assert!(text.contains("- Attachment 2: Local attachment storage failed;"));
+        assert!(!text.contains("private"));
+    }
+
+    #[test]
+    fn all_failed_attachments_still_produce_useful_message() {
+        let files = vec![
+            RemoteFile {
+                id: "one".into(),
+                name: "one.txt".into(),
+            },
+            RemoteFile {
+                id: "two".into(),
+                name: "two.txt".into(),
+            },
+        ];
+        let (text, attachments) = collect_incoming_attachments("", &files, |_| {
+            Err::<(), _>(IncomingAttachmentFailure::Download("offline".into()))
+        });
+        assert!(attachments.is_empty());
+        assert!(!text.is_empty());
+        assert!(text.contains("2 file(s)"));
+        assert!(text.contains("- Attachment 1: Signal download failed;"));
+        assert!(text.contains("- Attachment 2: Signal download failed;"));
+        assert!(text.contains("try resending"));
+    }
+
+    #[test]
+    fn attachment_failures_do_not_publish_private_diagnostics_or_names() {
+        let private = concat!(
+            "sk-proj-",
+            "private-test-token-not-a-real-key",
+            "\r\nC:\\Users\\PrivateUser\\secret.txt ",
+            "/Users/PrivateUser/secret.txt\u{001b}"
+        );
+        let files = vec![
+            RemoteFile {
+                id: "download".into(),
+                name: private.into(),
+            },
+            RemoteFile {
+                id: "storage".into(),
+                name: private.into(),
+            },
+        ];
+        let (text, _) = collect_incoming_attachments("", &files, |file| {
+            let failure = if file.id == "download" {
+                IncomingAttachmentFailure::Download(private.into())
+            } else {
+                IncomingAttachmentFailure::Storage(private.into())
+            };
+            Err::<(), _>(failure)
+        });
+        for forbidden in [
+            "sk-proj",
+            "private-test-token",
+            "PrivateUser",
+            "C:\\",
+            "/Users/",
+            "secret.txt",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "Published private diagnostic: {forbidden}"
+            );
+        }
+        assert!(text.chars().all(|c| c == '\n' || !c.is_control()));
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("- Attachment "))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn attachment_failure_summaries_remain_bounded() {
+        let files: Vec<RemoteFile> = (0..MAX_FILES)
+            .map(|index| RemoteFile {
+                id: index.to_string(),
+                name: "private-name".repeat(50),
+            })
+            .collect();
+        let (text, attachments) = collect_incoming_attachments("", &files, |_| {
+            Err::<(), _>(IncomingAttachmentFailure::Storage(
+                "private-error".repeat(1024),
+            ))
+        });
+        assert!(attachments.is_empty());
+        assert!(text.len() <= 100 + 200 * MAX_FILES);
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("- Attachment "))
+                .count(),
+            MAX_FILES
+        );
+        assert!(text.lines().all(|line| line.len() < 200));
+    }
 
     const ACC: &str = "+15551234567";
 
