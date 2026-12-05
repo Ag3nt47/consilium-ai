@@ -2152,37 +2152,131 @@ enum WrapperShell {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellWrapper {
+    shell: WrapperShell,
+    program: String,
+    flags: Vec<String>,
+    inner: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct NormalizedCommand {
     raw: String,
     wrapper_owned: bool,
-    shell: Option<WrapperShell>,
+    wrapper: Option<ShellWrapper>,
     command: String,
 }
 
-/// Normalizes at most one outer shell wrapper added by Codex CLI when reporting
+fn is_trusted_codex_wrapper(wrapper: &ShellWrapper) -> bool {
+    match wrapper.shell {
+        WrapperShell::Bash => {
+            matches!(wrapper.program.as_str(), "/bin/bash" | "/usr/bin/bash")
+                && matches!(
+                    wrapper.flags.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                    ["-lc"] | ["-c"] | ["-l", "-c"]
+                )
+        }
+        WrapperShell::Zsh => {
+            matches!(wrapper.program.as_str(), "/bin/zsh" | "/usr/bin/zsh")
+                && matches!(
+                    wrapper.flags.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                    ["-lc"] | ["-c"] | ["-l", "-c"]
+                )
+        }
+        WrapperShell::Sh => {
+            matches!(wrapper.program.as_str(), "/bin/sh" | "/usr/bin/sh")
+                && matches!(
+                    wrapper.flags.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                    ["-lc"] | ["-c"] | ["-l", "-c"]
+                )
+        }
+        WrapperShell::Cmd => {
+            let norm = wrapper.program.replace('/', "\\").to_ascii_lowercase();
+            let trusted_path = matches!(
+                norm.as_str(),
+                "c:\\windows\\system32\\cmd.exe" | "c:\\windows\\syswow64\\cmd.exe"
+            ) || (cfg!(windows)
+                && std::env::var_os("ComSpec")
+                    .and_then(|v| v.into_string().ok())
+                    .is_some_and(|cs| cs.replace('/', "\\").eq_ignore_ascii_case(&norm)));
+            trusted_path && wrapper.flags == ["/c"]
+        }
+        WrapperShell::PowerShell => {
+            let norm = wrapper.program.replace('/', "\\").to_ascii_lowercase();
+            let trusted_path = matches!(
+                norm.as_str(),
+                "c:\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe"
+                    | "c:\\windows\\syswow64\\windowspowershell\\v1.0\\powershell.exe"
+            );
+            trusted_path
+                && matches!(
+                    wrapper.flags.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                    ["-noprofile", "-command"]
+                        | ["-noprofile", "-nologo", "-command"]
+                        | ["-nologo", "-noprofile", "-command"]
+                )
+        }
+        WrapperShell::Pwsh => {
+            let norm = wrapper.program.replace('/', "\\").to_ascii_lowercase();
+            let trusted_win_pwsh = norm
+                .strip_prefix("c:\\program files\\powershell\\")
+                .and_then(|rest| rest.strip_suffix("\\pwsh.exe"))
+                .is_some_and(|ver| !ver.is_empty() && !ver.contains('\\') && ver.chars().all(|c| c.is_ascii_digit() || c == '.'));
+            let trusted_posix_pwsh = matches!(wrapper.program.as_str(), "/usr/local/bin/pwsh" | "/usr/bin/pwsh");
+            (trusted_win_pwsh || trusted_posix_pwsh)
+                && matches!(
+                    wrapper.flags.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                    ["-noprofile", "-command"]
+                        | ["-noprofile", "-nologo", "-command"]
+                        | ["-nologo", "-noprofile", "-command"]
+                )
+        }
+    }
+}
+
+fn same_wrapper(a: &ShellWrapper, b: &ShellWrapper) -> bool {
+    if a.shell != b.shell || a.flags != b.flags {
+        return false;
+    }
+    match a.shell {
+        WrapperShell::Bash | WrapperShell::Zsh | WrapperShell::Sh => a.program == b.program,
+        WrapperShell::Cmd | WrapperShell::PowerShell | WrapperShell::Pwsh => {
+            a.program.eq_ignore_ascii_case(&b.program)
+        }
+    }
+}
+
+/// Normalizes at most one trusted outer shell wrapper added by Codex CLI when reporting
 /// `command_execution` events, preserving `raw` for diagnostics and safety messages.
-/// Providers without verified outer-wrapper ownership keep exact raw matching.
+/// Untrusted paths/flags and providers without outer-wrapper ownership keep exact raw matching.
 fn normalize_codex_command(kind: Kind, raw_command: &str) -> NormalizedCommand {
     let raw = raw_command.trim().to_string();
     if kind != Kind::Codex {
         return NormalizedCommand {
             raw: raw.clone(),
             wrapper_owned: false,
-            shell: None,
+            wrapper: None,
             command: raw,
         };
     }
     match unwrap_single_shell_wrapper(&raw) {
-        Some((shell, inner)) => NormalizedCommand {
-            raw,
-            wrapper_owned: true,
-            shell: Some(shell),
-            command: inner,
-        },
+        Some(wrapper) => {
+            let command = if is_trusted_codex_wrapper(&wrapper) {
+                wrapper.inner.clone()
+            } else {
+                raw.clone()
+            };
+            NormalizedCommand {
+                raw,
+                wrapper_owned: true,
+                wrapper: Some(wrapper),
+                command,
+            }
+        }
         None => NormalizedCommand {
             raw: raw.clone(),
             wrapper_owned: true,
-            shell: None,
+            wrapper: None,
             command: raw,
         },
     }
@@ -2210,22 +2304,25 @@ fn normalized_grants_match(cmd: &NormalizedCommand, granted: &str) -> bool {
     if !cmd.wrapper_owned {
         return false;
     }
-    let Some(cmd_shell) = cmd.shell else {
+    let Some(cmd_wrapper) = cmd.wrapper.as_ref() else {
         return false;
     };
+    let trusted_outer = is_trusted_codex_wrapper(cmd_wrapper);
     match unwrap_single_shell_wrapper(granted) {
-        None => cmd.command == granted,
-        Some((grant_shell, grant_inner)) => {
-            cmd.command == granted || (cmd_shell == grant_shell && cmd.command == grant_inner)
+        None => trusted_outer && cmd_wrapper.inner == granted,
+        Some(grant_wrapper) => {
+            (trusted_outer && cmd_wrapper.inner == granted)
+                || (same_wrapper(cmd_wrapper, &grant_wrapper)
+                    && cmd_wrapper.inner == grant_wrapper.inner)
         }
     }
 }
 
-/// Strips a single verified outer CLI shell wrapper (`bash|zsh|sh [-l|--login] -c|-lc`,
+/// Strips a single outer CLI shell wrapper (`bash|zsh|sh [-l|--login] -c|-lc`,
 /// `cmd[.exe] /c`, or `powershell[.exe]|pwsh[.exe] [-NoProfile] [-NoLogo] -Command`) whose
-/// payload is one complete quoted script argument with no trailing tokens, operators, or
-/// redirections. Never unwraps recursively.
-fn unwrap_single_shell_wrapper(command: &str) -> Option<(WrapperShell, String)> {
+/// payload is one complete executable quoted script argument with no trailing tokens, operators,
+/// or redirections. Preserves executable path and startup flags; never unwraps recursively.
+fn unwrap_single_shell_wrapper(command: &str) -> Option<ShellWrapper> {
     let (program, mut rest) = split_outer_program(command)?;
     let name = program.rsplit(['/', '\\']).next().unwrap_or(&program);
     let shell = match name {
@@ -2239,6 +2336,7 @@ fn unwrap_single_shell_wrapper(command: &str) -> Option<(WrapperShell, String)> 
             _ => return None,
         },
     };
+    let mut flags = Vec::new();
     match shell {
         WrapperShell::Bash | WrapperShell::Zsh | WrapperShell::Sh => {
             let mut saw_login = false;
@@ -2250,6 +2348,7 @@ fn unwrap_single_shell_wrapper(command: &str) -> Option<(WrapperShell, String)> 
                     "-l" | "--login" if !saw_login => saw_login = true,
                     _ => return None,
                 }
+                flags.push(flag.to_string());
                 rest = rest[flag.len()..].trim_start();
                 if saw_c {
                     break;
@@ -2258,14 +2357,25 @@ fn unwrap_single_shell_wrapper(command: &str) -> Option<(WrapperShell, String)> 
             if !saw_c {
                 return None;
             }
-            single_posix_word(rest).map(|inner| (shell, inner))
+            single_posix_word(rest).map(|inner| ShellWrapper {
+                shell,
+                program,
+                flags,
+                inner,
+            })
         }
         WrapperShell::Cmd => {
             let (flag, after) = rest.split_once(char::is_whitespace)?;
             if !flag.eq_ignore_ascii_case("/c") {
                 return None;
             }
-            single_cmd_word(after.trim_start()).map(|inner| (shell, inner))
+            flags.push("/c".to_string());
+            single_cmd_word(after.trim_start()).map(|inner| ShellWrapper {
+                shell,
+                program,
+                flags,
+                inner,
+            })
         }
         WrapperShell::PowerShell | WrapperShell::Pwsh => {
             let mut saw_no_profile = false;
@@ -2281,6 +2391,7 @@ fn unwrap_single_shell_wrapper(command: &str) -> Option<(WrapperShell, String)> 
                 } else {
                     return None;
                 }
+                flags.push(flag.to_ascii_lowercase());
                 rest = rest[flag.len()..].trim_start();
                 if saw_command {
                     break;
@@ -2289,7 +2400,12 @@ fn unwrap_single_shell_wrapper(command: &str) -> Option<(WrapperShell, String)> 
             if !saw_command {
                 return None;
             }
-            single_powershell_word(rest).map(|inner| (shell, inner))
+            single_powershell_word(rest).map(|inner| ShellWrapper {
+                shell,
+                program,
+                flags,
+                inner,
+            })
         }
     }
 }
@@ -2369,16 +2485,12 @@ fn single_posix_word(rest: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Decodes `rest` when it is one single- or double-quoted `cmd /c` script argument with no
-/// internal double-quote ambiguity or trailing tokens.
+/// Decodes `rest` when it is one double-quoted `cmd /c` script argument with no internal
+/// quote ambiguity or trailing tokens. Single quotes are literal in `cmd.exe` and are rejected.
 fn single_cmd_word(rest: &str) -> Option<String> {
     let rest = rest.trim();
-    let (quote, inner) = if let Some(s) = rest.strip_prefix('"') {
-        ('"', s)
-    } else {
-        ('\'', rest.strip_prefix('\'')?)
-    };
-    let end = inner.find(quote)?;
+    let inner = rest.strip_prefix('"')?;
+    let end = inner.find('"')?;
     if !inner[end + 1..].is_empty() {
         return None;
     }
@@ -2389,64 +2501,44 @@ fn single_cmd_word(rest: &str) -> Option<String> {
     Some(payload.to_string())
 }
 
-/// Decodes `rest` when it is one complete PowerShell `-Command` quoted script argument.
+/// Decodes `rest` when it is one double-quoted PowerShell `-Command` script argument.
+/// Single-quoted `-Command '...'` arguments are evaluated as string literals by PowerShell
+/// on Windows command lines rather than executed, so they are rejected.
 fn single_powershell_word(rest: &str) -> Option<String> {
     let rest = rest.trim();
     let mut chars = rest.chars().peekable();
-    let quote = chars.next()?;
-    let mut out = String::new();
-    match quote {
-        '\'' => {
-            while let Some(ch) = chars.next() {
-                match ch {
-                    '\'' => {
-                        if chars.peek() == Some(&'\'') {
-                            chars.next();
-                            out.push('\'');
-                        } else {
-                            let trimmed = out.trim();
-                            return (chars.next().is_none() && !trimmed.is_empty())
-                                .then(|| trimmed.to_string());
-                        }
-                    }
-                    '\n' | '\r' | '\0' => return None,
-                    other => out.push(other),
-                }
-            }
-            None
-        }
-        '"' => {
-            while let Some(ch) = chars.next() {
-                match ch {
-                    '"' => {
-                        let trimmed = out.trim();
-                        return (chars.next().is_none() && !trimmed.is_empty())
-                            .then(|| trimmed.to_string());
-                    }
-                    '\\' => {
-                        let mut slashes = 1usize;
-                        while chars.peek() == Some(&'\\') {
-                            chars.next();
-                            slashes += 1;
-                        }
-                        if chars.peek() == Some(&'"') {
-                            out.extend(std::iter::repeat_n('\\', slashes / 2));
-                            if slashes % 2 == 1 {
-                                chars.next();
-                                out.push('"');
-                            }
-                        } else {
-                            out.extend(std::iter::repeat_n('\\', slashes));
-                        }
-                    }
-                    '$' | '`' | '\n' | '\r' | '\0' => return None,
-                    other => out.push(other),
-                }
-            }
-            None
-        }
-        _ => None,
+    if chars.next()? != '"' {
+        return None;
     }
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                let trimmed = out.trim();
+                return (chars.next().is_none() && !trimmed.is_empty())
+                    .then(|| trimmed.to_string());
+            }
+            '\\' => {
+                let mut slashes = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    slashes += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    out.extend(std::iter::repeat_n('\\', slashes / 2));
+                    if slashes % 2 == 1 {
+                        chars.next();
+                        out.push('"');
+                    }
+                } else {
+                    out.extend(std::iter::repeat_n('\\', slashes));
+                }
+            }
+            '$' | '`' | '\n' | '\r' | '\0' => return None,
+            other => out.push(other),
+        }
+    }
+    None
 }
 
 /// Emergency brake for commands whose ordinary meaning is broad, difficult-to-recover data loss
@@ -3722,40 +3814,93 @@ printf 'done' > "$out""#
         let once = r#"/bin/bash -lc "python3 -m venv .venv && .venv/bin/python -m pip install pytest==9.1.1 && .venv/bin/python -c 'import pytest; print(1)'""#;
         let twice = r#"/bin/bash -lc "/bin/bash -lc \"python3 -m venv .venv && .venv/bin/python -m pip install pytest==9.1.1 && .venv/bin/python -c 'import pytest; print(1)'\"""#;
 
-        assert_eq!(unwrap_single_shell_wrapper(once), Some((WrapperShell::Bash, inner.into())));
+        assert_eq!(
+            unwrap_single_shell_wrapper(once),
+            Some(ShellWrapper {
+                shell: WrapperShell::Bash,
+                program: "/bin/bash".into(),
+                flags: vec!["-lc".into()],
+                inner: inner.into(),
+            })
+        );
         // Non-recursive: unwraps only the outer layer added by Codex.
-        assert_eq!(unwrap_single_shell_wrapper(twice), Some((WrapperShell::Bash, once.into())));
+        assert_eq!(
+            unwrap_single_shell_wrapper(twice),
+            Some(ShellWrapper {
+                shell: WrapperShell::Bash,
+                program: "/bin/bash".into(),
+                flags: vec!["-lc".into()],
+                inner: once.into(),
+            })
+        );
         assert_eq!(
             unwrap_single_shell_wrapper("bash -c 'cargo install rg'"),
-            Some((WrapperShell::Bash, "cargo install rg".into()))
+            Some(ShellWrapper {
+                shell: WrapperShell::Bash,
+                program: "bash".into(),
+                flags: vec!["-c".into()],
+                inner: "cargo install rg".into(),
+            })
         );
         assert_eq!(
             unwrap_single_shell_wrapper("zsh -l -c 'cargo install rg'"),
-            Some((WrapperShell::Zsh, "cargo install rg".into()))
+            Some(ShellWrapper {
+                shell: WrapperShell::Zsh,
+                program: "zsh".into(),
+                flags: vec!["-l".into(), "-c".into()],
+                inner: "cargo install rg".into(),
+            })
         );
         assert_eq!(
             unwrap_single_shell_wrapper("/bin/sh --login -c 'cargo install rg'"),
-            Some((WrapperShell::Sh, "cargo install rg".into()))
+            Some(ShellWrapper {
+                shell: WrapperShell::Sh,
+                program: "/bin/sh".into(),
+                flags: vec!["--login".into(), "-c".into()],
+                inner: "cargo install rg".into(),
+            })
         );
         assert_eq!(
             unwrap_single_shell_wrapper(r#"cmd.exe /c "cargo install rg""#),
-            Some((WrapperShell::Cmd, "cargo install rg".into()))
+            Some(ShellWrapper {
+                shell: WrapperShell::Cmd,
+                program: "cmd.exe".into(),
+                flags: vec!["/c".into()],
+                inner: "cargo install rg".into(),
+            })
         );
         assert_eq!(
             unwrap_single_shell_wrapper(r#"powershell.exe -NoProfile -Command "cargo install rg""#),
-            Some((WrapperShell::PowerShell, "cargo install rg".into()))
+            Some(ShellWrapper {
+                shell: WrapperShell::PowerShell,
+                program: "powershell.exe".into(),
+                flags: vec!["-noprofile".into(), "-command".into()],
+                inner: "cargo install rg".into(),
+            })
         );
         assert_eq!(
-            unwrap_single_shell_wrapper(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo -NoProfile -Command 'cargo install ''rg'''"#),
-            Some((WrapperShell::Pwsh, "cargo install 'rg'".into()))
+            unwrap_single_shell_wrapper(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo -NoProfile -Command "cargo install 'rg'""#),
+            Some(ShellWrapper {
+                shell: WrapperShell::Pwsh,
+                program: r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+                flags: vec!["-nologo".into(), "-noprofile".into(), "-command".into()],
+                inner: "cargo install 'rg'".into(),
+            })
         );
         assert_eq!(
             unwrap_single_shell_wrapper(r#"powershell -Command "Write-Host \"hi\" && cargo install rg""#),
-            Some((WrapperShell::PowerShell, r#"Write-Host "hi" && cargo install rg"#.into()))
+            Some(ShellWrapper {
+                shell: WrapperShell::PowerShell,
+                program: "powershell".into(),
+                flags: vec!["-command".into()],
+                inner: r#"Write-Host "hi" && cargo install rg"#.into(),
+            })
         );
 
-        // Reject extra flags, trailing commands, external redirections, malformed quoting,
-        // and non-literal expansions.
+        // Reject unsupported quote forms (observed via native Windows probes where CMD fails
+        // on `'...'` and PowerShell prints `'...'` literally instead of executing it), plus
+        // extra flags, trailing commands, external redirections, malformed quoting, and
+        // non-literal expansions.
         for rejected in [
             "bash -lc 'cargo install rg' extra",
             "bash -lc \"cargo install $CRATE\"",
@@ -3771,11 +3916,16 @@ printf 'done' > "$out""#
             r#"cmd /k "cargo install rg""#,
             r#"cmd /d /c "cargo install rg""#,
             r#"cmd /c cargo install rg"#,
+            r#"cmd /c 'echo CONSILIUM_QUOTE_PROBE'"#,
+            r#""C:\WINDOWS\System32\cmd.exe" /c 'echo CONSILIUM_QUOTE_PROBE'"#,
             r#"cmd /c "cargo install rg" & whoami"#,
             r#"cmd /c "cargo install rg" > nul"#,
             r#"cmd /c "echo "hi"""#,
             r#"powershell -ExecutionPolicy Bypass -Command "cargo install rg""#,
             r#"powershell -NoProfile -EncodedCommand YwBhAHIAZwBvAA=="#,
+            r#"powershell -NoProfile -Command 'Write-Output CONSILIUM_QUOTE_PROBE'"#,
+            r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command 'Write-Output CONSILIUM_QUOTE_PROBE'"#,
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo -NoProfile -Command 'cargo install ''rg'''"#,
             r#"powershell -Command "cargo install rg"; whoami"#,
             r#"powershell -Command "cargo install rg" > out.txt"#,
             r#"powershell -Command "cargo install $CRATE""#,
@@ -3784,36 +3934,118 @@ printf 'done' > "$out""#
             assert_eq!(unwrap_single_shell_wrapper(rejected), None, "{rejected}");
         }
 
-        // Bind shell-wrapped grants to the exact same shell and inner command.
+        // Bind shell-wrapped grants to the exact wrapper executable path, startup flags, and
+        // inner command; only trusted OS Codex wrappers can satisfy unwrapped grants.
         let codex_bash = normalize_codex_command(Kind::Codex, r#"/bin/bash -lc "cargo install rg""#);
+        let codex_bash_c = normalize_codex_command(Kind::Codex, r#"/bin/bash -c "cargo install rg""#);
+        let codex_tmp_bash = normalize_codex_command(Kind::Codex, r#"/tmp/bash -lc "cargo install rg""#);
+        let codex_bare_bash = normalize_codex_command(Kind::Codex, r#"bash -c "cargo install rg""#);
         let codex_zsh = normalize_codex_command(Kind::Codex, r#"/bin/zsh -lc "cargo install rg""#);
         let codex_nested_c = normalize_codex_command(Kind::Codex, r#"/bin/bash -lc "bash -c 'cargo install rg'""#);
         let codex_twice = normalize_codex_command(Kind::Codex, twice);
+        let codex_tmp_twice = normalize_codex_command(
+            Kind::Codex,
+            &format!("/tmp/bash -lc \"{}\"", once.replace('"', "\\\"")),
+        );
         let claude_bash = normalize_codex_command(Kind::ClaudeCode, r#"/bin/bash -lc "cargo install rg""#);
 
         let install_unwrapped = format!("{}cargo install rg", crate::prompt::INSTALL_GRANT_PREFIX);
-        let install_bash = format!("{}/bin/bash -lc 'cargo install rg'", crate::prompt::INSTALL_GRANT_PREFIX);
-        let install_ps = format!(r#"{}powershell.exe -NoProfile -Command "cargo install rg""#, crate::prompt::INSTALL_GRANT_PREFIX);
+        let install_bash_lc = format!("{}/bin/bash -lc 'cargo install rg'", crate::prompt::INSTALL_GRANT_PREFIX);
+        let install_bash_c = format!("{}/bin/bash -c 'cargo install rg'", crate::prompt::INSTALL_GRANT_PREFIX);
+        let install_sys_ps = format!(
+            r#"{}"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "cargo install rg""#,
+            crate::prompt::INSTALL_GRANT_PREFIX
+        );
+        let install_bare_ps = format!(
+            r#"{}powershell.exe -NoProfile -Command "cargo install rg""#,
+            crate::prompt::INSTALL_GRANT_PREFIX
+        );
 
         assert!(install_grant_matches(&codex_bash, &install_unwrapped));
-        assert!(install_grant_matches(&codex_bash, &install_bash));
-        assert!(!install_grant_matches(&codex_zsh, &install_bash));
+        assert!(install_grant_matches(&codex_bash, &install_bash_lc));
+        assert!(!install_grant_matches(&codex_bash, &install_bash_c));
+        assert!(!install_grant_matches(&codex_bash_c, &install_bash_lc));
+        assert!(!install_grant_matches(&codex_tmp_bash, &install_bash_c));
+        assert!(!install_grant_matches(&codex_tmp_bash, &install_unwrapped));
+        assert!(!install_grant_matches(&codex_bare_bash, &install_unwrapped));
+        assert!(!install_grant_matches(&codex_bare_bash, &install_bash_c));
+        assert!(!install_grant_matches(&codex_zsh, &install_bash_lc));
         assert!(!install_grant_matches(&codex_nested_c, &install_unwrapped));
         assert!(!install_grant_matches(&codex_twice, &format!("{}{inner}", crate::prompt::INSTALL_GRANT_PREFIX)));
         assert!(install_grant_matches(&codex_twice, &format!("{}{once}", crate::prompt::INSTALL_GRANT_PREFIX)));
+        assert!(!install_grant_matches(&codex_tmp_twice, &format!("{}{once}", crate::prompt::INSTALL_GRANT_PREFIX)));
         assert!(!install_grant_matches(&claude_bash, &install_unwrapped));
+
+        // Untrusted wrapper keeps full command in normalized.command so REQUESTs never hide /tmp/bash.
+        assert_eq!(codex_tmp_bash.command, r#"/tmp/bash -lc "cargo install rg""#);
+        assert_eq!(codex_bash.command, "cargo install rg");
+
+        // Windows wrappers: trusted System32 / Program Files paths with safe flags normalize,
+        // while changed paths, missing -NoProfile, bare names, or single quotes are rejected.
         assert!(install_grant_matches(
+            &normalize_codex_command(
+                Kind::Codex,
+                r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "cargo install rg""#,
+            ),
+            &install_sys_ps
+        ));
+        assert!(install_grant_matches(
+            &normalize_codex_command(
+                Kind::Codex,
+                r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "cargo install rg""#,
+            ),
+            &install_unwrapped
+        ));
+        assert!(!install_grant_matches(
+            &normalize_codex_command(
+                Kind::Codex,
+                r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -Command "cargo install rg""#,
+            ),
+            &install_sys_ps
+        ));
+        assert!(!install_grant_matches(
+            &normalize_codex_command(
+                Kind::Codex,
+                r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -Command "cargo install rg""#,
+            ),
+            &install_unwrapped
+        ));
+        assert!(!install_grant_matches(
+            &normalize_codex_command(Kind::Codex, r#""C:\temp\powershell.exe" -NoProfile -Command "cargo install rg""#),
+            &install_sys_ps
+        ));
+        assert!(!install_grant_matches(
+            &normalize_codex_command(Kind::Codex, r#""C:\temp\powershell.exe" -NoProfile -Command "cargo install rg""#),
+            &install_unwrapped
+        ));
+        assert!(!install_grant_matches(
             &normalize_codex_command(Kind::Codex, r#"powershell -Command "cargo install rg""#),
-            &install_ps
+            &install_bare_ps
+        ));
+        assert!(!install_grant_matches(
+            &normalize_codex_command(Kind::Codex, r#"powershell.exe -Command "cargo install rg""#),
+            &install_bare_ps
+        ));
+        assert!(install_grant_matches(
+            &normalize_codex_command(Kind::Codex, r#"powershell.exe -NoProfile -Command "cargo install rg""#),
+            &install_bare_ps
         ));
         assert!(!install_grant_matches(
             &normalize_codex_command(Kind::Codex, r#"pwsh -NoProfile -Command "cargo install rg""#),
-            &install_ps
+            &install_bare_ps
+        ));
+        assert!(install_grant_matches(
+            &normalize_codex_command(Kind::Codex, r#""C:\Windows\System32\cmd.exe" /c "cargo install rg""#),
+            &install_unwrapped
+        ));
+        assert!(!install_grant_matches(
+            &normalize_codex_command(Kind::Codex, r#""C:\temp\cmd.exe" /c "cargo install rg""#),
+            &install_unwrapped
         ));
         assert!(elevation_grant_matches(
             &normalize_codex_command(
                 Kind::Codex,
-                r#"powershell.exe -NoProfile -Command "Start-Process cmd -Verb RunAs""#,
+                r#""C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Start-Process cmd -Verb RunAs""#,
             ),
             "Start-Process cmd -Verb RunAs"
         ));
@@ -3821,6 +4053,20 @@ printf 'done' > "$out""#
             &normalize_codex_command(
                 Kind::Codex,
                 r#"powershell.exe -NoProfile -Command "Start-Process cmd -Verb RunAs""#,
+            ),
+            "Start-Process cmd -Verb RunAs"
+        ));
+        assert!(elevation_grant_matches(
+            &normalize_codex_command(
+                Kind::Codex,
+                r#"powershell.exe -NoProfile -Command "Start-Process cmd -Verb RunAs""#,
+            ),
+            r#"powershell.exe -NoProfile -Command "Start-Process cmd -Verb RunAs""#
+        ));
+        assert!(!elevation_grant_matches(
+            &normalize_codex_command(
+                Kind::Codex,
+                r#""C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Start-Process cmd -Verb RunAs""#,
             ),
             &format!("{}Start-Process cmd -Verb RunAs", crate::prompt::INSTALL_GRANT_PREFIX)
         ));
@@ -3890,14 +4136,23 @@ printf 'done' > "$out""#
             "done"
         );
 
+        // Untrusted wrapper paths must never be stripped in REQUESTs or match unwrapped grants.
+        let tmp_wrapped = r#"/tmp/bash -lc "cargo install ripgrep""#;
+        let tmp_denied = run_codex_command_with_grants(&ws, tmp_wrapped, Vec::new())
+            .await
+            .unwrap_err();
+        assert!(tmp_denied.contains(r#"INSTALL_COMMAND_JSON: "/tmp/bash -lc \"cargo install ripgrep\"""#), "{tmp_denied}");
+
         // Reject changed payloads, appended commands, extra wrapper layers, nested -c,
-        // extra flags, external redirections, and malformed quoting.
+        // extra flags, untrusted wrapper paths, external redirections, and malformed quoting.
         for bad in [
             r#"/bin/bash -lc "cargo install fd""#,
             r#"/bin/bash -lc "cargo install ripgrep && id""#,
             r#"/bin/bash -lc "/bin/bash -lc \"cargo install ripgrep\"""#,
             r#"/bin/bash -lc "bash -c 'cargo install ripgrep'""#,
             r#"/bin/bash -x -lc "cargo install ripgrep""#,
+            r#"/tmp/bash -lc "cargo install ripgrep""#,
+            r#"bash -c "cargo install ripgrep""#,
             r#"/bin/bash -lc "cargo install ripgrep" > /tmp/out"#,
             r#"/bin/bash -lc "cargo install ripgrep"#,
         ] {
@@ -3907,7 +4162,8 @@ printf 'done' > "$out""#
             assert!(err.contains("INSTALL_COMMAND_JSON"), "{bad}: {err}");
         }
 
-        // Shell change against a shell-bound grant is rejected; same shell succeeds.
+        // Shell, executable path, or flag change against a shell-bound grant is rejected; same
+        // wrapper succeeds.
         let bash_grant = format!("{}/bin/bash -lc 'cargo install ripgrep'", crate::prompt::INSTALL_GRANT_PREFIX);
         assert_eq!(
             run_codex_command_with_grants(&ws, wrapped, vec![bash_grant.clone()])
@@ -3915,14 +4171,17 @@ printf 'done' > "$out""#
                 .unwrap(),
             "done"
         );
-        let zsh_err = run_codex_command_with_grants(
-            &ws,
+        for mismatch in [
             r#"/bin/zsh -lc "cargo install ripgrep""#,
-            vec![bash_grant],
-        )
-        .await
-        .unwrap_err();
-        assert!(zsh_err.contains("INSTALL_COMMAND_JSON"), "{zsh_err}");
+            r#"/tmp/bash -lc "cargo install ripgrep""#,
+            r#"/bin/bash -c "cargo install ripgrep""#,
+            r#"bash -lc "cargo install ripgrep""#,
+        ] {
+            let err = run_codex_command_with_grants(&ws, mismatch, vec![bash_grant.clone()])
+                .await
+                .unwrap_err();
+            assert!(err.contains("INSTALL_COMMAND_JSON"), "{mismatch}: {err}");
+        }
 
         // Non-Codex provider without wrapper ownership retains exact matching.
         let claude_event = serde_json::json!({
@@ -3980,12 +4239,14 @@ printf 'done' > "$out""#
             "done"
         );
 
-        // Reject changed payloads, appended commands, extra wrapper layers, and nested -c.
+        // Reject changed payloads, appended commands, extra wrapper layers, untrusted paths, and nested -c.
         for bad in [
             r#"/bin/bash -lc "sudo apt-get install curl""#,
             r#"/bin/bash -lc "sudo apt-get install widget && id""#,
             r#"/bin/bash -lc "/bin/bash -lc \"sudo apt-get install widget\"""#,
             r#"/bin/bash -lc "sh -c 'sudo apt-get install widget'""#,
+            r#"/tmp/bash -lc "sudo apt-get install widget""#,
+            r#"bash -c "sudo apt-get install widget""#,
         ] {
             let err = run_codex_command_with_grants(&ws, bad, vec![grant.clone()])
                 .await
@@ -3993,7 +4254,8 @@ printf 'done' > "$out""#
             assert!(err.contains("ELEVATED_COMMAND_JSON"), "{bad}: {err}");
         }
 
-        // Shell change against a shell-bound elevation grant is rejected; same shell succeeds.
+        // Shell, executable path, or flag change against a shell-bound elevation grant is rejected;
+        // same wrapper succeeds.
         let bash_grant = "/bin/bash -lc 'sudo apt-get install widget'".to_string();
         assert_eq!(
             run_codex_command_with_grants(&ws, wrapped, vec![bash_grant.clone()])
@@ -4001,14 +4263,17 @@ printf 'done' > "$out""#
                 .unwrap(),
             "done"
         );
-        let zsh_err = run_codex_command_with_grants(
-            &ws,
+        for mismatch in [
             r#"/bin/zsh -lc "sudo apt-get install widget""#,
-            vec![bash_grant],
-        )
-        .await
-        .unwrap_err();
-        assert!(zsh_err.contains("ELEVATED_COMMAND_JSON"), "{zsh_err}");
+            r#"/tmp/bash -lc "sudo apt-get install widget""#,
+            r#"/bin/bash -c "sudo apt-get install widget""#,
+            r#"bash -lc "sudo apt-get install widget""#,
+        ] {
+            let err = run_codex_command_with_grants(&ws, mismatch, vec![bash_grant.clone()])
+                .await
+                .unwrap_err();
+            assert!(err.contains("ELEVATED_COMMAND_JSON"), "{mismatch}: {err}");
+        }
 
         // Safety stop still preserves the raw wrapper command in diagnostics.
         let destructive = r#"/bin/bash -lc "rm -rf /""#;
