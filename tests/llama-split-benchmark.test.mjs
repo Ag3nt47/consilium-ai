@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-function workspace(t, { mismatch = false } = {}) {
+function workspace(t, { mismatch = false, resultFault = null } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "consilium-split-benchmark-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const fixture = join(directory, "fixture.mjs");
@@ -19,11 +19,34 @@ const wrong = ${JSON.stringify(mismatch)} && split;
 const rows = [
   { n_prompt: Number(value("-p")), n_gen: 0, n_gpu_layers: split ? 13 : 12,
     n_threads: Number(value("-t")), model_filename: model, avg_ts: split ? 50 : 100,
-    stddev_ts: 1, repack: false },
+    stddev_ts: 1, devices: value("--device"), split_mode: value("--split-mode"),
+    tensor_split: split ? "1.00/12.00" : "0.00", load_mode: value("--load-mode"),
+    flash_attn: value("--flash-attn") === "on" ? 1 : 0, repack: false },
   { n_prompt: 0, n_gen: Number(value("-n")), n_gpu_layers: split ? 13 : 12,
     n_threads: Number(value("-t")), model_filename: model, avg_ts: split ? 5 : 6,
-    stddev_ts: 0.2, repack: false },
+    stddev_ts: 0.2, devices: value("--device"), split_mode: value("--split-mode"),
+    tensor_split: split ? "1.00/12.00" : "0.00", load_mode: value("--load-mode"),
+    flash_attn: value("--flash-attn") === "on" ? 1 : 0, repack: false },
 ];
+const fault = ${JSON.stringify(resultFault)};
+if (split && fault?.startsWith("missing:")) {
+  delete rows[0][fault.slice("missing:".length)];
+} else if (split && fault?.startsWith("mismatch:")) {
+  const field = fault.slice("mismatch:".length);
+  const mismatches = {
+    devices: "Vulkan0",
+    split_mode: "none",
+    tensor_split: "3.00/12.00",
+    load_mode: "mlock",
+    flash_attn: 1,
+    repack: true,
+  };
+  rows[0][field] = mismatches[field];
+} else if (split && fault === "extra-row") {
+  rows.push({ ...rows[0], n_prompt: 1 });
+} else if (split && fault === "non-boolean-repack") {
+  rows[0].repack = 0;
+}
 for (let layer = 0; layer <= 32; layer++) {
   const device = split
     ? (layer < 20 ? "CPU" : layer === 20 ? (wrong ? "CPU" : "RPC0") : "Vulkan0")
@@ -68,7 +91,8 @@ console.log(JSON.stringify(rows));
       },
       {
         id: "split",
-        args: ["-ngl", "13", "--device", "RPC0/Vulkan0", "--fixture-case", "split"],
+        args: ["-ngl", "13", "--device", "RPC0/Vulkan0", "--split-mode", "layer",
+          "--tensor-split", "1/12", "--fixture-case", "split"],
         expected: {
           nGpuLayers: 13,
           layers: [
@@ -128,6 +152,36 @@ test("live mode rejects a layer assignment that differs from the plan", (t) => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /assigned layer 20.*expected RPC0/);
   assert.equal(existsSync(join(output, "report.json")), false);
+});
+
+for (const field of ["devices", "split_mode", "tensor_split", "load_mode", "flash_attn", "repack"]) {
+  test(`live mode rejects a missing reported ${field} setting`, (t) => {
+    const { directory, config } = workspace(t, { resultFault: `missing:${field}` });
+    const result = invoke("--config", config, "--run", "--output", join(directory, "output"));
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, new RegExp(`unexpected or missing ${field} setting`));
+  });
+
+  test(`live mode rejects a mismatched reported ${field} setting`, (t) => {
+    const { directory, config } = workspace(t, { resultFault: `mismatch:${field}` });
+    const result = invoke("--config", config, "--run", "--output", join(directory, "output"));
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, new RegExp(`unexpected or missing ${field} setting`));
+  });
+}
+
+test("live mode rejects additional measurement rows", (t) => {
+  const { directory, config } = workspace(t, { resultFault: "extra-row" });
+  const result = invoke("--config", config, "--run", "--output", join(directory, "output"));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /must report exactly two measurement rows/);
+});
+
+test("live mode requires repack to be a JSON boolean", (t) => {
+  const { directory, config } = workspace(t, { resultFault: "non-boolean-repack" });
+  const result = invoke("--config", config, "--run", "--output", join(directory, "output"));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /non-boolean repack setting/);
 });
 
 test("configuration rejects overlapping layers and needs exactly one baseline", (t) => {

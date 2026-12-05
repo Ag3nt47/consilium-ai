@@ -57,9 +57,11 @@ The checked-in plan explicitly selects `mmap`, disables repacking, and rejects
 any `CPU_REPACK` buffer. For each case the runner records the exact argument
 array, stdout, stderr, process receipt, and validated evidence. It rejects a
 missing measurement, incorrect layer assignment, missing model buffer,
-unexpected repack buffer, model mismatch, thread mismatch, nonzero exit, or
-timeout. `report.json` and `report.md` contain deltas against the single marked
-baseline. Generated reports describe measured throughput only.
+unexpected repack buffer, extra measurement row, model mismatch, thread
+mismatch, reported device/split/tensor/load/flash/repack setting mismatch,
+nonzero exit, or timeout. `report.json` and `report.md` contain deltas against
+the single marked baseline. Generated reports describe measured throughput
+only.
 
 ## Retained evidence
 

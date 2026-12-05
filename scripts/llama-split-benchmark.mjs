@@ -35,6 +35,47 @@ function stringArray(value, label) {
   return value;
 }
 
+function argumentValue(args, names, label, { required = true } = {}) {
+  const matches = [];
+  for (let index = 0; index < args.length; index++) {
+    if (names.includes(args[index])) {
+      if (index + 1 >= args.length || names.includes(args[index + 1])) {
+        fail(`${label} needs one value.`);
+      }
+      matches.push(args[index + 1]);
+    }
+  }
+  if (matches.length > 1 || (required && matches.length !== 1)) {
+    fail(`${label} must be specified exactly once.`);
+  }
+  return matches[0];
+}
+
+function normalizedTensorSplit(value, label) {
+  if (value === undefined) return "0.00";
+  const parts = value.split(/[;/]/);
+  if (!parts.length || parts.some((part) => !part || !Number.isFinite(Number(part)) || Number(part) < 0)) {
+    fail(`${label} must contain nonnegative numeric device weights.`);
+  }
+  let last = parts.length - 1;
+  while (last > 0 && Number(parts[last]) === 0) last--;
+  return parts.slice(0, last + 1).map((part) => Number(part).toFixed(2)).join("/");
+}
+
+function expectedReportedSettings(item, config) {
+  return {
+    devices: argumentValue(item.args, ["-dev", "--device"], `cases.${item.id}.device`),
+    split_mode: argumentValue(item.args, ["-sm", "--split-mode"], `cases.${item.id}.splitMode`),
+    tensor_split: normalizedTensorSplit(
+      argumentValue(item.args, ["-ts", "--tensor-split"], `cases.${item.id}.tensorSplit`, { required: false }),
+      `cases.${item.id}.tensorSplit`,
+    ),
+    load_mode: config.settings.loadMode,
+    flash_attn: config.settings.flashAttention ? 1 : 0,
+    repack: config.settings.repack,
+  };
+}
+
 function loadConfig(path) {
   const stat = statSync(path);
   if (!stat.isFile() || stat.size > maxConfigBytes) fail("Choose a benchmark configuration up to 1 MiB.");
@@ -99,6 +140,10 @@ function loadConfig(path) {
       required.some((name) => forbidden.includes(name))) {
       fail(`cases.${item.id} has duplicate or contradictory buffer requirements.`);
     }
+    const reported = expectedReportedSettings(item, config);
+    if (!["none", "layer", "row", "tensor"].includes(reported.split_mode)) {
+      fail(`cases.${item.id}.splitMode is unsupported.`);
+    }
   }
   if (baselines !== 1) fail("Exactly one benchmark case must set baseline to true.");
   return config;
@@ -141,10 +186,12 @@ function parseEvidence(stdout, stderr, item, config) {
   } catch {
     fail(`${item.id} did not produce valid llama-bench JSON on stdout.`);
   }
+  if (rows.length !== 2) fail(`${item.id} must report exactly two measurement rows.`);
   const wanted = [
     { nPrompt: config.settings.promptTokens, nGen: 0, kind: "prompt" },
     { nPrompt: 0, nGen: config.settings.generationTokens, kind: "generation" },
   ];
+  const expectedSettings = expectedReportedSettings(item, config);
   const measurements = {};
   for (const target of wanted) {
     const matching = rows.filter((row) => row?.n_prompt === target.nPrompt && row?.n_gen === target.nGen);
@@ -155,8 +202,13 @@ function parseEvidence(stdout, stderr, item, config) {
       row.n_threads !== config.settings.threads || row.model_filename !== config.model) {
       fail(`${item.id} has an invalid ${target.kind} measurement or configuration.`);
     }
-    if (Object.hasOwn(row, "repack") && Boolean(row.repack) !== config.settings.repack) {
-      fail(`${item.id} reported an unexpected repack setting.`);
+    if (Object.hasOwn(row, "repack") && typeof row.repack !== "boolean") {
+      fail(`${item.id} reported a non-boolean repack setting.`);
+    }
+    for (const [field, expected] of Object.entries(expectedSettings)) {
+      if (!Object.hasOwn(row, field) || row[field] !== expected) {
+        fail(`${item.id} reported an unexpected or missing ${field} setting.`);
+      }
     }
     measurements[target.kind] = {
       tokensPerSecond: speed,
