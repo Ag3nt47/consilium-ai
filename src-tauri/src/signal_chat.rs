@@ -747,9 +747,9 @@ fn status_receipt(engine: &Arc<Engine>) -> String {
 fn receipt_text(board: &crate::tasks::Board, usage: &crate::usage::Snapshot, members: &[String]) -> String {
     let mut text = notice::RECEIVED.to_string();
     let total = board.tasks.len();
-    if total > 0 {
-        let done = board.tasks.iter().filter(|t| t.status == crate::tasks::Status::Done).count();
-        text.push_str(&format!("\nTasks: {done} of {total} done ({}%).", done * 100 / total));
+    let done = board.tasks.iter().filter(|t| t.status == crate::tasks::Status::Done).count();
+    if let Some(pct) = (done * 100).checked_div(total) {
+        text.push_str(&format!("\nTasks: {done} of {total} done ({pct}%)."));
     }
     let left: Vec<String> = members
         .iter()
