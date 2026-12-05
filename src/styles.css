@@ -1462,6 +1462,80 @@ pre {
   font: 600 20px var(--brand-font);
 }
 
+.modules-modal { width: min(760px, 92vw); }
+.modules-heading { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; }
+.modules-heading p { margin: 5px 0 0; max-width: 620px; }
+.module-count {
+  min-width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 700;
+}
+.module-empty {
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  padding: 18px;
+  background: var(--bg-2);
+}
+.module-empty p { margin-bottom: 8px; }
+.module-directory {
+  display: block;
+  overflow-wrap: anywhere;
+  padding: 8px 10px;
+  border-radius: 5px;
+  background: var(--bg);
+}
+.module-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 14px;
+  background: var(--bg-2);
+}
+.module-card > header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.module-card h3 { margin: 0; font: 600 16px var(--brand-font); }
+.module-card > p { margin: 10px 0 12px; line-height: 1.5; }
+.module-id { color: var(--muted); font: 11px/1.4 var(--mono); }
+.module-mark { color: var(--accent); font-size: 24px; line-height: 1; text-shadow: var(--glow); }
+.module-actions { display: flex; flex-direction: column; gap: 8px; }
+.module-action {
+  display: grid;
+  gap: 9px;
+  padding: 11px;
+  border: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--panel) 78%, transparent);
+}
+.module-action-copy { display: flex; flex-direction: column; gap: 2px; }
+.module-file-rule { color: var(--accent); font-size: 11px; }
+.module-files { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.module-files > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.module-run-row { justify-content: space-between; align-items: flex-end; }
+.module-run-row details { min-width: 0; flex: 1; }
+.module-run-row summary, .module-issues summary { color: var(--muted); font-size: 12px; cursor: pointer; }
+.module-run-row pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow-y: auto;
+  margin: 8px 0 0;
+  padding: 9px;
+  border-radius: 5px;
+  background: var(--bg);
+  font-size: 11px;
+}
+.module-issues { border-left: 2px solid var(--danger); padding-left: 10px; }
+.module-issues ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
+
+@media (max-width: 620px) {
+  .module-files, .module-run-row { align-items: stretch; flex-direction: column; }
+  .module-run-row .btn { width: 100%; }
+}
+
 .themes {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
@@ -1711,13 +1785,14 @@ pre {
 /* ---------- council: Add AI, access, project folder ---------- */
 .sidebar-actions {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
 
 .sidebar-actions .btn {
   min-width: 0;
   padding-inline: 8px;
+  font-size: 12px;
 }
 
 .agent-gemini .agent-name,

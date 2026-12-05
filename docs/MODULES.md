@@ -1,0 +1,77 @@
+# Consilium modules
+
+Modules are optional local workflows that appear behind the **Modules** button. They extend what a
+council can do without becoming part of the Consilium binary.
+
+The first module format is deliberately small and safe:
+
+- Consilium reads a local `module.json` manifest. It does not download module code.
+- An action supplies a workflow prompt and may request one or more input files.
+- Pressing **Run** sends that prompt and the selected files into the open conversation.
+- The active council, access level, command approvals, install approvals, and administrator rules
+  remain in force. A module has no direct process runner and no way around those controls.
+
+## Install a module
+
+Create one folder per module under Consilium's data directory:
+
+| Platform | Modules directory |
+| --- | --- |
+| Windows | `%APPDATA%\io.github.ag3nt47.consilium\modules` |
+| macOS | `~/Library/Application Support/io.github.ag3nt47.consilium/modules` |
+| Linux | `${XDG_DATA_HOME:-~/.local/share}/io.github.ag3nt47.consilium/modules` |
+
+The folder name must equal the manifest's lowercase `id`. For example:
+
+```text
+modules/
+└── release-readiness/
+    └── module.json
+```
+
+Restarting is not required. Open **Modules** again to refresh the installed catalog.
+
+## Manifest
+
+The supported schema is [module.schema.json](module.schema.json). A minimal module looks like this:
+
+```json
+{
+  "schema_version": 1,
+  "id": "release-readiness",
+  "name": "Release Readiness",
+  "version": "0.1.0",
+  "description": "Turn release evidence into a council-reviewed go/no-go checklist.",
+  "actions": [
+    {
+      "id": "review",
+      "name": "Review a release",
+      "description": "Attach notes or build evidence and ask the council for a decision.",
+      "prompt": "Review the attached release material. Produce a concise go/no-go checklist, cite every blocker, and assign each unresolved item.",
+      "files": {
+        "required": true,
+        "multiple": true,
+        "extensions": ["md", "txt", "json", "log"]
+      }
+    }
+  ]
+}
+```
+
+Rules enforced by the app:
+
+- Module and action ids are lowercase letters, digits, and interior hyphens, up to 64 bytes.
+- A manifest is at most 64 KiB and contains 1 to 16 actions.
+- Each prompt is at most 16 KiB.
+- File extensions are lowercase ASCII after normalization and omit the leading dot.
+- Unknown manifest fields are rejected so misspellings do not silently weaken an action.
+- A broken module is reported in the menu but does not hide other installed modules.
+
+The repository includes a copy-ready example at
+[`examples/modules/release-readiness/module.json`](../examples/modules/release-readiness/module.json).
+
+## What comes next
+
+Schema version 1 is a prompt-and-files engine. Future versions can add signed packages, richer
+forms, structured results, and module-specific views without granting manifests arbitrary command
+execution. Those additions should remain explicit capabilities, versioned in the schema.

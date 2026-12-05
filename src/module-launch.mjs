@@ -1,0 +1,33 @@
+/** The basename of a path selected on macOS, Linux or Windows. */
+export function moduleFileName(path) {
+  return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
+}
+
+function fileExtension(path) {
+  const name = moduleFileName(path);
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : "";
+}
+
+/** Return a displayable validation error, or null when selected files fit the manifest. */
+export function validateModuleFiles(paths, rule) {
+  if (!rule) return paths.length ? "This action does not accept files." : null;
+  if (rule.required && paths.length === 0) return "Choose the required file before running this action.";
+  if (!rule.multiple && paths.length > 1) return "This action accepts one file at a time.";
+  if (!rule.extensions.length) return null;
+  const rejected = paths.filter((path) => !rule.extensions.includes(fileExtension(path)));
+  return rejected.length
+    ? `Choose ${rule.extensions.map((extension) => `.${extension}`).join(", ")} files. Not accepted: ${rejected.map(moduleFileName).join(", ")}.`
+    : null;
+}
+
+/** Wrap a local workflow prompt in stable provenance before sending it to the council. */
+export function moduleLaunchPrompt(module, action) {
+  return [
+    `MODULE: ${module.name} (${module.id}@${module.version})`,
+    `ACTION: ${action.name} (${action.id})`,
+    "This workflow came from a locally installed Consilium module. Follow normal permissions and approval gates.",
+    "",
+    action.prompt.trim(),
+  ].join("\n");
+}

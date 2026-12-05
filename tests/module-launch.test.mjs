@@ -1,0 +1,27 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "../src/module-launch.mjs";
+
+test("module file rules cover required, single and extension-constrained inputs", () => {
+  const rule = { required: true, multiple: false, extensions: ["pdf", "zip"] };
+  assert.match(validateModuleFiles([], rule), /required file/);
+  assert.match(validateModuleFiles(["one.pdf", "two.zip"], rule), /one file/);
+  assert.equal(validateModuleFiles(["C:\\Plans\\Game Harness.PDF"], rule), null);
+  assert.match(validateModuleFiles(["/tmp/notes.txt"], rule), /notes\.txt/);
+  assert.equal(validateModuleFiles([], null), null);
+  assert.match(validateModuleFiles(["anything.txt"], null), /does not accept/);
+});
+
+test("module filenames work for Windows and Unix paths", () => {
+  assert.equal(moduleFileName("C:\\Plans\\Game Harness.pdf"), "Game Harness.pdf");
+  assert.equal(moduleFileName("/tmp/evidence.json"), "evidence.json");
+});
+
+test("launch prompts identify the installed workflow and retain its prompt", () => {
+  const module = { id: "game-harness", name: "Game Harness", version: "0.1.0" };
+  const action = { id: "plan", name: "Build a plan", prompt: "  Inspect the attached game.  " };
+  assert.equal(
+    moduleLaunchPrompt(module, action),
+    "MODULE: Game Harness (game-harness@0.1.0)\nACTION: Build a plan (plan)\nThis workflow came from a locally installed Consilium module. Follow normal permissions and approval gates.\n\nInspect the attached game.",
+  );
+});

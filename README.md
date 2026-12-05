@@ -15,6 +15,7 @@ Consilium is free and open source. Download free local AI models such as Qwen or
 2. **Sign in to the AIs you use.** Consilium works through each provider's own command-line tool, so sign in to Claude Code, Codex (ChatGPT) or the Gemini CLI with your existing account. For a local model, run Ollama or LM Studio and use **Add → Add an AI**.
 3. **Link a second computer (optional).** Open **Multi-Computer Sync** on both machines. One shows a pairing code, and the other joins with that computer's address and the code.
 4. **Ask for something.** Describe the job in the conversation. The council splits it into tasks on the shared board and stops for your approval before installs, deletes or admin commands.
+5. **Add optional workflows.** Open **Modules** to run locally installed additions through the same council and approval system.
 
 ## Screenshots and walkthrough
 
@@ -41,6 +42,7 @@ The default Netrunner theme, visionOS Glass, and Retro ’84 are available in Se
 - Connect supported provider CLIs or an OpenAI-compatible endpoint. Use **Add → Add an AI** for local servers such as Ollama or LM Studio, with a compatible runner installed separately.
 - Assign council members separate tasks. Use Git worktrees for isolated edits and review results before merging.
 - Pair computers on a local network and sync shared conversations and task state. Windows and macOS have been exercised over wired Ethernet.
+- Install optional prompt-and-file modules, then launch them from **Modules** without giving them a separate command-execution path.
 - Use the task board, token usage panel, and Settings to follow work. Development builds include per-document upgrade progress.
 
 ## Example projects
@@ -63,6 +65,18 @@ consilium list
 ## Data and permissions
 
 Consilium stores conversation history locally. Linked peers can receive shared conversation data, and a provider receives the context needed for a turn you send to it. Use only local endpoints for work that must stay offline. Agent access and automatic command execution depend on your settings. See [Privacy](PRIVACY.md) and [Security](SECURITY.md).
+
+## Modules
+
+The **Modules** button opens the installed optional additions on this computer. A schema-v1 module
+contains named workflow prompts and optional file-input rules. Running one sends its prompt and the
+files you chose into the open Consilium conversation; council access levels, command approvals,
+install approvals, and administrator boundaries still apply. Modules do not receive a hidden shell
+or an automatic network installer.
+
+See [the module authoring guide](docs/MODULES.md), the checked
+[JSON schema](docs/module.schema.json), and the
+[copy-ready example](examples/modules/release-readiness/module.json).
 
 ## Downloads
 
