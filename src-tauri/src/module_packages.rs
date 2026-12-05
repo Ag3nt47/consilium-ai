@@ -279,6 +279,30 @@ pub(crate) fn read_installed_metadata(
     Ok(Some(parsed))
 }
 
+pub(crate) fn verified_installed_metadata(
+    module_dir: &Path,
+    manifest_version: &str,
+) -> Result<Option<InstalledModulePackage>, String> {
+    let Some(metadata) = read_installed_metadata(module_dir)? else {
+        return Ok(None);
+    };
+    let manifest = read_regular_bytes(
+        &module_dir.join(MANIFEST),
+        MAX_MANIFEST_BYTES as u64,
+        MANIFEST,
+    )?;
+    let digest = sha256_hex(&manifest);
+    if metadata.algorithm != ALGORITHM
+        || metadata.manifest_sha256 != digest
+        || metadata.installed_version != manifest_version
+    {
+        return Err(format!(
+            "installed signed module is modified: {MANIFEST} does not match {PACKAGE_META_FILE}"
+        ));
+    }
+    Ok(Some(metadata))
+}
+
 fn list_publishers_in(store_path: &Path) -> Result<Vec<TrustedPublisher>, String> {
     match fs::symlink_metadata(store_path) {
         Ok(_) => {}
@@ -572,6 +596,7 @@ fn classify_existing(
     module_id: &str,
     publisher_id: &str,
     package_version: &str,
+    package_manifest_sha256: &str,
 ) -> Result<ExistingModuleClassification, String> {
     let meta = match fs::symlink_metadata(existing_dir) {
         Ok(meta) => meta,
@@ -700,6 +725,19 @@ fn classify_existing(
                 block_reason: Some(reason),
             })
         }
+        Some(Ordering::Equal)
+            if existing_manifest_sha256.as_deref() != Some(package_manifest_sha256) =>
+        {
+            Ok(ExistingModuleClassification {
+                existing_version: Some(recorded_version),
+                existing_publisher_id: Some(owner),
+                existing_manifest_sha256,
+                install_action: "blocked".to_string(),
+                block_reason: Some(format!(
+                    "Package version {package_version} has the same SemVer precedence as the installed version but different signed content. Publish a higher version or remove the installed module first."
+                )),
+            })
+        }
         Some(Ordering::Equal) => Ok(ExistingModuleClassification {
             existing_version: Some(recorded_version),
             existing_publisher_id: Some(owner),
@@ -813,6 +851,7 @@ fn inspect_and_prepare(
         &module.id,
         &pkg.publisher_id,
         &module.version,
+        &pkg.manifest_sha256,
     )?;
 
     let block_reason = trust_error.clone().or(existing_block);
@@ -964,6 +1003,7 @@ fn install_package_in_with_hook(
         &prepared.inspection.module_id,
         &prepared.inspection.publisher_id,
         &prepared.inspection.module_version,
+        &prepared.inspection.manifest_sha256,
     ) {
         Ok(classification) => classification,
         Err(error) => {
@@ -1493,8 +1533,9 @@ mod tests {
             &manifest_json("mod-target", "0.2.0"),
         );
 
-        // 1. Inspect update over signed v0.1.0 (content A), then swap target to signed v0.1.0 (content B)
-        //    from the same publisher and version -> existing_manifest_sha256 mismatch must reject.
+        // 1. Inspect update over signed v0.1.0 (content A), then simulate another verified
+        //    installer replacing the target with v0.1.0 (content B). The saved target digest must
+        //    reject the stale update preview.
         let update_preview = inspect_package_in(&modules_dir, &store_path, &pkg_v2).unwrap();
         assert_eq!(update_preview.install_action, "update");
         assert_eq!(
@@ -1510,13 +1551,15 @@ mod tests {
         let pkg_v1_b = root.join("v1-b.consilium-module.json");
         write_signed_package(&pkg_v1_b, &pair_a, "pub-a", "k1", &v1_b_manifest);
         let check_v1_b = inspect_package_in(&modules_dir, &store_path, &pkg_v1_b).unwrap();
-        assert_eq!(check_v1_b.install_action, "reinstall");
-        install_package_in(
-            &modules_dir,
-            &store_path,
-            &pkg_v1_b,
-            true,
-            &expectation_for(&check_v1_b),
+        assert_eq!(check_v1_b.install_action, "blocked");
+        assert!(!check_v1_b.can_install);
+        let target = modules_dir.join("mod-target");
+        fs::write(target.join(MANIFEST), &v1_b_manifest).unwrap();
+        let mut replaced_meta = read_installed_metadata(&target).unwrap().unwrap();
+        replaced_meta.manifest_sha256 = sha256_hex(v1_b_manifest.as_bytes());
+        fs::write(
+            target.join(PACKAGE_META_FILE),
+            serde_json::to_vec_pretty(&replaced_meta).unwrap(),
         )
         .unwrap();
 
@@ -1714,6 +1757,44 @@ mod tests {
             &expectation_for(&check_v2),
         )
         .unwrap();
+
+        let exact_reinstall = inspect_package_in(&modules_dir, &store_path, &pkg_v2).unwrap();
+        assert_eq!(exact_reinstall.install_action, "reinstall");
+        assert!(exact_reinstall.can_install);
+
+        let pkg_same_version = root.join("same-version-different-content.consilium-module.json");
+        let same_version_manifest = v2_manifest.replace(
+            "Review the attached release notes.",
+            "Different content cannot replay the same version.",
+        );
+        write_signed_package(
+            &pkg_same_version,
+            &pair_a,
+            "pub-a",
+            "k1",
+            &same_version_manifest,
+        );
+        let same_version =
+            inspect_package_in(&modules_dir, &store_path, &pkg_same_version).unwrap();
+        assert_eq!(same_version.install_action, "blocked");
+        assert!(!same_version.can_install);
+        assert!(same_version
+            .block_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("different signed content")));
+
+        let pkg_build_replay = root.join("build-metadata-replay.consilium-module.json");
+        write_signed_package(
+            &pkg_build_replay,
+            &pair_a,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-ver", "2.0.0+replay"),
+        );
+        let build_replay =
+            inspect_package_in(&modules_dir, &store_path, &pkg_build_replay).unwrap();
+        assert_eq!(build_replay.install_action, "blocked");
+        assert!(!build_replay.can_install);
 
         // Editing installed module.json from 2.0.0 down to 0.1.0 without matching .package.json
         // must block installing 1.0.0 rather than bypassing downgrade protection.

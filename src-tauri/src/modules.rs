@@ -290,13 +290,16 @@ pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
             continue;
         }
         match read_manifest(&entry.path().join(MANIFEST), folder) {
-            Ok(mut module) => match crate::module_packages::read_installed_metadata(&entry.path()) {
-                Ok(pkg) => {
-                    module.package = pkg;
-                    catalog.modules.push(module);
+            Ok(mut module) => {
+                match crate::module_packages::verified_installed_metadata(
+                    &entry.path(),
+                    &module.version,
+                ) {
+                    Ok(pkg) => module.package = pkg,
+                    Err(error) => catalog.issues.push(format!("{folder}: {error}")),
                 }
-                Err(error) => catalog.issues.push(format!("{folder}: {error}")),
-            },
+                catalog.modules.push(module);
+            }
             Err(error) => catalog.issues.push(format!("{folder}: {error}")),
         }
     }
@@ -311,6 +314,7 @@ pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn temp_directory() -> PathBuf {
         std::env::temp_dir().join(format!("consilium-modules-{}", uuid::Uuid::new_v4()))
@@ -358,6 +362,52 @@ mod tests {
         let action = &result.modules[0].actions[0];
         assert_eq!(action.id, "review");
         assert_eq!(action.files.as_ref().unwrap().extensions, ["md", "txt"]);
+    }
+
+    #[test]
+    fn signed_badge_requires_manifest_integrity() {
+        let directory = temp_directory();
+        let module = directory.join("signed-module");
+        fs::create_dir_all(&module).unwrap();
+        let original = manifest("signed-module");
+        fs::write(module.join(MANIFEST), &original).unwrap();
+        let metadata = crate::module_packages::InstalledModulePackage {
+            publisher_id: "publisher-a".into(),
+            key_id: "key-a".into(),
+            algorithm: "ed25519-sha256".into(),
+            manifest_sha256: Sha256::digest(original.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            installed_version: "0.1.0".into(),
+            installed_at_ms: 1,
+        };
+        fs::write(
+            module.join(crate::module_packages::PACKAGE_META_FILE),
+            serde_json::to_vec_pretty(&metadata).unwrap(),
+        )
+        .unwrap();
+
+        let verified = catalog_in(&directory).unwrap();
+        assert!(verified.issues.is_empty());
+        assert!(verified.modules[0].package.is_some());
+
+        let modified = original.replace(
+            "Review the attached release notes and produce a go/no-go checklist.",
+            "A locally modified prompt must not retain the signed badge.",
+        );
+        fs::write(module.join(MANIFEST), modified).unwrap();
+        let catalog = catalog_in(&directory).unwrap();
+
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(catalog.modules.len(), 1);
+        assert!(catalog.modules[0].package.is_none());
+        assert_eq!(catalog.issues.len(), 1);
+        assert!(
+            catalog.issues[0].contains("modified"),
+            "{:?}",
+            catalog.issues
+        );
     }
 
     #[test]
