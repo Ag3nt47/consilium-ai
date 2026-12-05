@@ -4473,3 +4473,24 @@ button.attachment {
   backdrop-filter: blur(14px) saturate(1.2);
   -webkit-backdrop-filter: blur(14px) saturate(1.2);
 }
+
+/* Hover-to-expand toolbars (#4). Collapsed items stay in the tab order and focusing one expands
+   the strip; touch screens never collapse. Decision buttons (approve, deny, confirm, run) never collapse. */
+.topbar-tools { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+.collapsible-toolbar .toolbar-handle {
+  display: inline-grid; place-items: center; width: 24px; height: 24px;
+  color: var(--muted); font-size: 14px; cursor: default; user-select: none;
+}
+.collapsible-toolbar > .btn { transition: width 0.15s ease, max-width 0.15s ease, opacity 0.15s ease; }
+.collapsible-ask > .chip { white-space: nowrap; transition: max-width 0.15s ease, opacity 0.15s ease; }
+@media (hover: hover) {
+  .collapsible-toolbar:not(:hover):not(:focus-within):not(:has(> .btn.on)) > .btn {
+    width: 0; min-width: 0; max-width: 0; padding: 0; border-width: 0; opacity: 0; overflow: hidden; flex: 0 0 0;
+  }
+  .collapsible-toolbar:is(:hover, :focus-within, :has(> .btn.on)) > .toolbar-handle { display: none; }
+  .collapsible-ask:has(> .chip.on):not(:hover):not(:focus-within) > .chip:not(.on) {
+    max-width: 0; padding-inline: 0; border-width: 0; margin-right: -6px; opacity: 0; overflow: hidden;
+  }
+}
+@media (hover: none) { .collapsible-toolbar > .toolbar-handle { display: none; } }
+@media (prefers-reduced-motion: reduce) { .collapsible-toolbar > .btn, .collapsible-ask > .chip { transition: none; } }
