@@ -308,6 +308,19 @@ mod tests {
     }
 
     #[test]
+    fn live_status_is_internally_consistent() {
+        let result = status("optimus").unwrap();
+        assert_eq!(result.adapter, "optimus");
+        assert_eq!(result.installed, result.executable.is_some());
+        assert_eq!(result.running, result.state == "running");
+        assert_eq!(result.installed, result.state != "not_installed");
+        if let Some(executable) = result.executable.as_deref() {
+            assert!(ordinary_optimus_file(Path::new(executable)));
+        }
+        println!("Optimus connector live status: {result:?}");
+    }
+
+    #[test]
     fn detects_managed_installation_version_and_exact_running_process() {
         let directory = temp_directory();
         let executable = packaged(&directory, "0.12.58");

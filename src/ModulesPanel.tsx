@@ -120,7 +120,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
                 )}
                 <span className="muted small">{module.connector.note}</span>
                 <span className="module-update-scope">
-                  Update scope: {module.connector.supported_updates.join(" · ")}
+                  Supported update scope: {module.connector.supported_updates.join(" · ")}
                 </span>
               </div>
             )}
