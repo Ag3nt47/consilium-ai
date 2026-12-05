@@ -74,6 +74,19 @@ test("runner, operating-system, architecture and memory checks reject incompatib
   assert.deepEqual(compatibleModelHosts(model, candidates).map(({ id }) => id), ["compatible"]);
 });
 
+test("a host without a model runner is rejected even when the model accepts any runner", () => {
+  const model = { id: "portable", weightsGiB: 2, runtimeMemoryGiB: 1 };
+  const candidates = [
+    { id: "runnerless-best-fit", availableMemoryGiB: 3, runners: [], connected: true },
+    { id: "runnerless-unknown", availableMemoryGiB: 3.5, connected: true },
+    { id: "runnable", availableMemoryGiB: 4, runners: ["llama-server"], connected: true },
+  ];
+
+  const placement = planWholeModelPlacement(model, candidates, { preferLocal: false });
+  assert.equal(placement.hostId, "runnable");
+  assert.deepEqual(placement.candidates, ["runnable"]);
+});
+
 test("unplaceable models explain why and catalog planning returns one result per model", () => {
   const placements = planWholeModelPlacements([
     qwen,

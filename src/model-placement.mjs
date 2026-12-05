@@ -26,6 +26,7 @@ function incompatibility(model, host) {
   if (finitePositive(host.availableMemoryGiB) < required.memoryGiB) return "not enough memory";
 
   const hostRunners = normalizedSet(host.runners);
+  if (!hostRunners.size) return "no model runner";
   if (required.runners.size && ![...required.runners].some((runner) => hostRunners.has(runner))) {
     return "no compatible model runner";
   }
@@ -57,7 +58,7 @@ export function compatibleModelHosts(model, hosts, options = {}) {
         const local = Number(Boolean(b.local)) - Number(Boolean(a.local));
         if (local) return local;
       }
-      // Best fit leaves the host with more headroom available for a larger model.
+      // Tightest fit leaves the roomier host available for a larger model.
       const headroom = (finitePositive(a.availableMemoryGiB) - requiredMemoryGiB)
         - (finitePositive(b.availableMemoryGiB) - requiredMemoryGiB);
       if (headroom) return headroom;
