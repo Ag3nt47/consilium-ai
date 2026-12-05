@@ -151,6 +151,113 @@ test("live mode records validated evidence and baseline deltas", (t) => {
   }
 });
 
+test("case mode runs one selected case at a time and aggregation reparses both", (t) => {
+  const { directory, config } = workspace(t);
+  const output = join(directory, "output");
+  const direct = invoke("--config", config, "--run", "--case", "direct", "--output", output);
+  assert.equal(direct.status, 0, direct.stderr);
+  assert.equal(existsSync(join(output, "direct", "validated.json")), true);
+  assert.equal(existsSync(join(output, "split")), false);
+  assert.equal(existsSync(join(output, "report.json")), false);
+
+  const split = invoke("--config", config, "--run", "--case", "split", "--output", output);
+  assert.equal(split.status, 0, split.stderr);
+  assert.equal(existsSync(join(output, "split", "validated.json")), true);
+  assert.equal(existsSync(join(output, "report.json")), false);
+
+  const aggregated = invoke("--config", config, "--aggregate", "--output", output);
+  assert.equal(aggregated.status, 0, aggregated.stderr);
+  const report = JSON.parse(readFileSync(join(output, "report.json"), "utf8"));
+  assert.deepEqual(report.cases.map((item) => item.id), ["direct", "split"]);
+  assert.deepEqual(report.cases[1].changeFromBaselinePercent, { prompt: -50, generation: -16.7 });
+});
+
+test("case mode rejects unknown cases and never replaces existing evidence", (t) => {
+  const { directory, config } = workspace(t);
+  const output = join(directory, "output");
+  const unknown = invoke("--config", config, "--run", "--case", "missing", "--output", output);
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Unknown benchmark case: missing/);
+  assert.equal(existsSync(output), false);
+
+  const first = invoke("--config", config, "--run", "--case", "direct", "--output", output);
+  assert.equal(first.status, 0, first.stderr);
+  const command = readFileSync(join(output, "direct", "command.json"), "utf8");
+  const repeated = invoke("--config", config, "--run", "--case", "direct", "--output", output);
+  assert.equal(repeated.status, 1);
+  assert.match(repeated.stderr, /Evidence already exists for direct/);
+  assert.equal(readFileSync(join(output, "direct", "command.json"), "utf8"), command);
+});
+
+test("aggregation rejects missing and unsuccessful evidence before writing a report", (t) => {
+  const { directory, config } = workspace(t);
+  const output = join(directory, "output");
+  const absent = invoke("--config", config, "--aggregate", "--output", output);
+  assert.equal(absent.status, 1);
+  assert.match(absent.stderr, /Benchmark evidence directory is missing/);
+  assert.equal(existsSync(output), false);
+
+  const direct = invoke("--config", config, "--run", "--case", "direct", "--output", output);
+  assert.equal(direct.status, 0, direct.stderr);
+  const missing = invoke("--config", config, "--aggregate", "--output", output);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /Evidence directory is missing for split/);
+  assert.equal(existsSync(join(output, "report.json")), false);
+
+  const split = invoke("--config", config, "--run", "--case", "split", "--output", output);
+  assert.equal(split.status, 0, split.stderr);
+  const receiptPath = join(output, "split", "receipt.json");
+  const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
+  receipt.exitCode = 1;
+  writeFileSync(receiptPath, JSON.stringify(receipt));
+  const unsuccessful = invoke("--config", config, "--aggregate", "--output", output);
+  assert.equal(unsuccessful.status, 1);
+  assert.match(unsuccessful.stderr, /does not have a successful matching receipt/);
+  assert.equal(existsSync(join(output, "report.json")), false);
+});
+
+test("aggregation rejects saved command, raw output, and configuration mismatches", (t) => {
+  const scenarios = [
+    {
+      expected: /saved command does not match the current configuration/,
+      mutate({ output }) {
+        const path = join(output, "split", "command.json");
+        const command = JSON.parse(readFileSync(path, "utf8"));
+        command.arguments[command.arguments.indexOf("-t") + 1] = "8";
+        writeFileSync(path, JSON.stringify(command));
+      },
+    },
+    {
+      expected: /did not produce valid llama-bench JSON/,
+      mutate({ output }) {
+        writeFileSync(join(output, "split", "stdout.json"), "not json");
+      },
+    },
+    {
+      expected: /Saved benchmark plan does not match the current configuration/,
+      mutate({ config }) {
+        const value = JSON.parse(readFileSync(config, "utf8"));
+        value.settings.threads = 8;
+        writeFileSync(config, JSON.stringify(value));
+      },
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const fixture = workspace(t);
+    const output = join(fixture.directory, `output-${Math.random()}`);
+    const full = invoke("--config", fixture.config, "--run", "--case", "direct", "--output", output);
+    assert.equal(full.status, 0, full.stderr);
+    const split = invoke("--config", fixture.config, "--run", "--case", "split", "--output", output);
+    assert.equal(split.status, 0, split.stderr);
+    scenario.mutate({ ...fixture, output });
+    const aggregated = invoke("--config", fixture.config, "--aggregate", "--output", output);
+    assert.equal(aggregated.status, 1);
+    assert.match(aggregated.stderr, scenario.expected);
+    assert.equal(existsSync(join(output, "report.json")), false);
+  }
+});
+
 test("live mode rejects a layer assignment that differs from the plan", (t) => {
   const { directory, config } = workspace(t, { mismatch: true });
   const output = join(directory, "output");
