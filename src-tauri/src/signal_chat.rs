@@ -206,7 +206,9 @@ pub(crate) fn verified_incoming(value: &Value, cfg: &BridgeConfig) -> Option<Inc
 }
 
 fn generated_notice(text: &str) -> bool {
-    matches!(text, notice::RECEIVED | notice::DECISION | notice::NO_AI | notice::NOT_POSTED
+    // The receipt may carry task progress and usage lines after its first line.
+    text.starts_with(notice::RECEIVED)
+        || matches!(text, notice::DECISION | notice::NO_AI | notice::NOT_POSTED
         | notice::NO_CONVERSATION | notice::BACK_ONLINE
         | "Consilium: Message received. Please wait for the AI response.")
         || text.starts_with("Consilium: Message received. Assigned to ")
@@ -650,7 +652,8 @@ fn session(engine: &Arc<Engine>, cfg_path: &Path, seen: &mut RecentInbound) -> R
         if !crate::link_answers_signal() {
             continue;
         }
-        acknowledge_and_queue(msg, &post, |group, text| {
+        let receipt = status_receipt(engine);
+        acknowledge_and_queue(msg, &receipt, &post, |group, text| {
             if let Err(e) = send_group_receipt(&cfg, group, text) {
                 eprintln!("signal chat: couldn't acknowledge the phone message to its group: {e}");
             }
@@ -659,9 +662,9 @@ fn session(engine: &Arc<Engine>, cfg_path: &Path, seen: &mut RecentInbound) -> R
 }
 
 /// Receipt delivery never waits for attachment downloads, disk writes, or a running AI turn.
-fn acknowledge_and_queue(msg: Incoming, post: &mpsc::SyncSender<Incoming>, send: impl Fn(&str, &str)) {
+fn acknowledge_and_queue(msg: Incoming, receipt: &str, post: &mpsc::SyncSender<Incoming>, send: impl Fn(&str, &str)) {
     let group = msg.group.clone();
-    send(&group, notice::RECEIVED);
+    send(&group, receipt);
     if post.try_send(msg).is_err() {
         send(&group, notice::NOT_POSTED);
     }
@@ -725,10 +728,48 @@ fn receive_from_watchdog_inbox(_data: Option<&Path>, _cfg: &BridgeConfig, direct
     direct
 }
 
+/// The conversation phone messages are posted to: the first local one, else the first of any.
+fn signal_conversation<T>(convs: &[T], id: impl Fn(&T) -> &str) -> Option<&T> {
+    convs.iter().find(|c| !crate::peer_sync::is_mirror(id(c))).or_else(|| convs.first())
+}
+
+/// The immediate receipt: task progress and each AI's usage left, read from small local files so
+/// it never waits on an AI, the network or a usage refresh.
+fn status_receipt(engine: &Arc<Engine>) -> String {
+    let convs = engine.store.list();
+    let board = signal_conversation(&convs, |c| c.id.as_str())
+        .map(|c| crate::tasks::load(engine.store.dir(), &c.id))
+        .unwrap_or_default();
+    let usage = crate::usage::load(&engine.data);
+    receipt_text(&board, &usage, &engine.config.get().members)
+}
+
+fn receipt_text(board: &crate::tasks::Board, usage: &crate::usage::Snapshot, members: &[String]) -> String {
+    let mut text = notice::RECEIVED.to_string();
+    let total = board.tasks.len();
+    if total > 0 {
+        let done = board.tasks.iter().filter(|t| t.status == crate::tasks::Status::Done).count();
+        text.push_str(&format!("\nTasks: {done} of {total} done ({}%).", done * 100 / total));
+    }
+    let left: Vec<String> = members
+        .iter()
+        .filter_map(|id| {
+            // The lowest remaining limit: the one that stops this AI first.
+            let pct = usage.agents.get(id)?.remaining_percent;
+            let name = crate::agents::by_id(id).map_or(id.as_str(), |a| a.name);
+            Some(format!("{name} {pct}%"))
+        })
+        .collect();
+    if !left.is_empty() {
+        text.push_str(&format!("\nUsage left: {}.", left.join(", ")));
+    }
+    text
+}
+
 /// Posts a phone message and reports only outcomes that add to the listener's initial receipt.
 fn deliver(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox, msg: Incoming) -> Option<String> {
     let convs = engine.store.list();
-    let Some(conv) = convs.iter().find(|c| !crate::peer_sync::is_mirror(&c.id)).or_else(|| convs.first()) else {
+    let Some(conv) = signal_conversation(&convs, |c| c.id.as_str()) else {
         return Some(notice::NO_CONVERSATION.to_string());
     };
     let members = engine.config.get().members;
@@ -1061,7 +1102,7 @@ mod tests {
         let first = parse_incoming(&event, ACC, &groups()).unwrap();
         let (post, incoming) = mpsc::sync_channel(1);
         let notices = std::cell::RefCell::new(Vec::new());
-        acknowledge_and_queue(first.clone(), &post, |group, text| {
+        acknowledge_and_queue(first.clone(), notice::RECEIVED, &post, |group, text| {
             assert_eq!(incoming.try_recv(), Err(mpsc::TryRecvError::Empty));
             notices.borrow_mut().push((group.to_owned(), text.to_owned()));
         });
@@ -1071,7 +1112,7 @@ mod tests {
         // an immediate receipt and a truthful failure notice rather than blocking on the queue.
         let mut second = first.clone();
         second.timestamp += 1;
-        acknowledge_and_queue(second, &post, |group, text| {
+        acknowledge_and_queue(second, notice::RECEIVED, &post, |group, text| {
             notices.borrow_mut().push((group.to_owned(), text.to_owned()));
         });
         assert_eq!(incoming.try_recv().unwrap(), first);
@@ -1081,6 +1122,23 @@ mod tests {
             ("CLAUDE=".to_string(), notice::RECEIVED.to_string()),
             ("CLAUDE=".to_string(), notice::NOT_POSTED.to_string()),
         ]);
+    }
+
+    #[test]
+    fn receipt_shows_task_progress_and_each_members_usage_left() {
+        let mut board = crate::tasks::Board::default();
+        for (id, status) in [(1, "done"), (2, "done"), (3, "doing")] {
+            board.tasks.push(serde_json::from_value(json!({"id": id, "title": "t", "status": status, "by": "claude", "updated": 0})).unwrap());
+        }
+        let mut usage = crate::usage::Snapshot::default();
+        for (id, pct) in [("claude", 34), ("gemini", 1), ("gpt", 56)] {
+            usage.agents.insert(id.into(), crate::agents::UsageStatus { remaining_percent: pct, windows: vec![], model: None, overall: None });
+        }
+        let members = vec!["claude".to_string(), "gemini".to_string(), "grok".to_string()];
+        let text = receipt_text(&board, &usage, &members);
+        assert_eq!(text, format!("{}\nTasks: 2 of 3 done (66%).\nUsage left: Claude 34%, Gemini 1%.", notice::RECEIVED));
+        assert!(generated_notice(&text), "the longer receipt must not echo back into the chat");
+        assert_eq!(receipt_text(&crate::tasks::Board::default(), &Default::default(), &members), notice::RECEIVED);
     }
 
     #[test]
