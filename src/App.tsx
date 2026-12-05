@@ -1966,7 +1966,7 @@ export default function App() {
     };
   }, [refreshAgents, refreshList, restoreTurn]);
 
-  // Checks GitHub at launch and every 30 minutes; a newer release is downloaded and staged, and
+  // Checks GitHub at launch and every 30 minutes (5 while a pushed version awaits its release); a newer release is downloaded and staged, and
   // with automatic install on (Settings → Updates) Consilium installs it and restarts by itself.
   useEffect(() => {
     if (!prefs.autoUpdate) return;
