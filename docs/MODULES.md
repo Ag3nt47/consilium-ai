@@ -67,7 +67,18 @@ Rules enforced by the app:
 - Unknown manifest fields are rejected so misspellings do not silently weaken an action.
 - A broken module is reported in the menu but does not hide other installed modules.
 
-The repository includes two copy-ready examples:
+### Built-in connector adapters
+
+A manifest may select a built-in read-only connector with a `connector` object. The only supported
+adapter in schema v1 is `optimus`. Consilium, not the manifest, owns its bounded installation and process
+detection. A manifest cannot supply an executable, arguments, environment, shell command, or update URL.
+
+Connector status appears above that module's actions. Actions are still ordinary prompts sent to the
+council: opening, safe stopping, or continuing saved-approved updates uses the same permissions and exact
+approval gates as any other message. Detection is evidence, not authority to install software or broaden
+the application's saved scope.
+
+The repository includes three copy-ready examples:
 
 - [`examples/modules/release-readiness/module.json`](../examples/modules/release-readiness/module.json)
   reviews release evidence.
@@ -75,9 +86,12 @@ The repository includes two copy-ready examples:
   Harness plans, practice evidence, candidate lessons, and Windows preflight evidence. It intentionally has
   no launch or input-control action while Athena's standalone runtime is not available. Its boundaries are
   mapped to the source plan in the [Athena requirements audit](athena-module-requirements.md).
+- [`examples/modules/optimus/module.json`](../examples/modules/optimus/module.json) detects an existing
+  Optimus installation and provides council workflows for status, open, safe stop, and only the app/driver
+  updates already approved inside Optimus. It does not install Optimus or run cleanup/debloat.
 
 ## What comes next
 
-Schema version 1 is a prompt-and-files engine. Future versions can add signed packages, richer
+Schema version 1 is a prompt-and-files engine with bounded read-only status adapters. Future versions can add signed packages, richer
 forms, structured results, and module-specific views without granting manifests arbitrary command
 execution. Those additions should remain explicit capabilities, versioned in the schema.

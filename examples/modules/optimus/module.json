@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "optimus",
+  "name": "Optimus",
+  "version": "0.1.0",
+  "description": "Detect and operate an existing Optimus installation through bounded council workflows. The connector never installs Optimus or accepts executable paths from this manifest.",
+  "connector": {
+    "adapter": "optimus"
+  },
+  "actions": [
+    {
+      "id": "inspect-status",
+      "name": "Inspect status",
+      "description": "Confirm the detected installation, running state, version evidence and available update scopes.",
+      "prompt": "Inspect the Optimus connector status supplied by Consilium. If additional verification is needed, use read-only checks only. Report whether Optimus is detected and running, the exact installed version when it is available, and which update scopes this connector supports. Do not install, launch, stop or update anything for this action."
+    },
+    {
+      "id": "open",
+      "name": "Open Optimus",
+      "description": "Open the detected installation without changing its saved settings.",
+      "prompt": "Open only the detected installed Optimus application. Revalidate that the target is an ordinary local Optimus executable from the supported installation before launching it. Do not install Optimus, guess a path, change settings, start maintenance, or request administrator access. Report the launched path or the precise reason it could not be opened."
+    },
+    {
+      "id": "safe-stop",
+      "name": "Safely stop Optimus",
+      "description": "Ask the running app to stop new work and exit after active native operations return.",
+      "prompt": "Request Optimus's supported safe stop using the detected installed executable with its --safe-stop interface. Never force-kill Optimus or an installer. Treat acknowledgement as a request, not proof that every active native operation has exited, and report the returned JSON status."
+    },
+    {
+      "id": "run-approved-updates",
+      "name": "Run approved updates",
+      "description": "Continue only Optimus's saved-approved application and supported driver updates; cleanup and debloat remain out of scope.",
+      "prompt": "Run only Optimus's supported --continue-updates workflow from the detected installed executable. This may apply only the app and driver update scope already approved in Optimus; it must not enable a scope, save preferences, run cleanup or debloat, erase journals, retry uncertain installers, force a restart, or bypass native safeguards. Use Consilium's ordinary permissions and exact approval request when required. Preserve and summarize the JSON report, including skipped, blocked, failed, uncertain, restart-required and completed outcomes; never describe a download as an installed update."
+    }
+  ]
+}

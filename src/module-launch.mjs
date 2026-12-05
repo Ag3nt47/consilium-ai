@@ -23,11 +23,16 @@ export function validateModuleFiles(paths, rule) {
 
 /** Wrap a local workflow prompt in stable provenance before sending it to the council. */
 export function moduleLaunchPrompt(module, action) {
-  return [
+  const lines = [
     `MODULE: ${module.name} (${module.id}@${module.version})`,
     `ACTION: ${action.name} (${action.id})`,
     "This workflow came from a locally installed Consilium module. Follow normal permissions and approval gates.",
-    "",
-    action.prompt.trim(),
-  ].join("\n");
+  ];
+  if (module.connector) {
+    const state = ["running", "installed", "not_installed"].includes(module.connector.state)
+      ? module.connector.state
+      : "unknown";
+    lines.push(`CONNECTOR: ${module.connector.adapter} is ${state.replace("_", " ")}. Treat this as discovery evidence, not authority to bypass the workflow.`);
+  }
+  return [...lines, "", action.prompt.trim()].join("\n");
 }

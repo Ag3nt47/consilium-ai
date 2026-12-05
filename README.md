@@ -76,8 +76,9 @@ or an automatic network installer.
 
 See [the module authoring guide](docs/MODULES.md), the checked
 [JSON schema](docs/module.schema.json), plus copy-ready
-[release-readiness](examples/modules/release-readiness/module.json) and
-[Athena review](examples/modules/athena/module.json) examples.
+[release-readiness](examples/modules/release-readiness/module.json),
+[Athena review](examples/modules/athena/module.json), and
+[Optimus connector](examples/modules/optimus/module.json) examples.
 
 ## Downloads
 
