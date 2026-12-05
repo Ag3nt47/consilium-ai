@@ -1,23 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkInterval, nextCheckDelay, recordExpected, updateExpected, EXPECTED_INTERVAL_MS, EXPECTED_WINDOW_MS, NORMAL_INTERVAL_MS } from "../src/update-schedule.mjs";
+import { checkInterval, nextCheckDelay, recordExpected, updateExpected, EXPECTED_INTERVAL_MS, NORMAL_INTERVAL_MS } from "../src/update-schedule.mjs";
 
-const now = 10 * EXPECTED_WINDOW_MS;
+const now = 1_800_000_000_000;
 
 test("checks every 30 minutes when no update is expected", () => {
-  assert.equal(checkInterval({ lastCheck: now }, now), NORMAL_INTERVAL_MS);
+  assert.equal(checkInterval({ lastCheck: now }), NORMAL_INTERVAL_MS);
   assert.equal(nextCheckDelay({ lastCheck: now - 60_000 }, now), NORMAL_INTERVAL_MS - 60_000);
 });
 
 test("checks every 5 minutes while a pushed version awaits its release", () => {
-  const cache = { lastCheck: now - 60_000, expected: "0.3.68", expectedSince: now - 60_000 };
-  assert.ok(updateExpected(cache, now));
+  const cache = { lastCheck: now - 60_000, expected: "0.3.68" };
+  assert.ok(updateExpected(cache));
   assert.equal(nextCheckDelay(cache, now), EXPECTED_INTERVAL_MS - 60_000);
 });
 
-test("fast checks stop once the expected window has passed", () => {
-  const cache = { lastCheck: now, expected: "0.3.68", expectedSince: now - EXPECTED_WINDOW_MS };
-  assert.equal(checkInterval(cache, now), NORMAL_INTERVAL_MS);
+test("an expectation older than four hours still checks every 5 minutes", () => {
+  const cache = { lastCheck: now, expected: "0.3.68", expectedSince: now - 5 * 60 * 60 * 1000 };
+  assert.equal(checkInterval(cache), EXPECTED_INTERVAL_MS);
 });
 
 test("an overdue, missing or future check waits a full interval instead of retrying at once", () => {
@@ -27,10 +27,8 @@ test("an overdue, missing or future check waits a full interval instead of retry
   assert.equal(nextCheckDelay({ lastCheck: now - NORMAL_INTERVAL_MS + 10 }, now), 1000);
 });
 
-test("the expected window keeps its start for the same version and resets for a new one", () => {
-  const first = recordExpected({}, "0.3.68", now);
-  assert.deepEqual(first, { expected: "0.3.68", expectedSince: now });
-  assert.equal(recordExpected(first, "0.3.68", now + 1000).expectedSince, now);
-  assert.equal(recordExpected(first, "0.3.69", now + 1000).expectedSince, now + 1000);
-  assert.deepEqual(recordExpected(first, undefined, now), { expected: undefined, expectedSince: undefined });
+test("the expectation clears when its release appears and drops old start times", () => {
+  assert.deepEqual(recordExpected("0.3.68"), { expected: "0.3.68", expectedSince: undefined });
+  assert.deepEqual(recordExpected(undefined), { expected: undefined, expectedSince: undefined });
+  assert.equal(checkInterval({ lastCheck: now, ...recordExpected(undefined) }), NORMAL_INTERVAL_MS);
 });

@@ -31,7 +31,7 @@ interface Cache {
   asset?: ReleaseAsset;
   /** A version on main newer than the latest release and this build: its release is expected. */
   expected?: string;
-  /** When `expected` was first seen, so fast checks end if its release never arrives. */
+  /** Written by earlier builds; always cleared now. */
   expectedSince?: number;
 }
 
@@ -198,7 +198,7 @@ async function askGitHub(force: boolean, current: string, cache: Cache, hooks: U
   const c = readCache();
   stageRelease(current, c.latest, c.asset, hooks);
   if (c.latest && compareVersions(c.latest.latest, current) > 0) {
-    if (c.expected) writeCache({ ...c, ...recordExpected(c, undefined) });
+    if (c.expected) writeCache({ ...c, ...recordExpected(undefined) });
     return { current, ...c.latest };
   }
   // Releases lag behind the source while the release build runs. A newer version on main means an
@@ -207,7 +207,7 @@ async function askGitHub(force: boolean, current: string, cache: Cache, hooks: U
   const main = await mainVersion();
   const pending = main && compareVersions(main, current) > 0 &&
     (!c.latest || compareVersions(main, c.latest.latest) > 0) ? main : undefined;
-  if (main !== null) writeCache({ ...readCache(), ...recordExpected(c, pending) });
+  if (main !== null) writeCache({ ...readCache(), ...recordExpected(pending) });
   if (!force || !pending) return null;
   return { current, latest: pending, url: `https://github.com/${REPO}`, notes: "", publishedAt: "", unreleased: true };
 }

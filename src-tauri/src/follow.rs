@@ -282,6 +282,22 @@ pub fn consume_install_request(at: u64) {
     INSTALL_REQUESTED.consume(at);
 }
 
+/// When the macOS follow pass last asked the window for a release check, in ms (0 = never).
+static FOLLOW_CHECK_AT: AtomicU64 = AtomicU64::new(0);
+/// The follow pass runs every minute; it asks for a GitHub release check at most this often.
+const FOLLOW_CHECK_EVERY_MS: u64 = 5 * 60_000;
+
+/// True (and records `now_ms`) when the first request, or the first after `FOLLOW_CHECK_EVERY_MS`
+/// or after the clock moved backwards. Peer announcements and update requests bypass this.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn follow_check_due(last: &AtomicU64, now_ms: u64) -> bool {
+    let prev = last.load(Ordering::SeqCst);
+    if prev != 0 && now_ms >= prev && now_ms - prev < FOLLOW_CHECK_EVERY_MS {
+        return false;
+    }
+    last.compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
+
 /// Whether the window should check GitHub for a release now (once per announcement).
 pub fn take_release_check() -> bool {
     CHECK_RELEASE.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -582,7 +598,11 @@ async fn prepare(data: &Path, build: &Build, from: &str) -> Result<bool, String>
     {
         // Keep retrying even when automatic updates were turned off locally: a peer's explicit
         // update request still has to notice the release when its assets finish publishing.
-        CHECK_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Throttled to the 5-minute expected-update cadence so a pass every minute doesn't poll
+        // GitHub every minute.
+        if follow_check_due(&FOLLOW_CHECK_AT, crate::store::now_ms()) {
+            CHECK_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         append(&log, "Waiting for the published macOS release; no source build started\n");
         Ok(false)
     }
@@ -844,6 +864,20 @@ async fn run(log: &Path, dir: Option<&Path>, program: &str, args: &[&str], limit
 #[cfg(test)]
 mod tests {
     use crate::build_id::Build;
+
+    #[test]
+    fn repeated_follow_passes_request_release_checks_at_most_every_five_minutes() {
+        use super::{follow_check_due, AtomicU64, FOLLOW_CHECK_EVERY_MS};
+        let last = AtomicU64::new(0);
+        let t = 1_800_000_000_000;
+        assert!(follow_check_due(&last, t), "the first pass checks at once");
+        for minute in 1..5 {
+            assert!(!follow_check_due(&last, t + minute * 60_000), "minute {minute} is throttled");
+        }
+        assert!(follow_check_due(&last, t + FOLLOW_CHECK_EVERY_MS));
+        assert!(!follow_check_due(&last, t + FOLLOW_CHECK_EVERY_MS + 60_000));
+        assert!(follow_check_due(&last, t), "a clock moved backwards checks again");
+    }
 
     #[test]
     fn an_install_attempt_does_not_clear_a_newer_request() {
