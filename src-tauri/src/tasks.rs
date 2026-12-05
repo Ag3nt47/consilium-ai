@@ -154,6 +154,98 @@ pub fn replace(conversations: &Path, conversation: &str, board: &Board) -> Resul
     Ok(true)
 }
 
+/// Moves active work away from AIs that have run out of usage. The caller supplies canonical
+/// board-owner ids (plain local ids or `<agent>-<computer>` handles) and only ids it has already
+/// authenticated as ready. Work is spread over the least-loaded ready owners, with council order
+/// breaking ties, so repeated calls are deterministic and idempotent.
+pub fn reassign_unavailable(
+    conversations: &Path,
+    conversation: &str,
+    unavailable: &[String],
+    ready: &[String],
+) -> Result<Option<String>, String> {
+    let unavailable: std::collections::HashSet<&str> = unavailable.iter().map(String::as_str).collect();
+    let mut seen = std::collections::HashSet::new();
+    let ready: Vec<&str> = ready
+        .iter()
+        .map(String::as_str)
+        .filter(|id| {
+            !id.is_empty()
+                && !unavailable.contains(id)
+                && owner_agent(id).is_some()
+                && seen.insert(*id)
+        })
+        .collect();
+    if unavailable.is_empty() || ready.is_empty() {
+        return Ok(None);
+    }
+
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut board = load(conversations, conversation);
+    let mut loads: Vec<usize> = ready
+        .iter()
+        .map(|owner| {
+            board
+                .tasks
+                .iter()
+                .filter(|task| {
+                    matches!(task.status, Status::Todo | Status::Doing)
+                        && task.owner.as_deref() == Some(*owner)
+                })
+                .count()
+        })
+        .collect();
+    let mut work: Vec<usize> = board
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, task)| {
+            matches!(task.status, Status::Todo | Status::Doing)
+                && task.owner.as_deref().is_some_and(|owner| unavailable.contains(owner))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    work.sort_by_key(|index| {
+        let task = &board.tasks[*index];
+        (task.status != Status::Doing, task.priority, task.id)
+    });
+    if work.is_empty() {
+        return Ok(None);
+    }
+
+    let now = crate::store::now_ms();
+    let mut changes = Vec::with_capacity(work.len());
+    for (offset, task_index) in work.into_iter().enumerate() {
+        let target_index = loads
+            .iter()
+            .enumerate()
+            .min_by_key(|(index, load)| (**load, *index))
+            .map(|(index, _)| index)
+            .expect("ready owners are nonempty");
+        let target = ready[target_index];
+        loads[target_index] += 1;
+        let task = &mut board.tasks[task_index];
+        let previous = task.owner.replace(target.to_string()).unwrap_or_default();
+        task.status = Status::Doing;
+        task.note = None;
+        task.by = "consilium".into();
+        task.updated = now.saturating_add(offset as u64);
+        changes.push(format!(
+            "reassigned #{} {} from {} to {}",
+            task.id,
+            task.title,
+            name(&previous),
+            name(target)
+        ));
+    }
+    save(conversations, conversation, &board)?;
+    Ok(Some(format!(
+        "Tasks: Consilium {} because the previous owner is out of usage. {}",
+        changes.join("; "),
+        board.progress()
+    )))
+}
+
 /// Owner and author ids as seen from this computer, for a board kept on the computer `from`
 /// (its handle slug, e.g. "msi-agent47"): that computer's own AIs ("claude") become
 /// "claude-msi-agent47", and this computer's AIs ("claude-lukes-mbp") become "claude".
@@ -182,6 +274,11 @@ fn split_remote(id: &str) -> Option<(&str, &str)> {
         let (agent, rest) = (&id[..i], &id[i + 1..]);
         (crate::agents::by_id(agent).is_some() && !rest.is_empty()).then_some((agent, rest))
     })
+}
+
+/// The known council member represented by a local id or a canonical cross-computer task owner.
+pub fn owner_agent(id: &str) -> Option<&str> {
+    crate::agents::by_id(id).map(|agent| agent.id).or_else(|| split_remote(id).map(|(agent, _)| agent))
 }
 
 fn save(conversations: &Path, conversation: &str, board: &Board) -> Result<(), String> {
@@ -849,6 +946,87 @@ mod tests {
         assert!(stage_plan(&root, "c1", "Task 0\nExtra task", Priority::Normal).unwrap_err().contains("200 tasks"));
         assert_eq!(load(&root, "c1"), board);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn exhausted_owners_work_is_balanced_across_ready_ais() {
+        let d = dir();
+        let task = |id, owner: &str, status, priority| Task {
+            id,
+            title: format!("Task {id}"),
+            owner: Some(owner.into()),
+            status,
+            priority,
+            note: (status == Status::Blocked).then(|| "external dependency".into()),
+            by: owner.into(),
+            updated: id as u64,
+        };
+        let original = Board {
+            tasks: vec![
+                task(1, "claude", Status::Doing, Priority::High),
+                task(2, "claude", Status::Doing, Priority::Normal),
+                task(3, "claude", Status::Todo, Priority::Normal),
+                task(4, "claude", Status::Blocked, Priority::Normal),
+                task(5, "claude", Status::Done, Priority::Normal),
+                task(6, "gpt", Status::Doing, Priority::Normal),
+            ],
+            next: 7,
+        };
+        replace(&d, "c", &original).unwrap();
+        let note = reassign_unavailable(
+            &d,
+            "c",
+            &["claude".into()],
+            &["gpt".into(), "gemini".into()],
+        )
+        .unwrap()
+        .expect("active work is reassigned");
+        let reassigned = load(&d, "c");
+        let owners: Vec<_> = reassigned.tasks.iter().map(|task| task.owner.as_deref()).collect();
+        assert_eq!(owners, vec![
+            Some("gemini"),
+            Some("gpt"),
+            Some("gemini"),
+            Some("claude"),
+            Some("claude"),
+            Some("gpt"),
+        ]);
+        assert!(note.contains("reassigned #1 Task 1 from Claude to Gemini"), "{note}");
+        assert!(note.contains("reassigned #2 Task 2 from Claude to ChatGPT"), "{note}");
+        assert_eq!(reassigned.tasks[3].note.as_deref(), Some("external dependency"));
+        assert_eq!(reassigned.tasks[4].status, Status::Done);
+        assert!(reassign_unavailable(
+            &d,
+            "c",
+            &["claude".into()],
+            &["gpt".into(), "gemini".into()],
+        )
+        .unwrap()
+        .is_none(), "a repeated failover is idempotent");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn exhausted_work_stays_owned_until_another_ai_is_ready() {
+        let d = dir();
+        let original = Board {
+            tasks: vec![Task {
+                id: 1,
+                title: "Keep going".into(),
+                owner: Some("gpt".into()),
+                status: Status::Doing,
+                priority: Priority::Normal,
+                note: None,
+                by: "gpt".into(),
+                updated: 1,
+            }],
+            next: 2,
+        };
+        replace(&d, "c", &original).unwrap();
+        assert!(reassign_unavailable(&d, "c", &["gpt".into()], &[]).unwrap().is_none());
+        assert!(reassign_unavailable(&d, "c", &["gpt".into()], &["gpt".into()]).unwrap().is_none());
+        assert_eq!(load(&d, "c"), original);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

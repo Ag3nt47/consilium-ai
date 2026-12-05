@@ -102,6 +102,11 @@ struct BoardSnapshot {
     board: crate::tasks::Board,
 }
 
+#[derive(Serialize, Deserialize)]
+struct TaskReassignmentRequest {
+    unavailable: Vec<String>,
+}
+
 pub struct Sync {
     store: Arc<Store>,
     lan_notes: crate::lan_notes::Inbox,
@@ -117,6 +122,7 @@ pub struct Sync {
     sent: Mutex<Vec<(String, String)>>,
     relay: OnceLock<Relay>,
     wake: OnceLock<Wake>,
+    reassign: OnceLock<Reassign>,
     /// Per conversation: the human message the AIs here last started a turn of their own to react
     /// to another computer's answer for (its sequence number).
     reacted: Mutex<HashMap<String, u64>>,
@@ -219,6 +225,9 @@ type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str) -> Result<Event, String> 
 /// (conversation, the event, whether they may start a turn of their own). See `Engine::from_linked`.
 type Wake = Box<dyn Fn(&str, &Event, &dyn Fn() -> bool) + Send + std::marker::Sync>;
 
+/// Applies an authenticated linked computer's exhausted task owners to the authoritative board.
+type Reassign = Box<dyn Fn(&str, &[String]) -> Result<Option<Event>, String> + Send + std::marker::Sync>;
+
 impl Sync {
     pub fn new(store: Arc<Store>, link_dir: &Path) -> Self {
         let path = link_dir.join("mirrors.json");
@@ -234,6 +243,7 @@ impl Sync {
             sent: Mutex::new(Vec::new()),
             relay: OnceLock::new(),
             wake: OnceLock::new(),
+            reassign: OnceLock::new(),
             reacted: Mutex::new(HashMap::new()),
             addressed: Mutex::new(HashMap::new()),
             resources: Mutex::new(HashMap::new()),
@@ -279,6 +289,14 @@ impl Sync {
             let human = e.sender == "human";
             let addressed = !human && !crate::prompt::mentioned_here(&e.text).is_empty();
             wake(conversation, e, &|| human || if addressed { self.may_address(conversation) } else { self.may_react(conversation) });
+        }
+    }
+
+    /// A board snapshot assigning work here is itself authoritative work, not a conversational
+    /// reaction. Wake the assigned AIs even if this computer already used its peer-reaction turn.
+    fn notify_board(&self, conversation: &str, e: &Event) {
+        if let Some(wake) = self.wake.get() {
+            wake(conversation, e, &|| true);
         }
     }
 
@@ -368,6 +386,39 @@ impl Sync {
         })
         .map_err(|e| e.to_string())?;
         Ok((event, payload))
+    }
+
+    /// Builds an owner-addressed request for the authoritative board to move work away from AIs
+    /// that are exhausted on this computer. Only known local agent ids cross the wire; the owner
+    /// derives the canonical `<agent>-<computer>` identities from the authenticated peer.
+    fn task_reassignment_packet(&self, mirror: &str, unavailable: &[String]) -> Result<Value, String> {
+        let (owner, conversation) = self.origin(mirror).ok_or("this isn't another computer's conversation")?;
+        let mut unavailable: Vec<String> = unavailable
+            .iter()
+            .filter(|id| crate::agents::by_id(id).is_some())
+            .cloned()
+            .collect();
+        unavailable.sort();
+        unavailable.dedup();
+        if unavailable.is_empty() || unavailable.len() > crate::link::MAX_ROLL {
+            return Err("Choose one or more known exhausted council members".into());
+        }
+        serde_json::to_value(Shared {
+            conversation,
+            title: String::new(),
+            id: uuid::Uuid::new_v4().to_string(),
+            sender: crate::council::CONSILIUM.into(),
+            kind: "tasks_reassign".into(),
+            to: vec![],
+            text: serde_json::to_string(&TaskReassignmentRequest { unavailable }).map_err(|e| e.to_string())?,
+            via: None,
+            owner: Some(owner),
+            history: vec![],
+            attachments: vec![],
+            attachments_omitted: 0,
+            attachment_chunk: None,
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// Hands a reply typed on `computer` to this computer's own conversation.
@@ -576,11 +627,75 @@ impl Sync {
             local
         };
         crate::tasks::localize(&mut snapshot.board, &crate::prompt::here_slug(), Some(&crate::prompt::slug(computer)));
+        let previous = crate::tasks::load(self.store.dir(), &local);
+        let newly_assigned_here = snapshot.board.tasks.iter().any(|task| {
+            let Some(owner) = task.owner.as_deref().filter(|owner| crate::agents::by_id(owner).is_some()) else {
+                return false;
+            };
+            matches!(task.status, crate::tasks::Status::Todo | crate::tasks::Status::Doing)
+                && previous.tasks.iter().find(|old| old.id == task.id).is_none_or(|old| {
+                    !matches!(old.status, crate::tasks::Status::Todo | crate::tasks::Status::Doing)
+                        || old.owner.as_deref() != Some(owner)
+                })
+        });
         if !crate::tasks::replace(self.store.dir(), &local, &snapshot.board)? {
             return Ok(None);
         }
         let note = format!("Tasks: the shared board was updated on {computer}. {}", snapshot.board.progress());
-        self.store.append_imported(&local, crate::council::CONSILIUM, "system", vec![], &note, None, None).map(Some)
+        let event = self.store.append_imported(&local, crate::council::CONSILIUM, "system", vec![], &note, None, None)?;
+        if newly_assigned_here {
+            self.notify_board(&local, &event);
+        }
+        Ok(Some(event))
+    }
+
+    /// A linked computer reports that one of its task owners is out of usage. The authenticated
+    /// computer name is part of the canonical owner id; packet text can never impersonate another
+    /// computer's AI. The authoritative engine chooses among currently ready owners and updates
+    /// the one shared board.
+    fn take_task_reassignment(
+        &self,
+        packet: &PeerPacket,
+        shared: Shared,
+        computer: &str,
+    ) -> Result<Option<Event>, String> {
+        if shared.sender != crate::council::CONSILIUM
+            || shared.owner.as_deref() != Some(self.me.lock().unwrap().as_str())
+            || self.is_mirror(&shared.conversation)
+            || self.store.meta(&shared.conversation).is_err()
+            || shared.text.len() > 2_048
+        {
+            return Ok(None);
+        }
+        {
+            let m = self.mirrors.lock().unwrap();
+            if m.filed.contains(&packet.id) {
+                return Ok(None);
+            }
+        }
+        let request: TaskReassignmentRequest = serde_json::from_str(&shared.text).map_err(|_| "invalid task reassignment request")?;
+        let mut unavailable: Vec<String> = request
+            .unavailable
+            .into_iter()
+            .filter(|id| crate::agents::by_id(id).is_some())
+            .take(crate::link::MAX_ROLL + 1)
+            .map(|id| format!("{id}-{}", crate::prompt::slug(computer)))
+            .collect();
+        unavailable.sort();
+        unavailable.dedup();
+        if unavailable.is_empty() || unavailable.len() > crate::link::MAX_ROLL {
+            return Ok(None);
+        }
+        let event = self
+            .reassign
+            .get()
+            .ok_or("task reassignment is not ready")?(&shared.conversation, &unavailable)?;
+        {
+            let mut m = self.mirrors.lock().unwrap();
+            m.filed.insert(packet.id.clone());
+            self.save(&m)?;
+        }
+        Ok(event)
     }
 
     /// Receives host resources reported by a linked peer computer.
@@ -1134,6 +1249,9 @@ impl Sync {
         if shared.kind == "tasks" {
             return self.take_board(packet, shared, computer);
         }
+        if shared.kind == "tasks_reassign" {
+            return self.take_task_reassignment(packet, shared, computer);
+        }
         if shared.kind == "resources" {
             return self.take_resources(packet, shared);
         }
@@ -1445,6 +1563,10 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     let _ = s.wake.set(Box::new(move |conversation: &str, e: &Event, may_start: &dyn Fn() -> bool| {
         waking.from_linked(conversation, e, may_start)
     }));
+    let reassigning = engine.clone();
+    let _ = s.reassign.set(Box::new(move |conversation: &str, unavailable: &[String]| {
+        reassigning.receive_task_reassignment(conversation, unavailable)
+    }));
     // Sends conversations a linked computer doesn't have yet, now and whenever one is paired.
     let engine = engine.clone();
     let spawner = engine.clone();
@@ -1557,6 +1679,18 @@ pub fn share_board(conversation: &str) {
     if let Some(packet) = s.board_packet(conversation) {
         let _ = link.send(PacketKind::Chat, packet);
     }
+}
+
+/// Asks the computer that owns a mirrored task board to move work away from exhausted AIs on
+/// this computer. The authenticated peer identity determines the canonical task owners there.
+pub fn request_task_reassignment(conversation: &str, unavailable: &[String]) -> Result<(), String> {
+    let s = SYNC.get().ok_or("linking isn't running")?;
+    let link = crate::link_handle()
+        .filter(|link| link.has_peers())
+        .ok_or("The task board's computer is not paired; reassignment will retry when the exhausted AI resets.")?;
+    let (owner, _) = s.origin(conversation).ok_or("this isn't another computer's conversation")?;
+    let packet = s.task_reassignment_packet(conversation, unavailable)?;
+    link.send_to(&owner, PacketKind::Chat, packet).map(|_| ())
 }
 
 /// Sends an AI's switched on/off state in `conversation` to linked computers.
@@ -2130,12 +2264,14 @@ mod tests {
 
     #[test]
     fn one_task_board_is_kept_by_the_owner_and_copied_to_every_linked_computer() {
+        let previous_here = crate::prompt::here_slug();
         let root = std::env::temp_dir().join(format!("peer-sync-board-{}", uuid::Uuid::new_v4()));
         let (a_dir, b_dir) = (root.join("a"), root.join("b"));
         let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
         let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
         *a.me.lock().unwrap() = "node-a".into();
         *b.me.lock().unwrap() = "node-b".into();
+        let b_wakes = record_wakes(&b);
         let conv = a.store.create("Plans").unwrap();
         let ask = a.store.append(&conv.id, "human", "message", vec![], "Build it").unwrap();
         let mirror = b.file(&packet("node-a", "p1", a.outgoing(&ask).unwrap()), "PC").unwrap().unwrap().conversation;
@@ -2168,7 +2304,43 @@ mod tests {
         let owned = crate::tasks::load(a.store.dir(), &conv.id);
         assert_eq!(owned.tasks[0].status, crate::tasks::Status::Doing);
         assert_eq!(owned.tasks[1].status, crate::tasks::Status::Done);
+
+        // If B's Claude exhausts while owning work, B asks A to update the authoritative board.
+        // The authenticated computer name, not packet text, qualifies Claude's canonical owner.
+        let reopen = crate::tasks::Op::Reopen { task: "#2".into() };
+        crate::tasks::apply(a.store.dir(), &conv.id, "claude-macbook", &[reopen]).unwrap();
+        let owner_store = a.store.clone();
+        let _ = a.reassign.set(Box::new(move |conversation, unavailable| {
+            let ready = vec!["gpt-macbook".to_string()];
+            let Some(note) = crate::tasks::reassign_unavailable(
+                owner_store.dir(),
+                conversation,
+                unavailable,
+                &ready,
+            )? else {
+                return Ok(None);
+            };
+            owner_store.append(conversation, crate::council::CONSILIUM, "system", vec![], &note).map(Some)
+        }));
+        let request = b.task_reassignment_packet(&mirror, &["claude".into()]).unwrap();
+        let request_packet = packet("node-b", "reassign-1", request);
+        let reassigned = a.file(&request_packet, "MacBook").unwrap().expect("owner records the failover");
+        assert!(reassigned.text.contains("from Claude (macbook) to ChatGPT (macbook)"), "{}", reassigned.text);
+        assert!(a.file(&request_packet, "MacBook").unwrap().is_none(), "the failover request applies once");
+        assert_eq!(crate::tasks::load(a.store.dir(), &conv.id).tasks[1].owner.as_deref(), Some("gpt-macbook"));
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let updated = a.board_packet(&conv.id).unwrap();
+        crate::prompt::set_here("MacBook");
+        b.file(&packet("node-a", "t2", updated), "PC").unwrap().expect("reassigned board reaches its copy");
+        assert_eq!(crate::tasks::load(b.store.dir(), &mirror).tasks[1].owner.as_deref(), Some("gpt"));
+        assert_eq!(
+            b_wakes.lock().unwrap().last().cloned(),
+            Some((mirror.clone(), crate::council::CONSILIUM.into(), true)),
+            "the remaining linked AI is woken for its newly assigned task",
+        );
         let _ = std::fs::remove_dir_all(&root);
+        crate::prompt::set_here(&previous_here);
     }
 
     fn board_owner_of(s: &Sync, conversation: &str) -> Option<String> {
