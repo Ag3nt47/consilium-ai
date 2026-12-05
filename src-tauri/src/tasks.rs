@@ -946,7 +946,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "consilium-tasks-{}-{}",
             std::process::id(),
-            crate::store::now_ms()
+            uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
