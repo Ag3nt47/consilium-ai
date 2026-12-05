@@ -555,6 +555,11 @@ impl Sync {
                 return None;
             }
         }
+        self.board_snapshot_packet(conversation)
+    }
+
+    /// Constructs a board snapshot without changing sharing eligibility.
+    fn board_snapshot_packet(&self, conversation: &str) -> Option<Value> {
         let snapshot = BoardSnapshot { at: crate::store::now_ms(), board: crate::tasks::load(self.store.dir(), conversation) };
         serde_json::to_value(Shared {
             conversation: conversation.to_string(),
@@ -635,6 +640,17 @@ impl Sync {
             }
             (conversation.to_string(), None)
         };
+        self.switched_state_packet(conv_id, owner, agent, on)
+    }
+
+    /// Constructs switch state for an already resolved conversation and owner.
+    fn switched_state_packet(
+        &self,
+        conv_id: String,
+        owner: Option<String>,
+        agent: &str,
+        on: bool,
+    ) -> Option<Value> {
         let payload = serde_json::json!({
             "agent": agent,
             "on": on,
@@ -694,6 +710,7 @@ impl Sync {
             local
         };
 
+        let was_on = !crate::switched::is_off(self.store.dir(), &local_conv, &payload.agent);
         crate::switched::set(self.store.dir(), &local_conv, &payload.agent, payload.on)?;
 
         if is_owner {
@@ -702,6 +719,11 @@ impl Sync {
                     let _ = link.send(PacketKind::Chat, p);
                 }
             }
+        }
+
+        // Preserve owner forwarding above, but retries must not repeat notifications.
+        if was_on == payload.on {
+            return Ok(None);
         }
 
         let agent_name = crate::agents::by_id(&payload.agent).map_or(payload.agent.as_str(), |a| a.name);
@@ -1102,14 +1124,21 @@ impl Sync {
     /// the paired computers) hasn't been sent in full, so a conversation started before they
     /// were linked shows up there too. Each is sent once per computer; the receiver files every
     /// message once however often it arrives.
-    fn catch_up(&self, peers: &[String]) -> Vec<Value> {
+    fn queue_catch_up(
+        &self,
+        peers: &[String],
+        mut enqueue: impl FnMut(Value) -> Result<(), String>,
+    ) -> Result<(), String> {
         if peers.is_empty() {
-            return vec![];
+            return Ok(());
         }
         let mut convs: Vec<_> = self.store.list().into_iter().filter(|c| !self.is_mirror(&c.id)).collect();
         convs.sort_by_key(|c| std::cmp::Reverse(c.updated));
-        let mut out = Vec::new();
-        for c in convs.into_iter().take(CATCH_UP) {
+        let mut queued = 0;
+        for c in convs {
+            if queued == CATCH_UP {
+                break;
+            }
             let missing = {
                 let m = self.mirrors.lock().unwrap();
                 let had = m.shared_with.get(&c.id);
@@ -1118,22 +1147,57 @@ impl Sync {
             if !missing {
                 continue;
             }
-            if let Some(packet) = self.history(&c.id, None, &format!("catch-up-{}-{}", c.id, crate::store::now_ms())) {
-                out.push(packet);
-            }
-            {
-                let mut m = self.mirrors.lock().unwrap();
-                m.shared_with.entry(c.id.clone()).or_default().extend(peers.iter().cloned());
-                m.backfilled.insert(c.id.clone());
-                let _ = self.save(&m);
-            }
+            let Some(packet) = self.history(
+                &c.id,
+                None,
+                &format!("catch-up-{}-{}", c.id, crate::store::now_ms()),
+            ) else {
+                continue;
+            };
+            let mut packets = vec![packet];
             if !crate::tasks::load(self.store.dir(), &c.id).tasks.is_empty() {
-                out.extend(self.board_packet(&c.id));
+                packets.push(self.board_snapshot_packet(&c.id)
+                    .ok_or_else(|| "cannot encode catch-up board".to_string())?);
             }
             for agent in crate::switched::off(self.store.dir(), &c.id) {
-                out.extend(self.switched_packet(&c.id, &agent, false));
+                packets.push(self.switched_state_packet(c.id.clone(), None, &agent, false)
+                    .ok_or_else(|| "cannot encode catch-up switch state".to_string())?);
             }
+            for packet in packets {
+                enqueue(packet)?;
+            }
+
+            let mut m = self.mirrors.lock().unwrap();
+            let previous_peers = m.shared_with.get(&c.id).cloned();
+            let previously_backfilled = m.backfilled.contains(&c.id);
+            m.shared_with.entry(c.id.clone()).or_default().extend(peers.iter().cloned());
+            m.backfilled.insert(c.id.clone());
+            if let Err(error) = self.save(&m) {
+                match previous_peers {
+                    Some(previous) => {
+                        m.shared_with.insert(c.id.clone(), previous);
+                    }
+                    None => {
+                        m.shared_with.remove(&c.id);
+                    }
+                }
+                if !previously_backfilled {
+                    m.backfilled.remove(&c.id);
+                }
+                return Err(error);
+            }
+            queued += 1;
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn catch_up(&self, peers: &[String]) -> Vec<Value> {
+        let mut out = Vec::new();
+        self.queue_catch_up(peers, |packet| {
+            out.push(packet);
+            Ok(())
+        }).unwrap();
         out
     }
 
@@ -1507,9 +1571,9 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         .collect();
                     crate::link::set_council(ready);
                     let peers: Vec<String> = link.status().peers.into_iter().map(|p| p.node_id).collect();
-                    for packet in s.catch_up(&peers) {
-                        let _ = link.send(PacketKind::Chat, packet);
-                    }
+                    let _ = s.queue_catch_up(&peers, |packet| {
+                        link.send(PacketKind::Chat, packet).map(|_| ())
+                    });
 
                     // Capabilities are transient authenticated state. Re-advertise them after
                     // either app reconnects and whenever a local model is added or removed, so a
@@ -2279,6 +2343,147 @@ mod tests {
         let note = b.store.append(&mirror, "consilium", "system", vec![], "a note").unwrap();
         assert!(b.outgoing(&note).is_none(), "status notes stay local");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_history_and_failed_admission_remain_eligible_after_restart() {
+        let root = std::env::temp_dir().join(format!("peer-empty-retry-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("a");
+        let a = Sync::new(Arc::new(Store::new(dir.join("c")).unwrap()), &dir);
+        let peers = ["node-b".to_string()];
+        let conv = a.store.create("Initially empty").unwrap();
+        assert!(a.catch_up(&peers).is_empty());
+        a.store.append(&conv.id, "consilium", "system", vec![], "local note").unwrap();
+        assert!(a.catch_up(&peers).is_empty());
+        {
+            let m = a.mirrors.lock().unwrap();
+            assert!(!m.shared_with.contains_key(&conv.id));
+            assert!(!m.backfilled.contains(&conv.id));
+        }
+
+        let a = Sync::new(a.store.clone(), &dir);
+        a.store.append(&conv.id, "human", "message", vec![], "first").unwrap();
+        assert!(a.queue_catch_up(&peers, |_| Err("queue unavailable".into())).is_err());
+        {
+            let m = a.mirrors.lock().unwrap();
+            assert!(!m.shared_with.contains_key(&conv.id));
+            assert!(!m.backfilled.contains(&conv.id));
+        }
+        let a = Sync::new(a.store.clone(), &dir);
+        assert_eq!(a.catch_up(&peers).len(), 1, "failed admission retries after restart");
+        let a = Sync::new(a.store.clone(), &dir);
+        assert!(a.catch_up(&peers).is_empty(), "successful admission is remembered");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn partial_catch_up_retries_do_not_duplicate_messages_or_switch_notes() {
+        for accepted_before_failure in [1usize, 3] {
+            let root = std::env::temp_dir().join(format!("peer-partial-retry-{}", uuid::Uuid::new_v4()));
+            let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+            let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+            let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+            let peers = ["node-b".to_string()];
+            let conv = a.store.create("Retry switches").unwrap();
+            a.store.append(&conv.id, "human", "message", vec![], "first").unwrap();
+            a.store.append(&conv.id, "claude", "message", vec![], "second").unwrap();
+            crate::tasks::apply(
+                a.store.dir(),
+                &conv.id,
+                "human",
+                &[crate::tasks::Op::Add {
+                    title: "Recovered task board".into(),
+                    owner: None,
+                    priority: crate::tasks::Priority::High,
+                }],
+            ).unwrap();
+            let expected_board = crate::tasks::load(a.store.dir(), &conv.id);
+            assert_eq!(expected_board.tasks.len(), 1);
+            crate::switched::set(a.store.dir(), &conv.id, "claude", false).unwrap();
+            crate::switched::set(a.store.dir(), &conv.id, "gemini", false).unwrap();
+
+            let mut accepted = Vec::new();
+            let result = a.queue_catch_up(&peers, |payload| {
+                if accepted.len() == accepted_before_failure {
+                    return Err("simulated partial admission".into());
+                }
+                accepted.push(payload);
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert_eq!(accepted.len(), accepted_before_failure);
+            {
+                let m = a.mirrors.lock().unwrap();
+                assert!(!m.shared_with.contains_key(&conv.id));
+                assert!(!m.backfilled.contains(&conv.id));
+            }
+
+            for (i, payload) in accepted.into_iter().enumerate() {
+                b.file(&packet("node-a", &format!("partial-{i}"), payload), "MacBook").unwrap();
+            }
+            let a = Sync::new(a.store.clone(), &a_dir);
+            let b = Sync::new(b.store.clone(), &b_dir);
+            let retry = a.catch_up(&peers);
+            assert_eq!(retry.len(), 4, "history, board and both switch states are retried");
+            for (i, payload) in retry.into_iter().enumerate() {
+                b.file(&packet("node-a", &format!("retry-{i}"), payload), "MacBook").unwrap();
+            }
+
+            assert_eq!(b.store.list().len(), 1);
+            let mirror = b.mirrors.lock().unwrap().map.values().next().cloned().unwrap();
+            assert_eq!(
+                crate::tasks::load(b.store.dir(), &mirror),
+                expected_board,
+                "partial delivery and retry restore the complete board",
+            );
+            let events = b.store.load(&mirror).unwrap();
+            for text in ["first", "second"] {
+                assert_eq!(events.iter().filter(|e| e.text == text).count(), 1);
+            }
+            assert_eq!(events.iter().filter(|e| e.text.contains("was switched off on MacBook")).count(), 2);
+            for agent in ["claude", "gemini"] {
+                assert!(crate::switched::is_off(b.store.dir(), &mirror, agent));
+            }
+
+            crate::switched::set(a.store.dir(), &conv.id, "claude", true).unwrap();
+            let on = a.switched_packet(&conv.id, "claude", true).unwrap();
+            assert!(b.file(&packet("node-a", "on-first", on.clone()), "MacBook").unwrap().is_some());
+            assert!(b.file(&packet("node-a", "on-retry", on), "MacBook").unwrap().is_none());
+            assert!(!crate::switched::is_off(b.store.dir(), &mirror, "claude"));
+            let events = b.store.load(&mirror).unwrap();
+            assert_eq!(events.iter().filter(|e| e.text.contains("was switched on on MacBook")).count(), 1);
+
+            let a = Sync::new(a.store.clone(), &a_dir);
+            assert!(a.catch_up(&peers).is_empty());
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn catch_up_reaches_conversations_beyond_the_first_batch_after_restart() {
+        let root = std::env::temp_dir().join(format!("peer-batches-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("a");
+        let a = Sync::new(Arc::new(Store::new(dir.join("c")).unwrap()), &dir);
+        let peers = ["node-b".to_string()];
+        for index in 0..=CATCH_UP {
+            let conv = a.store.create(&format!("Chat {index}")).unwrap();
+            a.store.append(&conv.id, "human", "message", vec![], "history").unwrap();
+        }
+
+        let first = a.catch_up(&peers);
+        assert_eq!(first.len(), CATCH_UP, "one pass respects the batch limit");
+
+        let a = Sync::new(a.store.clone(), &dir);
+        let second = a.catch_up(&peers);
+        assert_eq!(second.len(), 1, "already shared conversations do not consume the next batch");
+        let conversations = first.into_iter().chain(second)
+            .map(|payload| payload["conversation"].as_str().unwrap().to_string())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(conversations.len(), CATCH_UP + 1);
+
+        let a = Sync::new(a.store.clone(), &dir);
+        assert!(a.catch_up(&peers).is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
