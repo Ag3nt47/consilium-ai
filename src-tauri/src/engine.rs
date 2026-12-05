@@ -875,21 +875,36 @@ impl Engine {
     /// after its final confirmation so one forgotten terminal or stuck turn cannot make Delete All
     /// appear to do nothing.
     pub async fn stop_many_and_wait(self: &Arc<Self>, conversations: &[String]) -> Result<(), String> {
+        let mut stopped_any = false;
         for conversation in conversations {
-            self.stop(conversation);
+            if self.stop(conversation) {
+                stopped_any = true;
+            }
+        }
+        if !stopped_any {
+            return Ok(());
         }
 
         // A turn in another process may take up to one watch interval to consume its stop request,
         // then up to STOP_GRACE to release its lock. Keep a little scheduling slack beyond both.
-        let timeout = STOP_GRACE + WATCH_EVERY + Duration::from_secs(1);
+        let timeout = STOP_GRACE + (WATCH_EVERY * 2) + Duration::from_secs(1);
         let started = std::time::Instant::now();
-        while conversations.iter().any(|conversation| self.busy(conversation)) {
+        let mut idle_since = None;
+        loop {
+            if conversations.iter().any(|conversation| self.busy(conversation)) {
+                idle_since = None;
+            } else if idle_since
+                .get_or_insert_with(std::time::Instant::now)
+                .elapsed()
+                >= WATCH_EVERY
+            {
+                return Ok(());
+            }
             if started.elapsed() >= timeout {
                 return Err("one or more conversations did not stop; try Delete All again".into());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Ok(())
     }
 
     /// Stops every turn this process is running (when the terminal command exits).
