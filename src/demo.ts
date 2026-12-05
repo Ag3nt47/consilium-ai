@@ -611,6 +611,17 @@ export const demoApi = {
   setAutoInstallUpdates: async () => undefined,
   stageReleaseUpdate: async () => undefined,
   stressTestLink: async () => [],
+  pickModulePackage: async () => null,
+  inspectModulePackage: async () => {
+    throw new Error("Open the desktop app to inspect signed module packages.");
+  },
+  installModulePackage: async () => {
+    throw new Error("Open the desktop app to install signed module packages.");
+  },
+  removeModule: async () => ({ directory: "~/.local/share/consilium/modules", modules: [], issues: [] }),
+  modulePublishers: async () => [],
+  addModulePublisher: async () => [],
+  removeModulePublisher: async () => [],
 };
 
 export const demoTurn: TurnState | null = activeState.thinking

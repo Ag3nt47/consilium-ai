@@ -32,6 +32,7 @@ mod mac_signing;
 mod memory;
 mod modules;
 mod module_connectors;
+mod module_packages;
 mod network_displays;
 mod offload;
 pub mod ollama;
@@ -2191,6 +2192,12 @@ pub fn run() {
             save_approval,
             tool_catalog,
             modules::modules_catalog,
+            module_packages::module_publishers_list,
+            module_packages::module_publisher_add,
+            module_packages::module_publisher_remove,
+            module_packages::inspect_module_package,
+            module_packages::install_module_package,
+            module_packages::remove_module,
             local_tool_inventory,
             network_displays_list,
             network_display_add,

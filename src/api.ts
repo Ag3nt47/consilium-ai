@@ -43,12 +43,52 @@ export interface ModuleConnectorStatus {
   note: string;
 }
 
+export interface InstalledModulePackage {
+  publisher_id: string;
+  key_id: string;
+  algorithm: string;
+  manifest_sha256: string;
+  installed_version: string;
+  installed_at_ms: number;
+}
+
+export interface TrustedPublisher {
+  publisher_id: string;
+  key_id: string;
+  public_key: string;
+  fingerprint: string;
+  note: string;
+}
+
+export interface ModulePackageInspection {
+  package_path: string;
+  module_id: string;
+  module_name: string;
+  module_version: string;
+  description: string;
+  connector_adapter: string | null;
+  actions: string[];
+  publisher_id: string;
+  key_id: string;
+  key_fingerprint: string | null;
+  manifest_sha256: string;
+  signature_valid: boolean;
+  trusted: boolean;
+  trust_error: string | null;
+  install_action: "install" | "update" | "reinstall" | "replace_local" | "blocked";
+  existing_version: string | null;
+  existing_publisher_id: string | null;
+  can_install: boolean;
+  block_reason: string | null;
+}
+
 export interface InstalledModule {
   id: string;
   name: string;
   version: string;
   description: string;
   connector?: ModuleConnectorStatus | null;
+  package?: InstalledModulePackage | null;
   actions: ModuleAction[];
 }
 
@@ -736,6 +776,24 @@ const appApi = {
   toolCatalog: () => invoke<CatalogTool[]>("tool_catalog"),
   /** Optional local workflows shown by the Modules button. */
   modulesCatalog: () => invoke<ModuleCatalog>("modules_catalog"),
+  pickModulePackage: async (): Promise<string | null> => {
+    const r = await openDialog({
+      multiple: false,
+      directory: false,
+      title: "Choose a signed Consilium module package",
+      filters: [{ name: "Consilium module package", extensions: ["json"] }],
+    });
+    return typeof r === "string" ? r : null;
+  },
+  inspectModulePackage: (path: string) => invoke<ModulePackageInspection>("inspect_module_package", { path }),
+  installModulePackage: (path: string, allowReplace: boolean) =>
+    invoke<ModuleCatalog>("install_module_package", { path, allowReplace }),
+  removeModule: (id: string) => invoke<ModuleCatalog>("remove_module", { id }),
+  modulePublishers: () => invoke<TrustedPublisher[]>("module_publishers_list"),
+  addModulePublisher: (publisherId: string, keyId: string, publicKey: string, note: string) =>
+    invoke<TrustedPublisher[]>("module_publisher_add", { publisherId, keyId, publicKey, note }),
+  removeModulePublisher: (publisherId: string, keyId: string) =>
+    invoke<TrustedPublisher[]>("module_publisher_remove", { publisherId, keyId }),
   localToolInventory: () => invoke<string[]>("local_tool_inventory"),
   /** Settings → Tools → Network displays. */
   networkDisplays: () => invoke<NetworkDisplay[]>("network_displays_list"),

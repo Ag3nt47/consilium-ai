@@ -90,8 +90,23 @@ The repository includes three copy-ready examples:
   Optimus installation and provides council workflows for status, open, safe stop, and only the app/driver
   updates already approved inside Optimus. It does not install Optimus or run cleanup/debloat.
 
+## Signed module packages and distribution
+
+Modules can be distributed and installed in the UI using signed `.consilium-module.json` packages:
+
+- A package wraps an exact UTF-8 `module.json` string, its lowercase hex `manifest_sha256`, `publisher_id`, `key_id`, `algorithm` (`ed25519-sha256`), and a base64 Ed25519 signature over `consilium-module-package-v1\n<publisher_id>\n<key_id>\n<manifest_sha256>`.
+- Trusted Ed25519 publisher keys are stored locally in `<modules>/trusted-publishers.json` and managed inside **Modules → Trusted publishers**.
+- **Modules → Install package…** (and **Update…** on each module card) inspects the package, verifies its SHA-256 digest, schema v1 rules, and Ed25519 signature against Trusted Publishers, blocks downgrades and cross-publisher overwrites, and stages updates atomically.
+- **Remove** removes an installed module directory after explicit confirmation.
+
+Use `scripts/module-package.mjs` to generate publisher keys, sign packages, and verify packages cross-platform:
+
+```text
+node scripts/module-package.mjs keygen --publisher <publisher-id> --key <key-id> --out-dir <dir>
+node scripts/module-package.mjs sign --manifest module.json --private-key <key.pem> --publisher <publisher-id> --key <key-id> --out <id>.consilium-module.json
+node scripts/module-package.mjs verify --package <id>.consilium-module.json --public-key <base64-or-hex>
+```
+
 ## What comes next
 
-Schema version 1 is a prompt-and-files engine with bounded read-only status adapters. Future versions can add signed packages, richer
-forms, structured results, and module-specific views without granting manifests arbitrary command
-execution. Those additions should remain explicit capabilities, versioned in the schema.
+Schema version 1 now supports prompt-and-files workflows, bounded read-only status adapters, and Ed25519-signed distribution packages with install/update/remove controls. Future versions can add richer forms, structured results, and module-specific views without granting manifests arbitrary command execution. Those additions should remain explicit capabilities, versioned in the schema.

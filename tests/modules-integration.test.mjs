@@ -7,6 +7,7 @@ const api = readFileSync(new URL("../src/api.ts", import.meta.url), "utf8");
 const backend = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
 const registry = readFileSync(new URL("../src-tauri/src/modules.rs", import.meta.url), "utf8");
 const connectors = readFileSync(new URL("../src-tauri/src/module_connectors.rs", import.meta.url), "utf8");
+const packages = readFileSync(new URL("../src-tauri/src/module_packages.rs", import.meta.url), "utf8");
 const panel = readFileSync(new URL("../src/ModulesPanel.tsx", import.meta.url), "utf8");
 
 test("Modules is a first-class sidebar dialog backed by a registered typed command", () => {
@@ -31,4 +32,25 @@ test("connector status is visible but controls remain council workflows", () => 
   assert.match(panel, /module\.connector\.supported_updates\.join/);
   assert.match(panel, /moduleLaunchPrompt\(module, action\)/);
   assert.doesNotMatch(api, /moduleConnectorRun|module_connector_run/);
+});
+
+test("signed module package install, update, remove, and trust store are wired without shells", () => {
+  assert.doesNotMatch(packages, /std::process::Command|tokio::process::Command/);
+  assert.match(packages, /deny_unknown_fields/);
+  assert.match(packages, /symlink_metadata/);
+  assert.match(packages, /ED25519/);
+  for (const cmd of [
+    "module_publishers_list",
+    "module_publisher_add",
+    "module_publisher_remove",
+    "inspect_module_package",
+    "install_module_package",
+    "remove_module",
+  ]) {
+    assert.match(backend, new RegExp(`module_packages::${cmd},`));
+    assert.match(api, new RegExp(`"${cmd}"`));
+  }
+  assert.match(panel, /Install package/);
+  assert.match(panel, /Trusted publishers/);
+  assert.match(panel, /Confirm remove/);
 });

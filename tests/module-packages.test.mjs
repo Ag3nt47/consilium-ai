@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  generateKeyPair,
+  signModulePackage,
+  verifyModulePackage,
+} from "../scripts/module-package.mjs";
+
+const CROSS_LANGUAGE_PUBLIC_KEY = "ICIrb+xIeoC4AWUg/91hfkEfvh/wE/JioPBeWQ+8ZNI=";
+const CROSS_LANGUAGE_FINGERPRINT = "sha256:2d04736f025efd203b853d7ebbc61f1ecfeece9e2732f98c8cc8ceb8d79106f5";
+const CROSS_LANGUAGE_PACKAGE = {
+  package_version: 1,
+  publisher_id: "example-publisher",
+  key_id: "k1",
+  algorithm: "ed25519-sha256",
+  manifest_json:
+    '{"schema_version":1,"id":"release-readiness","name":"Release Readiness","version":"0.2.0","description":"Verify release checklist.","actions":[{"id":"review","name":"Review","prompt":"Check release evidence."}]}',
+  manifest_sha256: "7419b5a3e564b53e754bd3849640ceaf1846e84dc76c019d29df5399a2c8fe9c",
+  signature: "bss5m4iRWvxl+WR2aBExdavfVaLLy9cSER9CO/jvCjRqwTuPm/8LkVWVJIXFVHedDBFpFMC51WeeP87tDlkVDQ==",
+};
+
+test("verifies the cross-language Ed25519 signed package vector", () => {
+  const verified = verifyModulePackage(CROSS_LANGUAGE_PACKAGE, CROSS_LANGUAGE_PUBLIC_KEY);
+  assert.equal(verified.publisherId, "example-publisher");
+  assert.equal(verified.keyId, "k1");
+  assert.equal(verified.fingerprint, CROSS_LANGUAGE_FINGERPRINT);
+  assert.equal(verified.manifest.id, "release-readiness");
+  assert.equal(verified.manifest.version, "0.2.0");
+
+  const hexKey = Buffer.from(CROSS_LANGUAGE_PUBLIC_KEY, "base64").toString("hex");
+  const verifiedHex = verifyModulePackage(CROSS_LANGUAGE_PACKAGE, hexKey);
+  assert.equal(verifiedHex.fingerprint, CROSS_LANGUAGE_FINGERPRINT);
+});
+
+test("rejects tampered manifest, publisher, key id, or wrong key", () => {
+  const other = generateKeyPair();
+  assert.throws(() => verifyModulePackage(CROSS_LANGUAGE_PACKAGE, other.publicKeyBase64), /signature verification failed/i);
+
+  assert.throws(
+    () => verifyModulePackage({ ...CROSS_LANGUAGE_PACKAGE, publisher_id: "other-publisher" }, CROSS_LANGUAGE_PUBLIC_KEY),
+    /signature verification failed/i,
+  );
+  assert.throws(
+    () => verifyModulePackage({ ...CROSS_LANGUAGE_PACKAGE, key_id: "k2" }, CROSS_LANGUAGE_PUBLIC_KEY),
+    /signature verification failed/i,
+  );
+  assert.throws(
+    () =>
+      verifyModulePackage(
+        {
+          ...CROSS_LANGUAGE_PACKAGE,
+          manifest_json: CROSS_LANGUAGE_PACKAGE.manifest_json.replace("0.2.0", "0.2.1"),
+        },
+        CROSS_LANGUAGE_PUBLIC_KEY,
+      ),
+    /manifest_sha256/,
+  );
+});
+
+test("CLI keygen, sign, and verify work end-to-end across temporary directories", () => {
+  const dir = mkdtempSync(join(tmpdir(), "consilium-module-cli-"));
+  try {
+    const manifestPath = join(dir, "module.json");
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        schema_version: 1,
+        id: "demo-tool",
+        name: "Demo Tool",
+        version: "1.0.0",
+        description: "Demo workflow.",
+        actions: [{ id: "run", name: "Run check", prompt: "Run check." }],
+      }),
+      "utf8",
+    );
+
+    const keyOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        ["scripts/module-package.mjs", "keygen", "--publisher", "acme", "--key", "main-1", "--out-dir", dir],
+        { encoding: "utf8" },
+      ),
+    );
+    const pubJson = JSON.parse(readFileSync(keyOut.publicPath, "utf8"));
+    assert.equal(pubJson.publisher_id, "acme");
+    assert.equal(pubJson.key_id, "main-1");
+
+    const pkgPath = join(dir, "demo-tool.consilium-module.json");
+    execFileSync(
+      process.execPath,
+      [
+        "scripts/module-package.mjs",
+        "sign",
+        "--manifest",
+        manifestPath,
+        "--private-key",
+        keyOut.privatePath,
+        "--publisher",
+        "acme",
+        "--key",
+        "main-1",
+        "--out",
+        pkgPath,
+      ],
+      { encoding: "utf8" },
+    );
+
+    const verified = JSON.parse(
+      execFileSync(
+        process.execPath,
+        ["scripts/module-package.mjs", "verify", "--package", pkgPath, "--public-key", pubJson.public_key],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(verified.manifest.id, "demo-tool");
+    assert.equal(verified.fingerprint, pubJson.fingerprint);
+
+    const signed = signModulePackage({
+      manifestJson: readFileSync(manifestPath, "utf8"),
+      privateKeyPem: readFileSync(keyOut.privatePath, "utf8"),
+      publisherId: "acme",
+      keyId: "main-1",
+    });
+    assert.equal(verifyModulePackage(signed, pubJson.public_key).manifest.version, "1.0.0");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

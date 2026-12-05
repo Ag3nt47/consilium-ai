@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-const MANIFEST: &str = "module.json";
+pub(crate) const MANIFEST: &str = "module.json";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_MODULES: usize = 128;
 const MAX_ACTIONS: usize = 16;
@@ -67,6 +67,8 @@ pub struct InstalledModule {
     pub description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connector: Option<crate::module_connectors::ConnectorStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<crate::module_packages::InstalledModulePackage>,
     pub actions: Vec<ModuleAction>,
 }
 
@@ -82,7 +84,7 @@ fn yes() -> bool {
     true
 }
 
-fn directory() -> Result<PathBuf, String> {
+pub(crate) fn directory() -> Result<PathBuf, String> {
     crate::data_dir()
         .map(|data| data.join("modules"))
         .ok_or_else(|| "Consilium's data folder isn't available".into())
@@ -93,7 +95,7 @@ pub fn modules_catalog() -> Result<ModuleCatalog, String> {
     catalog_in(&directory()?)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
     (1..=64).contains(&id.len())
         && id.bytes().next().is_some_and(alphanumeric)
@@ -101,7 +103,7 @@ fn valid_id(id: &str) -> bool {
         && id.bytes().all(|byte| alphanumeric(byte) || byte == b'-')
 }
 
-fn text(value: &str, label: &str, max_chars: usize, multiline: bool) -> Result<String, String> {
+pub(crate) fn text(value: &str, label: &str, max_chars: usize, multiline: bool) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {
         return Err(format!("{label} is empty"));
@@ -211,8 +213,18 @@ fn validate(mut manifest: Manifest, folder: &str) -> Result<InstalledModule, Str
         version: manifest.version,
         description: manifest.description,
         connector,
+        package: None,
         actions: manifest.actions,
     })
+}
+
+pub(crate) fn validate_manifest_bytes(bytes: &[u8]) -> Result<InstalledModule, String> {
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(format!("{MANIFEST} exceeds {MAX_MANIFEST_BYTES} bytes"));
+    }
+    let manifest = serde_json::from_slice::<Manifest>(bytes).map_err(|error| error.to_string())?;
+    let folder = manifest.id.clone();
+    validate(manifest, &folder)
 }
 
 fn read_manifest(path: &Path, folder: &str) -> Result<InstalledModule, String> {
@@ -233,7 +245,7 @@ fn read_manifest(path: &Path, folder: &str) -> Result<InstalledModule, String> {
     validate(manifest, folder)
 }
 
-fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
+pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
     let mut catalog = ModuleCatalog {
         directory: directory.display().to_string(),
         modules: Vec::new(),
@@ -268,6 +280,9 @@ fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
                 .push("Ignored a module folder whose name is not valid UTF-8.".into());
             continue;
         };
+        if folder.starts_with('.') {
+            continue;
+        }
         if !valid_id(folder) {
             catalog
                 .issues
@@ -275,7 +290,13 @@ fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
             continue;
         }
         match read_manifest(&entry.path().join(MANIFEST), folder) {
-            Ok(module) => catalog.modules.push(module),
+            Ok(mut module) => match crate::module_packages::read_installed_metadata(&entry.path()) {
+                Ok(pkg) => {
+                    module.package = pkg;
+                    catalog.modules.push(module);
+                }
+                Err(error) => catalog.issues.push(format!("{folder}: {error}")),
+            },
             Err(error) => catalog.issues.push(format!("{folder}: {error}")),
         }
     }
