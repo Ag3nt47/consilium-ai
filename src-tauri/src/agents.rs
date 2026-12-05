@@ -1555,7 +1555,7 @@ async fn execute(
     let mut watch_output = true;
     let mut activity_tracker = ActivityTracker::default();
 
-    let mut check_stream = |line: &str, watchdog: &mut RunDeadline| -> Result<(), String> {
+    let mut check_stream = |line: &str, watchdog: &mut RunDeadline| -> Result<bool, String> {
         // Read access only reads files; plan mode isn't documented to block shell tools, so stop here.
         if access == Access::Read && kind == Kind::Antigravity {
             if let Some(command) = streamed_command(kind, line) {
@@ -1630,10 +1630,13 @@ async fn execute(
                 sink(signal);
             }
         }
-        Ok(())
+        Ok(kind == Kind::ClaudeCode
+            && serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|event| event["type"] == "result"))
     };
 
-    let mut process_chunk = |pipe: OutputPipe, chunk: &[u8], watchdog: &mut RunDeadline| -> Result<(), String> {
+    let mut process_chunk = |pipe: OutputPipe, chunk: &[u8], watchdog: &mut RunDeadline| -> Result<bool, String> {
+        let mut completed = false;
         recent_output.push_str(&String::from_utf8_lossy(chunk));
         keep_tail(&mut recent_output, 8_192);
         // Parse progress even without a UI sink (terminal turns and tests). Arbitrary stderr,
@@ -1645,7 +1648,7 @@ async fn execute(
             while let Some(end) = activity_output.find('\n') {
                 let line = activity_output[..end].trim_end_matches('\r').to_string();
                 activity_output.drain(..=end);
-                check_stream(&line, watchdog)?;
+                completed |= check_stream(&line, watchdog)?;
             }
         }
         if let Some(line) = interactive_prompt(&recent_output) {
@@ -1655,7 +1658,7 @@ async fn execute(
                 path.display(),
             ));
         }
-        Ok(())
+        Ok(completed)
     };
 
     let outcome = 'watch: loop {
@@ -1668,8 +1671,23 @@ async fn execute(
                     watch_output = false;
                     continue;
                 };
-                if let Err(why) = process_chunk(pipe, &chunk, &mut watchdog) {
-                    break 'watch Err(why);
+                let completed = match process_chunk(pipe, &chunk, &mut watchdog) {
+                    Ok(completed) => completed,
+                    Err(why) => break 'watch Err(why),
+                };
+                if completed {
+                    // Claude's result record is terminal and contains the complete reply and usage.
+                    // Give the CLI a moment for ordinary shutdown, then preserve that completed
+                    // result even if the provider process hangs while exiting.
+                    let status = tokio::select! {
+                        _ = cancel.cancelled() => break 'watch Err("stopped".to_string()),
+                        status = child.wait() => Some(status),
+                        _ = tokio::time::sleep(CLAUDE_RESULT_EXIT_GRACE) => None,
+                    };
+                    if status.is_none() {
+                        kill_tree(pid, &mut child).await;
+                    }
+                    break 'watch Ok(status);
                 }
                 let now = std::time::Instant::now();
                 let remaining = watchdog.remaining(now);
@@ -1679,11 +1697,12 @@ async fn execute(
                 }
                 deadline.as_mut().reset(tokio::time::Instant::now() + remaining);
             }
-            status = child.wait() => break Ok(status),
+            status = child.wait() => break Ok(Some(status)),
         }
     };
     let status = match outcome {
-        Ok(s) => s.map_err(|e| e.to_string())?,
+        Ok(Some(status)) => Some(status.map_err(|e| e.to_string())?),
+        Ok(None) => None,
         Err(why) => {
             kill_tree(pid, &mut child).await;
             writer.abort();
@@ -1755,14 +1774,21 @@ async fn execute(
         if let Some(e) = claude_stream_error(&stdout) {
             return Err(e);
         }
-        let code = status.code().map_or_else(|| "killed".to_string(), |c| format!("exit {c}"));
+        let code = status
+            .as_ref()
+            .and_then(std::process::ExitStatus::code)
+            .map_or_else(|| "killed".to_string(), |c| format!("exit {c}"));
         let err = stderr.trim();
         let why = if err.is_empty() { String::new() } else { format!(": {}", clip_middle(err, ERROR_TAIL_CHARS)) };
         return Err(format!("Claude CLI ended before reporting a final result ({code}){why}"));
     }
-    if !status.success() || reply.trim().is_empty() {
+    if status.as_ref().is_some_and(|status| !status.success()) || reply.trim().is_empty() {
         let detail = if stderr.trim().is_empty() { stdout } else { stderr };
-        return Err(format!("exit {}: {}", status.code().unwrap_or(-1), tail(&detail)));
+        return Err(format!(
+            "exit {}: {}",
+            status.as_ref().and_then(std::process::ExitStatus::code).unwrap_or(-1),
+            tail(&detail)
+        ));
     }
     Ok(AgentReply {
         text: reply.trim().to_string(),
@@ -1930,6 +1956,9 @@ fn token_usage_from_output(kind: Kind, stdout: &str) -> Option<TokenUsage> {
 
 /// How long to keep reading output after the CLI exits (see `execute`).
 const PIPE_GRACE: Duration = Duration::from_secs(3);
+/// A completed Claude stream should be followed by process exit. Do not discard its final answer
+/// when the provider CLI instead hangs during shutdown.
+const CLAUDE_RESULT_EXIT_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutputPipe {
