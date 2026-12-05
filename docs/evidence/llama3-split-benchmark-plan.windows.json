@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "description": "Matched llama3 split sweep on MSI-AGENT47 with GTX layers 21-32 fixed and the output layer local.",
+  "build": {
+    "llamaCpp": "b12681",
+    "inferenceHost": "MSI-AGENT47",
+    "remoteWorker": "Lukes-MBP",
+    "remoteTunnel": "127.0.0.1:50054"
+  },
+  "executable": "F:\\llama.cpp\\b12681\\llama-bench.exe",
+  "model": "D:\\Ollama\\models\\blobs\\sha256-6a0746a1ec1aef3e7ec53868f220ff6e389f6f8ef87a01d77c96807de94ca2aa",
+  "settings": {
+    "promptTokens": 128,
+    "generationTokens": 32,
+    "repetitions": 3,
+    "threads": 4,
+    "timeoutMs": 420000,
+    "flashAttention": false,
+    "loadMode": "mmap",
+    "repack": false
+  },
+  "cases": [
+    {
+      "id": "direct-vulkan-12",
+      "baseline": true,
+      "args": ["-ngl", "12", "--device", "Vulkan0", "--split-mode", "none", "--tensor-split", "1"],
+      "expected": {
+        "nGpuLayers": 12,
+        "layers": [
+          { "from": 0, "to": 20, "device": "CPU" },
+          { "from": 21, "to": 32, "device": "Vulkan0" }
+        ],
+        "requiredModelBuffers": ["CPU_Mapped", "Vulkan0"],
+        "forbiddenModelBuffers": ["CPU_REPACK"]
+      }
+    },
+    {
+      "id": "split-mac-1",
+      "args": ["--rpc", "127.0.0.1:50054", "-ngl", "13", "--device", "RPC0/Vulkan0", "--split-mode", "layer", "--tensor-split", "1/12"],
+      "expected": {
+        "nGpuLayers": 13,
+        "layers": [
+          { "from": 0, "to": 19, "device": "CPU" },
+          { "from": 20, "to": 20, "device": "RPC0" },
+          { "from": 21, "to": 32, "device": "Vulkan0" }
+        ],
+        "requiredModelBuffers": ["CPU_Mapped", "RPC0[127.0.0.1:50054]", "Vulkan0"],
+        "forbiddenModelBuffers": ["CPU_REPACK"]
+      }
+    },
+    {
+      "id": "split-mac-3",
+      "args": ["--rpc", "127.0.0.1:50054", "-ngl", "15", "--device", "RPC0/Vulkan0", "--split-mode", "layer", "--tensor-split", "3/12"],
+      "expected": {
+        "nGpuLayers": 15,
+        "layers": [
+          { "from": 0, "to": 17, "device": "CPU" },
+          { "from": 18, "to": 20, "device": "RPC0" },
+          { "from": 21, "to": 32, "device": "Vulkan0" }
+        ],
+        "requiredModelBuffers": ["CPU_Mapped", "RPC0[127.0.0.1:50054]", "Vulkan0"],
+        "forbiddenModelBuffers": ["CPU_REPACK"]
+      }
+    },
+    {
+      "id": "split-mac-6",
+      "args": ["--rpc", "127.0.0.1:50054", "-ngl", "18", "--device", "RPC0/Vulkan0", "--split-mode", "layer", "--tensor-split", "6/12"],
+      "expected": {
+        "nGpuLayers": 18,
+        "layers": [
+          { "from": 0, "to": 14, "device": "CPU" },
+          { "from": 15, "to": 20, "device": "RPC0" },
+          { "from": 21, "to": 32, "device": "Vulkan0" }
+        ],
+        "requiredModelBuffers": ["CPU_Mapped", "RPC0[127.0.0.1:50054]", "Vulkan0"],
+        "forbiddenModelBuffers": ["CPU_REPACK"]
+      }
+    }
+  ]
+}
