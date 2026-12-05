@@ -9,8 +9,10 @@ function normalizedSet(values) {
 }
 
 function modelRequirements(model) {
+  const weightsGiB = finitePositive(model.weightsGiB);
   return {
-    memoryGiB: finitePositive(model.weightsGiB) + finitePositive(model.runtimeMemoryGiB),
+    weightsGiB,
+    memoryGiB: weightsGiB ? weightsGiB + finitePositive(model.runtimeMemoryGiB) : 0,
     runners: normalizedSet(model.runners),
     operatingSystems: normalizedSet(model.operatingSystems),
     architectures: normalizedSet(model.architectures),
@@ -22,7 +24,7 @@ function incompatibility(model, host) {
   if (host.enabled === false) return "disabled";
 
   const required = modelRequirements(model);
-  if (!required.memoryGiB) return "invalid model size";
+  if (!required.weightsGiB) return "invalid model size";
   if (finitePositive(host.availableMemoryGiB) < required.memoryGiB) return "not enough memory";
 
   const hostRunners = normalizedSet(host.runners);

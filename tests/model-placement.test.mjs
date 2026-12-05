@@ -87,6 +87,21 @@ test("a host without a model runner is rejected even when the model accepts any 
   assert.deepEqual(placement.candidates, ["runnable"]);
 });
 
+test("runtime overhead cannot make invalid model weights placeable", () => {
+  for (const weightsGiB of [0, undefined, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const placement = planWholeModelPlacement({
+      id: `invalid-${String(weightsGiB)}`,
+      weightsGiB,
+      runtimeMemoryGiB: 1,
+      runners: ["llama-server"],
+    }, hosts);
+
+    assert.equal(placement.hostId, null, `weights ${String(weightsGiB)} must fail closed`);
+    assert.equal(placement.requiredMemoryGiB, 0);
+    assert.match(placement.reason, /invalid model size/);
+  }
+});
+
 test("unplaceable models explain why and catalog planning returns one result per model", () => {
   const placements = planWholeModelPlacements([
     qwen,
