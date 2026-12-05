@@ -73,7 +73,8 @@ The repository includes two copy-ready examples:
   reviews release evidence.
 - [`examples/modules/athena/module.json`](../examples/modules/athena/module.json) reviews Athena Game
   Harness plans, practice evidence, candidate lessons, and Windows preflight evidence. It intentionally has
-  no launch or input-control action while Athena's standalone runtime is not available.
+  no launch or input-control action while Athena's standalone runtime is not available. Its boundaries are
+  mapped to the source plan in the [Athena requirements audit](athena-module-requirements.md).
 
 ## What comes next
 
