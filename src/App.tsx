@@ -3,6 +3,7 @@ import { TypedText, TYPED_THEMES } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
+import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement } from "./reset-forecast.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { observeSidebarFit } from "./sidebar-fit.mjs";
@@ -2449,13 +2450,19 @@ export default function App() {
   }
 
   async function attachPaths(paths: string[]) {
-    if (!current || !paths.length) return;
-    try {
-      const added = await api.attachFiles(current, paths);
-      setPending((p) => [...p, ...added]);
-    } catch (e) {
-      setError(`Couldn't attach: ${e}`);
+    const conversation = current;
+    if (!conversation || !paths.length) return;
+    const result = await attachPathBatch(
+      paths,
+      (path) => api.attachFiles(conversation, [path]),
+      () => conversation === currentRef.current,
+    );
+    if (result.stale || conversation !== currentRef.current) return;
+    if (result.attachments.length) {
+      setPending((previous) => [...previous, ...result.attachments]);
     }
+    const failureMessage = attachmentFailureMessage(result.failures);
+    if (failureMessage) setError(failureMessage);
   }
 
   async function attachPicked() {
