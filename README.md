@@ -75,8 +75,9 @@ install approvals, and administrator boundaries still apply. Modules do not rece
 or an automatic network installer.
 
 See [the module authoring guide](docs/MODULES.md), the checked
-[JSON schema](docs/module.schema.json), and the
-[copy-ready example](examples/modules/release-readiness/module.json).
+[JSON schema](docs/module.schema.json), plus copy-ready
+[release-readiness](examples/modules/release-readiness/module.json) and
+[Athena review](examples/modules/athena/module.json) examples.
 
 ## Downloads
 

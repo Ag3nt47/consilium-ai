@@ -67,8 +67,13 @@ Rules enforced by the app:
 - Unknown manifest fields are rejected so misspellings do not silently weaken an action.
 - A broken module is reported in the menu but does not hide other installed modules.
 
-The repository includes a copy-ready example at
-[`examples/modules/release-readiness/module.json`](../examples/modules/release-readiness/module.json).
+The repository includes two copy-ready examples:
+
+- [`examples/modules/release-readiness/module.json`](../examples/modules/release-readiness/module.json)
+  reviews release evidence.
+- [`examples/modules/athena/module.json`](../examples/modules/athena/module.json) reviews Athena Game
+  Harness plans, practice evidence, candidate lessons, and Windows preflight evidence. It intentionally has
+  no launch or input-control action while Athena's standalone runtime is not available.
 
 ## What comes next
 
