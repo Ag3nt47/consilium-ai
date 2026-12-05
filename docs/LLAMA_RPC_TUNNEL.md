@@ -127,6 +127,13 @@ capacity. A 50/50 comparison is useful only when each host can hold its share.
 Local synthetic tests validate authentication and stream behavior. They do not
 establish two-computer inference, physical Ethernet/Wi-Fi/Bluetooth operation,
 automatic transport failover, or restoration of Llama 3/Qwen to the council.
+The [December 5 transport audit](LLAMA_RPC_TRANSPORT_AUDIT_2026-12-05.md)
+records a completed physical Ethernet trial and a buffer-matched Windows-local
+control. Reaching the same GTX 1060 through loopback RPC reduced prompt
+throughput by 90.19% and generation throughput by 18.52%, without Ethernet or
+TLS in that control. Treat that as an aggregate RPC-boundary cost; the evidence
+does not apportion the loss among synchronization, serialization, socket work,
+and tensor copying.
 For those claims, retain the evidence required by
 [the physical trial](PEERLINK_PHYSICAL_TRIAL.md), including nonzero weight loads
 on both computers and completed generation. This TCP helper needs an IP route;

@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "trialDate": "2026-12-05",
+  "purpose": "Compare direct Vulkan execution with the same GTX 1060 reached through a Windows-local llama.cpp RPC worker, while holding the model, layer placement, buffers, and benchmark settings constant.",
+  "runner": {
+    "name": "llama.cpp",
+    "build": 12681,
+    "commit": "d141011c25781519123be51019441cd710260cb2",
+    "executable": "llama-bench.exe",
+    "rpcWorkerExecutable": "ggml-rpc-server.exe",
+    "rpcWorkerDevice": "Vulkan0"
+  },
+  "model": {
+    "family": "Llama 3 8B",
+    "quantization": "Q4_0",
+    "blobSha256": "6a0746a1ec1aef3e7ec53868f220ff6e389f6f8ef87a01d77c96807de94ca2aa"
+  },
+  "commonSettings": {
+    "promptTokens": 128,
+    "generationTokens": 32,
+    "repetitions": 3,
+    "threads": 4,
+    "gpuLayers": 12,
+    "splitMode": "none",
+    "flashAttention": false,
+    "loadMode": "mmap",
+    "repack": false,
+    "layerPlacement": [
+      {
+        "from": 0,
+        "to": 20,
+        "deviceRole": "CPU"
+      },
+      {
+        "from": 21,
+        "to": 32,
+        "deviceRole": "GTX 1060 Vulkan0, including output"
+      }
+    ]
+  },
+  "controls": {
+    "direct": {
+      "device": "Vulkan0",
+      "artifactDirectory": "F:\\llama.cpp\\split-profiling\\buffer-matched-direct-882babfe67ab417ea7ab91196cee079e",
+      "modelBuffersMiB": {
+        "CPU_Mapped": 2739.47,
+        "Vulkan0": 1698.34
+      },
+      "kvBuffersMiB": {
+        "CPU": 21.0,
+        "Vulkan0": 11.0
+      },
+      "measurements": {
+        "prompt": {
+          "tokensPerSecond": 102.213469,
+          "standardDeviation": 1.413217
+        },
+        "generation": {
+          "tokensPerSecond": 5.836124,
+          "standardDeviation": 0.116121
+        }
+      }
+    },
+    "loopbackRpc": {
+      "device": "RPC0",
+      "transport": "raw TCP loopback",
+      "rpcEndpoint": "127.0.0.1:50053",
+      "artifactDirectory": "F:\\llama.cpp\\split-profiling\\buffer-matched-loopback-3b993b64052f42fa9d853d3079cd279c",
+      "modelBuffersMiB": {
+        "CPU_Mapped": 2739.47,
+        "RPC0": 1698.34
+      },
+      "measurements": {
+        "prompt": {
+          "tokensPerSecond": 10.026,
+          "standardDeviation": 0.478,
+          "changePercent": -90.19
+        },
+        "generation": {
+          "tokensPerSecond": 4.755,
+          "standardDeviation": 0.542,
+          "changePercent": -18.52
+        }
+      }
+    }
+  },
+  "validatedEqualities": [
+    "The direct and loopback cases used the same model blob, prompt and generation lengths, repetitions, thread count, GPU-layer count, split mode, flash-attention setting, load mode, and repack setting.",
+    "Both cases assigned layers 0 through 20 to CPU and layers 21 through 32, including output, to the same GTX 1060 Vulkan device.",
+    "Both cases used CPU_Mapped and no CPU_REPACK buffer.",
+    "CPU and accelerator model-buffer totals matched within 0.02 MiB."
+  ],
+  "macEthernetObservation": {
+    "observedUtc": "2026-12-05T07:17:07Z",
+    "peerRouteInterface": "en4",
+    "hardwarePort": "USB 10/100/1000 LAN",
+    "negotiatedMedia": "1000baseT full-duplex",
+    "mtu": 1500,
+    "wifiInterfaceStatus": "inactive",
+    "ping": {
+      "packetsSent": 10,
+      "packetsReceived": 10,
+      "lossPercent": 0.0,
+      "roundTripMilliseconds": {
+        "minimum": 1.285,
+        "average": 1.673,
+        "maximum": 2.014,
+        "standardDeviation": 0.261
+      }
+    }
+  },
+  "interpretation": {
+    "measured": "Crossing the llama.cpp RPC boundary on the same Windows host reduced prompt throughput by 90.19 percent and generation throughput by 18.52 percent under the validated controls.",
+    "supportedConclusion": "Ethernet, TLS, Mac memory pressure, and cross-host routing are not required for the dominant observed penalty because none participated in the loopback case.",
+    "causalLimit": "The control measures the RPC boundary as a whole. It does not apportion the loss among command dispatch, synchronization, serialization, socket operations, and host-staged tensor copies."
+  },
+  "precisionNote": "Direct measurements retain raw JSON precision. Loopback measurements and standard deviations retain the precision printed by the validated Windows comparison."
+}
