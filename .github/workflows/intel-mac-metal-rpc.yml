@@ -1,9 +1,9 @@
-name: Intel Mac Metal RPC trial build
+name: Intel Mac Metal RPC sync-timing build
 
 on:
   push:
     branches:
-      - ai/gpt-lukes-mbp/intel-metal-rpc-ci
+      - ai/claude-lukes-mbp/rpc-sync-timing
     paths:
       - .github/workflows/intel-mac-metal-rpc.yml
 
@@ -16,15 +16,75 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - name: Check out trial workflow
-        uses: actions/checkout@v7
-
       - name: Check out pinned llama.cpp
         uses: actions/checkout@v7
         with:
           repository: ggml-org/llama.cpp
           ref: d141011c25781519123be51019441cd710260cb2
           path: llama.cpp
+
+      # Diagnostic only: times the worker-side backend wait that is otherwise hidden inside the
+      # client's GET_TENSOR round trip. Prints nothing unless GGML_RPC_SYNC_TIMING is set.
+      - name: Patch worker sync timing
+        working-directory: llama.cpp
+        shell: python3 {0}
+        run: |
+          import pathlib
+          p = pathlib.Path("ggml/src/ggml-rpc/ggml-rpc.cpp")
+          src = p.read_text()
+          edits = [
+              ("void rpc_server::sync_all_backends() {\n"
+               "    for (ggml_backend_t backend : backends) {\n"
+               "        ggml_backend_synchronize(backend);\n"
+               "    }\n"
+               "}\n",
+               "void rpc_server::sync_all_backends() {\n"
+               "    static const bool rpc_sync_timing = std::getenv(\"GGML_RPC_SYNC_TIMING\") != nullptr;\n"
+               "    const auto t0 = std::chrono::steady_clock::now();\n"
+               "    for (ggml_backend_t backend : backends) {\n"
+               "        ggml_backend_synchronize(backend);\n"
+               "    }\n"
+               "    if (rpc_sync_timing) {\n"
+               "        const auto t1 = std::chrono::steady_clock::now();\n"
+               "        fprintf(stderr, \"[rpc-sync-timing] sync t_ms=%.3f ms=%.3f\\n\",\n"
+               "            std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(),\n"
+               "            std::chrono::duration<double, std::milli>(t1 - t0).count());\n"
+               "    }\n"
+               "}\n"),
+              ("bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response) {\n"
+               "    sync_all_backends();\n",
+               "bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response) {\n"
+               "    static const bool rpc_sync_timing = std::getenv(\"GGML_RPC_SYNC_TIMING\") != nullptr;\n"
+               "    const auto gt0 = std::chrono::steady_clock::now();\n"
+               "    sync_all_backends();\n"
+               "    const auto gt1 = std::chrono::steady_clock::now();\n"),
+              ("    ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);\n"
+               "    return true;\n"
+               "}\n",
+               "    ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);\n"
+               "    if (rpc_sync_timing) {\n"
+               "        const auto gt2 = std::chrono::steady_clock::now();\n"
+               "        fprintf(stderr, \"[rpc-sync-timing] get_tensor t_ms=%.3f size=%\" PRIu64 \" sync_ms=%.3f copy_ms=%.3f\\n\",\n"
+               "            std::chrono::duration<double, std::milli>(gt0.time_since_epoch()).count(), request.size,\n"
+               "            std::chrono::duration<double, std::milli>(gt1 - gt0).count(),\n"
+               "            std::chrono::duration<double, std::milli>(gt2 - gt1).count());\n"
+               "    }\n"
+               "    return true;\n"
+               "}\n"),
+          ]
+          for old, new in edits:
+              n = src.count(old)
+              if n != 1:
+                  raise SystemExit(f"expected 1 match, found {n}: {old.splitlines()[0]}")
+              src = src.replace(old, new)
+          if "#include <cstdio>" not in src:
+              src = src.replace("#include <array>\n", "#include <array>\n#include <cstdio>\n#include <cstdlib>\n", 1)
+          p.write_text(src)
+          print("patched", p)
+
+      - name: Show patch
+        working-directory: llama.cpp
+        run: git diff --stat && git diff
 
       - name: Configure Metal and RPC build
         working-directory: llama.cpp
@@ -40,26 +100,29 @@ jobs:
           -DCMAKE_INSTALL_RPATH='@loader_path'
           -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
 
-      - name: Build RPC trial binaries
+      - name: Build RPC worker
         working-directory: llama.cpp
-        run: cmake --build build --config Release --parallel 2 --target ggml-rpc-server llama-bench llama-server
+        run: cmake --build build --config Release --parallel 3 --target ggml-rpc-server
 
-      - name: Verify x64 Metal bundle
+      - name: Verify x64 Metal bundle and patch
         working-directory: llama.cpp
         run: |
           file build/bin/ggml-rpc-server | grep 'x86_64'
           test -n "$(find build/bin -maxdepth 1 -type f -name '*metal*.dylib' -print -quit)"
+          grep -l 'rpc-sync-timing' build/bin/*.dylib build/bin/ggml-rpc-server
           otool -L build/bin/ggml-rpc-server
-          find build/bin -maxdepth 1 -type f -print | sort
+          find build/bin -maxdepth 1 -print | sort
 
-      - name: Package trial bundle
+      - name: Package worker bundle
         working-directory: llama.cpp
-        run: tar -czf ../llama-b12681-intel-metal-rpc.tar.gz -C build/bin .
+        run: |
+          tar -czf ../llama-b12681-intel-metal-rpc-sync-timing.tar.gz -C build/bin .
+          shasum -a 256 ../llama-b12681-intel-metal-rpc-sync-timing.tar.gz
 
-      - name: Upload trial bundle
+      - name: Upload worker bundle
         uses: actions/upload-artifact@v7
         with:
-          name: llama-b12681-intel-metal-rpc
-          path: llama-b12681-intel-metal-rpc.tar.gz
+          name: llama-b12681-intel-metal-rpc-sync-timing
+          path: llama-b12681-intel-metal-rpc-sync-timing.tar.gz
           archive: false
           retention-days: 7
