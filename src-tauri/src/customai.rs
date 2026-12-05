@@ -45,6 +45,17 @@ pub struct ModelCapability {
     pub runner: String,
 }
 
+/// Non-secret local-model settings exposed to the placement UI. Provider addresses and keys are
+/// deliberately absent; a remote host is identified only by its authenticated PeerLink node id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalModel {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub runner: String,
+    pub host: Option<String>,
+}
+
 static PATH: OnceLock<PathBuf> = OnceLock::new();
 static LIST: RwLock<Vec<&'static Agent>> = RwLock::new(Vec::new());
 static WRITE: Mutex<()> = Mutex::new(());
@@ -231,6 +242,20 @@ pub fn local_model_capabilities() -> Vec<ModelCapability> {
         .collect()
 }
 
+pub fn local_models() -> Vec<LocalModel> {
+    load().into_iter()
+        .filter(|entry| entry.local && !entry.model.is_empty() && validate(entry).is_ok())
+        .take(MAX_AIS)
+        .map(|entry| LocalModel {
+            id: entry.id,
+            name: entry.name,
+            model: entry.model,
+            runner: runner(&entry.base_url),
+            host: entry.host,
+        })
+        .collect()
+}
+
 /// Adds an AI and returns its @mention id.
 pub fn add(name: &str, base_url: &str, model: &str, local: bool) -> Result<String, String> {
     let _g = WRITE.lock().unwrap();
@@ -318,5 +343,10 @@ mod tests {
             agent: "qwen".into(), model: "qwen2.5:3b".into(), runner: "ollama".into(),
         }).unwrap();
         assert!(!encoded.contains("http") && !encoded.contains("key"));
+        let listed = serde_json::to_string(&LocalModel {
+            id: "qwen".into(), name: "Qwen".into(), model: "qwen2.5:3b".into(),
+            runner: "ollama".into(), host: Some("peer-node".into()),
+        }).unwrap();
+        assert!(!listed.contains("http") && !listed.contains("key"));
     }
 }

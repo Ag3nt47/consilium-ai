@@ -25,6 +25,7 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
   const [busy, setBusy] = useState(false);
   const [ollamaModels, setOllamaModels] = useState<OllamaModel[]>([]);
   const [probingOllama, setProbingOllama] = useState(false);
+  const [placementRevision, setPlacementRevision] = useState(0);
 
   function pick(i: number) {
     setPreset(i);
@@ -62,6 +63,7 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
     setBusy(true);
     try {
       const id = await api.importOllamaModel(m, url.trim() ? url.trim() : undefined);
+      setPlacementRevision((revision) => revision + 1);
       onAdded(id);
     } catch (e) {
       onError(String(e));
@@ -79,6 +81,7 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
       setName("");
       setUrl("");
       setModel("");
+      setPlacementRevision((revision) => revision + 1);
       onAdded(id);
     } catch (e) {
       onError(String(e));
@@ -101,7 +104,7 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
         ))}
       </div>
       {preset >= 0 && <p className="muted small">{PRESETS[preset].hint}</p>}
-      <LocalModelFit availableGiB={availableGiB} ollamaModels={ollamaModels} />
+      <LocalModelFit availableGiB={availableGiB} ollamaModels={ollamaModels} refreshKey={placementRevision} />
       <div className="custom-ai-fields">
         <label>
           Name <span className="muted small">(you'll @mention it by this)</span>

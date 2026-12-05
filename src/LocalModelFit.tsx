@@ -1,16 +1,28 @@
-import { useState } from "react";
-import { api, type OllamaModel } from "./api";
+import { useEffect, useState } from "react";
+import { api, type LocalModelConfig, type OllamaModel } from "./api";
 
 import { equalSplitMemoryGiB, gib, ggufShardError, modelFit, weightBudgets } from "./model-fit.mjs";
+import { compatibleModelHosts, planWholeModelPlacement, type ModelHostCapacity } from "./model-placement.mjs";
 
-type Device = { id: number | string; name: string; memory: string; runners?: string[]; platform?: string };
+type Device = {
+  id: number | string;
+  name: string;
+  memory: string;
+  runners?: string[];
+  platform?: string;
+  os?: string;
+  architecture?: string;
+  modelCapabilities?: { agent: string; model: string; runner: string }[];
+};
 const memoryInput = (gib: number) => (Math.floor(Math.max(0, gib) * 10) / 10).toFixed(1);
-const runnerNames = new Set(["ollama", "llama-cli", "llama-server", "ggml-rpc-server", "rpc-server"]);
+const runnerNames = new Set(["ollama", "lm-studio", "openai-compatible", "llama-cli", "llama-server", "ggml-rpc-server", "rpc-server"]);
 const deviceName = (name: string) => name.trim().toLowerCase();
+const emptyOllamaModels: OllamaModel[] = [];
 
-export function LocalModelFit({ availableGiB, ollamaModels = [] }: {
+export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, refreshKey = 0 }: {
   availableGiB?: number;
   ollamaModels?: OllamaModel[];
+  refreshKey?: number;
 }) {
   const [devices, setDevices] = useState<Device[]>([]);
   const [nextId, setNextId] = useState(1);
@@ -27,6 +39,31 @@ export function LocalModelFit({ availableGiB, ollamaModels = [] }: {
   const [scanning, setScanning] = useState(false);
   const [scanStatus, setScanStatus] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
+  const [localModels, setLocalModels] = useState<LocalModelConfig[]>([]);
+  const [modelWeights, setModelWeights] = useState<Record<string, string>>({});
+  const [placementModes, setPlacementModes] = useState<Record<string, "auto" | "manual">>({});
+  const [manualHosts, setManualHosts] = useState<Record<string, string>>({});
+  const [placementStatus, setPlacementStatus] = useState<Record<string, string>>({});
+  const [savingPlacement, setSavingPlacement] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    api.localModels().then((models) => {
+      if (!live) return;
+      setLocalModels(models);
+      setManualHosts((previous) => Object.fromEntries(models.map((entry) => [
+        entry.id,
+        previous[entry.id] ?? entry.host ?? "local",
+      ])));
+      setModelWeights((previous) => Object.fromEntries(models.map((entry) => {
+        const installed = ollamaModels.find((model) => model.name === entry.model && model.size > 0);
+        return [entry.id, previous[entry.id] ?? (installed ? String(installed.size / 2 ** 30) : "")];
+      })));
+    }).catch(() => {
+      if (live) setLocalModels([]);
+    });
+    return () => { live = false; };
+  }, [refreshKey, ollamaModels]);
   const host = hostMemory ?? scannedHostMemory ?? (availableGiB && availableGiB > 0 ? memoryInput(availableGiB) : "");
   const hostName = "This computer";
   const usedNames = new Set([deviceName(hostName)]);
@@ -47,6 +84,89 @@ export function LocalModelFit({ availableGiB, ollamaModels = [] }: {
   const exportableSplits = splits.filter(({ allocation }) => allocation.every(({ name }) => !name.includes("=")));
   const capacities = weightBudgets(budgets, overhead);
   const totalCapacity = capacities.reduce((total, device) => total + device.capacity, 0);
+  const parsedOverhead = Number(overhead);
+  const runtimeMemoryGiB = Number.isFinite(parsedOverhead) ? Math.max(0, parsedOverhead) : 0;
+
+  function placementHosts(entry: LocalModelConfig): ModelHostCapacity[] {
+    const localRunners = new Set([entry.runner, ...(hostRunners ?? [])]);
+    const routable = devices.filter((device) => included.has(device) && typeof device.id === "string");
+    return [
+      {
+        id: "local",
+        name: hostName,
+        availableMemoryGiB: Number(host),
+        runners: [...localRunners],
+        local: true,
+        connected: true,
+      },
+      ...routable.map((device) => {
+        const exact = (device.modelCapabilities ?? []).filter((capability) =>
+          capability.agent === entry.id && capability.model === entry.model);
+        return {
+          id: String(device.id),
+          name: device.name,
+          availableMemoryGiB: Number(device.memory),
+          runners: [...new Set(exact.map((capability) => capability.runner))],
+          os: device.os,
+          architecture: device.architecture,
+          connected: true,
+        };
+      }),
+    ];
+  }
+
+  function placementFor(entry: LocalModelConfig) {
+    const weightsGiB = Number(modelWeights[entry.id]);
+    const request = {
+      id: entry.id,
+      weightsGiB,
+      runtimeMemoryGiB,
+      runners: [entry.runner],
+    };
+    const hosts = placementHosts(entry);
+    const compatible = compatibleModelHosts(request, hosts, { preferLocal: true });
+    const mode = placementModes[entry.id] ?? "auto";
+    const currentHostId = entry.host ?? "local";
+    const preferredHostId = manualHosts[entry.id] ?? currentHostId;
+    const placement = planWholeModelPlacement(request, hosts, {
+      currentHostId: mode === "auto" ? currentHostId : undefined,
+      preferredHostId: mode === "manual" ? preferredHostId : undefined,
+      preferLocal: true,
+    });
+    if (mode === "manual" && placement.hostId !== preferredHostId) {
+      return {
+        ...placement,
+        hostId: null,
+        hostName: null,
+        source: "unavailable" as const,
+        reason: "The manually selected host is disconnected, too small, or does not advertise this exact model and runner.",
+        compatible,
+      };
+    }
+    return { ...placement, compatible };
+  }
+
+  async function savePlacement(entry: LocalModelConfig) {
+    const placement = placementFor(entry);
+    if (!placement.hostId) return;
+    setSavingPlacement(entry.id);
+    setPlacementStatus((previous) => ({ ...previous, [entry.id]: "" }));
+    try {
+      const hostId = placement.hostId === "local" ? null : placement.hostId;
+      await api.setLocalModelHost(entry.id, hostId);
+      setLocalModels((previous) => previous.map((model) =>
+        model.id === entry.id ? { ...model, host: hostId } : model));
+      setManualHosts((previous) => ({ ...previous, [entry.id]: placement.hostId! }));
+      setPlacementStatus((previous) => ({
+        ...previous,
+        [entry.id]: `${entry.name} will run on ${placement.hostName}.`,
+      }));
+    } catch (error) {
+      setPlacementStatus((previous) => ({ ...previous, [entry.id]: String(error) }));
+    } finally {
+      setSavingPlacement(null);
+    }
+  }
 
   const showEqualTarget = preferSplit && budgets.length > 1;
   const equalTarget = (weights: number) => {
@@ -129,9 +249,22 @@ export function LocalModelFit({ availableGiB, ollamaModels = [] }: {
         const totalMiB = report.total_memory_mb ?? 0;
         const availableMiB = report.available_memory_mb ?? totalMiB * (1 - report.memory_percent / 100);
         const memory = Math.max(0, Math.min(totalMiB, availableMiB)) / 1024;
-        const runners = report.tools?.filter((tool) => runnerNames.has(tool)) ?? [];
+        const capabilities = report.model_capabilities ?? [];
+        const runners = [...new Set([
+          ...(report.tools?.filter((tool) => runnerNames.has(tool)) ?? []),
+          ...capabilities.map((capability) => capability.runner),
+        ])];
         const platform = [report.os, report.build_arch].filter(Boolean).join(" ");
-        return { id, name, memory: memoryInput(memory), runners, platform };
+        return {
+          id,
+          name,
+          memory: memoryInput(memory),
+          runners,
+          platform,
+          os: report.os,
+          architecture: report.build_arch,
+          modelCapabilities: capabilities,
+        };
       });
       setDevices((previous) => [
         ...previous.filter((device) => typeof device.id === "number"),
@@ -152,12 +285,92 @@ export function LocalModelFit({ availableGiB, ollamaModels = [] }: {
 
   return (
     <details className="small">
-      <summary>Check local model memory</summary>
-      <p className="muted">Use the paired-computer scan or enter usable memory after leaving room for the OS and other apps. Count unified memory once.</p>
+      <summary>Plan local model memory and hosts</summary>
+      <p className="muted">Use the paired-computer scan or enter usable memory after leaving room for the OS and other apps. Count unified memory once. Whole-model placement keeps every model on one computer.</p>
       <button type="button" className="btn ghost small-btn" disabled={scanning} onClick={() => void scanPeers()}>
         {scanning ? "Checking paired computers…" : "Check paired computers"}
       </button>
       {scanStatus && <p className="muted" role="status">{scanStatus}</p>}
+      {localModels.length > 0 && (
+        <section className="whole-model-placement" aria-label="Whole-model placement">
+          <h4>Whole-model placement</h4>
+          <p className="muted small">
+            Automatic placement chooses and saves one compatible host now. Manual placement pins the model to your choice. A paired host must be connected and advertise the exact AI, model, and runner; Consilium never falls back to another host silently.
+          </p>
+          {localModels.map((entry) => {
+            const placement = placementFor(entry);
+            const mode = placementModes[entry.id] ?? "auto";
+            const manual = manualHosts[entry.id] ?? entry.host ?? "local";
+            const current = entry.host
+              ? devices.find((device) => String(device.id) === entry.host)?.name ?? entry.host
+              : hostName;
+            const manualAvailable = placement.compatible.some((candidate) => candidate.id === manual);
+            return (
+              <div className="whole-model-card" key={entry.id}>
+                <div className="row wrap">
+                  <strong>{entry.name}</strong>
+                  <span className="muted"><code>{entry.model}</code> · {entry.runner}</span>
+                  <span className="muted">Current host: {current}</span>
+                </div>
+                <div className="whole-model-controls">
+                  <label>
+                    Model weight files (GiB)
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={modelWeights[entry.id] ?? ""}
+                      onChange={(event) => setModelWeights((previous) => ({
+                        ...previous,
+                        [entry.id]: event.target.value,
+                      }))}
+                      placeholder="Required for placement"
+                    />
+                  </label>
+                  <label>
+                    Placement mode
+                    <select value={mode} onChange={(event) => setPlacementModes((previous) => ({
+                      ...previous,
+                      [entry.id]: event.target.value === "manual" ? "manual" : "auto",
+                    }))}>
+                      <option value="auto">Automatic</option>
+                      <option value="manual">Manual</option>
+                    </select>
+                  </label>
+                  {mode === "manual" && (
+                    <label>
+                      Model host
+                      <select value={manual} onChange={(event) => setManualHosts((previous) => ({
+                        ...previous,
+                        [entry.id]: event.target.value,
+                      }))}>
+                        {!manualAvailable && <option value={manual}>Unavailable: {current}</option>}
+                        {placement.compatible.map((candidate) => (
+                          <option key={candidate.id} value={candidate.id}>{candidate.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+                <p className={placement.hostId ? "placement-rationale" : "placement-rationale unavailable"} role="status">
+                  {placement.reason} Requires {gib(placement.requiredMemoryGiB)} including the {gib(runtimeMemoryGiB)} runtime allowance.
+                </p>
+                <div className="row end">
+                  <button
+                    type="button"
+                    className="btn primary small-btn"
+                    disabled={!placement.hostId || savingPlacement === entry.id}
+                    onClick={() => void savePlacement(entry)}
+                  >
+                    {savingPlacement === entry.id ? "Saving…" : "Save model host"}
+                  </button>
+                </div>
+                {placementStatus[entry.id] && <p className="muted small" role="status">{placementStatus[entry.id]}</p>}
+              </div>
+            );
+          })}
+        </section>
+      )}
       <div className="custom-ai-fields">
         <label>
           This computer usable memory (GiB)

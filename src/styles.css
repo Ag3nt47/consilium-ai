@@ -4186,6 +4186,36 @@ button.attachment {
   align-items: center;
   gap: 8px;
 }
+.whole-model-placement {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0;
+}
+.whole-model-placement h4 { margin: 0; }
+.whole-model-card {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+}
+.whole-model-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+.whole-model-controls label { display: grid; gap: 4px; }
+.placement-rationale {
+  margin: 0;
+  padding: 7px 9px;
+  border-left: 3px solid var(--accent);
+  background: rgba(46, 204, 113, 0.08);
+}
+.placement-rationale.unavailable {
+  border-left-color: #e09f3e;
+  background: rgba(224, 159, 62, 0.08);
+}
 
 /* Failover & Redundant Routes */
 .failover-intro-callout {
