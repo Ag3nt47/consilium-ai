@@ -8,7 +8,7 @@ use crate::peer_protocol::{PacketKind, PeerPacket};
 use crate::store::TokenUsage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +17,7 @@ pub const REQUEST_KIND: &str = "model_request";
 pub const RESPONSE_KIND: &str = "model_response";
 const MAX_REQUEST_CHARS: usize = 850_000;
 const MAX_REPLY_CHARS: usize = 850_000;
+const MAX_REQUEST_AGE_MS: u64 = 120_000;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ModelRequest {
@@ -47,7 +48,11 @@ struct Waiting {
     sender: oneshot::Sender<ModelResponse>,
 }
 
-static WAITING: Mutex<HashMap<String, Waiting>> = Mutex::new(HashMap::new());
+static WAITING: OnceLock<Mutex<HashMap<String, Waiting>>> = OnceLock::new();
+
+fn waiting() -> &'static Mutex<HashMap<String, Waiting>> {
+    WAITING.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn active_nodes() -> Vec<String> {
     crate::link_handle()
@@ -147,7 +152,7 @@ pub(crate) async fn run(
     }
 
     let (sender, receiver) = oneshot::channel();
-    WAITING.lock().unwrap().insert(
+    waiting().lock().unwrap().insert(
         request_id.clone(),
         Waiting {
             node_id: node_id.to_string(),
@@ -157,7 +162,7 @@ pub(crate) async fn run(
     if let Err(error) =
         link.send_connected_to(node_id, PacketKind::Chat, envelope(REQUEST_KIND, text))
     {
-        WAITING.lock().unwrap().remove(&request_id);
+        waiting().lock().unwrap().remove(&request_id);
         return Err(format!("No compatible model host: {error}"));
     }
 
@@ -166,7 +171,7 @@ pub(crate) async fn run(
         _ = cancel.cancelled() => Err("stopped".into()),
         _ = tokio::time::sleep(timeout) => Err("The paired model host timed out.".into()),
     };
-    WAITING.lock().unwrap().remove(&request_id);
+    waiting().lock().unwrap().remove(&request_id);
     let response = result?;
     if let Some(error) = response.error {
         return Err(error);
@@ -199,6 +204,10 @@ fn valid_request(request: &ModelRequest) -> bool {
             <= MAX_REQUEST_CHARS
 }
 
+fn request_is_fresh(timestamp_ms: u64, now_ms: u64) -> bool {
+    timestamp_ms.abs_diff(now_ms) <= MAX_REQUEST_AGE_MS
+}
+
 fn send_response(node_id: &str, response: ModelResponse) {
     let Ok(text) = serde_json::to_string(&response) else {
         return;
@@ -211,6 +220,12 @@ fn send_response(node_id: &str, response: ModelResponse) {
 /// Starts one local inference request after `peer_sync` has accepted and deduplicated its
 /// authenticated packet. The response is sent only to the requesting node.
 pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
+    // A request admitted while connected can remain in PeerLink's reliable outbox if the
+    // connection drops before acknowledgement. Never start that work after a later reconnect,
+    // when the originating turn may already have timed out or been cancelled.
+    if !request_is_fresh(packet.timestamp_ms, crate::store::now_ms()) {
+        return;
+    }
     let Ok(request) = serde_json::from_str::<ModelRequest>(text) else {
         return;
     };
@@ -218,16 +233,17 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
         return;
     }
     if !crate::customai::local_model_capabilities()
-            .iter()
-            .any(|capability| {
-                capability.agent == request.agent && capability.model == request.model
-            })
+        .iter()
+        .any(|capability| capability.agent == request.agent && capability.model == request.model)
     {
-        send_response(&packet.node_id, ModelResponse {
-            request_id: request.request_id,
-            reply: None,
-            error: Some("The model is no longer configured on its selected host.".into()),
-        });
+        send_response(
+            &packet.node_id,
+            ModelResponse {
+                request_id: request.request_id,
+                reply: None,
+                error: Some("The model is no longer configured on its selected host.".into()),
+            },
+        );
         return;
     }
     let node_id = packet.node_id.clone();
@@ -280,7 +296,7 @@ pub(crate) fn take_response(packet: &PeerPacket, text: &str) {
         return;
     };
     let waiting = {
-        let mut waiting = WAITING.lock().unwrap();
+        let mut waiting = waiting().lock().unwrap();
         if !waiting
             .get(&response.request_id)
             .is_some_and(|pending| pending.node_id == packet.node_id)
@@ -374,5 +390,8 @@ mod tests {
             agent: "../qwen".into(),
             ..request
         }));
+        assert!(request_is_fresh(1_000, 1_000 + MAX_REQUEST_AGE_MS));
+        assert!(!request_is_fresh(1_000, 1_001 + MAX_REQUEST_AGE_MS));
+        assert!(!request_is_fresh(1_001 + MAX_REQUEST_AGE_MS, 1_000));
     }
 }
