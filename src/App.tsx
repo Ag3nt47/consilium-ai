@@ -3705,72 +3705,75 @@ export default function App() {
                 {paletteKey}
               </button>
             </div>
-            <button
-              title="Ask every AI for a concise report of completed work, current work, blockers, uncommitted changes and next step"
-              className="btn ghost status-request compact-action"
-              onClick={requestStatus}
-              disabled={!current || !members.length || requestingStatus}
-              aria-label={requestingStatus ? "Requesting status from every AI" : "Request status from every AI"}
-            >
-              <span className="topbar-action-icon" aria-hidden="true">{requestingStatus ? "…" : "↻"}</span>
-              <span className="topbar-action-label">{requestingStatus ? "Requesting…" : "Status"}</span>
-            </button>
-            <button
-              title="Restart Consilium on this computer or linked computers"
-              className="btn ghost compact-action restart-action"
-              onClick={openRestartModal}
-              aria-label="Restart Consilium"
-            >
-              <span className="topbar-action-icon" aria-hidden="true">⟳</span>
-              <span className="topbar-action-label">Restart</span>
-            </button>
-            <button
-              title="Open the audit log: every approval, request, update, council change, phone message and error, newest first"
-              className={`btn ghost compact-action ${auditOpen ? "on" : ""}`}
-              onClick={() => setAuditOpen((o) => !o)}
-              disabled={!current}
-              aria-label="Open audit log"
-            >
-              <span className="topbar-action-icon" aria-hidden="true">≡</span>
-              <span className="topbar-action-label">Audit</span>
-            </button>
-            <button
-              title="Inspect a GitHub repo: a sandboxed copy that runs none of its code, then a report"
-              className={`btn ghost compact-action ${repoOpen ? "on" : ""}`}
-              onClick={() => setRepoOpen((o) => !o)}
-              aria-label="Inspect a GitHub repository"
-            >
-              <span className="topbar-action-icon repo-icon" aria-hidden="true">&lt;/&gt;</span>
-              <span className="topbar-action-label">Repos</span>
-            </button>
-            <button
-              title="Review, merge or discard isolated copies made by Full-capacity AIs"
-              className={`btn ghost compact-action ${branchesOpen ? "on" : ""}`}
-              onClick={() => setBranchesOpen((o) => !o)}
-              aria-label="AI Branches and Worktrees"
-            >
-              <span className="topbar-action-icon" aria-hidden="true">⑂</span>
-              <span className="topbar-action-label">Branches</span>
-            </button>
-            <button
-              title="Copy the whole conversation to the clipboard as Markdown"
-              className="btn ghost compact-action"
-              onClick={exportCurrent}
-              disabled={!events.length}
-              aria-label="Copy conversation as Markdown"
-            >
-              <span className="topbar-action-icon" aria-hidden="true">⧉</span>
-              <span className="topbar-action-label">Copy</span>
-            </button>
-            <button
-              title="Delete this conversation permanently"
-              className="btn ghost danger compact-action"
-              onClick={deleteCurrent}
-              aria-label="Delete conversation permanently"
-            >
-              <span className="topbar-action-icon" aria-hidden="true">⌫</span>
-              <span className="topbar-action-label">Delete</span>
-            </button>
+            <div className="topbar-tools collapsible-toolbar">
+              <span className="toolbar-handle" aria-hidden="true" title="More actions: hover, or press Tab to reach them">&#8943;</span>
+              <button
+                title="Ask every AI for a concise report of completed work, current work, blockers, uncommitted changes and next step"
+                className="btn ghost status-request compact-action"
+                onClick={requestStatus}
+                disabled={!current || !members.length || requestingStatus}
+                aria-label={requestingStatus ? "Requesting status from every AI" : "Request status from every AI"}
+              >
+                <span className="topbar-action-icon" aria-hidden="true">{requestingStatus ? "…" : "↻"}</span>
+                <span className="topbar-action-label">{requestingStatus ? "Requesting…" : "Status"}</span>
+              </button>
+              <button
+                title="Restart Consilium on this computer or linked computers"
+                className="btn ghost compact-action restart-action"
+                onClick={openRestartModal}
+                aria-label="Restart Consilium"
+              >
+                <span className="topbar-action-icon" aria-hidden="true">⟳</span>
+                <span className="topbar-action-label">Restart</span>
+              </button>
+              <button
+                title="Open the audit log: every approval, request, update, council change, phone message and error, newest first"
+                className={`btn ghost compact-action ${auditOpen ? "on" : ""}`}
+                onClick={() => setAuditOpen((o) => !o)}
+                disabled={!current}
+                aria-label="Open audit log"
+              >
+                <span className="topbar-action-icon" aria-hidden="true">≡</span>
+                <span className="topbar-action-label">Audit</span>
+              </button>
+              <button
+                title="Inspect a GitHub repo: a sandboxed copy that runs none of its code, then a report"
+                className={`btn ghost compact-action ${repoOpen ? "on" : ""}`}
+                onClick={() => setRepoOpen((o) => !o)}
+                aria-label="Inspect a GitHub repository"
+              >
+                <span className="topbar-action-icon repo-icon" aria-hidden="true">&lt;/&gt;</span>
+                <span className="topbar-action-label">Repos</span>
+              </button>
+              <button
+                title="Review, merge or discard isolated copies made by Full-capacity AIs"
+                className={`btn ghost compact-action ${branchesOpen ? "on" : ""}`}
+                onClick={() => setBranchesOpen((o) => !o)}
+                aria-label="AI Branches and Worktrees"
+              >
+                <span className="topbar-action-icon" aria-hidden="true">⑂</span>
+                <span className="topbar-action-label">Branches</span>
+              </button>
+              <button
+                title="Copy the whole conversation to the clipboard as Markdown"
+                className="btn ghost compact-action"
+                onClick={exportCurrent}
+                disabled={!events.length}
+                aria-label="Copy conversation as Markdown"
+              >
+                <span className="topbar-action-icon" aria-hidden="true">⧉</span>
+                <span className="topbar-action-label">Copy</span>
+              </button>
+              <button
+                title="Delete this conversation permanently"
+                className="btn ghost danger compact-action"
+                onClick={deleteCurrent}
+                aria-label="Delete conversation permanently"
+              >
+                <span className="topbar-action-icon" aria-hidden="true">⌫</span>
+                <span className="topbar-action-label">Delete</span>
+              </button>
+            </div>
           </div>
         </header>
 
@@ -3980,7 +3983,7 @@ export default function App() {
               autoRun={!!council?.auto_run_commands || chatAutoRun}
             />
           )}
-          <div className="composer-controls">
+          <div className="composer-controls collapsible-ask">
             <span className="section-label">Ask</span>
             {members.map((a) => (
               <label
