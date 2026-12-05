@@ -543,6 +543,14 @@ fn elevated_command_in_request(request: &str) -> Option<String> {
 /// cover only a non-elevated install; elevation still needs an `ELEVATED_COMMAND_JSON` approval.
 pub const INSTALL_GRANT_PREFIX: &str = "install\u{0}";
 
+/// Whether a `REQUEST:` asks for a privileged install or administrator approval that must always
+/// be answered by a real human message rather than Auto-run.
+pub fn requires_human_approval(request: &str) -> bool {
+    let lower = request.to_ascii_lowercase();
+    lower.contains(&ELEVATED_COMMAND_MARKER.to_ascii_lowercase())
+        || lower.contains(&crate::toolbox::INSTALL_COMMAND_MARKER.to_ascii_lowercase())
+}
+
 fn command_in_request(request: &str, marker: &str) -> Option<String> {
     if request.matches(ELEVATED_COMMAND_MARKER).count() + request.matches(crate::toolbox::INSTALL_COMMAND_MARKER).count() != 1 {
         return None;
@@ -1901,6 +1909,10 @@ mod tests {
         asked.requests = vec![both.into()];
         approved.text = format!("Approved: {both}");
         assert!(elevated_command_grants(&[asked, approved], "claude").is_empty());
+        assert!(requires_human_approval(request));
+        assert!(requires_human_approval(both));
+        assert!(requires_human_approval(r#"Approve? elevated_command_json: "sudo id""#));
+        assert!(!requires_human_approval("May I push to main?"));
     }
 
     #[test]

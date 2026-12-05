@@ -75,8 +75,10 @@ fn unanswered_owned(since_human: &[Event]) -> Vec<(String, String)> {
             if is_auto_note(e) {
                 for line in e.text.lines() {
                     if let Some(r) = line.trim().strip_prefix(APPROVED) {
-                        if let Some(i) = asked.iter().position(|(who, a)| a.trim() == r.trim() && (e.to.is_empty() || e.to.contains(who))) {
-                            asked.remove(i);
+                        if !crate::prompt::requires_human_approval(r) {
+                            if let Some(i) = asked.iter().position(|(who, a)| a.trim() == r.trim() && (e.to.is_empty() || e.to.contains(who))) {
+                                asked.remove(i);
+                            }
                         }
                     }
                 }
@@ -151,7 +153,14 @@ pub fn wake(
 ) -> Wake {
     let open: Vec<_> = local.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since = &events[since_human_start(events)..];
-    let asking = if auto_run { unanswered_owned(since) } else { vec![] };
+    let asking: Vec<(String, String)> = if auto_run {
+        unanswered_owned(since)
+            .into_iter()
+            .filter(|(_, r)| !crate::prompt::requires_human_approval(r))
+            .collect()
+    } else {
+        vec![]
+    };
     let mut wake = Wake::default();
     for id in candidates {
         let asks = asking.iter().any(|(asker, _)| asker == id);
@@ -291,13 +300,15 @@ pub fn decide_with(events: &[Event], board: &Board, auto_run: bool, boxes_pendin
     let mut open: Vec<_> = board.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since_human = &events[since_human_start(events)..];
     let waiting = unanswered(since_human);
-    if open.is_empty() && (waiting.is_empty() || !auto_run) {
+    let (_manual, auto_approvable): (Vec<String>, Vec<String>) =
+        waiting.iter().cloned().partition(|r| crate::prompt::requires_human_approval(r));
+    if open.is_empty() && (auto_approvable.is_empty() || !auto_run) {
         return Decision::Stop;
     }
-    // In an auto-run chat every waiting request is approved, every time, however many rounds have
-    // run; approvals don't count as rounds.
-    if !waiting.is_empty() && auto_run {
-        let approved = waiting.iter().map(|r| format!("{APPROVED}{}", r.trim())).collect::<Vec<_>>().join("\n");
+    // In an auto-run chat ordinary requests are approved, every time, however many rounds have
+    // run; approvals don't count as rounds. Install and elevation requests still wait for the human.
+    if !auto_approvable.is_empty() && auto_run {
+        let approved = auto_approvable.iter().map(|r| format!("{APPROVED}{}", r.trim())).collect::<Vec<_>>().join("\n");
         return Decision::Continue(format!("{PREFIX}: {AUTO_APPROVED}:\n{approved}\nGo ahead with what you asked."));
     }
     // In an auto-run chat a box that is running, or about to, reports back by itself and starts
@@ -955,5 +966,58 @@ mod tests {
         ];
         let w = wake(&events, &board(Status::Doing, 1), &members, true, |_| false);
         assert_eq!((w.woken.len(), w.skipped_waiting, w.skipped_no_task), (0, 1, 1));
+    }
+
+    #[test]
+    fn auto_run_never_approves_install_or_elevation_requests() {
+        let install_req = r#"Install this for the stated task? INSTALL_COMMAND_JSON: "pip install foo""#;
+        let elevated_req = r#"Approve one elevated command on macos? ELEVATED_COMMAND_JSON: "sudo id""#;
+        let members = ids(&["gpt", "claude"]);
+        let b = board(Status::Doing, 1);
+
+        // Even with no open tasks, an install/elevation request does not wake an idle asker or auto-approve.
+        let install_only = vec![
+            ev(1, 10, "human", "message", "go", vec![]),
+            ev(2, 20, "gpt", "error", &format!("ChatGPT couldn't answer.\nREQUEST: {install_req}"), vec![install_req.into()]),
+        ];
+        assert!(targets(&install_only, &Board::default(), &members, true).is_empty());
+        assert_eq!(decide(&install_only, &Board::default(), true), Decision::Stop);
+
+        // With open work, auto-run pauses for human approval instead of posting Approved:.
+        let Decision::Pause(note) = decide(&install_only, &b, true) else {
+            panic!("auto-run must pause for manual install approval");
+        };
+        assert!(note.contains(install_req), "{note}");
+        assert!(!note.contains(APPROVED), "{note}");
+
+        // Same for elevation, and ordinary requests still auto-approve without consuming the privileged one.
+        let mixed = vec![
+            ev(1, 10, "human", "message", "go", vec![]),
+            ev(2, 20, "gpt", "error", &format!("REQUEST: {elevated_req}"), vec![elevated_req.into()]),
+            ev(3, 25, "claude", "message", "REQUEST: push branch?", vec!["push branch?".into()]),
+        ];
+        let Decision::Continue(approved_note) = decide(&mixed, &b, true) else {
+            panic!("ordinary request should still auto-approve");
+        };
+        assert!(approved_note.contains("Approved: push branch?"), "{approved_note}");
+        assert!(!approved_note.contains(elevated_req), "{approved_note}");
+
+        let mut after_mixed = mixed.clone();
+        after_mixed.push(ev(4, 30, CONSILIUM, "system", &approved_note, vec![]));
+        let Decision::Pause(paused) = decide(&after_mixed, &b, true) else {
+            panic!("privileged request must still pause after ordinary request is approved");
+        };
+        assert!(paused.contains(elevated_req), "{paused}");
+
+        // Even if a prior Auto-continue note falsely wrote Approved: for an install request, ignore it.
+        let legacy_poisoned = vec![
+            ev(1, 10, "human", "message", "go", vec![]),
+            ev(2, 20, "gpt", "error", &format!("REQUEST: {install_req}"), vec![install_req.into()]),
+            ev(3, 30, CONSILIUM, "system", &format!("{PREFIX}: {AUTO_APPROVED}:\n{APPROVED}{install_req}\nGo ahead."), vec![]),
+        ];
+        let Decision::Pause(still_waiting) = decide(&legacy_poisoned, &b, true) else {
+            panic!("poisoned consilium auto-approval must not mark install request answered");
+        };
+        assert!(still_waiting.contains(install_req), "{still_waiting}");
     }
 }

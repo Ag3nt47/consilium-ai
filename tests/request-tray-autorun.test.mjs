@@ -24,3 +24,8 @@ test("the tray leaves out boxes auto-run is running but keeps ones the human sta
   assert.match(app, /if \(cmd\.has\(key\) && !hiddenFromTray\(key, backendRunning, runningCommands\)\) found\.push/);
   assert.match(app, /running: busyCommands,/);
 });
+
+test("auto-continue notes never mark install or elevation requests as approved in the UI", () => {
+  assert.match(app, /function requiresHumanApproval\(request: string\): boolean/);
+  assert.match(app, /if \(!request \|\| requiresHumanApproval\(request\)\) continue;/);
+});
