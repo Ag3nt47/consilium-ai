@@ -378,6 +378,10 @@ function withdraws(withdrawal: string, request: string): boolean {
   return w.length >= 12 && (r.startsWith(w) || w.startsWith(r));
 }
 
+function requiresHumanApproval(request: string): boolean {
+  return /(?:INSTALL_COMMAND_JSON|ELEVATED_COMMAND_JSON):/i.test(request);
+}
+
 function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   const out = new Map<string, RequestResolution>();
   const waiting = new Map<string, string[]>();
@@ -386,13 +390,15 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   for (const e of events) {
     // In an auto-run chat, Consilium approves waiting requests on the human's behalf, one
     // "Approved: <request>" line each in an auto-continue note (src-tauri/src/autocontinue.rs).
+    // Install and elevation requests still require a real human approval.
     if (e.sender === "consilium" && e.text.startsWith("Auto-continue")) {
       for (const line of e.text.split("\n")) {
         const request = /^Approved:\s*(.+)$/.exec(line.trim())?.[1].trim();
-        const key = request ? waiting.get(request)?.shift() : undefined;
+        if (!request || requiresHumanApproval(request)) continue;
+        const key = waiting.get(request)?.shift();
         if (!key) continue;
         out.set(key, "approved");
-        if (!waiting.get(request!)?.length) waiting.delete(request!);
+        if (!waiting.get(request)?.length) waiting.delete(request);
       }
       continue;
     }

@@ -300,9 +300,58 @@ fn words(segment: &str) -> Vec<String> {
         .collect()
 }
 
+/// Words of a segment with quoted runs kept whole (quotes removed), so a quoted executable path
+/// containing spaces, such as `"C:\Program Files\PowerShell\7\pwsh.exe"`, stays one word.
+/// Backslashes are literal (Windows paths). Hazard checks use this alongside `words` and flag a
+/// command if either reading finds a hazard, so neither tokenization can hide one.
+pub(crate) fn quoted_words(segment: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    for ch in segment.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                started = true;
+            }
+            None if ch.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(current);
+    }
+    out.into_iter()
+        .map(|w| w.trim_matches(|c: char| matches!(c, ',' | '(' | ')')).to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether `arg` selects a PowerShell command string: `-Command` or any unambiguous prefix of it
+/// (`-c`, `-co`, `-com`, …), with `-` or `/`, optionally followed by `:`.
+pub(crate) fn powershell_command_flag(arg: &str) -> bool {
+    let arg = arg.trim_end_matches(':');
+    let Some(rest) = arg.strip_prefix('-').or_else(|| arg.strip_prefix('/')) else { return false };
+    !rest.is_empty() && "command".starts_with(rest)
+}
+
 /// Whether one shell segment installs software system-wide (outside the project).
 pub fn install_segment(segment: &str) -> bool {
-    let words = words(segment);
+    install_words(words(segment)) || install_words(quoted_words(segment))
+}
+
+fn install_words(words: Vec<String>) -> bool {
     let mut start = 0;
     while start < words.len() && matches!(words[start].as_str(), "sudo" | "doas" | "env" | "command" | "gsudo") {
         start += 1;
@@ -347,7 +396,11 @@ pub fn install_segment(segment: &str) -> bool {
         }
         "rea" => sub == "setup",
         "install-module" | "install-package" => true,
-        "powershell" | "pwsh" | "sh" | "bash" | "zsh" | "cmd" => args
+        "powershell" | "pwsh" => args
+            .iter()
+            .position(|a| powershell_command_flag(a))
+            .is_some_and(|i| install_command_inner(&args[i + 1..].join(" "))),
+        "sh" | "bash" | "zsh" | "cmd" => args
             .iter()
             .position(|a| matches!(a.as_str(), "-c" | "/c" | "-command" | "-lc"))
             .is_some_and(|i| install_command_inner(&args[i + 1..].join(" "))),
@@ -437,7 +490,10 @@ fn starts_downloader(segment: &str) -> bool {
             return true;
         }
     }
-    let words = words(segment);
+    starts_downloader_words(words(segment)) || starts_downloader_words(quoted_words(segment))
+}
+
+fn starts_downloader_words(words: Vec<String>) -> bool {
     let mut start = 0;
     while start < words.len() {
         while start < words.len() && environment_assignment(&words[start]) {
@@ -467,10 +523,13 @@ fn starts_downloader(segment: &str) -> bool {
         return true;
     }
     if matches!(command_program(program), "powershell" | "pwsh" | "sh" | "bash" | "zsh" | "cmd") {
+        let powershell = matches!(command_program(program), "powershell" | "pwsh");
         let args = &words[start + 1..];
         return args
             .iter()
-            .position(|arg| matches!(arg.as_str(), "-c" | "/c" | "-command" | "-lc"))
+            .position(|arg| {
+                matches!(arg.as_str(), "-c" | "/c" | "-command" | "-lc") || powershell && powershell_command_flag(arg)
+            })
             .is_some_and(|index| starts_downloader(&args[index + 1..].join(" ")));
     }
     false
@@ -556,6 +615,36 @@ mod tests {
         ] {
             assert!(!install_command(command), "ordinary work should be allowed: {command}");
         }
+    }
+
+    #[test]
+    fn quoted_wrapper_paths_with_spaces_cannot_hide_installs() {
+        for command in [
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "cargo install ripgrep""#,
+            r#""C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "cargo install ripgrep""#,
+            r#"'C:\Program Files\PowerShell\7\pwsh.exe' -c "winget install Widget""#,
+            r#"pwsh -NoProfile -Com "cargo install ripgrep""#,
+            r#"pwsh -NoProfile -Command: "npm install -g widget""#,
+        ] {
+            assert!(install_command(command), "should require approval: {command}");
+        }
+        for command in [
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "cargo test""#,
+            r#"git commit -m "brew install notes""#,
+        ] {
+            assert!(!install_command(command), "should allow: {command}");
+        }
+    }
+
+    #[test]
+    fn quoted_words_keep_quoted_runs_whole() {
+        assert_eq!(
+            quoted_words(r#""C:\Program Files\pwsh.exe" -Command "cargo install x""#),
+            vec![r"c:\program files\pwsh.exe", "-command", "cargo install x"]
+        );
+        assert!(powershell_command_flag("-c") && powershell_command_flag("-com"));
+        assert!(powershell_command_flag("/command") && powershell_command_flag("-command:"));
+        assert!(!powershell_command_flag("-commands") && !powershell_command_flag("-") && !powershell_command_flag("-noprofile"));
     }
 
     #[test]
