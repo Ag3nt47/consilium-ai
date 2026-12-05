@@ -16,8 +16,10 @@ use tokio_util::sync::CancellationToken;
 pub const REQUEST_KIND: &str = "model_request";
 pub const RESPONSE_KIND: &str = "model_response";
 pub const CANCEL_KIND: &str = "model_cancel";
-const MAX_REQUEST_CHARS: usize = 850_000;
-const MAX_REPLY_CHARS: usize = 850_000;
+/// Bounds decoded model content independently of PeerLink's wire-frame limit.
+const MAX_CONTENT_BYTES: usize = 850_000;
+/// Leaves room for PeerLink's authenticated packet fields around the shared-event payload.
+const MAX_ENVELOPE_BYTES: usize = crate::peer_protocol::MAX_FRAME_BYTES - 4_096;
 const MAX_REQUEST_AGE_MS: u64 = 120_000;
 const MAX_EARLY_CANCELS: usize = 1_024;
 
@@ -201,6 +203,13 @@ fn envelope(kind: &str, text: String) -> serde_json::Value {
     })
 }
 
+/// JSON is nested twice (model message inside shared event inside authenticated packet), so raw
+/// character or inner-JSON limits are insufficient: quotes, slashes and controls expand again.
+fn transfer_envelope(kind: &str, text: String) -> Option<serde_json::Value> {
+    let payload = envelope(kind, text);
+    (serde_json::to_vec(&payload).ok()?.len() <= MAX_ENVELOPE_BYTES).then_some(payload)
+}
+
 fn send_cancel(node_id: &str, request_id: &str) {
     let Ok(text) = serde_json::to_string(&ModelCancel {
         request_id: request_id.to_string(),
@@ -250,9 +259,11 @@ pub(crate) async fn run(
         prompt: prompt.to_string(),
     };
     let text = serde_json::to_string(&request).map_err(|error| error.to_string())?;
-    if text.chars().count() > MAX_REQUEST_CHARS {
+    if request.system.len().saturating_add(request.prompt.len()) > MAX_CONTENT_BYTES {
         return Err("The local-model prompt is too large for paired-computer routing.".into());
     }
+    let payload = transfer_envelope(REQUEST_KIND, text)
+        .ok_or("The local-model prompt is too large for paired-computer routing.")?;
 
     let (sender, receiver) = oneshot::channel();
     waiting().lock().unwrap().insert(
@@ -262,9 +273,7 @@ pub(crate) async fn run(
             sender,
         },
     );
-    if let Err(error) =
-        link.send_connected_to(node_id, PacketKind::Chat, envelope(REQUEST_KIND, text))
-    {
+    if let Err(error) = link.send_connected_to(node_id, PacketKind::Chat, payload) {
         waiting().lock().unwrap().remove(&request_id);
         return Err(format!("No compatible model host: {error}"));
     }
@@ -298,24 +307,31 @@ fn valid_request(request: &ModelRequest) -> bool {
             .model
             .chars()
             .any(|character| character.is_control() || character.is_whitespace())
-        && request
-            .system
-            .chars()
-            .count()
-            .saturating_add(request.prompt.chars().count())
-            <= MAX_REQUEST_CHARS
+        && request.system.len().saturating_add(request.prompt.len()) <= MAX_CONTENT_BYTES
 }
 
 fn request_is_fresh(timestamp_ms: u64, now_ms: u64) -> bool {
     timestamp_ms.abs_diff(now_ms) <= MAX_REQUEST_AGE_MS
 }
 
+fn response_payload(mut response: ModelResponse) -> Option<serde_json::Value> {
+    let text = serde_json::to_string(&response).ok()?;
+    if let Some(payload) = transfer_envelope(RESPONSE_KIND, text) {
+        return Some(payload);
+    }
+    response.reply = None;
+    response.error = Some("The paired model reply was too large to transfer safely.".into());
+    transfer_envelope(RESPONSE_KIND, serde_json::to_string(&response).ok()?)
+}
+
 fn send_response(node_id: &str, response: ModelResponse) {
-    let Ok(text) = serde_json::to_string(&response) else {
+    let Some(payload) = response_payload(response) else {
         return;
     };
     if let Some(link) = crate::link_handle() {
-        let _ = link.send_connected_to(node_id, PacketKind::Chat, envelope(RESPONSE_KIND, text));
+        // Inference starts only while the selected host is connected, but a completed response is
+        // still useful after a short outage. Queue it for this exact paired node until reconnect.
+        let _ = link.send_to(node_id, PacketKind::Chat, payload);
     }
 }
 
@@ -392,15 +408,10 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
             return;
         }
         let response = match result {
-            Ok((text, usage, model)) if text.chars().count() <= MAX_REPLY_CHARS => ModelResponse {
+            Ok((text, usage, model)) => ModelResponse {
                 request_id: request.request_id,
                 reply: Some(PeerReply { text, usage, model }),
                 error: None,
-            },
-            Ok(_) => ModelResponse {
-                request_id: request.request_id,
-                reply: None,
-                error: Some("The paired model reply was too large to transfer safely.".into()),
             },
             Err(error) => ModelResponse {
                 request_id: request.request_id,
@@ -530,6 +541,41 @@ mod tests {
         assert!(request_is_fresh(1_000, 1_000 + MAX_REQUEST_AGE_MS));
         assert!(!request_is_fresh(1_000, 1_001 + MAX_REQUEST_AGE_MS));
         assert!(!request_is_fresh(1_001 + MAX_REQUEST_AGE_MS, 1_000));
+    }
+
+    #[test]
+    fn serialized_transfer_limits_count_utf8_and_json_escaping() {
+        let request = ModelRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            agent: "qwen".into(),
+            model: "qwen:3b".into(),
+            system: String::new(),
+            prompt: "\\".repeat(MAX_CONTENT_BYTES / 2),
+        };
+        assert!(valid_request(&request), "raw request bytes remain bounded");
+        assert!(
+            transfer_envelope(REQUEST_KIND, serde_json::to_string(&request).unwrap()).is_none(),
+            "nested JSON escaping is measured before PeerLink admission",
+        );
+
+        let response = ModelResponse {
+            request_id: request.request_id,
+            reply: Some(PeerReply {
+                text: "\\".repeat(MAX_CONTENT_BYTES / 2),
+                usage: None,
+                model: "qwen:3b".into(),
+            }),
+            error: None,
+        };
+        let payload = response_payload(response).expect("bounded fallback response");
+        assert!(serde_json::to_vec(&payload).unwrap().len() <= MAX_ENVELOPE_BYTES);
+        let decoded: ModelResponse =
+            serde_json::from_str(payload["text"].as_str().unwrap()).unwrap();
+        assert!(decoded.reply.is_none());
+        assert_eq!(
+            decoded.error.as_deref(),
+            Some("The paired model reply was too large to transfer safely.")
+        );
     }
 
     #[test]
