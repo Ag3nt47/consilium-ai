@@ -2177,10 +2177,6 @@ struct NormalizedCommand {
     command: String,
 }
 
-fn is_trusted_codex_wrapper(wrapper: &ShellWrapper) -> bool {
-    is_trusted_codex_wrapper_for(wrapper, cfg!(windows))
-}
-
 fn is_trusted_codex_wrapper_for(wrapper: &ShellWrapper, is_windows: bool) -> bool {
     match wrapper.shell {
         WrapperShell::Bash => {
@@ -2257,10 +2253,6 @@ fn is_trusted_codex_wrapper_for(wrapper: &ShellWrapper, is_windows: bool) -> boo
                 )
         }
     }
-}
-
-fn same_wrapper(a: &ShellWrapper, b: &ShellWrapper) -> bool {
-    same_wrapper_for(a, b, cfg!(windows))
 }
 
 fn same_wrapper_for(a: &ShellWrapper, b: &ShellWrapper, is_windows: bool) -> bool {
@@ -2362,6 +2354,7 @@ fn normalized_grants_match_for(cmd: &NormalizedCommand, granted: &str, is_window
 /// `cmd[.exe] /c`, or `powershell[.exe]|pwsh[.exe] [-NoProfile] [-NoLogo] -Command`) whose
 /// payload is one complete executable quoted script argument with no trailing tokens, operators,
 /// or redirections. Preserves executable path and startup flags; never unwraps recursively.
+#[cfg(test)]
 fn unwrap_single_shell_wrapper(command: &str) -> Option<ShellWrapper> {
     unwrap_single_shell_wrapper_for(command, cfg!(windows))
 }
