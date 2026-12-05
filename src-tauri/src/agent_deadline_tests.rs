@@ -105,6 +105,16 @@ async fn stderr_between_stdout_chunks_does_not_break_progress() {
 }
 
 #[tokio::test]
+async fn a_completed_claude_result_survives_a_cli_shutdown_hang() {
+    let started = std::time::Instant::now();
+    let reply = fixture("result-hang", FIXTURE_IDLE, &CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(reply, "finished");
+    assert!(started.elapsed() < FIXTURE_IDLE);
+}
+
+#[tokio::test]
 async fn raw_output_does_not_keep_a_stalled_turn_alive() {
     let error = tokio::time::timeout(
         Duration::from_secs(20),
