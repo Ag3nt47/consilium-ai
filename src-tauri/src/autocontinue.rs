@@ -8,12 +8,13 @@
 //!   goes quiet. Another computer's AIs' requests are answered there and don't hold this one up.
 //!   In an auto-run chat the request is approved on the human's behalf after `DELAY_SECS` (time
 //!   to click Deny first) and work goes on, every time, with no limit;
-//! - after `MAX_ROUNDS` automatic rounds since the human's last message;
+//! - in a normal chat, after `MAX_ROUNDS` automatic rounds since the human's last message.
+//!   Auto-run has no arbitrary round cap: it carries on while the task board keeps progressing;
 //! - when `IDLE_ROUNDS` automatic rounds in a row changed nothing on the board, which is what
 //!   waiting on a build, or every AI being out of usage, looks like. In a chat where the human
 //!   turned on "Auto-run this chat" (`auto_run`) it takes `AUTO_RUN_IDLE_ROUNDS`, and a command
 //!   box reporting back during a round counts as progress, since commands there report back by
-//!   themselves. Otherwise 25 rounds of every AI saying "still waiting" burn everyone's usage.
+//!   themselves. Without this idle stop, repeated "still waiting" answers would burn usage.
 //!
 //! The decision is worked out from the conversation and its board alone, so it survives restarts.
 //! Any message from the human starts the count again; the human's Stop button never continues.
@@ -34,8 +35,6 @@ pub const AUTO_RUN_IDLE_ROUNDS: usize = 3;
 pub const DELAY_SECS: u64 = 20;
 /// The same in a chat where the human turned on Auto-run: they chose not to step in each time.
 pub const AUTO_RUN_DELAY_SECS: u64 = 5;
-/// Automatic rounds allowed after each message from the human in an Auto-run chat.
-pub const AUTO_RUN_MAX_ROUNDS: usize = 25;
 /// While a command box holds rounds back, how often auto-continue looks again.
 pub const RECHECK_SECS: u64 = 30;
 const TASKS_IN_CONTINUE_NOTE: usize = 5;
@@ -324,10 +323,9 @@ pub fn decide_with(events: &[Event], board: &Board, auto_run: bool, boxes_pendin
         ));
     }
     let rounds: Vec<&&Event> = notes.iter().filter(|n| !n.text.starts_with(&format!("{PREFIX} paused"))).collect();
-    let max_rounds = if auto_run { AUTO_RUN_MAX_ROUNDS } else { MAX_ROUNDS };
-    if rounds.len() >= max_rounds {
+    if !auto_run && rounds.len() >= MAX_ROUNDS {
         return Decision::Pause(format!(
-            "{PREFIX} paused after {max_rounds} rounds on its own. {} task(s) are still open; send any message to carry on.",
+            "{PREFIX} paused after {MAX_ROUNDS} rounds on its own. {} task(s) are still open; send any message to carry on.",
             open.len()
         ));
     }
@@ -361,11 +359,15 @@ pub fn decide_with(events: &[Event], board: &Board, auto_run: bool, boxes_pendin
     if omitted > 0 {
         list.push_str(&format!("; {omitted} more on the task board"));
     }
+    let round = if auto_run {
+        format!("round {}", rounds.len() + 1)
+    } else {
+        format!("round {} of {MAX_ROUNDS}", rounds.len() + 1)
+    };
     Decision::Continue(format!(
-        "{PREFIX} (round {} of {max_rounds}): {} task(s) still open: {list}. Carry on with the task you own, or take an \
+        "{PREFIX} ({round}): {} task(s) still open: {list}. Carry on with the task you own, or take an \
          open one nobody owns. Don't repeat work another AI reports done. If you are only waiting on something \
          (a build, GitHub's checks, a reset), say so in one line and change nothing.",
-        rounds.len() + 1,
         open.len()
     ))
 }
@@ -619,7 +621,7 @@ mod tests {
         events.push(remote);
         assert_eq!(targets(&events, &Board::default(), &members, true), members, "a peer note cannot acknowledge our asker");
         let mut remote_notes = vec![ev(1, 10, "human", "message", "go", vec![])];
-        for i in 0..AUTO_RUN_MAX_ROUNDS as u64 {
+        for i in 0..(MAX_ROUNDS * 4) as u64 {
             let mut note = auto(i + 2, i + 20); note.via = Some("other-computer".into()); remote_notes.push(note);
         }
         let mut pause = ev(99, 99, CONSILIUM, "system", "Auto-continue paused: waiting there", vec![]);
@@ -824,11 +826,14 @@ mod tests {
             capped.push(auto(2 + i, 20 + i));
         }
         assert!(matches!(decide(&capped, &board(Status::Doing, 1000), true), Decision::Continue(_)), "auto-run allows more rounds");
-        let mut capped = vec![ev(1, 10, "human", "message", "go", vec![])];
-        for i in 0..AUTO_RUN_MAX_ROUNDS as u64 {
-            capped.push(auto(2 + i, 20 + i));
+        let mut progressing = vec![ev(1, 10, "human", "message", "go", vec![])];
+        for i in 0..(MAX_ROUNDS * 4) as u64 {
+            progressing.push(auto(2 + i, 20 + i));
         }
-        assert!(matches!(decide(&capped, &board(Status::Doing, 1000), true), Decision::Pause(t) if t.contains("rounds on its own")));
+        assert!(
+            matches!(decide(&progressing, &board(Status::Doing, 1000), true), Decision::Continue(t) if t.contains("round 33")),
+            "Auto-run has no arbitrary cap while the task board is still progressing",
+        );
         let asked = vec![
             ev(1, 10, "human", "message", "go", vec![]),
             ev(2, 20, "claude", "message", "REQUEST: ok?", vec!["ok?".into()]),

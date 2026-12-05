@@ -284,7 +284,7 @@ static READ: Mutex<std::collections::BTreeMap<String, std::collections::BTreeMap
     Mutex::new(std::collections::BTreeMap::new());
 /// This computer's council members that are ready to answer, for the roll call in each heartbeat.
 static COUNCIL: Mutex<Vec<String>> = Mutex::new(Vec::new());
-const MAX_ROLL: usize = 16;
+pub(crate) const MAX_ROLL: usize = 16;
 
 /// Records which council members here are ready to answer (installed, not out of usage).
 pub fn set_council(ids: Vec<String>) {

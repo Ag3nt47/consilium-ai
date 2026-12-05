@@ -392,6 +392,14 @@ impl Engine {
         if event.sender == "human" {
             let _ = crate::waiting::clear_conversation(self.store.dir(), id);
         }
+        // A retried board snapshot reuses its saved Consilium event. Its assigned work is already
+        // visible to a running turn, and an answer after the event proves a completed dispatch.
+        if event.sender == council::CONSILIUM
+            && event.kind == "system"
+            && (self.busy(id) || self.answered(id, event.seq))
+        {
+            return;
+        }
         let members: Vec<String> = self
             .config
             .get()
@@ -508,6 +516,85 @@ impl Engine {
         }).cloned().collect()
     }
 
+    /// Canonical task-owner ids for every ready AI on this computer and authenticated linked
+    /// computers. The normal flagship/local tier rule still applies, so offline models remain
+    /// standby unless no paid model is ready anywhere.
+    fn ready_task_owners(&self, conversation: &str) -> Vec<String> {
+        let members = self.config.get().members;
+        let mut ready = self.automatic_members(conversation, &members);
+        if let Some(link) = crate::link_handle() {
+            for peer in link.status().peers.into_iter().filter(|peer| peer.connected) {
+                let computer = link.peer_name(&peer.node_id);
+                ready.extend(
+                    peer.handshake
+                        .into_iter()
+                        .filter(|ai| ai.side == "there")
+                        .map(move |ai| crate::prompt::handle(&ai.ai, &computer).trim_start_matches('@').to_string()),
+                );
+            }
+        }
+        let mut seen = HashSet::new();
+        ready.retain(|owner| {
+            seen.insert(owner.clone())
+                && crate::tasks::owner_agent(owner).is_some_and(|agent| {
+                    !crate::switched::is_off(self.store.dir(), conversation, agent)
+                })
+        });
+        select_tier_targets(
+            &ready,
+            |owner| crate::tasks::owner_agent(owner).is_some_and(crate::agents::is_local_id),
+            |_| true,
+        )
+    }
+
+    /// Reassigns unfinished tasks whose owners are benched. Mirrors ask the computer that owns
+    /// the shared board to perform the same authenticated change, so ownership never forks.
+    fn reassign_exhausted_tasks(self: &Arc<Self>, conversation: &str, exhausted: &[String]) -> Result<Option<Event>, String> {
+        let pending = crate::tasks::has_pending_reassignment(self.store.dir(), conversation);
+        if exhausted.is_empty() && !pending {
+            return Ok(None);
+        }
+        if crate::peer_sync::is_mirror(conversation) {
+            crate::peer_sync::request_task_reassignment(conversation, exhausted)?;
+            return Ok(None);
+        }
+        let ready = self.ready_task_owners(conversation);
+        let Some(note) = crate::tasks::reassign_unavailable(
+            self.store.dir(),
+            conversation,
+            exhausted,
+            &ready,
+        )? else {
+            return Ok(None);
+        };
+        let event = self
+            .store
+            .load(conversation)?
+            .into_iter()
+            .rev()
+            .find(|event| {
+                event.sender == council::CONSILIUM
+                    && event.kind == "system"
+                    && event.text == note
+            })
+            .map(Ok)
+            .unwrap_or_else(|| self.note(conversation, &note))?;
+        crate::peer_sync::share_board(conversation);
+        crate::tasks::acknowledge_reassignment(self.store.dir(), conversation, &note)?;
+        Ok(Some(event))
+    }
+
+    /// Applies an authenticated linked computer's exhaustion report on the authoritative board,
+    /// then immediately dispatches the newly assigned local work. Remote assignees wake when the
+    /// resulting board snapshot reaches their computer.
+    pub(crate) fn receive_task_reassignment(self: &Arc<Self>, conversation: &str, exhausted: &[String]) -> Result<Option<Event>, String> {
+        let event = self.reassign_exhausted_tasks(conversation, exhausted)?;
+        if event.is_some() {
+            self.auto_continue(conversation);
+        }
+        Ok(event)
+    }
+
     /// Tiered candidate selection: flagship paid models take work first; local offline models act
     /// as silent standby fallback when all active flagship models exhaust their quota or rate limits.
     pub fn tier_targets(&self, candidates: &[String]) -> Vec<String> {
@@ -620,14 +707,46 @@ impl Engine {
         }));
     }
 
+    /// If every possible owner is exhausted, resume at the first known reset without requiring a
+    /// human message. Startup catch-up covers an app restart before the timer fires.
+    fn resume_after_exhaustion(self: &Arc<Self>, conv: &str, reset_at: u64) {
+        let engine = self.clone();
+        let conv = conv.to_string();
+        let wait = reset_at.saturating_sub(crate::store::now_ms()).max(1);
+        (self.spawn)(Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            engine.auto_continue(&conv);
+        }));
+    }
+
     fn auto_continue(self: &Arc<Self>, conv: &str) {
         if !self.config.get().auto_continue || self.busy(conv) {
             return;
         }
+        let all_members = self.config.get().members;
+        let now = crate::store::now_ms();
+        let exhausted: Vec<(String, u64)> = all_members
+            .iter()
+            .filter_map(|member| self.bench.until(member, now).map(|until| (member.clone(), until)))
+            .collect();
+        let before = crate::tasks::load(self.store.dir(), conv);
+        let owned = crate::autocontinue::local_board(&before, &all_members, &prompt::here_slug());
+        let exhausted_ids: Vec<String> = exhausted
+            .iter()
+            .map(|(member, _)| member)
+            .filter(|member| {
+                owned.tasks.iter().any(|task| {
+                    task.status != crate::tasks::Status::Done
+                        && task.owner.as_ref() == Some(*member)
+                })
+            })
+            .cloned()
+            .collect();
+        let reassigned = self.reassign_exhausted_tasks(conv, &exhausted_ids).ok().flatten().is_some();
         let events = self.store.load(conv).unwrap_or_default();
         let board = crate::tasks::load(self.store.dir(), conv);
         let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
-        let members = self.automatic_members(conv, &self.config.get().members);
+        let members = self.automatic_members(conv, &all_members);
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
         let wake = crate::autocontinue::wake(&events, &local, &members, auto_run, |agent| {
@@ -645,6 +764,16 @@ impl Engine {
             && crate::autocontinue::pending_boxes(&events, crate::store::now_ms(), |id, i| {
                 crate::runcmd::was_started(&started, conv, id, i) && !crate::runcmd::is_running(id, i)
             });
+        if !reassigned && targets.is_empty() {
+            if let Some(reset_at) = exhausted.iter().map(|(_, until)| *until).min() {
+                if owned.tasks.iter().any(|task| {
+                    matches!(task.status, crate::tasks::Status::Todo | crate::tasks::Status::Doing)
+                        && task.owner.as_ref().is_some_and(|owner| exhausted_ids.contains(owner))
+                }) {
+                    self.resume_after_exhaustion(conv, reset_at);
+                }
+            }
+        }
         match crate::autocontinue::decide_with(&decision_events, &board, auto_run, pending) {
             crate::autocontinue::Decision::Continue(note) => {
                 if !targets.is_empty() {
@@ -1750,6 +1879,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retried_board_wake_dispatches_after_busy_and_never_starts_twice() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("retried board wake").unwrap().id;
+        save_board(&app, &conv, "gpt", crate::tasks::Status::Doing);
+        let event = app
+            .store
+            .append_imported(
+                &conv,
+                council::CONSILIUM,
+                "system",
+                vec![],
+                "Tasks: the shared board was updated on PC.",
+                None,
+                Some("tasks:node-a/t1".into()),
+            )
+            .unwrap();
+        let other_lock = term.store.try_turn_lock(&conv).expect("the other process is busy");
+        let starts = AtomicUsize::new(0);
+
+        app.from_linked(&conv, &event, &|| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "a failed dispatch consumes nothing");
+        drop(other_lock);
+
+        app.from_linked(&conv, &event, &|| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        until_idle(&[&app, &term], &conv).await;
+        app.from_linked(&conv, &event, &|| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(said(&app, &conv), vec!["gpt: ChatGPT heard: ".to_string()]);
+        assert!(!app.busy(&conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn said(engine: &Engine, conv: &str) -> Vec<String> {
         engine.store.load(conv).unwrap().into_iter().filter(|e| e.kind == "message").map(|e| format!("{}: {}", e.sender, e.text)).collect()
     }
@@ -1825,21 +1998,96 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_benched_owner_cannot_wake_idle_available_peers() {
+    async fn a_benched_owner_hands_its_task_to_an_available_ai() {
         let (app, term, dir) = pair(1);
         let conv = app.store.create("quota-held automatic work").unwrap().id;
         save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
         app.bench.bench("claude", store::now_ms() + 600_000, true);
         app.auto_continue(&conv);
-        assert!(!app.busy(&conv));
-        assert!(app.store.load(&conv).unwrap().is_empty(), "no automatic note or answer while only owner is benched");
+        until_idle(&[&app, &term], &conv).await;
+        let board = crate::tasks::load(app.store.dir(), &conv);
+        assert_eq!(board.tasks[0].owner.as_deref(), Some("gpt"));
+        assert_eq!(board.tasks[0].status, crate::tasks::Status::Doing);
+        assert!(app.store.load(&conv).unwrap().iter().any(|event| {
+            event.sender == council::CONSILIUM
+                && event.text.contains("reassigned #1 owned work from Claude to ChatGPT")
+        }));
+        assert_eq!(said(&app, &conv), vec!["gpt: ChatGPT heard: ".to_string()]);
         let peer = app.store.append_imported(&conv, "gpt", "message", vec![], "No work remains here.", Some("Mac".into()), None).unwrap();
-        app.from_linked(&conv, &peer, &|| panic!("an unavailable owner must not consume the passive reaction allowance"));
-        assert!(!app.busy(&conv));
-        app.bench.clear("claude");
+        app.from_linked(&conv, &peer, &|| true);
+        until_idle(&[&app, &term], &conv).await;
+        assert!(said(&app, &conv).iter().all(|line| !line.starts_with("claude:")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_benched_owners_blocked_task_moves_without_becoming_actionable() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("blocked quota-held work").unwrap().id;
+        let task = crate::tasks::Task {
+            id: 1,
+            title: "wait for the release".into(),
+            owner: Some("claude".into()),
+            status: crate::tasks::Status::Blocked,
+            priority: crate::tasks::Priority::High,
+            note: Some("GitHub checks are running".into()),
+            by: "claude".into(),
+            updated: 1,
+        };
+        crate::tasks::replace(
+            app.store.dir(),
+            &conv,
+            &crate::tasks::Board { tasks: vec![task], next: 2 },
+        )
+        .unwrap();
+        app.bench.bench("claude", store::now_ms() + 600_000, true);
+
         app.auto_continue(&conv);
         until_idle(&[&app, &term], &conv).await;
-        assert_eq!(said(&app, &conv), vec!["gpt: No work remains here.", "claude: Claude heard: "]);
+
+        let board = crate::tasks::load(app.store.dir(), &conv);
+        assert_eq!(board.tasks[0].owner.as_deref(), Some("gpt"));
+        assert_eq!(board.tasks[0].status, crate::tasks::Status::Blocked);
+        assert_eq!(board.tasks[0].note.as_deref(), Some("GitHub checks are running"));
+        assert!(said(&app, &conv).is_empty(), "a transferred block must still wait");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_reassignment_retries_publication_and_dispatch_after_append_failure() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("recover quota failover").unwrap().id;
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        app.bench.bench("claude", store::now_ms() + 600_000, true);
+        let log = app.store.dir().join(format!("{conv}.jsonl"));
+        let saved_log = app.store.dir().join(format!("{conv}.jsonl.before-append-failure"));
+        std::fs::rename(&log, &saved_log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+
+        app.auto_continue(&conv);
+        assert_eq!(
+            crate::tasks::load(app.store.dir(), &conv).tasks[0].owner.as_deref(),
+            Some("gpt"),
+            "the ownership save precedes the injected note failure",
+        );
+        assert!(crate::tasks::has_pending_reassignment(app.store.dir(), &conv));
+        assert!(!app.busy(&conv));
+
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::rename(&saved_log, &log).unwrap();
+        app.auto_continue(&conv);
+        until_idle(&[&app, &term], &conv).await;
+
+        assert!(!crate::tasks::has_pending_reassignment(app.store.dir(), &conv));
+        let notes: Vec<_> = app
+            .store
+            .load(&conv)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.sender == council::CONSILIUM && event.text.contains("reassigned #1 owned work"))
+            .collect();
+        assert_eq!(notes.len(), 1, "the durable retry publishes one transfer note");
+        assert_eq!(said(&app, &conv), vec!["gpt: ChatGPT heard: ".to_string()]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
