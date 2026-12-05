@@ -27,6 +27,15 @@ export interface OllamaModel {
   };
 }
 
+export interface LocalModelConfig {
+  id: string;
+  name: string;
+  model: string;
+  runner: "ollama" | "lm-studio" | "openai-compatible" | string;
+  /** Null means this computer; otherwise an authenticated PeerLink node id. */
+  host?: string | null;
+}
+
 export const IN_APP = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export type TaskPriority = "high" | "normal" | "low";
@@ -725,6 +734,9 @@ const appApi = {
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
     invoke<string>("import_ollama_model", { model, baseUrl }),
+  localModels: () => invoke<LocalModelConfig[]>("get_local_models"),
+  setLocalModelHost: (id: string, host: string | null) =>
+    invoke<void>("set_local_model_host", { id, host }),
   /** Samples host PC CPU and memory pressure (0-100%). */
   systemPressure: () => invoke<SystemPressure>("system_pressure"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),

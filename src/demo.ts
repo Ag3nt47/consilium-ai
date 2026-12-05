@@ -261,9 +261,12 @@ function listedConversations() {
 let demoDisplays = [
   { id: "demo-tv", name: "Living room TV", kind: "tv", host: "192.168.1.50", method: "moonlight" },
 ];
+let demoLocalModels = [
+  { id: "qwen", name: "Qwen", model: "qwen2.5-coder:3b", runner: "ollama", host: null as string | null },
+];
 
 export const demoApi = {
-  localToolInventory: async () => [],
+  localToolInventory: async () => ["ollama"],
   networkDisplays: async () => demoDisplays,
   addNetworkDisplay: async (name: string, kind: string, host: string, method: string) =>
     (demoDisplays = [...demoDisplays, { id: `demo-${demoDisplays.length + 1}`, name, kind, host, method }]),
@@ -277,7 +280,21 @@ export const demoApi = {
     sunshine_web: "https://localhost:47990",
     advice: ["On the display, open Moonlight and pick this computer. Enter the PIN it shows on Sunshine's page (https://localhost:47990)."],
   }),
-  peerResources: async () => ({}),
+  peerResources: async () => ({
+    "demo-node-win": {
+      computer: "windows-desktop",
+      os: "windows",
+      build_arch: "x86_64",
+      memory_percent: 40,
+      total_memory_mb: 16_384,
+      available_memory_mb: 9_830,
+      tools: ["ollama"],
+      updated_at: Date.now(),
+      supports_request_id: true,
+      request_id: "demo-memory-scan",
+      model_capabilities: [{ agent: "qwen", model: "qwen2.5-coder:3b", runner: "ollama" }],
+    },
+  }),
   requestPeerResources: async () => "demo-memory-scan",
   agents: async () => activeAgents,
   usage: async () => Object.fromEntries(activeAgents.flatMap((a) => (a.usage ? [[a.id, a.usage]] : []))),
@@ -566,6 +583,10 @@ export const demoApi = {
   unbench: async () => undefined,
   probeOllama: async () => [],
   importOllamaModel: async () => "llama",
+  localModels: async () => demoLocalModels.map((model) => ({ ...model })),
+  setLocalModelHost: async (id: string, host: string | null) => {
+    demoLocalModels = demoLocalModels.map((model) => model.id === id ? { ...model, host } : model);
+  },
   linuxPackageKind: async () => null,
   releaseCheckRequested: async () => false,
   requestPeerUpdate: async () => 0,
