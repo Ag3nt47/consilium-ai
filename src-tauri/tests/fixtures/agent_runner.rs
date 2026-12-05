@@ -81,6 +81,11 @@ fn main() {
             progress();
             std::thread::sleep(Duration::from_millis(200));
         },
+        Some("result-hang") => {
+            println!(r#"{{"type":"result","is_error":false,"result":"finished"}}"#);
+            std::io::stdout().flush().unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+        }
         Some("noise") => loop {
             eprintln!("still waiting");
             std::thread::sleep(Duration::from_millis(100));
