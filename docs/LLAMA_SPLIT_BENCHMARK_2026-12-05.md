@@ -63,6 +63,12 @@ nonzero exit, or timeout. `report.json` and `report.md` contain deltas against
 the single marked baseline. Generated reports describe measured throughput
 only.
 
+llama-bench omits settings that equal its compiled defaults from JSON. The
+runner treats an omitted default as that exact default and still rejects a
+conflicting reported value. Every case supplies `--tensor-split`; the one-device
+baseline uses `1`, which is placement-neutral but nondefault, so b12681 reports
+the field instead of silently omitting its zero default.
+
 ## Retained evidence
 
 The verified source artifacts remain on MSI-AGENT47:

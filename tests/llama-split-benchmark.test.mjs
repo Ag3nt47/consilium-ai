@@ -16,18 +16,23 @@ const model = value("-m");
 const id = value("--fixture-case");
 const split = id === "split";
 const wrong = ${JSON.stringify(mismatch)} && split;
+const tensorSplit = value("--tensor-split").split(/[;/]/).map(Number)
+  .map((part) => part.toFixed(2)).join("/");
 const rows = [
   { n_prompt: Number(value("-p")), n_gen: 0, n_gpu_layers: split ? 13 : 12,
     n_threads: Number(value("-t")), model_filename: model, avg_ts: split ? 50 : 100,
-    stddev_ts: 1, devices: value("--device"), split_mode: value("--split-mode"),
-    tensor_split: split ? "1.00/12.00" : "0.00", load_mode: value("--load-mode"),
+    stddev_ts: 1, devices: value("--device"), tensor_split: tensorSplit,
+    load_mode: value("--load-mode"),
     flash_attn: value("--flash-attn") === "on" ? 1 : 0, repack: false },
   { n_prompt: 0, n_gen: Number(value("-n")), n_gpu_layers: split ? 13 : 12,
     n_threads: Number(value("-t")), model_filename: model, avg_ts: split ? 5 : 6,
-    stddev_ts: 0.2, devices: value("--device"), split_mode: value("--split-mode"),
-    tensor_split: split ? "1.00/12.00" : "0.00", load_mode: value("--load-mode"),
+    stddev_ts: 0.2, devices: value("--device"), tensor_split: tensorSplit,
+    load_mode: value("--load-mode"),
     flash_attn: value("--flash-attn") === "on" ? 1 : 0, repack: false },
 ];
+if (!split) {
+  for (const row of rows) row.split_mode = value("--split-mode");
+}
 const fault = ${JSON.stringify(resultFault)};
 if (split && fault?.startsWith("missing:")) {
   delete rows[0][fault.slice("missing:".length)];
@@ -78,7 +83,8 @@ console.log(JSON.stringify(rows));
       {
         id: "direct",
         baseline: true,
-        args: ["-ngl", "12", "--device", "Vulkan0", "--split-mode", "none", "--fixture-case", "direct"],
+        args: ["-ngl", "12", "--device", "Vulkan0", "--split-mode", "none",
+          "--tensor-split", "1", "--fixture-case", "direct"],
         expected: {
           nGpuLayers: 12,
           layers: [
@@ -154,7 +160,7 @@ test("live mode rejects a layer assignment that differs from the plan", (t) => {
   assert.equal(existsSync(join(output, "report.json")), false);
 });
 
-for (const field of ["devices", "split_mode", "tensor_split", "load_mode", "flash_attn", "repack"]) {
+for (const field of ["devices", "tensor_split", "load_mode", "flash_attn", "repack"]) {
   test(`live mode rejects a missing reported ${field} setting`, (t) => {
     const { directory, config } = workspace(t, { resultFault: `missing:${field}` });
     const result = invoke("--config", config, "--run", "--output", join(directory, "output"));
@@ -169,6 +175,19 @@ for (const field of ["devices", "split_mode", "tensor_split", "load_mode", "flas
     assert.match(result.stderr, new RegExp(`unexpected or missing ${field} setting`));
   });
 }
+
+test("live mode accepts an omitted default-valued split mode", (t) => {
+  const { directory, config } = workspace(t);
+  const result = invoke("--config", config, "--run", "--output", join(directory, "output"));
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test("live mode rejects a mismatched default-valued split mode", (t) => {
+  const { directory, config } = workspace(t, { resultFault: "mismatch:split_mode" });
+  const result = invoke("--config", config, "--run", "--output", join(directory, "output"));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /unexpected or missing split_mode setting/);
+});
 
 test("live mode rejects additional measurement rows", (t) => {
   const { directory, config } = workspace(t, { resultFault: "extra-row" });
@@ -211,6 +230,13 @@ test("configuration cannot override controlled settings and live output is immut
   assert.equal(readFileSync(output, "utf8"), "do not replace");
 
   const value = JSON.parse(readFileSync(config, "utf8"));
+  value.cases[0].args.splice(value.cases[0].args.indexOf("--tensor-split"), 2);
+  writeFileSync(config, JSON.stringify(value));
+  const omittedTensorSplit = invoke("--config", config);
+  assert.equal(omittedTensorSplit.status, 1);
+  assert.match(omittedTensorSplit.stderr, /tensorSplit must be specified exactly once/);
+
+  value.cases[0].args.push("--tensor-split", "1");
   value.cases[0].args.push("--repack", "1");
   writeFileSync(config, JSON.stringify(value));
   const override = invoke("--config", config);

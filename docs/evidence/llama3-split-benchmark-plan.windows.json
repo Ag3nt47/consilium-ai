@@ -23,7 +23,7 @@
     {
       "id": "direct-vulkan-12",
       "baseline": true,
-      "args": ["-ngl", "12", "--device", "Vulkan0", "--split-mode", "none"],
+      "args": ["-ngl", "12", "--device", "Vulkan0", "--split-mode", "none", "--tensor-split", "1"],
       "expected": {
         "nGpuLayers": 12,
         "layers": [

@@ -67,13 +67,20 @@ function expectedReportedSettings(item, config) {
     devices: argumentValue(item.args, ["-dev", "--device"], `cases.${item.id}.device`),
     split_mode: argumentValue(item.args, ["-sm", "--split-mode"], `cases.${item.id}.splitMode`),
     tensor_split: normalizedTensorSplit(
-      argumentValue(item.args, ["-ts", "--tensor-split"], `cases.${item.id}.tensorSplit`, { required: false }),
+      argumentValue(item.args, ["-ts", "--tensor-split"], `cases.${item.id}.tensorSplit`),
       `cases.${item.id}.tensorSplit`,
     ),
     load_mode: config.settings.loadMode,
     flash_attn: config.settings.flashAttention ? 1 : 0,
     repack: config.settings.repack,
   };
+}
+
+function isOmittedDefault(field, expected) {
+  return (field === "split_mode" && expected === "layer") ||
+    (field === "tensor_split" && expected === "0.00") ||
+    (field === "load_mode" && expected === "auto") ||
+    (field === "repack" && expected === true);
 }
 
 function loadConfig(path) {
@@ -206,7 +213,11 @@ function parseEvidence(stdout, stderr, item, config) {
       fail(`${item.id} reported a non-boolean repack setting.`);
     }
     for (const [field, expected] of Object.entries(expectedSettings)) {
-      if (!Object.hasOwn(row, field) || row[field] !== expected) {
+      if (!Object.hasOwn(row, field)) {
+        if (isOmittedDefault(field, expected)) continue;
+        fail(`${item.id} reported an unexpected or missing ${field} setting.`);
+      }
+      if (row[field] !== expected) {
         fail(`${item.id} reported an unexpected or missing ${field} setting.`);
       }
     }
