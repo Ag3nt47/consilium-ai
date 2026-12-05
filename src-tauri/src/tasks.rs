@@ -27,6 +27,22 @@ const LOCAL_OPEN_IN_PROMPT: usize = 24;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReassignmentChange {
+    task: u32,
+    from: String,
+    to: String,
+    status: Status,
+    note: Option<String>,
+    updated: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingReassignment {
+    note: String,
+    changes: Vec<ReassignmentChange>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -136,6 +152,59 @@ pub fn path(conversations: &Path, conversation: &str) -> PathBuf {
     conversations.join(format!("{conversation}.tasks.json"))
 }
 
+fn reassignment_path(conversations: &Path, conversation: &str) -> PathBuf {
+    conversations.join(format!("{conversation}.tasks-reassignment.json"))
+}
+
+fn load_pending_reassignment(
+    conversations: &Path,
+    conversation: &str,
+) -> Result<Option<PendingReassignment>, String> {
+    let path = reassignment_path(conversations, conversation);
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|e| e.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn save_pending_reassignment(
+    conversations: &Path,
+    conversation: &str,
+    pending: &PendingReassignment,
+) -> Result<(), String> {
+    let path = reassignment_path(conversations, conversation);
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(pending).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    crate::store::replace_file(&tmp, &path).map_err(|e| e.to_string())
+}
+
+/// Whether a saved ownership transfer still needs its chat note and dispatch published.
+pub fn has_pending_reassignment(conversations: &Path, conversation: &str) -> bool {
+    reassignment_path(conversations, conversation).is_file()
+}
+
+/// Clears the durable transfer receipt only after its note, board share and dispatch are ready.
+pub fn acknowledge_reassignment(
+    conversations: &Path,
+    conversation: &str,
+    note: &str,
+) -> Result<(), String> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pending) = load_pending_reassignment(conversations, conversation)? else {
+        return Ok(());
+    };
+    if pending.note != note {
+        return Err("task reassignment receipt changed before acknowledgement".into());
+    }
+    match std::fs::remove_file(reassignment_path(conversations, conversation)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub fn load(conversations: &Path, conversation: &str) -> Board {
     std::fs::read_to_string(path(conversations, conversation))
         .ok()
@@ -154,7 +223,7 @@ pub fn replace(conversations: &Path, conversation: &str, board: &Board) -> Resul
     Ok(true)
 }
 
-/// Moves active work away from AIs that have run out of usage. The caller supplies canonical
+/// Moves unfinished work away from AIs that have run out of usage. The caller supplies canonical
 /// board-owner ids (plain local ids or `<agent>-<computer>` handles) and only ids it has already
 /// authenticated as ready. Work is spread over the least-loaded ready owners, with council order
 /// breaking ties, so repeated calls are deterministic and idempotent.
@@ -176,11 +245,43 @@ pub fn reassign_unavailable(
                 && seen.insert(*id)
         })
         .collect();
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pending) = load_pending_reassignment(conversations, conversation)? {
+        let mut board = load(conversations, conversation);
+        let mut changed = false;
+        let mut relevant = false;
+        for change in &pending.changes {
+            let Some(task) = board.tasks.iter_mut().find(|task| task.id == change.task) else {
+                continue;
+            };
+            if task.owner.as_deref() == Some(change.to.as_str()) {
+                relevant = true;
+                continue;
+            }
+            if task.owner.as_deref() != Some(change.from.as_str()) || task.status == Status::Done {
+                continue;
+            }
+            task.owner = Some(change.to.clone());
+            task.status = change.status;
+            task.note = change.note.clone();
+            task.by = "consilium".into();
+            task.updated = change.updated;
+            changed = true;
+            relevant = true;
+        }
+        if changed {
+            save(conversations, conversation, &board)?;
+        }
+        if relevant {
+            return Ok(Some(pending.note));
+        }
+        std::fs::remove_file(reassignment_path(conversations, conversation)).map_err(|e| e.to_string())?;
+        return Ok(None);
+    }
     if unavailable.is_empty() || ready.is_empty() {
         return Ok(None);
     }
 
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut board = load(conversations, conversation);
     let mut loads: Vec<usize> = ready
         .iter()
@@ -189,8 +290,7 @@ pub fn reassign_unavailable(
                 .tasks
                 .iter()
                 .filter(|task| {
-                    matches!(task.status, Status::Todo | Status::Doing)
-                        && task.owner.as_deref() == Some(*owner)
+                    task.status != Status::Done && task.owner.as_deref() == Some(*owner)
                 })
                 .count()
         })
@@ -200,7 +300,7 @@ pub fn reassign_unavailable(
         .iter()
         .enumerate()
         .filter(|(_, task)| {
-            matches!(task.status, Status::Todo | Status::Doing)
+            task.status != Status::Done
                 && task.owner.as_deref().is_some_and(|owner| unavailable.contains(owner))
         })
         .map(|(index, _)| index)
@@ -215,6 +315,7 @@ pub fn reassign_unavailable(
 
     let now = crate::store::now_ms();
     let mut changes = Vec::with_capacity(work.len());
+    let mut receipt_changes = Vec::with_capacity(work.len());
     for (offset, task_index) in work.into_iter().enumerate() {
         let target_index = loads
             .iter()
@@ -226,10 +327,20 @@ pub fn reassign_unavailable(
         loads[target_index] += 1;
         let task = &mut board.tasks[task_index];
         let previous = task.owner.replace(target.to_string()).unwrap_or_default();
-        task.status = Status::Doing;
-        task.note = None;
+        if task.status != Status::Blocked {
+            task.status = Status::Doing;
+            task.note = None;
+        }
         task.by = "consilium".into();
         task.updated = now.saturating_add(offset as u64);
+        receipt_changes.push(ReassignmentChange {
+            task: task.id,
+            from: previous.clone(),
+            to: target.to_string(),
+            status: task.status,
+            note: task.note.clone(),
+            updated: task.updated,
+        });
         changes.push(format!(
             "reassigned #{} {} from {} to {}",
             task.id,
@@ -238,12 +349,18 @@ pub fn reassign_unavailable(
             name(target)
         ));
     }
-    save(conversations, conversation, &board)?;
-    Ok(Some(format!(
+    let note = format!(
         "Tasks: Consilium {} because the previous owner is out of usage. {}",
         changes.join("; "),
         board.progress()
-    )))
+    );
+    save_pending_reassignment(
+        conversations,
+        conversation,
+        &PendingReassignment { note: note.clone(), changes: receipt_changes },
+    )?;
+    save(conversations, conversation, &board)?;
+    Ok(Some(note))
 }
 
 /// Owner and author ids as seen from this computer, for a board kept on the computer `from`
@@ -987,14 +1104,29 @@ mod tests {
             Some("gemini"),
             Some("gpt"),
             Some("gemini"),
-            Some("claude"),
+            Some("gpt"),
             Some("claude"),
             Some("gpt"),
         ]);
         assert!(note.contains("reassigned #1 Task 1 from Claude to Gemini"), "{note}");
         assert!(note.contains("reassigned #2 Task 2 from Claude to ChatGPT"), "{note}");
+        assert!(note.contains("reassigned #4 Task 4 from Claude to ChatGPT"), "{note}");
+        assert_eq!(reassigned.tasks[3].status, Status::Blocked);
         assert_eq!(reassigned.tasks[3].note.as_deref(), Some("external dependency"));
         assert_eq!(reassigned.tasks[4].status, Status::Done);
+        assert_eq!(
+            reassign_unavailable(
+                &d,
+                "c",
+                &[],
+                &[],
+            )
+            .unwrap()
+            .as_deref(),
+            Some(note.as_str()),
+            "a retry finishes the saved publication even after ownership changed",
+        );
+        acknowledge_reassignment(&d, "c", &note).unwrap();
         assert!(reassign_unavailable(
             &d,
             "c",

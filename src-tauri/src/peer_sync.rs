@@ -62,6 +62,8 @@ const CATCH_UP_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// `filed` marker for a packet whose message is being written: its retry checks the conversation first.
 const PENDING: &str = "pending-event:";
 const LEGACY_PENDING: &str = "pending:";
+/// `filed` marker for a board saved before its status note and assigned-work wake are complete.
+const PENDING_BOARD: &str = "pending-board:";
 /// How many events to inspect when recovering a pending write from an older version.
 const RECHECK_EVENTS: usize = 50;
 /// Raw bytes in one attachment packet. Base64 plus the signed JSON envelope stays below the
@@ -615,37 +617,60 @@ impl Sync {
     /// each owner shown as seen from here. Older snapshots than the one already taken are ignored.
     fn take_board(&self, packet: &PeerPacket, shared: Shared, computer: &str) -> Result<Option<Event>, String> {
         let Ok(mut snapshot) = serde_json::from_str::<BoardSnapshot>(&shared.text) else { return Ok(None) };
-        let local = {
+        let pending = format!("{PENDING_BOARD}{}", packet.id);
+        let (local, retrying) = {
             let mut m = self.mirrors.lock().unwrap();
             let key = format!("{}/{}", packet.node_id, shared.conversation);
             let Some(local) = m.map.get(&key).filter(|id| self.store.meta(id).is_ok()).cloned() else { return Ok(None) };
             if m.boards.get(&local).is_some_and(|&at| at >= snapshot.at) {
                 return Ok(None);
             }
-            m.boards.insert(local.clone(), snapshot.at);
-            self.save(&m)?;
-            local
+            let retrying = m.filed.contains(&pending);
+            if !retrying {
+                m.filed.insert(pending.clone());
+                self.save(&m)?;
+            }
+            (local, retrying)
         };
         crate::tasks::localize(&mut snapshot.board, &crate::prompt::here_slug(), Some(&crate::prompt::slug(computer)));
-        let previous = crate::tasks::load(self.store.dir(), &local);
-        let newly_assigned_here = snapshot.board.tasks.iter().any(|task| {
-            let Some(owner) = task.owner.as_deref().filter(|owner| crate::agents::by_id(owner).is_some()) else {
-                return false;
-            };
-            matches!(task.status, crate::tasks::Status::Todo | crate::tasks::Status::Doing)
-                && previous.tasks.iter().find(|old| old.id == task.id).is_none_or(|old| {
-                    !matches!(old.status, crate::tasks::Status::Todo | crate::tasks::Status::Doing)
-                        || old.owner.as_deref() != Some(owner)
-                })
-        });
-        if !crate::tasks::replace(self.store.dir(), &local, &snapshot.board)? {
+        let changed = crate::tasks::replace(self.store.dir(), &local, &snapshot.board)?;
+        if !changed && !retrying {
+            let mut m = self.mirrors.lock().unwrap();
+            m.boards.insert(local, snapshot.at);
+            m.filed.remove(&pending);
+            self.save(&m)?;
             return Ok(None);
         }
         let note = format!("Tasks: the shared board was updated on {computer}. {}", snapshot.board.progress());
-        let event = self.store.append_imported(&local, crate::council::CONSILIUM, "system", vec![], &note, None, None)?;
-        if newly_assigned_here {
+        let source = format!("tasks:{}/{}", packet.node_id, packet.id);
+        let event = self
+            .store
+            .load(&local)?
+            .into_iter()
+            .find(|event| event.source_event.as_deref() == Some(source.as_str()))
+            .map(Ok)
+            .unwrap_or_else(|| {
+                self.store.append_imported(
+                    &local,
+                    crate::council::CONSILIUM,
+                    "system",
+                    vec![],
+                    &note,
+                    None,
+                    Some(source),
+                )
+            })?;
+        let actionable_here = snapshot.board.tasks.iter().any(|task| {
+            matches!(task.status, crate::tasks::Status::Todo | crate::tasks::Status::Doing)
+                && task.owner.as_deref().is_some_and(|owner| crate::agents::by_id(owner).is_some())
+        });
+        if actionable_here {
             self.notify_board(&local, &event);
         }
+        let mut m = self.mirrors.lock().unwrap();
+        m.boards.insert(local, snapshot.at);
+        m.filed.remove(&pending);
+        self.save(&m)?;
         Ok(Some(event))
     }
 
@@ -2332,8 +2357,40 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         let updated = a.board_packet(&conv.id).unwrap();
         crate::prompt::set_here("MacBook");
-        b.file(&packet("node-a", "t2", updated), "PC").unwrap().expect("reassigned board reaches its copy");
+        let log = b.store.dir().join(format!("{mirror}.jsonl"));
+        let saved_log = b.store.dir().join(format!("{mirror}.jsonl.saved"));
+        std::fs::rename(&log, &saved_log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        assert!(
+            b.file(&packet("node-a", "t2", updated.clone()), "PC").is_err(),
+            "inject a status-note append failure after the board save",
+        );
+        assert_eq!(
+            crate::tasks::load(b.store.dir(), &mirror).tasks[1].owner.as_deref(),
+            Some("gpt"),
+            "the board was saved before the note failed",
+        );
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::rename(&saved_log, &log).unwrap();
+
+        b.file(&packet("node-a", "t2", updated.clone()), "PC")
+            .unwrap()
+            .expect("the retry publishes and dispatches the saved board");
         assert_eq!(crate::tasks::load(b.store.dir(), &mirror).tasks[1].owner.as_deref(), Some("gpt"));
+        assert_eq!(
+            b.store
+                .load(&mirror)
+                .unwrap()
+                .iter()
+                .filter(|event| event.source_event.as_deref() == Some("tasks:node-a/t2"))
+                .count(),
+            1,
+            "the recovery note is written once",
+        );
+        assert!(
+            b.file(&packet("node-a", "t2", updated), "PC").unwrap().is_none(),
+            "a completed retry cannot dispatch a second turn",
+        );
         assert_eq!(
             b_wakes.lock().unwrap().last().cloned(),
             Some((mirror.clone(), crate::council::CONSILIUM.into(), true)),

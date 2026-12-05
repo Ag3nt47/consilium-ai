@@ -457,6 +457,7 @@ impl Store {
         let _ = fs::remove_file(self.stop_path(id));
         let _ = fs::remove_dir_all(self.files_dir(id));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks.json")));
+        let _ = fs::remove_file(self.dir.join(format!("{id}.tasks-reassignment.json")));
         let _ = crate::waiting::clear_conversation(&self.dir, id);
         if let Some(path) = self.handoff_path(id) {
             let _ = fs::remove_file(path);
