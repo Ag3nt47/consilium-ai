@@ -714,10 +714,15 @@ impl Sync {
 
     /// Shares this computer's host resources with linked peers.
     pub fn share_resources(&self, target_path: Option<&Path>) -> Result<(), String> {
-        self.send_resources(target_path, None)
+        self.send_resources(target_path, None, None)
     }
 
-    fn send_resources(&self, target_path: Option<&Path>, request: Option<(&str, &str)>) -> Result<(), String> {
+    fn send_resources(
+        &self,
+        target_path: Option<&Path>,
+        node_id: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<(), String> {
         let Some(link) = crate::link_handle().filter(|l| l.enabled() && l.has_peers()) else { return Ok(()) };
         let host_res = crate::resources::HostResources::sample(&crate::prompt::here_slug(), target_path);
         let serialized = serde_json::to_string(&host_res).map_err(|e| e.to_string())?;
@@ -727,12 +732,12 @@ impl Sync {
             "id": uuid::Uuid::new_v4().to_string(),
             "sender": "system",
             "kind": "resources",
-            "resource_request_id": request.map(|(_, id)| id),
+            "resource_request_id": request_id,
             "model_capabilities": crate::customai::local_model_capabilities(),
             "to": [],
             "text": serialized,
         });
-        if let Some((node_id, _)) = request {
+        if let Some(node_id) = node_id {
             link.send_to(node_id, PacketKind::Chat, payload)?;
         } else {
             link.send(PacketKind::Chat, payload)?;
@@ -1165,7 +1170,7 @@ impl Sync {
         if shared.kind == "resources_request" {
             if crate::store::now_ms().abs_diff(packet.timestamp_ms) <= 120_000 {
                 let data = crate::data_dir();
-                self.send_resources(data.as_deref(), Some((&packet.node_id, &packet.id)))?;
+                self.send_resources(data.as_deref(), Some(&packet.node_id), Some(&packet.id))?;
             }
             return Ok(None);
         }
@@ -1486,6 +1491,8 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     let engine = engine.clone();
     let spawner = engine.clone();
     spawner.spawn_task(Box::pin(async move {
+        let mut resource_peers = Vec::new();
+        let mut advertised_models = Vec::new();
         loop {
             if let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) {
                 if link.enabled() && link.has_peers() {
@@ -1503,6 +1510,33 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     for packet in s.catch_up(&peers) {
                         let _ = link.send(PacketKind::Chat, packet);
                     }
+
+                    // Capabilities are transient authenticated state. Re-advertise them after
+                    // either app reconnects and whenever a local model is added or removed, so a
+                    // saved remote host keeps working after restart without a manual UI scan.
+                    let mut connected: Vec<String> = link
+                        .status()
+                        .peers
+                        .into_iter()
+                        .filter(|peer| peer.connected)
+                        .map(|peer| peer.node_id)
+                        .collect();
+                    connected.sort();
+                    let models = crate::customai::local_model_capabilities();
+                    if !connected.is_empty()
+                        && (connected != resource_peers || models != advertised_models)
+                    {
+                        let data = crate::data_dir();
+                        let sent = connected.iter().all(|node| {
+                            s.send_resources(data.as_deref(), Some(node), None).is_ok()
+                        });
+                        if sent {
+                            resource_peers = connected;
+                            advertised_models = models;
+                        }
+                    }
+                } else {
+                    resource_peers.clear();
                 }
             }
             tokio::time::sleep(CATCH_UP_EVERY).await;
