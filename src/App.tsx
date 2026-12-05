@@ -4248,9 +4248,12 @@ export default function App() {
 
       {showSettings && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h2>Settings</h2>
-            <div className="section-label">Theme</div>
+          <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
+            <h2 id="settings-dialog-title">Settings</h2>
+            <div className="settings-grid">
+              <section className="settings-pane" tabIndex={0} aria-labelledby="settings-appearance">
+                <h3 id="settings-appearance">Appearance</h3>
+                <div className="section-label">Theme</div>
             <div className="themes">
               {THEMES.map((t) => (
                 <button
@@ -4299,7 +4302,10 @@ export default function App() {
                 )}
               </div>
             )}
-            <div className="section-label">AI access</div>
+            </section>
+              <section className="settings-pane" tabIndex={0} aria-labelledby="settings-access">
+                <h3 id="settings-access">AI permissions</h3>
+                <div className="section-label">AI access</div>
             <p className="muted small">
               Applies in the conversation's project folder, or the default folder below. Without either, every AI is
               chat-only.
@@ -4377,7 +4383,10 @@ export default function App() {
               {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
               Commands that need admin rights or install software, and ones Consilium refuses, still ask.
             </p>
-            <div className="section-label">Council memory</div>
+            </section>
+              <section className="settings-pane" tabIndex={0} aria-labelledby="settings-council">
+                <h3 id="settings-council">Council and automation</h3>
+                <div className="section-label">Council memory</div>
             <p className="muted small">
               Notes every AI receives in every conversation. They add to it with a REMEMBER: line; you can edit or clear it
               here. A project's own shared notes go in a CONSILIUM.md file in its folder.
@@ -4447,7 +4456,10 @@ export default function App() {
                 })}
               </ul>
             )}
-            <div className="section-label">Tools</div>
+            </section>
+              <section className="settings-pane" tabIndex={0} aria-labelledby="settings-tools">
+                <h3 id="settings-tools">Tools and terminal</h3>
+                <div className="section-label">Tools</div>
             <Suspense fallback={null}>
               <OfflineSkills copyText={copyText} />
               <EnvironmentAudit key={current ?? ""} conversation={current ?? undefined} />
@@ -4473,7 +4485,10 @@ export default function App() {
               <span className="muted small">{cli ? (cli.installed ? `Installed: ${cli.path}` : "Not installed yet") : ""}</span>
             </div>
             {cli?.note && <pre className="cli-note small">{cli.note}</pre>}
-            <div className="section-label">Messaging</div>
+            </section>
+              <section className="settings-pane" tabIndex={0} aria-labelledby="settings-connections">
+                <h3 id="settings-connections">Connections</h3>
+                <div className="section-label">Messaging</div>
             <MessagingSettings />
             <div className="section-label">Voices</div>
             <VoiceSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
@@ -4481,7 +4496,10 @@ export default function App() {
             <LinkSettings />
             <div className="section-label">Security scans</div>
             <SecurityScanSettings />
-            <div className="section-label">Keyboard shortcut</div>
+            </section>
+              <section className="settings-pane" tabIndex={0} aria-labelledby="settings-application">
+                <h3 id="settings-application">App and updates</h3>
+                <div className="section-label">Keyboard shortcut</div>
             <p className="muted small">
               {quickSummonAvailable
                 ? `Press ${OS === "mac" ? "Command+Option" : "Ctrl+Alt"}+Space to bring Consilium forward and focus the current draft.`
@@ -4566,7 +4584,9 @@ export default function App() {
             <Suspense fallback={null}>
               <UpgradeProgress />
             </Suspense>
-            <div className="row end">
+            </section>
+            </div>
+            <div className="row end settings-footer">
               <button title="Close Settings" className="btn primary" onClick={() => setShowSettings(false)}>
                 Done
               </button>
