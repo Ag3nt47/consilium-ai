@@ -7,6 +7,15 @@ impl Drop for TestDir {
     }
 }
 
+fn random_test_key() -> Vec<u8> {
+    uuid::Uuid::new_v4()
+        .as_bytes()
+        .iter()
+        .chain(uuid::Uuid::new_v4().as_bytes())
+        .copied()
+        .collect()
+}
+
 fn fixture() -> (TestDir, Link, mpsc::UnboundedReceiver<String>) {
     let dir = TestDir(std::env::temp_dir().join(format!("link-signal-status-{}", uuid::Uuid::new_v4())));
     let link = Link::open(&dir.0, 0, Arc::new(|_| Ok(()))).unwrap();
@@ -18,7 +27,7 @@ fn fixture() -> (TestDir, Link, mpsc::UnboundedReceiver<String>) {
 
 fn add_peer(link: &Link, id: &str, received: Instant) -> mpsc::UnboundedReceiver<String> {
     link.0.cfg.lock().unwrap().peers.push(Peer {
-        node_id: id.into(), name: format!("Computer {id}"), key: hex(&[7; 32]), addrs: vec![],
+        node_id: id.into(), name: format!("Computer {id}"), key: hex(&random_test_key()), addrs: vec![],
     });
     let (tx, receiver) = mpsc::unbounded_channel();
     let mut state = PeerState {
@@ -53,8 +62,9 @@ fn heartbeat_requires_an_explicit_valid_signal_report() {
         json!({"ping": 1, "signal": "true"}), json!({"ping": "1", "signal": true}), json!({"signal": true})] {
         let (_dir, link, _receiver) = fixture();
         let tx = link.0.peers.lock().unwrap()["registered-pc"].tx.clone().unwrap();
-        let packet = PeerPacket::signed("registered-pc", now_ms(), PacketKind::Heartbeat, 1, payload, &[7; 32]).unwrap();
-        link.receive("local", &[7; 32], "registered-pc", 3, packet, &tx);
+        let key = decode_hex(&link.0.cfg.lock().unwrap().peers[0].key).unwrap();
+        let packet = PeerPacket::signed("registered-pc", now_ms(), PacketKind::Heartbeat, 1, payload, &key).unwrap();
+        link.receive("local", &key, "registered-pc", 3, packet, &tx);
         assert_eq!(link.signal_relay_status().state, "unavailable");
     }
 }
@@ -112,8 +122,9 @@ async fn reconnect_clears_prior_signal_readiness_before_the_first_report() {
     let token = CancellationToken::new();
     let session_link = link.clone();
     let session_token = token.clone();
+    let session_key = decode_hex(&peer.key).unwrap();
     let task = tokio::spawn(async move {
-        session_link.session(peer, vec![7; 32], BufReader::new(read), write, route, evidence, None, session_token).await;
+        session_link.session(peer, session_key, BufReader::new(read), write, route, evidence, None, session_token).await;
     });
     tokio::time::timeout(Duration::from_secs(1), async {
         while link.0.peers.lock().unwrap()["registered-pc"].generation == 3 {

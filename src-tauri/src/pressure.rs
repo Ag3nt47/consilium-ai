@@ -34,9 +34,21 @@ pub struct SystemPressure {
 }
 
 pub fn sample() -> SystemPressure {
-    static HOST: OnceLock<Mutex<System>> = OnceLock::new();
-    let host = HOST.get_or_init(|| Mutex::new(System::new_all()));
+    static HOST: OnceLock<Mutex<Option<System>>> = OnceLock::new();
+    sample_with(HOST.get_or_init(|| Mutex::new(None)), System::new_all)
+}
+
+fn sample_with(host: &Mutex<Option<System>>, initialize: impl FnOnce() -> Result<System, sysinfo::Error>) -> SystemPressure {
     let mut host = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if host.is_none() {
+        *host = initialize().ok();
+    }
+    let Some(host) = host.as_mut() else {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let mut unavailable = from_parts(0, 0, 0, cores, 0);
+        unavailable.label = "Unavailable".into();
+        return unavailable;
+    };
     host.refresh_cpu_all();
     host.refresh_memory();
     host.refresh_processes(ProcessesToUpdate::All, true);
@@ -57,7 +69,7 @@ pub fn sample() -> SystemPressure {
     let total_memory_mb = host.total_memory() / (1024 * 1024);
     let mut p = from_parts(percent, cpu_percent, memory_percent, cores, total_memory_mb);
     p.available_memory_mb = host.available_memory() / (1024 * 1024);
-    p.agents = per_agent(&host, cores);
+    p.agents = per_agent(host, cores);
     p
 }
 
@@ -140,7 +152,7 @@ pub fn parallel_agent_limit() -> usize {
             return value.clamp(1, 8);
         }
     }
-    let host = System::new_all();
+    let Ok(host) = System::new_all() else { return 1 };
     capacity(host.cpus().len().max(1), host.total_memory() / (1024 * 1024)).1
 }
 
@@ -188,6 +200,23 @@ mod tests {
         assert!(p.total_memory_mb > 0);
         assert!((1..=8).contains(&p.recommended_parallel_agents));
         assert!(!p.label.is_empty());
+    }
+
+    #[test]
+    fn failed_initialization_is_conservative_and_a_later_sample_can_recover() {
+        let host = Mutex::new(None);
+        let unavailable = sample_with(&host, || Err(sysinfo::Error::Unsupported));
+        assert_eq!(unavailable.label, "Unavailable");
+        assert_eq!(unavailable.hardware_profile, "conservative");
+        assert_eq!(unavailable.adaptive_mode, "eco");
+        assert_eq!(unavailable.recommended_parallel_agents, 1);
+        assert!(unavailable.agents.is_empty());
+        assert!(host.lock().unwrap().is_none());
+
+        let recovered = sample_with(&host, System::new_all);
+        assert!(recovered.total_memory_mb > 0);
+        let cached = sample_with(&host, || { panic!("the live sampler must be reused") });
+        assert_eq!(cached.total_memory_mb, recovered.total_memory_mb);
     }
 
     #[test]

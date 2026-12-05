@@ -183,7 +183,7 @@ impl Transcriber {
             .map_err(|e| format!("sync model download: {e}"))?;
         drop(file);
 
-        let got = format!("{:x}", digest.finalize());
+        let got = crate::watchdog::hex_encode(&digest.finalize());
         if total != MODEL_BYTES || got != MODEL_SHA256 {
             return Err(
                 "the transcription model failed its size or SHA-256 check and was discarded".into(),
@@ -394,7 +394,7 @@ async fn verified_file(
             }
             digest.update(&buffer[..read]);
         }
-        Ok::<_, String>(format!("{:x}", digest.finalize()) == expected_sha256)
+        Ok::<_, String>(crate::watchdog::hex_encode(&digest.finalize()) == expected_sha256)
     })
     .await
     .map_err(|e| format!("model verifier failed: {e}"))?
@@ -601,7 +601,7 @@ mod tests {
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join("model.bin");
         tokio::fs::write(&path, b"wrong model").await.unwrap();
-        let matching_digest = format!("{:x}", Sha256::digest(b"wrong model"));
+        let matching_digest = crate::watchdog::hex_encode(&Sha256::digest(b"wrong model"));
 
         assert!(verified_file(&path, 11, &matching_digest).await.unwrap());
         assert!(!verified_file(&path, 11, MODEL_SHA256).await.unwrap());

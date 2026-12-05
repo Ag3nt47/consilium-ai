@@ -1,10 +1,10 @@
 [package]
 name = "consilium"
-version = "0.3.68"
+version = "0.3.69"
 description = "A council of minds: several AIs and a human in one conversation"
 license = "MIT"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.95"
 
 [lib]
 name = "consilium_lib"
@@ -26,18 +26,18 @@ flate2 = "1"
 uuid = { version = "1", features = ["v4"] }
 dirs = "7"
 regex = "1"
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
 spake2 = "0.4"
-chacha20poly1305 = "0.10"
-if-addrs = "0.13"
+chacha20poly1305 = "0.11"
+if-addrs = "0.15"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tauri-plugin-dialog = "2"
-sysinfo = "0.37"
+sysinfo = "0.40"
 tauri-plugin-window-state = "2"
 tauri-plugin-global-shortcut = "=2.3.2"
-tauri-plugin-clipboard-manager = "=2.3.2"
+tauri-plugin-clipboard-manager = "=2.5.0"
 png = "0.18"
 whisper-rs = { version = "0.16.0", default-features = false }
 

@@ -310,7 +310,7 @@ pub fn stale_signal_cli_process(name: &str, args: &[String], account: &str, runn
 /// Stops the signal-cli processes `stale_signal_cli` picks out. Returns how many were stopped.
 fn stop_stale_signal_cli(account: &str) -> usize {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else { return 0 };
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -347,7 +347,7 @@ pub fn daemon_for(name: &str, args: &[String], account: &str) -> bool {
 /// for the endpoint port to be free, so ensure_daemon starts one with the new link.
 fn replace_old_daemon(run: u64, cfg: &BridgeConfig) -> Result<(), String> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let mut sys = System::new();
+    let mut sys = System::new().map_err(|e| format!("Couldn't inspect older Signal processes: {e}"))?;
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,

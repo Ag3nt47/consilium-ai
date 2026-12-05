@@ -112,7 +112,7 @@ fn orphaned(pids: &[u32]) -> Vec<u32> {
     }
     // One process snapshot for every pid: reading every process's command line is slow on Windows
     // (it held up startup for each pid when taken one at a time).
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else { return Vec::new() };
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
