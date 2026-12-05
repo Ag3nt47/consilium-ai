@@ -31,6 +31,7 @@ mod liveui;
 mod mac_signing;
 mod memory;
 mod modules;
+mod module_connectors;
 mod network_displays;
 mod offload;
 pub mod ollama;

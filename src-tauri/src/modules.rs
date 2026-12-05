@@ -48,7 +48,15 @@ struct Manifest {
     name: String,
     version: String,
     description: String,
+    #[serde(default)]
+    connector: Option<ManifestConnector>,
     actions: Vec<ModuleAction>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ManifestConnector {
+    adapter: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -57,6 +65,8 @@ pub struct InstalledModule {
     pub name: String,
     pub version: String,
     pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connector: Option<crate::module_connectors::ConnectorStatus>,
     pub actions: Vec<ModuleAction>,
 }
 
@@ -133,6 +143,20 @@ fn validate(mut manifest: Manifest, folder: &str) -> Result<InstalledModule, Str
     manifest.name = text(&manifest.name, "name", 80, false)?;
     manifest.version = text(&manifest.version, "version", 32, false)?;
     manifest.description = text(&manifest.description, "description", 500, true)?;
+    let connector = manifest
+        .connector
+        .map(|mut connector| {
+            connector.adapter = text(&connector.adapter, "connector adapter", 64, false)?;
+            if !valid_id(&connector.adapter) || !crate::module_connectors::known(&connector.adapter)
+            {
+                return Err(format!(
+                    "unsupported connector adapter `{}`",
+                    connector.adapter
+                ));
+            }
+            crate::module_connectors::status(&connector.adapter)
+        })
+        .transpose()?;
     if manifest.actions.is_empty() || manifest.actions.len() > MAX_ACTIONS {
         return Err(format!("actions must contain 1 to {MAX_ACTIONS} entries"));
     }
@@ -186,6 +210,7 @@ fn validate(mut manifest: Manifest, folder: &str) -> Result<InstalledModule, Str
         name: manifest.name,
         version: manifest.version,
         description: manifest.description,
+        connector,
         actions: manifest.actions,
     })
 }
@@ -354,5 +379,28 @@ mod tests {
             "\"schema_version\": 1, \"command\": \"oops\",",
         );
         assert!(serde_json::from_str::<Manifest>(&unknown).is_err());
+    }
+
+    #[test]
+    fn accepts_only_registered_connector_adapters_without_process_fields() {
+        let connected = manifest("optimus").replace(
+            "\"actions\":",
+            "\"connector\": {\"adapter\": \"optimus\"},\n  \"actions\":",
+        );
+        let parsed = serde_json::from_str::<Manifest>(&connected).unwrap();
+        let result = validate(parsed, "optimus").unwrap();
+        assert_eq!(result.connector.unwrap().adapter, "optimus");
+
+        let unsupported = connected.replace("\"optimus\"},", "\"fixture\"},");
+        let parsed = serde_json::from_str::<Manifest>(&unsupported).unwrap();
+        assert!(validate(parsed, "optimus")
+            .unwrap_err()
+            .contains("unsupported"));
+
+        let executable = connected.replace(
+            "\"adapter\": \"optimus\"",
+            "\"adapter\": \"optimus\", \"executable\": \"fixture\"",
+        );
+        assert!(serde_json::from_str::<Manifest>(&executable).is_err());
     }
 }

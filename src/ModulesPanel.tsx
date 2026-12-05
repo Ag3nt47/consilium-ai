@@ -8,6 +8,12 @@ function actionKey(module: InstalledModule, action: ModuleAction): string {
   return `${module.id}/${action.id}`;
 }
 
+function connectorLabel(state: string): string {
+  if (state === "running") return "Running";
+  if (state === "installed") return "Detected";
+  return "Not detected";
+}
+
 export default function ModulesPanel({ conversation, launch, close }: {
   conversation: string | null;
   launch: Launch;
@@ -103,6 +109,21 @@ export default function ModulesPanel({ conversation, launch, close }: {
               <span aria-hidden="true" className="module-mark">◇</span>
             </header>
             <p>{module.description}</p>
+            {module.connector && (
+              <div className={`module-connector ${module.connector.state}`} role="status">
+                <div className="module-connector-heading">
+                  <b>{connectorLabel(module.connector.state)}</b>
+                  {module.connector.version && <span>v{module.connector.version}</span>}
+                </div>
+                {module.connector.executable && (
+                  <code title={module.connector.executable}>{module.connector.executable}</code>
+                )}
+                <span className="muted small">{module.connector.note}</span>
+                <span className="module-update-scope">
+                  Supported update scope: {module.connector.supported_updates.join(" · ")}
+                </span>
+              </div>
+            )}
             <div className="module-actions">
               {module.actions.map((action) => {
                 const key = actionKey(module, action);

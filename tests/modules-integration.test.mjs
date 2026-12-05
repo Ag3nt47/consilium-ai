@@ -6,6 +6,7 @@ const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const api = readFileSync(new URL("../src/api.ts", import.meta.url), "utf8");
 const backend = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
 const registry = readFileSync(new URL("../src-tauri/src/modules.rs", import.meta.url), "utf8");
+const connectors = readFileSync(new URL("../src-tauri/src/module_connectors.rs", import.meta.url), "utf8");
 const panel = readFileSync(new URL("../src/ModulesPanel.tsx", import.meta.url), "utf8");
 
 test("Modules is a first-class sidebar dialog backed by a registered typed command", () => {
@@ -21,4 +22,13 @@ test("module actions use ordinary attachments and council sends, not a manifest 
   assert.doesNotMatch(registry, /std::process::Command|tokio::process::Command/);
   assert.match(registry, /deny_unknown_fields/);
   assert.match(registry, /symlink_metadata/);
+  assert.match(connectors, /manifests cannot edit this script/);
+  assert.match(connectors, /manifest may select one adapter by its fixed id, but it never supplies an executable/);
+});
+
+test("connector status is visible but controls remain council workflows", () => {
+  assert.match(api, /interface ModuleConnectorStatus/);
+  assert.match(panel, /module\.connector\.supported_updates\.join/);
+  assert.match(panel, /moduleLaunchPrompt\(module, action\)/);
+  assert.doesNotMatch(api, /moduleConnectorRun|module_connector_run/);
 });

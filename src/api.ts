@@ -31,11 +31,24 @@ export interface ModuleAction {
   files: ModuleFiles | null;
 }
 
+export interface ModuleConnectorStatus {
+  adapter: string;
+  state: "not_installed" | "installed" | "running";
+  installed: boolean;
+  running: boolean;
+  version: string | null;
+  executable: string | null;
+  supported_controls: string[];
+  supported_updates: string[];
+  note: string;
+}
+
 export interface InstalledModule {
   id: string;
   name: string;
   version: string;
   description: string;
+  connector?: ModuleConnectorStatus | null;
   actions: ModuleAction[];
 }
 

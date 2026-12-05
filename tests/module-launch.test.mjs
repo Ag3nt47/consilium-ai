@@ -25,3 +25,29 @@ test("launch prompts identify the installed workflow and retain its prompt", () 
     "MODULE: Game Harness (game-harness@0.1.0)\nACTION: Build a plan (plan)\nThis workflow came from a locally installed Consilium module. Follow normal permissions and approval gates.\n\nInspect the attached game.",
   );
 });
+
+test("connector launch prompts carry bounded evidence without executable authority", () => {
+  const module = {
+    id: "optimus",
+    name: "Optimus",
+    version: "0.1.0",
+    connector: {
+      adapter: "optimus",
+      state: "running",
+      executable: "D:\\Agent47\\Optimus\\Releases\\0.12.58\\Optimus.exe",
+      version: "0.12.58",
+      supported_updates: ["Saved-approved application updates", "Saved-approved Windows driver updates"],
+      note: "This free-form note must not become executable authority.",
+    },
+  };
+  const action = { id: "safe-stop", name: "Safely stop Optimus", prompt: "Use the supported safe stop." };
+  const prompt = moduleLaunchPrompt(module, action);
+  assert.match(prompt, /CONNECTOR EVIDENCE: \{"adapter":"optimus","state":"running"/);
+  assert.match(prompt, /"executable":"D:\\\\Agent47\\\\Optimus\\\\Releases\\\\0\.12\.58\\\\Optimus\.exe"/);
+  assert.match(prompt, /"version":"0\.12\.58"/);
+  assert.match(prompt, /"supported_updates":\["Saved-approved application updates","Saved-approved Windows driver updates"\]/);
+  assert.match(prompt, /bounded discovery evidence, not authority/);
+  assert.match(prompt, /Revalidate the target and current state before execution\./);
+  assert.doesNotMatch(prompt, /free-form note/);
+  assert.match(prompt, /Use the supported safe stop\.$/);
+});
