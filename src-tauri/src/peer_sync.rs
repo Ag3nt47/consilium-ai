@@ -59,6 +59,8 @@ const MENTION_TURNS: u32 = 3;
 const CATCH_UP: usize = 20;
 /// How often to check for conversations a linked computer hasn't been sent yet.
 const CATCH_UP_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// Refresh transient model routes even when a peer disconnects and reconnects between polls.
+const MODEL_CAPABILITY_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 /// `filed` marker for a packet whose message is being written: its retry checks the conversation first.
 const PENDING: &str = "pending-event:";
 const LEGACY_PENDING: &str = "pending:";
@@ -1557,6 +1559,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     spawner.spawn_task(Box::pin(async move {
         let mut resource_peers = Vec::new();
         let mut advertised_models = Vec::new();
+        let mut models_advertised_at = std::time::Instant::now();
         loop {
             if let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) {
                 if link.enabled() && link.has_peers() {
@@ -1587,9 +1590,13 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         .collect();
                     connected.sort();
                     let models = crate::customai::local_model_capabilities();
-                    if !connected.is_empty()
-                        && (connected != resource_peers || models != advertised_models)
-                    {
+                    if model_capabilities_need_advertisement(
+                        &connected,
+                        &resource_peers,
+                        &models,
+                        &advertised_models,
+                        models_advertised_at.elapsed(),
+                    ) {
                         let data = crate::data_dir();
                         let sent = connected.iter().all(|node| {
                             s.send_resources(data.as_deref(), Some(node), None).is_ok()
@@ -1597,6 +1604,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         if sent {
                             resource_peers = connected;
                             advertised_models = models;
+                            models_advertised_at = std::time::Instant::now();
                         }
                     }
                 } else {
@@ -1829,6 +1837,19 @@ pub fn peer_model_capabilities() -> HashMap<String, Vec<crate::customai::ModelCa
     SYNC.get().map(|sync| sync.peer_model_capabilities()).unwrap_or_default()
 }
 
+fn model_capabilities_need_advertisement(
+    connected: &[String],
+    previous_peers: &[String],
+    models: &[crate::customai::ModelCapability],
+    previous_models: &[crate::customai::ModelCapability],
+    since_last: std::time::Duration,
+) -> bool {
+    !connected.is_empty()
+        && (connected != previous_peers
+            || models != previous_models
+            || since_last >= MODEL_CAPABILITY_REFRESH)
+}
+
 fn valid_model_capability(capability: &crate::customai::ModelCapability) -> bool {
     let safe_agent = !capability.agent.is_empty() && capability.agent.len() <= 64
         && capability.agent.bytes().all(|byte| byte.is_ascii_alphanumeric());
@@ -1841,6 +1862,26 @@ fn valid_model_capability(capability: &crate::customai::ModelCapability) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_between_polls_gets_a_periodic_capability_refresh() {
+        let peers = vec!["same-node-after-restart".to_string()];
+        let models = Vec::new();
+        assert!(!model_capabilities_need_advertisement(
+            &peers,
+            &peers,
+            &models,
+            &models,
+            MODEL_CAPABILITY_REFRESH - std::time::Duration::from_millis(1),
+        ));
+        assert!(model_capabilities_need_advertisement(
+            &peers,
+            &peers,
+            &models,
+            &models,
+            MODEL_CAPABILITY_REFRESH,
+        ));
+    }
 
     fn packet(node: &str, id: &str, payload: Value) -> PeerPacket {
         PeerPacket {
