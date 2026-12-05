@@ -9,7 +9,7 @@
       "id": "review-plan",
       "name": "Review a harness plan",
       "description": "Compare a plan or design update with Athena's safety and architecture boundaries.",
-      "prompt": "Review the attached Athena Game Harness plan or design change. Require a standalone harness with Consilium as an optional client; screen-and-sound-only perception; single-player, anti-cheat-disabled play; off-by-default input; immediate focus-loss, stop, and physical-controller takeover; and no model in the survival path. Separate implemented evidence from proposals. Do not claim gameplay, installation, or safety acceptance without the required runtime proof.",
+      "prompt": "Review the attached Athena Game Harness plan or design change. Require a standalone harness with Consilium as an optional client; screen-and-sound-only perception that never reads or changes game files, code, memory, network traffic, or debug hooks; single-player, anti-cheat-disabled play; off-by-default input; immediate focus-loss, stop, and physical-controller takeover; and no model in the survival path. Require personal recordings and game assets to stay outside the repository, and require the harness to leave game files unchanged. Separate implemented evidence from proposals. Do not claim gameplay, installation, or safety acceptance without the required runtime proof.",
       "files": {
         "required": true,
         "multiple": true,
