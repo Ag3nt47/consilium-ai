@@ -2231,7 +2231,7 @@ mod tests {
         let (app, term, dir) = pair(1);
         let conversation = app.store.create("foreign turn with unwritable stop request").unwrap().id;
         let held = term.store.try_turn_lock(&conversation).expect("the other process owns the turn");
-        let stop_path = dir.join(format!("{conversation}.stop"));
+        let stop_path = app.store.dir().join(format!("{conversation}.stop"));
         std::fs::create_dir(&stop_path).unwrap();
         assert!(!app.stop(&conversation), "writing the stop request must fail");
 
