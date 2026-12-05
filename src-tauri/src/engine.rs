@@ -2060,6 +2060,8 @@ mod tests {
         save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
         app.bench.bench("claude", store::now_ms() + 600_000, true);
         let log = app.store.dir().join(format!("{conv}.jsonl"));
+        let saved_log = app.store.dir().join(format!("{conv}.jsonl.before-append-failure"));
+        std::fs::rename(&log, &saved_log).unwrap();
         std::fs::create_dir(&log).unwrap();
 
         app.auto_continue(&conv);
@@ -2072,6 +2074,7 @@ mod tests {
         assert!(!app.busy(&conv));
 
         std::fs::remove_dir(&log).unwrap();
+        std::fs::rename(&saved_log, &log).unwrap();
         app.auto_continue(&conv);
         until_idle(&[&app, &term], &conv).await;
 
