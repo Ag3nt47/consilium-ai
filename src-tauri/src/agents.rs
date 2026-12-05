@@ -2234,14 +2234,29 @@ fn is_trusted_codex_wrapper(wrapper: &ShellWrapper) -> bool {
     }
 }
 
+fn is_windows_pwsh_program(program: &str) -> bool {
+    let bytes = program.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let bare_exe = !program.contains('/')
+        && program
+            .get(program.len().saturating_sub(4)..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe"));
+    program.contains('\\') || has_drive || bare_exe
+}
+
 fn same_wrapper(a: &ShellWrapper, b: &ShellWrapper) -> bool {
     if a.shell != b.shell || a.flags != b.flags {
         return false;
     }
     match a.shell {
         WrapperShell::Bash | WrapperShell::Zsh | WrapperShell::Sh => a.program == b.program,
-        WrapperShell::Cmd | WrapperShell::PowerShell | WrapperShell::Pwsh => {
-            a.program.eq_ignore_ascii_case(&b.program)
+        WrapperShell::Cmd | WrapperShell::PowerShell => a.program.eq_ignore_ascii_case(&b.program),
+        WrapperShell::Pwsh => {
+            if is_windows_pwsh_program(&a.program) && is_windows_pwsh_program(&b.program) {
+                a.program.eq_ignore_ascii_case(&b.program)
+            } else {
+                a.program == b.program
+            }
         }
     }
 }
@@ -4034,6 +4049,29 @@ printf 'done' > "$out""#
             &normalize_codex_command(Kind::Codex, r#"pwsh -NoProfile -Command "cargo install rg""#),
             &install_bare_ps
         ));
+        let posix_pwsh_upper = format!(
+            r#"{}/tmp/A/pwsh -NoProfile -Command "cargo install rg""#,
+            crate::prompt::INSTALL_GRANT_PREFIX
+        );
+        assert!(install_grant_matches(
+            &normalize_codex_command(Kind::Codex, r#"/tmp/A/pwsh -NoProfile -Command "cargo install rg""#),
+            &posix_pwsh_upper
+        ));
+        assert!(!install_grant_matches(
+            &normalize_codex_command(Kind::Codex, r#"/tmp/a/pwsh -NoProfile -Command "cargo install rg""#),
+            &posix_pwsh_upper
+        ));
+        let win_pwsh_grant = format!(
+            r#"{}"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "cargo install rg""#,
+            crate::prompt::INSTALL_GRANT_PREFIX
+        );
+        assert!(install_grant_matches(
+            &normalize_codex_command(
+                Kind::Codex,
+                r#""c:\program files\powershell\7\pwsh.exe" -NoProfile -Command "cargo install rg""#,
+            ),
+            &win_pwsh_grant
+        ));
         assert!(install_grant_matches(
             &normalize_codex_command(Kind::Codex, r#""C:\Windows\System32\cmd.exe" /c "cargo install rg""#),
             &install_unwrapped
@@ -4182,6 +4220,30 @@ printf 'done' > "$out""#
                 .unwrap_err();
             assert!(err.contains("INSTALL_COMMAND_JSON"), "{mismatch}: {err}");
         }
+
+        // POSIX pwsh paths are case-sensitive: /tmp/A/pwsh grant must not authorize /tmp/a/pwsh.
+        let pwsh_upper_grant = format!(
+            r#"{}/tmp/A/pwsh -NoProfile -Command "cargo install ripgrep""#,
+            crate::prompt::INSTALL_GRANT_PREFIX
+        );
+        assert_eq!(
+            run_codex_command_with_grants(
+                &ws,
+                r#"/tmp/A/pwsh -NoProfile -Command "cargo install ripgrep""#,
+                vec![pwsh_upper_grant.clone()],
+            )
+            .await
+            .unwrap(),
+            "done"
+        );
+        let pwsh_case_mismatch = run_codex_command_with_grants(
+            &ws,
+            r#"/tmp/a/pwsh -NoProfile -Command "cargo install ripgrep""#,
+            vec![pwsh_upper_grant],
+        )
+        .await
+        .unwrap_err();
+        assert!(pwsh_case_mismatch.contains("INSTALL_COMMAND_JSON"), "{pwsh_case_mismatch}");
 
         // Non-Codex provider without wrapper ownership retains exact matching.
         let claude_event = serde_json::json!({
