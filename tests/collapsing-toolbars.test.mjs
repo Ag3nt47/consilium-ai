@@ -29,3 +29,10 @@ test("collapsed controls expand on keyboard focus and never collapse without hov
   const outside = css.replace(hover, "");
   assert.doesNotMatch(outside, /collapsible-[a-z]+:not\(:hover\)/, "collapse rules only inside @media (hover: hover)");
 });
+
+test("the handle stays under the pointer while the strip expands", () => {
+  const start = css.indexOf("Hover-to-expand toolbars");
+  const block = css.slice(start, css.indexOf("@media (hover: none)", start));
+  assert.doesNotMatch(block, /toolbar-handle\s*\{[^}]*display:\s*none/, "handle must not hide on expand");
+  assert.match(block, /\.collapsible-toolbar > \.toolbar-handle \{ order: 1; \}/, "handle must stay at the fixed right edge");
+});

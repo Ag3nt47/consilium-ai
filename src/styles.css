@@ -4481,13 +4481,14 @@ button.attachment {
   display: inline-grid; place-items: center; width: 24px; height: 24px;
   color: var(--muted); font-size: 14px; cursor: default; user-select: none;
 }
+/* The handle sits last and never hides, so the pointer stays on it while buttons open to its left. */
+.collapsible-toolbar > .toolbar-handle { order: 1; }
 .collapsible-toolbar > .btn { transition: width 0.15s ease, max-width 0.15s ease, opacity 0.15s ease; }
 .collapsible-ask > .chip { white-space: nowrap; transition: max-width 0.15s ease, opacity 0.15s ease; }
 @media (hover: hover) {
   .collapsible-toolbar:not(:hover):not(:focus-within):not(:has(> .btn.on)) > .btn {
     width: 0; min-width: 0; max-width: 0; padding: 0; border-width: 0; opacity: 0; overflow: hidden; flex: 0 0 0;
   }
-  .collapsible-toolbar:is(:hover, :focus-within, :has(> .btn.on)) > .toolbar-handle { display: none; }
   .collapsible-ask:has(> .chip.on):not(:hover):not(:focus-within) > .chip:not(.on) {
     max-width: 0; padding-inline: 0; border-width: 0; margin-right: -6px; opacity: 0; overflow: hidden;
   }
