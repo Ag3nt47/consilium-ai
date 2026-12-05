@@ -8,6 +8,17 @@ The current schema-v1 adapter is a review workflow, not the game harness runtime
 selected evidence through an ordinary council conversation. It cannot launch a game, inject controller
 input, run a module process, or bypass Consilium's permissions and approvals.
 
+## Source-package discrepancy
+
+Pages 1 and 30-33 say that `starter/` and `practice-range/` code folders accompany the plan. The actual
+conversation attachment contains the 43-page PDF only. The dependency-free Python starter logic has since
+been reconstructed and tested in the separate Athena repository, but the claimed 13 Unity practice-range
+scripts are not present in the attachment or this repository. Mockups, file trees, and milestone tables in
+the PDF are specifications, not shipped runtime evidence.
+
+Task #41 must therefore recover or reimplement the Unity scripts and validate all ten drills in Unity before
+claiming a playable practice range. It must not infer implementation from the PDF's screenshots or prose.
+
 ## Non-negotiable boundaries
 
 | Plan pages | Requirement | Current module enforcement | Later acceptance gate |
