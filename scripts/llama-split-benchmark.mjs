@@ -1,13 +1,14 @@
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 
 const maxConfigBytes = 1024 * 1024;
 const maxOutputBytes = 32 * 1024 * 1024;
@@ -19,6 +20,28 @@ const controlledArguments = new Set([
 
 function fail(message) {
   throw new Error(message);
+}
+
+function writeJson(path, value) {
+  writeFileSync(path, JSON.stringify(value, null, 2) + "\n");
+}
+
+function readEvidenceFile(path, label, maximum = maxOutputBytes) {
+  if (!existsSync(path)) fail(`${label} is missing: ${path}.`);
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maximum) {
+    fail(`${label} must be a regular file no larger than ${maximum} bytes: ${path}.`);
+  }
+  return readFileSync(path, "utf8");
+}
+
+function readJsonEvidence(path, label, maximum = maxConfigBytes) {
+  const text = readEvidenceFile(path, label, maximum);
+  try {
+    return JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch {
+    fail(`${label} is not valid JSON: ${path}.`);
+  }
 }
 
 function finiteInteger(value, label, { minimum = 0, maximum = 1_000_000 } = {}) {
@@ -184,6 +207,17 @@ function commandPlan(config) {
   }));
 }
 
+function selectedCase(config, id) {
+  const item = config.cases.find((candidate) => candidate.id === id);
+  if (!item) fail(`Unknown benchmark case: ${id}.`);
+  return item;
+}
+
+function expectedCommand(config, item) {
+  const index = config.cases.indexOf(item);
+  return commandPlan(config)[index];
+}
+
 function parseEvidence(stdout, stderr, item, config) {
   const evidenceLog = stderr.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
   let rows;
@@ -287,48 +321,67 @@ function markdownReport(report) {
   return lines.join("\n");
 }
 
-function run(config, outputPath) {
+function createOutputRoot(config, outputPath, { allowExisting = false, mustExist = false } = {}) {
   const directory = resolve(outputPath);
-  if (existsSync(directory)) fail(`Choose a new output directory; ${directory} already exists.`);
-  mkdirSync(directory, { recursive: true });
   const plan = commandPlan(config);
-  writeFileSync(resolve(directory, "plan.json"), JSON.stringify(plan, null, 2) + "\n");
-  const results = [];
-  for (const [index, item] of config.cases.entries()) {
-    const command = plan[index];
-    const caseDirectory = resolve(directory, item.id);
-    mkdirSync(caseDirectory);
-    writeFileSync(resolve(caseDirectory, "command.json"), JSON.stringify(command, null, 2) + "\n");
-    const startedUtc = new Date().toISOString();
-    const child = spawnSync(config.executable, command.arguments, {
-      cwd: command.workingDirectory,
-      encoding: "utf8",
-      maxBuffer: maxOutputBytes,
-      timeout: config.settings.timeoutMs,
-      windowsHide: true,
-    });
-    const stdout = child.stdout ?? "";
-    const stderr = child.stderr ?? "";
-    writeFileSync(resolve(caseDirectory, "stdout.json"), stdout);
-    writeFileSync(resolve(caseDirectory, "stderr.log"), stderr);
-    const receipt = {
-      id: item.id,
-      startedUtc,
-      finishedUtc: new Date().toISOString(),
-      exitCode: child.status,
-      signal: child.signal,
-      error: child.error?.message ?? null,
-    };
-    writeFileSync(resolve(caseDirectory, "receipt.json"), JSON.stringify(receipt, null, 2) + "\n");
-    if (child.error || child.status !== 0) {
-      fail(`${item.id} failed; inspect ${caseDirectory}.`);
+  if (existsSync(directory)) {
+    if (!allowExisting) fail(`Choose a new output directory; ${directory} already exists.`);
+    const stat = lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      fail(`The output path must be a regular directory: ${directory}.`);
     }
-    const evidence = parseEvidence(stdout, stderr, item, config);
-    const result = { id: item.id, baseline: item.baseline === true, ...evidence };
-    results.push(result);
-    writeFileSync(resolve(caseDirectory, "validated.json"), JSON.stringify(result, null, 2) + "\n");
+    const savedPlan = readJsonEvidence(resolve(directory, "plan.json"), "Saved benchmark plan");
+    if (!isDeepStrictEqual(savedPlan, plan)) {
+      fail(`Saved benchmark plan does not match the current configuration: ${directory}.`);
+    }
+  } else {
+    if (mustExist) fail(`Benchmark evidence directory is missing: ${directory}.`);
+    mkdirSync(directory, { recursive: true });
+    writeJson(resolve(directory, "plan.json"), plan);
   }
+  return { directory, plan };
+}
+
+function executeCase(config, item, command, directory) {
+  const caseDirectory = resolve(directory, item.id);
+  if (existsSync(caseDirectory)) {
+    fail(`Evidence already exists for ${item.id}; choose a new output directory or case.`);
+  }
+  mkdirSync(caseDirectory);
+  writeJson(resolve(caseDirectory, "command.json"), command);
+  const startedUtc = new Date().toISOString();
+  const child = spawnSync(config.executable, command.arguments, {
+    cwd: command.workingDirectory,
+    encoding: "utf8",
+    maxBuffer: maxOutputBytes,
+    timeout: config.settings.timeoutMs,
+    windowsHide: true,
+  });
+  const stdout = child.stdout ?? "";
+  const stderr = child.stderr ?? "";
+  writeFileSync(resolve(caseDirectory, "stdout.json"), stdout);
+  writeFileSync(resolve(caseDirectory, "stderr.log"), stderr);
+  const receipt = {
+    id: item.id,
+    startedUtc,
+    finishedUtc: new Date().toISOString(),
+    exitCode: child.status,
+    signal: child.signal,
+    error: child.error?.message ?? null,
+  };
+  writeJson(resolve(caseDirectory, "receipt.json"), receipt);
+  if (child.error || child.status !== 0) {
+    fail(`${item.id} failed; inspect ${caseDirectory}.`);
+  }
+  const evidence = parseEvidence(stdout, stderr, item, config);
+  const result = { id: item.id, baseline: item.baseline === true, ...evidence };
+  writeJson(resolve(caseDirectory, "validated.json"), result);
+  return result;
+}
+
+function reportFromResults(config, results) {
   const baseline = results.find((item) => item.baseline);
+  if (!baseline) fail("Validated results do not contain the configured baseline.");
   for (const item of results) {
     if (!item.baseline) {
       item.changeFromBaselinePercent = {
@@ -337,15 +390,82 @@ function run(config, outputPath) {
       };
     }
   }
-  const report = {
+  return {
     schemaVersion: 1,
     model: config.model,
     executable: config.executable,
     finishedUtc: new Date().toISOString(),
     cases: results,
   };
-  writeFileSync(resolve(directory, "report.json"), JSON.stringify(report, null, 2) + "\n");
-  writeFileSync(resolve(directory, "report.md"), markdownReport(report));
+}
+
+function writeReport(directory, report) {
+  const jsonPath = resolve(directory, "report.json");
+  const markdownPath = resolve(directory, "report.md");
+  if (existsSync(jsonPath) || existsSync(markdownPath)) {
+    fail(`Report output already exists in ${directory}; evidence was not replaced.`);
+  }
+  writeJson(jsonPath, report);
+  writeFileSync(markdownPath, markdownReport(report));
+}
+
+function run(config, outputPath) {
+  const { directory, plan } = createOutputRoot(config, outputPath);
+  const results = [];
+  for (const [index, item] of config.cases.entries()) {
+    results.push(executeCase(config, item, plan[index], directory));
+  }
+  const report = reportFromResults(config, results);
+  writeReport(directory, report);
+  return report;
+}
+
+function runSelected(config, outputPath, id) {
+  const item = selectedCase(config, id);
+  const { directory } = createOutputRoot(config, outputPath, { allowExisting: true });
+  if (existsSync(resolve(directory, "report.json")) || existsSync(resolve(directory, "report.md"))) {
+    fail(`A report already exists in ${directory}; no new case was launched.`);
+  }
+  return executeCase(config, item, expectedCommand(config, item), directory);
+}
+
+function aggregate(config, outputPath) {
+  const { directory, plan } = createOutputRoot(config, outputPath, { allowExisting: true, mustExist: true });
+  if (existsSync(resolve(directory, "report.json")) || existsSync(resolve(directory, "report.md"))) {
+    fail(`Report output already exists in ${directory}; evidence was not re-aggregated.`);
+  }
+  const results = [];
+  for (const [index, item] of config.cases.entries()) {
+    const caseDirectory = resolve(directory, item.id);
+    if (!existsSync(caseDirectory)) fail(`Evidence directory is missing for ${item.id}: ${caseDirectory}.`);
+    const stat = lstatSync(caseDirectory);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      fail(`Evidence directory must be a regular directory for ${item.id}: ${caseDirectory}.`);
+    }
+    const savedCommand = readJsonEvidence(resolve(caseDirectory, "command.json"), `${item.id} command`);
+    if (!isDeepStrictEqual(savedCommand, plan[index])) {
+      fail(`${item.id} saved command does not match the current configuration.`);
+    }
+    const receipt = readJsonEvidence(resolve(caseDirectory, "receipt.json"), `${item.id} receipt`);
+    if (receipt?.id !== item.id || receipt.exitCode !== 0 || receipt.signal !== null || receipt.error !== null ||
+      typeof receipt.startedUtc !== "string" || typeof receipt.finishedUtc !== "string") {
+      fail(`${item.id} does not have a successful matching receipt.`);
+    }
+    const stdout = readEvidenceFile(resolve(caseDirectory, "stdout.json"), `${item.id} stdout`);
+    const stderr = readEvidenceFile(resolve(caseDirectory, "stderr.log"), `${item.id} stderr`);
+    const result = {
+      id: item.id,
+      baseline: item.baseline === true,
+      ...parseEvidence(stdout, stderr, item, config),
+    };
+    const savedValidated = readJsonEvidence(resolve(caseDirectory, "validated.json"), `${item.id} validated evidence`);
+    if (!isDeepStrictEqual(savedValidated, result)) {
+      fail(`${item.id} validated evidence does not match reparsed raw output.`);
+    }
+    results.push(result);
+  }
+  const report = reportFromResults(config, results);
+  writeReport(directory, report);
   return report;
 }
 
@@ -355,19 +475,34 @@ try {
     config: { type: "string" },
     output: { type: "string" },
     run: { type: "boolean" },
+    case: { type: "string" },
+    aggregate: { type: "boolean" },
   } });
   if (values.help) {
-    console.log("Usage: node scripts/llama-split-benchmark.mjs --config PLAN.json [--run --output DIRECTORY]");
-    console.log("Without --run, validates the plan and prints the exact sequential commands without launching llama.cpp.");
+    console.log("Usage: node scripts/llama-split-benchmark.mjs --config PLAN.json [--case ID] [--run --output DIRECTORY]");
+    console.log("       node scripts/llama-split-benchmark.mjs --config PLAN.json --aggregate --output DIRECTORY");
+    console.log("Without --run or --aggregate, validates the plan and prints exact commands without launching llama.cpp.");
   } else {
     if (!values.config) fail("Pass --config PLAN.json.");
     const config = loadConfig(values.config);
-    if (!values.run) {
-      console.log(JSON.stringify(commandPlan(config), null, 2));
+    if (values.aggregate) {
+      if (values.run || values.case) fail("--aggregate cannot be combined with --run or --case.");
+      if (!values.output) fail("Aggregation requires --output DIRECTORY.");
+      const report = aggregate(config, values.output);
+      console.log(`Revalidated and aggregated ${report.cases.length} saved cases in ${resolve(values.output)}.`);
+    } else if (!values.run) {
+      if (values.output) fail("--output requires --run or --aggregate.");
+      const plan = commandPlan(config);
+      console.log(JSON.stringify(values.case ? [expectedCommand(config, selectedCase(config, values.case))] : plan, null, 2));
     } else {
       if (!values.output) fail("A live run requires --output DIRECTORY.");
-      const report = run(config, values.output);
-      console.log(`Validated ${report.cases.length} sequential cases in ${resolve(values.output)}.`);
+      if (values.case) {
+        const result = runSelected(config, values.output, values.case);
+        console.log(`Validated ${result.id} in ${resolve(values.output)}; aggregate after all cases finish.`);
+      } else {
+        const report = run(config, values.output);
+        console.log(`Validated ${report.cases.length} sequential cases in ${resolve(values.output)}.`);
+      }
     }
   }
 } catch (error) {
