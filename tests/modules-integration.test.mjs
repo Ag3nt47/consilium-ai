@@ -1,0 +1,24 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+const api = readFileSync(new URL("../src/api.ts", import.meta.url), "utf8");
+const backend = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+const registry = readFileSync(new URL("../src-tauri/src/modules.rs", import.meta.url), "utf8");
+const panel = readFileSync(new URL("../src/ModulesPanel.tsx", import.meta.url), "utf8");
+
+test("Modules is a first-class sidebar dialog backed by a registered typed command", () => {
+  assert.match(app, />\s*Modules <span aria-hidden="true">◇<\/span>/);
+  assert.match(app, /<ModulesPanel conversation=\{current\} launch=\{launchModule\}/);
+  assert.match(api, /modulesCatalog: \(\) => invoke<ModuleCatalog>\("modules_catalog"\)/);
+  assert.match(backend, /modules::modules_catalog,/);
+});
+
+test("module actions use ordinary attachments and council sends, not a manifest process runner", () => {
+  assert.match(panel, /api\.attachFiles\(conversation, paths\)/);
+  assert.match(app, /api\.send\(current, prompt, to, discuss \? rounds : 1, false, attachments\)/);
+  assert.doesNotMatch(registry, /std::process::Command|tokio::process::Command/);
+  assert.match(registry, /deny_unknown_fields/);
+  assert.match(registry, /symlink_metadata/);
+});

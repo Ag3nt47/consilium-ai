@@ -30,6 +30,7 @@ mod liveui;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
 mod memory;
+mod modules;
 mod network_displays;
 mod offload;
 pub mod ollama;
@@ -2188,6 +2189,7 @@ pub fn run() {
             discard_agent_branch,
             save_approval,
             tool_catalog,
+            modules::modules_catalog,
             local_tool_inventory,
             network_displays_list,
             network_display_add,

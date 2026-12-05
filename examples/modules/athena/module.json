@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "id": "athena",
+  "name": "Athena Game Harness",
+  "version": "0.1.0",
+  "description": "Review Athena plans, practice-range evidence, and candidate lessons through the ordinary council workflow. This module does not launch a game or control input.",
+  "actions": [
+    {
+      "id": "review-plan",
+      "name": "Review a harness plan",
+      "description": "Compare a plan or design update with Athena's safety and architecture boundaries.",
+      "prompt": "Review the attached Athena Game Harness plan or design change. Require a standalone harness with Consilium as an optional client; screen-and-sound-only perception; single-player, anti-cheat-disabled play; off-by-default input; immediate focus-loss, stop, and physical-controller takeover; and no model in the survival path. Separate implemented evidence from proposals. Do not claim gameplay, installation, or safety acceptance without the required runtime proof.",
+      "files": {
+        "required": true,
+        "multiple": true,
+        "extensions": ["pdf", "md", "txt", "json"]
+      }
+    },
+    {
+      "id": "grade-practice-run",
+      "name": "Grade practice evidence",
+      "description": "Check practice-range truth, results, and logs against the milestone gates.",
+      "prompt": "Review the attached Athena practice-range truth, results, and logs. Check that readings use only the agent-visible screen and sound while the separate grader uses the range truth; verify sample counts, tolerances, agreement rates, detector overlap, input release outside play, and any stated drill result. Identify missing or contradictory evidence. Do not enable input or promote a reading that has not met its declared graduation threshold.",
+      "files": {
+        "required": true,
+        "multiple": true,
+        "extensions": ["json", "jsonl", "log", "txt", "md"]
+      }
+    },
+    {
+      "id": "review-lesson",
+      "name": "Review a candidate lesson",
+      "description": "Decide whether a lesson remains slow memory, becomes a game rule, or qualifies for genre transfer.",
+      "prompt": "Review the attached Athena candidate lesson and run evidence. Preserve the original wording and provenance. Treat it as candidate slow memory unless its per-game results meet the declared success threshold; require confirmation in two games before genre-wide transfer; and never convert a lesson into a fast rule when no bounded rule form exists. Report the decision, evidence counts, scope, and next verification run.",
+      "files": {
+        "required": true,
+        "multiple": true,
+        "extensions": ["json", "jsonl", "log", "txt", "md"]
+      }
+    },
+    {
+      "id": "review-preflight",
+      "name": "Review Windows preflight",
+      "description": "Audit read-only hardware and safety evidence before runtime work begins.",
+      "prompt": "Review the attached Athena Windows preflight and hardware-test evidence. Check the fixed display configuration, free data-drive space, game/capture/detector frame rate, CPU/GPU load, temperature, anti-cheat-disabled single-player mode, focus-loss and stop behavior, controller takeover, and that input is still off by default. Produce pass, fail, and missing-evidence sections. Do not recommend enabling input or installing a controller driver from unverified evidence.",
+      "files": {
+        "required": true,
+        "multiple": true,
+        "extensions": ["json", "csv", "log", "txt", "md"]
+      }
+    }
+  ]
+}

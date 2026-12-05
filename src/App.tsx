@@ -78,6 +78,7 @@ const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
+const ModulesPanel = lazy(() => import("./ModulesPanel"));
 
 const THEMES = [
   { id: "glass", name: "visionOS Glass", note: "Frosted translucent glass, ambient glow" },
@@ -1492,6 +1493,7 @@ export default function App() {
   const agentNames = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, a.name])), [agents]);
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
+  const [showModules, setShowModules] = useState(false);
   const [quickSummonAvailable, setQuickSummonAvailable] = useState(false);
   const [addPanel, setAddPanel] = useState<"choose" | "ai" | "device" | null>(!IN_APP && demoAddAi ? "ai" : null);
   const addTrigger = useRef<HTMLButtonElement>(null);
@@ -2384,6 +2386,18 @@ export default function App() {
     }
   }
 
+  async function launchModule(prompt: string, attachments: Attachment[]) {
+    if (!current) throw new Error("open a conversation first");
+    const to = targets.filter((target) => members.some((member) => member.id === target));
+    ownSendRef.current = true;
+    try {
+      await api.send(current, prompt, to, discuss ? rounds : 1, false, attachments);
+    } catch (error) {
+      ownSendRef.current = false;
+      throw error;
+    }
+  }
+
   // Ask every council member, even ones not selected in the composer. During an active turn this
   // joins the work without interrupting it; while idle it starts one short parallel status turn.
   async function requestStatus() {
@@ -3244,6 +3258,7 @@ export default function App() {
     { id: "usage", name: "Show Token Usage", hint: "Conversation & daily totals", run: () => openUsage() },
     { id: "self-check", name: "Run Self-Check", hint: "Probe all active council models", run: () => runSelfCheck() },
     { id: "manage-ais", name: "Add / Remove AIs", hint: "Council membership", run: () => setAddPanel("ai") },
+    { id: "modules", name: "Open Modules", hint: "Run installed optional workflows through the council", run: () => setShowModules(true) },
     { id: "link-sync", name: "Multi-Computer Sync", hint: "Pair and sync with Mac or Windows PC over Gigabit / Wi-Fi", run: () => setShowSettings(true) },
     { id: "settings", name: "Open Settings", hint: "Theme & access preferences", run: () => {
         setShowSettings(true);
@@ -3617,6 +3632,14 @@ export default function App() {
         <div className="sidebar-actions">
           <button className="btn ghost" ref={addTrigger} onClick={() => setAddPanel("choose")} aria-haspopup="dialog" aria-label="Add an AI or device">
             Add <span aria-hidden="true">🤖 💻</span>
+          </button>
+          <button
+            title="Run installed optional workflows through the council"
+            className="btn ghost"
+            onClick={() => setShowModules(true)}
+            aria-haspopup="dialog"
+          >
+            Modules <span aria-hidden="true">◇</span>
           </button>
           <button
             title="Theme, default folder, access level, shared memory, terminal command and updates"
@@ -4216,6 +4239,12 @@ export default function App() {
           </div>
         </footer>
       </main>
+
+      {showModules && (
+        <Suspense fallback={null}>
+          <ModulesPanel conversation={current} launch={launchModule} close={() => setShowModules(false)} />
+        </Suspense>
+      )}
 
       {showSettings && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>

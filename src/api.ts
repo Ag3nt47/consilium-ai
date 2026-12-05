@@ -14,6 +14,37 @@ export interface CatalogTool {
   install_command: string | null;
 }
 
+/** Optional files accepted by one installed module action. */
+export interface ModuleFiles {
+  required: boolean;
+  multiple: boolean;
+  /** Lowercase extensions without a leading dot; empty accepts any file. */
+  extensions: string[];
+}
+
+/** A workflow a local module can launch through the ordinary council conversation. */
+export interface ModuleAction {
+  id: string;
+  name: string;
+  description: string;
+  prompt: string;
+  files: ModuleFiles | null;
+}
+
+export interface InstalledModule {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  actions: ModuleAction[];
+}
+
+export interface ModuleCatalog {
+  directory: string;
+  modules: InstalledModule[];
+  issues: string[];
+}
+
 export interface OllamaModel {
   name: string;
   model: string;
@@ -690,6 +721,8 @@ const appApi = {
   forgetApproval: (grant: string) => invoke<Council>("forget_approval", { grant }),
   /** Settings → Tools: not-bundled tools the AIs know about, with install state and pinned commands. */
   toolCatalog: () => invoke<CatalogTool[]>("tool_catalog"),
+  /** Optional local workflows shown by the Modules button. */
+  modulesCatalog: () => invoke<ModuleCatalog>("modules_catalog"),
   localToolInventory: () => invoke<string[]>("local_tool_inventory"),
   /** Settings → Tools → Network displays. */
   networkDisplays: () => invoke<NetworkDisplay[]>("network_displays_list"),

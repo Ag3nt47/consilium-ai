@@ -1,0 +1,358 @@
+//! Optional, locally installed Consilium modules.
+//!
+//! A module is a small manifest in `<data>/modules/<id>/module.json`. It contributes one or more
+//! named workflows to the Modules menu. Launching a workflow sends its prompt and any files the
+//! person selected through the ordinary conversation engine; the manifest never gets a private
+//! process runner or a way around Consilium's approvals.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+const MANIFEST: &str = "module.json";
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_MODULES: usize = 128;
+const MAX_ACTIONS: usize = 16;
+const MAX_PROMPT_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleFiles {
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default = "yes")]
+    pub multiple: bool,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleAction {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub files: Option<ModuleFiles>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    schema_version: u32,
+    id: String,
+    name: String,
+    version: String,
+    description: String,
+    actions: Vec<ModuleAction>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct InstalledModule {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub actions: Vec<ModuleAction>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModuleCatalog {
+    pub directory: String,
+    pub modules: Vec<InstalledModule>,
+    /// A broken folder must not hide the working modules beside it.
+    pub issues: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn directory() -> Result<PathBuf, String> {
+    crate::data_dir()
+        .map(|data| data.join("modules"))
+        .ok_or_else(|| "Consilium's data folder isn't available".into())
+}
+
+#[tauri::command]
+pub fn modules_catalog() -> Result<ModuleCatalog, String> {
+    catalog_in(&directory()?)
+}
+
+fn valid_id(id: &str) -> bool {
+    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    (1..=64).contains(&id.len())
+        && id.bytes().next().is_some_and(alphanumeric)
+        && id.bytes().last().is_some_and(alphanumeric)
+        && id.bytes().all(|byte| alphanumeric(byte) || byte == b'-')
+}
+
+fn text(value: &str, label: &str, max_chars: usize, multiline: bool) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(format!("{label} is empty"));
+    }
+    if value.chars().count() > max_chars {
+        return Err(format!("{label} is longer than {max_chars} characters"));
+    }
+    if value.chars().any(|character| {
+        character.is_control() && !(multiline && matches!(character, '\r' | '\n' | '\t'))
+    }) {
+        return Err(format!("{label} contains an unsupported control character"));
+    }
+    Ok(value.to_owned())
+}
+
+fn extension(value: &str) -> Result<String, String> {
+    let value = value.trim().trim_start_matches('.').to_ascii_lowercase();
+    if value.is_empty()
+        || value.len() > 16
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    {
+        return Err(format!("invalid file extension `{value}`"));
+    }
+    Ok(value)
+}
+
+fn validate(mut manifest: Manifest, folder: &str) -> Result<InstalledModule, String> {
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "unsupported schema_version {}; expected 1",
+            manifest.schema_version
+        ));
+    }
+    if !valid_id(&manifest.id) || manifest.id != folder {
+        return Err("manifest id must match its lowercase module folder".into());
+    }
+    manifest.name = text(&manifest.name, "name", 80, false)?;
+    manifest.version = text(&manifest.version, "version", 32, false)?;
+    manifest.description = text(&manifest.description, "description", 500, true)?;
+    if manifest.actions.is_empty() || manifest.actions.len() > MAX_ACTIONS {
+        return Err(format!("actions must contain 1 to {MAX_ACTIONS} entries"));
+    }
+
+    let mut action_ids = HashSet::new();
+    for action in &mut manifest.actions {
+        if !valid_id(&action.id) || !action_ids.insert(action.id.clone()) {
+            return Err(format!(
+                "action id `{}` is invalid or duplicated",
+                action.id
+            ));
+        }
+        action.name = text(&action.name, "action name", 80, false)?;
+        if !action.description.trim().is_empty() {
+            action.description = text(&action.description, "action description", 300, true)?;
+        }
+        action.prompt = action.prompt.trim().to_owned();
+        if action.prompt.is_empty()
+            || action.prompt.len() > MAX_PROMPT_BYTES
+            || action
+                .prompt
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\r' | '\n' | '\t'))
+        {
+            return Err(format!(
+                "action `{}` needs a prompt up to {MAX_PROMPT_BYTES} bytes",
+                action.id
+            ));
+        }
+        if let Some(files) = &mut action.files {
+            if files.extensions.len() > 16 {
+                return Err(format!(
+                    "action `{}` lists more than 16 file extensions",
+                    action.id
+                ));
+            }
+            let mut extensions = HashSet::new();
+            files.extensions = files
+                .extensions
+                .iter()
+                .map(|value| extension(value))
+                .collect::<Result<Vec<_>, _>>()?;
+            files
+                .extensions
+                .retain(|value| extensions.insert(value.clone()));
+        }
+    }
+
+    Ok(InstalledModule {
+        id: manifest.id,
+        name: manifest.name,
+        version: manifest.version,
+        description: manifest.description,
+        actions: manifest.actions,
+    })
+}
+
+fn read_manifest(path: &Path, folder: &str) -> Result<InstalledModule, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "{MANIFEST} must be a regular file up to {MAX_MANIFEST_BYTES} bytes"
+        ));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(format!("{MANIFEST} exceeds {MAX_MANIFEST_BYTES} bytes"));
+    }
+    let manifest = serde_json::from_slice::<Manifest>(&bytes).map_err(|error| error.to_string())?;
+    validate(manifest, folder)
+}
+
+fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
+    let mut catalog = ModuleCatalog {
+        directory: directory.display().to_string(),
+        modules: Vec::new(),
+        issues: Vec::new(),
+    };
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(catalog),
+        Err(error) => return Err(error.to_string()),
+    };
+
+    let entries = entries
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let mut folders = Vec::new();
+    for entry in entries {
+        if entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            folders.push(entry);
+        }
+    }
+    folders.sort_by_key(|entry| entry.file_name());
+    let entry_count = folders.len();
+    for entry in folders.into_iter().take(MAX_MODULES) {
+        let name = entry.file_name();
+        let Some(folder) = name.to_str() else {
+            catalog
+                .issues
+                .push("Ignored a module folder whose name is not valid UTF-8.".into());
+            continue;
+        };
+        if !valid_id(folder) {
+            catalog
+                .issues
+                .push(format!("Ignored invalid module folder `{folder}`."));
+            continue;
+        }
+        match read_manifest(&entry.path().join(MANIFEST), folder) {
+            Ok(module) => catalog.modules.push(module),
+            Err(error) => catalog.issues.push(format!("{folder}: {error}")),
+        }
+    }
+    if entry_count > MAX_MODULES {
+        catalog.issues.push(format!(
+            "Only the first {MAX_MODULES} module folders were inspected."
+        ));
+    }
+    Ok(catalog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_directory() -> PathBuf {
+        std::env::temp_dir().join(format!("consilium-modules-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn manifest(id: &str) -> String {
+        format!(
+            r#"{{
+  "schema_version": 1,
+  "id": "{id}",
+  "name": "Release readiness",
+  "version": "0.1.0",
+  "description": "Review a release candidate with the council.",
+  "actions": [{{
+    "id": "review",
+    "name": "Review release",
+    "description": "Check the attached release notes.",
+    "prompt": "Review the attached release notes and produce a go/no-go checklist.",
+    "files": {{ "required": true, "multiple": false, "extensions": [".MD", "txt"] }}
+  }}]
+}}"#
+        )
+    }
+
+    #[test]
+    fn missing_directory_is_an_empty_catalog() {
+        let directory = temp_directory();
+        let catalog = catalog_in(&directory).unwrap();
+        assert!(catalog.modules.is_empty());
+        assert!(catalog.issues.is_empty());
+        assert_eq!(catalog.directory, directory.display().to_string());
+    }
+
+    #[test]
+    fn loads_valid_modules_and_normalizes_file_extensions() {
+        let directory = temp_directory();
+        let module = directory.join("release-readiness");
+        fs::create_dir_all(&module).unwrap();
+        fs::write(module.join(MANIFEST), manifest("release-readiness")).unwrap();
+
+        let result = catalog_in(&directory).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        assert!(result.issues.is_empty());
+        assert_eq!(result.modules.len(), 1);
+        let action = &result.modules[0].actions[0];
+        assert_eq!(action.id, "review");
+        assert_eq!(action.files.as_ref().unwrap().extensions, ["md", "txt"]);
+    }
+
+    #[test]
+    fn one_broken_module_does_not_hide_a_working_one() {
+        let directory = temp_directory();
+        for id in ["good", "broken"] {
+            fs::create_dir_all(directory.join(id)).unwrap();
+        }
+        fs::write(directory.join("good").join(MANIFEST), manifest("good")).unwrap();
+        fs::write(directory.join("broken").join(MANIFEST), "{ not json").unwrap();
+
+        let result = catalog_in(&directory).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(
+            result
+                .modules
+                .iter()
+                .map(|module| module.id.as_str())
+                .collect::<Vec<_>>(),
+            ["good"]
+        );
+        assert_eq!(result.issues.len(), 1);
+        assert!(result.issues[0].starts_with("broken:"));
+    }
+
+    #[test]
+    fn rejects_folder_mismatch_duplicate_actions_and_unknown_fields() {
+        let parsed = serde_json::from_str::<Manifest>(&manifest("different")).unwrap();
+        assert!(validate(parsed, "folder").unwrap_err().contains("match"));
+
+        let duplicated = manifest("same").replace(
+            "]\n}",
+            ", {\"id\":\"review\",\"name\":\"Again\",\"prompt\":\"Again\"}]\n}",
+        );
+        let parsed = serde_json::from_str::<Manifest>(&duplicated).unwrap();
+        assert!(validate(parsed, "same").unwrap_err().contains("duplicated"));
+
+        let unknown = manifest("same").replace(
+            "\"schema_version\": 1,",
+            "\"schema_version\": 1, \"command\": \"oops\",",
+        );
+        assert!(serde_json::from_str::<Manifest>(&unknown).is_err());
+    }
+}

@@ -266,6 +266,23 @@ let demoLocalModels = [
 ];
 
 export const demoApi = {
+  modulesCatalog: async () => ({
+    directory: "~/Library/Application Support/io.github.ag3nt47.consilium/modules",
+    issues: [],
+    modules: [{
+      id: "release-readiness",
+      name: "Release Readiness",
+      version: "0.1.0",
+      description: "Turn release notes and build evidence into a council-reviewed go/no-go checklist.",
+      actions: [{
+        id: "review",
+        name: "Review a release",
+        description: "Attach release notes or build evidence, then ask the council for a decision.",
+        prompt: "Review the attached release material. Produce a concise go/no-go checklist, cite every blocker, and assign each unresolved item.",
+        files: { required: true, multiple: true, extensions: ["md", "txt", "json", "log"] },
+      }],
+    }],
+  }),
   localToolInventory: async () => ["ollama"],
   networkDisplays: async () => demoDisplays,
   addNetworkDisplay: async (name: string, kind: string, host: string, method: string) =>
