@@ -23,6 +23,17 @@ test("partial failure preserves successful files in selection order", async () =
   assert.equal(attachmentFailureMessage(result.failures), "Couldn't attach broken.txt: unreadable");
 });
 
+test("a successful batch has no failure message to replace an unrelated error", async () => {
+  const result = await attachPathBatch(
+    ["/one.txt"],
+    async () => [{ name: "one.txt" }],
+    () => true,
+  );
+
+  assert.deepEqual(result.failures, []);
+  assert.equal(attachmentFailureMessage(result.failures), null);
+});
+
 test("complete failure attempts every file and reports failures together", async () => {
   const attempted = [];
   const result = await attachPathBatch(

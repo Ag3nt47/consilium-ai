@@ -2461,7 +2461,8 @@ export default function App() {
     if (result.attachments.length) {
       setPending((previous) => [...previous, ...result.attachments]);
     }
-    setError(attachmentFailureMessage(result.failures));
+    const failureMessage = attachmentFailureMessage(result.failures);
+    if (failureMessage) setError(failureMessage);
   }
 
   async function attachPicked() {
