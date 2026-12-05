@@ -1177,6 +1177,10 @@ impl Sync {
             if self.take_control_once(packet)? { crate::peer_model::take_response(packet, &shared.text); }
             return Ok(None);
         }
+        if shared.kind == crate::peer_model::CANCEL_KIND {
+            if self.take_control_once(packet)? { crate::peer_model::take_cancel(packet, &shared.text); }
+            return Ok(None);
+        }
         if shared.kind == "switched" {
             return self.take_switched(packet, shared, computer);
         }

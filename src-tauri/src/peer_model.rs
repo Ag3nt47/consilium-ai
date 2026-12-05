@@ -15,9 +15,11 @@ use tokio_util::sync::CancellationToken;
 
 pub const REQUEST_KIND: &str = "model_request";
 pub const RESPONSE_KIND: &str = "model_response";
+pub const CANCEL_KIND: &str = "model_cancel";
 const MAX_REQUEST_CHARS: usize = 850_000;
 const MAX_REPLY_CHARS: usize = 850_000;
 const MAX_REQUEST_AGE_MS: u64 = 120_000;
+const MAX_EARLY_CANCELS: usize = 1_024;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ModelRequest {
@@ -37,6 +39,11 @@ struct ModelResponse {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct ModelCancel {
+    request_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct PeerReply {
     text: String,
     usage: Option<TokenUsage>,
@@ -50,8 +57,73 @@ struct Waiting {
 
 static WAITING: OnceLock<Mutex<HashMap<String, Waiting>>> = OnceLock::new();
 
+#[derive(Default)]
+struct HostedRequests {
+    active: HashMap<(String, String), CancellationToken>,
+    /// A cancellation can overtake its reliable request packet. Retain it briefly so that the
+    /// delayed request is refused instead of starting work after its caller has stopped.
+    early_cancels: HashMap<(String, String), u64>,
+}
+
+static HOSTED: OnceLock<Mutex<HostedRequests>> = OnceLock::new();
+
 fn waiting() -> &'static Mutex<HashMap<String, Waiting>> {
     WAITING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn hosted() -> &'static Mutex<HostedRequests> {
+    HOSTED.get_or_init(|| Mutex::new(HostedRequests::default()))
+}
+
+impl HostedRequests {
+    fn prune_early_cancels(&mut self, now_ms: u64) {
+        self.early_cancels
+            .retain(|_, received_ms| now_ms.saturating_sub(*received_ms) <= MAX_REQUEST_AGE_MS);
+        while self.early_cancels.len() >= MAX_EARLY_CANCELS {
+            let Some(oldest) = self
+                .early_cancels
+                .iter()
+                .min_by_key(|(_, received_ms)| **received_ms)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.early_cancels.remove(&oldest);
+        }
+    }
+
+    fn register(
+        &mut self,
+        node_id: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Option<CancellationToken> {
+        self.prune_early_cancels(now_ms);
+        let key = (node_id.to_string(), request_id.to_string());
+        if self.early_cancels.remove(&key).is_some() || self.active.contains_key(&key) {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        self.active.insert(key, cancel.clone());
+        Some(cancel)
+    }
+
+    fn cancel(&mut self, node_id: &str, request_id: &str, now_ms: u64) -> bool {
+        self.prune_early_cancels(now_ms);
+        let key = (node_id.to_string(), request_id.to_string());
+        if let Some(cancel) = self.active.get(&key) {
+            cancel.cancel();
+            true
+        } else {
+            self.early_cancels.insert(key, now_ms);
+            false
+        }
+    }
+
+    fn finish(&mut self, node_id: &str, request_id: &str) {
+        self.active
+            .remove(&(node_id.to_string(), request_id.to_string()));
+    }
 }
 
 fn active_nodes() -> Vec<String> {
@@ -127,6 +199,35 @@ fn envelope(kind: &str, text: String) -> serde_json::Value {
     })
 }
 
+fn send_cancel(node_id: &str, request_id: &str) {
+    let Ok(text) = serde_json::to_string(&ModelCancel {
+        request_id: request_id.to_string(),
+    }) else {
+        return;
+    };
+    if let Some(link) = crate::link_handle() {
+        // Unlike a new inference request, cancellation remains useful after a disconnect: the
+        // original reliable packet may also be waiting to resume. Queue both in the same channel.
+        let _ = link.send_to(node_id, PacketKind::Chat, envelope(CANCEL_KIND, text));
+    }
+}
+
+async fn await_response(
+    receiver: oneshot::Receiver<ModelResponse>,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> (Result<ModelResponse, String>, bool) {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => (Err("stopped".into()), true),
+        _ = tokio::time::sleep(timeout) => (Err("The paired model host timed out.".into()), true),
+        response = receiver => (
+            response.map_err(|_| "The paired model host stopped before replying.".to_string()),
+            false,
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     node_id: &str,
@@ -166,12 +267,11 @@ pub(crate) async fn run(
         return Err(format!("No compatible model host: {error}"));
     }
 
-    let result = tokio::select! {
-        response = receiver => response.map_err(|_| "The paired model host stopped before replying.".to_string()),
-        _ = cancel.cancelled() => Err("stopped".into()),
-        _ = tokio::time::sleep(timeout) => Err("The paired model host timed out.".into()),
-    };
+    let (result, cancel_remote) = await_response(receiver, cancel, timeout).await;
     waiting().lock().unwrap().remove(&request_id);
+    if cancel_remote {
+        send_cancel(node_id, &request_id);
+    }
     let response = result?;
     if let Some(error) = response.error {
         return Err(error);
@@ -232,10 +332,21 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
     if !valid_request(&request) {
         return;
     }
+    let Some(cancel) = hosted().lock().unwrap().register(
+        &packet.node_id,
+        &request.request_id,
+        crate::store::now_ms(),
+    ) else {
+        return;
+    };
     if !crate::customai::local_model_capabilities()
         .iter()
         .any(|capability| capability.agent == request.agent && capability.model == request.model)
     {
+        hosted()
+            .lock()
+            .unwrap()
+            .finish(&packet.node_id, &request.request_id);
         send_response(
             &packet.node_id,
             ModelResponse {
@@ -254,7 +365,6 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
             let provider = crate::agents::provider_of(agent)
                 .filter(|provider| provider.local)
                 .ok_or("The selected host does not have that local model endpoint.")?;
-            let cancel = CancellationToken::new();
             let window = crate::apiagent::local_window(provider).await;
             crate::apiagent::run_here(
                 agent.id,
@@ -269,6 +379,10 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
             .await
         }
         .await;
+        hosted()
+            .lock()
+            .unwrap()
+            .finish(&node_id, &request.request_id);
         let response = match result {
             Ok((text, usage, model)) if text.chars().count() <= MAX_REPLY_CHARS => ModelResponse {
                 request_id: request.request_id,
@@ -288,6 +402,21 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
         };
         send_response(&node_id, response);
     });
+}
+
+/// Cancels only work belonging to the exact authenticated peer and request id. If cancellation
+/// overtakes the reliable request packet, `HostedRequests` retains it until that request arrives.
+pub(crate) fn take_cancel(packet: &PeerPacket, text: &str) {
+    let Ok(cancel) = serde_json::from_str::<ModelCancel>(text) else {
+        return;
+    };
+    if uuid::Uuid::parse_str(&cancel.request_id).is_err() {
+        return;
+    }
+    hosted()
+        .lock()
+        .unwrap()
+        .cancel(&packet.node_id, &cancel.request_id, crate::store::now_ms());
 }
 
 /// Completes only a request that is waiting for this exact authenticated peer node.
@@ -393,5 +522,48 @@ mod tests {
         assert!(request_is_fresh(1_000, 1_000 + MAX_REQUEST_AGE_MS));
         assert!(!request_is_fresh(1_000, 1_001 + MAX_REQUEST_AGE_MS));
         assert!(!request_is_fresh(1_001 + MAX_REQUEST_AGE_MS, 1_000));
+    }
+
+    #[test]
+    fn cancellation_before_request_delivery_prevents_hosted_inference() {
+        let node = format!("early-{}", uuid::Uuid::new_v4());
+        let request = uuid::Uuid::new_v4().to_string();
+        let mut hosted = HostedRequests::default();
+
+        assert!(!hosted.cancel(&node, &request, 1_000));
+        assert!(hosted.register(&node, &request, 1_001).is_none());
+        assert!(hosted.active.is_empty());
+        assert!(hosted.early_cancels.is_empty());
+    }
+
+    #[test]
+    fn hosted_cancellation_is_scoped_to_authenticated_peer() {
+        let request = uuid::Uuid::new_v4().to_string();
+        let mut hosted = HostedRequests::default();
+        let token = hosted.register("requester", &request, 1_000).unwrap();
+
+        assert!(!hosted.cancel("bystander", &request, 1_001));
+        assert!(!token.is_cancelled());
+        assert!(hosted.cancel("requester", &request, 1_002));
+        assert!(token.is_cancelled());
+        hosted.finish("requester", &request);
+        assert!(hosted.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_and_timeout_both_require_remote_cancellation() {
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let (_sender, receiver) = oneshot::channel();
+        let (result, cancel_remote) =
+            await_response(receiver, &stopped, Duration::from_secs(60)).await;
+        assert_eq!(result.unwrap_err(), "stopped");
+        assert!(cancel_remote);
+
+        let running = CancellationToken::new();
+        let (_sender, receiver) = oneshot::channel();
+        let (result, cancel_remote) = await_response(receiver, &running, Duration::ZERO).await;
+        assert_eq!(result.unwrap_err(), "The paired model host timed out.");
+        assert!(cancel_remote);
     }
 }
