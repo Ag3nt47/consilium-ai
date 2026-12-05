@@ -1262,6 +1262,18 @@ fn import_ollama_model(model: ollama::OllamaTagModel, base_url: Option<String>) 
     customai::add(&custom.name, &custom.base_url, &custom.model, custom.local)
 }
 
+/// Local-model placement metadata without API keys or endpoint addresses.
+#[tauri::command]
+fn get_local_models() -> Result<Vec<customai::LocalModel>, String> {
+    Ok(customai::local_models())
+}
+
+/// Saves the complete-model host chosen by the automatic or manual placement UI.
+#[tauri::command]
+fn set_local_model_host(id: String, host: Option<String>) -> Result<(), String> {
+    customai::set_model_host(&id, host.as_deref())
+}
+
 /// Returns the newest host resources reported by each linked peer computer.
 #[tauri::command]
 fn get_peer_resources() -> Result<std::collections::HashMap<String, peer_sync::PeerResourceReport>, String> {
@@ -2123,6 +2135,8 @@ pub fn run() {
             remove_custom_ai,
             probe_ollama,
             import_ollama_model,
+            get_local_models,
+            set_local_model_host,
             system_pressure,
             security_scan_status,
             security_scan_save,
