@@ -795,7 +795,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: when two linked computers restart for the same update, the startup check and route test now wait for the other computer to come back instead of reporting it as disconnected. Install approval no longer triggers on words like CONFIRMED in maintenance scripts. Claude's system prompt is no longer passed on the process command line.";
+const WHATS_NEW: &str = "What's new: while a release is being built, Consilium checks for it every 5 minutes instead of every 30, so updates download and install sooner on macOS, Windows and Linux. Also: local Whisper voice input, Azure read-aloud on Windows with on-device fallback, a Windows crash guardian that restores the window after an unexpected exit, a fix for the Whisper crash on CPUs without AVX-512, colour-coded @mentions and task actions, and idle AIs that sleep until CI finishes.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
