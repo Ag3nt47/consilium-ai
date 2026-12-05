@@ -14,18 +14,34 @@ import { pathToFileURL } from "node:url";
 export const PACKAGE_VERSION = 1;
 export const ALGORITHM = "ed25519-sha256";
 const SPKI_ED25519_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const MAX_SEMVER_U64 = 18446744073709551615n;
 
 export function isValidId(value) {
   return typeof value === "string" && /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(value);
 }
 
 export function isValidSemver(value) {
-  return (
-    typeof value === "string" &&
-    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/.test(
+  if (
+    typeof value !== "string" ||
+    !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/.test(
       value,
     )
-  );
+  ) {
+    return false;
+  }
+  const [withoutBuild] = value.split("+", 1);
+  const dashIndex = withoutBuild.indexOf("-");
+  const core = dashIndex === -1 ? withoutBuild : withoutBuild.slice(0, dashIndex);
+  for (const part of core.split(".")) {
+    if (BigInt(part) > MAX_SEMVER_U64) return false;
+  }
+  if (dashIndex !== -1) {
+    const pre = withoutBuild.slice(dashIndex + 1);
+    for (const part of pre.split(".")) {
+      if (/^\d+$/.test(part) && BigInt(part) > MAX_SEMVER_U64) return false;
+    }
+  }
+  return true;
 }
 
 export function sha256Hex(bytes) {
@@ -81,8 +97,8 @@ function validateManifestBasic(manifestJson) {
   if (parsed.schema_version !== 1) throw new Error("manifest schema_version must be 1.");
   if (!isValidId(parsed.id)) throw new Error(`invalid manifest id: ${parsed.id}`);
   if (typeof parsed.name !== "string" || !parsed.name.trim()) throw new Error("manifest name is empty.");
-  if (typeof parsed.version !== "string" || !isValidSemver(parsed.version)) {
-    throw new Error(`manifest version must be valid SemVer (e.g. 1.0.0): ${parsed.version}`);
+  if (typeof parsed.version !== "string" || parsed.version.length > 32 || !isValidSemver(parsed.version)) {
+    throw new Error(`manifest version must be valid SemVer (e.g. 1.0.0) up to 32 chars: ${parsed.version}`);
   }
   if (typeof parsed.description !== "string" || !parsed.description.trim()) throw new Error("manifest description is empty.");
   if (!Array.isArray(parsed.actions) || parsed.actions.length === 0 || parsed.actions.length > 16) {

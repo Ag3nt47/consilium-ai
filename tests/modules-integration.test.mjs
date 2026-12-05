@@ -55,6 +55,10 @@ test("signed module package install, update, remove, and trust store are wired w
   assert.match(panel, /Confirm remove/);
   assert.match(panel, /manifest_sha256: inspection\.manifest_sha256/);
   assert.match(panel, /key_fingerprint: inspection\.key_fingerprint/);
+  assert.match(panel, /install_action: inspection\.install_action/);
+  assert.match(panel, /existing_version: inspection\.existing_version/);
+  assert.match(panel, /existing_publisher_id: inspection\.existing_publisher_id/);
+  assert.match(panel, /existing_manifest_sha256: inspection\.existing_manifest_sha256/);
   assert.match(api, /expected: ModulePackageInstallExpectation/);
   assert.match(packages, /InspectedPackageExpectation/);
 });

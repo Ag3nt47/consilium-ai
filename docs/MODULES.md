@@ -96,7 +96,7 @@ Modules can be distributed and installed in the UI using signed `.consilium-modu
 
 - A package wraps an exact UTF-8 `module.json` string, its lowercase hex `manifest_sha256`, `publisher_id`, `key_id`, `algorithm` (`ed25519-sha256`), and a base64 Ed25519 signature over `consilium-module-package-v1\n<publisher_id>\n<key_id>\n<manifest_sha256>`.
 - Trusted Ed25519 publisher keys are stored locally in `<modules>/trusted-publishers.json` and managed inside **Modules → Trusted publishers**.
-- **Modules → Install package…** (and **Update…** on each module card) inspects the package, verifies its SHA-256 digest, schema v1 rules, strict SemVer version, and Ed25519 signature against Trusted Publishers, binds the inspected manifest digest and publisher key fingerprint to installation, blocks downgrades and cross-publisher overwrites, and stages updates atomically.
+- **Modules → Install package…** (and **Update…** on each module card) inspects the package, verifies its SHA-256 digest, schema v1 rules, strict SemVer version, and Ed25519 signature against Trusted Publishers, binds the package and existing target state to that inspection, rejects installed manifest/package-metadata mismatches, blocks downgrades and cross-publisher overwrites, and stages updates atomically.
 - **Remove** removes an installed module directory after explicit confirmation.
 
 Use `scripts/module-package.mjs` to generate publisher keys, sign packages, and verify packages cross-platform:

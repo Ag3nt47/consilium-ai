@@ -111,6 +111,10 @@ export default function ModulesPanel({ conversation, launch, close }: {
         key_id: inspection.key_id,
         key_fingerprint: inspection.key_fingerprint,
         manifest_sha256: inspection.manifest_sha256,
+        install_action: inspection.install_action,
+        existing_version: inspection.existing_version,
+        existing_publisher_id: inspection.existing_publisher_id,
+        existing_manifest_sha256: inspection.existing_manifest_sha256,
       });
       setCatalog(updated);
       setPackageNotice(`Installed ${inspection.module_name} v${inspection.module_version} (${inspection.publisher_id}).`);

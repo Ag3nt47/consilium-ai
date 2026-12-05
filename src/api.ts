@@ -78,6 +78,7 @@ export interface ModulePackageInspection {
   install_action: "install" | "update" | "reinstall" | "replace_local" | "blocked";
   existing_version: string | null;
   existing_publisher_id: string | null;
+  existing_manifest_sha256: string | null;
   can_install: boolean;
   block_reason: string | null;
 }
@@ -89,6 +90,10 @@ export interface ModulePackageInstallExpectation {
   key_id: string;
   key_fingerprint: string;
   manifest_sha256: string;
+  install_action: "install" | "update" | "reinstall" | "replace_local" | "blocked";
+  existing_version: string | null;
+  existing_publisher_id: string | null;
+  existing_manifest_sha256: string | null;
 }
 
 export interface InstalledModule {

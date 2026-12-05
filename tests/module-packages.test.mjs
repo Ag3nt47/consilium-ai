@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   generateKeyPair,
+  isValidSemver,
   signModulePackage,
   verifyModulePackage,
 } from "../scripts/module-package.mjs";
@@ -127,23 +128,36 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
     });
     assert.equal(verifyModulePackage(signed, pubJson.public_key).manifest.version, "1.0.0");
 
-    assert.throws(
-      () =>
-        signModulePackage({
-          manifestJson: JSON.stringify({
-            schema_version: 1,
-            id: "demo-tool",
-            name: "Demo Tool",
-            version: "01.0.0",
-            description: "Demo workflow.",
-            actions: [{ id: "run", name: "Run check", prompt: "Run check." }],
+    assert.equal(isValidSemver("18446744073709551615.0.0"), true);
+    assert.equal(isValidSemver("18446744073709551616.0.0"), false);
+    assert.equal(isValidSemver("1.0.0-18446744073709551616"), false);
+
+    for (const invalidVersion of [
+      "01.0.0",
+      "1.0.0-01",
+      "18446744073709551616.0.0",
+      "1.0.0-18446744073709551616",
+      "1.0.0+very.long.build.metadata.exceeding.32",
+    ]) {
+      assert.throws(
+        () =>
+          signModulePackage({
+            manifestJson: JSON.stringify({
+              schema_version: 1,
+              id: "demo-tool",
+              name: "Demo Tool",
+              version: invalidVersion,
+              description: "Demo workflow.",
+              actions: [{ id: "run", name: "Run check", prompt: "Run check." }],
+            }),
+            privateKeyPem: readFileSync(keyOut.privatePath, "utf8"),
+            publisherId: "acme",
+            keyId: "main-1",
           }),
-          privateKeyPem: readFileSync(keyOut.privatePath, "utf8"),
-          publisherId: "acme",
-          keyId: "main-1",
-        }),
-      /SemVer/,
-    );
+        /SemVer/,
+        invalidVersion,
+      );
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

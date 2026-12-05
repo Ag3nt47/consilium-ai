@@ -76,6 +76,10 @@ pub struct InspectedPackageExpectation {
     pub key_id: String,
     pub key_fingerprint: String,
     pub manifest_sha256: String,
+    pub install_action: String,
+    pub existing_version: Option<String>,
+    pub existing_publisher_id: Option<String>,
+    pub existing_manifest_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -97,6 +101,7 @@ pub struct ModulePackageInspection {
     pub install_action: String,
     pub existing_version: Option<String>,
     pub existing_publisher_id: Option<String>,
+    pub existing_manifest_sha256: Option<String>,
     pub can_install: bool,
     pub block_reason: Option<String>,
 }
@@ -522,12 +527,49 @@ struct VerifiedPackageBytes {
 struct ExistingModuleClassification {
     existing_version: Option<String>,
     existing_publisher_id: Option<String>,
+    existing_manifest_sha256: Option<String>,
     install_action: String,
     block_reason: Option<String>,
 }
 
+enum ExistingManifestRead {
+    Missing,
+    Regular {
+        sha256: String,
+        version: Result<String, String>,
+    },
+    Unreadable(String),
+}
+
+fn read_existing_manifest(existing_dir: &Path, module_id: &str) -> ExistingManifestRead {
+    let manifest_path = existing_dir.join(MANIFEST);
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return ExistingManifestRead::Missing;
+        }
+        Err(error) => return ExistingManifestRead::Unreadable(error.to_string()),
+    }
+    let bytes = match read_regular_bytes(&manifest_path, MAX_MANIFEST_BYTES as u64, MANIFEST) {
+        Ok(bytes) => bytes,
+        Err(error) => return ExistingManifestRead::Unreadable(error),
+    };
+    let sha256 = sha256_hex(&bytes);
+    let version = modules::validate_manifest_bytes(&bytes).and_then(|parsed| {
+        if parsed.id != module_id {
+            return Err(format!(
+                "installed manifest id `{}` does not match folder `{module_id}`",
+                parsed.id
+            ));
+        }
+        Ok(parsed.version)
+    });
+    ExistingManifestRead::Regular { sha256, version }
+}
+
 fn classify_existing(
     existing_dir: &Path,
+    module_id: &str,
     publisher_id: &str,
     package_version: &str,
 ) -> Result<ExistingModuleClassification, String> {
@@ -537,6 +579,7 @@ fn classify_existing(
             return Ok(ExistingModuleClassification {
                 existing_version: None,
                 existing_publisher_id: None,
+                existing_manifest_sha256: None,
                 install_action: "install".to_string(),
                 block_reason: None,
             });
@@ -547,25 +590,26 @@ fn classify_existing(
         return Ok(ExistingModuleClassification {
             existing_version: None,
             existing_publisher_id: None,
+            existing_manifest_sha256: None,
             install_action: "blocked".to_string(),
             block_reason: Some("Existing module path is not an ordinary directory.".into()),
         });
     }
 
-    let existing_version = read_regular_bytes(
-        &existing_dir.join(MANIFEST),
-        MAX_MANIFEST_BYTES as u64,
-        MANIFEST,
-    )
-    .ok()
-    .and_then(|raw| modules::validate_manifest_bytes(&raw).ok())
-    .map(|existing| existing.version);
+    let manifest_state = read_existing_manifest(existing_dir, module_id);
+    let (existing_version, existing_manifest_sha256) = match &manifest_state {
+        ExistingManifestRead::Missing | ExistingManifestRead::Unreadable(_) => (None, None),
+        ExistingManifestRead::Regular { sha256, version } => {
+            (version.as_ref().ok().cloned(), Some(sha256.clone()))
+        }
+    };
     let existing_meta = match read_installed_metadata(existing_dir) {
         Ok(installed) => installed,
         Err(error) => {
             return Ok(ExistingModuleClassification {
                 existing_version,
                 existing_publisher_id: None,
+                existing_manifest_sha256,
                 install_action: "blocked".to_string(),
                 block_reason: Some(format!("Installed package metadata is unreadable: {error}")),
             });
@@ -573,57 +617,111 @@ fn classify_existing(
     };
 
     let Some(installed_meta) = existing_meta else {
+        if let ExistingManifestRead::Unreadable(error) = manifest_state {
+            return Ok(ExistingModuleClassification {
+                existing_version: None,
+                existing_publisher_id: None,
+                existing_manifest_sha256: None,
+                install_action: "blocked".to_string(),
+                block_reason: Some(format!(
+                    "Existing local module manifest cannot be inspected: {error}"
+                )),
+            });
+        }
         return Ok(ExistingModuleClassification {
             existing_version,
             existing_publisher_id: None,
+            existing_manifest_sha256,
             install_action: "replace_local".to_string(),
             block_reason: None,
         });
     };
+
     let owner = installed_meta.publisher_id;
+    let recorded_version = installed_meta.installed_version;
+    let manifest_integrity_error = match &manifest_state {
+        ExistingManifestRead::Missing => Some(
+            "Installed signed module is missing module.json; remove the installed module first."
+                .into(),
+        ),
+        ExistingManifestRead::Unreadable(error) => Some(format!(
+            "Installed signed module manifest is unreadable ({error}); remove the installed module first."
+        )),
+        ExistingManifestRead::Regular { sha256, version } => match version {
+            Err(error) => Some(format!(
+                "Installed module.json is invalid ({error}); remove the installed module first."
+            )),
+            Ok(parsed_version) => {
+                if sha256 != &installed_meta.manifest_sha256 || parsed_version != &recorded_version
+                {
+                    Some(
+                        "Installed module.json does not match its signed package metadata; remove the installed module first."
+                            .into(),
+                    )
+                } else {
+                    None
+                }
+            }
+        },
+    };
+    if let Some(reason) = manifest_integrity_error {
+        return Ok(ExistingModuleClassification {
+            existing_version: Some(recorded_version),
+            existing_publisher_id: Some(owner),
+            existing_manifest_sha256,
+            install_action: "blocked".to_string(),
+            block_reason: Some(reason),
+        });
+    }
+
     if owner != publisher_id {
         let reason = format!(
             "Installed module belongs to publisher `{owner}`. Remove it before installing from `{publisher_id}`."
         );
         return Ok(ExistingModuleClassification {
-            existing_version,
+            existing_version: Some(recorded_version),
             existing_publisher_id: Some(owner),
+            existing_manifest_sha256,
             install_action: "blocked".to_string(),
             block_reason: Some(reason),
         });
     }
-    let cur_ver = existing_version.unwrap_or(installed_meta.installed_version);
-    match compare_semver(package_version, &cur_ver) {
+
+    match compare_semver(package_version, &recorded_version) {
         Some(Ordering::Less) => {
             let reason = format!(
-                "Package version {package_version} is older than installed version {cur_ver}. Remove the installed module first to downgrade."
+                "Package version {package_version} is older than installed version {recorded_version}. Remove the installed module first to downgrade."
             );
             Ok(ExistingModuleClassification {
-                existing_version: Some(cur_ver),
+                existing_version: Some(recorded_version),
                 existing_publisher_id: Some(owner),
+                existing_manifest_sha256,
                 install_action: "blocked".to_string(),
                 block_reason: Some(reason),
             })
         }
         Some(Ordering::Equal) => Ok(ExistingModuleClassification {
-            existing_version: Some(cur_ver),
+            existing_version: Some(recorded_version),
             existing_publisher_id: Some(owner),
+            existing_manifest_sha256,
             install_action: "reinstall".to_string(),
             block_reason: None,
         }),
         Some(Ordering::Greater) => Ok(ExistingModuleClassification {
-            existing_version: Some(cur_ver),
+            existing_version: Some(recorded_version),
             existing_publisher_id: Some(owner),
+            existing_manifest_sha256,
             install_action: "update".to_string(),
             block_reason: None,
         }),
         None => {
             let reason = format!(
-                "Cannot compare package version `{package_version}` against installed version `{cur_ver}`; remove the installed module first."
+                "Cannot compare package version `{package_version}` against installed version `{recorded_version}`; remove the installed module first."
             );
             Ok(ExistingModuleClassification {
-                existing_version: Some(cur_ver),
+                existing_version: Some(recorded_version),
                 existing_publisher_id: Some(owner),
+                existing_manifest_sha256,
                 install_action: "blocked".to_string(),
                 block_reason: Some(reason),
             })
@@ -707,9 +805,15 @@ fn inspect_and_prepare(
     let ExistingModuleClassification {
         existing_version,
         existing_publisher_id,
+        existing_manifest_sha256,
         install_action,
         block_reason: existing_block,
-    } = classify_existing(&existing_dir, &pkg.publisher_id, &module.version)?;
+    } = classify_existing(
+        &existing_dir,
+        &module.id,
+        &pkg.publisher_id,
+        &module.version,
+    )?;
 
     let block_reason = trust_error.clone().or(existing_block);
     let can_install = trusted && signature_valid && block_reason.is_none();
@@ -750,6 +854,7 @@ fn inspect_and_prepare(
         install_action,
         existing_version,
         existing_publisher_id,
+        existing_manifest_sha256,
         can_install,
         block_reason,
     };
@@ -785,6 +890,16 @@ fn install_package_in(
     {
         return Err(
             "Package contents changed since inspection; inspect the package again before installing."
+                .into(),
+        );
+    }
+    if prepared.inspection.install_action != expected.install_action
+        || prepared.inspection.existing_version != expected.existing_version
+        || prepared.inspection.existing_publisher_id != expected.existing_publisher_id
+        || prepared.inspection.existing_manifest_sha256 != expected.existing_manifest_sha256
+    {
+        return Err(
+            "Installed module target changed since inspection; inspect the package again before installing."
                 .into(),
         );
     }
@@ -825,7 +940,29 @@ fn install_package_in(
     }
 
     let target = modules_dir.join(&prepared.inspection.module_id);
-    if target.exists() {
+    let target_exists = match fs::symlink_metadata(&target) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error.to_string());
+        }
+    };
+    if prepared.inspection.install_action == "install" && target_exists {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(
+            "Installed module target changed since inspection; inspect the package again before installing."
+                .into(),
+        );
+    }
+    if prepared.inspection.install_action != "install" && !target_exists {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(
+            "Installed module target changed since inspection; inspect the package again before installing."
+                .into(),
+        );
+    }
+    if target_exists {
         let target_meta = fs::symlink_metadata(&target).map_err(|error| error.to_string())?;
         if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
             let _ = fs::remove_dir_all(&staging);
@@ -935,6 +1072,10 @@ mod tests {
             key_id: inspection.key_id.clone(),
             key_fingerprint: inspection.key_fingerprint.clone().unwrap_or_default(),
             manifest_sha256: inspection.manifest_sha256.clone(),
+            install_action: inspection.install_action.clone(),
+            existing_version: inspection.existing_version.clone(),
+            existing_publisher_id: inspection.existing_publisher_id.clone(),
+            existing_manifest_sha256: inspection.existing_manifest_sha256.clone(),
         }
     }
 
@@ -1278,6 +1419,122 @@ mod tests {
     }
 
     #[test]
+    fn rejects_target_state_or_digest_change_after_inspection() {
+        let root = temp_dir();
+        let modules_dir = root.join("modules");
+        let store_path = modules_dir.join(TRUSTED_PUBLISHERS_FILE);
+        fs::create_dir_all(&modules_dir).unwrap();
+
+        let (pair_a, pub_a) = generate_keypair();
+        add_publisher_in(&store_path, "pub-a", "k1", &pub_a, "").unwrap();
+
+        let pkg_v1_a = root.join("v1-a.consilium-module.json");
+        let v1_a_manifest = manifest_json("mod-target", "0.1.0");
+        write_signed_package(&pkg_v1_a, &pair_a, "pub-a", "k1", &v1_a_manifest);
+        let check_v1_a = inspect_package_in(&modules_dir, &store_path, &pkg_v1_a).unwrap();
+        assert_eq!(check_v1_a.existing_manifest_sha256, None);
+        install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg_v1_a,
+            false,
+            &expectation_for(&check_v1_a),
+        )
+        .unwrap();
+
+        let pkg_v2 = root.join("v2.consilium-module.json");
+        write_signed_package(
+            &pkg_v2,
+            &pair_a,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-target", "0.2.0"),
+        );
+
+        // 1. Inspect update over signed v0.1.0 (content A), then swap target to signed v0.1.0 (content B)
+        //    from the same publisher and version -> existing_manifest_sha256 mismatch must reject.
+        let update_preview = inspect_package_in(&modules_dir, &store_path, &pkg_v2).unwrap();
+        assert_eq!(update_preview.install_action, "update");
+        assert_eq!(
+            update_preview.existing_manifest_sha256.as_deref(),
+            Some(sha256_hex(v1_a_manifest.as_bytes()).as_str())
+        );
+        let expected_v1_a = expectation_for(&update_preview);
+
+        let v1_b_manifest = v1_a_manifest.replace(
+            "Review the attached release notes.",
+            "Same version, different installed content.",
+        );
+        let pkg_v1_b = root.join("v1-b.consilium-module.json");
+        write_signed_package(&pkg_v1_b, &pair_a, "pub-a", "k1", &v1_b_manifest);
+        let check_v1_b = inspect_package_in(&modules_dir, &store_path, &pkg_v1_b).unwrap();
+        assert_eq!(check_v1_b.install_action, "reinstall");
+        install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg_v1_b,
+            true,
+            &expectation_for(&check_v1_b),
+        )
+        .unwrap();
+
+        let same_ver_swap_err =
+            install_package_in(&modules_dir, &store_path, &pkg_v2, true, &expected_v1_a)
+                .unwrap_err();
+        assert!(
+            same_ver_swap_err.contains("target changed since inspection"),
+            "{same_ver_swap_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(modules_dir.join("mod-target").join(MANIFEST)).unwrap(),
+            v1_b_manifest
+        );
+
+        // 2. Inspect update over signed v0.1.0 (content B), then turn the target into a local folder
+        //    by removing .package.json -> install_action changed from update to replace_local.
+        let update_b_preview = inspect_package_in(&modules_dir, &store_path, &pkg_v2).unwrap();
+        let expected_v1_b = expectation_for(&update_b_preview);
+        fs::remove_file(modules_dir.join("mod-target").join(PACKAGE_META_FILE)).unwrap();
+
+        let local_swap_err =
+            install_package_in(&modules_dir, &store_path, &pkg_v2, true, &expected_v1_b)
+                .unwrap_err();
+        assert!(
+            local_swap_err.contains("target changed since inspection"),
+            "{local_swap_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(modules_dir.join("mod-target").join(MANIFEST)).unwrap(),
+            v1_b_manifest
+        );
+
+        // 3. Inspect replace_local, then mutate local module.json on disk -> existing_manifest_sha256 mismatch.
+        let local_preview = inspect_package_in(&modules_dir, &store_path, &pkg_v2).unwrap();
+        assert_eq!(local_preview.install_action, "replace_local");
+        let expected_local = expectation_for(&local_preview);
+        let mutated_local = v1_b_manifest.replace("Same version", "Locally edited");
+        fs::write(
+            modules_dir.join("mod-target").join(MANIFEST),
+            &mutated_local,
+        )
+        .unwrap();
+
+        let local_edit_err =
+            install_package_in(&modules_dir, &store_path, &pkg_v2, true, &expected_local)
+                .unwrap_err();
+        assert!(
+            local_edit_err.contains("target changed since inspection"),
+            "{local_edit_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(modules_dir.join("mod-target").join(MANIFEST)).unwrap(),
+            mutated_local
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn enforces_strict_semver_for_signed_packages_and_downgrade_checks() {
         assert_eq!(compare_semver("0.2.0-2", "0.2.0-10"), Some(Ordering::Less));
         assert_eq!(
@@ -1336,13 +1593,8 @@ mod tests {
         }
 
         let pkg_v2 = root.join("v2.consilium-module.json");
-        write_signed_package(
-            &pkg_v2,
-            &pair_a,
-            "pub-a",
-            "k1",
-            &manifest_json("mod-ver", "0.2.0"),
-        );
+        let v2_manifest = manifest_json("mod-ver", "2.0.0");
+        write_signed_package(&pkg_v2, &pair_a, "pub-a", "k1", &v2_manifest);
         let check_v2 = inspect_package_in(&modules_dir, &store_path, &pkg_v2).unwrap();
         install_package_in(
             &modules_dir,
@@ -1353,12 +1605,54 @@ mod tests {
         )
         .unwrap();
 
-        // If an installed signed module has an unparsable version on disk, updates must block
-        // rather than silently bypassing downgrade protection.
+        // Editing installed module.json from 2.0.0 down to 0.1.0 without matching .package.json
+        // must block installing 1.0.0 rather than bypassing downgrade protection.
         let installed_manifest = modules_dir.join("mod-ver").join(MANIFEST);
+        let tampered_downgrade_manifest = manifest_json("mod-ver", "0.1.0");
+        fs::write(&installed_manifest, &tampered_downgrade_manifest).unwrap();
+        let pkg_v1 = root.join("v1.consilium-module.json");
+        write_signed_package(
+            &pkg_v1,
+            &pair_a,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-ver", "1.0.0"),
+        );
+        let tampered_check = inspect_package_in(&modules_dir, &store_path, &pkg_v1).unwrap();
+        assert_eq!(tampered_check.install_action, "blocked");
+        assert!(!tampered_check.can_install);
+        assert!(tampered_check
+            .block_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("does not match")));
+        assert!(install_package_in(
+            &modules_dir,
+            &store_path,
+            &pkg_v1,
+            true,
+            &expectation_for(&tampered_check),
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(&installed_manifest).unwrap(),
+            tampered_downgrade_manifest
+        );
+
+        // Consistent pre-SemVer signed install (digest and installed_version both match disk) must
+        // still block rather than silently bypassing downgrade protection.
+        let legacy_manifest = manifest_json("mod-ver", "legacy-custom");
+        fs::write(&installed_manifest, &legacy_manifest).unwrap();
+        let legacy_meta = InstalledModulePackage {
+            publisher_id: "pub-a".into(),
+            key_id: "k1".into(),
+            algorithm: ALGORITHM.into(),
+            manifest_sha256: sha256_hex(legacy_manifest.as_bytes()),
+            installed_version: "legacy-custom".into(),
+            installed_at_ms: 1,
+        };
         fs::write(
-            &installed_manifest,
-            manifest_json("mod-ver", "legacy-custom"),
+            modules_dir.join("mod-ver").join(PACKAGE_META_FILE),
+            serde_json::to_vec_pretty(&legacy_meta).unwrap(),
         )
         .unwrap();
         let pkg_v3 = root.join("v3.consilium-module.json");
@@ -1367,11 +1661,15 @@ mod tests {
             &pair_a,
             "pub-a",
             "k1",
-            &manifest_json("mod-ver", "0.3.0"),
+            &manifest_json("mod-ver", "3.0.0"),
         );
         let incomparable = inspect_package_in(&modules_dir, &store_path, &pkg_v3).unwrap();
         assert_eq!(incomparable.install_action, "blocked");
         assert!(!incomparable.can_install);
+        assert!(incomparable
+            .block_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("Cannot compare")));
         assert!(install_package_in(
             &modules_dir,
             &store_path,
@@ -1382,7 +1680,7 @@ mod tests {
         .is_err());
         assert_eq!(
             fs::read_to_string(&installed_manifest).unwrap(),
-            manifest_json("mod-ver", "legacy-custom")
+            legacy_manifest
         );
 
         fs::remove_dir_all(&root).unwrap();
