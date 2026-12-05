@@ -881,6 +881,24 @@ fn install_package_in(
     allow_replace: bool,
     expected: &InspectedPackageExpectation,
 ) -> Result<ModuleCatalog, String> {
+    install_package_in_with_hook(
+        modules_dir,
+        store_path,
+        package_path,
+        allow_replace,
+        expected,
+        || {},
+    )
+}
+
+fn install_package_in_with_hook(
+    modules_dir: &Path,
+    store_path: &Path,
+    package_path: &Path,
+    allow_replace: bool,
+    expected: &InspectedPackageExpectation,
+    before_target_commit: impl FnOnce(),
+) -> Result<ModuleCatalog, String> {
     let prepared = inspect_and_prepare(modules_dir, store_path, package_path)?;
     if prepared.inspection.manifest_sha256 != expected.manifest_sha256
         || prepared.inspection.module_id != expected.module_id
@@ -940,6 +958,30 @@ fn install_package_in(
     }
 
     let target = modules_dir.join(&prepared.inspection.module_id);
+    before_target_commit();
+    let final_target = match classify_existing(
+        &target,
+        &prepared.inspection.module_id,
+        &prepared.inspection.publisher_id,
+        &prepared.inspection.module_version,
+    ) {
+        Ok(classification) => classification,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
+    if final_target.install_action != prepared.inspection.install_action
+        || final_target.existing_version != prepared.inspection.existing_version
+        || final_target.existing_publisher_id != prepared.inspection.existing_publisher_id
+        || final_target.existing_manifest_sha256 != prepared.inspection.existing_manifest_sha256
+    {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(
+            "Installed module target changed while installation was being prepared; inspect the package again before installing."
+                .into(),
+        );
+    }
     let target_exists = match fs::symlink_metadata(&target) {
         Ok(_) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -1530,6 +1572,74 @@ mod tests {
             fs::read_to_string(modules_dir.join("mod-target").join(MANIFEST)).unwrap(),
             mutated_local
         );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_target_change_while_installation_is_staged() {
+        let root = temp_dir();
+        let modules_dir = root.join("modules");
+        let store_path = modules_dir.join(TRUSTED_PUBLISHERS_FILE);
+        fs::create_dir_all(&modules_dir).unwrap();
+
+        let (pair, public_key) = generate_keypair();
+        add_publisher_in(&store_path, "pub-a", "k1", &public_key, "").unwrap();
+
+        let package_v1 = root.join("v1.consilium-module.json");
+        write_signed_package(
+            &package_v1,
+            &pair,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-race", "1.0.0"),
+        );
+        let v1 = inspect_package_in(&modules_dir, &store_path, &package_v1).unwrap();
+        install_package_in(
+            &modules_dir,
+            &store_path,
+            &package_v1,
+            false,
+            &expectation_for(&v1),
+        )
+        .unwrap();
+
+        let package_v2 = root.join("v2.consilium-module.json");
+        write_signed_package(
+            &package_v2,
+            &pair,
+            "pub-a",
+            "k1",
+            &manifest_json("mod-race", "2.0.0"),
+        );
+        let update = inspect_package_in(&modules_dir, &store_path, &package_v2).unwrap();
+        let expected = expectation_for(&update);
+        let target_manifest = modules_dir.join("mod-race").join(MANIFEST);
+        let changed_manifest = manifest_json("mod-race", "1.0.1");
+
+        let error = install_package_in_with_hook(
+            &modules_dir,
+            &store_path,
+            &package_v2,
+            true,
+            &expected,
+            || fs::write(&target_manifest, &changed_manifest).unwrap(),
+        )
+        .unwrap_err();
+
+        assert!(
+            error.contains("while installation was being prepared"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&target_manifest).unwrap(),
+            changed_manifest
+        );
+        assert!(fs::read_dir(&modules_dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".staging-")));
 
         fs::remove_dir_all(&root).unwrap();
     }
