@@ -1,0 +1,65 @@
+name: Intel Mac Metal RPC trial build
+
+on:
+  push:
+    branches:
+      - ai/gpt-lukes-mbp/intel-metal-rpc-ci
+    paths:
+      - .github/workflows/intel-mac-metal-rpc.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out trial workflow
+        uses: actions/checkout@v7
+
+      - name: Check out pinned llama.cpp
+        uses: actions/checkout@v7
+        with:
+          repository: ggml-org/llama.cpp
+          ref: d141011c25781519123be51019441cd710260cb2
+          path: llama.cpp
+
+      - name: Configure Metal and RPC build
+        working-directory: llama.cpp
+        run: >-
+          cmake -B build
+          -DGGML_METAL=ON
+          -DGGML_METAL_EMBED_LIBRARY=ON
+          -DGGML_RPC=ON
+          -DGGML_NATIVE=OFF
+          -DLLAMA_CURL=OFF
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
+          -DCMAKE_INSTALL_RPATH='@loader_path'
+          -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+
+      - name: Build RPC trial binaries
+        working-directory: llama.cpp
+        run: cmake --build build --config Release --parallel 2 --target ggml-rpc-server llama-bench llama-server
+
+      - name: Verify x64 Metal bundle
+        working-directory: llama.cpp
+        run: |
+          file build/bin/ggml-rpc-server | grep 'x86_64'
+          test -n "$(find build/bin -maxdepth 1 -type f -name '*metal*.dylib' -print -quit)"
+          otool -L build/bin/ggml-rpc-server
+          find build/bin -maxdepth 1 -type f -print | sort
+
+      - name: Package trial bundle
+        working-directory: llama.cpp
+        run: tar -czf ../llama-b12681-intel-metal-rpc.tar.gz -C build/bin .
+
+      - name: Upload trial bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-b12681-intel-metal-rpc
+          path: llama-b12681-intel-metal-rpc.tar.gz
+          archive: false
+          retention-days: 7
