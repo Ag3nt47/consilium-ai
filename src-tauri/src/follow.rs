@@ -283,6 +283,7 @@ pub fn consume_install_request(at: u64) {
 }
 
 /// When the macOS follow pass last asked the window for a release check, in ms (0 = never).
+#[cfg(target_os = "macos")]
 static FOLLOW_CHECK_AT: AtomicU64 = AtomicU64::new(0);
 /// The follow pass runs every minute; it asks for a GitHub release check at most this often.
 const FOLLOW_CHECK_EVERY_MS: u64 = 5 * 60_000;
