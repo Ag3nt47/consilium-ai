@@ -65,8 +65,56 @@ fn safe_name(name: &str) -> String {
     }
 }
 
+/// Removes files created by an attachment save unless the save completes.
+#[derive(Default)]
+struct AttachmentWriteGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl AttachmentWriteGuard {
+    fn write(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        writer: &mut impl FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        self.paths.push(path.to_path_buf());
+        writer(&mut file, bytes)
+    }
+
+    fn commit(mut self) {
+        self.paths.clear();
+    }
+}
+
+impl Drop for AttachmentWriteGuard {
+    fn drop(&mut self) {
+        for path in self.paths.iter().rev() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Copies `bytes`, attached as `name`, into `dir`, and works out how the AIs can read it.
 pub fn save(dir: &Path, name: &str, bytes: &[u8]) -> Result<Attachment, String> {
+    save_with_writer(
+        dir,
+        name,
+        bytes,
+        <std::fs::File as std::io::Write>::write_all,
+    )
+}
+
+fn save_with_writer(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    mut writer: impl FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<Attachment, String> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(format!("{name} is larger than {} MB", MAX_BYTES / (1024 * 1024)));
     }
@@ -74,7 +122,10 @@ pub fn save(dir: &Path, name: &str, bytes: &[u8]) -> Result<Attachment, String> 
     let name = safe_name(name);
     let id = uuid::Uuid::new_v4().simple().to_string();
     let path = dir.join(format!("{}-{name}", &id[..8]));
-    std::fs::write(&path, bytes).map_err(|e| format!("couldn't save {name}: {e}"))?;
+    let mut pending = AttachmentWriteGuard::default();
+    pending
+        .write(&path, bytes, &mut writer)
+        .map_err(|e| format!("couldn't save {name}: {e}"))?;
     let ext = extension(&name);
     let (kind, text_path) = if IMAGE.contains(&ext.as_str()) {
         ("image", None)
@@ -82,20 +133,42 @@ pub fn save(dir: &Path, name: &str, bytes: &[u8]) -> Result<Attachment, String> 
         ("pdf", None)
     } else if let Some(text) = document_text(&ext, bytes) {
         let t = path.with_extension(format!("{ext}.txt"));
-        std::fs::write(&t, text).map_err(|e| format!("couldn't save the text of {name}: {e}"))?;
+        pending
+            .write(&t, text.as_bytes(), &mut writer)
+            .map_err(|e| format!("couldn't save the text of {name}: {e}"))?;
         ("text", Some(t))
     } else if TEXT.contains(&ext.as_str()) || (bytes.len() <= 1024 * 1024 && looks_like_text(bytes)) {
         ("text", Some(path.clone()))
     } else {
         ("file", None)
     };
-    Ok(Attachment {
+    let attachment = Attachment {
         name,
         path: path.display().to_string(),
         kind: kind.into(),
         size: bytes.len() as u64,
         text_path: text_path.map(|p| p.display().to_string()),
-    })
+    };
+    pending.commit();
+    Ok(attachment)
+}
+
+/// Saves a desktop selection together, removing newly saved files if any source fails.
+pub fn save_files(dir: &Path, sources: &[PathBuf]) -> Result<Vec<Attachment>, String> {
+    let mut pending = AttachmentWriteGuard::default();
+    let mut attachments = Vec::with_capacity(sources.len());
+    for source in sources {
+        let attachment = save_file(dir, source)?;
+        pending.paths.push(PathBuf::from(&attachment.path));
+        if let Some(text_path) = &attachment.text_path {
+            if text_path != &attachment.path {
+                pending.paths.push(PathBuf::from(text_path));
+            }
+        }
+        attachments.push(attachment);
+    }
+    pending.commit();
+    Ok(attachments)
 }
 
 /// Attaches the file at `source`.
@@ -384,6 +457,104 @@ pub fn files_for(events: &[crate::store::Event], dir: &Path) -> Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_file_batch_rolls_back_new_files_and_preserves_prior_batch() {
+        let dir = temp();
+        let sources_dir = dir.join("sources");
+        let destination = dir.join("attachments");
+        std::fs::create_dir_all(&sources_dir).unwrap();
+        let document = zip(&[(
+            "word/document.xml",
+            "<w:document><w:body><w:p><w:r><w:t>Batch document</w:t></w:r></w:p></w:body></w:document>",
+        )]);
+        let sources = [
+            sources_dir.join("first.txt"),
+            sources_dir.join("second.docx"),
+        ];
+        std::fs::write(&sources[0], b"First attachment").unwrap();
+        std::fs::write(&sources[1], &document).unwrap();
+
+        let saved = save_files(&destination, &sources).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].name, "first.txt");
+        assert_eq!(saved[1].name, "second.docx");
+        assert_eq!(std::fs::read(&saved[0].path).unwrap(), b"First attachment");
+        assert_eq!(std::fs::read(&saved[1].path).unwrap(), document);
+        let extracted = saved[1].text_path.as_ref().unwrap();
+        assert_ne!(extracted, &saved[1].path);
+        assert!(std::fs::read_to_string(extracted).unwrap().contains("Batch document"));
+        std::fs::write(destination.join("unrelated.txt"), b"Keep this file").unwrap();
+
+        let snapshot = || -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+            std::fs::read_dir(&destination)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.file_name(), std::fs::read(entry.path()).unwrap())
+                })
+                .collect()
+        };
+        let before = snapshot();
+        assert_eq!(before.len(), 4);
+
+        let mut failing_sources = sources.to_vec();
+        failing_sources.push(sources_dir.join("missing.txt"));
+        let error = save_files(&destination, &failing_sources).unwrap_err();
+
+        assert!(error.contains("missing.txt"), "{error}");
+        assert_eq!(snapshot(), before);
+        assert_eq!(std::fs::read(&sources[0]).unwrap(), b"First attachment");
+        assert_eq!(std::fs::read(&sources[1]).unwrap(), document);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_writes_remove_payload_and_extracted_text() {
+        let document = zip(&[(
+            "word/document.xml",
+            "<w:document><w:body><w:p><w:r><w:t>Test document</w:t></w:r></w:p></w:body></w:document>",
+        )]);
+        for fail_at in [1, 2] {
+            let dir = temp();
+            let sentinel = dir.join("untouched.txt");
+            std::fs::write(&sentinel, b"existing attachment").unwrap();
+            let mut writes = 0;
+            let error = save_with_writer(&dir, "partial.docx", &document, |file, bytes| {
+                writes += 1;
+                if writes == fail_at {
+                    std::io::Write::write_all(file, &bytes[..bytes.len().min(3)])?;
+                    return Err(std::io::Error::other("injected attachment write failure"));
+                }
+                std::io::Write::write_all(file, bytes)
+            })
+            .unwrap_err();
+
+            assert!(error.contains("injected attachment write failure"), "{error}");
+            assert_eq!(writes, fail_at);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"existing attachment");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn attachment_write_collision_preserves_existing_file() {
+        let dir = temp();
+        let path = dir.join("existing.txt");
+        std::fs::write(&path, b"existing attachment").unwrap();
+        {
+            let mut pending = AttachmentWriteGuard::default();
+            let mut writer = <std::fs::File as std::io::Write>::write_all;
+            let error = pending
+                .write(&path, b"replacement", &mut writer)
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing attachment");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn temp() -> PathBuf {
         let d = std::env::temp_dir().join(format!("consilium-attach-{}", uuid::Uuid::new_v4()));

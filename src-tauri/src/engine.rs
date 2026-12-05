@@ -354,7 +354,7 @@ impl Engine {
     pub fn attach(&self, id: &str, files: &[PathBuf]) -> Result<Vec<crate::attach::Attachment>, String> {
         self.store.meta(id)?;
         let dir = self.store.files_dir(id);
-        files.iter().map(|f| crate::attach::save_file(&dir, f)).collect()
+        crate::attach::save_files(&dir, files)
     }
 
     /// Saves file contents (a pasted picture, say) for attaching to the next message in `id`.
