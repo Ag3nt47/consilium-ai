@@ -132,14 +132,22 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
 enum IncomingAttachmentFailure {
     Download(String),
     Storage(String),
+    TooLarge(String),
 }
 
 fn attachment_failure_detail(position: usize, failure: &IncomingAttachmentFailure) -> String {
     let message = match failure {
-        IncomingAttachmentFailure::Download(_) =>
-            "Signal download failed; try resending this attachment.",
-        IncomingAttachmentFailure::Storage(_) =>
-            "Local attachment storage failed; check Consilium's data-directory permissions and free space.",
+        IncomingAttachmentFailure::Download(_) => {
+            "Signal download failed; try resending this attachment.".to_string()
+        }
+        IncomingAttachmentFailure::Storage(_) => {
+            "Local attachment storage failed; check Consilium's data-directory permissions and free space."
+                .to_string()
+        }
+        IncomingAttachmentFailure::TooLarge(_) => format!(
+            "Attachment exceeds Consilium's {} MB limit.",
+            crate::attach::MAX_BYTES / (1024 * 1024)
+        ),
     };
     format!("- Attachment {position}: {message}")
 }
@@ -157,7 +165,8 @@ fn collect_incoming_attachments<T>(
             Err(failure) => {
                 let diagnostic = match &failure {
                     IncomingAttachmentFailure::Download(error)
-                    | IncomingAttachmentFailure::Storage(error) => error,
+                    | IncomingAttachmentFailure::Storage(error)
+                    | IncomingAttachmentFailure::TooLarge(error) => error,
                 };
                 eprintln!(
                     "signal chat: attachment {} failed: {diagnostic:?}",
@@ -183,22 +192,50 @@ fn collect_incoming_attachments<T>(
     (text.trim().to_string(), attachments)
 }
 
+fn ensure_attachment_size(
+    decoded_len: usize,
+    max_bytes: u64,
+) -> Result<(), IncomingAttachmentFailure> {
+    if decoded_len as u64 > max_bytes {
+        return Err(IncomingAttachmentFailure::TooLarge(format!(
+            "Decoded attachment was {decoded_len} bytes; limit is {max_bytes} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Downloads one attachment of a phone message from signal-cli.
-fn fetch_file(cfg: &BridgeConfig, group: &str, f: &RemoteFile) -> Result<Vec<u8>, String> {
-    let r = call(cfg, "getAttachment", json!({"id": f.id, "groupId": group}))
-        .map_err(|e| format!("Signal download failed: {e}"))?;
+fn fetch_file(
+    cfg: &BridgeConfig,
+    group: &str,
+    f: &RemoteFile,
+) -> Result<Vec<u8>, IncomingAttachmentFailure> {
+    let r = call_with_timeout_typed(
+        cfg,
+        "getAttachment",
+        json!({"id": f.id, "groupId": group}),
+        Duration::from_secs(30),
+    )
+    .map_err(|failure| match failure {
+        RpcFailure::ResponseTooLarge => IncomingAttachmentFailure::TooLarge(
+            "Signal attachment response exceeded its frame limit".into(),
+        ),
+        RpcFailure::Other(error) => {
+            IncomingAttachmentFailure::Download(format!("Signal download failed: {error}"))
+        }
+    })?;
     let data = r
         .get("data")
         .and_then(Value::as_str)
         .or_else(|| r.as_str())
-        .ok_or("Signal returned no attachment data")?;
-    if data.len() as u64 > crate::attach::MAX_BYTES * 4 / 3 + 16 {
-        return Err(format!(
-            "Attachment exceeds the {} MB limit",
-            crate::attach::MAX_BYTES / (1024 * 1024)
-        ));
-    }
-    decode_base64(data).ok_or_else(|| "Signal returned invalid base64 attachment data".to_string())
+        .ok_or_else(|| {
+            IncomingAttachmentFailure::Download("Signal returned no attachment data".into())
+        })?;
+    let bytes = decode_base64(data).ok_or_else(|| {
+        IncomingAttachmentFailure::Download("Signal returned invalid base64 attachment data".into())
+    })?;
+    ensure_attachment_size(bytes.len(), crate::attach::MAX_BYTES)?;
+    Ok(bytes)
 }
 
 /// The envelope of a daemon `receive` notification. A client that sent `subscribeReceive` (as
@@ -358,33 +395,88 @@ pub(crate) fn daemon_responds(cfg: &BridgeConfig) -> bool {
         .is_ok_and(|result| result.get("version").and_then(Value::as_str).is_some_and(|version| !version.is_empty()))
 }
 
-fn call_with_timeout(cfg: &BridgeConfig, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+#[derive(Debug)]
+enum RpcFailure {
+    Other(String),
+    ResponseTooLarge,
+}
+
+impl std::fmt::Display for RpcFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Other(error) => formatter.write_str(error),
+            Self::ResponseTooLarge => {
+                formatter.write_str("Signal response exceeded its size limit")
+            }
+        }
+    }
+}
+
+impl From<subscriber::FrameReadError> for RpcFailure {
+    fn from(error: subscriber::FrameReadError) -> Self {
+        match error {
+            subscriber::FrameReadError::Io(error) => Self::Other(error.to_string()),
+            subscriber::FrameReadError::LimitExceeded => Self::ResponseTooLarge,
+        }
+    }
+}
+
+fn call_with_timeout(
+    cfg: &BridgeConfig,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    call_with_timeout_typed(cfg, method, params, timeout).map_err(|error| error.to_string())
+}
+
+fn call_with_timeout_typed(
+    cfg: &BridgeConfig,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, RpcFailure> {
     let deadline = Instant::now() + timeout;
     let connect_limit = timeout.min(Duration::from_secs(5));
-    let s = TcpStream::connect_timeout(&addr(cfg)?, connect_limit).map_err(|e| e.to_string())?;
-    let write_limit = rpc_time_left(deadline)?.min(Duration::from_secs(5));
-    s.set_write_timeout(Some(write_limit)).map_err(|e| e.to_string())?;
+    let endpoint = addr(cfg).map_err(RpcFailure::Other)?;
+    let s = TcpStream::connect_timeout(&endpoint, connect_limit)
+        .map_err(|error| RpcFailure::Other(error.to_string()))?;
+    let write_limit = rpc_time_left(deadline)
+        .map_err(RpcFailure::Other)?
+        .min(Duration::from_secs(5));
+    s.set_write_timeout(Some(write_limit))
+        .map_err(|error| RpcFailure::Other(error.to_string()))?;
     let id = format!("consilium-{}", uuid::Uuid::new_v4());
     let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
     if !params.is_null() {
         req["params"] = params;
     }
-    (&s).write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
+    (&s).write_all(format!("{req}\n").as_bytes())
+        .map_err(|error| RpcFailure::Other(error.to_string()))?;
     // Attachment replies contain base64; other RPCs only need room for metadata or notifications.
-    let limit = if method == "getAttachment" { (crate::attach::MAX_BYTES * 4 / 3) as usize + 4096 } else { 512 * 1024 };
+    let limit = if method == "getAttachment" {
+        (crate::attach::MAX_BYTES * 4 / 3) as usize + 4096
+    } else {
+        512 * 1024
+    };
     let mut reader = BufReader::new(&s);
     let mut bytes = Vec::new();
     loop {
-        let remaining = rpc_time_left(deadline)?;
-        s.set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
-        let Some(line) = subscriber::read_frame(&mut reader, &mut bytes, limit).map_err(|e| e.to_string())? else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let remaining = rpc_time_left(deadline).map_err(RpcFailure::Other)?;
+        s.set_read_timeout(Some(remaining))
+            .map_err(|error| RpcFailure::Other(error.to_string()))?;
+        let Some(line) = subscriber::read_frame(&mut reader, &mut bytes, limit)? else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         if v.get("id").and_then(Value::as_str) != Some(id.as_str()) {
             continue;
         }
         if let Some(e) = v.get("error") {
             let m = e.get("message").and_then(Value::as_str).unwrap_or("unknown error");
-            return Err(crate::redact::scrub(m));
+            return Err(RpcFailure::Other(crate::redact::scrub(m)));
         }
         return Ok(v.get("result").cloned().unwrap_or(Value::Null));
     }
@@ -824,7 +916,6 @@ fn deliver(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox, msg: Inco
     // sees them like files attached in the app.
     let (text, attachments) = collect_incoming_attachments(&text, &msg.files, |file| {
         fetch_file(cfg, &msg.group, file)
-            .map_err(IncomingAttachmentFailure::Download)
             .and_then(|bytes| {
                 engine
                     .attach_bytes(&conv.id, &file.name, &bytes)
@@ -1150,6 +1241,58 @@ mod tests {
                 failures
             );
         }
+    }
+
+    #[test]
+    fn decoded_attachment_size_uses_the_exact_byte_limit() {
+        assert!(ensure_attachment_size(
+            crate::attach::MAX_BYTES as usize,
+            crate::attach::MAX_BYTES
+        )
+        .is_ok());
+        assert!(matches!(
+            ensure_attachment_size(
+                crate::attach::MAX_BYTES as usize + 1,
+                crate::attach::MAX_BYTES
+            ),
+            Err(IncomingAttachmentFailure::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn encoded_length_cannot_enforce_the_decoded_byte_limit() {
+        let five_bytes = "MTIzNDU=";
+        let six_bytes = "MTIzNDU2";
+        assert_eq!(five_bytes.len(), six_bytes.len());
+        assert_eq!(decode_base64(five_bytes).unwrap().len(), 5);
+        assert_eq!(decode_base64(six_bytes).unwrap().len(), 6);
+        assert!(ensure_attachment_size(5, 5).is_ok());
+        assert!(matches!(
+            ensure_attachment_size(6, 5),
+            Err(IncomingAttachmentFailure::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn frame_limit_overflow_maps_to_too_large_without_message_matching() {
+        assert!(matches!(
+            RpcFailure::from(subscriber::FrameReadError::LimitExceeded),
+            RpcFailure::ResponseTooLarge
+        ));
+    }
+
+    #[test]
+    fn too_large_notice_gives_the_limit_without_wrong_recovery_advice() {
+        let notice = attachment_failure_detail(
+            3,
+            &IncomingAttachmentFailure::TooLarge("private diagnostic".into()),
+        );
+        assert!(notice.contains("Attachment 3"));
+        assert!(notice.contains("50 MB limit"));
+        assert!(!notice.contains("resend"));
+        assert!(!notice.contains("permissions"));
+        assert!(!notice.contains("free space"));
+        assert!(!notice.contains("private"));
     }
 
     const ACC: &str = "+15551234567";
