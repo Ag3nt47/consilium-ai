@@ -151,7 +151,7 @@ fn collect_incoming_attachments<T>(
 ) -> (String, Vec<T>) {
     let mut attachments = Vec::new();
     let mut failed = Vec::new();
-    for (position, file) in files.iter().enumerate() {
+    for (position, file) in files.iter().take(MAX_FILES).enumerate() {
         match receive(file) {
             Ok(attachment) => attachments.push(attachment),
             Err(failure) => {
@@ -173,6 +173,11 @@ fn collect_incoming_attachments<T>(
             "\n\n({} file(s) sent from the phone could not be added.)\n{}",
             failed.len(),
             failed.join("\n")
+        ));
+    }
+    if files.len() > MAX_FILES {
+        text.push_str(&format!(
+            "\n\n(Only the first {MAX_FILES} attachments can be processed per message; send the remaining files in another message.)"
         ));
     }
     (text.trim().to_string(), attachments)
@@ -227,7 +232,7 @@ pub fn parse_incoming(v: &Value, account: &str, groups: &bridge::SignalGroups) -
                     let id = a.get("id").and_then(Value::as_str)?.to_string();
                     Some(RemoteFile { name: attachment_name(a, &id), id })
                 })
-                .take(MAX_FILES)
+                .take(MAX_FILES + 1) // Keep one extra descriptor for the limit notice.
                 .collect()
         })
         .unwrap_or_default();
@@ -999,7 +1004,8 @@ mod tests {
             "sk-proj-",
             "private-test-token-not-a-real-key",
             "\r\nC:\\Users\\PrivateUser\\secret.txt ",
-            "/Users/PrivateUser/secret.txt\u{001b}"
+            "/Us",
+            "ers/PrivateUser/secret.txt\u{001b}"
         );
         let files = vec![
             RemoteFile {
@@ -1063,6 +1069,87 @@ mod tests {
             MAX_FILES
         );
         assert!(text.lines().all(|line| line.len() < 200));
+    }
+
+    #[test]
+    fn attachment_parser_retains_only_one_overflow_descriptor() {
+        for count in [0, MAX_FILES - 1, MAX_FILES, MAX_FILES + 1, MAX_FILES + 20] {
+            let mut attachments = vec![json!({"filename": "missing-id.txt"})];
+            for position in 0..count {
+                attachments.push(json!({
+                    "id": format!("id-{position}"),
+                    "filename": format!("file-{position}.txt")
+                }));
+                attachments.push(json!({"id": false}));
+            }
+            let value = sync(
+                ACC,
+                json!({
+                    "timestamp": 9,
+                    "message": "Approve",
+                    "groupInfo": {"groupId": "MAIN="},
+                    "attachments": attachments
+                }),
+            );
+            let incoming = parse_incoming(&value, ACC, &groups()).unwrap();
+            assert_eq!(incoming.text, "Approve");
+            assert_eq!(incoming.files.len(), count.min(MAX_FILES + 1));
+            for (position, file) in incoming.files.iter().enumerate() {
+                assert_eq!(file.id, format!("id-{position}"));
+                assert_eq!(file.name, format!("file-{position}.txt"));
+            }
+        }
+    }
+
+    #[test]
+    fn attachment_count_limit_reports_overflow_without_downloading_it() {
+        for (count, all_fail) in [
+            (0, false),
+            (MAX_FILES - 1, false),
+            (MAX_FILES, false),
+            (MAX_FILES + 1, false),
+            (MAX_FILES + 20, true),
+        ] {
+            let files: Vec<_> = (0..count)
+                .map(|position| RemoteFile {
+                    id: position.to_string(),
+                    name: format!("file-{position}.txt"),
+                })
+                .collect();
+            let mut attempted = 0;
+            let (text, attachments) =
+                collect_incoming_attachments("Approve", &files, |file| {
+                    let position: usize = file.id.parse().unwrap();
+                    assert!(position < MAX_FILES, "overflow file was downloaded");
+                    assert_eq!(position, attempted);
+                    attempted += 1;
+                    if all_fail || position == 1 {
+                        Err(IncomingAttachmentFailure::Download("test failure".into()))
+                    } else {
+                        Ok(position)
+                    }
+                });
+            let expected: Vec<_> = (0..count.min(MAX_FILES))
+                .filter(|position| !all_fail && *position != 1)
+                .collect();
+            let failures = if all_fail {
+                count.min(MAX_FILES)
+            } else if count > 1 {
+                1
+            } else {
+                0
+            };
+            assert_eq!(attempted, count.min(MAX_FILES));
+            assert_eq!(attachments, expected);
+            assert!(text.starts_with("Approve"));
+            assert_eq!(text.contains("Only the first"), count > MAX_FILES);
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.starts_with("- Attachment "))
+                    .count(),
+                failures
+            );
+        }
     }
 
     const ACC: &str = "+15551234567";
