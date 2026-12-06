@@ -599,6 +599,7 @@ export const demoApi = {
   listModels: async () => [],
   unbench: async () => undefined,
   probeOllama: async () => [],
+  probeStrata: async () => [],
   importOllamaModel: async () => "llama",
   localModels: async () => demoLocalModels.map((model) => ({ ...model })),
   setLocalModelHost: async (id: string, host: string | null) => {

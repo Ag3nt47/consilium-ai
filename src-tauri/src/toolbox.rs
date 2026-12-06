@@ -70,6 +70,12 @@ task needs native analysis",
         about: "Android APK and DEX decompiler REA uses; request it only when a task needs Android analysis",
     },
     CatalogTool {
+        name: "Strata Local AI",
+        detect: "strata",
+        source: "https://github.com/Niko1221/Strata/releases/latest",
+        about: "optional MIT-licensed local inference engine with an OpenAI-compatible API; install it from the official release, start a model, then add the Strata preset as a council AI. Current macOS builds require Apple silicon",
+    },
+    CatalogTool {
         name: "Sunshine",
         detect: "special:sunshine",
         source: "https://github.com/LizardByte/Sunshine",
@@ -709,6 +715,7 @@ mod tests {
         assert!(text.contains("Not installed:") && text.contains("pipx"));
         assert!(text.contains("without asking"));
         assert!(text.contains("AnonRouter (https://anonrouter.ai"));
+        assert!(text.contains("Strata Local AI (https://github.com/Niko1221/Strata/releases/latest"));
         assert!(text.contains("not bundled"));
     }
 
