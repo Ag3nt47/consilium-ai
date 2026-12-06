@@ -2,10 +2,15 @@
 
 use crate::update::{ps_quote, start_windows_helper};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+#[path = "signal_watchdog_owner.rs"]
+mod owner;
+#[path = "signal_watchdog_refresh.rs"]
+mod refresh;
 
 fn fingerprint(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
@@ -47,6 +52,79 @@ fn copy_worker(dir: &Path) -> Result<PathBuf, String> {
     result.map(|()| worker)
 }
 
+/// Startup identity, published after local state loads and a subscriber is constructed.
+/// This certifies worker initialization; Signal connectivity is reported separately.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ReadyRecord {
+    schema: u8,
+    pid: u32,
+    started_ticks: u64,
+    executable: PathBuf,
+    sha256: String,
+    profile: PathBuf,
+    target: PathBuf,
+    attempt: String,
+}
+
+/// Must remain inside the worker's profile-lock scope and drop before that lock.
+pub(crate) struct Registration {
+    path: PathBuf,
+    record: ReadyRecord,
+}
+
+impl Registration {
+    pub(crate) fn publish(data: &Path, target: &Path) -> Result<Self, String> {
+        let attempt = match std::env::var("CONSILIUM_SIGNAL_START_TOKEN") {
+            Ok(value) => uuid::Uuid::parse_str(&value)
+                .map_err(|_| "invalid Signal watchdog startup token".to_owned())?,
+            Err(std::env::VarError::NotPresent) => uuid::Uuid::new_v4(),
+            Err(_) => return Err("invalid Signal watchdog startup token".into()),
+        };
+        let profile = fs::canonicalize(data)
+            .map_err(|e| format!("couldn't identify the watchdog profile: {e}"))?;
+        let executable = std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(|e| format!("couldn't identify the watchdog executable: {e}"))?;
+        let target = fs::canonicalize(target)
+            .map_err(|e| format!("couldn't identify the watchdog target: {e}"))?;
+        let dir = profile.join("watchdog");
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("couldn't prepare watchdog readiness: {e}"))?;
+        let record = ReadyRecord {
+            schema: 1,
+            pid: std::process::id(),
+            started_ticks: crate::restart::windows::started_ticks(std::process::id())?,
+            sha256: fingerprint(&executable)
+                .map_err(|e| format!("couldn't hash the watchdog executable: {e}"))?,
+            executable,
+            profile,
+            target,
+            attempt: attempt.to_string(),
+        };
+        Self::write(dir.join("signal-worker-ready.json"), record)
+    }
+
+    fn write(path: PathBuf, record: ReadyRecord) -> Result<Self, String> {
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|e| format!("couldn't encode watchdog readiness: {e}"))?;
+        crate::link::write_private(&path, &bytes)?;
+        Ok(Self { path, record })
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // The profile lock still serializes this read/remove with successor workers.
+        let own_record = fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ReadyRecord>(&bytes).ok())
+            .is_some_and(|record| record == self.record);
+        if own_record {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 const LAUNCH_WORKER: &str = r#"
 $ErrorActionPreference = 'Stop'
 function Write-Log([string]$message) {
@@ -60,12 +138,13 @@ try {
     }
     $env:CONSILIUM_DATA = $dataOverride
     $targetArg = '"' + $target + '"'
-    $process = Start-Process -FilePath $worker -ArgumentList @('--signal-watchdog-worker', $targetArg) `
+    $process = Start-Process -FilePath $worker `
+        -ArgumentList @('--signal-watchdog-worker', '--coordinate', $targetArg, $attempt) `
         -WorkingDirectory ([IO.Path]::GetDirectoryName($target)) -WindowStyle Hidden `
         -RedirectStandardError $errorLog -PassThru
-    Write-Log "started Signal watchdog process $($process.Id)"
+    Write-Log "started Signal watchdog coordinator $($process.Id)"
 } catch {
-    Write-Log "couldn't launch Signal watchdog (error $($_.Exception.HResult))"
+    Write-Log "couldn't launch Signal watchdog coordinator (error $($_.Exception.HResult))"
     exit 1
 } finally {
     Remove-Item -LiteralPath $armPath, $PSCommandPath -ErrorAction SilentlyContinue
@@ -74,85 +153,127 @@ try {
 
 /// Only one launcher per profile can prepare the copy and wait for the worker to acquire its lock.
 pub(crate) fn start(data: &Path, target: &Path) -> Result<(), String> {
+    if !crate::signal_watchdog::configured(data) {
+        return Ok(());
+    }
     let data =
-        std::path::absolute(data).map_err(|e| format!("couldn't find Consilium's profile: {e}"))?;
-    if !crate::signal_watchdog::configured(&data) {
-        return Ok(());
-    }
-    let target =
-        std::path::absolute(target).map_err(|e| format!("couldn't find Consilium: {e}"))?;
-    if !target.is_file() {
-        return Err("couldn't find Consilium's installed program".into());
-    }
+        fs::canonicalize(data).map_err(|e| format!("couldn't find Consilium's profile: {e}"))?;
+    let target = fs::canonicalize(target).map_err(|e| format!("couldn't find Consilium: {e}"))?;
     let dir = data.join("watchdog");
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("couldn't prepare the Signal watchdog folder: {e}"))?;
-    let launch_lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("signal-launch.lock"))
-        .map_err(|e| format!("couldn't open the Signal watchdog launch lock: {e}"))?;
-    match launch_lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(()),
-        Err(TryLockError::Error(e)) => {
-            return Err(format!("couldn't lock the Signal watchdog launcher: {e}"));
-        }
-    }
-    if crate::signal_watchdog::worker_running(&data)? {
-        return Ok(());
-    }
-
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let launch_lock = refresh::launch_lock(&dir)?;
     let worker = copy_worker(&dir)?;
-    let id = uuid::Uuid::new_v4();
-    let helper = dir.join(format!("signal-{id}.ps1"));
-    let launcher = dir.join(format!("signal-{id}-launch.ps1"));
-    let arm = dir.join(format!("signal-{id}.arm"));
-    let data_override = if crate::data_override().is_some() {
-        data.as_path()
-    } else {
-        Path::new("")
-    };
+    let attempt = uuid::Uuid::new_v4().to_string();
+    let helper = dir.join(format!("signal-{attempt}.ps1"));
+    let launcher = dir.join(format!("signal-{attempt}-launch.ps1"));
+    let arm = dir.join(format!("signal-{attempt}.arm"));
+    let result_path = refresh::result_path(&data, &attempt);
     let script = format!(
-        "\u{feff}$worker = {}\n\
-         $target = {}\n\
-         $dataOverride = {}\n\
-         $armPath = {}\n\
-         $logPath = {}\n\
-         $errorLog = {}\n{}",
+        "\u{feff}$worker = {}\n$target = {}\n$dataOverride = {}\n\
+         $armPath = {}\n$logPath = {}\n$errorLog = {}\n$attempt = '{}'\n{}",
         ps_quote(&worker),
         ps_quote(&target),
-        ps_quote(data_override),
+        ps_quote(&data),
         ps_quote(&arm),
         ps_quote(&dir.join("signal-launch.log")),
-        ps_quote(&dir.join("signal-worker.stderr.log")),
+        ps_quote(&dir.join(format!("signal-coordinator-{attempt}.stderr.log"))),
+        attempt,
         LAUNCH_WORKER,
     );
-    fs::write(&helper, script)
-        .map_err(|e| format!("couldn't write the Signal watchdog launcher: {e}"))?;
+    fs::write(&helper, script).map_err(|e| e.to_string())?;
     let launched = start_windows_helper(&helper, &launcher);
     let _ = fs::remove_file(launcher);
     if let Err(error) = launched {
         let _ = fs::remove_file(helper);
         return Err(error);
     }
-    fs::write(&arm, b"armed\n")
-        .map_err(|e| format!("couldn't arm the Signal watchdog launcher: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(8);
+    fs::write(&arm, b"armed\n").map_err(|e| e.to_string())?;
+    // The detached native coordinator now acquires and retains this lock.
+    drop(launch_lock);
+    let deadline = Instant::now() + Duration::from_secs(90);
     while Instant::now() < deadline {
-        if crate::signal_watchdog::worker_running(&data)? {
-            return Ok(());
+        if let Some(report) = refresh::read_json::<refresh::Report>(&result_path) {
+            if report.schema == 1 && report.attempt == attempt {
+                let _ = fs::remove_file(&result_path);
+                return report.error.map_or(Ok(()), Err);
+            }
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = fs::remove_file(arm);
-    Err("the Signal watchdog didn't acquire its profile lock; see the watchdog logs".into())
+    Err("the detached watchdog coordinator did not report its result; see watchdog logs".into())
+}
+
+pub(crate) fn coordinate(data: &Path, target: &Path, attempt: &str) -> Result<(), String> {
+    refresh::run(data, target, attempt)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn readiness_fixture() -> ReadyRecord {
+        ReadyRecord {
+            schema: 1,
+            pid: 123,
+            started_ticks: 456,
+            executable: PathBuf::from("worker.exe"),
+            sha256: "a".repeat(64),
+            profile: PathBuf::from("profile"),
+            target: PathBuf::from("consilium.exe"),
+            attempt: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    fn readiness_path() -> PathBuf {
+        std::env::temp_dir().join(format!("consilium-ready-{}.json", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn readiness_registration_roundtrips_and_removes_its_record() {
+        let path = readiness_path();
+        let record = readiness_fixture();
+        let registration = Registration::write(path.clone(), record.clone()).unwrap();
+        let stored: ReadyRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored, record);
+        drop(registration);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn readiness_cleanup_preserves_a_different_identity_or_attempt() {
+        let mutations: [fn(&mut ReadyRecord); 8] = [
+            |r| r.schema = 2,
+            |r| r.pid += 1,
+            |r| r.started_ticks += 1,
+            |r| r.executable = PathBuf::from("other-worker.exe"),
+            |r| r.sha256 = "b".repeat(64),
+            |r| r.profile = PathBuf::from("other-profile"),
+            |r| r.target = PathBuf::from("other-target.exe"),
+            |r| r.attempt = uuid::Uuid::new_v4().to_string(),
+        ];
+        for mutate in mutations {
+            let path = readiness_path();
+            let record = readiness_fixture();
+            let registration = Registration::write(path.clone(), record.clone()).unwrap();
+            let mut successor = record;
+            mutate(&mut successor);
+            let bytes = serde_json::to_vec(&successor).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            drop(registration);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn readiness_cleanup_preserves_an_unreadable_record() {
+        let path = readiness_path();
+        let registration = Registration::write(path.clone(), readiness_fixture()).unwrap();
+        fs::write(&path, b"{").unwrap();
+        drop(registration);
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn fingerprint_keeps_standard_sha256_and_multibuffer_hex_digests() {
