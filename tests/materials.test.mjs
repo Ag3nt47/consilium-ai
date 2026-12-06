@@ -80,11 +80,21 @@ test("active code, navigation, network loads and malformed SVG are rejected", ()
     '<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://example.test"><image href="#asset"/></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:url(https://example.test/a)}</style></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg"><rect filter="url(&#x68;ttps://tracker.example/filter.svg#blur)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(h\\ttps://example.test/paint.svg#x)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="u\\72 l(https://example.test/paint.svg#x)"/></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg" xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/2000/svg"><x:foreignObject><p>nested document</p></x:foreignObject></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"></svg><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><g></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect width=20/></svg>',
   ]) {
     assert.equal(parseMaterial(material({ format: "svg", content })).ok, false, content);
   }
+  const localPaint = parseMaterial(material({
+    format: "svg",
+    content: '<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="paint"/></defs><rect fill="url(#paint)"/></svg>',
+  }));
+  assert.equal(localPaint.ok, true);
 });
 
 test("invalid envelopes and oversized content fail without partial rendering", () => {

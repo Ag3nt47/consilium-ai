@@ -39,6 +39,114 @@ function safeFilename(value, title, format) {
   return `${stem}.${extension}`;
 }
 
+function hasOnlySafeCssUrls(content, format) {
+  const marker = /url\s*\(/gi;
+  for (let match = marker.exec(content); match; match = marker.exec(content)) {
+    const end = content.indexOf(")", marker.lastIndex);
+    if (end < 0) return false;
+    let value = content.slice(marker.lastIndex, end).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1).trim();
+    }
+    if (/\\/.test(value)) return false;
+    const local = /^#[a-z_][\w:.-]*$/i.test(value);
+    const embedded = /^data:image\/(?:png|jpeg|gif|webp|svg\+xml);base64,[a-z0-9+/]+=*$/i.test(value);
+    if (!local && (format === "svg" || !embedded)) return false;
+    marker.lastIndex = end + 1;
+  }
+  return true;
+}
+
+function validXmlEntities(value) {
+  for (let index = value.indexOf("&"); index >= 0; index = value.indexOf("&", index + 1)) {
+    const entity = value.slice(index).match(/^&(amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-f]+);/i);
+    if (!entity) return false;
+    index += entity[0].length - 1;
+  }
+  return true;
+}
+
+function validXmlAttributes(source) {
+  const names = new Set();
+  let index = 0;
+  while (index < source.length) {
+    const whitespace = source.slice(index).match(/^\s+/);
+    if (!whitespace) return false;
+    index += whitespace[0].length;
+    if (index === source.length) return true;
+    const name = source.slice(index).match(/^[:a-z_][:a-z0-9_.-]*/i);
+    if (!name || names.has(name[0])) return false;
+    names.add(name[0]);
+    index += name[0].length;
+    index += source.slice(index).match(/^\s*/)[0].length;
+    if (source[index] !== "=") return false;
+    index += 1;
+    index += source.slice(index).match(/^\s*/)[0].length;
+    const quote = source[index];
+    if (quote !== '"' && quote !== "'") return false;
+    const end = source.indexOf(quote, index + 1);
+    if (end < 0 || source.slice(index + 1, end).includes("<")) return false;
+    index = end + 1;
+  }
+  return true;
+}
+
+/** Validate the XML shape without a browser DOM or an executable XML parser. */
+function validStandaloneSvg(content) {
+  const source = content.trim();
+  if (!validXmlEntities(source) || source.includes("]]>") || /<!|<\?/i.test(source)) return false;
+  const stack = [];
+  let rootSeen = false;
+  let rootClosed = false;
+  let index = 0;
+  while (index < source.length) {
+    const start = source.indexOf("<", index);
+    const text = source.slice(index, start < 0 ? source.length : start);
+    if (stack.length === 0 && text.trim()) return false;
+    if (start < 0) break;
+
+    let quote = null;
+    let end = start + 1;
+    for (; end < source.length; end += 1) {
+      const char = source[end];
+      if (quote) {
+        if (char === quote) quote = null;
+      } else if (char === '"' || char === "'") {
+        quote = char;
+      } else if (char === ">") {
+        break;
+      }
+    }
+    if (end === source.length || quote) return false;
+
+    const body = source.slice(start + 1, end);
+    if (body.startsWith("/")) {
+      const closing = body.match(/^\/([a-z_][a-z0-9_.-]*)\s*$/i);
+      if (!closing || stack.pop() !== closing[1]) return false;
+      if (stack.length === 0) rootClosed = true;
+    } else {
+      if (rootClosed) return false;
+      const selfClosing = /\/\s*$/.test(body);
+      const opening = (selfClosing ? body.replace(/\/\s*$/, "") : body)
+        .match(/^([a-z_][a-z0-9_.-]*)([\s\S]*)$/i);
+      if (!opening || !validXmlAttributes(opening[2])) return false;
+      if (!rootSeen) {
+        if (opening[1] !== "svg") return false;
+        rootSeen = true;
+      } else if (stack.length === 0) {
+        return false;
+      }
+      if (selfClosing) {
+        if (stack.length === 0) rootClosed = true;
+      } else {
+        stack.push(opening[1]);
+      }
+    }
+    index = end + 1;
+  }
+  return rootSeen && rootClosed && stack.length === 0;
+}
+
 function unsafeMarkup(content, format) {
   const decodeNumericEntities = (value) => value.replace(/&#(?:x([0-9a-f]+)|([0-9]+));?/gi, (_, hex, decimal) => {
     const point = Number.parseInt(hex || decimal, hex ? 16 : 10);
@@ -54,6 +162,9 @@ function unsafeMarkup(content, format) {
   if (/@import\b/i.test(decodedContent) || /url\(\s*["']?\s*(?:https?:|\/\/|file:)/i.test(decodedContent)) {
     return "materials cannot load remote styles or files";
   }
+  if (!hasOnlySafeCssUrls(decodedContent, format)) {
+    return "materials cannot load remote styles or files";
+  }
   if (format === "svg") {
     if (/<\s*\/?\s*[a-z_][\w.-]*:/i.test(content)) {
       return "standalone SVG cannot contain namespace-prefixed elements";
@@ -61,7 +172,7 @@ function unsafeMarkup(content, format) {
     if (/<\s*\/?\s*(?:style|animate|animateMotion|animateTransform|set|handler)\b/i.test(content)) {
       return "standalone SVG cannot contain styles, animation, or handlers";
     }
-    if (/\s(?:style|xml:base|srcset)\s*=/i.test(content) || /\\[0-9a-f]{1,6}\s?/i.test(content)) {
+    if (/\s(?:style|xml:base|srcset)\s*=/i.test(content) || /\\/.test(content)) {
       return "standalone SVG cannot contain CSS escapes, document bases, or source sets";
     }
     if (/<!|<\?/i.test(content)) return "standalone SVG cannot contain declarations or processing instructions";
@@ -76,7 +187,7 @@ function unsafeMarkup(content, format) {
   if (/\b(?:href|src|xlink:href)\s*=\s*[^"'\s>]/i.test(content)) {
     return "link and image values must be quoted";
   }
-  if (format === "svg" && !/^\s*<svg\b[\s\S]*<\/svg>\s*$/i.test(content)) {
+  if (format === "svg" && !validStandaloneSvg(content)) {
     return "SVG material must contain one complete <svg> element";
   }
   return null;
