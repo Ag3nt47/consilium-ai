@@ -68,7 +68,7 @@ fn save_file_with_replace(
 }
 
 fn save_file(path: &Path, content: &str) -> Result<(), String> {
-    save_file_with_replace(path, content, fs::rename)
+    save_file_with_replace(path, content, |from, to| fs::rename(from, to))
 }
 
 /// Saves a validated native material after the human chooses the destination in the system dialog.

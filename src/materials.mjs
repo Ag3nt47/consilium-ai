@@ -24,6 +24,90 @@ function utf8Bytes(value) {
   return new TextEncoder().encode(value).byteLength;
 }
 
+function jsonStringUtf8Bytes(value, limit) {
+  let bytes = 2; // Opening and closing quotes.
+  for (let index = 0; index < value.length; index += 1) {
+    const point = value.charCodeAt(index);
+    if (point === 0x22 || point === 0x5c) {
+      bytes += 2;
+    } else if (point <= 0x1f) {
+      bytes += point === 0x08 || point === 0x09 || point === 0x0a || point === 0x0c || point === 0x0d ? 2 : 6;
+    } else if (point >= 0xd800 && point <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 6;
+      }
+    } else if (point >= 0xdc00 && point <= 0xdfff) {
+      bytes += 6;
+    } else if (point <= 0x7f) {
+      bytes += 1;
+    } else if (point <= 0x7ff) {
+      bytes += 2;
+    } else {
+      bytes += 3;
+    }
+    if (bytes > limit) return bytes;
+  }
+  return bytes;
+}
+
+/** Exact byte count for JSON.stringify(value, null, 2), capped before allocation. */
+function prettyJsonUtf8Bytes(value, limit) {
+  let bytes = 0;
+  const pending = [{ value, depth: 0 }];
+  const add = (amount) => {
+    bytes += amount;
+    return bytes <= limit;
+  };
+
+  while (pending.length > 0 && bytes <= limit) {
+    const current = pending.pop();
+    const item = current.value;
+    if (item === null) {
+      add(4);
+    } else if (typeof item === "string") {
+      add(jsonStringUtf8Bytes(item, limit - bytes));
+    } else if (typeof item === "number") {
+      add(JSON.stringify(item).length);
+    } else if (typeof item === "boolean") {
+      add(item ? 4 : 5);
+    } else if (Array.isArray(item)) {
+      if (item.length === 0) {
+        add(2);
+        continue;
+      }
+      const indentation = 2 * (current.depth + 1);
+      const fixed = 3 + item.length * indentation + (item.length - 1) +
+        item.length + 2 * current.depth;
+      if (!add(fixed)) continue;
+      for (let index = item.length - 1; index >= 0; index -= 1) {
+        pending.push({ value: item[index], depth: current.depth + 1 });
+      }
+    } else if (typeof item === "object") {
+      const keys = Object.keys(item);
+      if (keys.length === 0) {
+        add(2);
+        continue;
+      }
+      const indentation = 2 * (current.depth + 1);
+      const fixed = 3 + keys.length * indentation + keys.length * 2 +
+        (keys.length - 1) + keys.length + 2 * current.depth;
+      if (!add(fixed)) continue;
+      for (let index = keys.length - 1; index >= 0; index -= 1) {
+        const key = keys[index];
+        if (!add(jsonStringUtf8Bytes(key, limit - bytes))) break;
+        pending.push({ value: item[key], depth: current.depth + 1 });
+      }
+    } else {
+      return null;
+    }
+  }
+  return bytes;
+}
+
 function cleanTitle(value) {
   if (typeof value !== "string") return null;
   const title = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
@@ -276,24 +360,30 @@ export function parseMaterial(source) {
   if (!FORMATS.has(format)) return { ok: false, error: "Material format must be html, svg, markdown, json, or text." };
 
   let content = value.content;
-  if (format === "json" && typeof content !== "string") {
-    try {
-      content = JSON.stringify(content, null, 2);
-    } catch {
-      content = null;
-    }
-  }
-  if (typeof content !== "string" || !content.trim()) return { ok: false, error: "Material content must not be empty." };
-  if (utf8Bytes(content) > MAX_MATERIAL_BYTES) return { ok: false, error: "Material content exceeds the 256 KiB limit." };
   if (format === "json") {
+    let jsonValue = content;
+    if (typeof content === "string") {
+      if (!content.trim()) return { ok: false, error: "Material content must not be empty." };
+      if (utf8Bytes(content) > MAX_MATERIAL_BYTES) return { ok: false, error: "Material content exceeds the 256 KiB limit." };
+      try {
+        jsonValue = JSON.parse(content);
+      } catch {
+        return { ok: false, error: "JSON material content must be valid JSON." };
+      }
+    }
+    const normalizedBytes = prettyJsonUtf8Bytes(jsonValue, MAX_MATERIAL_BYTES);
+    if (normalizedBytes === null) return { ok: false, error: "Material content must not be empty." };
+    if (normalizedBytes > MAX_MATERIAL_BYTES) {
+      return { ok: false, error: "Normalized JSON material content exceeds the 256 KiB limit." };
+    }
     try {
-      content = JSON.stringify(JSON.parse(content), null, 2);
+      content = JSON.stringify(jsonValue, null, 2);
     } catch {
       return { ok: false, error: "JSON material content must be valid JSON." };
     }
-    if (utf8Bytes(content) > MAX_MATERIAL_BYTES) {
-      return { ok: false, error: "Normalized JSON material content exceeds the 256 KiB limit." };
-    }
+  } else {
+    if (typeof content !== "string" || !content.trim()) return { ok: false, error: "Material content must not be empty." };
+    if (utf8Bytes(content) > MAX_MATERIAL_BYTES) return { ok: false, error: "Material content exceeds the 256 KiB limit." };
   }
   if (format === "html" || format === "svg") {
     const unsafe = unsafeMarkup(content, format);

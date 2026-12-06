@@ -134,9 +134,27 @@ test("invalid envelopes and oversized content fail without partial rendering", (
   // actually consume, not only the wire representation.
   let nested = 0;
   for (let depth = 0; depth < 400; depth += 1) nested = [nested];
-  const expandedJson = parseMaterial(material({ format: "json", content: JSON.stringify(nested) }));
-  assert.equal(expandedJson.ok, false);
-  assert.match(expandedJson.error, /Normalized JSON material content exceeds/);
+  const expandedSources = [JSON.stringify(nested), nested]
+    .map((content) => material({ format: "json", content }));
+  const stringify = JSON.stringify;
+  let prettyPrintAttempted = false;
+  JSON.stringify = (...arguments_) => {
+    if (arguments_[2] === 2) {
+      prettyPrintAttempted = true;
+      throw new Error("oversized JSON reached pretty printing");
+    }
+    return stringify(...arguments_);
+  };
+  try {
+    for (const source of expandedSources) {
+      const expandedJson = parseMaterial(source);
+      assert.equal(expandedJson.ok, false);
+      assert.match(expandedJson.error, /Normalized JSON material content exceeds/);
+    }
+  } finally {
+    JSON.stringify = stringify;
+  }
+  assert.equal(prettyPrintAttempted, false);
 });
 
 test("chat integration keeps preview explicit, sandboxed, persistent and exportable", async () => {
