@@ -13,6 +13,11 @@ import { pathToFileURL } from "node:url";
 
 export const PACKAGE_VERSION = 1;
 export const ALGORITHM = "ed25519-sha256";
+export const MAX_PACKAGE_BYTES = 128 * 1024;
+export const MAX_MANIFEST_BYTES = 64 * 1024;
+export const MAX_ACTIONS = 16;
+export const MAX_PROMPT_BYTES = 16 * 1024;
+const KNOWN_CONNECTOR_ADAPTERS = new Set(["angerona", "optimus"]);
 const SPKI_ED25519_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const MAX_SEMVER_U64 = 18446744073709551615n;
 
@@ -86,23 +91,144 @@ export function generateKeyPair() {
   };
 }
 
-function validateManifestBasic(manifestJson) {
-  if (Buffer.byteLength(manifestJson, "utf8") > 64 * 1024) {
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function denyUnknownFields(object, allowedKeys, label) {
+  const allowed = new Set(allowedKeys);
+  for (const key of Object.keys(object)) {
+    if (!allowed.has(key)) {
+      throw new Error(`Unknown field \`${key}\` in ${label}.`);
+    }
+  }
+}
+
+function hasDisallowedControl(value, multiline) {
+  for (const ch of value) {
+    const code = ch.codePointAt(0);
+    const isControl = (code >= 0 && code <= 0x1f) || (code >= 0x7f && code <= 0x9f);
+    if (isControl && !(multiline && (ch === "\r" || ch === "\n" || ch === "\t"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateText(value, label, maxChars, multiline) {
+  if (typeof value !== "string") {
+    throw new Error(`${label} must be a string.`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new Error(`${label} is empty.`);
+  }
+  if ([...trimmed].length > maxChars) {
+    throw new Error(`${label} is longer than ${maxChars} characters.`);
+  }
+  if (hasDisallowedControl(trimmed, multiline)) {
+    throw new Error(`${label} contains an unsupported control character.`);
+  }
+  return trimmed;
+}
+
+function validateExtension(value) {
+  if (typeof value !== "string") {
+    throw new Error("file extension must be a string.");
+  }
+  const cleaned = value.trim().replace(/^\.+/, "").toLowerCase();
+  if (!cleaned || Buffer.byteLength(cleaned, "utf8") > 16 || !/^[a-z0-9]+$/.test(cleaned)) {
+    throw new Error(`invalid file extension \`${cleaned}\`.`);
+  }
+  return cleaned;
+}
+
+export function validateManifest(manifestJson) {
+  if (Buffer.byteLength(manifestJson, "utf8") > MAX_MANIFEST_BYTES) {
     throw new Error("module.json exceeds 64 KiB.");
   }
   const parsed = JSON.parse(manifestJson);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (!isPlainObject(parsed)) {
     throw new Error("module.json must be a JSON object.");
   }
+  denyUnknownFields(
+    parsed,
+    ["schema_version", "id", "name", "version", "description", "connector", "actions"],
+    "module.json",
+  );
   if (parsed.schema_version !== 1) throw new Error("manifest schema_version must be 1.");
   if (!isValidId(parsed.id)) throw new Error(`invalid manifest id: ${parsed.id}`);
-  if (typeof parsed.name !== "string" || !parsed.name.trim()) throw new Error("manifest name is empty.");
-  if (typeof parsed.version !== "string" || parsed.version.length > 32 || !isValidSemver(parsed.version)) {
+  validateText(parsed.name, "name", 80, false);
+  if (typeof parsed.version !== "string") {
+    throw new Error("version must be a string.");
+  }
+  const cleanVersion = parsed.version.trim();
+  if (!cleanVersion || [...cleanVersion].length > 32 || hasDisallowedControl(cleanVersion, false) || !isValidSemver(cleanVersion)) {
     throw new Error(`manifest version must be valid SemVer (e.g. 1.0.0) up to 32 chars: ${parsed.version}`);
   }
-  if (typeof parsed.description !== "string" || !parsed.description.trim()) throw new Error("manifest description is empty.");
-  if (!Array.isArray(parsed.actions) || parsed.actions.length === 0 || parsed.actions.length > 16) {
-    throw new Error("manifest actions must have 1 to 16 entries.");
+  validateText(parsed.description, "description", 500, true);
+  if (parsed.connector !== undefined && parsed.connector !== null) {
+    if (!isPlainObject(parsed.connector)) {
+      throw new Error("manifest connector must be a JSON object.");
+    }
+    denyUnknownFields(parsed.connector, ["adapter"], "connector");
+    const adapter = validateText(parsed.connector.adapter, "connector adapter", 64, false);
+    if (!isValidId(adapter) || !KNOWN_CONNECTOR_ADAPTERS.has(adapter)) {
+      throw new Error(`unsupported connector adapter \`${adapter}\`.`);
+    }
+  }
+  if (!Array.isArray(parsed.actions) || parsed.actions.length === 0 || parsed.actions.length > MAX_ACTIONS) {
+    throw new Error(`manifest actions must have 1 to ${MAX_ACTIONS} entries.`);
+  }
+  const actionIds = new Set();
+  for (const action of parsed.actions) {
+    if (!isPlainObject(action)) {
+      throw new Error("manifest action must be a JSON object.");
+    }
+    denyUnknownFields(action, ["id", "name", "description", "prompt", "files"], "action");
+    if (!isValidId(action.id) || actionIds.has(action.id)) {
+      throw new Error(`action id \`${action.id}\` is invalid or duplicated.`);
+    }
+    actionIds.add(action.id);
+    validateText(action.name, "action name", 80, false);
+    if (action.description !== undefined) {
+      if (typeof action.description !== "string") {
+        throw new Error("action description must be a string.");
+      }
+      if (action.description.trim()) {
+        validateText(action.description, "action description", 300, true);
+      }
+    }
+    if (typeof action.prompt !== "string") {
+      throw new Error(`action \`${action.id}\` prompt must be a string.`);
+    }
+    const prompt = action.prompt.trim();
+    if (!prompt || Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES || hasDisallowedControl(prompt, true)) {
+      throw new Error(`action \`${action.id}\` needs a prompt up to ${MAX_PROMPT_BYTES} bytes.`);
+    }
+    if (action.files !== undefined && action.files !== null) {
+      if (!isPlainObject(action.files)) {
+        throw new Error(`action \`${action.id}\` files must be a JSON object.`);
+      }
+      denyUnknownFields(action.files, ["required", "multiple", "extensions"], "action files");
+      if (action.files.required !== undefined && typeof action.files.required !== "boolean") {
+        throw new Error(`action \`${action.id}\` files.required must be a boolean.`);
+      }
+      if (action.files.multiple !== undefined && typeof action.files.multiple !== "boolean") {
+        throw new Error(`action \`${action.id}\` files.multiple must be a boolean.`);
+      }
+      if (action.files.extensions !== undefined) {
+        if (!Array.isArray(action.files.extensions)) {
+          throw new Error(`action \`${action.id}\` files.extensions must be an array.`);
+        }
+        if (action.files.extensions.length > 16) {
+          throw new Error(`action \`${action.id}\` lists more than 16 file extensions.`);
+        }
+        for (const ext of action.files.extensions) {
+          validateExtension(ext);
+        }
+      }
+    }
   }
   return parsed;
 }
@@ -110,7 +236,7 @@ function validateManifestBasic(manifestJson) {
 export function signModulePackage({ manifestJson, privateKeyPem, publisherId, keyId }) {
   if (!isValidId(publisherId)) throw new Error(`Invalid publisher_id: ${publisherId}`);
   if (!isValidId(keyId)) throw new Error(`Invalid key_id: ${keyId}`);
-  validateManifestBasic(manifestJson);
+  validateManifest(manifestJson);
   const manifestSha256 = sha256Hex(Buffer.from(manifestJson, "utf8"));
   const message = Buffer.from(canonicalSigningMessage(publisherId, keyId, manifestSha256), "utf8");
   const key = createPrivateKey(privateKeyPem);
@@ -118,7 +244,7 @@ export function signModulePackage({ manifestJson, privateKeyPem, publisherId, ke
   if (signature.length !== 64) {
     throw new Error("Expected a 64-byte Ed25519 signature.");
   }
-  return {
+  const pkg = {
     package_version: PACKAGE_VERSION,
     publisher_id: publisherId,
     key_id: keyId,
@@ -127,11 +253,23 @@ export function signModulePackage({ manifestJson, privateKeyPem, publisherId, ke
     manifest_sha256: manifestSha256,
     signature: signature.toString("base64"),
   };
+  if (Buffer.byteLength(`${JSON.stringify(pkg, null, 2)}\n`, "utf8") > MAX_PACKAGE_BYTES) {
+    throw new Error(`Signed module package exceeds ${MAX_PACKAGE_BYTES} bytes.`);
+  }
+  return pkg;
 }
 
 export function verifyModulePackage(pkg, publicKeyInput) {
-  if (!pkg || typeof pkg !== "object" || Array.isArray(pkg)) {
+  if (!isPlainObject(pkg)) {
     throw new Error("Package must be a JSON object.");
+  }
+  denyUnknownFields(
+    pkg,
+    ["package_version", "publisher_id", "key_id", "algorithm", "manifest_json", "manifest_sha256", "signature"],
+    "module package",
+  );
+  if (Buffer.byteLength(JSON.stringify(pkg), "utf8") > MAX_PACKAGE_BYTES) {
+    throw new Error(`Module package exceeds ${MAX_PACKAGE_BYTES} bytes.`);
   }
   if (pkg.package_version !== PACKAGE_VERSION) {
     throw new Error(`Unsupported package_version: ${pkg.package_version}`);
@@ -142,7 +280,7 @@ export function verifyModulePackage(pkg, publicKeyInput) {
   if (!isValidId(pkg.publisher_id)) throw new Error(`Invalid publisher_id: ${pkg.publisher_id}`);
   if (!isValidId(pkg.key_id)) throw new Error(`Invalid key_id: ${pkg.key_id}`);
   if (typeof pkg.manifest_json !== "string") throw new Error("manifest_json must be a string.");
-  const manifest = validateManifestBasic(pkg.manifest_json);
+  const manifest = validateManifest(pkg.manifest_json);
   const expectedHash = sha256Hex(Buffer.from(pkg.manifest_json, "utf8"));
   if (pkg.manifest_sha256 !== expectedHash) {
     throw new Error("manifest_sha256 does not match manifest_json.");
@@ -226,7 +364,11 @@ function main() {
     const privatePath = resolve(flags["private-key"]);
     const publisherId = flags.publisher;
     const keyId = flags.key;
-    const manifestJson = readFileSync(manifestPath, "utf8");
+    const manifestBytes = readFileSync(manifestPath);
+    if (manifestBytes.length > MAX_MANIFEST_BYTES) {
+      throw new Error("module.json exceeds 64 KiB.");
+    }
+    const manifestJson = manifestBytes.toString("utf8");
     const privateKeyPem = readFileSync(privatePath, "utf8");
     const pkg = signModulePackage({ manifestJson, privateKeyPem, publisherId, keyId });
     const outPath = resolve(flags.out ?? `${JSON.parse(manifestJson).id}.consilium-module.json`);
@@ -238,7 +380,11 @@ function main() {
   if (command === "verify") {
     const pkgPath = resolve(flags.package);
     const pubKey = flags["public-key"];
-    const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+    const pkgBytes = readFileSync(pkgPath);
+    if (pkgBytes.length > MAX_PACKAGE_BYTES) {
+      throw new Error(`Module package exceeds ${MAX_PACKAGE_BYTES} bytes.`);
+    }
+    const pkg = JSON.parse(pkgBytes.toString("utf8"));
     const verified = verifyModulePackage(pkg, pubKey);
     console.log(JSON.stringify(verified, null, 2));
     return;

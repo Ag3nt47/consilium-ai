@@ -267,6 +267,9 @@ pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
             .map_err(|error| error.to_string())?
             .is_dir()
         {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
             folders.push(entry);
         }
     }
@@ -280,9 +283,6 @@ pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
                 .push("Ignored a module folder whose name is not valid UTF-8.".into());
             continue;
         };
-        if folder.starts_with('.') {
-            continue;
-        }
         if !valid_id(folder) {
             catalog
                 .issues
@@ -473,5 +473,37 @@ mod tests {
             "\"adapter\": \"optimus\", \"executable\": \"fixture\"",
         );
         assert!(serde_json::from_str::<Manifest>(&executable).is_err());
+    }
+
+    #[test]
+    fn dot_folders_are_skipped_before_max_modules_limit() {
+        let directory = temp_directory();
+        fs::create_dir_all(directory.join(".staging-leftover")).unwrap();
+        fs::create_dir_all(directory.join(".backup-leftover")).unwrap();
+        for index in 0..MAX_MODULES {
+            let id = format!("mod-{index:03}");
+            let folder = directory.join(&id);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(MANIFEST), manifest(&id)).unwrap();
+        }
+
+        let at_limit = catalog_in(&directory).unwrap();
+        assert!(at_limit.issues.is_empty(), "{:?}", at_limit.issues);
+        assert_eq!(at_limit.modules.len(), MAX_MODULES);
+
+        let extra_id = format!("mod-{MAX_MODULES:03}");
+        let extra = directory.join(&extra_id);
+        fs::create_dir_all(&extra).unwrap();
+        fs::write(extra.join(MANIFEST), manifest(&extra_id)).unwrap();
+
+        let over_limit = catalog_in(&directory).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(over_limit.modules.len(), MAX_MODULES);
+        assert_eq!(
+            over_limit.issues,
+            vec![format!(
+                "Only the first {MAX_MODULES} module folders were inspected."
+            )]
+        );
     }
 }
