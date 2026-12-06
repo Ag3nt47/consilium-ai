@@ -128,13 +128,15 @@ test("invalid envelopes and oversized content fail without partial rendering", (
 
 test("chat integration keeps preview explicit, sandboxed, persistent and exportable", async () => {
   const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
-  const [card, app, api, backend, prompt] = await Promise.all([
+  const [card, app, api, backend, prompt, capabilitySource] = await Promise.all([
     read("src/MaterialCard.tsx"),
     read("src/App.tsx"),
     read("src/api.ts"),
     read("src-tauri/src/lib.rs"),
     read("src-tauri/src/prompt.rs"),
+    read("src-tauri/capabilities/default.json"),
   ]);
+  const capability = JSON.parse(capabilitySource);
   assert.match(card, /useState\(false\)/);
   assert.match(card, /sandbox=""/);
   assert.match(card, /referrerPolicy="no-referrer"/);
@@ -143,4 +145,5 @@ test("chat integration keeps preview explicit, sandboxed, persistent and exporta
   assert.match(api, /invoke<void>\("save_material"/);
   assert.match(backend, /materials::save_material/);
   assert.match(prompt, /one closed `material` fence/);
+  assert.ok(capability.permissions.includes("dialog:allow-save"));
 });
