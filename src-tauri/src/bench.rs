@@ -147,8 +147,9 @@ pub fn exhausted_until(s: &crate::usage::Snapshot, agent: &str, now: u64) -> Opt
 /// If `error` says the AI is out of usage, when it resets (ms since the epoch); otherwise None.
 pub fn usage_limit(error: &str, now: u64) -> Option<u64> {
     let lower = error.to_lowercase();
-    const SIGNS: [&str; 17] = [
+    const SIGNS: [&str; 18] = [
         "usage limit",
+        "usage_limit_reached",
         "rate limit",
         "rate_limit",
         "ratelimit",
@@ -237,6 +238,7 @@ mod tests {
             "Claude AI usage limit reached|1800003600",
             "You've hit your usage limit. Upgrade to Pro or try again in 2 hours.",
             "exit 1: ERROR: rate_limit_exceeded",
+            "usage_limit_reached: try later",
             "Quota exceeded for quota metric 'Generate Content API requests per minute'",
             "RESOURCE_EXHAUSTED (ERROR)",
             "HTTP 429 Too Many Requests",

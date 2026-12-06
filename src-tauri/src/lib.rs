@@ -29,6 +29,7 @@ mod live_turns;
 mod liveui;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
+mod materials;
 mod memory;
 mod modules;
 mod module_connectors;
@@ -2140,6 +2141,7 @@ pub fn run() {
             delete_conversation,
             delete_all_conversations,
             export_markdown,
+            materials::save_material,
             set_voice,
             send_message,
             stop,

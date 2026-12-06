@@ -704,6 +704,7 @@ const appApi = {
   remove: (id: string) => invoke<void>("delete_conversation", { id }),
   removeAll: () => invoke<number>("delete_all_conversations"),
   exportMarkdown: (id: string) => invoke<string>("export_markdown", { id }),
+  saveMaterial: (path: string, content: string) => invoke<void>("save_material", { path, content }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
   send: (id: string, text: string, targets: string[], rounds: number, interrupt = false, attachments: Attachment[] = []) =>

@@ -1,0 +1,151 @@
+//! Bounded native export for validated generative materials.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
+const MAX_EXPORTED_BYTES: usize = 512 * 1024;
+
+fn write_export_atomic_with(
+    path: &Path,
+    content: &[u8],
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("material");
+    let temporary = path.with_file_name(format!(
+        ".{name}.{}-{}.tmp",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        replace(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn save_file_with_replace(
+    path: &Path,
+    content: &str,
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Choose an absolute export path.".into());
+    }
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(extension.as_str(), "html" | "svg" | "md" | "json" | "txt") {
+        return Err("Material exports must end in .html, .svg, .md, .json, or .txt.".into());
+    }
+    if content.is_empty() || content.len() > MAX_EXPORTED_BYTES || content.contains('\0') {
+        return Err("Material export is empty, invalid, or larger than 512 KiB.".into());
+    }
+    if !path.parent().is_some_and(|parent| parent.is_dir()) {
+        return Err("The export folder does not exist.".into());
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err("Choose a regular file, not a symbolic link.".into());
+    }
+    // Material exports have no in-place fallback: if the same-directory rename
+    // cannot commit atomically, fail and leave the existing destination intact.
+    write_export_atomic_with(path, content.as_bytes(), replace)
+        .map_err(|error| format!("Couldn't save the material: {error}"))
+}
+
+fn save_file(path: &Path, content: &str) -> Result<(), String> {
+    save_file_with_replace(path, content, |from, to| fs::rename(from, to))
+}
+
+/// Saves a validated native material after the human chooses the destination in the system dialog.
+#[tauri::command]
+pub(crate) fn save_material(path: String, content: String) -> Result<(), String> {
+    save_file(Path::new(&path), &content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_are_atomic_bounded_and_extension_limited() {
+        let directory =
+            std::env::temp_dir().join(format!("consilium-material-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let document = directory.join("overview.html");
+        save_file(&document, "<!doctype html><p>Safe</p>").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&document).unwrap(),
+            "<!doctype html><p>Safe</p>"
+        );
+        assert!(save_file(&directory.join("active.exe"), "no").is_err());
+        assert!(save_file(Path::new("relative.html"), "no").is_err());
+        assert!(save_file(&directory.join("empty.txt"), "").is_err());
+        assert!(save_file(
+            &directory.join("large.svg"),
+            &"x".repeat(MAX_EXPORTED_BYTES + 1)
+        )
+        .is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_atomic_replace_preserves_the_existing_export() {
+        let directory =
+            std::env::temp_dir().join(format!("consilium-material-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let document = directory.join("overview.html");
+        std::fs::write(&document, "existing").unwrap();
+
+        let error = save_file_with_replace(&document, "replacement", |temporary, destination| {
+            assert_eq!(destination, document);
+            assert_eq!(std::fs::read_to_string(temporary).unwrap(), "replacement");
+            Err(std::io::Error::other("injected replacement failure"))
+        })
+        .unwrap_err();
+
+        assert!(error.contains("injected replacement failure"));
+        assert_eq!(std::fs::read_to_string(&document).unwrap(), "existing");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exports_reject_a_real_symbolic_link_without_changing_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let directory =
+            std::env::temp_dir().join(format!("consilium-material-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let target = directory.join("target.txt");
+        let link = directory.join("export.txt");
+        std::fs::write(&target, "keep").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let error = save_file(&link, "replace").unwrap_err();
+        assert!(error.contains("symbolic link"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}

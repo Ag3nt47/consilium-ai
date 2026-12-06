@@ -337,6 +337,7 @@ export const demoApi = {
   remove: async () => undefined,
   removeAll: async () => listedConversations().length,
   exportMarkdown: async () => "",
+  saveMaterial: async () => undefined,
   setVoice: async (_id: string, on: boolean) =>
     ev("consilium", on ? "Voice chat is on." : "Voice chat is off.", 6, "system"),
   send: async () => state.events[0],
