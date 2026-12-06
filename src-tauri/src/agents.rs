@@ -1876,7 +1876,7 @@ async fn execute(
         return Err(format!(
             "exit {}: {}",
             status.as_ref().and_then(std::process::ExitStatus::code).unwrap_or(-1),
-            tail(&detail)
+            tail(detail)
         ));
     }
     Ok(AgentReply {
