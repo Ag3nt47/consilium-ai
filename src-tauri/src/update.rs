@@ -838,6 +838,71 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
     Ok(s)
 }
 
+/// Removes update files that can no longer be installed: a staged build that is not newer than
+/// the running one (it was installed, or a later build replaced it), and work folders an
+/// interrupted download left behind. Runs at startup, before any download can begin, and does
+/// nothing while a download is active. A DMG work folder whose mount point is still in use keeps
+/// that mount point, since only an empty folder is removed there. Returns what was removed.
+pub fn sweep_stale(data: &Path) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let update_dir = data.join("update");
+    if !update_dir.is_dir() {
+        return removed;
+    }
+    // Held for the whole sweep, so a download that starts meanwhile waits until it ends.
+    let Ok(downloads) = download_state().lock() else { return removed };
+    if downloads.active > 0 {
+        return removed;
+    }
+    fn remove(removed: &mut Vec<PathBuf>, path: PathBuf) {
+        let gone = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        if gone.is_ok() {
+            removed.push(path);
+        }
+    }
+
+    // An installed or superseded build. `staged` offers only a later build, so anything it
+    // rejects is never installable from here.
+    // A version that doesn't start with a digit can't be compared, so it is kept for a person to see.
+    let comparable = staged_build(data).is_some_and(|b| b.version.starts_with(|c: char| c.is_ascii_digit()));
+    if comparable && staged(data).is_none() {
+        let target = if cfg!(target_os = "macos") { staged_app(data) } else { staged_dir(data) };
+        remove(&mut removed, target);
+        if build_stamp(data).is_file() {
+            remove(&mut removed, build_stamp(data));
+        }
+    }
+
+    for leftover in ["Consilium.app.download", "Consilium.app.previous", "tmp_download"] {
+        let path = update_dir.join(leftover);
+        if path.exists() {
+            remove(&mut removed, path);
+        }
+    }
+
+    let dmg_work: Vec<PathBuf> = std::fs::read_dir(&update_dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with("dmg-") && e.path().is_dir())
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    for work in dmg_work {
+        let dmg = work.join("Consilium-macOS.dmg");
+        if dmg.is_file() {
+            remove(&mut removed, dmg);
+        }
+        // `remove_dir` refuses a non-empty folder, so a still-mounted volume is left alone.
+        let _ = std::fs::remove_dir(work.join("mount"));
+        if std::fs::remove_dir(&work).is_ok() {
+            removed.push(work);
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,6 +973,48 @@ mod tests {
         }
         println!("PROBE f later: {}", seen.trim());
         assert!(seen.contains("update helper still running"), "the helper died after its launcher exited: {seen}");
+    }
+
+    #[test]
+    fn the_sweep_removes_download_leftovers_and_keeps_a_mounted_volume() {
+        let dir = std::env::temp_dir().join(format!("consilium-sweep-{}", uuid::Uuid::new_v4()));
+        let update = dir.join("update");
+        for d in ["Consilium.app.previous/Contents", "tmp_download", "dmg-a/mount", "dmg-b/mount/Consilium.app"] {
+            std::fs::create_dir_all(update.join(d)).unwrap();
+        }
+        std::fs::write(update.join("dmg-a/Consilium-macOS.dmg"), b"x").unwrap();
+        std::fs::write(update.join("install.log"), b"kept").unwrap();
+
+        let removed = sweep_stale(&dir);
+
+        assert!(!update.join("Consilium.app.previous").exists());
+        assert!(!update.join("tmp_download").exists());
+        assert!(!update.join("dmg-a").exists(), "an unmounted DMG work folder is removed");
+        assert!(update.join("dmg-b/mount/Consilium.app").exists(), "a mounted volume is never emptied");
+        assert!(update.join("install.log").is_file());
+        assert!(removed.contains(&update.join("dmg-a")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn the_sweep_removes_a_staged_build_only_when_it_is_not_newer() {
+        let dir = std::env::temp_dir().join(format!("consilium-sweep-staged-{}", uuid::Uuid::new_v4()));
+        let next = staged_dir(&dir);
+        std::fs::create_dir_all(&next).unwrap();
+
+        std::fs::write(next.join("VERSION"), "999.0.0\n").unwrap();
+        sweep_stale(&dir);
+        assert!(next.join("VERSION").is_file(), "a newer staged build is kept");
+
+        std::fs::write(next.join("VERSION"), "v999.0.0\n").unwrap();
+        sweep_stale(&dir);
+        assert!(next.join("VERSION").is_file(), "a version that can't be compared is kept");
+
+        std::fs::write(next.join("VERSION"), "0.0.1\n").unwrap();
+        sweep_stale(&dir);
+        assert!(!next.exists(), "an older staged build is removed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
