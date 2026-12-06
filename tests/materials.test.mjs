@@ -79,6 +79,7 @@ test("active code, navigation, network loads and malformed SVG are rejected", ()
     '<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="href" values="https://example.test"/></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://example.test"><image href="#asset"/></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:url(https://example.test/a)}</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect filter="url(&#x68;ttps://tracker.example/filter.svg#blur)"/></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg" xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/2000/svg"><x:foreignObject><p>nested document</p></x:foreignObject></svg>',
   ]) {

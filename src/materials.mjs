@@ -40,13 +40,18 @@ function safeFilename(value, title, format) {
 }
 
 function unsafeMarkup(content, format) {
+  const decodeNumericEntities = (value) => value.replace(/&#(?:x([0-9a-f]+)|([0-9]+));?/gi, (_, hex, decimal) => {
+    const point = Number.parseInt(hex || decimal, hex ? 16 : 10);
+    return Number.isFinite(point) && point <= 0x10ffff ? String.fromCodePoint(point) : "";
+  });
+  const decodedContent = decodeNumericEntities(content);
   if (/<\s*\/?\s*(?:script|iframe|object|embed|form|base|link|meta|foreignObject)\b/i.test(content)) {
     return "active or nested document elements are not allowed";
   }
   if (/\son[a-z0-9_-]+\s*=/i.test(content) || /javascript\s*:/i.test(content)) {
     return "scripts and event handlers are not allowed";
   }
-  if (/@import\b/i.test(content) || /url\(\s*["']?\s*(?:https?:|\/\/|file:)/i.test(content)) {
+  if (/@import\b/i.test(decodedContent) || /url\(\s*["']?\s*(?:https?:|\/\/|file:)/i.test(decodedContent)) {
     return "materials cannot load remote styles or files";
   }
   if (format === "svg") {
@@ -61,10 +66,6 @@ function unsafeMarkup(content, format) {
     }
     if (/<!|<\?/i.test(content)) return "standalone SVG cannot contain declarations or processing instructions";
   }
-  const decodeNumericEntities = (value) => value.replace(/&#(?:x([0-9a-f]+)|([0-9]+));?/gi, (_, hex, decimal) => {
-    const point = Number.parseInt(hex || decimal, hex ? 16 : 10);
-    return Number.isFinite(point) && point <= 0x10ffff ? String.fromCodePoint(point) : "";
-  });
   const uriAttribute = /\b(?:href|src|xlink:href)\s*=\s*(["'])(.*?)\1/gi;
   for (const match of content.matchAll(uriAttribute)) {
     const value = decodeNumericEntities(match[2]).trim();
