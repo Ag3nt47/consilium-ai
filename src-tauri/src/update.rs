@@ -846,7 +846,12 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
 pub fn sweep_stale(data: &Path) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     let update_dir = data.join("update");
-    if !update_dir.is_dir() || download_status().active {
+    if !update_dir.is_dir() {
+        return removed;
+    }
+    // Held for the whole sweep, so a download that starts meanwhile waits until it ends.
+    let Ok(downloads) = download_state().lock() else { return removed };
+    if downloads.active > 0 {
         return removed;
     }
     fn remove(removed: &mut Vec<PathBuf>, path: PathBuf) {
@@ -858,7 +863,9 @@ pub fn sweep_stale(data: &Path) -> Vec<PathBuf> {
 
     // An installed or superseded build. `staged` offers only a later build, so anything it
     // rejects is never installable from here.
-    if staged_build(data).is_some() && staged(data).is_none() {
+    // A version that doesn't start with a digit can't be compared, so it is kept for a person to see.
+    let comparable = staged_build(data).is_some_and(|b| b.version.starts_with(|c: char| c.is_ascii_digit()));
+    if comparable && staged(data).is_none() {
         let target = if cfg!(target_os = "macos") { staged_app(data) } else { staged_dir(data) };
         remove(&mut removed, target);
         if build_stamp(data).is_file() {
@@ -999,6 +1006,10 @@ mod tests {
         std::fs::write(next.join("VERSION"), "999.0.0\n").unwrap();
         sweep_stale(&dir);
         assert!(next.join("VERSION").is_file(), "a newer staged build is kept");
+
+        std::fs::write(next.join("VERSION"), "v999.0.0\n").unwrap();
+        sweep_stale(&dir);
+        assert!(next.join("VERSION").is_file(), "a version that can't be compared is kept");
 
         std::fs::write(next.join("VERSION"), "0.0.1\n").unwrap();
         sweep_stale(&dir);
