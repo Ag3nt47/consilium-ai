@@ -53,7 +53,7 @@ function hasOnlySafeCssUrls(content, format) {
     }
     if (/\\/.test(value)) return false;
     const local = /^#[a-z_][\w:.-]*$/i.test(value);
-    const embedded = /^data:image\/(?:png|jpeg|gif|webp|svg\+xml);base64,[a-z0-9+/]+=*$/i.test(value);
+    const embedded = /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/]+=*$/i.test(value);
     if (!local && (format === "svg" || !embedded)) return false;
     marker.lastIndex = end + 1;
   }
@@ -216,6 +216,12 @@ function unsafeMarkup(content, format) {
   if (/\son[a-z0-9_-]+\s*=/i.test(content) || /javascript\s*:/i.test(content)) {
     return "scripts and event handlers are not allowed";
   }
+  // Reject secondary URL-bearing attributes outright. `srcset` has its own
+  // comma-separated grammar and `poster` is fetched eagerly, so treating only
+  // href/src as URLs would leave network-capable markup for CSP to catch.
+  if (/\s(?:srcset|imagesrcset|poster|ping|action|formaction|background|longdesc)\s*=/i.test(content)) {
+    return "secondary navigation and resource attributes are not allowed";
+  }
   if (/@import\b/i.test(decodedContent) || /url\(\s*["']?\s*(?:https?:|\/\/|file:)/i.test(decodedContent)) {
     return "materials cannot load remote styles or files";
   }
@@ -237,7 +243,7 @@ function unsafeMarkup(content, format) {
   const uriAttribute = /\b(?:href|src|xlink:href)\s*=\s*(["'])([\s\S]*?)\1/gi;
   for (const match of content.matchAll(uriAttribute)) {
     const value = decodeNumericEntities(match[2]).trim();
-    if (value && !value.startsWith("#") && !/^data:image\/(?:png|jpeg|gif|webp|svg\+xml);base64,/i.test(value)) {
+    if (value && !value.startsWith("#") && !/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(value)) {
       return "links and images must be local anchors or embedded data images";
     }
   }

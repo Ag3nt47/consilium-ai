@@ -69,6 +69,10 @@ test("active code, navigation, network loads and malformed SVG are rejected", ()
     '<button onclick="alert(1)">go</button>',
     '<style>@import "https://tracker.example/a.css"</style>',
     '<iframe src="data:text/html,hi"></iframe>',
+    '<img srcset="https://tracker.example/one.png 1x, https://tracker.example/two.png 2x">',
+    '<video poster="https://tracker.example/poster.png"></video>',
+    '<img src="data:image/svg+xml;base64,PHN2Zy8+">',
+    '<div style="background:url(data:image/svg+xml;base64,PHN2Zy8+)"></div>',
   ]) {
     const parsed = parseMaterial(material({ content }));
     assert.equal(parsed.ok, false, content);

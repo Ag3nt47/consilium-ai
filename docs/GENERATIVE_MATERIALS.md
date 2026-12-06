@@ -24,7 +24,7 @@ Supported formats are `html`, `svg`, `markdown`, `json`, and `text`. A material 
 ## Rendering and export boundary
 
 - Nothing renders automatically. The human opens a valid material with **Preview**.
-- HTML and SVG are checked before rendering. Scripts, event handlers, forms, frames, nested documents, external links, and network-loaded assets are rejected.
+- HTML and SVG are checked before rendering. Scripts, event handlers, forms, frames, nested documents, external links, network-bearing attributes, embedded SVG data images, and network-loaded assets are rejected.
 - Preview runs in an opaque-origin iframe with an empty sandbox and a CSP that denies scripts, connections, frames, objects, forms, and external assets.
 - Export requires the system save dialog. Consilium writes only `.html`, `.svg`, `.md`, `.json`, or `.txt`, rejects symbolic-link targets, caps the saved document at 512 KiB, and replaces the chosen file atomically.
 - Invalid material remains inert and exposes only **Copy source**.

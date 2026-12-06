@@ -60,4 +60,29 @@ mod tests {
         .is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn exports_reject_a_real_symbolic_link_without_changing_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let directory =
+            std::env::temp_dir().join(format!("consilium-material-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let target = directory.join("target.txt");
+        let link = directory.join("export.txt");
+        std::fs::write(&target, "keep").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let error = save_file(&link, "replace").unwrap_err();
+        assert!(error.contains("symbolic link"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
