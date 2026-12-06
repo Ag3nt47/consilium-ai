@@ -1284,9 +1284,10 @@ pub async fn run_with_files_observed(
         }
         other => other,
     };
-    // Antigravity ends a turn with no reply at all when the one tool it reached for was refused,
-    // which leaves the council without its answer. Ask once more, saying so, for a text answer
-    // (anything that needs running goes in a command box), instead of failing the turn.
+    // Antigravity can end a turn with no reply when a tool was refused or when its stream reports
+    // SUCCESS after a model error. Ask once more for the result instead of exposing the stream or
+    // leaving the council without an answer. This match is deliberately not a loop: a second empty
+    // response is returned as the compact error produced by `antigravity_reply`.
     match first {
         Err(e) if kind == Kind::Antigravity && is_refused_tool(&e) && !cancel.is_cancelled() => {
             let retry = format!("{system}\n\n{}", refused_tool_note(&e));
@@ -1297,6 +1298,27 @@ pub async fn run_with_files_observed(
                 workspace,
                 &retry,
                 prompt,
+                files,
+                cancel,
+                RUN_TIMEOUT,
+                activity,
+                elevated_commands,
+                retry_model.as_deref(),
+            )
+            .await
+        }
+        Err(e)
+            if kind == Kind::Antigravity
+                && is_empty_antigravity_reply(&e)
+                && !cancel.is_cancelled() =>
+        {
+            run_at_with_usage(
+                &path,
+                kind,
+                access,
+                workspace,
+                system,
+                ANTIGRAVITY_RESUME_PROMPT,
                 files,
                 cancel,
                 RUN_TIMEOUT,
@@ -1331,6 +1353,14 @@ fn antigravity_fallback_model(output: &str) -> Option<String> {
 
 fn is_refused_tool(error: &str) -> bool {
     error.contains("its access doesn't allow")
+}
+
+const ANTIGRAVITY_EMPTY_REPLY_PREFIX: &str = "Antigravity ended its turn without a reply";
+const ANTIGRAVITY_RESUME_PROMPT: &str =
+    "Post your result now. Do not repeat completed work or run more tools.";
+
+fn is_empty_antigravity_reply(error: &str) -> bool {
+    error.starts_with(ANTIGRAVITY_EMPTY_REPLY_PREFIX)
 }
 
 fn refused_tool_note(error: &str) -> String {
@@ -3136,10 +3166,22 @@ fn antigravity_reply(stdout: &str) -> Result<String, String> {
     let mut streamed = String::new();
     let mut result = None;
     let mut model_error = false;
+    let mut last_step = None;
     for line in stdout.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         if v["event"] == "step_update" {
             model_error |= v["step_update"]["step_type"] == "error_message";
+            if let Some(activity) = antigravity_activity(&v) {
+                let label = if activity.label == "Working" {
+                    v["step_update"]["step_type"]
+                        .as_str()
+                        .unwrap_or("working")
+                        .replace('_', " ")
+                } else {
+                    activity.label
+                };
+                last_step = Some(safe_activity_detail(&label));
+            }
             if let Some(t) = v["step_update"]["text_delta"].as_str() {
                 streamed.push_str(t);
             }
@@ -3149,11 +3191,7 @@ fn antigravity_reply(stdout: &str) -> Result<String, String> {
     }
     let Some(r) = result else {
         if streamed.trim().is_empty() {
-            return Err(if model_error {
-                "Antigravity CLI reported a model error and ended before a final result".into()
-            } else {
-                "Antigravity CLI ended before reporting a final result".into()
-            });
+            return Err(antigravity_empty_reply(last_step.as_deref(), model_error));
         }
         return Ok(streamed);
     };
@@ -3172,13 +3210,15 @@ fn antigravity_reply(stdout: &str) -> Result<String, String> {
                 names.join(", ")
             ));
         }
-        return Err(if model_error {
-            "Antigravity CLI reported a model error, then ended with SUCCESS but no text response".into()
-        } else {
-            "Antigravity CLI reported SUCCESS but ended without a text response".into()
-        });
+        return Err(antigravity_empty_reply(last_step.as_deref(), model_error));
     }
     Ok(text)
+}
+
+fn antigravity_empty_reply(last_step: Option<&str>, model_error: bool) -> String {
+    let cause = if model_error { " after a model error" } else { "" };
+    let step = last_step.filter(|step| !step.is_empty()).unwrap_or("unknown");
+    format!("{ANTIGRAVITY_EMPTY_REPLY_PREFIX}{cause}; last step: {step}")
 }
 
 /// The last few lines of a tool's output, for error messages.
@@ -3628,6 +3668,17 @@ mod plan_tests {
     }
 
     #[test]
+    fn an_empty_antigravity_turn_gets_one_short_resume_prompt() {
+        let empty = "Antigravity ended its turn without a reply after a model error; last step: Using run_command";
+        assert!(is_empty_antigravity_reply(empty));
+        assert!(!is_empty_antigravity_reply("model overloaded (ERROR)"));
+        assert_eq!(
+            ANTIGRAVITY_RESUME_PROMPT,
+            "Post your result now. Do not repeat completed work or run more tools."
+        );
+    }
+
+    #[test]
     fn a_missing_antigravity_default_falls_back_to_a_live_flash_model() {
         let error = "NOT_FOUND (code 404): Requested entity was not found. (ERROR)";
         assert!(is_missing_antigravity_model(error));
@@ -3729,21 +3780,23 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
 {"event":"result","result":{"status":"SUCCESS","response":""}}"#;
         assert_eq!(
             antigravity_reply(empty_success).unwrap_err(),
-            "Antigravity CLI reported SUCCESS but ended without a text response"
+            "Antigravity ended its turn without a reply; last step: Writing report"
         );
 
         let model_error = r#"{"event":"step_update","step_update":{"step_type":"error_message"}}
-{"event":"step_update","step_update":{"step_type":"agent_response"}}
+{"event":"step_update","step_update":{"step_type":"tool","tool_name":"run_command","thinking":"private reasoning"}}
 {"event":"result","result":{"status":"SUCCESS","response":""}}"#;
+        let error = antigravity_reply(model_error).unwrap_err();
         assert_eq!(
-            antigravity_reply(model_error).unwrap_err(),
-            "Antigravity CLI reported a model error, then ended with SUCCESS but no text response"
+            error,
+            "Antigravity ended its turn without a reply after a model error; last step: Using run_command"
         );
+        assert!(!error.contains("private"));
 
         let missing_result = r#"{"event":"step_update","step_update":{"step_type":"error_message"}}"#;
         assert_eq!(
             antigravity_reply(missing_result).unwrap_err(),
-            "Antigravity CLI reported a model error and ended before a final result"
+            "Antigravity ended its turn without a reply after a model error; last step: error message"
         );
     }
 
@@ -4877,7 +4930,7 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":""}}'"#,
         );
         assert_eq!(
             go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap_err(),
-            "Antigravity CLI reported a model error, then ended with SUCCESS but no text response"
+            "Antigravity ended its turn without a reply after a model error; last step: Writing report"
         );
     }
 
