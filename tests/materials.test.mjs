@@ -82,8 +82,15 @@ test("active code, navigation, network loads and malformed SVG are rejected", ()
     '<svg xmlns="http://www.w3.org/2000/svg"><rect filter="url(&#x68;ttps://tracker.example/filter.svg#blur)"/></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(h\\ttps://example.test/paint.svg#x)"/></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="u\\72 l(https://example.test/paint.svg#x)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://example.test/image.png\n"/></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg" xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/2000/svg"><x:foreignObject><p>nested document</p></x:foreignObject></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><text>&#0;</text></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><text>bad\u0001character</text></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><use xlink:href="#asset"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:a="urn:same" xmlns:b="urn:same"><use a:href="#a" b:href="#b"/></svg>',
+    '<svg><rect/></svg>',
+    '<svg xmlns="https://example.test/not-svg"><rect/></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg"></svg><svg xmlns="http://www.w3.org/2000/svg"></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg"><g></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg"><rect width=20/></svg>',
@@ -95,6 +102,11 @@ test("active code, navigation, network loads and malformed SVG are rejected", ()
     content: '<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="paint"/></defs><rect fill="url(#paint)"/></svg>',
   }));
   assert.equal(localPaint.ok, true);
+  const localXlink = parseMaterial(material({
+    format: "svg",
+    content: '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><use id="asset" xlink:href="#asset"/></svg>',
+  }));
+  assert.equal(localXlink.ok, true);
 });
 
 test("invalid envelopes and oversized content fail without partial rendering", () => {

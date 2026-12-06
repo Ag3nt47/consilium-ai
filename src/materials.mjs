@@ -10,6 +10,9 @@ const MIME_TYPES = {
   json: "application/json;charset=utf-8",
   text: "text/plain;charset=utf-8",
 };
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_NAMESPACE = "http://www.w3.org/2000/xmlns/";
 
 const CSP = "default-src 'none'; img-src data: blob:; media-src data: blob:; style-src 'unsafe-inline'; font-src data:; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
 
@@ -57,38 +60,88 @@ function hasOnlySafeCssUrls(content, format) {
   return true;
 }
 
+function validXmlCodePoint(point) {
+  return point === 0x9 || point === 0xa || point === 0xd ||
+    (point >= 0x20 && point <= 0xd7ff) ||
+    (point >= 0xe000 && point <= 0xfffd) ||
+    (point >= 0x10000 && point <= 0x10ffff);
+}
+
 function validXmlEntities(value) {
+  for (const char of value) {
+    if (!validXmlCodePoint(char.codePointAt(0))) return false;
+  }
   for (let index = value.indexOf("&"); index >= 0; index = value.indexOf("&", index + 1)) {
-    const entity = value.slice(index).match(/^&(amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-f]+);/i);
+    const entity = value.slice(index).match(/^&(amp|lt|gt|quot|apos|#([0-9]+)|#x([0-9a-f]+));/i);
     if (!entity) return false;
+    if (entity[2] || entity[3]) {
+      const point = Number.parseInt(entity[2] || entity[3], entity[2] ? 10 : 16);
+      if (!validXmlCodePoint(point)) return false;
+    }
     index += entity[0].length - 1;
   }
   return true;
 }
 
+function decodeXmlEntities(value) {
+  const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+  return value.replace(/&(amp|lt|gt|quot|apos|#([0-9]+)|#x([0-9a-f]+));/gi, (_, entity, decimal, hex) => {
+    if (decimal || hex) return String.fromCodePoint(Number.parseInt(decimal || hex, decimal ? 10 : 16));
+    return named[entity.toLowerCase()];
+  });
+}
+
 function validXmlAttributes(source) {
-  const names = new Set();
+  const attributes = new Map();
   let index = 0;
   while (index < source.length) {
     const whitespace = source.slice(index).match(/^\s+/);
-    if (!whitespace) return false;
+    if (!whitespace) return null;
     index += whitespace[0].length;
-    if (index === source.length) return true;
-    const name = source.slice(index).match(/^[:a-z_][:a-z0-9_.-]*/i);
-    if (!name || names.has(name[0])) return false;
-    names.add(name[0]);
+    if (index === source.length) return attributes;
+    const name = source.slice(index).match(/^[a-z_][a-z0-9_.-]*(?::[a-z_][a-z0-9_.-]*)?/i);
+    if (!name || attributes.has(name[0])) return null;
     index += name[0].length;
     index += source.slice(index).match(/^\s*/)[0].length;
-    if (source[index] !== "=") return false;
+    if (source[index] !== "=") return null;
     index += 1;
     index += source.slice(index).match(/^\s*/)[0].length;
     const quote = source[index];
-    if (quote !== '"' && quote !== "'") return false;
+    if (quote !== '"' && quote !== "'") return null;
     const end = source.indexOf(quote, index + 1);
-    if (end < 0 || source.slice(index + 1, end).includes("<")) return false;
+    const value = source.slice(index + 1, end);
+    if (end < 0 || value.includes("<")) return null;
+    attributes.set(name[0], decodeXmlEntities(value));
     index = end + 1;
   }
-  return true;
+  return attributes;
+}
+
+function xmlNamespaces(parent, attributes) {
+  const namespaces = new Map(parent ?? [["xml", XML_NAMESPACE]]);
+  for (const [name, value] of attributes) {
+    if (name === "xmlns") {
+      if (value === XML_NAMESPACE || value === XMLNS_NAMESPACE) return null;
+      namespaces.set("", value);
+    } else if (name.startsWith("xmlns:")) {
+      const prefix = name.slice(6);
+      if (!prefix || prefix === "xmlns" || !value) return null;
+      if ((prefix === "xml") !== (value === XML_NAMESPACE)) return null;
+      if (value === XMLNS_NAMESPACE) return null;
+      namespaces.set(prefix, value);
+    }
+  }
+  const expanded = new Set();
+  for (const name of attributes.keys()) {
+    if (name === "xmlns" || name.startsWith("xmlns:")) continue;
+    const colon = name.indexOf(":");
+    const prefix = colon >= 0 ? name.slice(0, colon) : "";
+    if (colon >= 0 && !namespaces.has(prefix)) return null;
+    const key = colon >= 0 ? `${namespaces.get(prefix)}|${name.slice(colon + 1)}` : `|${name}`;
+    if (expanded.has(key)) return null;
+    expanded.add(key);
+  }
+  return namespaces;
 }
 
 /** Validate the XML shape without a browser DOM or an executable XML parser. */
@@ -122,16 +175,20 @@ function validStandaloneSvg(content) {
     const body = source.slice(start + 1, end);
     if (body.startsWith("/")) {
       const closing = body.match(/^\/([a-z_][a-z0-9_.-]*)\s*$/i);
-      if (!closing || stack.pop() !== closing[1]) return false;
+      if (!closing || stack.pop()?.name !== closing[1]) return false;
       if (stack.length === 0) rootClosed = true;
     } else {
       if (rootClosed) return false;
       const selfClosing = /\/\s*$/.test(body);
       const opening = (selfClosing ? body.replace(/\/\s*$/, "") : body)
         .match(/^([a-z_][a-z0-9_.-]*)([\s\S]*)$/i);
-      if (!opening || !validXmlAttributes(opening[2])) return false;
+      if (!opening) return false;
+      const attributes = validXmlAttributes(opening[2]);
+      if (!attributes) return false;
+      const namespaces = xmlNamespaces(stack.at(-1)?.namespaces, attributes);
+      if (!namespaces || namespaces.get("") !== SVG_NAMESPACE) return false;
       if (!rootSeen) {
-        if (opening[1] !== "svg") return false;
+        if (opening[1] !== "svg" || attributes.get("xmlns") !== SVG_NAMESPACE) return false;
         rootSeen = true;
       } else if (stack.length === 0) {
         return false;
@@ -139,7 +196,7 @@ function validStandaloneSvg(content) {
       if (selfClosing) {
         if (stack.length === 0) rootClosed = true;
       } else {
-        stack.push(opening[1]);
+        stack.push({ name: opening[1], namespaces });
       }
     }
     index = end + 1;
@@ -177,7 +234,7 @@ function unsafeMarkup(content, format) {
     }
     if (/<!|<\?/i.test(content)) return "standalone SVG cannot contain declarations or processing instructions";
   }
-  const uriAttribute = /\b(?:href|src|xlink:href)\s*=\s*(["'])(.*?)\1/gi;
+  const uriAttribute = /\b(?:href|src|xlink:href)\s*=\s*(["'])([\s\S]*?)\1/gi;
   for (const match of content.matchAll(uriAttribute)) {
     const value = decodeNumericEntities(match[2]).trim();
     if (value && !value.startsWith("#") && !/^data:image\/(?:png|jpeg|gif|webp|svg\+xml);base64,/i.test(value)) {
