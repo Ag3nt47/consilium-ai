@@ -1312,16 +1312,14 @@ pub async fn run_with_files_observed(
                 && is_empty_antigravity_reply(&e)
                 && !cancel.is_cancelled() =>
         {
-            run_at_with_usage(
+            resume_empty_antigravity(
                 &path,
-                kind,
                 access,
                 workspace,
                 system,
-                ANTIGRAVITY_RESUME_PROMPT,
+                prompt,
                 files,
                 cancel,
-                RUN_TIMEOUT,
                 activity,
                 elevated_commands,
                 retry_model.as_deref(),
@@ -1330,6 +1328,40 @@ pub async fn run_with_files_observed(
         }
         other => other,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resume_empty_antigravity(
+    path: &Path,
+    access: Access,
+    workspace: Option<&Path>,
+    system: &str,
+    prompt: &str,
+    files: &crate::attach::Files,
+    cancel: &CancellationToken,
+    activity: Option<ActivitySink>,
+    elevated_commands: Vec<String>,
+    model: Option<&str>,
+) -> Result<AgentReply, String> {
+    // Antigravity does not retain a session between print-mode runs. Preserve the complete
+    // transcript and put the bounded-resume instruction last so the retry has the context needed
+    // to report its result without repeating work.
+    let retry = format!("{prompt}\n\n{ANTIGRAVITY_RESUME_PROMPT}");
+    run_at_with_usage(
+        path,
+        Kind::Antigravity,
+        access,
+        workspace,
+        system,
+        &retry,
+        files,
+        cancel,
+        RUN_TIMEOUT,
+        activity,
+        elevated_commands,
+        model,
+    )
+    .await
 }
 
 fn is_missing_antigravity_model(error: &str) -> bool {
@@ -4952,6 +4984,37 @@ exit 7"#,
             go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap_err(),
             "exit 7: Antigravity exited without an error message"
         );
+    }
+
+    #[tokio::test]
+    async fn empty_antigravity_retry_keeps_the_transcript_and_appends_the_resume_note() {
+        let p = fake(
+            r#"capture="$(dirname "$0")/second-stdin"
+cat > "$capture"
+echo '{"event":"result","result":{"status":"SUCCESS","response":"reported","error":""}}'"#,
+        );
+        let transcript = "human request\nprior tool result\nGemini's unfinished work";
+        let reply = resume_empty_antigravity(
+            &p,
+            Access::Chat,
+            None,
+            "system policy",
+            transcript,
+            &crate::attach::Files::default(),
+            &CancellationToken::new(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.text, "reported");
+
+        let stdin = std::fs::read_to_string(p.parent().unwrap().join("second-stdin")).unwrap();
+        let event: serde_json::Value = serde_json::from_str(stdin.trim()).unwrap();
+        let content = event["message"]["content"].as_str().unwrap();
+        assert!(content.contains(transcript), "{content}");
+        assert!(content.ends_with(ANTIGRAVITY_RESUME_PROMPT), "{content}");
     }
 
     #[tokio::test]
