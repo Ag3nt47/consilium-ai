@@ -11,6 +11,20 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
+fn profile_lock_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x00000001;
+        const FILE_SHARE_WRITE: u32 = 0x00000002;
+        // Keep the lock path attached to this file object throughout ownership checks.
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    options
+}
+
 #[path = "signal_watchdog_inbox.rs"]
 pub(crate) mod inbox;
 
@@ -213,10 +227,7 @@ fn profile_lock(data: &Path, mode: Mode) -> Result<File, String> {
 fn try_profile_lock(data: &Path, mode: Mode) -> Result<Option<File>, String> {
     fs::create_dir_all(data)
         .map_err(|e| format!("Couldn't open the Signal watchdog data folder: {e}"))?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
+    let lock = profile_lock_options()
         .open(data.join(mode.lock_file()))
         .map_err(|e| format!("Couldn't open the Signal watchdog lock: {e}"))?;
     match lock.try_lock() {
@@ -552,16 +563,54 @@ pub(crate) fn post_commands(data: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub(crate) fn run(data: &Path, handle: impl FnMut(Action) -> String) -> Result<(), String> {
-    run_with_mode(data, Mode::Desktop, handle)
+pub(crate) fn run<R>(
+    data: &Path,
+    handle: impl FnMut(Action) -> String,
+    ready: impl FnOnce() -> Result<R, String>,
+) -> Result<(), String> {
+    run_with_mode_and_ready(data, Mode::Desktop, handle, ready)
 }
 
 pub(crate) fn run_with_mode(
     data: &Path,
     mode: Mode,
+    handle: impl FnMut(Action) -> String,
+) -> Result<(), String> {
+    run_with_mode_and_ready(data, mode, handle, || Ok(()))
+}
+
+struct Readiness<Publish, Registration> {
+    registration: Option<Registration>,
+    publish: Option<Publish>,
+}
+
+impl<Publish, Registration> Readiness<Publish, Registration>
+where
+    Publish: FnOnce() -> Result<Registration, String>,
+{
+    fn new(publish: Publish) -> Self {
+        Self {
+            registration: None,
+            publish: Some(publish),
+        }
+    }
+
+    fn subscriber_constructed(&mut self) -> Result<(), String> {
+        if let Some(publish) = self.publish.take() {
+            self.registration = Some(publish()?);
+        }
+        Ok(())
+    }
+}
+fn run_with_mode_and_ready<R>(
+    data: &Path,
+    mode: Mode,
     mut handle: impl FnMut(Action) -> String,
+    ready: impl FnOnce() -> Result<R, String>,
 ) -> Result<(), String> {
     let _lock = profile_lock(data, mode)?;
+    // Declared after the profile lock so registration cleanup runs while it is held.
+    let mut readiness = Readiness::new(ready);
     let enrollment = load::<Enrollment>(&data.join(mode.enrollment_file()))?
         .ok_or("Set up the Consilium Watchdog Signal group first.")?;
     let group = enrollment
@@ -604,6 +653,7 @@ pub(crate) fn run_with_mode(
             move |value| received(value, &decode_cfg, &decode_group, mode),
             |_| {},
         )?;
+        readiness.subscriber_constructed()?;
         loop {
             if sub.take_daemon_unresponsive() {
                 crate::signal_setup::revive(&config_path);
@@ -677,7 +727,136 @@ fn group_still_private(cfg: &BridgeConfig, id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_lock_path_cannot_be_replaced_until_handle_is_released() {
+        struct Directory(std::path::PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0.join("signal-watchdog.lock"));
+                let _ = std::fs::remove_file(self.0.join("renamed.lock"));
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "consilium-profile-lock-path-{}",
+            uuid::Uuid::new_v4()
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let path = directory.0.join("signal-watchdog.lock");
+        let renamed = directory.0.join("renamed.lock");
+        let held = super::profile_lock_options().open(&path).unwrap();
+        held.try_lock().unwrap();
+
+        assert!(std::fs::rename(&path, &renamed).is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        assert!(path.is_file());
+
+        drop(held);
+        std::fs::rename(&path, &renamed).unwrap();
+        std::fs::remove_file(&renamed).unwrap();
+    }
     use super::*;
+
+    #[test]
+    fn readiness_publishes_once_and_drops_before_profile_lock() {
+        struct Directory(std::path::PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join(Mode::Desktop.lock_file()));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+
+        struct Probe<'a> {
+            data: &'a Path,
+            dropped: &'a std::cell::Cell<bool>,
+        }
+        impl Drop for Probe<'_> {
+            fn drop(&mut self) {
+                assert!(matches!(
+                    try_profile_lock(self.data, Mode::Desktop),
+                    Ok(None)
+                ));
+                self.dropped.set(true);
+            }
+        }
+
+        let directory = Directory(
+            std::env::temp_dir().join(format!("consilium-ready-lifetime-{}", uuid::Uuid::new_v4())),
+        );
+        fs::create_dir(&directory.0).unwrap();
+        let published = std::cell::Cell::new(0usize);
+        let dropped = std::cell::Cell::new(false);
+
+        {
+            let _lock = profile_lock(&directory.0, Mode::Desktop).unwrap();
+            let mut readiness = Readiness::new(|| {
+                assert!(matches!(
+                    try_profile_lock(&directory.0, Mode::Desktop),
+                    Ok(None)
+                ));
+                published.set(published.get() + 1);
+                Ok(Probe {
+                    data: &directory.0,
+                    dropped: &dropped,
+                })
+            });
+
+            assert_eq!(published.get(), 0);
+            readiness.subscriber_constructed().unwrap();
+            readiness.subscriber_constructed().unwrap();
+            assert_eq!(published.get(), 1);
+            assert!(!dropped.get());
+        }
+
+        assert!(dropped.get());
+        assert!(try_profile_lock(&directory.0, Mode::Desktop)
+            .unwrap()
+            .is_some());
+    }
+    #[test]
+    fn readiness_waits_for_exclusive_lock_and_valid_local_state() {
+        for scenario in 0..4 {
+            let data = std::env::temp_dir()
+                .join(format!("consilium-ready-state-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&data).unwrap();
+            if scenario != 0 {
+                save(
+                    &data.join(ENROLLMENT_FILE),
+                    &Enrollment {
+                        identity: "test-identity".into(),
+                        group: (scenario != 1).then(|| "test-group".into()),
+                        announced: true,
+                    },
+                )
+                .unwrap();
+            }
+            if scenario == 2 {
+                fs::write(data.join(Mode::Desktop.replay_file()), b"{").unwrap();
+            }
+            let held = (scenario == 3).then(|| profile_lock(&data, Mode::Desktop).unwrap());
+            let called = std::cell::Cell::new(false);
+            let result = run_with_mode_and_ready(
+                &data,
+                Mode::Desktop,
+                |_| unreachable!("No command should run during initialization"),
+                || {
+                    called.set(true);
+                    Err::<(), String>("Readiness ran too early".into())
+                },
+            );
+            let error = result.unwrap_err();
+            assert!(!called.get(), "{error}");
+            let expected = ["Set up", "Complete", "invalid", "already running"][scenario];
+            assert!(error.contains(expected), "{error}");
+            drop(held);
+            assert!(try_profile_lock(&data, Mode::Desktop).unwrap().is_some());
+            fs::remove_dir_all(data).unwrap();
+        }
+    }
 
     const PHONE: &str = "+15551234567";
     const ACI: &str = "00000000-0000-4000-8000-000000000001";
