@@ -117,7 +117,7 @@ pub struct Event {
     /// AIs this message proposes adding to the council, from `ADD_AI:` lines (agent ids).
     #[serde(default)]
     pub add_ai: Vec<String>,
-    /// Message ids handed to this event's sender. Present only when `kind` is `seen`.
+    /// Message ids handed to the sender: read receipts, or the human context of a scoped error.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen: Vec<String>,
     /// Token counts reported by the provider for the turn that produced this event.
@@ -578,6 +578,11 @@ impl Store {
         source_event: Option<String>,
     ) -> Result<Event, String> {
         self.append_full(id, sender, kind, to, text, None, attachments, vec![], via, true, source_event)
+    }
+
+    /// A provider error scoped to the human message in the request's transcript.
+    pub fn append_request_error(&self, id: &str, sender: &str, text: &str, context: Vec<String>) -> Result<Event, String> {
+        self.append_full(id, sender, "error", vec![], text, None, vec![], context, None, false, None)
     }
 
     /// Records the messages that were handed to an AI in one compact, hidden receipt event.

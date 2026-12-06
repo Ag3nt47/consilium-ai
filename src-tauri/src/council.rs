@@ -99,6 +99,8 @@ struct State {
     own_cancel: HashMap<String, CancellationToken>,
     /// AIs stopped in their council box during this turn: they don't answer again in it.
     stopped: HashSet<String>,
+    /// Provider policy blocks for this human message; AI mentions cannot retry them.
+    policy_blocked: HashSet<String>,
 }
 
 /// Each conversation's AIs whose failure has alerted the council, with the error: the same AI
@@ -130,6 +132,7 @@ fn alarm(s: &Arc<Shared>, failed: &'static Agent, why: &str) {
         .filter(|m| **m != failed.id)
         .filter_map(|m| agents::by_id(m))
         .filter(|a| s.bench.until(a.id, now).is_none() && s.host.installed(a))
+        .filter(|a| !st.policy_blocked.contains(a.id))
         .filter(|a| !crate::switched::is_off(s.store.dir(), &s.turn.conversation, a.id))
         .collect();
     if helpers.is_empty() {
@@ -231,6 +234,25 @@ pub async fn run(turn: Turn, store: Arc<Store>, bench: Arc<Bench>, host: Arc<dyn
     Council::new(turn, store, bench, host, cancel).run().await
 }
 
+/// Command results do not replace the human request that produced them.
+fn policy_context(events: &[Event]) -> Vec<String> {
+    let start = crate::autocontinue::since_human_start(events);
+    events[..start].last().map(|event| vec![event.id.clone()]).unwrap_or_default()
+}
+
+/// Restore only local, structured policy diagnostics for the current human request.
+pub(crate) fn policy_blocks(events: &[Event]) -> HashSet<String> {
+    let context = policy_context(events);
+    events.iter().filter(|event| {
+        event.kind == "error" && event.via.is_none() && event.source_event.is_none()
+            && event.seen == context
+            && agents::by_id(&event.sender).is_some_and(|agent| {
+                event.text.strip_prefix(&format!("{}: ", agent.name))
+                    .is_some_and(agents::is_codex_policy_block)
+            })
+    }).map(|event| event.sender.clone()).collect()
+}
+
 /// A turn in progress. The human can keep talking while it runs (see `join`).
 pub struct Council {
     shared: Arc<Shared>,
@@ -272,6 +294,7 @@ impl Council {
             None => progress(&events),
         };
         let mut state = State::default();
+        state.policy_blocked = policy_blocks(&events);
         for e in events.iter().filter(|e| e.kind == "message" || starts_turn(e)) {
             let who = match &e.via {
                 Some(via) => format!("{}@{via}", e.sender),
@@ -305,6 +328,7 @@ impl Council {
         // switched off resumes after a restart.
         who.retain(|(a, _)| {
             !done.passed.contains(a)
+                && !state.policy_blocked.contains(a)
                 && agents::by_id(a).is_some()
                 && !crate::switched::is_off(store.dir(), &turn.conversation, a)
                 && !store.is_waiting(&turn.conversation, a)
@@ -341,6 +365,7 @@ impl Council {
             s.host.extra_answers(&st.extra, st.pulled_in);
             st.paused = false;
             st.generation += 1;
+            st.policy_blocked = policy_blocks(&s.store.load(&s.turn.conversation).unwrap_or_default());
             st.latest.insert(message.sender.clone(), message.seq);
             // A human message always supersedes every external wait in this conversation. Keep
             // this under the generation lock so an old in-flight WAIT cannot race it back in.
@@ -410,6 +435,7 @@ impl Council {
                     break;
                 }
                 if agents::by_id(m).is_none()
+                    || st.policy_blocked.contains(m)
                     || s.bench.until(m, now).is_some()
                     || crate::switched::is_off(s.store.dir(), &s.turn.conversation, m)
                 {
@@ -541,18 +567,27 @@ fn worker(s: Arc<Shared>, id: String, last_seen: Option<u64>) -> Pin<Box<dyn Fut
     Box::pin(work(s, id, last_seen))
 }
 
-/// Answers until there is nothing new to react to; returns whether it couldn't answer (an error or
-/// out of usage), and the newest message it has read.
-async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (bool, Option<u64>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnswerOutcome {
+    Finished,
+    Failed,
+    PolicyBlocked,
+}
+
+/// Answers until there is nothing new to react to; returns its outcome and newest read message.
+async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (AnswerOutcome, Option<u64>) {
     let agent = s.host.resolve_agent(&id).expect("known agent");
     if crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id) {
-        return (false, last_seen);
+        return (AnswerOutcome::Finished, last_seen);
     }
     let rounds = s.turn.rounds;
-    let mut failed = false;
+    let mut outcome = AnswerOutcome::Finished;
     loop {
         {
             let st = s.state.lock().unwrap();
+            if st.policy_blocked.contains(&id) {
+                return (AnswerOutcome::PolicyBlocked, last_seen);
+            }
             if s.cancel.is_cancelled() || st.paused || st.stopped.contains(&id) {
                 break;
             }
@@ -568,7 +603,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (bool
                     about(until - now)
                 ),
             );
-            failed = true;
+            outcome = AnswerOutcome::Failed;
             break;
         }
         // Wait for something new from someone else, unless this is the first answer.
@@ -644,6 +679,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (bool
                 s.host.event(&receipt);
             }
         }
+        let request_context = policy_context(&events);
         let result = s.host.ask(agent, n, rounds, events, mine).await;
         if result.is_ok() {
             if let Some(link) = crate::link_handle() {
@@ -770,6 +806,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (bool
                             && s.bench.until(m, now).is_none()
                             && !crate::switched::is_off(s.store.dir(), &s.turn.conversation, m)
                     }) {
+                        if st.policy_blocked.contains(m) {
+                            continue;
+                        }
                         if st.pulled_in >= limit {
                             break;
                         }
@@ -804,6 +843,30 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (bool
                 note_as(&s, &id, &format!("Stopped {}.", agent.name));
                 break;
             }
+            Err(why) if agents::is_codex_policy_block(&why) => {
+                let diagnostic = {
+                    let mut st = s.state.lock().unwrap();
+                    if st.generation == asked_in || s.store.load(&s.turn.conversation)
+                        .is_ok_and(|events| policy_context(&events) == request_context)
+                    {
+                        st.policy_blocked.insert(id.clone());
+                    }
+                    finish_thinking(&s, &mut st, &id);
+                    // Persist under join's lock: command output cannot clear an unrecorded block.
+                    if crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id) {
+                        None
+                    } else {
+                        s.store.append_request_error(
+                            &s.turn.conversation, &id, &format!("{}: {why}", agent.name), request_context,
+                        ).ok()
+                    }
+                };
+                if let Some(event) = diagnostic {
+                    s.host.event(&event);
+                }
+                outcome = AnswerOutcome::PolicyBlocked;
+                break;
+            }
             Err(why) => {
                 finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
                 let now = now_ms();
@@ -826,19 +889,19 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (bool
                         alarm(&s, agent, &why);
                     }
                 }
-                failed = true;
+                outcome = AnswerOutcome::Failed;
                 break;
             }
         }
     }
-    (failed, last_seen)
+    (outcome, last_seen)
 }
 
 async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
     let agent = s.host.resolve_agent(&id).expect("known agent");
     let mut generation = s.state.lock().unwrap().generation;
     loop {
-        let (failed, seen) = answer(s.clone(), id.clone(), last_seen).await;
+        let (outcome, seen) = answer(s.clone(), id.clone(), last_seen).await;
         last_seen = seen;
         #[cfg(test)]
         {
@@ -854,7 +917,10 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
         let stand_in = {
             let mut st = s.state.lock().unwrap();
             // The human said something new while this AI was finishing: stay and read it.
-            if !failed && !s.cancel.is_cancelled() && st.generation != generation {
+            if (outcome == AnswerOutcome::Finished
+                || (outcome == AnswerOutcome::PolicyBlocked && !st.policy_blocked.contains(&id)))
+                && !s.cancel.is_cancelled() && st.generation != generation
+            {
                 generation = st.generation;
                 continue;
             }
@@ -862,7 +928,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             // worker leaves `live`. Check under the same lock used to grant or start workers.
             let budget = s.turn.rounds + st.extra.get(&id).copied().unwrap_or(0);
             let unread = last_seen.is_some_and(|seen| st.latest.iter().any(|(who, seq)| who != &id && *seq > seen));
-            if !failed
+            if outcome == AnswerOutcome::Finished
                 && !s.cancel.is_cancelled()
                 && !st.paused
                 && !st.stopped.contains(&id)
@@ -874,11 +940,12 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             }
             st.live.remove(&id);
             st.waiting.remove(&id);
-            if failed && st.live.is_empty() && !st.paused && !s.cancel.is_cancelled() {
+            if outcome == AnswerOutcome::Failed && st.live.is_empty() && !st.paused && !s.cancel.is_cancelled() {
                 let now = now_ms();
                 // An AI switched off in this chat never stands in for one that couldn't answer.
+                let policy_blocked = st.policy_blocked.clone();
                 let available = |a: &'static agents::Agent| {
-                    s.bench.until(a.id, now).is_none()
+                    !policy_blocked.contains(a.id) && s.bench.until(a.id, now).is_none()
                         && s.host.installed(a)
                         && !crate::switched::is_off(s.store.dir(), &s.turn.conversation, a.id)
                 };
@@ -1302,6 +1369,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_codex_policy_block_records_one_diagnostic_without_retry_or_replacement() {
+        let (store, c) = setup();
+        let why = "Codex policy block: content_policy_violation: Request rejected; quota is unaffected.";
+        let host = Arc::new(fake(move |id, _, _| match id {
+            "gpt" => Err(why.into()),
+            _ => panic!("policy rejection must not select another provider: {id}"),
+        }));
+        let bench = Arc::new(Bench::new());
+        let events = go(&store, &c, host.clone(), &["gpt"], 3, bench.clone()).await;
+        assert_eq!(*host.asked.lock().unwrap(), vec![("gpt".into(), 1)]);
+        let errors: Vec<_> = events.iter().filter(|event| event.kind == "error").collect();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].text.contains(why));
+        assert!(!events.iter().any(|event| event.sender == CONSILIUM &&
+            (event.text.contains("couldn't answer") || event.text.contains("taking") ||
+             event.text.contains("ran out of usage") || event.text.contains("No other AI"))));
+        assert!(bench.until("gpt", now_ms()).is_none());
+    }
+
+    #[tokio::test]
+    async fn ai_mentions_cannot_restart_a_policy_blocked_provider_in_the_same_generation() {
+        let (store, c) = setup();
+        let peer = AnswerGate::new("claude", 1);
+        let mut host = fake(|id, _, _| match id {
+            "gpt" => Err("Codex policy block: content_policy_violation: Request rejected".into()),
+            "claude" => Ok("@gpt review the status".into()),
+            _ => panic!("unexpected provider: {id}"),
+        });
+        host.answer_gates.push(peer.clone());
+        let host = Arc::new(host);
+        let turn = Turn {
+            conversation: c.clone(), targets: ids(&["gpt", "claude"]),
+            rounds: 1, members: ids(&["gpt", "claude", "gemini"]),
+        };
+        let council = Arc::new(Council::new(turn, store.clone(), Arc::new(Bench::new()),
+            host.clone(), CancellationToken::new()));
+        let exit = hold_worker_exit(&council, "gpt");
+        let runner = council.clone();
+        let done = tokio::spawn(async move { runner.run().await });
+        peer.wait_started().await;
+        tokio::time::timeout(Duration::from_secs(5), exit.reached.notified()).await.unwrap();
+        exit.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !council.shared.state.lock().unwrap().live.contains("gpt") { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        let mention = store.append_imported(&c, "claude", "message", vec![], "peer follow-up",
+            Some("MacBook".into()), None).unwrap();
+        assert!(council.mentioned(&mention, &ids(&["gpt"]), &spawn_here));
+        {
+            let st = council.shared.state.lock().unwrap();
+            assert!(!st.live.contains("gpt"));
+            assert!(!st.extra.contains_key("gpt"));
+        }
+        peer.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), done).await.unwrap().unwrap();
+        assert_eq!(host.asked.lock().unwrap().iter().filter(|(id, _)| id == "gpt").count(), 1);
+        let events = store.load(&c).unwrap();
+        assert_eq!(events.iter().filter(|event| event.kind == "error").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn codex_policy_blocks_follow_human_context_during_requests_and_worker_exit() {
+        for at_exit in [false, true] {
+            for command_report in [false, true] {
+                let (store, c) = setup();
+                let gate = AnswerGate::new("gpt", 1);
+                let mut host = fake(|_, _, events| {
+                    if events.iter().any(|e| e.sender == "human" && e.text == "follow-up") {
+                        Ok("fresh answer".into())
+                    } else {
+                        Err("Codex policy block: content_policy_violation: Request rejected".into())
+                    }
+                });
+                host.answer_gates.push(gate.clone());
+                let host = Arc::new(host);
+                let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt"]) };
+                let council = Arc::new(Council::new(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new()));
+                let exit = at_exit.then(|| hold_worker_exit(&council, "gpt"));
+                let runner = council.clone();
+                let done = tokio::spawn(async move { runner.run().await });
+                gate.wait_started().await;
+                if let Some(exit) = &exit {
+                    gate.release.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), exit.reached.notified()).await.unwrap();
+                }
+                let text = if command_report { "Ran command from Claude's message (exit 0)" } else { "follow-up" };
+                let human = store.append(&c, "human", "message", ids(&["gpt"]), text).unwrap();
+                assert!(council.join(&human, &ids(&["gpt"]), &spawn_here));
+                if let Some(exit) = &exit { exit.release.notify_one(); } else { gate.release.notify_one(); }
+                if !command_report {
+                    gate.wait_started().await;
+                    gate.release.notify_one();
+                }
+                tokio::time::timeout(Duration::from_secs(5), done).await.unwrap().unwrap();
+                assert_eq!(host.asked.lock().unwrap().len(), if command_report { 1 } else { 2 });
+                let events = store.load(&c).unwrap();
+                assert_eq!(events.iter().filter(|e| e.kind == "error").count(), 1);
+                assert_eq!(policy_blocks(&events).contains("gpt"), command_report);
+                assert_eq!(said(&events).iter().any(|(_, text)| text == "fresh answer"), !command_report);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_policy_blocks_survive_restart_and_command_results_until_a_human_writes() {
+        let (store, c) = setup();
+        let host = Arc::new(fake(|_, _, _| Err("Codex policy block: content_policy_violation: Request rejected".into())));
+        go(&store, &c, host, &["gpt"], 1, Arc::new(Bench::new())).await;
+        for prefix in [crate::autocontinue::RAN, crate::autocontinue::DENIED] {
+            store.append(&c, "human", "message", vec![], &format!("{prefix}Claude's message")).unwrap();
+            let host = Arc::new(fake(|_, _, _| panic!("a reconstructed council must preserve the block")));
+            let events = go(&store, &c, host.clone(), &["gpt"], 1, Arc::new(Bench::new())).await;
+            assert!(host.asked.lock().unwrap().is_empty());
+            assert_eq!(events.iter().filter(|e| e.kind == "error").count(), 1);
+        }
+        store.append(&c, "human", "message", vec![], "follow-up").unwrap();
+        let host = Arc::new(fake(|_, _, _| Ok("fresh answer".into())));
+        let events = go(&store, &c, host.clone(), &["gpt"], 1, Arc::new(Bench::new())).await;
+        assert_eq!(host.asked.lock().unwrap().len(), 1);
+        assert!(policy_blocks(&events).is_empty());
+    }
+
+    #[test]
+    fn codex_policy_restoration_rejects_foreign_unscoped_and_stale_diagnostics() {
+        let (store, c) = setup();
+        let human = store.load(&c).unwrap().remove(0);
+        let text = "ChatGPT: Codex policy block: content_policy_violation: Request rejected";
+        let scoped = store.append_request_error(&c, "gpt", text, vec![human.id.clone()]).unwrap();
+        assert!(policy_blocks(&store.load(&c).unwrap()).contains("gpt"));
+        for mode in ["via", "source", "message", "unscoped"] {
+            let mut other = scoped.clone();
+            match mode {
+                "via" => other.via = Some("MacBook".into()),
+                "source" => other.source_event = Some("remote-event".into()),
+                "message" => other.kind = "message".into(),
+                _ => other.seen.clear(),
+            }
+            assert!(policy_blocks(&[human.clone(), other]).is_empty(), "{mode}");
+        }
+        store.append(&c, "human", "message", vec![], "new human request").unwrap();
+        store.append_request_error(&c, "gpt", text, vec![human.id]).unwrap();
+        assert!(policy_blocks(&store.load(&c).unwrap()).is_empty());
+    }
+
+    #[tokio::test]
     async fn running_out_of_usage_raises_no_alarm() {
         let (store, c) = setup();
         let f = Arc::new(fake(|id, _, _| match id {
@@ -1626,11 +1841,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_peer_mention_at_worker_exit_does_not_resume_a_stop_pause_or_failure() {
-        for outcome in ["stop", "pause", "failure"] {
+        for outcome in ["stop", "pause", "failure", "policy"] {
             let (store, c) = setup();
             let host = Arc::new(fake(move |_, _, _| match outcome {
                 "pause" => Ok("REQUEST: choose a database".into()),
                 "failure" => Err("provider unavailable".into()),
+                "policy" => Err("Codex policy block: content_policy_violation: Request rejected".into()),
                 _ => Ok("completed answer".into()),
             }));
             let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt"]) };
