@@ -291,6 +291,9 @@ export function parseMaterial(source) {
     } catch {
       return { ok: false, error: "JSON material content must be valid JSON." };
     }
+    if (utf8Bytes(content) > MAX_MATERIAL_BYTES) {
+      return { ok: false, error: "Normalized JSON material content exceeds the 256 KiB limit." };
+    }
   }
   if (format === "html" || format === "svg") {
     const unsafe = unsafeMarkup(content, format);

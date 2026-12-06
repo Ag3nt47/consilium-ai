@@ -128,6 +128,15 @@ test("invalid envelopes and oversized content fail without partial rendering", (
   }
   const oversized = material({ format: "text", content: "x".repeat(MAX_MATERIAL_BYTES + 1) });
   assert.equal(parseMaterial(oversized).ok, false);
+
+  // Compact, deeply nested JSON can be tiny on input but grow quadratically
+  // when canonical indentation is added. Bound the bytes that preview/export
+  // actually consume, not only the wire representation.
+  let nested = 0;
+  for (let depth = 0; depth < 400; depth += 1) nested = [nested];
+  const expandedJson = parseMaterial(material({ format: "json", content: JSON.stringify(nested) }));
+  assert.equal(expandedJson.ok, false);
+  assert.match(expandedJson.error, /Normalized JSON material content exceeds/);
 });
 
 test("chat integration keeps preview explicit, sandboxed, persistent and exportable", async () => {

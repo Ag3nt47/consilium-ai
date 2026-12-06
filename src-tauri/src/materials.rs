@@ -1,10 +1,46 @@
 //! Bounded native export for validated generative materials.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 
 const MAX_EXPORTED_BYTES: usize = 512 * 1024;
 
-fn save_file(path: &Path, content: &str) -> Result<(), String> {
+fn write_export_atomic_with(
+    path: &Path,
+    content: &[u8],
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("material");
+    let temporary = path.with_file_name(format!(
+        ".{name}.{}-{}.tmp",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        replace(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn save_file_with_replace(
+    path: &Path,
+    content: &str,
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("Choose an absolute export path.".into());
     }
@@ -25,8 +61,14 @@ fn save_file(path: &Path, content: &str) -> Result<(), String> {
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err("Choose a regular file, not a symbolic link.".into());
     }
-    crate::store::write_atomic(path, content.as_bytes())
+    // Material exports have no in-place fallback: if the same-directory rename
+    // cannot commit atomically, fail and leave the existing destination intact.
+    write_export_atomic_with(path, content.as_bytes(), replace)
         .map_err(|error| format!("Couldn't save the material: {error}"))
+}
+
+fn save_file(path: &Path, content: &str) -> Result<(), String> {
+    save_file_with_replace(path, content, fs::rename)
 }
 
 /// Saves a validated native material after the human chooses the destination in the system dialog.
@@ -58,6 +100,27 @@ mod tests {
             &"x".repeat(MAX_EXPORTED_BYTES + 1)
         )
         .is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_atomic_replace_preserves_the_existing_export() {
+        let directory =
+            std::env::temp_dir().join(format!("consilium-material-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let document = directory.join("overview.html");
+        std::fs::write(&document, "existing").unwrap();
+
+        let error = save_file_with_replace(&document, "replacement", |temporary, destination| {
+            assert_eq!(destination, document);
+            assert_eq!(std::fs::read_to_string(temporary).unwrap(), "replacement");
+            Err(std::io::Error::other("injected replacement failure"))
+        })
+        .unwrap_err();
+
+        assert!(error.contains("injected replacement failure"));
+        assert_eq!(std::fs::read_to_string(&document).unwrap(), "existing");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
