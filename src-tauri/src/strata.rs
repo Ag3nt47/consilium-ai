@@ -57,6 +57,9 @@ pub async fn list_models(base_url: Option<&str>) -> Result<Vec<StrataModel>, Str
     let client = reqwest::Client::builder()
         .user_agent("Consilium")
         .timeout(PROBE_TIMEOUT)
+        // The person approved this exact endpoint. Do not let an untrusted server redirect the
+        // discovery request to a different host or a more privileged local service.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
     let mut response = client
@@ -87,6 +90,9 @@ pub async fn list_models(base_url: Option<&str>) -> Result<Vec<StrataModel>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
 
     #[test]
     fn normalizes_only_safe_local_or_https_endpoints() {
@@ -119,5 +125,35 @@ mod tests {
     fn malformed_model_lists_are_rejected() {
         assert!(parse_models("not-json").is_err());
         assert!(parse_models(r#"{"data":"wrong"}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn model_probe_does_not_follow_redirects() {
+        let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect.local_addr().unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = redirect.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+
+        let base_url = format!("http://{redirect_addr}/v1");
+        let error = list_models(Some(&base_url)).await.unwrap_err();
+        server.join().unwrap();
+
+        target.set_nonblocking(true).unwrap();
+        assert!(
+            target.accept().is_err(),
+            "the redirect target must not receive a request"
+        );
+        assert!(error.contains("HTTP 302"));
     }
 }
