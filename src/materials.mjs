@@ -50,6 +50,9 @@ function unsafeMarkup(content, format) {
     return "materials cannot load remote styles or files";
   }
   if (format === "svg") {
+    if (/<\s*\/?\s*[a-z_][\w.-]*:/i.test(content)) {
+      return "standalone SVG cannot contain namespace-prefixed elements";
+    }
     if (/<\s*\/?\s*(?:style|animate|animateMotion|animateTransform|set|handler)\b/i.test(content)) {
       return "standalone SVG cannot contain styles, animation, or handlers";
     }
