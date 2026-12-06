@@ -2043,6 +2043,12 @@ pub fn run() {
                 Err(e) => eprintln!("link: {e}"),
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
+            // Frees disk held by installed or superseded builds and interrupted downloads,
+            // before any new download can start.
+            let swept = update::sweep_stale(&data);
+            if !swept.is_empty() {
+                eprintln!("update: removed {} stale update file(s)", swept.len());
+            }
             // Keeps this computer on the newest build any linked computer runs.
             follow::start(app.state::<AppState>().engine.clone(), data.clone());
             // Installs newer builds by itself and restarts, unless turned off in Settings.
