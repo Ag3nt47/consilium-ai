@@ -3135,9 +3135,11 @@ fn antigravity_allow_rules(access: Access) -> Option<Vec<&'static str>> {
 fn antigravity_reply(stdout: &str) -> Result<String, String> {
     let mut streamed = String::new();
     let mut result = None;
+    let mut model_error = false;
     for line in stdout.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         if v["event"] == "step_update" {
+            model_error |= v["step_update"]["step_type"] == "error_message";
             if let Some(t) = v["step_update"]["text_delta"].as_str() {
                 streamed.push_str(t);
             }
@@ -3145,7 +3147,16 @@ fn antigravity_reply(stdout: &str) -> Result<String, String> {
             result = Some(v["result"].clone());
         }
     }
-    let Some(r) = result else { return Ok(streamed) };
+    let Some(r) = result else {
+        if streamed.trim().is_empty() {
+            return Err(if model_error {
+                "Antigravity CLI reported a model error and ended before a final result".into()
+            } else {
+                "Antigravity CLI ended before reporting a final result".into()
+            });
+        }
+        return Ok(streamed);
+    };
     if r["status"] != "SUCCESS" {
         let why = r["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("no response");
         return Err(tail(&format!("{} ({})", why, r["status"].as_str().unwrap_or("ERROR"))));
@@ -3161,6 +3172,11 @@ fn antigravity_reply(stdout: &str) -> Result<String, String> {
                 names.join(", ")
             ));
         }
+        return Err(if model_error {
+            "Antigravity CLI reported a model error, then ended with SUCCESS but no text response".into()
+        } else {
+            "Antigravity CLI reported SUCCESS but ended without a text response".into()
+        });
     }
     Ok(text)
 }
@@ -3708,6 +3724,27 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
         let failed_after_text = r#"{"event":"step_update","step_update":{"text_delta":"Partial"}}
 {"event":"result","result":{"status":"ERROR","response":"","error":"model overloaded"}}"#;
         assert_eq!(antigravity_reply(failed_after_text).unwrap_err(), "model overloaded (ERROR)", "streamed text never hides a real error");
+
+        let empty_success = r#"{"event":"step_update","step_update":{"step_type":"agent_response"}}
+{"event":"result","result":{"status":"SUCCESS","response":""}}"#;
+        assert_eq!(
+            antigravity_reply(empty_success).unwrap_err(),
+            "Antigravity CLI reported SUCCESS but ended without a text response"
+        );
+
+        let model_error = r#"{"event":"step_update","step_update":{"step_type":"error_message"}}
+{"event":"step_update","step_update":{"step_type":"agent_response"}}
+{"event":"result","result":{"status":"SUCCESS","response":""}}"#;
+        assert_eq!(
+            antigravity_reply(model_error).unwrap_err(),
+            "Antigravity CLI reported a model error, then ended with SUCCESS but no text response"
+        );
+
+        let missing_result = r#"{"event":"step_update","step_update":{"step_type":"error_message"}}"#;
+        assert_eq!(
+            antigravity_reply(missing_result).unwrap_err(),
+            "Antigravity CLI reported a model error and ended before a final result"
+        );
     }
 
     #[test]
@@ -4831,6 +4868,16 @@ exit 1"#,
         assert_eq!(
             go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap_err(),
             "authentication failed or timed out (ERROR)"
+        );
+        let p = fake(
+            r#"cat >/dev/null
+echo '{"event":"step_update","step_update":{"step_type":"error_message"}}'
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","thinking":"private model reasoning must not reach the error"}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":""}}'"#,
+        );
+        assert_eq!(
+            go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap_err(),
+            "Antigravity CLI reported a model error, then ended with SUCCESS but no text response"
         );
     }
 
