@@ -62,6 +62,7 @@ mod signal_watchdog;
 #[cfg(windows)]
 mod signal_watchdog_host;
 mod signal_setup;
+mod miner_scan;
 mod startup_check;
 mod safety;
 mod searchpath;
