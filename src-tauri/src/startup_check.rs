@@ -342,7 +342,8 @@ async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>, w
     .await
     .unwrap_or_default();
     lines.extend(blocking);
-    lines.extend(miners.await.unwrap_or_default());
+    // A clean report and a scan that never finished mustn't look alike.
+    lines.extend(miners.await.unwrap_or_else(|_| vec![line(Mark::Info, "Crypto-miner scan didn't finish.")]));
     if let Some(s) = crate::update::staged(data) {
         lines.push(line(Mark::Info, format!("Update Now · {} is ready to install (you have {}).", s.version, s.current)));
     }

@@ -42,6 +42,8 @@ const POOL_PORTS: &[u16] = &[3333, 3334, 3357, 4444, 5555, 7777, 9999, 14433, 14
 const TEXT_TOOLS: &[&str] = &[
     "grep", "egrep", "fgrep", "rg", "ag", "ack", "findstr", "sh", "bash", "zsh", "fish", "dash", "cmd",
     "powershell", "pwsh", "less", "more", "cat", "vim", "nvim", "nano", "code", "sed", "awk", "git",
+    // AI command-line tools, whose arguments can quote miner names while discussing them.
+    "node", "claude", "codex", "gemini",
 ];
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -316,9 +318,11 @@ fn startup_locations() -> Vec<PathBuf> {
 }
 
 /// Every regular file under `root` up to `depth` folders deep. The root itself may be a link
-/// (macOS `/tmp` is); nothing below it is followed.
+/// (macOS `/tmp` is); nothing below it is followed. Only a linked root is resolved, so Windows
+/// paths aren't turned into `\\?\` form in the report.
 fn files_under(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let linked = std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink());
+    let root = if linked { std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()) } else { root.to_path_buf() };
     walk(&root, depth, out);
 }
 
@@ -345,10 +349,15 @@ fn read_limited(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn startup_findings() -> Vec<Finding> {
+/// Findings in startup entries, and the parts that couldn't be read.
+fn startup_findings() -> (Vec<Finding>, Vec<&'static str>) {
+    let mut unread = Vec::new();
     let mut files = Vec::new();
+    // A separate budget per location, so a crowded systemd folder can't hide cron or autostart.
     for location in startup_locations() {
-        files_under(&location, 3, &mut files);
+        let mut here = Vec::new();
+        files_under(&location, 3, &mut here);
+        files.extend(here);
     }
     let mut found: Vec<Finding> = files
         .iter()
@@ -367,23 +376,30 @@ fn startup_findings() -> Vec<Finding> {
             r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
             r"HKLM\Software\Microsoft\Windows\CurrentVersion\RunOnce",
             r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+            r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
         ] {
-            if let Ok(out) = run("reg", &["query", key]) {
-                found.extend(String::from_utf8_lossy(&out).lines().filter_map(|l| {
+            // A missing key only makes `reg` print an error; a failure here means reg couldn't run.
+            match run("reg", &["query", key]) {
+                Ok(out) => found.extend(String::from_utf8_lossy(&out).lines().filter_map(|l| {
                     let marker = marker_in(l.as_bytes())?;
                     Some(Finding { kind: Kind::Confirmed, text: format!("Run key {key} mentions \"{marker}\": {}", short(l)) })
-                }));
+                })),
+                Err(_) if !unread.contains(&"Run keys") => unread.push("Run keys"),
+                Err(_) => {}
             }
         }
-        if let Ok(out) = run("schtasks", &["/query", "/fo", "csv", "/v", "/nh"]) {
-            found.extend(String::from_utf8_lossy(&out).lines().filter_map(|l| {
+        match run("schtasks", &["/query", "/fo", "csv", "/v", "/nh"]) {
+            Ok(out) => found.extend(String::from_utf8_lossy(&out).lines().filter_map(|l| {
                 let marker = marker_in(l.as_bytes())?;
                 let task = l.split("\",\"").nth(1).unwrap_or("?");
                 Some(Finding { kind: Kind::Confirmed, text: format!("scheduled task {task} mentions \"{marker}\"") })
-            }));
+            })),
+            Err(_) => unread.push("scheduled tasks"),
         }
     }
-    found
+    (found, unread)
 }
 
 /// Writable folders where downloaded or dropped miners usually sit.
@@ -462,7 +478,9 @@ pub fn lines() -> Vec<Line> {
         Ok(f) => findings.extend(f),
         Err(_) => unread.push("network connections"),
     }
-    findings.extend(startup_findings());
+    let (startup, startup_unread) = startup_findings();
+    findings.extend(startup);
+    unread.extend(startup_unread);
     findings.extend(file_findings());
     summarize(findings, &unread)
 }
