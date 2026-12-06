@@ -509,8 +509,9 @@ impl Engine {
         let pending = Pending::new(conversation, vec![], 1);
         let host = (self.make_host)(self, &pending);
         let now = store::now_ms();
+        let blocked = council::policy_blocks(&self.store.load(conversation).unwrap_or_default());
         candidates.iter().filter(|id| {
-            agents::by_id(id).is_some_and(|agent| host.installed(agent))
+            !blocked.contains(*id) && agents::by_id(id).is_some_and(|agent| host.installed(agent))
                 && self.bench.until(id, now).is_none()
                 && !crate::switched::is_off(self.store.dir(), conversation, id)
         }).cloned().collect()
@@ -2107,6 +2108,26 @@ mod tests {
             .collect();
         assert_eq!(notes.len(), 1, "the durable retry publishes one transfer note");
         assert_eq!(said(&app, &conv), vec!["gpt: ChatGPT heard: ".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_policy_blocks_exclude_automatic_work_without_reassigning_the_task() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("policy blocked automatic owner").unwrap().id;
+        let human = app.store.append(&conv, "human", "message", vec![], "do the task").unwrap();
+        app.store.append_request_error(&conv, "gpt",
+            "ChatGPT: Codex policy block: content_policy_violation: Request rejected",
+            vec![human.id]).unwrap();
+        let candidates = vec!["gpt".to_string(), "claude".to_string()];
+        assert_eq!(app.automatic_members(&conv, &candidates), vec!["claude".to_string()]);
+        save_board(&app, &conv, "gpt", crate::tasks::Status::Doing);
+        app.auto_continue(&conv);
+        assert!(!app.busy(&conv));
+        assert_eq!(crate::tasks::load(app.store.dir(), &conv).tasks[0].owner.as_deref(), Some("gpt"));
+        app.store.append(&conv, "human", "message", vec![], "new human request").unwrap();
+        assert_eq!(app.automatic_members(&conv, &candidates), candidates);
+        until_idle(&[&app, &term], &conv).await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
