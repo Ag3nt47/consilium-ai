@@ -1829,7 +1829,18 @@ async fn execute(
         }
     }
     if status.as_ref().is_some_and(|status| !status.success()) || reply.trim().is_empty() {
-        let detail = if stderr.trim().is_empty() { stdout } else { stderr };
+        // Antigravity's stdout is its raw event stream and can contain private model reasoning.
+        // A non-zero exit must never turn that stream into a user-visible error merely because
+        // the CLI omitted stderr.
+        let detail = if stderr.trim().is_empty() {
+            if kind == Kind::Antigravity {
+                "Antigravity exited without an error message"
+            } else {
+                &stdout
+            }
+        } else {
+            &stderr
+        };
         return Err(format!(
             "exit {}: {}",
             status.as_ref().and_then(std::process::ExitStatus::code).unwrap_or(-1),
@@ -4931,6 +4942,15 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":""}}'"#,
         assert_eq!(
             go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap_err(),
             "Antigravity ended its turn without a reply after a model error; last step: Writing report"
+        );
+        let p = fake(
+            r#"cat >/dev/null
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"partial","thinking":"private model reasoning must not reach the error"}}'
+exit 7"#,
+        );
+        assert_eq!(
+            go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap_err(),
+            "exit 7: Antigravity exited without an error message"
         );
     }
 
