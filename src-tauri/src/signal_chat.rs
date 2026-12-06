@@ -359,6 +359,14 @@ pub fn pending_requests(events: &[Event]) -> Vec<(String, String)> {
     open
 }
 
+#[path = "signal_text.rs"]
+mod signal_text;
+
+fn phone_text(text: &str) -> String {
+    // Redact complete values before the formatter shortens script labels.
+    signal_text::summarize_powershell(&crate::redact::scrub(text))
+}
+
 /// The text sent to Signal for one conversation event, or None when it isn't worth sending.
 pub fn outbound_text(e: &Event) -> Option<String> {
     let name = match e.sender.as_str() {
@@ -381,6 +389,8 @@ pub fn outbound_text(e: &Event) -> Option<String> {
     if name == "Consilium" && body.starts_with(crate::startup_check::HEADER) {
         return None;
     }
+    let phone_body = phone_text(body);
+    let body = phone_body.as_str();
     let mut msg = if name == "Consilium" {
         format!("[Consilium]\n{}", crate::redact::scrub(body))
     } else if name == "You" {
@@ -529,7 +539,7 @@ pub fn send_to_phone(text: &str) -> Result<(), String> {
     if !crate::link::signal_on() {
         return Err("Signal isn't connected".into());
     }
-    let mut msg = crate::redact::scrub(text);
+    let mut msg = phone_text(text);
     if msg.chars().count() > MAX_OUT {
         msg = msg.chars().take(MAX_OUT).collect::<String>() + notice::CUT;
     }
@@ -1102,6 +1112,65 @@ fn outbound_group<'a>(groups: &'a bridge::SignalGroups, origin: Option<&Origin>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_summaries_preserve_stored_commands_and_results() {
+        let source = concat!(
+            "Checking service health.\n",
+            "```powershell\n# Task: Check service health\nGet-Service\n```\n",
+            "REQUEST: Continue?\nTASK: take Health check\n",
+            "```text\n3 passed\n```\n"
+        );
+        for (sender, kind) in [
+            ("claude", "message"),
+            ("human", "message"),
+            ("consilium", "system"),
+        ] {
+            let event = ev(1, sender, kind, source, vec![]);
+            let phone = outbound_text(&event).unwrap();
+            assert!(phone.contains("[PowerShell script: Check service health]"));
+            assert!(!phone.contains("Get-Service"));
+            assert!(phone.contains("REQUEST: Continue?"));
+            assert!(phone.contains("TASK: take Health check"));
+            assert!(phone.contains("```text\n3 passed\n```"));
+            assert_eq!(event.text, source);
+            let blocks = crate::runcmd::fenced_blocks(&event.text);
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(blocks[0].lang, "powershell");
+            assert!(blocks[0].code.contains("Get-Service"));
+            assert!(blocks[0].closed);
+            assert_eq!(blocks[1].lang, "text");
+        }
+    }
+
+    #[test]
+    fn phone_summaries_are_applied_before_message_length_limits() {
+        let source = format!(
+            "```ps1\n{}\n```\nResults: 42 passed.",
+            "Get-Date\n".repeat(MAX_OUT)
+        );
+        let event = ev(1, "claude", "message", &source, vec![]);
+        let phone = outbound_text(&event).unwrap();
+        assert!(phone.contains("Results: 42 passed."));
+        assert!(!phone.contains("Get-Date"));
+        assert!(!phone.ends_with(notice::CUT));
+        assert_eq!(event.text, source);
+    }
+
+    #[test]
+    fn phone_labels_are_redacted_before_they_are_shortened() {
+        // Assemble a fake token at runtime, following redact.rs test conventions.
+        let fake = format!("{}{}", "AKIA", "A".repeat(16));
+        let source = format!(
+            "```ps1\n# Task: {} {fake}\nGet-Date\n```",
+            "x".repeat(110)
+        );
+        let phone = phone_text(&source);
+        assert!(!phone.contains("AKIA"));
+        assert!(!phone.contains("Get-Date"));
+        let event = ev(1, "claude", "message", &source, vec![]);
+        assert!(!outbound_text(&event).unwrap().contains("AKIA"));
+    }
 
     #[test]
     fn attachment_base64_accepts_valid_padded_and_unpadded_data() {
