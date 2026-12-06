@@ -293,8 +293,10 @@ impl Council {
             Some(_) => progress_after(&events, after),
             None => progress(&events),
         };
-        let mut state = State::default();
-        state.policy_blocked = policy_blocks(&events);
+        let mut state = State {
+            policy_blocked: policy_blocks(&events),
+            ..State::default()
+        };
         for e in events.iter().filter(|e| e.kind == "message" || starts_turn(e)) {
             let who = match &e.via {
                 Some(via) => format!("{}@{via}", e.sender),
