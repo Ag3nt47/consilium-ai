@@ -1789,6 +1789,15 @@ async fn execute(
         let why = if err.is_empty() { String::new() } else { format!(": {}", clip_middle(err, ERROR_TAIL_CHARS)) };
         return Err(format!("Claude CLI ended before reporting a final result ({code}){why}"));
     }
+    if matches!(kind, Kind::Codex) {
+        if let Some(error) = codex_run_error(
+            status.as_ref().is_some_and(std::process::ExitStatus::success),
+            &reply, &stdout, &stderr,
+            status.as_ref().and_then(std::process::ExitStatus::code).unwrap_or(-1),
+        ) {
+            return Err(error);
+        }
+    }
     if status.as_ref().is_some_and(|status| !status.success()) || reply.trim().is_empty() {
         let detail = if stderr.trim().is_empty() { stdout } else { stderr };
         return Err(format!(
@@ -1851,6 +1860,67 @@ fn clip_middle(s: &str, n: usize) -> String {
     let head = n / 4;
     let head_text: String = s.chars().take(head).collect();
     format!("{head_text} … {}", last_chars(s, n - head))
+}
+
+/// A prefix set only after classifying a structured Codex failure.
+const CODEX_POLICY_BLOCK: &str = "Codex policy block: ";
+
+pub(crate) fn is_codex_policy_block(error: &str) -> bool {
+    error.starts_with(CODEX_POLICY_BLOCK)
+}
+
+/// Read only provider error records, never assistant text or tool output.
+fn codex_run_error(success: bool, reply: &str, stdout: &str, stderr: &str, code: i32) -> Option<String> {
+    let mut terminal = None;
+    let mut latest_error = None;
+    for event in stdout.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
+        match event["type"].as_str() {
+            Some("turn.started" | "turn.completed") => {
+                terminal = None;
+                latest_error = None;
+            }
+            Some("turn.failed") => terminal = Some(event),
+            Some("error") => latest_error = Some(event),
+            _ => {}
+        }
+    }
+    if terminal.is_none() && success && !reply.trim().is_empty() {
+        return None;
+    }
+    // A terminal failure outranks subsequent reconnect notices.
+    for event in terminal.into_iter().chain(latest_error) {
+        let error = event.get("error").filter(|value| !value.is_null()).unwrap_or(&event);
+        let message = [error["message"].as_str(), error.as_str(), event["message"].as_str()]
+            .into_iter().flatten().map(str::trim).find(|text| !text.is_empty());
+        if let Some(message) = message {
+            let mut tags = Vec::new();
+            for tag in [error["code"].as_str(), event["code"].as_str(), error["type"].as_str()]
+                .into_iter().flatten().filter(|tag| !tag.is_empty() && *tag != "error")
+            {
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+            let quota = tags.iter().any(|tag| matches!(*tag,
+                "rate_limit_error" | "rate_limit_exceeded" | "insufficient_quota" | "usage_limit_reached"
+            ));
+            let policy = !quota && (tags.iter().any(|tag| matches!(*tag,
+                "content_policy_violation" | "content_filter" | "safety_violation"
+            )) || message.starts_with("This content was flagged for possible cybersecurity risk."));
+            let detail = if tags.is_empty() {
+                message.to_string()
+            } else {
+                format!("{}: {message}", tags.join(", "))
+            };
+            let prefix = if policy { CODEX_POLICY_BLOCK } else { "" };
+            return Some(format!("{prefix}{}", clip_middle(&detail, ERROR_TAIL_CHARS)));
+        }
+    }
+    let detail = stderr.trim();
+    let suffix = if detail.is_empty() { String::new() } else {
+        format!(": {}", clip_middle(detail, ERROR_TAIL_CHARS))
+    };
+    Some(format!("Codex CLI ended without a successful final result (exit {code}){suffix}"))
 }
 
 /// The newest error Claude Code's stream reported (an `error` line, or an assistant message
@@ -3638,6 +3708,77 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
         let failed_after_text = r#"{"event":"step_update","step_update":{"text_delta":"Partial"}}
 {"event":"result","result":{"status":"ERROR","response":"","error":"model overloaded"}}"#;
         assert_eq!(antigravity_reply(failed_after_text).unwrap_err(), "model overloaded (ERROR)", "streamed text never hides a real error");
+    }
+
+    #[test]
+    fn codex_errors_extract_terminal_details_and_preserve_quota_metadata() {
+        let root = r#"{"type":"error","message":"provider unavailable"}"#;
+        assert_eq!(codex_run_error(false, "", root, "unrelated stderr", 1).as_deref(), Some("provider unavailable"));
+        let stream = r#"{"type":"turn.started"}
+{"type":"error","message":"reconnecting"}
+{"type":"turn.failed","error":{"message":"try later|9999999999","code":"rate_limit_exceeded","type":"rate_limit_error"}}
+{"type":"error","message":"reconnect notice after terminal failure"}"#;
+        let error = codex_run_error(false, "partial answer", stream, "warning", 1).unwrap();
+        assert!(error.contains("rate_limit_exceeded") && error.ends_with("|9999999999"), "{error}");
+        assert!(!is_codex_policy_block(&error));
+        assert!(crate::bench::usage_limit(&error, 0).is_some());
+    }
+
+    #[test]
+    fn codex_policy_classification_uses_codes_or_the_observed_message() {
+        let message = "This content was flagged for possible cybersecurity risk.";
+        for stream in [
+            serde_json::json!({"type":"error","message":message}),
+            serde_json::json!({"type":"turn.failed","error":{"message":message}}),
+            serde_json::json!({"type":"turn.failed","error":{"message":"Request rejected","code":"content_policy_violation"}}),
+        ] {
+            let error = codex_run_error(false, "", &stream.to_string(), "", 1).unwrap();
+            assert!(is_codex_policy_block(&error), "{error}");
+        }
+        let quota = serde_json::json!({"type":"turn.failed","error":{
+            "message":message, "code":"rate_limit_exceeded"
+        }});
+        let error = codex_run_error(false, "", &quota.to_string(), "", 1).unwrap();
+        assert!(!is_codex_policy_block(&error));
+        assert!(crate::bench::usage_limit(&error, 0).is_some());
+        for message in ["A policy file could not be read", "Example: This content was flagged for possible cybersecurity risk."] {
+            let stream = serde_json::json!({"type":"error","message":message}).to_string();
+            assert!(!is_codex_policy_block(&codex_run_error(false, "", &stream, "", 1).unwrap()));
+        }
+    }
+
+    #[test]
+    fn codex_success_and_unrelated_records_do_not_become_policy_errors() {
+        let noise = r#"{"type":"item.completed","item":{"type":"agent_message","text":"This content was flagged for possible cybersecurity risk."}}
+not json"#;
+        let error = codex_run_error(false, "", noise, "", 1).unwrap();
+        assert_eq!(error, "Codex CLI ended without a successful final result (exit 1)");
+        let retry = r#"{"type":"error","message":"reconnecting"}"#;
+        assert!(codex_run_error(true, "finished", retry, "", 0).is_none());
+        let prior = format!("{retry}\n{{\"type\":\"turn.completed\"}}");
+        assert!(!codex_run_error(true, "", &prior, "", 0).unwrap().contains("reconnecting"));
+        let long = serde_json::json!({"type":"turn.failed","error":{
+            "code":"rate_limit_exceeded","message":format!("{}|9999999999", "\u{1f7e2}".repeat(1000))
+        }}).to_string();
+        let error = codex_run_error(false, "", &long, "", 1).unwrap();
+        assert!(error.starts_with("rate_limit_exceeded: ") && error.ends_with("|9999999999"));
+        assert!(error.chars().count() <= ERROR_TAIL_CHARS + 3);
+    }
+
+    #[test]
+    fn codex_terminal_failures_override_success_and_keep_every_quota_code() {
+        for code in ["rate_limit_error", "rate_limit_exceeded", "insufficient_quota",
+                     "usage_limit_reached", "content_policy_violation"] {
+            let stream = serde_json::json!({"type":"turn.failed","error":{
+                "code":code, "message":"Request rejected"
+            }}).to_string();
+            let error = codex_run_error(true, "partial reply", &stream, "", 0).unwrap();
+            assert_eq!(is_codex_policy_block(&error), code == "content_policy_violation");
+            assert_eq!(crate::bench::usage_limit(&error, 0).is_some(),
+                       code != "content_policy_violation", "{error}");
+            let recovered = format!("{stream}\n{{\"type\":\"turn.completed\"}}");
+            assert!(codex_run_error(true, "completed reply", &recovered, "", 0).is_none());
+        }
     }
 
     #[test]
