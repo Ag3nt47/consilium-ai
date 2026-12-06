@@ -275,13 +275,17 @@ test("styles.css defines mention, directive, and amber blocked semantic colors, 
   const noteIdx = app.indexOf("function NoteBody(", bodyIdx);
   assert.ok(bodyIdx >= 0 && noteIdx > bodyIdx);
   const bodySlice = app.slice(bodyIdx, noteIdx);
-  const fenceStartIdx = bodySlice.indexOf("if (fi !== undefined) return <CommandBox");
+  const fenceStartIdx = bodySlice.indexOf("if (fi !== undefined) {");
+  const materialIdx = bodySlice.indexOf("isMaterialLanguage(fence.lang)", fenceStartIdx);
+  const commandIdx = bodySlice.indexOf("return <CommandBox", fenceStartIdx);
   const fenceCheckIdx = bodySlice.indexOf("if (inside.has(i)) return null;");
   const taskIdx = bodySlice.indexOf("parseTaskLine(line)");
   const directiveIdx = bodySlice.indexOf("parseDirectiveLine(line)");
   const inlineIdx = bodySlice.indexOf("<Inline text={line}");
   assert.ok(
     fenceStartIdx > 0 &&
+      materialIdx > fenceStartIdx &&
+      commandIdx > materialIdx &&
       fenceCheckIdx > fenceStartIdx &&
       taskIdx > fenceCheckIdx &&
       directiveIdx > fenceCheckIdx &&
