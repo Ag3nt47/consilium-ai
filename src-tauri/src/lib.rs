@@ -799,7 +799,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: while a release is being built, Consilium checks for it every 5 minutes instead of every 30, so updates download and install sooner on macOS, Windows and Linux. Also: local Whisper voice input, Azure read-aloud on Windows with on-device fallback, a Windows crash guardian that restores the window after an unexpected exit, a fix for the Whisper crash on CPUs without AVX-512, colour-coded @mentions and task actions, and idle AIs that sleep until CI finishes.";
+const WHATS_NEW: &str = "What's new: Signal now immediately confirms every received message with shared task progress and each council member's usage left, before an AI answers. Also: failed desktop and Signal attachment batches preserve successful files and report actionable limits; signed modules can be safely installed, updated, removed and connected; install and elevation requests never auto-run; and stale update downloads are cleaned up at startup.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
