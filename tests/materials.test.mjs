@@ -1,0 +1,121 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import {
+  MAX_MATERIAL_BYTES,
+  isMaterialLanguage,
+  materialDownload,
+  materialPreviewDocument,
+  parseMaterial,
+} from "../src/materials.mjs";
+
+const material = (overrides = {}) => JSON.stringify({
+  version: 1,
+  title: "Quarterly overview",
+  format: "html",
+  content: "<section><h1>42%</h1><p>Complete</p></section>",
+  height: 480,
+  ...overrides,
+});
+
+test("material and strata fences share the native material protocol", () => {
+  assert.equal(isMaterialLanguage("material"), true);
+  assert.equal(isMaterialLanguage("STRATA"), true);
+  assert.equal(isMaterialLanguage("html"), false);
+});
+
+test("valid materials get bounded display and export metadata", () => {
+  const parsed = parseMaterial(material({ filename: "../Quarterly Report.HTML" }));
+  assert.equal(parsed.ok, true);
+  assert.deepEqual(
+    { title: parsed.material.title, format: parsed.material.format, height: parsed.material.height, filename: parsed.material.filename },
+    { title: "Quarterly overview", format: "html", height: 480, filename: "Quarterly-Report.html" },
+  );
+  const preview = materialPreviewDocument(parsed.material);
+  assert.match(preview, /Content-Security-Policy/);
+  assert.match(preview, /script-src 'none'/);
+  assert.match(preview, /connect-src 'none'/);
+  assert.match(preview, /<section><h1>42%/);
+  const exported = materialDownload(parsed.material);
+  assert.equal(exported.filename, "Quarterly-Report.html");
+  assert.match(exported.mime, /^text\/html/);
+  assert.equal(exported.content, preview);
+});
+
+test("SVG, Markdown, JSON and text remain passive and export in their native formats", () => {
+  const svg = parseMaterial(material({ format: "svg", content: '<svg xmlns="http://www.w3.org/2000/svg"><rect width="20" height="10"/></svg>' }));
+  assert.equal(svg.ok, true);
+  assert.equal(materialDownload(svg.material).mime, "image/svg+xml;charset=utf-8");
+
+  const markdown = parseMaterial(material({ format: "markdown", content: "# Safe\n\n- one" }));
+  assert.equal(markdown.ok, true);
+  assert.match(materialPreviewDocument(markdown.material), /# Safe/);
+
+  const json = parseMaterial(material({ format: "json", content: { labels: ["A"], values: [4] } }));
+  assert.equal(json.ok, true);
+  assert.equal(json.material.content, '{\n  "labels": [\n    "A"\n  ],\n  "values": [\n    4\n  ]\n}');
+
+  const text = parseMaterial(material({ format: "text", content: "<b>shown literally</b>" }));
+  assert.equal(text.ok, true);
+  assert.match(materialPreviewDocument(text.material), /&lt;b&gt;shown literally&lt;\/b&gt;/);
+});
+
+test("active code, navigation, network loads and malformed SVG are rejected", () => {
+  for (const content of [
+    "<script>alert(1)</script>",
+    '<img src="https://tracker.example/pixel">',
+    '<a href="javascript:alert(1)">go</a>',
+    '<a href="jav&#x61;script:alert(1)">go</a>',
+    '<button onclick="alert(1)">go</button>',
+    '<style>@import "https://tracker.example/a.css"</style>',
+    '<iframe src="data:text/html,hi"></iframe>',
+  ]) {
+    const parsed = parseMaterial(material({ content }));
+    assert.equal(parsed.ok, false, content);
+    assert.match(parsed.error, /Unsafe material/);
+  }
+  assert.equal(parseMaterial(material({ format: "svg", content: "<rect/>" })).ok, false);
+  for (const content of [
+    '<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="href" values="https://example.test"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://example.test"><image href="#asset"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:url(https://example.test/a)}</style></svg>',
+  ]) {
+    assert.equal(parseMaterial(material({ format: "svg", content })).ok, false, content);
+  }
+});
+
+test("invalid envelopes and oversized content fail without partial rendering", () => {
+  for (const source of [
+    "",
+    "[]",
+    "not json",
+    material({ version: 2 }),
+    material({ title: "" }),
+    material({ format: "canvas" }),
+    material({ height: 179 }),
+    material({ content: "" }),
+  ]) {
+    assert.equal(parseMaterial(source).ok, false, source.slice(0, 50));
+  }
+  const oversized = material({ format: "text", content: "x".repeat(MAX_MATERIAL_BYTES + 1) });
+  assert.equal(parseMaterial(oversized).ok, false);
+});
+
+test("chat integration keeps preview explicit, sandboxed, persistent and exportable", async () => {
+  const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
+  const [card, app, api, backend, prompt] = await Promise.all([
+    read("src/MaterialCard.tsx"),
+    read("src/App.tsx"),
+    read("src/api.ts"),
+    read("src-tauri/src/lib.rs"),
+    read("src-tauri/src/prompt.rs"),
+  ]);
+  assert.match(card, /useState\(false\)/);
+  assert.match(card, /sandbox=""/);
+  assert.match(card, /referrerPolicy="no-referrer"/);
+  assert.match(card, /api\.saveMaterial\(path, download\.content\)/);
+  assert.match(app, /isMaterialLanguage\(fence\.lang\)/);
+  assert.match(api, /invoke<void>\("save_material"/);
+  assert.match(backend, /materials::save_material/);
+  assert.match(prompt, /one closed `material` fence/);
+});
