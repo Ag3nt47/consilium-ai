@@ -66,6 +66,7 @@ mod safety;
 mod searchpath;
 mod security_scan;
 mod store;
+mod strata;
 mod tasks;
 mod runbooks;
 mod toolbox;
@@ -1258,6 +1259,12 @@ async fn probe_ollama(base_url: Option<String>) -> Result<Vec<ollama::OllamaTagM
     ollama::list_models(base_url.as_deref()).await
 }
 
+/// Probes a local Strata server for models through its OpenAI-compatible `/v1/models` endpoint.
+#[tauri::command]
+async fn probe_strata(base_url: Option<String>) -> Result<Vec<strata::StrataModel>, String> {
+    strata::list_models(base_url.as_deref()).await
+}
+
 /// Registers an Ollama model as a Custom AI council member.
 #[tauri::command]
 fn import_ollama_model(model: ollama::OllamaTagModel, base_url: Option<String>) -> Result<String, String> {
@@ -2143,6 +2150,7 @@ pub fn run() {
             add_custom_ai,
             remove_custom_ai,
             probe_ollama,
+            probe_strata,
             import_ollama_model,
             get_local_models,
             set_local_model_host,
