@@ -23,9 +23,10 @@ test("Strata is an optional local council provider with model discovery", async 
 });
 
 test("Settings exposes the official Strata download without bundling an installer", async () => {
-  const [catalog, settings] = await Promise.all([
+  const [catalog, settings, capability] = await Promise.all([
     read("src-tauri/src/toolbox.rs"),
     read("src/tools.tsx"),
+    read("src-tauri/capabilities/default.json"),
   ]);
 
   assert.match(catalog, /name: "Strata Local AI"/);
@@ -33,4 +34,20 @@ test("Settings exposes the official Strata download without bundling an installe
   assert.match(catalog, /detect: "strata"/);
   assert.match(settings, /openUrl\(tool\.source\)/);
   assert.match(settings, /"Open download"/);
+  const sourceUrls = [...catalog.matchAll(/source: "(https:[^"]+)"/g)].map((match) => match[1]);
+  const opener = JSON.parse(capability).permissions.find(({ identifier }) => identifier === "opener:allow-open-url");
+  assert.ok(opener, "the main window has an opener URL scope");
+  const allowedUrls = opener.allow.map(({ url }) => url);
+  for (const source of sourceUrls) {
+    assert.ok(allowedUrls.includes(source), `${source} is permitted for its catalog button`);
+  }
+});
+
+test("late Strata scans cannot overwrite a newer provider or manual model edit", async () => {
+  const form = await read("src/customai.tsx");
+  assert.match(form, /const strataScan = useRef\(0\)/);
+  assert.match(form, /const scan = \+\+strataScan\.current/);
+  assert.match(form, /if \(scan !== strataScan\.current\) return/);
+  assert.match(form, /invalidateStrataScan\(\);\s*setUrl\(e\.target\.value\)/);
+  assert.match(form, /invalidateStrataScan\(\);\s*setModel\(e\.target\.value\)/);
 });

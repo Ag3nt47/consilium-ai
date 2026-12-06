@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type OllamaModel } from "./api";
 import { LocalModelFit } from "./LocalModelFit";
@@ -29,9 +29,16 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
   const [probingOllama, setProbingOllama] = useState(false);
   const [strataModels, setStrataModels] = useState<string[]>([]);
   const [probingStrata, setProbingStrata] = useState(false);
+  const strataScan = useRef(0);
   const [placementRevision, setPlacementRevision] = useState(0);
 
+  function invalidateStrataScan() {
+    strataScan.current += 1;
+    setProbingStrata(false);
+  }
+
   function pick(i: number) {
+    invalidateStrataScan();
     setPreset(i);
     const p = PRESETS[i];
     if (!p) return;
@@ -49,19 +56,21 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
   }
 
   async function scanStrata(customUrl?: string) {
+    const scan = ++strataScan.current;
     setProbingStrata(true);
     try {
       const target = customUrl ?? (url.trim() ? url.trim() : undefined);
       const models = await api.probeStrata(target);
+      if (scan !== strataScan.current) return;
       setStrataModels(models.map(({ id }) => id));
       if (models.length === 1) setModel(models[0].id);
       if (models.length === 0 && !customUrl) {
         onError("Strata connected, but no running model was reported. Launch one in Strata, then scan again.");
       }
     } catch (e) {
-      if (!customUrl) onError(String(e));
+      if (scan === strataScan.current && !customUrl) onError(String(e));
     } finally {
-      setProbingStrata(false);
+      if (scan === strataScan.current) setProbingStrata(false);
     }
   }
 
@@ -148,7 +157,15 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
         </label>
         <label>
           API address
-          <input value={url} spellCheck={false} onChange={(e) => setUrl(e.target.value)} placeholder="https://api.example.com/v1" />
+          <input
+            value={url}
+            spellCheck={false}
+            onChange={(e) => {
+              invalidateStrataScan();
+              setUrl(e.target.value);
+            }}
+            placeholder="https://api.example.com/v1"
+          />
         </label>
         {(preset === 0 || url.includes("11434")) && (
           <div className="ollama-scan-box" style={{ marginTop: "4px", marginBottom: "4px" }}>
@@ -204,7 +221,15 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
         )}
         <label>
           Model <span className="muted small">(optional: blank uses the first the service lists)</span>
-          <input value={model} spellCheck={false} onChange={(e) => setModel(e.target.value)} placeholder="model-name" />
+          <input
+            value={model}
+            spellCheck={false}
+            onChange={(e) => {
+              invalidateStrataScan();
+              setModel(e.target.value);
+            }}
+            placeholder="model-name"
+          />
         </label>
         <label className="row">
           <input type="checkbox" checked={local} onChange={(e) => setLocal(e.target.checked)} />
