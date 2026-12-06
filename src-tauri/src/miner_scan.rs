@@ -43,12 +43,16 @@ const TEXT_TOOLS: &[&str] = &[
     "grep", "egrep", "fgrep", "rg", "ag", "ack", "findstr", "sh", "bash", "zsh", "fish", "dash", "cmd",
     "powershell", "pwsh", "less", "more", "cat", "vim", "nvim", "nano", "code", "sed", "awk", "git",
     // AI command-line tools, whose arguments can quote miner names while discussing them.
-    "node", "claude", "codex", "gemini",
+    "node", "claude", "codex", "gemini", "python", "python3", "pythonw", "py",
 ];
 
+// Cooperative budget between OS operations; an already blocked OS call
+// cannot be interrupted by these checks.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FILE_BYTES: u64 = 512 * 1024;
-const MAX_FILES: usize = 4000;
+const MAX_ENTRIES: usize = 4000;
+const FOLDER_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SHOWN: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,29 +105,45 @@ fn short(text: &str) -> String {
     }
 }
 
-fn process_findings() -> Result<Vec<Finding>, String> {
+fn process_findings(deadline: Instant) -> (Vec<Finding>, bool) {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let mut system = System::new().map_err(|e| e.to_string())?;
+    if Instant::now() >= deadline {
+        return (Vec::new(), false);
+    }
+    let Ok(mut system) = System::new() else {
+        return (Vec::new(), false);
+    };
+    if Instant::now() >= deadline {
+        return (Vec::new(), false);
+    }
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
-        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_exe(UpdateKind::Always),
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always),
     );
     let own = std::process::id();
     let mut found = Vec::new();
     for (pid, process) in system.processes() {
+        if Instant::now() >= deadline {
+            return (found, false);
+        }
         if pid.as_u32() == own {
             continue;
         }
         let name = process.name().to_string_lossy().into_owned();
-        let exe = process.exe().map(|p| p.display().to_string()).unwrap_or_default();
-        // Arguments only, so a program merely installed under a folder with a pool's name isn't flagged.
-        let args = process.cmd().iter().skip(1).map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
-        if let Some(f) = classify_process(pid.as_u32(), &name, &exe, &args) {
-            found.push(f);
+        let exe = process.exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let args = process.cmd().iter().skip(1)
+            .map(|a| a.to_string_lossy())
+            .collect::<Vec<_>>().join(" ");
+        if let Some(finding) = classify_process(pid.as_u32(), &name, &exe, &args) {
+            found.push(finding);
         }
     }
-    Ok(found)
+    (found, Instant::now() < deadline)
 }
 
 fn classify_process(pid: u32, name: &str, exe: &str, args: &str) -> Option<Finding> {
@@ -141,36 +161,109 @@ fn classify_process(pid: u32, name: &str, exe: &str, args: &str) -> Option<Findi
     })
 }
 
-/// Runs a read-only system command with a time limit and returns its output. Stops only the
-/// process it started, and only if it runs past the limit.
+/// Captures a bounded amount of output without requiring the caller to join a
+/// reader thread. A descendant retaining a pipe cannot extend the caller's wait.
+fn capture_output(
+    reader: impl Read + Send + 'static,
+    limit: u64,
+) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = reader.take(limit + 1).read_to_end(&mut bytes).and_then(|_| {
+            if bytes.len() as u64 > limit {
+                Err(std::io::Error::other("command output limit exceeded"))
+            } else {
+                Ok(bytes)
+            }
+        });
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+fn collected_output(
+    receiver: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    program: &str,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| format!("{program}: output did not finish before deadline"))?
+        .map_err(|error| format!("{program}: {error}"))
+}
+
+/// Runs only the read-only command requested by the scanner. Failed commands,
+/// unreadable output and timeouts all mean incomplete scan coverage.
+#[cfg(test)]
 fn run(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    run_until(program, args, Instant::now() + COMMAND_TIMEOUT)
+}
+
+fn run_until(
+    program: &str,
+    args: &[&str],
+    scan_deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    const MAX_COMMAND_BYTES: u64 = 8 * 1024 * 1024;
+
+    let deadline = scan_deadline.min(Instant::now() + COMMAND_TIMEOUT);
+    if Instant::now() >= deadline {
+        return Err(format!("{program} timed out before launch"));
+    }
+
     let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let mut child = command.spawn().map_err(|e| format!("{program}: {e}"))?;
-    let mut stdout = child.stdout.take().ok_or("no output")?;
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        out
-    });
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    loop {
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            break;
+
+    let mut child = command.spawn().map_err(|error| format!("{program}: {error}"))?;
+    let stdout = capture_output(
+        child.stdout.take().expect("piped command stdout"),
+        MAX_COMMAND_BYTES,
+    );
+    let stderr = capture_output(
+        child.stderr.take().expect("piped command stderr"),
+        MAX_COMMAND_BYTES,
+    );
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program}: {error}"));
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("{program} timed out"));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(
+            Duration::from_millis(25)
+                .min(deadline.saturating_duration_since(Instant::now())),
+        );
+    };
+
+    let output = collected_output(stdout, program, deadline)?;
+    let errors = collected_output(stderr, program, deadline)?;
+    if !status.success() {
+        return Err(format!(
+            "{program}: {status}: {}",
+            short(&String::from_utf8_lossy(&errors)),
+        ));
     }
-    reader.join().map_err(|_| format!("{program}: output unreadable"))
+    Ok(output)
 }
 
 /// The remote IP address and port in a netstat address, in any of the forms
@@ -256,24 +349,32 @@ fn pool_connections(endpoints: &[(IpAddr, u16)]) -> Vec<Finding> {
         .collect()
 }
 
-fn connection_findings() -> Result<Vec<Finding>, String> {
-    let endpoints = if cfg!(target_os = "linux") {
-        let mut all = Vec::new();
+fn connection_findings(deadline: Instant) -> (Vec<Finding>, bool) {
+    let mut endpoints = Vec::new();
+    let mut complete = true;
+    if cfg!(target_os = "linux") {
         for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            if let Ok(text) = std::fs::read_to_string(file) {
-                all.extend(parse_proc_net(&text));
+            let (bytes, source_complete) = read_limited_until(Path::new(file), deadline);
+            complete &= source_complete;
+            endpoints.extend(parse_proc_net(&String::from_utf8_lossy(&bytes)));
+        }
+    } else {
+        let protocols: &[&str] = if cfg!(windows) {
+            &["TCP", "TCPv6"]
+        } else {
+            &["tcp"]
+        };
+        for &protocol in protocols {
+            match run_until("netstat", &["-an", "-p", protocol], deadline) {
+                Ok(bytes) => {
+                    endpoints.extend(parse_netstat(&String::from_utf8_lossy(&bytes)));
+                }
+                Err(_) => complete = false,
             }
         }
-        all
-    } else if cfg!(windows) {
-        parse_netstat(&String::from_utf8_lossy(&run("netstat", &["-an", "-p", "TCP"])?))
-            .into_iter()
-            .chain(parse_netstat(&String::from_utf8_lossy(&run("netstat", &["-an", "-p", "TCPv6"]).unwrap_or_default())))
-            .collect()
-    } else {
-        parse_netstat(&String::from_utf8_lossy(&run("netstat", &["-an", "-p", "tcp"])?))
-    };
-    Ok(pool_connections(&endpoints))
+    }
+    let findings = pool_connections(&endpoints);
+    (findings, complete && Instant::now() < deadline)
 }
 
 fn home() -> Option<PathBuf> {
@@ -317,80 +418,192 @@ fn startup_locations() -> Vec<PathBuf> {
     out.into_iter().flatten().collect()
 }
 
-/// Every regular file under `root` up to `depth` folders deep. The root itself may be a link
-/// (macOS `/tmp` is); nothing below it is followed. Only a linked root is resolved, so Windows
-/// paths aren't turned into `\\?\` form in the report.
-fn files_under(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    let linked = std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink());
-    let root = if linked { std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()) } else { root.to_path_buf() };
-    walk(&root, depth, out);
+/// Regular files within the requested depth. Bounds count directories and failed
+/// entries too. A false result means the requested coverage was incomplete.
+/// The root may be a link; links encountered underneath it are not followed.
+#[cfg(test)]
+fn files_under(root: &Path, depth: usize, out: &mut Vec<PathBuf>) -> bool {
+    files_under_until(root, depth, out, Instant::now() + FOLDER_TIMEOUT)
 }
 
-fn walk(path: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if out.len() >= MAX_FILES {
-        return;
+fn files_under_until(
+    root: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    deadline: Instant,
+) -> bool {
+    let mut budget = WalkBudget {
+        remaining: MAX_ENTRIES,
+        deadline: deadline.min(Instant::now() + FOLDER_TIMEOUT),
+    };
+    if !budget.available() {
+        return false;
     }
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    let root = match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            match std::fs::canonicalize(root) {
+                Ok(path) => path,
+                Err(_) => return false,
+            }
+        }
+        Ok(_) => root.to_path_buf(),
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+    };
+    walk(&root, depth, out, &mut budget)
+}
+
+struct WalkBudget {
+    remaining: usize,
+    deadline: Instant,
+}
+
+impl WalkBudget {
+    fn available(&self) -> bool {
+        self.remaining > 0 && Instant::now() < self.deadline
+    }
+}
+
+fn walk(
+    path: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    budget: &mut WalkBudget,
+) -> bool {
+    if !budget.available() {
+        return false;
+    }
+    budget.remaining -= 1;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
     if meta.is_file() {
         out.push(path.to_path_buf());
-    } else if meta.is_dir() && depth > 0 {
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                walk(&entry.path(), depth - 1, out);
+        return true;
+    }
+    if !meta.is_dir() || depth == 0 {
+        return true;
+    }
+    let mut entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+    let mut complete = true;
+    loop {
+        // Check before advancing the iterator, including after a child
+        // exhausts the shared budget.
+        if !budget.available() {
+            return false;
+        }
+        let Some(entry) = entries.next() else {
+            return complete;
+        };
+        match entry {
+            Ok(entry) => {
+                if !walk(&entry.path(), depth - 1, out, budget) {
+                    complete = false;
+                }
+            }
+            Err(_) => {
+                budget.remaining -= 1;
+                complete = false;
             }
         }
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn read_limited(path: &Path) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
+    let (bytes, complete) =
+        read_limited_until(path, Instant::now() + FOLDER_TIMEOUT);
+    complete.then_some(bytes)
+}
+
+/// Retain inspected bytes even when the size, time or read limit is reached.
+fn read_limited_until(path: &Path, deadline: Instant) -> (Vec<u8>, bool) {
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES).read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    if Instant::now() >= deadline {
+        return (bytes, false);
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (bytes, false);
+    };
+    let mut buffer = [0_u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            return (bytes, false);
+        }
+        let room = ((MAX_FILE_BYTES + 1) - bytes.len() as u64)
+            .min(buffer.len() as u64) as usize;
+        match file.read(&mut buffer[..room]) {
+            Ok(0) => return (bytes, Instant::now() < deadline),
+            Ok(count) => {
+                bytes.extend_from_slice(&buffer[..count]);
+                if bytes.len() as u64 > MAX_FILE_BYTES {
+                    bytes.truncate(MAX_FILE_BYTES as usize);
+                    return (bytes, false);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return (bytes, false),
+        }
+    }
 }
 
 /// Findings in startup entries, and the parts that couldn't be read.
-fn startup_findings() -> (Vec<Finding>, Vec<&'static str>) {
+fn startup_findings(deadline: Instant) -> (Vec<Finding>, Vec<&'static str>) {
     let mut unread = Vec::new();
     let mut files = Vec::new();
     // A separate budget per location, so a crowded systemd folder can't hide cron or autostart.
     for location in startup_locations() {
         let mut here = Vec::new();
-        files_under(&location, 3, &mut here);
+        if !files_under_until(&location, 3, &mut here, deadline)
+            && !unread.contains(&"startup folders (limit reached or unreadable path)")
+        {
+            unread.push("startup folders (limit reached or unreadable path)");
+        }
         files.extend(here);
     }
-    let mut found: Vec<Finding> = files
-        .iter()
-        .filter_map(|path| {
-            let marker = marker_in(&read_limited(path)?)?;
-            Some(Finding {
+    let mut found = Vec::new();
+    for path in &files {
+        if Instant::now() >= deadline {
+            if !unread.contains(&"startup files (limit reached or unreadable file)") {
+                unread.push("startup files (limit reached or unreadable file)");
+            }
+            break;
+        }
+        let (bytes, complete) = read_limited_until(path, deadline);
+        if !complete
+            && !unread.contains(&"startup files (limit reached or unreadable file)")
+        {
+            unread.push("startup files (limit reached or unreadable file)");
+        }
+        if let Some(marker) = marker_in(&bytes) {
+            found.push(Finding {
                 kind: Kind::Confirmed,
                 text: format!("startup entry {} mentions \"{marker}\"", path.display()),
-            })
-        })
-        .collect();
-    if cfg!(windows) {
-        for key in [
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce",
-            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
-            r"HKLM\Software\Microsoft\Windows\CurrentVersion\RunOnce",
-            r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
-            r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
-            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
-        ] {
-            // A missing key only makes `reg` print an error; a failure here means reg couldn't run.
-            match run("reg", &["query", key]) {
-                Ok(out) => found.extend(String::from_utf8_lossy(&out).lines().filter_map(|l| {
-                    let marker = marker_in(l.as_bytes())?;
-                    Some(Finding { kind: Kind::Confirmed, text: format!("Run key {key} mentions \"{marker}\": {}", short(l)) })
-                })),
-                Err(_) if !unread.contains(&"Run keys") => unread.push("Run keys"),
-                Err(_) => {}
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        let (entries, complete) = crate::miner_scan_registry::entries(deadline);
+        for (label, bytes) in entries {
+            if let Some(marker) = marker_in(&bytes) {
+                found.push(Finding {
+                    kind: Kind::Confirmed,
+                    text: format!("Run key {label} mentions \"{marker}\""),
+                });
             }
         }
-        match run("schtasks", &["/query", "/fo", "csv", "/v", "/nh"]) {
+        if !complete {
+            unread.push("Run keys");
+        }
+        match run_until("schtasks", &["/query", "/fo", "csv", "/v", "/nh"], deadline) {
             Ok(out) => found.extend(String::from_utf8_lossy(&out).lines().filter_map(|l| {
                 let marker = marker_in(l.as_bytes())?;
                 let task = l.split("\",\"").nth(1).unwrap_or("?");
@@ -422,19 +635,26 @@ fn drop_locations() -> Vec<(PathBuf, usize)> {
     out.into_iter().filter_map(|(p, depth)| Some((p?, depth))).filter(|(p, _)| seen.insert(p.clone())).collect()
 }
 
-fn file_findings() -> Vec<Finding> {
+fn file_findings(deadline: Instant) -> (Vec<Finding>, bool) {
     let mut files = Vec::new();
-    // A separate budget per folder, so a busy temp folder can't hide Downloads.
+    let mut complete = true;
+    // Each location has its own budget, so crowded TEMP cannot hide Downloads.
     for (location, depth) in drop_locations() {
         let mut here = Vec::new();
-        files_under(&location, depth, &mut here);
+        if !files_under_until(&location, depth, &mut here, deadline) {
+            complete = false;
+        }
         files.extend(here);
     }
-    files
+    let findings = files
         .into_iter()
         .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(is_miner_name))
-        .map(|p| Finding { kind: Kind::Suspicious, text: format!("miner program at {}", p.display()) })
-        .collect()
+        .map(|p| Finding {
+            kind: Kind::Suspicious,
+            text: format!("miner program at {}", p.display()),
+        })
+        .collect();
+    (findings, complete)
 }
 
 /// The report line(s) for a finished scan. `unread` names the parts that couldn't be checked.
@@ -444,7 +664,17 @@ fn summarize(mut findings: Vec<Finding>, unread: &[&str]) -> Vec<Line> {
     let scope = "processes, pool connections, startup entries, common folders";
     let mut lines = Vec::new();
     if findings.is_empty() {
-        lines.push(Line { mark: Mark::Ok, text: format!("Crypto-miner scan: nothing found ({scope}).") });
+        if unread.is_empty() {
+            lines.push(Line {
+                mark: Mark::Ok,
+                text: format!("Crypto-miner scan: nothing found ({scope})."),
+            });
+        } else {
+            lines.push(Line {
+                mark: Mark::Info,
+                text: "Crypto-miner scan: no indicators found in checked areas; coverage incomplete.".into(),
+            });
+        }
     } else {
         let confirmed = findings.iter().any(|f| f.kind == Kind::Confirmed);
         let shown: Vec<&str> = findings.iter().take(MAX_SHOWN).map(|f| f.text.as_str()).collect();
@@ -468,26 +698,185 @@ fn summarize(mut findings: Vec<Finding>, unread: &[&str]) -> Vec<Line> {
 
 /// Runs the whole scan. Blocking; call it off the async runtime.
 pub fn lines() -> Vec<Line> {
+    lines_until(Instant::now() + SCAN_TIMEOUT)
+}
+
+fn lines_until(deadline: Instant) -> Vec<Line> {
     let mut findings = Vec::new();
     let mut unread = Vec::new();
-    match process_findings() {
-        Ok(f) => findings.extend(f),
-        Err(_) => unread.push("running processes"),
+
+    let (processes, processes_complete) = process_findings(deadline);
+    findings.extend(processes);
+    if !processes_complete {
+        unread.push("running processes");
     }
-    match connection_findings() {
-        Ok(f) => findings.extend(f),
-        Err(_) => unread.push("network connections"),
+
+    let (connections, connections_complete) = connection_findings(deadline);
+    findings.extend(connections);
+    if !connections_complete {
+        unread.push("network connections");
     }
-    let (startup, startup_unread) = startup_findings();
+
+    let (startup, startup_unread) = startup_findings(deadline);
     findings.extend(startup);
     unread.extend(startup_unread);
-    findings.extend(file_findings());
+
+    let (files, files_complete) = file_findings(deadline);
+    findings.extend(files);
+    if !files_complete {
+        unread.push("common folders (limit reached or unreadable path)");
+    }
+    if Instant::now() >= deadline {
+        unread.push("scan time budget reached");
+    }
     summarize(findings, &unread)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_scan_reports_incomplete_coverage() {
+        let report = lines_until(Instant::now());
+        assert_eq!(report[0].mark, Mark::Info);
+        assert!(report[0].text.contains("coverage incomplete"));
+        assert!(report.iter().all(|line| line.mark != Mark::Ok));
+        assert!(report.iter().any(|line| line.text.contains("scan time budget")));
+    }
+
+    #[test]
+    fn limited_reads_retain_indicators_and_report_incomplete_coverage() {
+        let temp = std::env::temp_dir();
+        let path = temp.join(format!(
+            "miner-scan-read-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        assert_eq!(path.parent(), Some(temp.as_path()));
+        let mut content = b"stratum+tcp://pool.example:3333\n".to_vec();
+        content.resize(MAX_FILE_BYTES as usize + 1, b' ');
+        std::fs::write(&path, &content).unwrap();
+
+        let (bytes, complete) =
+            read_limited_until(&path, Instant::now() + Duration::from_secs(30));
+        assert!(!complete);
+        assert_eq!(bytes.len(), MAX_FILE_BYTES as usize);
+        assert!(marker_in(&bytes).is_some());
+
+        let (expired_bytes, expired_complete) =
+            read_limited_until(&path, Instant::now());
+        assert!(!expired_complete);
+        assert!(expired_bytes.is_empty());
+
+        std::fs::write(&path, b"ordinary startup entry").unwrap();
+        let (small, small_complete) =
+            read_limited_until(&path, Instant::now() + Duration::from_secs(30));
+        assert!(small_complete);
+        assert_eq!(small, b"ordinary startup entry");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn command_capture_rejects_truncated_and_unreadable_output() {
+        let small = capture_output(std::io::Cursor::new(b"abc".to_vec()), 4);
+        assert_eq!(
+            small.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(),
+            b"abc",
+        );
+
+        let oversized = capture_output(std::io::Cursor::new(b"abcde".to_vec()), 4);
+        assert!(oversized
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_err());
+
+        struct BrokenReader;
+        impl Read for BrokenReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("deliberate read failure"))
+            }
+        }
+        let broken = capture_output(BrokenReader, 4);
+        assert!(broken
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_err());
+    }
+
+    #[test]
+    fn failed_command_is_not_treated_as_an_empty_success() {
+        #[cfg(windows)]
+        let result = run(
+            "cmd.exe",
+            &["/d", "/c", "echo scanner-test-failure 1>&2 & exit /b 7"],
+        );
+        #[cfg(not(windows))]
+        let result = run(
+            "sh",
+            &["-c", "printf scanner-test-failure >&2; exit 7"],
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("7"), "{error}");
+        assert!(error.contains("scanner-test-failure"), "{error}");
+    }
+
+    #[test]
+    fn expired_command_deadline_prevents_launch() {
+        let error = run_until(
+            "consilium-nonexistent-deadline-test-program",
+            &[],
+            Instant::now(),
+        ).unwrap_err();
+        assert!(error.contains("timed out before launch"), "{error}");
+    }
+
+    #[test]
+    fn empty_directories_exhaust_budget_without_hiding_other_locations() {
+        let temp = std::env::temp_dir();
+        let base = temp.join(format!(
+            "miner-scan-bounds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        assert_eq!(base.parent(), Some(temp.as_path()));
+        std::fs::create_dir(&base).unwrap();
+        let crowded = base.join("crowded");
+        let other = base.join("other");
+        std::fs::create_dir(&crowded).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        for index in 0..16 {
+            std::fs::create_dir(crowded.join(format!("empty-{index}"))).unwrap();
+        }
+        std::fs::write(other.join("xmrig"), b"").unwrap();
+
+        let mut found = Vec::new();
+        let mut budget = WalkBudget {
+            remaining: 4,
+            deadline: Instant::now() + Duration::from_secs(30),
+        };
+        assert!(!walk(&crowded, 2, &mut found, &mut budget));
+        assert_eq!(budget.remaining, 0);
+        assert!(found.is_empty());
+
+        let mut expired = WalkBudget {
+            remaining: 100,
+            deadline: Instant::now(),
+        };
+        assert!(!walk(&other, 2, &mut found, &mut expired));
+        assert_eq!(expired.remaining, 100);
+        assert!(found.is_empty());
+
+        let mut fresh = WalkBudget {
+            remaining: 100,
+            deadline: Instant::now() + Duration::from_secs(30),
+        };
+        assert!(walk(&other, 2, &mut found, &mut fresh));
+        assert_eq!(found, vec![other.join("xmrig")]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn miner_names_match_across_platform_spellings() {
@@ -509,6 +898,15 @@ mod tests {
         assert!(classify_process(9, "rg", "/usr/bin/rg", "stratum+tcp:// src").is_none());
         assert!(classify_process(10, "bash", "/bin/bash", "-c grep --donate-level x").is_none());
         assert!(classify_process(12, "python3", "", "server.py --port 3333").is_none());
+        for name in ["python.exe", "python3", "pythonw.exe", "py.exe"] {
+            assert!(classify_process(
+                13, name, "", "-c print('stratum+tcp://pool.example:3333')"
+            ).is_none(), "{name}");
+        }
+        assert_eq!(
+            classify_process(14, "xmrig.exe", "", "").unwrap().kind,
+            Kind::Confirmed
+        );
     }
 
     #[test]
@@ -594,6 +992,11 @@ mod tests {
         let clean = summarize(Vec::new(), &[]);
         assert_eq!(clean.len(), 1);
         assert_eq!(clean[0].mark, Mark::Ok);
+
+        let partial = summarize(Vec::new(), &["common folders"]);
+        assert_eq!(partial[0].mark, Mark::Info);
+        assert!(partial[0].text.contains("coverage incomplete"));
+        assert!(partial[1].text.contains("common folders"));
 
         let hint = summarize(vec![Finding { kind: Kind::Suspicious, text: "x".into() }], &["network connections"]);
         assert_eq!(hint[0].mark, Mark::Warn);
