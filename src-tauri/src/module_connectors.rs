@@ -13,6 +13,7 @@ use sysinfo::System;
 
 const ANGERONA: &str = "angerona";
 const JARVIS: &str = "jarvis";
+const FIXED_JARVIS_WINDOWS_ENTRY: &str = r"D:\J.A.R.V.I.S\App\JARVIS.exe";
 const OPTIMUS: &str = "optimus";
 const MAX_LAUNCHER_BYTES: u64 = 8 * 1024;
 const MAX_METADATA_BYTES: u64 = 256 * 1024;
@@ -491,12 +492,18 @@ fn jarvis_installation(entry: PathBuf, platform: &str) -> Option<JarvisInstallat
                 &entry.parent()?.join("_internal"),
                 &["jarvis_local-", "jarvis-local-"],
                 "jarvis-local",
-            )?;
+            );
+            // Existing installs at the product's fixed legacy path predate bundled Python
+            // metadata. Keep that one exact location detectable, but never extend the exception
+            // to shortcut, environment-derived, or arbitrary same-name executables.
+            if version.is_none() && !fixed_jarvis_windows_entry(&entry) {
+                return None;
+            }
             return Some(JarvisInstallation {
                 process_paths: vec![entry.clone()],
                 entry,
                 runtime: None,
-                version: Some(version),
+                version,
             });
         }
         return None;
@@ -652,6 +659,14 @@ fn ordinary_jarvis_windows_file(path: &Path) -> bool {
         && path
             .file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case(OsStr::new("JARVIS.exe")))
+}
+
+fn fixed_jarvis_windows_entry(path: &Path) -> bool {
+    path.as_os_str().to_str().is_some_and(|value| {
+        value
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(FIXED_JARVIS_WINDOWS_ENTRY)
+    })
 }
 
 fn optimus_status() -> ConnectorStatus {
@@ -1297,6 +1312,25 @@ mod tests {
         assert_eq!(result.state, "not_installed");
         assert!(!result.installed);
         assert!(!result.running);
+    }
+
+    #[test]
+    fn limits_legacy_jarvis_metadata_exception_to_fixed_windows_path() {
+        assert!(fixed_jarvis_windows_entry(Path::new(
+            r"D:\J.A.R.V.I.S\App\JARVIS.exe"
+        )));
+        assert!(fixed_jarvis_windows_entry(Path::new(
+            "d:/j.a.r.v.i.s/app/jarvis.exe"
+        )));
+        assert!(!fixed_jarvis_windows_entry(Path::new(
+            r"D:\J.A.R.V.I.S\Source\JARVIS.exe"
+        )));
+        assert!(!fixed_jarvis_windows_entry(Path::new(
+            r"C:\Program Files\JARVIS\JARVIS.exe"
+        )));
+        assert!(!fixed_jarvis_windows_entry(Path::new(
+            r"D:\J.A.R.V.I.S\App\JARVIS.exe.bak"
+        )));
     }
 
     #[test]
