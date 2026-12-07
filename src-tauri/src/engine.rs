@@ -548,15 +548,15 @@ impl Engine {
         )
     }
 
-    /// Reassigns unfinished tasks whose owners are benched. Mirrors ask the computer that owns
-    /// the shared board to perform the same authenticated change, so ownership never forks.
-    fn reassign_exhausted_tasks(self: &Arc<Self>, conversation: &str, exhausted: &[String]) -> Result<Option<Event>, String> {
+    /// Reassigns unfinished tasks whose owners are benched. The universal board is writable on
+    /// every computer, so a mirrored conversation uses the same local mutation and replication.
+    fn reassign_exhausted_tasks(
+        self: &Arc<Self>,
+        conversation: &str,
+        exhausted: &[String],
+    ) -> Result<Option<Event>, String> {
         let pending = crate::tasks::has_pending_reassignment(self.store.dir(), conversation);
         if exhausted.is_empty() && !pending {
-            return Ok(None);
-        }
-        if crate::peer_sync::is_mirror(conversation) {
-            crate::peer_sync::request_task_reassignment(conversation, exhausted)?;
             return Ok(None);
         }
         let ready = self.ready_task_owners(conversation);
@@ -583,17 +583,6 @@ impl Engine {
         crate::peer_sync::share_board(conversation);
         crate::tasks::acknowledge_reassignment(self.store.dir(), conversation, &note)?;
         Ok(Some(event))
-    }
-
-    /// Applies an authenticated linked computer's exhaustion report on the authoritative board,
-    /// then immediately dispatches the newly assigned local work. Remote assignees wake when the
-    /// resulting board snapshot reaches their computer.
-    pub(crate) fn receive_task_reassignment(self: &Arc<Self>, conversation: &str, exhausted: &[String]) -> Result<Option<Event>, String> {
-        let event = self.reassign_exhausted_tasks(conversation, exhausted)?;
-        if event.is_some() {
-            self.auto_continue(conversation);
-        }
-        Ok(event)
     }
 
     /// Tiered candidate selection: flagship paid models take work first; local offline models act
@@ -1587,12 +1576,12 @@ checking what it would remove (list the folder first), so everything else still 
 
     fn tasks(&self, agent: &'static Agent, reply: &str) -> Option<String> {
         let ops = crate::tasks::task_lines(reply);
-        // In a copy whose board the owning computer keeps, the answer goes there and counts there.
-        let mut notes: Vec<String> = if crate::peer_sync::board_owner(&self.conversation).is_some() {
-            vec![]
-        } else {
-            crate::tasks::apply(self.store.dir(), &self.conversation, agent.id, &ops).ok().flatten().into_iter().collect()
-        };
+        let mut notes: Vec<String> =
+            crate::tasks::apply(self.store.dir(), &self.conversation, agent.id, &ops)
+                .ok()
+                .flatten()
+                .into_iter()
+                .collect();
         if !notes.is_empty() {
             crate::peer_sync::share_board(&self.conversation);
         }

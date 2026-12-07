@@ -8,7 +8,7 @@
 //! owner already has the authoritative tasks.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -24,6 +24,8 @@ const LOCAL_OPEN_IN_PROMPT: usize = 24;
 const NETWORK_BOARD_FILE: &str = "network.tasks.json";
 const NETWORK_BOARD_ID: &str = "network-task-board-v1";
 const NETWORK_BOARD_VERSION: u32 = 1;
+const MAX_TOMBSTONES: usize = 4096;
+const MAX_REPLICA_ID: usize = 96;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -112,6 +114,25 @@ struct StoredBoard {
     imported_legacy: BTreeSet<String>,
     #[serde(default)]
     legacy_migrated: bool,
+    /// Stable identity of this installation's task-board replica. It is never shown to AIs.
+    #[serde(default = "new_replica")]
+    replica: String,
+    /// Lamport clock advanced for every local task mutation.
+    #[serde(default)]
+    counter: u64,
+    /// Highest task number ever allocated, including deleted tasks.
+    #[serde(default)]
+    next_floor: u32,
+    /// Highest number allocated by a local add or legacy migration. Collision-only remaps are
+    /// excluded so rebuilding an unchanged replica cannot move the same task again.
+    #[serde(default)]
+    preferred_floor: u32,
+    /// Merge metadata keyed independently from the human-facing task number.
+    #[serde(default)]
+    records: BTreeMap<String, ReplicaTask>,
+    /// Deleted records stay here so a computer returning after an outage cannot resurrect them.
+    #[serde(default)]
+    tombstones: BTreeMap<String, Tombstone>,
 }
 
 impl Default for StoredBoard {
@@ -122,8 +143,51 @@ impl Default for StoredBoard {
             board: Board::default(),
             imported_legacy: BTreeSet::new(),
             legacy_migrated: false,
+            replica: new_replica(),
+            counter: 0,
+            next_floor: 0,
+            preferred_floor: 0,
+            records: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
         }
     }
+}
+
+fn new_replica() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// A deterministic last-writer-wins revision. The replica id breaks simultaneous-counter ties.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Revision {
+    counter: u64,
+    replica: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReplicaTask {
+    key: String,
+    preferred_id: u32,
+    task: Task,
+    revision: Revision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Tombstone {
+    key: String,
+    preferred_id: u32,
+    revision: Revision,
+}
+
+/// Versioned peer payload for the one network-wide board.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReplicaSnapshot {
+    version: u32,
+    id: String,
+    next_floor: u32,
+    preferred_floor: u32,
+    tasks: Vec<ReplicaTask>,
+    tombstones: Vec<Tombstone>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -246,15 +310,17 @@ pub fn migrate(conversations: &Path) -> Result<Board, String> {
     load_stored(conversations).map(|stored| stored.board)
 }
 
-/// Replaces the universal board with `board`. Peer synchronization still calls this through its
-/// conversation-shaped compatibility API until the network-board protocol lands.
+/// Replaces the materialized board in tests while preserving replica metadata for later merges.
+#[cfg(test)]
 pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Result<bool, String> {
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut stored = load_stored(conversations)?;
     if stored.board == *board {
         return Ok(false);
     }
+    let before = stored.board.clone();
     stored.board = board.clone();
+    record_local_changes(&mut stored, &before)?;
     save_stored(conversations, &stored)?;
     Ok(true)
 }
@@ -284,6 +350,7 @@ pub fn reassign_unavailable(
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pending) = load_pending_reassignment(conversations, conversation)? {
         let mut stored = load_stored(conversations)?;
+        let before = stored.board.clone();
         let board = &mut stored.board;
         let mut changed = false;
         let mut relevant = false;
@@ -307,6 +374,7 @@ pub fn reassign_unavailable(
             relevant = true;
         }
         if changed {
+            record_local_changes(&mut stored, &before)?;
             save_stored(conversations, &stored)?;
         }
         if relevant {
@@ -320,6 +388,7 @@ pub fn reassign_unavailable(
     }
 
     let mut stored = load_stored(conversations)?;
+    let before = stored.board.clone();
     let board = &mut stored.board;
     let mut loads: Vec<usize> = ready
         .iter()
@@ -397,6 +466,7 @@ pub fn reassign_unavailable(
         conversation,
         &PendingReassignment { note: note.clone(), changes: receipt_changes },
     )?;
+    record_local_changes(&mut stored, &before)?;
     save_stored(conversations, &stored)?;
     Ok(Some(note))
 }
@@ -423,6 +493,190 @@ pub fn localize(board: &mut Board, here: &str, from: Option<&str>) {
     }
 }
 
+/// Converts canonical owners in an incoming replica to the handles used on this computer without
+/// changing stable task keys or merge revisions.
+pub fn localize_snapshot(snapshot: &mut ReplicaSnapshot, here: &str, from: &str) {
+    let mut board = Board {
+        tasks: snapshot
+            .tasks
+            .iter()
+            .map(|record| record.task.clone())
+            .collect(),
+        next: snapshot.next_floor,
+    };
+    localize(&mut board, here, Some(from));
+    for (record, task) in snapshot.tasks.iter_mut().zip(board.tasks) {
+        record.task = task;
+    }
+}
+
+/// The complete merge state sent to authenticated linked computers.
+pub fn snapshot(conversations: &Path) -> Result<ReplicaSnapshot, String> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = load_stored(conversations)?;
+    Ok(ReplicaSnapshot {
+        version: stored.version,
+        id: stored.id,
+        next_floor: stored.next_floor,
+        preferred_floor: stored.preferred_floor,
+        tasks: stored.records.into_values().collect(),
+        tombstones: stored.tombstones.into_values().collect(),
+    })
+}
+
+fn valid_replica_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_REPLICA_ID
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn valid_record_key(value: &str) -> bool {
+    let Some((replica, counter)) = value.rsplit_once(':') else {
+        return false;
+    };
+    valid_replica_id(replica)
+        && counter.len() == 16
+        && counter.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && u64::from_str_radix(counter, 16).is_ok_and(|counter| counter > 0 && counter < u64::MAX)
+}
+
+fn validate_snapshot(snapshot: &ReplicaSnapshot) -> Result<(), String> {
+    if snapshot.version != NETWORK_BOARD_VERSION || snapshot.id != NETWORK_BOARD_ID {
+        return Err("The linked computer sent an unsupported task-board version".into());
+    }
+    if snapshot.tasks.len() > MAX_TASKS || snapshot.tombstones.len() > MAX_TOMBSTONES {
+        return Err("The linked task board is larger than the supported limit".into());
+    }
+    let mut keys = HashSet::new();
+    for record in &snapshot.tasks {
+        if !valid_record_key(&record.key)
+            || !valid_replica_id(&record.revision.replica)
+            || record.revision.counter == 0
+            || record.revision.counter == u64::MAX
+            || record.preferred_id == 0
+            || record.task.id == 0
+            || clean(&record.task.title).as_deref() != Some(record.task.title.as_str())
+            || record
+                .task
+                .owner
+                .as_deref()
+                .is_some_and(|owner| clean(owner).as_deref() != Some(owner))
+            || record
+                .task
+                .note
+                .as_deref()
+                .is_some_and(|note| clean(note).as_deref() != Some(note))
+            || clean(&record.task.by).as_deref() != Some(record.task.by.as_str())
+            || !keys.insert(record.key.as_str())
+        {
+            return Err("The linked task board contains an invalid task record".into());
+        }
+    }
+    for tombstone in &snapshot.tombstones {
+        if !valid_record_key(&tombstone.key)
+            || !valid_replica_id(&tombstone.revision.replica)
+            || tombstone.revision.counter == 0
+            || tombstone.revision.counter == u64::MAX
+            || tombstone.preferred_id == 0
+            || !keys.insert(tombstone.key.as_str())
+        {
+            return Err("The linked task board contains an invalid deletion record".into());
+        }
+    }
+    Ok(())
+}
+
+fn trim_replica(stored: &mut StoredBoard) -> Result<(), String> {
+    while stored.records.len() > MAX_TASKS {
+        let Some(key) = stored
+            .records
+            .iter()
+            .min_by_key(|(key, record)| {
+                (
+                    record.task.status != Status::Done,
+                    record.task.updated,
+                    *key,
+                )
+            })
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        let record = stored.records.remove(&key).expect("selected record exists");
+        let revision = tick(stored)?;
+        stored.tombstones.insert(
+            key.clone(),
+            Tombstone {
+                key,
+                preferred_id: record.task.id,
+                revision,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Merges a linked computer's full state. Task and deletion revisions are compared separately,
+/// so snapshots can be replayed in any order and both computers converge after offline edits.
+pub fn merge_snapshot(conversations: &Path, snapshot: &ReplicaSnapshot) -> Result<bool, String> {
+    validate_snapshot(snapshot)?;
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stored = load_stored(conversations)?;
+    let before = stored.clone();
+
+    stored.next_floor = stored.next_floor.max(snapshot.next_floor);
+    stored.preferred_floor = stored.preferred_floor.max(snapshot.preferred_floor);
+    for incoming in &snapshot.tasks {
+        stored.counter = stored.counter.max(incoming.revision.counter);
+        if stored
+            .tombstones
+            .get(&incoming.key)
+            .is_some_and(|tombstone| tombstone.revision >= incoming.revision)
+        {
+            continue;
+        }
+        let newer = stored
+            .records
+            .get(&incoming.key)
+            .is_none_or(|current| incoming.revision > current.revision);
+        if newer {
+            stored.tombstones.remove(&incoming.key);
+            stored
+                .records
+                .insert(incoming.key.clone(), incoming.clone());
+        }
+    }
+    for incoming in &snapshot.tombstones {
+        stored.counter = stored.counter.max(incoming.revision.counter);
+        if stored
+            .tombstones
+            .get(&incoming.key)
+            .is_some_and(|current| current.revision >= incoming.revision)
+        {
+            continue;
+        }
+        if stored
+            .records
+            .get(&incoming.key)
+            .is_none_or(|record| incoming.revision >= record.revision)
+        {
+            stored.records.remove(&incoming.key);
+            stored
+                .tombstones
+                .insert(incoming.key.clone(), incoming.clone());
+        }
+    }
+    trim_replica(&mut stored)?;
+    rebuild_board(&mut stored);
+    if stored == before {
+        return Ok(false);
+    }
+    save_stored(conversations, &stored)?;
+    Ok(true)
+}
+
 /// "claude-lukes-mbp" -> ("claude", "lukes-mbp"), for a known AI on another computer.
 fn split_remote(id: &str) -> Option<(&str, &str)> {
     id.match_indices('-').find_map(|(i, _)| {
@@ -434,6 +688,180 @@ fn split_remote(id: &str) -> Option<(&str, &str)> {
 /// The known council member represented by a local id or a canonical cross-computer task owner.
 pub fn owner_agent(id: &str) -> Option<&str> {
     crate::agents::by_id(id).map(|agent| agent.id).or_else(|| split_remote(id).map(|(agent, _)| agent))
+}
+
+fn tick(stored: &mut StoredBoard) -> Result<Revision, String> {
+    stored.counter = stored
+        .counter
+        .checked_add(1)
+        .ok_or("The task-board revision counter overflowed")?;
+    Ok(Revision {
+        counter: stored.counter,
+        replica: stored.replica.clone(),
+    })
+}
+
+fn new_key(stored: &StoredBoard, revision: &Revision) -> String {
+    format!("{}:{:016x}", stored.replica, revision.counter)
+}
+
+/// Updates merge metadata after an ordinary local mutation of the materialized board.
+fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<(), String> {
+    let old_keys: BTreeMap<u32, String> = stored
+        .records
+        .iter()
+        .map(|(key, record)| (record.task.id, key.clone()))
+        .collect();
+    let before_by_id: BTreeMap<u32, &Task> =
+        before.tasks.iter().map(|task| (task.id, task)).collect();
+    let after_ids: HashSet<u32> = stored.board.tasks.iter().map(|task| task.id).collect();
+
+    for old in &before.tasks {
+        if after_ids.contains(&old.id) {
+            continue;
+        }
+        let Some(key) = old_keys.get(&old.id).cloned() else {
+            continue;
+        };
+        let preferred_id = old.id;
+        let revision = tick(stored)?;
+        stored.records.remove(&key);
+        stored.tombstones.insert(
+            key.clone(),
+            Tombstone {
+                key,
+                preferred_id,
+                revision,
+            },
+        );
+    }
+
+    for task in stored.board.tasks.clone() {
+        if let Some(key) = old_keys.get(&task.id) {
+            if before_by_id.get(&task.id).is_some_and(|old| **old == task) {
+                continue;
+            }
+            let revision = tick(stored)?;
+            if let Some(record) = stored.records.get_mut(key) {
+                record.task = task;
+                record.revision = revision;
+            }
+        } else {
+            let revision = tick(stored)?;
+            let key = new_key(stored, &revision);
+            stored.preferred_floor = stored.preferred_floor.max(task.id);
+            stored.records.insert(
+                key.clone(),
+                ReplicaTask {
+                    key,
+                    preferred_id: task.id,
+                    task,
+                    revision,
+                },
+            );
+        }
+    }
+    stored.next_floor = stored.next_floor.max(stored.board.next);
+    rebuild_board(stored);
+    Ok(())
+}
+
+/// Assigns human-facing numbers from stable keys. Existing preferred numbers win by key order;
+/// simultaneous offline additions using the same number are placed after the highest reserved
+/// number identically on every computer.
+fn rebuild_board(stored: &mut StoredBoard) {
+    stored.records.retain(|key, record| {
+        !stored
+            .tombstones
+            .get(key)
+            .is_some_and(|tombstone| tombstone.revision >= record.revision)
+    });
+    let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for (key, record) in &stored.records {
+        groups
+            .entry(record.preferred_id)
+            .or_default()
+            .push(key.clone());
+    }
+    for keys in groups.values_mut() {
+        keys.sort();
+    }
+    let deleted_ids: HashSet<u32> = stored
+        .tombstones
+        .values()
+        .map(|tombstone| tombstone.preferred_id)
+        .collect();
+    let max_reserved = groups
+        .keys()
+        .copied()
+        .chain(deleted_ids.iter().copied())
+        .chain(std::iter::once(stored.preferred_floor))
+        .max()
+        .unwrap_or(0);
+    let mut assigned = BTreeMap::<String, u32>::new();
+    let mut overflow = Vec::new();
+    for (preferred, keys) in groups {
+        if preferred > 0 && !deleted_ids.contains(&preferred) {
+            if let Some(winner) = keys.first() {
+                assigned.insert(winner.clone(), preferred);
+            }
+            overflow.extend(keys.into_iter().skip(1));
+        } else {
+            overflow.extend(keys);
+        }
+    }
+    overflow.sort();
+    let mut next = max_reserved;
+    for key in overflow {
+        let Some(candidate) = next.checked_add(1) else {
+            break;
+        };
+        next = candidate;
+        assigned.insert(key, next);
+    }
+    let mut tasks = Vec::with_capacity(stored.records.len());
+    for (key, record) in &mut stored.records {
+        let Some(id) = assigned.get(key).copied() else {
+            continue;
+        };
+        record.task.id = id;
+        tasks.push(record.task.clone());
+    }
+    tasks.sort_by_key(|task| task.id);
+    stored.next_floor = stored
+        .next_floor
+        .max(next)
+        .max(tasks.iter().map(|task| task.id).max().unwrap_or(0));
+    stored.board = Board {
+        tasks,
+        next: stored.next_floor,
+    };
+}
+
+fn initialize_records(stored: &mut StoredBoard) -> Result<bool, String> {
+    stored.next_floor = stored.next_floor.max(stored.board.next);
+    if !stored.records.is_empty() {
+        return Ok(false);
+    }
+    stored.preferred_floor = stored.preferred_floor.max(stored.board.next);
+    if stored.board.tasks.is_empty() {
+        return Ok(false);
+    }
+    for task in stored.board.tasks.clone() {
+        let revision = tick(stored)?;
+        let key = new_key(stored, &revision);
+        stored.records.insert(
+            key.clone(),
+            ReplicaTask {
+                key,
+                preferred_id: task.id,
+                task,
+                revision,
+            },
+        );
+    }
+    rebuild_board(stored);
+    Ok(true)
 }
 
 fn save_stored(conversations: &Path, stored: &StoredBoard) -> Result<(), String> {
@@ -462,14 +890,18 @@ fn load_stored(conversations: &Path) -> Result<StoredBoard, String> {
             board_path.display()
         ));
     }
-    if stored.legacy_migrated {
-        return Ok(stored);
+    let mut changed = false;
+    if !stored.legacy_migrated {
+        import_legacy(conversations, &mut stored)?;
+        stored.legacy_migrated = true;
+        stored.board.trim();
+        changed = true;
     }
-
-    import_legacy(conversations, &mut stored)?;
-    stored.legacy_migrated = true;
-    stored.board.trim();
-    save_stored(conversations, &stored)?;
+    changed |= initialize_records(&mut stored)?;
+    rebuild_board(&mut stored);
+    if changed {
+        save_stored(conversations, &stored)?;
+    }
     Ok(stored)
 }
 
@@ -563,6 +995,7 @@ pub fn apply(
     }
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut stored = load_stored(conversations)?;
+    let before = stored.board.clone();
     let board = &mut stored.board;
     let now = crate::store::now_ms();
     let said: Vec<String> = ops
@@ -576,6 +1009,7 @@ pub fn apply(
     // A hand-off to "@claude-<this computer>" means this computer's own Claude.
     localize(board, &crate::prompt::here_slug(), None);
     let progress = board.progress();
+    record_local_changes(&mut stored, &before)?;
     save_stored(conversations, &stored)?;
     Ok(Some(format!(
         "Tasks: {} {}. {}",
@@ -605,6 +1039,7 @@ pub fn stage_plan(
 
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut stored = load_stored(conversations)?;
+    let before = stored.board.clone();
     let board = &mut stored.board;
     let mut known: std::collections::HashSet<_> = board.tasks.iter().map(|task| task.title.to_lowercase()).collect();
     let total = titles.len();
@@ -624,6 +1059,7 @@ pub fn stage_plan(
         board.tasks[index].priority = priority;
     }
     let progress = board.progress();
+    record_local_changes(&mut stored, &before)?;
     save_stored(conversations, &stored)?;
     let noun = if receipt.added == 1 { "task" } else { "tasks" };
     let note = format!("Tasks: The human staged {} unassigned {noun}. {progress}", receipt.added);
@@ -1173,8 +1609,8 @@ mod tests {
             migrated.tasks.iter().map(|task| (task.id, task.title.as_str())).collect::<Vec<_>>(),
             vec![
                 (3, "First local task"),
-                (9, "Colliding local task"),
                 (8, "Unique local task"),
+                (9, "Colliding local task"),
             ]
         );
         assert_eq!(migrated.next, 9);
@@ -1204,6 +1640,164 @@ mod tests {
         assert_eq!(load(&conversations, "another-conversation"), migrated);
         assert!(!load(&conversations, "a").tasks.iter().any(|task| task.title == "Late legacy edit"));
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn replica_snapshots_converge_after_simultaneous_offline_additions() {
+        let a = dir();
+        let b = dir();
+        apply(
+            &a,
+            "first",
+            "human",
+            &[Op::Add {
+                title: "Shared base".into(),
+                owner: None,
+                priority: Priority::Normal,
+            }],
+        )
+        .unwrap();
+        merge_snapshot(&b, &snapshot(&a).unwrap()).unwrap();
+
+        for (directory, title) in [(&a, "Mac offline task"), (&b, "PC offline task")] {
+            apply(
+                directory,
+                "any-conversation",
+                "human",
+                &[Op::Add {
+                    title: title.into(),
+                    owner: None,
+                    priority: Priority::Normal,
+                }],
+            )
+            .unwrap();
+        }
+
+        let from_a = snapshot(&a).unwrap();
+        let from_b = snapshot(&b).unwrap();
+        assert!(merge_snapshot(&a, &from_b).unwrap());
+        assert!(merge_snapshot(&b, &from_a).unwrap());
+
+        let a_board = load(&a, "one");
+        let b_board = load(&b, "two");
+        assert_eq!(a_board, b_board);
+        assert_eq!(
+            a_board.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(a_board
+            .tasks
+            .iter()
+            .any(|task| task.title == "Mac offline task"));
+        assert!(a_board
+            .tasks
+            .iter()
+            .any(|task| task.title == "PC offline task"));
+        assert_eq!(snapshot(&a).unwrap(), snapshot(&b).unwrap());
+        let _ = std::fs::remove_dir_all(a);
+        let _ = std::fs::remove_dir_all(b);
+    }
+
+    #[test]
+    fn concurrent_edits_use_one_deterministic_revision_on_every_replica() {
+        let a = dir();
+        let b = dir();
+        apply(
+            &a,
+            "first",
+            "human",
+            &[Op::Add {
+                title: "Resolve conflict".into(),
+                owner: None,
+                priority: Priority::Normal,
+            }],
+        )
+        .unwrap();
+        merge_snapshot(&b, &snapshot(&a).unwrap()).unwrap();
+
+        apply(&a, "first", "human", &[Op::Done { task: "#1".into() }]).unwrap();
+        apply(
+            &b,
+            "second",
+            "human",
+            &[Op::Priority {
+                task: "#1".into(),
+                priority: Priority::High,
+            }],
+        )
+        .unwrap();
+
+        let from_a = snapshot(&a).unwrap();
+        let from_b = snapshot(&b).unwrap();
+        merge_snapshot(&a, &from_b).unwrap();
+        merge_snapshot(&b, &from_a).unwrap();
+        assert_eq!(load(&a, "first"), load(&b, "second"));
+        assert_eq!(snapshot(&a).unwrap(), snapshot(&b).unwrap());
+
+        let task = load(&a, "first").tasks.remove(0);
+        assert!(
+            (task.status == Status::Done && task.priority == Priority::Normal)
+                || (task.status == Status::Todo && task.priority == Priority::High)
+        );
+        let _ = std::fs::remove_dir_all(a);
+        let _ = std::fs::remove_dir_all(b);
+    }
+
+    #[test]
+    fn deletion_tombstones_prevent_stale_snapshot_resurrection() {
+        let a = dir();
+        let b = dir();
+        apply(
+            &a,
+            "first",
+            "human",
+            &[Op::Add {
+                title: "Delete everywhere".into(),
+                owner: None,
+                priority: Priority::Normal,
+            }],
+        )
+        .unwrap();
+        let stale = snapshot(&a).unwrap();
+        merge_snapshot(&b, &stale).unwrap();
+        apply(&a, "first", "human", &[Op::Drop { task: "#1".into() }]).unwrap();
+        let deletion = snapshot(&a).unwrap();
+
+        assert!(!merge_snapshot(&a, &stale).unwrap());
+        assert!(merge_snapshot(&b, &deletion).unwrap());
+        assert!(load(&a, "first").tasks.is_empty());
+        assert!(load(&b, "second").tasks.is_empty());
+        assert!(!merge_snapshot(&b, &stale).unwrap());
+        assert_eq!(snapshot(&a).unwrap(), snapshot(&b).unwrap());
+        let _ = std::fs::remove_dir_all(a);
+        let _ = std::fs::remove_dir_all(b);
+    }
+
+    #[test]
+    fn owner_handles_round_trip_through_different_computer_views() {
+        let a = dir();
+        let b = dir();
+        apply(
+            &a,
+            "first",
+            "gpt",
+            &[Op::Take {
+                task: "Portable owner".into(),
+            }],
+        )
+        .unwrap();
+
+        let mut from_pc = snapshot(&a).unwrap();
+        localize_snapshot(&mut from_pc, "macbook", "pc");
+        merge_snapshot(&b, &from_pc).unwrap();
+        assert_eq!(load(&b, "second").tasks[0].owner.as_deref(), Some("gpt-pc"));
+
+        let mut from_mac = snapshot(&b).unwrap();
+        localize_snapshot(&mut from_mac, "pc", "macbook");
+        assert!(!merge_snapshot(&a, &from_mac).unwrap());
+        assert_eq!(load(&a, "first").tasks[0].owner.as_deref(), Some("gpt"));
+        let _ = std::fs::remove_dir_all(a);
+        let _ = std::fs::remove_dir_all(b);
     }
 
     #[test]
