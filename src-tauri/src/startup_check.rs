@@ -1,5 +1,6 @@
 //! The startup check: each time Consilium starts, it checks every connection it depends on
-//! (Signal, linked computers, each council AI, the internet and GitHub's checks), posts the result
+//! (Signal, linked computers, each council AI, the internet and GitHub's checks) and scans for
+//! crypto-miners (report-only, see `miner_scan`), posts the result
 //! as a Consilium note in the newest conversation and sends it to the Consilium Signal group.
 //! It waits for Signal and linked computers to come up first, so something that is merely still
 //! starting isn't reported as broken.
@@ -329,6 +330,8 @@ async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>, w
         lines.push(line(Mark::Info, "AIs: nobody is in the council yet."));
     }
     lines.extend(ais.into_iter().map(|(_, l)| l));
+    // Report-only; runs beside the internet and CI checks so a slow scan doesn't hold them up.
+    let miners = tauri::async_runtime::spawn_blocking(crate::miner_scan::lines);
     let blocking = tauri::async_runtime::spawn_blocking(move || {
         let mut l = vec![internet_line()];
         if let Some(ws) = workspace {
@@ -339,6 +342,8 @@ async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>, w
     .await
     .unwrap_or_default();
     lines.extend(blocking);
+    // A clean report and a scan that never finished mustn't look alike.
+    lines.extend(miners.await.unwrap_or_else(|_| vec![line(Mark::Info, "Crypto-miner scan didn't finish.")]));
     if let Some(s) = crate::update::staged(data) {
         lines.push(line(Mark::Info, format!("Update Now · {} is ready to install (you have {}).", s.version, s.current)));
     }
