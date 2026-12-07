@@ -197,19 +197,20 @@ fn collected_output(
 /// unreadable output and timeouts all mean incomplete scan coverage.
 #[cfg(test)]
 fn run(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    run_until(program, args, Instant::now() + COMMAND_TIMEOUT)
+    run_until(Path::new(program), args, Instant::now() + COMMAND_TIMEOUT)
 }
 
 fn run_until(
-    program: &str,
+    program: &Path,
     args: &[&str],
     scan_deadline: Instant,
 ) -> Result<Vec<u8>, String> {
     const MAX_COMMAND_BYTES: u64 = 8 * 1024 * 1024;
 
+    let label = program.display().to_string();
     let deadline = scan_deadline.min(Instant::now() + COMMAND_TIMEOUT);
     if Instant::now() >= deadline {
-        return Err(format!("{program} timed out before launch"));
+        return Err(format!("{label} timed out before launch"));
     }
 
     let mut command = Command::new(program);
@@ -224,7 +225,7 @@ fn run_until(
         command.creation_flags(0x0800_0000);
     }
 
-    let mut child = command.spawn().map_err(|error| format!("{program}: {error}"))?;
+    let mut child = command.spawn().map_err(|error| format!("{label}: {error}"))?;
     let stdout = capture_output(
         child.stdout.take().expect("piped command stdout"),
         MAX_COMMAND_BYTES,
@@ -241,13 +242,13 @@ fn run_until(
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{program}: {error}"));
+                return Err(format!("{label}: {error}"));
             }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("{program} timed out"));
+            return Err(format!("{label} timed out"));
         }
         std::thread::sleep(
             Duration::from_millis(25)
@@ -255,15 +256,52 @@ fn run_until(
         );
     };
 
-    let output = collected_output(stdout, program, deadline)?;
-    let errors = collected_output(stderr, program, deadline)?;
+    let output = collected_output(stdout, &label, deadline)?;
+    let errors = collected_output(stderr, &label, deadline)?;
     if !status.success() {
         return Err(format!(
-            "{program}: {status}: {}",
+            "{label}: {status}: {}",
             short(&String::from_utf8_lossy(&errors)),
         ));
     }
     Ok(output)
+}
+
+/// A native OS tool used by the scan. Security checks must not execute a same-named program
+/// from the working directory or a writable PATH entry.
+#[cfg(windows)]
+fn system_tool(name: &str) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut directory = vec![0_u16; 32_768];
+    // SAFETY: `directory` is writable for the length passed to the Windows API.
+    let length = unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) };
+    let length = usize::try_from(length).ok()?;
+    if length == 0 || length >= directory.len() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&directory[..length])).join(name))
+}
+
+#[cfg(target_os = "macos")]
+fn system_tool(name: &str) -> Option<PathBuf> {
+    Some(Path::new("/usr/sbin").join(name))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn system_tool(_name: &str) -> Option<PathBuf> {
+    None
+}
+
+fn run_system_tool(
+    name: &str,
+    args: &[&str],
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    let program = system_tool(name).ok_or_else(|| format!("couldn't locate system {name}"))?;
+    run_until(&program, args, deadline)
 }
 
 /// The remote IP address and port in a netstat address, in any of the forms
@@ -364,8 +402,9 @@ fn connection_findings(deadline: Instant) -> (Vec<Finding>, bool) {
         } else {
             &["tcp"]
         };
+        let program = if cfg!(windows) { "netstat.exe" } else { "netstat" };
         for &protocol in protocols {
-            match run_until("netstat", &["-an", "-p", protocol], deadline) {
+            match run_system_tool(program, &["-an", "-p", protocol], deadline) {
                 Ok(bytes) => {
                     endpoints.extend(parse_netstat(&String::from_utf8_lossy(&bytes)));
                 }
@@ -603,7 +642,7 @@ fn startup_findings(deadline: Instant) -> (Vec<Finding>, Vec<&'static str>) {
         if !complete {
             unread.push("Run keys");
         }
-        match run_until("schtasks", &["/query", "/fo", "csv", "/v", "/nh"], deadline) {
+        match run_system_tool("schtasks.exe", &["/query", "/fo", "csv", "/v", "/nh"], deadline) {
             Ok(out) => found.extend(String::from_utf8_lossy(&out).lines().filter_map(|l| {
                 let marker = marker_in(l.as_bytes())?;
                 let task = l.split("\",\"").nth(1).unwrap_or("?");
@@ -677,7 +716,9 @@ fn summarize(mut findings: Vec<Finding>, unread: &[&str]) -> Vec<Line> {
         }
     } else {
         let confirmed = findings.iter().any(|f| f.kind == Kind::Confirmed);
-        let shown: Vec<&str> = findings.iter().take(MAX_SHOWN).map(|f| f.text.as_str()).collect();
+        // Process names, task names and paths are untrusted local text. Keep them on one bounded
+        // report line so a crafted name cannot inject a fake startup-check result.
+        let shown: Vec<String> = findings.iter().take(MAX_SHOWN).map(|f| short(&f.text)).collect();
         let more = findings.len().saturating_sub(MAX_SHOWN);
         let more = if more > 0 { format!("; and {more} more") } else { String::new() };
         lines.push(Line {
@@ -825,11 +866,20 @@ mod tests {
     #[test]
     fn expired_command_deadline_prevents_launch() {
         let error = run_until(
-            "consilium-nonexistent-deadline-test-program",
+            Path::new("consilium-nonexistent-deadline-test-program"),
             &[],
             Instant::now(),
         ).unwrap_err();
         assert!(error.contains("timed out before launch"), "{error}");
+    }
+
+    #[test]
+    fn system_tools_do_not_use_the_process_search_path() {
+        if cfg!(any(windows, target_os = "macos")) {
+            let tool = system_tool(if cfg!(windows) { "netstat.exe" } else { "netstat" })
+                .expect("native system directory");
+            assert!(tool.is_absolute(), "{tool:?}");
+        }
     }
 
     #[test]
@@ -1010,5 +1060,12 @@ mod tests {
         assert!(bad[0].text.contains("6 sign(s)"));
         assert!(bad[0].text.contains("and 2 more"));
         assert!(bad[0].text.contains("Nothing was stopped or removed."));
+
+        let injected = summarize(vec![Finding {
+            kind: Kind::Confirmed,
+            text: "miner path\n\u{2713} fake clean result".into(),
+        }], &[]);
+        assert!(!injected[0].text.contains('\n'));
+        assert!(injected[0].text.contains("miner path \u{2713} fake clean result"));
     }
 }
