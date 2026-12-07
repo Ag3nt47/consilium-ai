@@ -30,7 +30,7 @@ test("disconnects, known gaps and unavailable evidence have distinct accessible 
   assert.match(offline.reason, /reconnect/);
   const gap = conversationSyncBadge(shared(true, false));
   assert.match(gap.label, /out of sync/);
-  assert.match(gap.reason, /same chat and title/);
+  assert.match(gap.reason, /same messages, files and title/);
   const unknown = conversationSyncBadge(shared(true, true), false);
   assert.equal(unknown.state, "unavailable");
   assert.equal(unknown.mark, "✕");

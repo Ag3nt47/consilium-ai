@@ -1,4 +1,4 @@
-/** A shared chat is green only after the backend verifies its connection and reconciliation. */
+/** A shared chat earns a green check only after verified connection and reconciliation. */
 export function conversationSyncBadge(status, verified = true) {
   if (status?.shared !== true) return null;
   if (!verified || status.verified === false) return {
@@ -11,11 +11,11 @@ export function conversationSyncBadge(status, verified = true) {
   };
   if (status.synced !== true) return {
     state: "syncing", mark: "✕", label: "Shared chat: out of sync",
-    reason: "Connected, but the linked computers have not confirmed the same chat and title yet.",
+    reason: "Connected, but the linked computers have not confirmed the same messages, files and title yet.",
   };
   return {
     state: "synced", mark: "✓", label: "Shared chat: connected and in sync",
-    reason: "The linked computers have confirmed the same chat and title.",
+    reason: "The linked computers have confirmed the same messages, files and title.",
   };
 }
 
