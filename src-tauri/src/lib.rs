@@ -663,9 +663,6 @@ async fn tasks_apply(state: State<'_, AppState>, id: String, op: tasks::Op) -> R
     }
     let engine = state.engine.clone();
     ui_request::blocking(move || {
-        if let Some(owner) = peer_sync::board_owner(&id) {
-            return Err(format!("This board is kept on {owner}, so every computer sees the same tasks. Change it there, or ask an AI here with a TASK line."));
-        }
         let dir = engine.store.dir();
         if let Some(note) = tasks::apply(dir, &id, "human", &[op])? {
             engine.note(&id, &note)?;
@@ -684,9 +681,6 @@ async fn tasks_stage_plan(
     }
     let engine = state.engine.clone();
     ui_request::blocking(move || {
-        if let Some(owner) = peer_sync::board_owner(&id) {
-            return Err(format!("This board is kept on {owner}. Open the conversation there to stage the plan."));
-        }
         engine.store.meta(&id)?;
         let (receipt, note) = tasks::stage_plan(engine.store.dir(), &id, &plan, priority)?;
         if let Some(note) = note {
