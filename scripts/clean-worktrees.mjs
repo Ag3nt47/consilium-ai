@@ -12,11 +12,29 @@
 // Its branch is always kept, so `git worktree add <path> <branch>` brings it back.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
 /** A worktree an AI created today may simply not have its first commit yet. */
 export const WORKTREE_MIN_IDLE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * One spelling of a folder, to compare paths from git with paths from the system: links and
+ * Windows short names (RUNNER~1) are resolved, and Windows letter case is ignored.
+ */
+export function samePathKey(path) {
+  let real = resolve(path);
+  try {
+    real = realpathSync.native(real);
+  } catch {}
+  return process.platform === "win32" ? real.toLowerCase() : real;
+}
+
+/** Whether `inner` is `outer` or a folder inside it. */
+export function isInside(inner, outer) {
+  const [a, b] = [samePathKey(inner), samePathKey(outer)];
+  return a === b || a.startsWith(b + "/") || a.startsWith(b + "\\");
+}
 
 /** Runs git in `cwd` and returns its output. Never takes locks or prompts, so it is safe beside a working AI. */
 export function runGit(cwd, args) {
@@ -123,7 +141,6 @@ export function inspectWorktrees(repo, opts = {}) {
   const { git = runGit, nowMs = Date.now(), minIdleMs = WORKTREE_MIN_IDLE_MS, force = false, cwd = process.cwd() } = opts;
   const worktrees = listWorktrees(repo, git);
   const base = opts.base ?? defaultBase(repo, git);
-  const here = resolve(cwd);
   return worktrees.map((wt) => {
     const path = resolve(wt.path);
     const info = { ...wt, path, base, state: "unknown", removable: false, reason: "" };
@@ -137,7 +154,7 @@ export function inspectWorktrees(repo, opts = {}) {
     if (verdict.state === "unmerged") return { ...info, reason: `${verdict.commits} commit(s) not on ${base}` };
     if (verdict.state !== "finished") return { ...info, reason: "git could not inspect it" };
     if (wt.locked) return { ...info, reason: "locked" };
-    if (here === path || here.startsWith(path + "/") || here.startsWith(path + "\\")) return { ...info, reason: "in use by this command" };
+    if (isInside(cwd, path)) return { ...info, reason: "in use by this command" };
     const idleMs = nowMs - worktreeLastUsedMs(path, git);
     if (!force && idleMs < minIdleMs) return { ...info, reason: "used in the last day" };
     return { ...info, removable: true, reason: `all work is on ${base}` };

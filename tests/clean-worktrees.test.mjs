@@ -6,22 +6,31 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findCleanableTargets, healthReport, runClean } from "../scripts/clean.mjs";
-import { inspectWorktrees, listWorktrees, worktreeState } from "../scripts/clean-worktrees.mjs";
+import { cleanupDue, cleanupNote, findCleanableTargets, healthReport, markCleaned, newestConversation, postNote, runClean } from "../scripts/clean.mjs";
+import { inspectWorktrees, isInside, listWorktrees, samePathKey, worktreeState } from "../scripts/clean-worktrees.mjs";
 
 const DAY = 24 * 60 * 60 * 1000;
-const IDENTITY = {
+// Every git here, the cleanup's own included, ignores the machine's git settings: a fixed
+// identity, no line-ending conversion and no signing, the same on macOS, Windows and Linux.
+const settings = join(mkdtempSync(join(tmpdir(), "consilium-test-gitconfig-")), "config");
+writeFileSync(settings, "[core]\n\tautocrlf = false\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n");
+Object.assign(process.env, {
   GIT_AUTHOR_NAME: "Test",
   GIT_AUTHOR_EMAIL: "test@localhost",
   GIT_COMMITTER_NAME: "Test",
   GIT_COMMITTER_EMAIL: "test@localhost",
-  GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+  GIT_CONFIG_GLOBAL: settings,
   GIT_CONFIG_NOSYSTEM: "1",
-};
+});
+process.on("exit", () => rmSync(join(settings, ".."), { recursive: true, force: true }));
 
 function git(cwd, ...args) {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: { ...process.env, ...IDENTITY }, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
+
+/** Git and the system may spell one folder differently (links, Windows short names and case). */
+const key = samePathKey;
+const at = (list, path) => list.find((wt) => key(wt.path) === key(path));
 
 function commit(cwd, file, text, message) {
   writeFileSync(join(cwd, file), text);
@@ -31,7 +40,7 @@ function commit(cwd, file, text, message) {
 
 /** A repository on `main` with one commit, in its own temporary folder. */
 function fixture() {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "consilium-test-worktrees-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "consilium-test-worktrees-")));
   const repo = join(home, "app");
   mkdirSync(repo);
   git(repo, "init", "-q", "-b", "main");
@@ -74,9 +83,9 @@ test("lists every worktree with the main checkout first", () => {
     const path = f.worktree("one");
     const list = listWorktrees(f.repo);
     assert.equal(list.length, 2);
-    assert.equal(realpathSync(list[0].path), f.repo);
+    assert.equal(key(list[0].path), key(f.repo));
     assert.equal(list[0].main, true);
-    assert.equal(realpathSync(list[1].path), path);
+    assert.equal(key(list[1].path), key(path));
     assert.equal(list[1].branch, "ai/test/one");
     assert.equal(list[1].main, false);
   } finally {
@@ -128,12 +137,12 @@ test("a worktree used in the last day stays, even when it has nothing to lose", 
   const f = fixture();
   try {
     const path = f.worktree("just-created");
-    const now = inspectWorktrees(f.repo).find((wt) => wt.path === path);
+    const now = at(inspectWorktrees(f.repo), path);
     assert.equal(now.state, "finished");
     assert.equal(now.removable, false, "an AI may be about to start work in it");
     assert.match(now.reason, /last day/);
 
-    const later = inspectWorktrees(f.repo, { nowMs: Date.now() + 2 * DAY }).find((wt) => wt.path === path);
+    const later = at(inspectWorktrees(f.repo, { nowMs: Date.now() + 2 * DAY }), path);
     assert.equal(later.removable, true);
   } finally {
     f.done();
@@ -147,7 +156,7 @@ test("the main checkout, locked worktrees and the folder the command runs in are
     git(f.repo, "worktree", "lock", locked);
     const here = f.worktree("here");
     const inspected = inspectWorktrees(f.repo, { nowMs: Date.now() + 2 * DAY, cwd: join(here, "src") });
-    const of = (path) => inspected.find((wt) => wt.path === path);
+    const of = (path) => at(inspected, path);
     assert.equal(of(f.repo).state, "main");
     assert.equal(of(f.repo).removable, false);
     assert.equal(of(locked).removable, false);
@@ -172,7 +181,7 @@ test("cleanup removes finished worktrees, keeps their branches, and leaves unfin
     writeFileSync(join(dirty, "notes.txt"), "keep me\n");
 
     const preview = quiet(() => runClean(clean(f, { dryRun: true })));
-    assert.deepEqual(preview.targets.map((t) => t.path), [finished]);
+    assert.deepEqual(preview.targets.map((t) => key(t.path)), [key(finished)]);
     assert.ok(existsSync(finished), "a dry run removes nothing");
 
     const result = quiet(() => runClean(clean(f)));
@@ -212,7 +221,7 @@ test("an unfinished worktree keeps its source but gives up a day-old build cache
     assert.deepEqual(findCleanableTargets(clean(f, { nowMs: now })), [], "a cache built today may be in use");
 
     const targets = findCleanableTargets(clean(f, { nowMs: now + 2 * DAY }));
-    assert.deepEqual(targets.map((t) => [t.path, t.category]), [[cache, "idle worktree build cache"]]);
+    assert.deepEqual(targets.map((t) => [key(t.path), t.category]), [[key(cache), "idle worktree build cache"]]);
     assert.deepEqual(findCleanableTargets(clean(f, { nowMs: now + 2 * DAY, buildActive: true })), [], "never during a build");
 
     quiet(() => runClean(clean(f, { nowMs: now + 2 * DAY })));
@@ -224,7 +233,7 @@ test("an unfinished worktree keeps its source but gives up a day-old build cache
 });
 
 test("app-data upkeep keeps recent safety snapshots and never touches conversations", () => {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "consilium-test-data-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "consilium-test-data-")));
   try {
     const data = join(home, "data");
     const now = Date.now();
@@ -289,5 +298,101 @@ test("the health report names what slows a long-running council down", () => {
     assert.deepEqual(roomy.warnings, []);
   } finally {
     f.done();
+  }
+});
+
+test("folders are compared the way the system sees them", () => {
+  const f = fixture();
+  try {
+    const inner = join(f.repo, "src");
+    mkdirSync(inner);
+    assert.ok(isInside(inner, f.repo));
+    assert.ok(isInside(f.repo, f.repo));
+    assert.ok(!isInside(f.repo, inner));
+    assert.ok(!isInside(`${f.repo}-other`, f.repo), "a sibling whose name starts the same is outside");
+  } finally {
+    f.done();
+  }
+});
+
+test("a scheduled cleanup is due on its first check, every N days, and sooner on a nearly full disk", () => {
+  const data = mkdtempSync(join(tmpdir(), "consilium-test-due-"));
+  try {
+    const now = Date.now();
+    const GB = 1024 ** 3;
+    assert.equal(cleanupDue(join(data, "missing"), 2, now), "first", "it never ran");
+    markCleaned(data, now);
+    assert.equal(cleanupDue(data, 2, now + DAY), null, "checked the next day");
+    assert.equal(cleanupDue(data, 2, now + 2 * DAY - 60_000), "interval", "two days later, at the same time of day");
+    assert.equal(cleanupDue(data, 2, now + 5 * DAY), "interval", "the computer was off for days");
+    assert.equal(cleanupDue(data, 1, now + DAY), "interval");
+    assert.equal(cleanupDue(data, 2, now - DAY), "first", "the clock was set back: not a recent run");
+
+    assert.equal(cleanupDue(data, 2, now + DAY, 5 * GB), "low-disk", "a nearly full disk brings it forward");
+    assert.equal(cleanupDue(data, 2, now + DAY, 50 * GB), null, "a disk with room does not");
+    assert.equal(cleanupDue(data, 2, now + 60 * 60 * 1000, 5 * GB), null, "but not again an hour after a cleanup that could not free enough");
+
+    writeFileSync(join(data, "clean-last-run.txt"), "not a time");
+    assert.equal(cleanupDue(data, 2, now), "first");
+  } finally {
+    rmSync(data, { recursive: true, force: true });
+  }
+});
+
+test("the chat notice says what was done and is silent about a run that did not matter", () => {
+  const GB = 1024 ** 3;
+  const worktree = { path: "/w/a", category: "finished worktree", bytes: GB, worktreeOf: "/repo" };
+  const cache = { path: "/w/b/src-tauri/target", category: "idle worktree build cache", bytes: 3 * GB };
+  const temp = { path: "/tmp/stage.log", category: "temporary artifact", bytes: 10 };
+
+  const big = cleanupNote({
+    reason: "low-disk",
+    computer: "Test-Mac",
+    result: { count: 3, totalBytes: 4 * GB + 10, removed: [worktree, cache, temp] },
+    freeBefore: 5 * GB,
+    freeAfter: 9 * GB,
+    warnings: ["Conversation abc is 14.8 MB (7599 entries). Start a new one with `New conversation`."],
+  });
+  assert.match(big, /^\[Consilium cleanup on Test-Mac \| automatic\] Ran because free disk space was down to 5\.00 GB\./);
+  assert.match(big, /Removed 1 finished worktree\(s\), branches kept, 1 idle build cache\(s\), 1 old snapshot\(s\) and temporary item\(s\) and freed 4\.00 GB\./);
+  assert.match(big, /9\.00 GB is free now\./);
+  assert.match(big, /Conversations and task boards were not touched/);
+  assert.match(big, /Still needs attention: Conversation abc is 14\.8 MB/);
+  assert.ok(!big.includes("\n") && !big.includes("`"), "one paragraph with nothing a chat would run");
+  assert.doesNotMatch(big, /^\s*(TASK|REQUEST):/im);
+
+  const small = { count: 1, totalBytes: 10, removed: [temp] };
+  assert.equal(cleanupNote({ reason: "interval", computer: "c", result: small, freeBefore: 50 * GB, freeAfter: 50 * GB }), null);
+  assert.match(cleanupNote({ reason: "interval", computer: "c", result: { count: 1, totalBytes: GB, removed: [worktree] }, freeBefore: null, freeAfter: null }), /the scheduled upkeep was due/);
+  assert.match(cleanupNote({ reason: "low-disk", computer: "c", result: { count: 0, totalBytes: 0, removed: [] }, freeBefore: GB, freeAfter: GB }), /Nothing could be removed safely\./);
+});
+
+test("the notice goes to the conversation used last, through the consilium command", () => {
+  const data = mkdtempSync(join(tmpdir(), "consilium-test-note-"));
+  try {
+    assert.equal(newestConversation(data), null);
+    assert.equal(postNote(data, "hello"), "there is no conversation to post in");
+
+    const dir = join(data, "conversations");
+    mkdirSync(dir);
+    const older = "11111111-1111-4111-8111-111111111111";
+    const newer = "22222222-2222-4222-8222-222222222222";
+    writeFileSync(join(dir, `${older}.json`), JSON.stringify({ id: older, updated: 100 }));
+    writeFileSync(join(dir, `${newer}.json`), JSON.stringify({ id: newer, updated: 200 }));
+    writeFileSync(join(dir, "auto-run.json"), JSON.stringify({ updated: 999 }));
+    writeFileSync(join(dir, `${older}.tasks.json`), "{}");
+    assert.equal(newestConversation(data), newer);
+
+    const calls = [];
+    const missing = Object.assign(new Error("not found"), { code: "ENOENT" });
+    const exec = (command, args) => {
+      calls.push([command, ...args]);
+      if (command === "first") throw missing;
+    };
+    assert.equal(postNote(data, "hello", { commands: ["first", "second"], exec }), null);
+    assert.deepEqual(calls, [["first", "say", "-c", newer, "hello"], ["second", "say", "-c", newer, "hello"]]);
+    assert.equal(postNote(data, "hello", { commands: ["first"], exec }), "the consilium command was not found");
+  } finally {
+    rmSync(data, { recursive: true, force: true });
   }
 });

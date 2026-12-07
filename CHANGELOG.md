@@ -12,8 +12,11 @@
   each time.
 - **Long-run cleanup**: `npm run health` reports free disk space, long conversations and finished
   worktrees. `npm run clean:long-run` removes finished agent worktrees (branches kept), idle
-  worktree build caches, old session-safety snapshots and interrupted saves, and
-  `npm run clean:schedule` runs it every two days. Conversations and task boards are never touched.
+  worktree build caches, old session-safety snapshots and interrupted saves. Conversations and task
+  boards are never touched.
+- **Cleanup that runs by itself**: `npm run clean:schedule` (macOS, Windows, Linux) runs the
+  long-run cleanup every two days, or sooner when the disk is nearly full, and posts a summary in
+  the newest conversation so every linked computer and AI can see what was removed.
 
 - **Auto-run chats pause when nothing is happening**: auto-continue in an "Auto-run this chat"
   conversation now pauses after 3 rounds in a row that changed nothing on the task board, instead of
