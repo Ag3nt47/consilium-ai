@@ -101,7 +101,7 @@ ${args}
 /** A current-user task that catches up after a missed night, without stored credentials. */
 export function schtasksXml({ node, script, root, days, user }) {
   const [file, ...rest] = cleanArgs(script, days);
-  return `<?xml version="1.0" encoding="UTF-8"?>
+  return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
     <CalendarTrigger>
@@ -207,7 +207,7 @@ export function plan({ os = platform(), home = homedir(), uid = userInfo().uid, 
     return {
       ...common,
       kind: "Task Scheduler task",
-      files: [{ path: file, content: schtasksXml({ node, script, root, days, user }) }],
+      files: [{ path: file, content: schtasksXml({ node, script, root, days, user }), encoding: "utf16le" }],
       install: [{ cmd: "schtasks", args: schtasksCreateArgs({ file }) }],
       status: { cmd: "schtasks", args: ["/Query", "/TN", TASK_NAME] },
       start: { cmd: "schtasks", args: ["/Run", "/TN", TASK_NAME] },
@@ -265,11 +265,17 @@ function run({ cmd, args, optional }) {
 
 const works = (step) => run({ ...step, optional: true }) !== null;
 
+/** schtasks reads XML as Unicode: match its declaration and include the UTF-16 byte-order mark. */
+export function writeScheduleFile(file, path = file.path) {
+  const encoding = file.encoding || "utf8";
+  writeFileSync(path, `${encoding === "utf16le" ? "\ufeff" : ""}${file.content}`, encoding);
+}
+
 function install(p) {
   if (p.available && !works(p.available)) throw new Error(p.fallback);
   for (const file of p.files) {
     mkdirSync(dirname(file.path), { recursive: true });
-    writeFileSync(file.path, file.content);
+    writeScheduleFile(file);
   }
   mkdirSync(p.data, { recursive: true });
   for (const step of p.install) run(step);
@@ -374,7 +380,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       if (out >= 0 && rest[out + 1]) {
         // The files only, in a folder of the caller's choosing, to check them without installing.
         mkdirSync(rest[out + 1], { recursive: true });
-        for (const file of p.files) writeFileSync(join(rest[out + 1], file.path.split(/[\\/]/).pop()), file.content);
+        for (const file of p.files) writeScheduleFile(file, join(rest[out + 1], file.path.split(/[\\/]/).pop()));
       } else {
         for (const file of p.files) console.log(`# ${file.path}\n${file.content}`);
         for (const step of p.install) console.log(`$ ${step.cmd} ${step.args.join(" ")}`);

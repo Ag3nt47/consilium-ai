@@ -1,11 +1,13 @@
-// Tests for scripts/schedule-clean.mjs: what gets scheduled on each system. Nothing is installed.
+// Tests for scripts/schedule-clean.mjs. Windows registration uses only a disabled, uniquely named
+// node --version task, removed afterwards; the production cleanup is never installed or run.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LABEL, TASK_NAME, UNIT, cleanArgs, crontabLine, launchdPlist, parseDays, plan, schtasksXml, stableRoot, systemdUnits } from "../scripts/schedule-clean.mjs";
+import { LABEL, TASK_NAME, UNIT, cleanArgs, crontabLine, launchdPlist, parseDays, plan, schtasksXml, stableRoot, systemdUnits, writeScheduleFile } from "../scripts/schedule-clean.mjs";
 
 test("the interval is a whole number of days and defaults to two", () => {
   assert.equal(parseDays(undefined), 2);
@@ -49,6 +51,8 @@ test("Windows catches up missed nightly cleanup and checks at the current user's
   assert.deepEqual(args, ["/Create", "/F", "/TN", TASK_NAME, "/XML", p.files[0].path]);
   assert.ok(!args.includes("/RL") && !args.includes("/RU"), "no elevation and no other account");
   const task = p.files[0].content;
+  assert.match(task, /^<\?xml version="1\.0" encoding="UTF-16"\?>/);
+  assert.equal(p.files[0].encoding, "utf16le");
   assert.match(task, /<StartBoundary>[^<]*T03:30:00<\/StartBoundary>/);
   assert.match(task, /<ScheduleByDay><DaysInterval>1<\/DaysInterval><\/ScheduleByDay>/);
   assert.match(task, /<LogonTrigger>\s*<Enabled>true<\/Enabled>\s*<UserId>EXAMPLE-PC\\example<\/UserId>\s*<\/LogonTrigger>/);
@@ -73,12 +77,31 @@ test("Windows XML preserves long paths and escapes XML characters without shell 
   assert.doesNotMatch(task, /cmd\.exe|powershell|HighestAvailable|Password/);
 });
 
+test("schedule files use the declared encoding and Windows XML has a Unicode byte-order mark", () => {
+  const home = mkdtempSync(join(tmpdir(), "consilium-test-schedule-encoding-"));
+  const file = join(home, "task.xml");
+  try {
+    const p = plan({ os: "win32", home: "C:\\Users\\example", node: "C:\\node.exe", root: "D:\\résumé", env: { USERNAME: "example" } });
+    writeScheduleFile(p.files[0], file);
+    const bytes = readFileSync(file);
+    assert.deepEqual([...bytes.subarray(0, 2)], [0xff, 0xfe]);
+    assert.equal(bytes.subarray(2).toString("utf16le"), p.files[0].content);
+    assert.ok(bytes.toString("utf16le").includes("D:\\résumé"));
+
+    const mac = plan({ os: "darwin", home: "/Users/example", node: "/usr/bin/node", root: "/résumé", env: {} });
+    writeScheduleFile(mac.files[0], file);
+    assert.equal(readFileSync(file, "utf8"), mac.files[0].content, "other systems retain UTF-8 files without a BOM");
+  } finally {
+    rmSync(file, { force: true });
+    rmdirSync(home);
+  }
+});
+
 test("Windows accepts the task definition with both triggers and missed-run catch-up", { skip: process.platform !== "win32" }, () => {
   const root = "D:\\source & test\\app";
   const p = plan({ root });
-  // Validate through Task Scheduler without registering or running a task. XmlText is a COM
-  // Unicode string rather than a UTF-8 file, so omit only the file's encoding declaration.
-  const encoded = Buffer.from(p.files[0].content.replace(' encoding="UTF-8"', "")).toString("base64");
+  // XmlText is a COM Unicode string, matching the task's UTF-16 declaration.
+  const encoded = Buffer.from(p.files[0].content).toString("base64");
   const readBack = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
 $ErrorActionPreference = 'Stop'
 $service = New-Object -ComObject Schedule.Service
@@ -104,6 +127,44 @@ $definition.XmlText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64Strin
     RunLevel: 0, // least privilege
     LogonType: 3, // current interactive user, no password stored
   });
+});
+
+test("Windows registers the encoded XML file as a disabled harmless temporary task", { skip: process.platform !== "win32" }, () => {
+  const home = mkdtempSync(join(tmpdir(), "consilium-test-schedule-file-"));
+  const file = join(home, "scheduler résumé.xml");
+  const name = `ConsiliumScheduleTest-${randomUUID()}`;
+  const options = { timeout: 20_000, windowsHide: true };
+  let created = false;
+  try {
+    const p = plan({ root: home });
+    const content = p.files[0].content
+      .replace("  <Triggers>", "  <RegistrationInfo><Description>Scheduler encoding test</Description></RegistrationInfo>\n  <Triggers>")
+      .replace("  <Settings>", "  <Settings>\n    <Enabled>false</Enabled>")
+      .replace(/<Arguments>[^<]*<\/Arguments>/, "<Arguments>--version</Arguments>");
+    assert.ok(name !== TASK_NAME);
+    assert.doesNotMatch(content, /--long-run|clean\.mjs/);
+    writeScheduleFile({ ...p.files[0], path: file, content });
+    // Never /F: a collision must fail rather than overwrite an existing task.
+    execFileSync("schtasks", ["/Create", "/TN", name, "/XML", file], options);
+    created = true;
+    const bytes = execFileSync("schtasks", ["/Query", "/TN", name, "/XML"], options);
+    const registered = bytes.toString(bytes.includes(0) ? "utf16le" : "utf8");
+    const unxml = (text) => text.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+    assert.equal(unxml(/<Command>([^<]*)<\/Command>/.exec(registered)?.[1] || ""), process.execPath);
+    assert.match(registered, /<Arguments>--version<\/Arguments>/);
+    assert.match(registered, /<Settings>[\s\S]*?<Enabled>false<\/Enabled>[\s\S]*?<\/Settings>/);
+    assert.match(registered, /<StartWhenAvailable>true<\/StartWhenAvailable>/);
+    assert.match(registered, /<LogonTrigger[\s>]/);
+    assert.match(registered, /Scheduler encoding test/);
+    assert.doesNotMatch(registered, /--long-run|clean\.mjs/);
+  } finally {
+    try {
+      if (created) execFileSync("schtasks", ["/Delete", "/F", "/TN", name], options);
+    } finally {
+      rmSync(file, { force: true });
+      rmdirSync(home);
+    }
+  }
 });
 
 test("Linux schedules a systemd user timer that catches up after time switched off", () => {
