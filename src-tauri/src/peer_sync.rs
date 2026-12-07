@@ -119,6 +119,8 @@ pub struct Sync {
     resources: Mutex<HashMap<String, PeerResourceReport>>,
     /// Last task-board fingerprint successfully queued for each connected peer.
     board_sent: Mutex<HashMap<String, String>>,
+    /// Tells every app window that a linked computer changed the universal board.
+    board_change: OnceLock<BoardChange>,
 }
 
 #[derive(Clone, Serialize)]
@@ -215,6 +217,7 @@ type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str) -> Result<Event, String> 
 /// Lets this computer's AIs answer a message filed from a linked computer:
 /// (conversation, the event, whether they may start a turn of their own). See `Engine::from_linked`.
 type Wake = Box<dyn Fn(&str, &Event, &dyn Fn() -> bool) + Send + std::marker::Sync>;
+type BoardChange = Box<dyn Fn() + Send + std::marker::Sync>;
 
 impl Sync {
     pub fn new(store: Arc<Store>, link_dir: &Path) -> Self {
@@ -235,6 +238,7 @@ impl Sync {
             addressed: Mutex::new(HashMap::new()),
             resources: Mutex::new(HashMap::new()),
             board_sent: Mutex::new(HashMap::new()),
+            board_change: OnceLock::new(),
         }
     }
 
@@ -608,6 +612,9 @@ impl Sync {
             &crate::prompt::slug(computer),
         );
         if crate::tasks::merge_snapshot(self.store.dir(), &snapshot)? {
+            if let Some(notify) = self.board_change.get() {
+                notify();
+            }
             self.board_sent.lock().unwrap().clear();
             // Reply promptly with the merged set. The periodic fingerprint check is the durable
             // fallback if the link changes state between receipt and this best-effort send.
@@ -1568,6 +1575,10 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
             waking.from_linked(conversation, e, may_start)
         },
     ));
+    let board_ui = engine.ui.clone();
+    let _ = s
+        .board_change
+        .set(Box::new(move || board_ui.task_board_changed()));
     // Sends conversations a linked computer doesn't have yet, now and whenever one is paired.
     let engine = engine.clone();
     let spawner = engine.clone();
@@ -2346,6 +2357,13 @@ mod tests {
         let (a_dir, b_dir) = (root.join("a"), root.join("b"));
         let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
         let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        let b_changes = Arc::new(Mutex::new(0usize));
+        let changed = b_changes.clone();
+        assert!(
+            b.board_change
+                .set(Box::new(move || *changed.lock().unwrap() += 1))
+                .is_ok()
+        );
 
         // Both computers add #1 while disconnected. The stable record keys preserve both tasks and
         // assign the collision identically when their authenticated snapshots cross.
@@ -2389,6 +2407,11 @@ mod tests {
         crate::prompt::set_here("PC");
         a.file(&packet("node-b", "tasks-b2", merged_b), "MacBook")
             .unwrap();
+        assert_eq!(
+            *b_changes.lock().unwrap(),
+            1,
+            "only a snapshot that changes the board refreshes the UI",
+        );
 
         let a_board = crate::tasks::load(a.store.dir(), "any");
         let b_board = crate::tasks::load(b.store.dir(), "any");
@@ -2476,6 +2499,7 @@ mod tests {
             .tasks
             .iter()
             .all(|task| task.title != "PC offline task"));
+        assert_eq!(*b_changes.lock().unwrap(), 2, "the linked deletion refreshes the UI");
 
         // Reconnect sends once, a changed fingerprint sends again, and disconnect clears the peer
         // receipt so the same state is offered after a later reconnect.

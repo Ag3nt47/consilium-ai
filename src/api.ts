@@ -956,6 +956,12 @@ export function onActivity(fn: (activity: AgentActivity) => void): Promise<Unlis
   return listen<AgentActivity>("consilium://activity", (msg) => fn(msg.payload));
 }
 
+/** Any local or linked-computer mutation of the one network-wide task board. */
+export function onTaskBoardChanged(fn: () => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen("consilium://task-board-changed", fn);
+}
+
 export function senderName(sender: Sender, agents: AgentInfo[], via?: string | null): string {
   if (sender === "human") return via ? `You (${via})` : "You";
   const name = agents.find((a) => a.id === sender)?.name ?? sender;
