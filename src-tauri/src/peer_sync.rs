@@ -126,7 +126,23 @@ struct Mirrors {
     chat_uncertain: HashMap<String, HashSet<String>>,
 }
 
-const NETWORK_TASKS_KIND: &str = "network_tasks_v1";
+// The unreleased v1 sender could evict unfinished records. Keep its wire traffic separate from
+// lossless v2 chunks while retaining the existing version-1 on-disk replica/migration format.
+const NETWORK_TASKS_KIND: &str = "network_tasks_v2";
+const BOARD_PACKET_BYTES: usize = 256 * 1024;
+const BOARD_POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Clone)]
+struct BoardPackets {
+    fingerprint: String,
+    packets: Arc<Vec<Value>>,
+}
+
+struct BoardTransfer {
+    snapshot: BoardPackets,
+    next: usize,
+    admitting: bool,
+}
 
 pub struct Sync {
     store: Arc<Store>,
@@ -156,6 +172,8 @@ pub struct Sync {
     reconciliation: reconcile::Reconciliation,
     /// Last task-board fingerprint successfully queued for each connected peer.
     board_sent: Mutex<HashMap<String, String>>,
+    board_transfers: Mutex<HashMap<String, BoardTransfer>>,
+    board_cache: Mutex<Option<((std::time::SystemTime, u64), BoardPackets)>>,
     /// Tells every app window that a linked computer changed the universal board.
     board_change: OnceLock<BoardChange>,
     reply_filing: Mutex<()>,
@@ -284,6 +302,8 @@ impl Sync {
             resources: Mutex::new(HashMap::new()),
             reconciliation: reconcile::Reconciliation::default(),
             board_sent: Mutex::new(HashMap::new()),
+            board_transfers: Mutex::new(HashMap::new()),
+            board_cache: Mutex::new(None),
             board_change: OnceLock::new(),
             reply_filing: Mutex::new(()),
         }
@@ -721,56 +741,125 @@ impl Sync {
         Ok(Some(event))
     }
 
-    /// The complete network-wide task replica and a stable fingerprint of its contents.
-    fn board_packet(&self) -> Option<(String, Value)> {
-        let text = serde_json::to_string(&crate::tasks::snapshot(self.store.dir()).ok()?).ok()?;
+    fn board_stamp(&self) -> Option<(std::time::SystemTime, u64)> {
+        let metadata = std::fs::metadata(crate::tasks::path(self.store.dir(), "")).ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    }
+
+    /// Immutable pages for one replica version. An unchanged board is not reparsed every tick.
+    fn board_packets(&self) -> Result<BoardPackets, String> {
+        let stamp = self.board_stamp();
+        if let Some(stamp) = stamp {
+            if let Some((_, cached)) = self.board_cache.lock().unwrap().as_ref().filter(|(saved, _)| *saved == stamp) {
+                return Ok(cached.clone());
+            }
+        }
+        let snapshot = crate::tasks::snapshot(self.store.dir())?;
+        let text = serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
         let fingerprint = sha256_hex(text.as_bytes());
-        let packet = serde_json::to_value(Shared {
+        let mut packets = Vec::new();
+        for chunk in crate::tasks::snapshot_chunks(&snapshot)? {
+            let packet = serde_json::to_value(Shared {
             conversation: String::new(),
             title: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
             sender: crate::council::CONSILIUM.into(),
             kind: NETWORK_TASKS_KIND.into(),
             to: vec![],
-            text,
+            text: serde_json::to_string(&chunk).map_err(|error| error.to_string())?,
             via: None,
             owner: None,
             history: vec![],
             attachments: vec![],
             attachments_omitted: 0,
             attachment_chunk: None,
-        })
-        .ok()?;
-        Some((fingerprint, packet))
+            }).map_err(|error| error.to_string())?;
+            if serde_json::to_vec(&packet).map_err(|error| error.to_string())?.len() > BOARD_PACKET_BYTES {
+                return Err("The task-board packet exceeds its byte limit.".into());
+            }
+            packets.push(packet);
+        }
+        let encoded = BoardPackets { fingerprint, packets: Arc::new(packets) };
+        if let Some(stamp) = stamp.filter(|stamp| Some(*stamp) == self.board_stamp()) {
+            *self.board_cache.lock().unwrap() = Some((stamp, encoded.clone()));
+        }
+        Ok(encoded)
+    }
+
+    #[cfg(test)]
+    fn board_packet(&self) -> Option<(String, Value)> {
+        let encoded = self.board_packets().ok()?;
+        (encoded.packets.len() == 1).then(|| (encoded.fingerprint.clone(), encoded.packets[0].clone()))
     }
 
     /// Queues the current replica for peers that just connected or have not seen this fingerprint.
+    #[cfg(test)]
     fn queue_board_sync(
         &self,
         peers: &[String],
+        enqueue: impl FnMut(&str, Value) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.queue_board_sync_ready(peers, |_| true, enqueue)
+    }
+
+    /// Admit at most one page per ready peer. The caller supplies peers whose prior durable
+    /// packet has drained, so a large retained board cannot fill the outbox with gigabytes.
+    fn queue_board_sync_ready(
+        &self,
+        peers: &[String],
+        mut ready: impl FnMut(&str) -> bool,
         mut enqueue: impl FnMut(&str, Value) -> Result<(), String>,
     ) -> Result<(), String> {
         let peers: HashSet<&str> = peers.iter().map(String::as_str).collect();
-        let Some((fingerprint, packet)) = self.board_packet() else {
-            return Err("cannot encode the network task board".into());
-        };
-        let targets: Vec<String> = {
+        {
             let mut sent = self.board_sent.lock().unwrap();
             sent.retain(|node, _| peers.contains(node.as_str()));
-            peers
-                .iter()
-                .filter(|node| sent.get(**node) != Some(&fingerprint))
-                .map(|node| (*node).to_string())
-                .collect()
-        };
-        for node in targets {
-            enqueue(&node, packet.clone())?;
-            self.board_sent
-                .lock()
-                .unwrap()
-                .insert(node, fingerprint.clone());
         }
-        Ok(())
+        self.board_transfers.lock().unwrap().retain(|node, _| peers.contains(node.as_str()));
+        if peers.is_empty() { return Ok(()); }
+        let snapshot = self.board_packets()?;
+        let mut first_error = None;
+        for node in peers {
+            let already_sent = self.board_sent.lock().unwrap().get(node) == Some(&snapshot.fingerprint);
+            let work = {
+                let mut transfers = self.board_transfers.lock().unwrap();
+                if already_sent && !transfers.contains_key(node) { continue; }
+                let transfer = transfers.entry(node.to_string()).or_insert_with(|| BoardTransfer {
+                    snapshot: snapshot.clone(), next: 0, admitting: false,
+                });
+                if transfer.admitting { continue; }
+                transfer.admitting = true;
+                (transfer.snapshot.fingerprint.clone(), transfer.next, transfer.snapshot.packets[transfer.next].clone())
+            };
+            // Check readiness after reserving the per-peer admission slot. A second caller must
+            // not reuse a queue-empty observation made before another caller sent its page.
+            if !ready(node) {
+                if let Some(transfer) = self.board_transfers.lock().unwrap().get_mut(node)
+                    .filter(|transfer| transfer.snapshot.fingerprint == work.0 && transfer.next == work.1)
+                { transfer.admitting = false; }
+                continue;
+            }
+            // No sync/state mutex is held while the transport persists or sends the packet.
+            let admitted = enqueue(node, work.2);
+            let completed = {
+                let mut transfers = self.board_transfers.lock().unwrap();
+                if let Some(transfer) = transfers.get_mut(node).filter(|transfer| transfer.snapshot.fingerprint == work.0 && transfer.next == work.1) {
+                    transfer.admitting = false;
+                    if admitted.is_ok() { transfer.next += 1; }
+                    if transfer.next == transfer.snapshot.packets.len() { transfers.remove(node); true } else { false }
+                } else { false }
+            };
+            if completed { self.board_sent.lock().unwrap().insert(node.to_string(), work.0); }
+            if let Err(error) = admitted { first_error.get_or_insert(error); }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn poll_board_sync(&self, link: &crate::link::Link) -> Result<(), String> {
+        let connected = link.connected_peer_ids();
+        self.queue_board_sync_ready(&connected, |node| link.peer_queue_idle(node), |node, packet| {
+            link.send_connected_to(node, PacketKind::Chat, packet).map(|_| ())
+        })
     }
 
     /// Merges an authenticated linked computer's replica. Local owner names are translated from
@@ -781,6 +870,9 @@ impl Sync {
         shared: Shared,
         computer: &str,
     ) -> Result<Option<Event>, String> {
+        if serde_json::to_vec(&shared).map_err(|error| error.to_string())?.len() > BOARD_PACKET_BYTES {
+            return Err("The task-board packet exceeds its byte limit.".into());
+        }
         if shared.sender != crate::council::CONSILIUM
             || !shared.conversation.is_empty()
             || shared.owner.is_some()
@@ -1455,7 +1547,7 @@ impl Sync {
         }
         // Older builds sent one owner-controlled board per conversation. Replacing the universal
         // replica with that partial view would lose tasks, so migration waits for a versioned peer.
-        if shared.kind == "tasks" {
+        if matches!(shared.kind.as_str(), "tasks" | "network_tasks_v1") {
             return Ok(None);
         }
         if shared.kind == "resources" {
@@ -1849,9 +1941,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         .map(|peer| peer.node_id)
                         .collect();
                     connected.sort();
-                    let _ = s.queue_board_sync(&connected, |node, packet| {
-                        link.send_to(node, PacketKind::Chat, packet).map(|_| ())
-                    });
+                    let _ = s.poll_board_sync(&link);
                     let models = crate::customai::local_model_capabilities();
                     if model_capabilities_need_advertisement(
                         &connected,
@@ -1873,9 +1963,20 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                 } else {
                     resource_peers.clear();
                     s.board_sent.lock().unwrap().clear();
+                    s.board_transfers.lock().unwrap().clear();
                 }
             }
             tokio::time::sleep(CATCH_UP_EVERY).await;
+        }
+    }));
+    // Task pages continue shortly after transport acknowledgements, without rescanning chats or
+    // queuing another large board page while a previous one is still pending on that peer.
+    spawner.spawn_task(Box::pin(async move {
+        loop {
+            if let (Some(sync), Some(link)) = (SYNC.get(), crate::link_handle()) {
+                if link.enabled() && link.has_peers() { let _ = sync.poll_board_sync(&link); }
+            }
+            tokio::time::sleep(BOARD_POLL_EVERY).await;
         }
     }));
     let _ = SYNC.set(s);
@@ -1919,9 +2020,7 @@ pub fn share(e: &Event) {
     }
     if let Some(history) = s.history_for(e) {
         let _ = link.send(PacketKind::Chat, history);
-        if let Some((_, board)) = s.board_packet() {
-            let _ = link.send(PacketKind::Chat, board);
-        }
+        let _ = s.poll_board_sync(&link);
         for agent in crate::switched::off(s.store.dir(), &e.conversation) {
             if let Some(switched) = s.switched_packet(&e.conversation, &agent, false) {
                 let _ = link.send(PacketKind::Chat, switched);
@@ -1965,21 +2064,7 @@ pub fn share_board(_conversation: &str) {
     if !link.enabled() || !link.has_peers() {
         return;
     }
-    if let Some((fingerprint, packet)) = s.board_packet() {
-        if link.send(PacketKind::Chat, packet).is_ok() {
-            let connected: Vec<String> = link
-                .status()
-                .peers
-                .into_iter()
-                .filter(|peer| peer.connected)
-                .map(|peer| peer.node_id)
-                .collect();
-            let mut sent = s.board_sent.lock().unwrap();
-            for node in connected {
-                sent.insert(node, fingerprint.clone());
-            }
-        }
-    }
+    let _ = s.poll_board_sync(&link);
 }
 
 /// Sends an AI's switched on/off state in `conversation` to linked computers.
@@ -3052,9 +3137,10 @@ mod tests {
             a.store.dir(),
             "conversation-a",
             "human",
-            &[crate::tasks::Op::Drop {
-                task: "PC offline task".into(),
-            }],
+            &[
+                crate::tasks::Op::Done { task: "PC offline task".into() },
+                crate::tasks::Op::Drop { task: "PC offline task".into() },
+            ],
         )
         .unwrap();
         let deletion = a.board_packet().unwrap().1;
@@ -3493,5 +3579,131 @@ mod tests {
         assert!(reports["node-second"].supports_request_id);
         assert!(reports["node-second"].request_id.is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn large_task_replica() -> (PathBuf, Sync, Sync) {
+        let root = std::env::temp_dir().join(format!("peer-large-board-{}", uuid::Uuid::new_v4()));
+        let a = Sync::new(Arc::new(Store::new(root.join("a/conversations")).unwrap()), &root.join("a"));
+        let b = Sync::new(Arc::new(Store::new(root.join("b/conversations")).unwrap()), &root.join("b"));
+        let ops: Vec<_> = (0..400).map(|number| crate::tasks::Op::Add {
+            title: format!("Retained work {number}"), owner: None, priority: crate::tasks::Priority::Normal,
+        }).collect();
+        crate::tasks::apply(a.store.dir(), "any", "human", &ops).unwrap();
+        (root, a, b)
+    }
+
+    #[test]
+    fn task_chunks_wait_for_ready_peers_resume_failed_admission_and_mark_only_complete_cycles() {
+        let (root, a, b) = large_task_replica();
+        let peers = ["node-b".to_string()];
+        let encoded = a.board_packets().unwrap();
+        assert_eq!(encoded.packets.len(), 2);
+        assert!(a.board_packet().is_none(), "a multi-page board must never be mistaken for its first page");
+        let mut admitted = Vec::new();
+        a.queue_board_sync_ready(&peers, |_| true, |_, value| {
+            assert!(a.board_transfers.try_lock().is_ok(), "transport I/O does not hold transfer state");
+            assert!(serde_json::to_vec(&value).unwrap().len() <= BOARD_PACKET_BYTES);
+            admitted.push(value); Ok(())
+        }).unwrap();
+        assert_eq!(admitted.len(), 1, "only one page is admitted before an acknowledgement");
+        assert!(!a.board_sent.lock().unwrap().contains_key("node-b"));
+        a.queue_board_sync_ready(&peers, |_| false, |_, _| panic!("the prior packet is still queued")).unwrap();
+        let mut failed = None;
+        assert!(a.queue_board_sync_ready(&peers, |_| true, |_, value| {
+            failed = Some(value); Err("simulated outbox admission failure".into())
+        }).is_err());
+        assert!(!a.board_sent.lock().unwrap().contains_key("node-b"));
+        a.queue_board_sync_ready(&peers, |_| true, |_, value| {
+            assert_eq!(Some(&value), failed.as_ref(), "retry resumes the failed page instead of restarting at page zero");
+            admitted.push(value); Ok(())
+        }).unwrap();
+        assert_eq!(a.board_sent.lock().unwrap().get("node-b"), Some(&encoded.fingerprint));
+        assert!(!a.board_transfers.lock().unwrap().contains_key("node-b"));
+        a.queue_board_sync_ready(&peers, |_| true, |_, _| panic!("the complete fingerprint is already admitted")).unwrap();
+        for (index, value) in admitted.iter().chain(admitted.iter()).enumerate() {
+            b.file(&packet("node-a", &format!("chunk-{index}"), value.clone()), "PC").unwrap();
+        }
+        assert_eq!(crate::tasks::load(b.store.dir(), "after-reconnect").tasks.len(), 400);
+        assert_eq!(crate::tasks::snapshot(a.store.dir()).unwrap(), crate::tasks::snapshot(b.store.dir()).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_mutation_during_a_task_transfer_finishes_the_fixed_cycle_then_sends_the_latest_state() {
+        let (root, a, b) = large_task_replica();
+        let peers = ["node-b".to_string()];
+        let previous = a.board_packets().unwrap().fingerprint;
+        let mut admitted = Vec::new();
+        a.queue_board_sync(&peers, |_, value| { admitted.push(value); Ok(()) }).unwrap();
+        crate::tasks::apply(a.store.dir(), "other-chat", "human", &[crate::tasks::Op::Add {
+            title: "New work while the old pages drain".into(), owner: None, priority: crate::tasks::Priority::High,
+        }]).unwrap();
+        let latest = a.board_packets().unwrap();
+        assert_ne!(previous, latest.fingerprint);
+        a.queue_board_sync(&peers, |_, value| { admitted.push(value); Ok(()) }).unwrap();
+        assert_eq!(a.board_sent.lock().unwrap().get("node-b"), Some(&previous));
+        for _ in 0..latest.packets.len() {
+            a.queue_board_sync(&peers, |_, value| { admitted.push(value); Ok(()) }).unwrap();
+        }
+        assert_eq!(a.board_sent.lock().unwrap().get("node-b"), Some(&latest.fingerprint));
+        for (index, value) in admitted.into_iter().enumerate() {
+            b.file(&packet("node-a", &format!("changed-chunk-{index}"), value), "PC").unwrap();
+        }
+        assert_eq!(crate::tasks::load(b.store.dir(), "any").tasks.len(), 401);
+        assert!(crate::tasks::load(b.store.dir(), "any").tasks.iter().any(|task| task.title == "New work while the old pages drain"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn task_chunk_budget_includes_escaped_json_in_the_shared_wrapper() {
+        let root = std::env::temp_dir().join(format!("peer-escaped-board-{}", uuid::Uuid::new_v4()));
+        let sync = Sync::new(Arc::new(Store::new(root.join("conversations")).unwrap()), &root);
+        let ops: Vec<_> = (1..=200).flat_map(|number| [
+            crate::tasks::Op::Add { title: format!("{number}{}", "\"".repeat(130)), owner: None, priority: crate::tasks::Priority::Normal },
+            crate::tasks::Op::Block { task: format!("#{number}"), note: Some("\"\\\u{0001}".repeat(40)) },
+        ]).collect();
+        crate::tasks::apply(sync.store.dir(), "any", "human", &ops).unwrap();
+        let encoded = sync.board_packets().unwrap();
+        assert!(encoded.packets.len() > 1, "the byte budget splits even a single 200-task board");
+        let mut count = 0;
+        for packet in encoded.packets.iter() {
+            assert!(serde_json::to_vec(packet).unwrap().len() <= BOARD_PACKET_BYTES);
+            let body: Value = serde_json::from_str(packet["text"].as_str().unwrap()).unwrap();
+            count += body["tasks"].as_array().unwrap().len();
+        }
+        assert_eq!(count, 200, "chunking retains every escaped record");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_v1_cannot_remove_work_and_v2_completed_deletions_still_converge() {
+        let root = std::env::temp_dir().join(format!("peer-task-version-fence-{}", uuid::Uuid::new_v4()));
+        let a = Sync::new(Arc::new(Store::new(root.join("a/conversations")).unwrap()), &root.join("a"));
+        let b = Sync::new(Arc::new(Store::new(root.join("b/conversations")).unwrap()), &root.join("b"));
+        crate::tasks::apply(a.store.dir(), "any", "human", &[crate::tasks::Op::Add {
+            title: "Preserve unfinished work".into(), owner: None, priority: crate::tasks::Priority::Normal,
+        }]).unwrap();
+        let initial = a.board_packet().unwrap().1;
+        b.file(&packet("node-a", "v2-initial", initial.clone()), "PC").unwrap();
+        let mut old = initial;
+        old["kind"] = Value::String("network_tasks_v1".into());
+        let mut old_body: Value = serde_json::from_str(old["text"].as_str().unwrap()).unwrap();
+        let record = old_body["tasks"].as_array_mut().unwrap().remove(0);
+        old_body["tombstones"] = serde_json::json!([{
+            "key": record["key"], "preferred_id": record["task"]["id"],
+            "revision": {"counter": 999, "replica": "old-peer"},
+        }]);
+        old["text"] = Value::String(serde_json::to_string(&old_body).unwrap());
+        assert!(b.file(&packet("node-a", "unsafe-v1", old), "PC").unwrap().is_none());
+        assert_eq!(crate::tasks::load(b.store.dir(), "any").tasks.len(), 1);
+        crate::tasks::apply(a.store.dir(), "any", "human", &[
+            crate::tasks::Op::Done { task: "#1".into() },
+            crate::tasks::Op::Drop { task: "#1".into() },
+        ]).unwrap();
+        let completed = a.board_packet().unwrap().1;
+        assert_eq!(completed["kind"], "network_tasks_v2");
+        b.file(&packet("node-a", "v2-completed", completed), "PC").unwrap();
+        assert!(crate::tasks::load(b.store.dir(), "any").tasks.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

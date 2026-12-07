@@ -209,13 +209,16 @@ export function TaskBoardPanel({
                   value=""
                   onChange={(e) => {
                     const v = e.target.value;
-                    if (v === "__drop") apply({ op: "drop", task: `#${t.id}` });
+                    if (v === "__drop") {
+                      if (t.status !== "done") setError("Complete this task before removing it from the shared board.");
+                      else apply({ op: "drop", task: `#${t.id}` });
+                    }
                     else if (v.startsWith("__priority_")) {
                       const priority = PRIORITIES.find((entry) => v === `__priority_${entry}`);
                       if (priority) apply({ op: "priority", task: `#${t.id}`, priority });
                     } else if (v) apply({ op: "hand", task: `#${t.id}`, to: v });
                   }}
-                  title="Assign, prioritize, or remove this task"
+                  title={t.status === "done" ? "Assign, prioritize, or remove this completed task" : "Assign or prioritize; complete this task before removing it"}
                   aria-label={`Change task ${t.id}`}
                 >
                   <option value="">⋯</option>
@@ -227,7 +230,9 @@ export function TaskBoardPanel({
                   {PRIORITIES.filter((priority) => priority !== (t.priority ?? "normal")).map((priority) => (
                     <option key={priority} value={`__priority_${priority}`}>Set {priority} priority</option>
                   ))}
-                  <option value="__drop">Remove</option>
+                  <option value="__drop" disabled={t.status !== "done"}>
+                    {t.status === "done" ? "Remove completed task" : "Complete before removing"}
+                  </option>
                 </select>
               </li>
             ))}

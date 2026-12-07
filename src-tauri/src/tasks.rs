@@ -14,8 +14,9 @@ use std::sync::Mutex;
 
 /// Longest task title kept, in characters.
 const MAX_TITLE: usize = 140;
-/// Most tasks a board holds; the oldest finished ones go first.
+/// Soft retained-history target and per-packet record limit. Unfinished work is never evicted.
 const MAX_TASKS: usize = 200;
+const SNAPSHOT_CHUNK_BYTES: usize = 96 * 1024;
 const MAX_PLAN_TASKS: usize = 100;
 const MAX_PLAN_BYTES: usize = 64 * 1024;
 /// Finished tasks shown to the AIs (the newest ones).
@@ -24,10 +25,26 @@ const LOCAL_OPEN_IN_PROMPT: usize = 24;
 const NETWORK_BOARD_FILE: &str = "network.tasks.json";
 const NETWORK_BOARD_ID: &str = "network-task-board-v1";
 const NETWORK_BOARD_VERSION: u32 = 1;
-const MAX_TOMBSTONES: usize = 4096;
 const MAX_REPLICA_ID: usize = 96;
 
 static LOCK: Mutex<()> = Mutex::new(());
+
+struct BoardLock {
+    // Drop the OS lock before allowing another in-process writer to enter.
+    _file: std::fs::File,
+    _process: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Serialize a complete transaction across both app threads and separate CLI processes.
+/// Public entry points acquire this once; private load/save helpers never lock recursively.
+fn lock_board(conversations: &Path) -> Result<BoardLock, String> {
+    let process = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(conversations.join("network.tasks.lock"))
+        .map_err(|error| format!("Could not open the shared task-board lock: {error}"))?;
+    file.lock().map_err(|error| format!("Could not lock the shared task board: {error}"))?;
+    Ok(BoardLock { _file: file, _process: process })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReassignmentChange {
@@ -281,7 +298,7 @@ pub fn acknowledge_reassignment(
     conversation: &str,
     note: &str,
 ) -> Result<(), String> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_board(conversations)?;
     let Some(pending) = load_pending_reassignment(conversations, conversation)? else {
         return Ok(());
     };
@@ -296,7 +313,7 @@ pub fn acknowledge_reassignment(
 }
 
 pub fn load(conversations: &Path, _conversation: &str) -> Board {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(_guard) = lock_board(conversations) else { return Board::default() };
     load_stored(conversations)
         .map(|stored| stored.board)
         .unwrap_or_default()
@@ -306,17 +323,21 @@ pub fn load(conversations: &Path, _conversation: &str) -> Board {
 /// remove a legacy board. This is also useful at startup, but every read and write calls the same
 /// migration defensively.
 pub fn migrate(conversations: &Path) -> Result<Board, String> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_board(conversations)?;
     load_stored(conversations).map(|stored| stored.board)
 }
 
 /// Replaces the materialized board in tests while preserving replica metadata for later merges.
 #[cfg(test)]
 pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Result<bool, String> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
     if stored.board == *board {
         return Ok(false);
+    }
+    let retained: HashSet<_> = board.tasks.iter().map(|task| task.id).collect();
+    if stored.board.tasks.iter().any(|task| task.status != Status::Done && !retained.contains(&task.id)) {
+        return Err("Complete unfinished tasks before removing them from the shared board.".into());
     }
     let before = stored.board.clone();
     stored.board = board.clone();
@@ -347,7 +368,7 @@ pub fn reassign_unavailable(
                 && seen.insert(*id)
         })
         .collect();
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock_board(conversations)?;
     if let Some(pending) = load_pending_reassignment(conversations, conversation)? {
         let mut stored = load_stored(conversations)?;
         let before = stored.board.clone();
@@ -512,7 +533,7 @@ pub fn localize_snapshot(snapshot: &mut ReplicaSnapshot, here: &str, from: &str)
 
 /// The complete merge state sent to authenticated linked computers.
 pub fn snapshot(conversations: &Path) -> Result<ReplicaSnapshot, String> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_board(conversations)?;
     let stored = load_stored(conversations)?;
     Ok(ReplicaSnapshot {
         version: stored.version,
@@ -522,6 +543,49 @@ pub fn snapshot(conversations: &Path) -> Result<ReplicaSnapshot, String> {
         tasks: stored.records.into_values().collect(),
         tombstones: stored.tombstones.into_values().collect(),
     })
+}
+
+/// A replica can contain more unfinished tasks than one transport packet. Missing keys in a
+/// snapshot never imply deletion, so these bounded upsert/tombstone chunks merge independently.
+pub fn snapshot_chunks(snapshot: &ReplicaSnapshot) -> Result<Vec<ReplicaSnapshot>, String> {
+    let empty = || ReplicaSnapshot {
+        version: snapshot.version,
+        id: snapshot.id.clone(),
+        next_floor: snapshot.next_floor,
+        preferred_floor: snapshot.preferred_floor,
+        tasks: vec![],
+        tombstones: vec![],
+    };
+    let mut chunk = empty();
+    let overhead = serde_json::to_vec(&chunk).map_err(|error| error.to_string())?.len();
+    let mut bytes = overhead;
+    let mut chunks = Vec::new();
+    for (record, tombstone) in snapshot.tasks.iter().map(|record| (Some(record), None))
+        .chain(snapshot.tombstones.iter().map(|tombstone| (None, Some(tombstone))))
+    {
+        let size = match (record, tombstone) {
+            (Some(record), _) => serde_json::to_vec(record),
+            (_, Some(tombstone)) => serde_json::to_vec(tombstone),
+            _ => unreachable!(),
+        }.map_err(|error| error.to_string())?.len() + 1;
+        if overhead + size > SNAPSHOT_CHUNK_BYTES {
+            return Err("One task record exceeds the supported packet size.".into());
+        }
+        if chunk.tasks.len() + chunk.tombstones.len() == MAX_TASKS || bytes + size > SNAPSHOT_CHUNK_BYTES {
+            validate_snapshot(&chunk)?;
+            chunks.push(chunk);
+            chunk = empty();
+            bytes = overhead;
+        }
+        if let Some(record) = record { chunk.tasks.push(record.clone()); }
+        if let Some(tombstone) = tombstone { chunk.tombstones.push(tombstone.clone()); }
+        bytes += size;
+    }
+    if !chunk.tasks.is_empty() || !chunk.tombstones.is_empty() || chunks.is_empty() {
+        validate_snapshot(&chunk)?;
+        chunks.push(chunk);
+    }
+    Ok(chunks)
 }
 
 fn valid_replica_id(value: &str) -> bool {
@@ -546,7 +610,7 @@ fn validate_snapshot(snapshot: &ReplicaSnapshot) -> Result<(), String> {
     if snapshot.version != NETWORK_BOARD_VERSION || snapshot.id != NETWORK_BOARD_ID {
         return Err("The linked computer sent an unsupported task-board version".into());
     }
-    if snapshot.tasks.len() > MAX_TASKS || snapshot.tombstones.len() > MAX_TOMBSTONES {
+    if snapshot.tasks.len().saturating_add(snapshot.tombstones.len()) > MAX_TASKS {
         return Err("The linked task board is larger than the supported limit".into());
     }
     let mut keys = HashSet::new();
@@ -593,12 +657,9 @@ fn trim_replica(stored: &mut StoredBoard) -> Result<(), String> {
         let Some(key) = stored
             .records
             .iter()
+            .filter(|(_, record)| record.task.status == Status::Done)
             .min_by_key(|(key, record)| {
-                (
-                    record.task.status != Status::Done,
-                    record.task.updated,
-                    *key,
-                )
+                (record.task.updated, *key)
             })
             .map(|(key, _)| key.clone())
         else {
@@ -622,7 +683,7 @@ fn trim_replica(stored: &mut StoredBoard) -> Result<(), String> {
 /// so snapshots can be replayed in any order and both computers converge after offline edits.
 pub fn merge_snapshot(conversations: &Path, snapshot: &ReplicaSnapshot) -> Result<bool, String> {
     validate_snapshot(snapshot)?;
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
     let before = stored.clone();
 
@@ -993,15 +1054,20 @@ pub fn apply(
     if ops.is_empty() {
         return Ok(None);
     }
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
     let before = stored.board.clone();
     let board = &mut stored.board;
     let now = crate::store::now_ms();
-    let said: Vec<String> = ops
-        .iter()
-        .filter_map(|op| board.apply(who, op, now))
-        .collect();
+    let mut said = Vec::new();
+    for op in ops {
+        if let Op::Drop { task } = op {
+            if board.find(task).is_some_and(|index| board.can_update(index, who) && board.tasks[index].status != Status::Done) {
+                return Err("Complete this task before removing it from the shared board.".into());
+            }
+        }
+        if let Some(note) = board.apply(who, op, now) { said.push(note); }
+    }
     if said.is_empty() {
         return Ok(None);
     }
@@ -1037,16 +1103,13 @@ pub fn stage_plan(
         return Err(format!("Stage at most {MAX_PLAN_TASKS} tasks at a time."));
     }
 
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
     let before = stored.board.clone();
     let board = &mut stored.board;
     let mut known: std::collections::HashSet<_> = board.tasks.iter().map(|task| task.title.to_lowercase()).collect();
     let total = titles.len();
     let new: Vec<_> = titles.into_iter().filter(|title| known.insert(title.to_lowercase())).collect();
-    if board.tasks.len().saturating_add(new.len()) > MAX_TASKS {
-        return Err(format!("The task board holds up to {MAX_TASKS} tasks. Remove finished tasks before staging more."));
-    }
     let receipt = PlanReceipt { added: new.len(), skipped: total - new.len() };
     if new.is_empty() {
         return Ok((receipt, None));
@@ -1248,7 +1311,7 @@ impl Board {
             }
             Op::Drop { task } => {
                 let i = self.find(task)?;
-                if !self.can_update(i, who) {
+                if !self.can_update(i, who) || self.tasks[i].status != Status::Done {
                     return None;
                 }
                 let t = self.tasks.remove(i);
@@ -1277,17 +1340,17 @@ impl Board {
         Some(format!("{verb} #{} {}{reason}", t.id, t.title))
     }
 
-    /// Keeps the board under MAX_TASKS by dropping the oldest finished tasks.
+    /// Prunes finished history toward the soft limit; keeps every unfinished task above it.
     fn trim(&mut self) {
         while self.tasks.len() > MAX_TASKS {
-            let oldest = self
+            let Some(oldest) = self
                 .tasks
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| t.status == Status::Done)
                 .min_by_key(|(_, t)| t.updated)
                 .map(|(i, _)| i)
-                .unwrap_or(0);
+            else { break };
             self.tasks.remove(oldest);
         }
     }
@@ -1434,6 +1497,7 @@ pub fn for_prompt(board: &Board, agent: &str, compact: bool) -> String {
     let mut s = String::from(
         "\n\nTASK BOARD (shared across every conversation and linked computer; editable by the human). \
 Before claiming a large task, divide it into independent tasks with affected files and a verification step. Within ready work, take high priority before normal or low. Only change your own or unassigned tasks. Claim once, coordinate shared edits through a handoff, and mark done after commit and checks. \
+Unfinished tasks stay on this list until completed; only completed tasks can be removed. \
 Put each action on its own line: `TASK: take <title or #n>` (adds a new title), `TASK: done <title or #n>`, \
 `TASK: blocked <#n> - <why>`, `TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: priority <#n> <high|normal|low>`, `TASK: drop <#n>`. \
 Task numbers are shared. An owner shown as \"<AI> (<computer>)\" is remote. \
@@ -1760,7 +1824,9 @@ mod tests {
         .unwrap();
         let stale = snapshot(&a).unwrap();
         merge_snapshot(&b, &stale).unwrap();
-        apply(&a, "first", "human", &[Op::Drop { task: "#1".into() }]).unwrap();
+        apply(&a, "first", "human", &[
+            Op::Done { task: "#1".into() }, Op::Drop { task: "#1".into() },
+        ]).unwrap();
         let deletion = snapshot(&a).unwrap();
 
         assert!(!merge_snapshot(&a, &stale).unwrap());
@@ -1897,7 +1963,7 @@ mod tests {
     }
 
     #[test]
-    fn staging_over_cap_keeps_existing_board_intact() {
+    fn staging_batches_keep_every_unfinished_task_beyond_one_packet() {
         let root = std::env::temp_dir().join(format!("consilium-plan-limit-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let range = |start, count| (start..start + count).map(|idx| format!("Task {idx}\n")).collect::<String>();
@@ -1908,8 +1974,11 @@ mod tests {
         }
         let board = load(&root, "c1");
         assert_eq!(board.tasks.len(), MAX_TASKS);
-        assert!(stage_plan(&root, "c1", "Task 0\nExtra task", Priority::Normal).unwrap_err().contains("200 tasks"));
-        assert_eq!(load(&root, "c1"), board);
+        let (receipt, _) = stage_plan(&root, "c1", "Task 0\nExtra task", Priority::Normal).unwrap();
+        assert_eq!(receipt, PlanReceipt { added: 1, skipped: 1 });
+        let grown = load(&root, "c1");
+        assert_eq!(grown.tasks.len(), MAX_TASKS + 1);
+        assert_eq!(&grown.tasks[..MAX_TASKS], board.tasks.as_slice());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2085,7 +2154,9 @@ mod tests {
         assert!(board.apply("claude-win", &changes[0], 3).is_some());
         assert!(board.apply("claude-mac", &Op::Take { task: "#1".into() }, 4).is_none());
         assert!(board.apply("human", &changes[2], 5).is_some());
-        assert!(board.apply("human", &changes[3], 6).is_some());
+        assert!(board.apply("human", &changes[3], 6).is_none(), "reopened work cannot be removed");
+        assert!(board.apply("human", &changes[0], 7).is_some());
+        assert!(board.apply("human", &changes[3], 8).is_some());
         assert!(board.tasks.is_empty());
     }
 
@@ -2153,5 +2224,155 @@ mod tests {
         assert_eq!(title_line("ok\nTITLE: \"Consilium 0.3.21\"\n"), Some("Consilium 0.3.21".into()));
         assert_eq!(title_line("```\nTITLE: example\n```"), None);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn migration_keeps_every_unfinished_task_above_the_packet_limit() {
+        let data = dir();
+        let conversations = data.join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        for source in ["first", "second"] {
+            let board = Board { tasks: (1..=130).map(|id| saved_task(id, &format!("{source} task {id}"))).collect(), next: 130 };
+            std::fs::write(conversations.join(format!("{source}.tasks.json")), serde_json::to_vec(&board).unwrap()).unwrap();
+        }
+        let board = migrate(&conversations).unwrap();
+        assert_eq!(board.tasks.len(), 260);
+        assert!(board.tasks.iter().all(|task| task.status != Status::Done));
+        assert_eq!(board.tasks.iter().map(|task| task.id).collect::<HashSet<_>>().len(), 260);
+        assert_eq!(load(&conversations, "after-restart"), board);
+        assert!(snapshot_chunks(&snapshot(&conversations).unwrap()).unwrap().len() >= 2);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn merging_two_full_open_boards_preserves_all_work_and_replays_in_bounded_chunks() {
+        let (a, b, c) = (dir(), dir(), dir());
+        for (directory, prefix) in [(&a, "Mac"), (&b, "PC")] {
+            let ops: Vec<_> = (0..MAX_TASKS).map(|id| Op::Add {
+                title: format!("{prefix} task {id}"), owner: None, priority: Priority::Normal,
+            }).collect();
+            apply(directory, "any", "human", &ops).unwrap();
+        }
+        let (from_a, from_b) = (snapshot(&a).unwrap(), snapshot(&b).unwrap());
+        merge_snapshot(&a, &from_b).unwrap();
+        merge_snapshot(&b, &from_a).unwrap();
+        assert_eq!(load(&a, "any").tasks.len(), MAX_TASKS * 2);
+        assert_eq!(snapshot(&a).unwrap(), snapshot(&b).unwrap());
+        let full = snapshot(&a).unwrap();
+        assert!(merge_snapshot(&c, &full).is_err(), "the per-packet record bound remains enforced");
+        let chunks = snapshot_chunks(&full).unwrap();
+        for chunk in chunks.iter().rev().chain(chunks.iter()) {
+            assert!(chunk.tasks.len() + chunk.tombstones.len() <= MAX_TASKS);
+            assert!(serde_json::to_vec(chunk).unwrap().len() <= SNAPSHOT_CHUNK_BYTES);
+            merge_snapshot(&c, chunk).unwrap();
+        }
+        assert_eq!(load(&c, "new-chat").tasks.len(), MAX_TASKS * 2);
+        assert_eq!(snapshot(&c).unwrap(), full);
+        for directory in [a, b, c] { std::fs::remove_dir_all(directory).unwrap(); }
+    }
+
+    #[test]
+    fn both_trim_paths_remove_only_done_history_and_never_an_open_record() {
+        let mut board = Board { tasks: (1..=203).map(|id| saved_task(id, &format!("Open {id}"))).collect(), next: 206 };
+        for id in 204..=206 {
+            let mut task = saved_task(id, &format!("Finished {id}"));
+            task.status = Status::Done;
+            board.tasks.push(task);
+        }
+        let mut stored = StoredBoard { board: board.clone(), ..StoredBoard::default() };
+        initialize_records(&mut stored).unwrap();
+        board.trim();
+        assert_eq!(board.tasks.len(), 203);
+        assert!(board.tasks.iter().all(|task| task.id <= 203 && task.status != Status::Done));
+        trim_replica(&mut stored).unwrap();
+        rebuild_board(&mut stored);
+        assert_eq!(stored.board, board);
+        assert_eq!(stored.tombstones.len(), 3);
+        assert!(stored.tombstones.values().all(|tombstone| tombstone.preferred_id >= 204));
+        trim_replica(&mut stored).unwrap();
+        assert_eq!(stored.records.len(), 203, "an all-open overflow remains intact");
+    }
+
+    #[test]
+    fn unfinished_drops_and_replacements_fail_until_completion() {
+        let directory = dir();
+        apply(&directory, "chat", "human", &[
+            Op::Add { title: "Keep todo".into(), owner: None, priority: Priority::Normal },
+            Op::Take { task: "Keep doing".into() },
+            Op::Block { task: "Keep blocked".into(), note: Some("waiting".into()) },
+        ]).unwrap();
+        let before = load(&directory, "chat");
+        for id in 1..=3 {
+            assert!(apply(&directory, "chat", "human", &[Op::Drop { task: format!("#{id}") }]).unwrap_err().contains("Complete"));
+            assert_eq!(load(&directory, "chat"), before);
+        }
+        assert!(replace(&directory, "chat", &Board::default()).unwrap_err().contains("Complete"));
+        assert_eq!(load(&directory, "chat"), before);
+        let stale = snapshot(&directory).unwrap();
+        apply(&directory, "chat", "human", &[Op::Done { task: "#1".into() }, Op::Drop { task: "#1".into() }]).unwrap();
+        assert_eq!(load(&directory, "chat").tasks.len(), 2);
+        assert!(!merge_snapshot(&directory, &stale).unwrap(), "old snapshots cannot restore a completed removal");
+        assert_eq!(snapshot(&directory).unwrap().tombstones.len(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn large_deletion_history_is_transported_without_forgetting_tombstones() {
+        let snapshot = ReplicaSnapshot {
+            version: NETWORK_BOARD_VERSION, id: NETWORK_BOARD_ID.into(), next_floor: 5000, preferred_floor: 5000,
+            tasks: vec![], tombstones: (1..=5000).map(|counter| Tombstone {
+                key: format!("history:{counter:016x}"), preferred_id: counter as u32,
+                revision: Revision { counter, replica: "history".into() },
+            }).collect(),
+        };
+        let chunks = snapshot_chunks(&snapshot).unwrap();
+        assert_eq!(chunks.len(), 25);
+        assert_eq!(chunks.iter().map(|chunk| chunk.tombstones.len()).sum::<usize>(), 5000);
+        assert!(chunks.iter().all(|chunk| chunk.tasks.len() + chunk.tombstones.len() <= MAX_TASKS));
+        assert!(chunks.iter().all(|chunk| serde_json::to_vec(chunk).unwrap().len() <= SNAPSHOT_CHUNK_BYTES));
+    }
+
+    #[test]
+    fn multiprocess_task_writer() {
+        let Some(directory) = std::env::var_os("CONSILIUM_TASK_TEST_DIR") else { return };
+        let producer = std::env::var("CONSILIUM_TASK_TEST_PRODUCER").unwrap();
+        let count: usize = std::env::var("CONSILIUM_TASK_TEST_COUNT").unwrap().parse().unwrap();
+        for index in 0..count {
+            apply(Path::new(&directory), "test-chat", "human", &[Op::Add {
+                title: format!("{producer} item {index}"), owner: None, priority: Priority::Normal,
+            }]).unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_cli_processes_preserve_all_titles_and_replica_counters() {
+        let directory = dir();
+        let executable = std::env::current_exe().unwrap();
+        let spawn = |producer: &str| {
+            std::process::Command::new(&executable)
+                .args(["--exact", "tasks::tests::multiprocess_task_writer", "--test-threads=1", "--nocapture"])
+                .env_clear()
+                .env("CONSILIUM_TASK_TEST_DIR", &directory)
+                .env("CONSILIUM_TASK_TEST_PRODUCER", producer)
+                .env("CONSILIUM_TASK_TEST_COUNT", "120")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn().unwrap()
+        };
+        let first = spawn("first");
+        let second = spawn("second");
+        for child in [first, second] {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "child writer failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        let stored = load_stored(&directory).unwrap();
+        let titles: HashSet<_> = stored.board.tasks.iter().map(|task| task.title.as_str()).collect();
+        assert_eq!(titles.len(), 240);
+        assert_eq!(stored.records.len(), 240);
+        assert_eq!(stored.counter, 240, "every accepted mutation advances one shared replica clock");
+        for producer in ["first", "second"] {
+            for index in 0..120 { assert!(titles.contains(format!("{producer} item {index}").as_str())); }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
