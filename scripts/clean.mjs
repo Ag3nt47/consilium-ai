@@ -584,8 +584,9 @@ branch is kept. Conversations and task boards are never touched.
   const result = runClean({ dryRun, all, target, repos, worktrees, data, force });
   if (dueAt >= 0 && !dryRun) markCleaned(DATA);
   if (args.has("--notify") && !dryRun) {
-    const { warnings } = healthReport();
-    const text = cleanupNote({ reason, computer: hostname().replace(/\.local$/, ""), result, freeBefore, freeAfter: freeDiskBytes(DATA), warnings });
+    const note = { reason, computer: hostname().replace(/\.local$/, ""), result, freeBefore, freeAfter: freeDiskBytes(DATA) };
+    // The health report walks every worktree again, so it is made only for a run worth reporting.
+    const text = cleanupNote(note) && cleanupNote({ ...note, warnings: healthReport().warnings });
     if (text) {
       const failure = postNote(DATA, text);
       console.log(failure ? `Could not post the summary in the chat: ${failure}` : "Posted a summary in the newest conversation.");
