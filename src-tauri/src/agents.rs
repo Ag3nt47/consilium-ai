@@ -1812,7 +1812,7 @@ async fn execute(
 
     let usage = token_usage_from_output(kind, &stdout);
     let model = reply_model(kind, &stdout);
-    let reply = match kind {
+    let mut reply = match kind {
         Kind::Codex => std::fs::read_to_string(reply_file).unwrap_or_default(),
         Kind::ClaudeCode => match claude_result(&stdout) {
             Some(v) => {
@@ -1852,9 +1852,14 @@ async fn execute(
         return Err(format!("Claude CLI ended before reporting a final result ({code}){why}"));
     }
     if matches!(kind, Kind::Codex) {
-        if let Some(error) = codex_run_error(
-            status.as_ref().is_some_and(std::process::ExitStatus::success),
-            &reply, &stdout, &stderr,
+        let success = status.as_ref().is_some_and(std::process::ExitStatus::success);
+        if let Some(note) = codex_empty_turn_note(success, &reply, &stdout) {
+            reply = note;
+        } else if let Some(error) = codex_run_error(
+            success,
+            &reply,
+            &stdout,
+            &stderr,
             status.as_ref().and_then(std::process::ExitStatus::code).unwrap_or(-1),
         ) {
             return Err(error);
@@ -1940,6 +1945,40 @@ const CODEX_POLICY_BLOCK: &str = "Codex policy block: ";
 
 pub(crate) fn is_codex_policy_block(error: &str) -> bool {
     error.starts_with(CODEX_POLICY_BLOCK)
+}
+
+/// Return a one-line chat note when Codex completes a turn cleanly (`turn.completed`, exit 0,
+/// no active error) without writing a final message, so council doesn't raise the failure alarm.
+fn codex_empty_turn_note(success: bool, reply: &str, stdout: &str) -> Option<String> {
+    if !success || !reply.trim().is_empty() {
+        return None;
+    }
+    let mut completed = false;
+    let mut last_step = None;
+    for event in stdout.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
+        match event["type"].as_str() {
+            Some("turn.started") => {
+                completed = false;
+                last_step = Some("Planning".to_string());
+            }
+            Some("turn.completed") => {
+                completed = true;
+            }
+            Some("turn.failed" | "error") => {
+                completed = false;
+            }
+            _ => {
+                if let Some(activity) = codex_activity(&event) {
+                    last_step = Some(safe_activity_detail(&activity.label));
+                }
+            }
+        }
+    }
+    if !completed {
+        return None;
+    }
+    let step = last_step.filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".to_string());
+    Some(format!("[Codex ended its turn without a final message; last step: {step}]"))
 }
 
 /// Read only provider error records, never assistant text or tool output.
@@ -3915,6 +3954,35 @@ not json"#;
     }
 
     #[test]
+    fn codex_empty_turn_note_reports_last_step_only_on_clean_completed_exit() {
+        let stream = r#"{"type":"turn.started"}
+{"type":"item.started","item":{"type":"command_execution","command":"git status --secret"}}
+{"type":"item.completed","item":{"type":"reasoning","text":"private reasoning must not leak"}}
+{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":0}}"#;
+        let note = codex_empty_turn_note(true, "", stream).unwrap();
+        assert_eq!(note, "[Codex ended its turn without a final message; last step: Reasoning]");
+        assert!(!note.contains("private") && !note.contains("--secret"));
+
+        assert_eq!(
+            codex_empty_turn_note(true, " \n", r#"{"type":"turn.completed"}"#).as_deref(),
+            Some("[Codex ended its turn without a final message; last step: unknown]")
+        );
+        let recovered = r#"{"type":"error","message":"reconnecting"}
+{"type":"turn.completed"}"#;
+        assert_eq!(
+            codex_empty_turn_note(true, "", recovered).as_deref(),
+            Some("[Codex ended its turn without a final message; last step: unknown]")
+        );
+
+        assert!(codex_empty_turn_note(false, "", stream).is_none());
+        assert!(codex_empty_turn_note(true, "ok", stream).is_none());
+        assert!(codex_empty_turn_note(true, "", r#"{"type":"turn.started"}"#).is_none());
+        assert!(codex_empty_turn_note(true, "", &format!("{stream}\n{{\"type\":\"turn.started\"}}")).is_none());
+        assert!(codex_empty_turn_note(true, "", &format!("{stream}\n{{\"type\":\"error\",\"message\":\"lost\"}}")).is_none());
+        assert!(codex_empty_turn_note(true, "", &format!("{stream}\n{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"boom\"}}}}")).is_none());
+    }
+
+    #[test]
     fn instructions_reach_every_tool() {
         let p = plan(Kind::ClaudeCode, Access::Chat, Path::new("/ws"), Path::new("/r"), "SYS", "P");
         assert!(p.args.windows(2).any(|a| a[0] == "--append-system-prompt-file"
@@ -5074,6 +5142,27 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"reported","erro
         let p = fake("cat >/dev/null; echo 'Error: not logged in' >&2; exit 3");
         let e = go(&p, Kind::Codex, Access::Chat, None, "s").await.unwrap_err();
         assert!(e.contains("exit 3") && e.contains("not logged in"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn codex_completed_turn_without_final_message_posts_short_note() {
+        let p = fake(
+            r#"cat >/dev/null
+echo '{"type":"thread.started"}'
+echo '{"type":"turn.started"}'
+echo '{"type":"item.started","item":{"type":"command_execution","command":"secret-command"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":0}}'"#,
+        );
+        let note = go(&p, Kind::Codex, Access::Chat, None, "s").await.unwrap();
+        assert_eq!(note, "[Codex ended its turn without a final message; last step: Running command]");
+        assert!(!note.contains("secret-command"));
+
+        let missing_completion = fake(
+            r#"cat >/dev/null
+echo '{"type":"turn.started"}'"#,
+        );
+        let err = go(&missing_completion, Kind::Codex, Access::Chat, None, "s").await.unwrap_err();
+        assert_eq!(err, "Codex CLI ended without a successful final result (exit 0)");
     }
 
     #[tokio::test]
