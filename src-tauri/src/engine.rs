@@ -483,7 +483,7 @@ impl Engine {
             let mut pending = Pending::new(id, targets, LINKED_ROUNDS);
             // Earlier work can finish after this message arrives. It belongs to the old turn;
             // only answers produced after this fresh start consume the new linked budget.
-            let cursor = self.store.load(id).unwrap_or_default().last().map_or(event.seq, |e| e.seq.max(event.seq));
+            let cursor = self.store.last_seq(id).max(event.seq);
             pending.after = Some(cursor);
             self.begin(&mut running, pending, lock, cursor);
             return;
@@ -989,7 +989,7 @@ before posting your reply, your earlier work may already be partly on disk: chec
 `git diff` in the folders you were working in, continue from there instead of starting over, and \
 don't repeat changes that are already made.",
             );
-            let cursor = self.store.load(&p.conversation).unwrap_or_default().last().map_or(0, |e| e.seq);
+            let cursor = self.store.last_seq(&p.conversation);
             let mut running = self.running.lock().unwrap();
             if running.contains_key(&p.conversation) {
                 continue;
@@ -1184,7 +1184,7 @@ don't repeat changes that are already made.",
         let mut elsewhere: HashSet<String> = HashSet::new();
         if mirror {
             for m in self.store.list() {
-                let last = self.store.load(&m.id).unwrap_or_default().last().map_or(0, |e| e.seq);
+                let last = self.store.last_seq(&m.id);
                 seen.insert(m.id.clone(), (self.store.log_len(&m.id), last));
             }
         }
