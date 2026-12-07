@@ -666,13 +666,14 @@ fn trim_replica(stored: &mut StoredBoard) -> Result<(), String> {
             break;
         };
         let record = stored.records.remove(&key).expect("selected record exists");
-        let revision = tick(stored)?;
+        // Retiring completed history is not a new user deletion. Keeping its completion
+        // revision lets a newer reopen in a later snapshot chunk restore the task.
         stored.tombstones.insert(
             key.clone(),
             Tombstone {
                 key,
-                preferred_id: record.task.id,
-                revision,
+                preferred_id: record.preferred_id,
+                revision: record.revision,
             },
         );
     }
@@ -823,6 +824,9 @@ fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<(), 
         }
     }
     stored.next_floor = stored.next_floor.max(stored.board.next);
+    // Record explicit local edits first: automatic pruning must preserve the completed
+    // revision rather than being mistaken for a fresh, user-requested Drop above.
+    trim_replica(stored)?;
     rebuild_board(stored);
     Ok(())
 }
@@ -955,10 +959,12 @@ fn load_stored(conversations: &Path) -> Result<StoredBoard, String> {
     if !stored.legacy_migrated {
         import_legacy(conversations, &mut stored)?;
         stored.legacy_migrated = true;
-        stored.board.trim();
         changed = true;
     }
     changed |= initialize_records(&mut stored)?;
+    let record_count = stored.records.len();
+    trim_replica(&mut stored)?;
+    changed |= record_count != stored.records.len();
     rebuild_board(&mut stored);
     if changed {
         save_stored(conversations, &stored)?;
@@ -1071,11 +1077,10 @@ pub fn apply(
     if said.is_empty() {
         return Ok(None);
     }
-    board.trim();
     // A hand-off to "@claude-<this computer>" means this computer's own Claude.
     localize(board, &crate::prompt::here_slug(), None);
-    let progress = board.progress();
     record_local_changes(&mut stored, &before)?;
+    let progress = stored.board.progress();
     save_stored(conversations, &stored)?;
     Ok(Some(format!(
         "Tasks: {} {}. {}",
@@ -1341,6 +1346,7 @@ impl Board {
     }
 
     /// Prunes finished history toward the soft limit; keeps every unfinished task above it.
+    #[cfg(test)]
     fn trim(&mut self) {
         while self.tasks.len() > MAX_TASKS {
             let Some(oldest) = self
@@ -2291,6 +2297,55 @@ mod tests {
         assert!(stored.tombstones.values().all(|tombstone| tombstone.preferred_id >= 204));
         trim_replica(&mut stored).unwrap();
         assert_eq!(stored.records.len(), 203, "an all-open overflow remains intact");
+    }
+
+    #[test]
+    fn automatic_done_pruning_cannot_hide_a_newer_reopen_in_a_later_chunk() {
+        for local_prune in [false, true] {
+            let directory = dir();
+            apply(&directory, "chat", "human", &[
+                Op::Add { title: "Reopened work".into(), owner: None, priority: Priority::Normal },
+                Op::Done { task: "#1".into() },
+            ]).unwrap();
+            let completed = snapshot(&directory).unwrap();
+            let old = completed.tasks[0].clone();
+            let mut reopened = old.clone();
+            reopened.task.status = Status::Todo;
+            reopened.revision.counter += 1;
+            reopened.revision.replica = "remote".into();
+            let mut remote = completed.clone();
+            remote.next_floor = 201;
+            remote.preferred_floor = 201;
+            // Deliberately put the newer reopen after a full page of unrelated open tasks.
+            remote.tasks = (0..MAX_TASKS).map(|index| ReplicaTask {
+                key: format!("remote:{:016x}", index + 1), preferred_id: index as u32 + 2,
+                task: saved_task(index as u32 + 2, &format!("Remote work {index}")),
+                revision: Revision { counter: old.revision.counter + index as u64 + 2, replica: "remote".into() },
+            }).collect();
+            remote.tasks.push(reopened.clone());
+            let chunks = snapshot_chunks(&remote).unwrap();
+            assert_eq!(chunks.len(), 2);
+            if local_prune {
+                let ops: Vec<_> = (0..MAX_TASKS).map(|index| Op::Add {
+                    title: format!("Local work {index}"), owner: None, priority: Priority::Normal,
+                }).collect();
+                apply(&directory, "chat", "human", &ops).unwrap();
+            } else {
+                merge_snapshot(&directory, &chunks[0]).unwrap();
+            }
+            let pruned = snapshot(&directory).unwrap();
+            assert_eq!(pruned.tombstones.iter().find(|item| item.key == old.key).unwrap().revision, old.revision,
+                "history pruning preserves the completion revision, including ordinary local edits");
+            merge_snapshot(&directory, &chunks[1]).unwrap();
+            let restored = snapshot(&directory).unwrap();
+            assert!(restored.tasks.iter().any(|item| item.key == reopened.key && item.task.status == Status::Todo));
+            assert!(!restored.tombstones.iter().any(|item| item.key == reopened.key));
+            for chunk in chunks.iter().chain(chunks.iter().rev()) { merge_snapshot(&directory, chunk).unwrap(); }
+            merge_snapshot(&directory, &completed).unwrap();
+            assert!(snapshot(&directory).unwrap().tasks.iter().any(|item| item.key == reopened.key && item.task.status == Status::Todo),
+                "replaying old completion state never deletes the reopened work");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     #[test]
