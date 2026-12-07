@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 use sysinfo::System;
 
 const ANGERONA: &str = "angerona";
+const JARVIS: &str = "jarvis";
 const OPTIMUS: &str = "optimus";
-const MAX_ANGERONA_LAUNCHER_BYTES: u64 = 8 * 1024;
-const MAX_ANGERONA_METADATA_BYTES: u64 = 256 * 1024;
+const MAX_LAUNCHER_BYTES: u64 = 8 * 1024;
+const MAX_METADATA_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ConnectorStatus {
@@ -44,13 +45,22 @@ struct AngeronaInstallation {
     version: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct JarvisInstallation {
+    entry: PathBuf,
+    runtime: Option<PathBuf>,
+    process_paths: Vec<PathBuf>,
+    version: Option<String>,
+}
+
 pub fn known(adapter: &str) -> bool {
-    matches!(adapter, ANGERONA | OPTIMUS)
+    matches!(adapter, ANGERONA | JARVIS | OPTIMUS)
 }
 
 pub fn status(adapter: &str) -> Result<ConnectorStatus, String> {
     match adapter {
         ANGERONA => Ok(angerona_status()),
+        JARVIS => Ok(jarvis_status()),
         OPTIMUS => Ok(optimus_status()),
         _ => Err(format!("unsupported module connector adapter `{adapter}`")),
     }
@@ -244,23 +254,13 @@ fn bounded_regular_file(path: &Path, maximum: u64) -> Option<Vec<u8>> {
 }
 
 fn angerona_posix_runtime(launcher: &Path) -> Option<PathBuf> {
-    let text =
-        String::from_utf8(bounded_regular_file(launcher, MAX_ANGERONA_LAUNCHER_BYTES)?).ok()?;
+    let text = String::from_utf8(bounded_regular_file(launcher, MAX_LAUNCHER_BYTES)?).ok()?;
     let prefix = "exec ";
     let suffix = " -m angerona \"$@\"";
     let command = text
         .lines()
         .find_map(|line| line.strip_prefix(prefix)?.strip_suffix(suffix))?;
-    let value = if command.starts_with('\'') && command.ends_with('\'') && command.len() >= 2 {
-        let value = &command[1..command.len() - 1];
-        (!value.contains('\'')).then_some(value)?
-    } else {
-        command
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
-            .then_some(command)?
-    };
-    let runtime = PathBuf::from(value);
+    let runtime = PathBuf::from(parse_shell_path_token(command)?);
     if !runtime.is_absolute()
         || !ordinary_file_target(&runtime)
         || runtime.file_name()? != OsStr::new("python")
@@ -272,8 +272,29 @@ fn angerona_posix_runtime(launcher: &Path) -> Option<PathBuf> {
     Some(runtime)
 }
 
+fn parse_shell_path_token(token: &str) -> Option<&str> {
+    if token.starts_with('\'') && token.ends_with('\'') && token.len() >= 2 {
+        let value = &token[1..token.len() - 1];
+        (!value.contains('\'')).then_some(value)
+    } else {
+        token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
+            .then_some(token)
+    }
+}
+
 fn angerona_posix_version(runtime: &Path) -> Option<String> {
-    let library = runtime.parent()?.parent()?.join("lib");
+    let env_root = runtime.parent()?.parent()?;
+    posix_env_dist_info_version(env_root, &["angerona-"], "angerona")
+}
+
+fn posix_env_dist_info_version(
+    env_root: &Path,
+    package_prefixes: &[&str],
+    package_name: &str,
+) -> Option<String> {
+    let library = env_root.join("lib");
     let python_directories = std::fs::read_dir(library)
         .ok()?
         .collect::<Result<Vec<_>, _>>()
@@ -288,24 +309,8 @@ fn angerona_posix_version(runtime: &Path) -> Option<String> {
             continue;
         }
         let packages = python.path().join("site-packages");
-        let entries = match std::fs::read_dir(packages) {
-            Ok(entries) => entries.collect::<Result<Vec<_>, _>>().ok()?,
-            Err(_) => continue,
-        };
-        if entries.len() > 4096 {
-            return None;
-        }
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("angerona-")
-                || !name.ends_with(".dist-info")
-                || !entry.file_type().ok()?.is_dir()
-            {
-                continue;
-            }
-            if let Some(version) = angerona_metadata_version(&entry.path().join("METADATA")) {
-                versions.push(version);
-            }
+        if let Some(version) = dist_info_version(&packages, package_prefixes, package_name) {
+            versions.push(version);
         }
     }
     versions.sort();
@@ -313,8 +318,40 @@ fn angerona_posix_version(runtime: &Path) -> Option<String> {
     (versions.len() == 1).then(|| versions.remove(0))
 }
 
-fn angerona_metadata_version(path: &Path) -> Option<String> {
-    let text = String::from_utf8(bounded_regular_file(path, MAX_ANGERONA_METADATA_BYTES)?).ok()?;
+fn dist_info_version(
+    site_packages: &Path,
+    package_prefixes: &[&str],
+    package_name: &str,
+) -> Option<String> {
+    let entries = std::fs::read_dir(site_packages)
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if entries.len() > 4096 {
+        return None;
+    }
+    let mut versions = Vec::new();
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !package_prefixes
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || !name.ends_with(".dist-info")
+            || !entry.file_type().ok()?.is_dir()
+        {
+            continue;
+        }
+        if let Some(version) = dist_metadata_version(&entry.path().join("METADATA"), package_name) {
+            versions.push(version);
+        }
+    }
+    versions.sort();
+    versions.dedup();
+    (versions.len() == 1).then(|| versions.remove(0))
+}
+
+fn dist_metadata_version(path: &Path, expected_name: &str) -> Option<String> {
+    let text = String::from_utf8(bounded_regular_file(path, MAX_METADATA_BYTES)?).ok()?;
     let mut name = None;
     let mut version = None;
     for line in text.lines().take_while(|line| !line.is_empty()) {
@@ -324,12 +361,12 @@ fn angerona_metadata_version(path: &Path) -> Option<String> {
             version = stable_version(value);
         }
     }
-    (name?.eq_ignore_ascii_case("angerona")).then_some(version?)
+    (name?.eq_ignore_ascii_case(expected_name)).then_some(version?)
 }
 
 fn angerona_release_version(path: &Path) -> Option<String> {
     let document: serde_json::Value =
-        serde_json::from_slice(&bounded_regular_file(path, MAX_ANGERONA_METADATA_BYTES)?).ok()?;
+        serde_json::from_slice(&bounded_regular_file(path, MAX_METADATA_BYTES)?).ok()?;
     let statement = document.get("statement")?.as_object()?;
     if statement.get("schema")?.as_str()? != "angerona.release-authorization/v2"
         || statement.get("product")?.as_str()? != "Angerona"
@@ -348,6 +385,277 @@ fn stable_version(value: &str) -> Option<String> {
             .iter()
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
     .then(|| value.to_owned())
+}
+
+fn jarvis_status() -> ConnectorStatus {
+    let mut candidates = jarvis_candidates();
+    deduplicate_paths(&mut candidates);
+    let runtime = candidates
+        .iter()
+        .find_map(|entry| jarvis_installation(entry.clone(), std::env::consts::OS))
+        .and_then(|installed| installed.runtime);
+    let processes = process_inventory(runtime.as_deref());
+    jarvis_status_with(candidates, &processes, std::env::consts::OS)
+}
+
+fn jarvis_status_with(
+    mut candidates: Vec<PathBuf>,
+    processes: &[ProcessObservation],
+    platform: &str,
+) -> ConnectorStatus {
+    deduplicate_paths(&mut candidates);
+    // Candidate roots are fixed in this adapter. The manifest cannot add a launcher, package root,
+    // update endpoint, or process name.
+    let installation = candidates
+        .into_iter()
+        .find_map(|entry| jarvis_installation(entry, platform));
+    let running = installation
+        .as_ref()
+        .is_some_and(|installed| jarvis_running(installed, processes, platform));
+    let installed = installation.is_some();
+    let state = if running {
+        "running"
+    } else if installed {
+        "installed"
+    } else {
+        "not_installed"
+    };
+    let supported_updates = if platform == "windows" {
+        vec![
+            "Packaged JARVIS Desktop builds via scripts/build_desktop.ps1 and scripts/install_desktop.ps1".into(),
+            "Reviewed JARVIS Local source and dependency updates".into(),
+        ]
+    } else {
+        vec![
+            "Reviewed JARVIS Local source and dependency updates".into(),
+            "Desktop bundle rebuilds when packaged locally".into(),
+        ]
+    };
+    ConnectorStatus {
+        adapter: JARVIS.into(),
+        state: state.into(),
+        installed,
+        running,
+        version: installation
+            .as_ref()
+            .and_then(|installed| installed.version.clone()),
+        executable: installation
+            .as_ref()
+            .map(|installed| installed.entry.display().to_string()),
+        supported_controls: vec![
+            "inspect-status".into(),
+            "open".into(),
+            "safe-stop".into(),
+            "review-updates".into(),
+        ],
+        supported_updates,
+        note: if installed {
+            "Controls are council workflows. JARVIS retains its own local-only binding, action approval queue, and shutdown cleanup."
+        } else {
+            "No supported JARVIS installation entry was detected. Controls must not install JARVIS or guess a launcher."
+        }
+        .into(),
+    }
+}
+
+fn jarvis_installation(entry: PathBuf, platform: &str) -> Option<JarvisInstallation> {
+    if !ordinary_file(&entry) {
+        return None;
+    }
+    if platform == "windows" {
+        if ordinary_jarvis_windows_file(&entry) {
+            let internal = entry.parent()?.join("_internal");
+            let version = dist_info_version(
+                &internal,
+                &["jarvis_local-", "jarvis-local-"],
+                "jarvis-local",
+            );
+            return Some(JarvisInstallation {
+                process_paths: vec![entry.clone()],
+                entry,
+                runtime: None,
+                version,
+            });
+        }
+        let name = entry.file_name()?;
+        if name.eq_ignore_ascii_case(OsStr::new("jarvis-desktop.exe"))
+            || name.eq_ignore_ascii_case(OsStr::new("jarvis.exe"))
+        {
+            let scripts = entry.parent()?;
+            if !scripts
+                .file_name()?
+                .eq_ignore_ascii_case(OsStr::new("Scripts"))
+            {
+                return None;
+            }
+            let venv = scripts.parent()?;
+            let version = dist_info_version(
+                &venv.join("Lib/site-packages"),
+                &["jarvis_local-", "jarvis-local-"],
+                "jarvis-local",
+            )?;
+            let python = scripts.join("python.exe");
+            let runtime = ordinary_file_target(&python).then_some(python);
+            return Some(JarvisInstallation {
+                process_paths: vec![entry.clone()],
+                entry,
+                runtime,
+                version: Some(version),
+            });
+        }
+        return None;
+    }
+
+    if platform == "macos"
+        && entry.file_name() == Some(OsStr::new("JARVIS"))
+        && entry.parent().and_then(Path::file_name) == Some(OsStr::new("MacOS"))
+        && entry
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            == Some(OsStr::new("Contents"))
+    {
+        let contents = entry.parent()?.parent()?;
+        let version = dist_info_version(
+            &contents.join("Resources"),
+            &["jarvis_local-", "jarvis-local-"],
+            "jarvis-local",
+        )
+        .or_else(|| {
+            dist_info_version(
+                &contents.join("Frameworks"),
+                &["jarvis_local-", "jarvis-local-"],
+                "jarvis-local",
+            )
+        });
+        return Some(JarvisInstallation {
+            process_paths: vec![entry.clone()],
+            entry,
+            runtime: None,
+            version,
+        });
+    }
+
+    let name = entry.file_name()?;
+    if name != OsStr::new("jarvis-desktop") && name != OsStr::new("jarvis") {
+        return None;
+    }
+    let runtime = jarvis_posix_runtime(&entry)?;
+    let env_root = runtime.parent()?.parent()?;
+    let version = posix_env_dist_info_version(
+        env_root,
+        &["jarvis_local-", "jarvis-local-"],
+        "jarvis-local",
+    )?;
+    Some(JarvisInstallation {
+        process_paths: vec![entry.clone()],
+        entry,
+        runtime: Some(runtime),
+        version: Some(version),
+    })
+}
+
+fn jarvis_posix_runtime(launcher: &Path) -> Option<PathBuf> {
+    let text = String::from_utf8(bounded_regular_file(launcher, MAX_LAUNCHER_BYTES)?).ok()?;
+    let token = text
+        .lines()
+        .find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("exec ")
+                .and_then(|rest| {
+                    rest.strip_suffix(" -m jarvis \"$@\"")
+                        .or_else(|| rest.strip_suffix(" -m jarvis.desktop \"$@\""))
+                })
+                .and_then(parse_shell_path_token)
+        })
+        .or_else(|| {
+            let first = text.lines().next()?.trim();
+            let shebang = first.strip_prefix("#!")?.trim();
+            let has_jarvis_entry = text.contains("from jarvis.cli import main")
+                || text.contains("from jarvis.desktop import main");
+            has_jarvis_entry.then_some(shebang)
+        })?;
+    let runtime = PathBuf::from(token);
+    let file_name = runtime.file_name()?.to_str()?;
+    if !runtime.is_absolute()
+        || !ordinary_file_target(&runtime)
+        || !file_name.starts_with("python")
+        || runtime.parent()?.file_name()? != OsStr::new("bin")
+    {
+        return None;
+    }
+    Some(runtime)
+}
+
+fn jarvis_running(
+    installed: &JarvisInstallation,
+    processes: &[ProcessObservation],
+    platform: &str,
+) -> bool {
+    if platform == "windows" {
+        return processes.iter().any(|process| {
+            let matches_exe = jarvis_windows_process_name(&process.name)
+                && process.executable.as_ref().is_some_and(|executable| {
+                    installed
+                        .process_paths
+                        .iter()
+                        .any(|path| same_path(path, executable))
+                });
+            let matches_runtime =
+                installed.runtime.as_ref().is_some_and(|runtime| {
+                    process
+                        .executable
+                        .as_ref()
+                        .is_some_and(|executable| same_path(executable, runtime))
+                        && (process.command.windows(2).any(|args| {
+                            args == ["-m", "jarvis"] || args == ["-m", "jarvis.desktop"]
+                        }) || process.command.get(1).is_some_and(|arg| {
+                            lexical_path_eq(Path::new(arg), &installed.entry, true)
+                        }))
+                });
+            matches_exe || matches_runtime
+        });
+    }
+    let Some(runtime) = installed.runtime.as_ref() else {
+        return processes.iter().any(|process| {
+            process
+                .executable
+                .as_ref()
+                .is_some_and(|executable| same_path(executable, &installed.entry))
+        });
+    };
+    processes.iter().any(|process| {
+        process
+            .executable
+            .as_ref()
+            .is_some_and(|executable| same_path(executable, runtime))
+            && process
+                .command
+                .first()
+                .is_some_and(|argument| lexical_path_eq(Path::new(argument), runtime, false))
+            && (process
+                .command
+                .windows(2)
+                .any(|args| args == ["-m", "jarvis"] || args == ["-m", "jarvis.desktop"])
+                || process
+                    .command
+                    .get(1)
+                    .is_some_and(|arg| lexical_path_eq(Path::new(arg), &installed.entry, false)))
+    })
+}
+
+fn jarvis_windows_process_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "jarvis.exe" | "jarvis-desktop.exe"
+    )
+}
+
+fn ordinary_jarvis_windows_file(path: &Path) -> bool {
+    ordinary_file(path)
+        && path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(OsStr::new("JARVIS.exe")))
 }
 
 fn optimus_status() -> ConnectorStatus {
@@ -547,7 +855,11 @@ fn optimus_candidates() -> Vec<PathBuf> {
                 candidates.push(root.join("Optimus/Optimus.exe"));
             }
         }
-        candidates.extend(windows_shortcut_targets());
+        candidates.extend(
+            windows_shortcut_targets("Optimus.lnk")
+                .into_iter()
+                .filter(|path| managed_release_version(path).is_some()),
+        );
     }
     #[cfg(target_os = "macos")]
     {
@@ -594,11 +906,83 @@ fn angerona_candidates() -> Vec<PathBuf> {
     candidates
 }
 
+fn jarvis_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        candidates.push(PathBuf::from(r"D:\J.A.R.V.I.S\App\JARVIS.exe"));
+        for variable in [
+            "LOCALAPPDATA",
+            "ProgramFiles",
+            "ProgramW6432",
+            "ProgramFiles(x86)",
+        ] {
+            if let Some(root) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
+                let root = PathBuf::from(root);
+                candidates.push(root.join("Programs/JARVIS/JARVIS.exe"));
+                candidates.push(root.join("JARVIS/JARVIS.exe"));
+            }
+        }
+        candidates.extend(
+            windows_shortcut_targets("JARVIS.lnk")
+                .into_iter()
+                .filter(|path| ordinary_jarvis_windows_file(path)),
+        );
+        candidates.push(PathBuf::from(
+            r"D:\J.A.R.V.I.S\Source\.venv\Scripts\jarvis-desktop.exe",
+        ));
+        candidates.push(PathBuf::from(
+            r"D:\J.A.R.V.I.S\Source\.venv\Scripts\jarvis.exe",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from(
+            "/Applications/JARVIS.app/Contents/MacOS/JARVIS",
+        ));
+        if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            let home = PathBuf::from(home);
+            candidates.push(home.join("Applications/JARVIS.app/Contents/MacOS/JARVIS"));
+            candidates.push(home.join(".local/bin/jarvis-desktop"));
+            candidates.push(home.join(".local/bin/jarvis"));
+            candidates.push(home.join("Projects/JARVIS-Local/.venv/bin/jarvis-desktop"));
+            candidates.push(home.join("Projects/JARVIS-Local/.venv/bin/jarvis"));
+        }
+        candidates.push(PathBuf::from("/usr/local/bin/jarvis-desktop"));
+        candidates.push(PathBuf::from("/usr/local/bin/jarvis"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            let home = PathBuf::from(home);
+            candidates.push(home.join(".local/bin/jarvis-desktop"));
+            candidates.push(home.join(".local/bin/jarvis"));
+            candidates.push(home.join("Projects/JARVIS-Local/.venv/bin/jarvis-desktop"));
+            candidates.push(home.join("Projects/JARVIS-Local/.venv/bin/jarvis"));
+        }
+        candidates.extend([
+            PathBuf::from("/usr/local/bin/jarvis-desktop"),
+            PathBuf::from("/usr/local/bin/jarvis"),
+            PathBuf::from("/usr/bin/jarvis-desktop"),
+            PathBuf::from("/usr/bin/jarvis"),
+        ]);
+    }
+    candidates
+}
+
 #[cfg(target_os = "windows")]
-fn windows_shortcut_targets() -> Vec<PathBuf> {
+fn windows_shortcut_targets(shortcut_name: &str) -> Vec<PathBuf> {
     use std::os::windows::process::CommandExt;
     // Fixed read-only discovery: manifests cannot edit this script, its roots, or its arguments.
-    let script = r#"$roots=@([Environment]::GetFolderPath('DesktopDirectory'),[Environment]::GetFolderPath('Programs'));$w=New-Object -ComObject WScript.Shell;foreach($r in $roots){if(!$r){continue};$p=Join-Path $r 'Optimus.lnk';if(Test-Path -LiteralPath $p -PathType Leaf){$s=$w.CreateShortcut($p);if($s.TargetPath){[Console]::Out.WriteLine($s.TargetPath)}}}"#;
+    let script = match shortcut_name {
+        "Optimus.lnk" => {
+            r#"$roots=@([Environment]::GetFolderPath('DesktopDirectory'),[Environment]::GetFolderPath('Programs'));$w=New-Object -ComObject WScript.Shell;foreach($r in $roots){if(!$r){continue};$p=Join-Path $r 'Optimus.lnk';if(Test-Path -LiteralPath $p -PathType Leaf){$s=$w.CreateShortcut($p);if($s.TargetPath){[Console]::Out.WriteLine($s.TargetPath)}}}"#
+        }
+        "JARVIS.lnk" => {
+            r#"$roots=@([Environment]::GetFolderPath('DesktopDirectory'),[Environment]::GetFolderPath('Programs'));$w=New-Object -ComObject WScript.Shell;foreach($r in $roots){if(!$r){continue};$p=Join-Path $r 'JARVIS.lnk';if(Test-Path -LiteralPath $p -PathType Leaf){$s=$w.CreateShortcut($p);if($s.TargetPath){[Console]::Out.WriteLine($s.TargetPath)}}}"#
+        }
+        _ => return Vec::new(),
+    };
     let child = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(0x0800_0000)
@@ -639,7 +1023,6 @@ fn windows_shortcut_targets() -> Vec<PathBuf> {
         .map(str::trim)
         .filter(|value| !value.is_empty() && value.len() <= 1024)
         .map(PathBuf::from)
-        .filter(|path| managed_release_version(path).is_some())
         .collect()
 }
 
@@ -710,9 +1093,191 @@ mod tests {
     #[test]
     fn only_registered_adapter_ids_are_accepted() {
         assert!(known("optimus"));
+        assert!(known("jarvis"));
         assert!(known("angerona"));
         assert!(!known("fixture"));
         assert!(status("fixture").unwrap_err().contains("unsupported"));
+    }
+
+    fn packaged_jarvis_windows(root: &Path, version: &str) -> PathBuf {
+        let app = root.join("App");
+        let metadata = app.join(format!(
+            "_internal/jarvis_local-{version}.dist-info/METADATA"
+        ));
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        let entry = app.join("JARVIS.exe");
+        std::fs::write(&entry, b"fixture executable").unwrap();
+        std::fs::write(
+            metadata,
+            format!("Metadata-Version: 2.4\nName: jarvis-local\nVersion: {version}\n\n"),
+        )
+        .unwrap();
+        entry
+    }
+
+    fn packaged_jarvis_posix(root: &Path, version: &str) -> (PathBuf, PathBuf) {
+        let launcher = root.join(".local/bin/jarvis-desktop");
+        let runtime = root.join(".venv/bin/python3");
+        let metadata = root
+            .join(".venv/lib/python3.12/site-packages")
+            .join(format!("jarvis_local-{version}.dist-info/METADATA"));
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        std::fs::write(&runtime, b"fixture interpreter").unwrap();
+        std::fs::write(
+            &launcher,
+            format!(
+                "#!{}\nimport sys\nfrom jarvis.desktop import main\nsys.exit(main())\n",
+                runtime.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            metadata,
+            format!("Metadata-Version: 2.4\nName: jarvis-local\nVersion: {version}\n\n"),
+        )
+        .unwrap();
+        (launcher, runtime)
+    }
+
+    #[test]
+    fn jarvis_live_status_is_internally_consistent() {
+        let result = status("jarvis").unwrap();
+        assert_eq!(result.adapter, "jarvis");
+        assert_eq!(result.installed, result.executable.is_some());
+        assert_eq!(result.running, result.state == "running");
+        assert_eq!(result.installed, result.state != "not_installed");
+        assert_eq!(
+            result.supported_controls,
+            ["inspect-status", "open", "safe-stop", "review-updates"]
+        );
+        println!("JARVIS connector live status: {result:?}");
+    }
+
+    #[test]
+    fn detects_packaged_windows_jarvis_version_and_process() {
+        let directory = temp_directory();
+        let entry = packaged_jarvis_windows(&directory, "0.4.0");
+        let result = jarvis_status_with(
+            vec![entry.clone()],
+            &[ProcessObservation {
+                name: "JARVIS.exe".into(),
+                executable: Some(entry.clone()),
+                command: Vec::new(),
+            }],
+            "windows",
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(result.state, "running");
+        assert_eq!(result.version.as_deref(), Some("0.4.0"));
+        assert_eq!(result.executable, Some(entry.display().to_string()));
+        assert!(result
+            .supported_updates
+            .iter()
+            .any(|scope| scope.contains("install_desktop.ps1")));
+    }
+
+    #[test]
+    fn detects_posix_jarvis_launcher_runtime_and_version() {
+        let directory = temp_directory();
+        let (launcher, runtime) = packaged_jarvis_posix(&directory, "0.4.0");
+        let result = jarvis_status_with(
+            vec![launcher.clone()],
+            &[ProcessObservation {
+                name: "python3".into(),
+                executable: Some(runtime.clone()),
+                command: vec![
+                    runtime.display().to_string(),
+                    launcher.display().to_string(),
+                ],
+            }],
+            "macos",
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(result.state, "running");
+        assert_eq!(result.version.as_deref(), Some("0.4.0"));
+        assert_eq!(result.executable, Some(launcher.display().to_string()));
+        assert!(result
+            .supported_updates
+            .iter()
+            .any(|scope| scope.contains("source and dependency updates")));
+    }
+
+    #[test]
+    fn rejects_broken_jarvis_launcher_and_unrelated_python_process() {
+        let directory = temp_directory();
+        let (launcher, runtime) = packaged_jarvis_posix(&directory, "0.4.0");
+        let unrelated = directory.join("other/bin/python3");
+        std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        std::fs::write(&unrelated, b"fixture interpreter").unwrap();
+        let installed = jarvis_status_with(
+            vec![launcher.clone()],
+            &[
+                ProcessObservation {
+                    name: "python3".into(),
+                    executable: Some(unrelated),
+                    command: vec![
+                        runtime.display().to_string(),
+                        launcher.display().to_string(),
+                    ],
+                },
+                ProcessObservation {
+                    name: "python3".into(),
+                    executable: Some(runtime.clone()),
+                    command: vec![
+                        runtime.display().to_string(),
+                        "-m".into(),
+                        "http.server".into(),
+                    ],
+                },
+            ],
+            "linux",
+        );
+        assert_eq!(installed.state, "installed");
+        assert!(!installed.running);
+
+        std::fs::write(
+            &launcher,
+            format!("#!/bin/sh\nexec '{}' -m http.server\n", runtime.display()),
+        )
+        .unwrap();
+        let broken = jarvis_status_with(vec![launcher], &[], "linux");
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(broken.state, "not_installed");
+        assert!(!broken.installed);
+    }
+
+    #[test]
+    fn detects_windows_venv_jarvis_script_and_module_runtime() {
+        let directory = temp_directory();
+        let entry = directory.join(".venv/Scripts/jarvis-desktop.exe");
+        let python = directory.join(".venv/Scripts/python.exe");
+        let metadata =
+            directory.join(".venv/Lib/site-packages/jarvis_local-0.4.0.dist-info/METADATA");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        std::fs::write(&entry, b"fixture launcher").unwrap();
+        std::fs::write(&python, b"fixture python").unwrap();
+        std::fs::write(
+            metadata,
+            "Metadata-Version: 2.4\nName: jarvis-local\nVersion: 0.4.0\n\n",
+        )
+        .unwrap();
+
+        let result = jarvis_status_with(
+            vec![entry.clone()],
+            &[ProcessObservation {
+                name: "python.exe".into(),
+                executable: Some(python),
+                command: vec!["python.exe".into(), "-m".into(), "jarvis".into()],
+            }],
+            "windows",
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(result.state, "running");
+        assert_eq!(result.version.as_deref(), Some("0.4.0"));
+        assert_eq!(result.executable, Some(entry.display().to_string()));
     }
 
     #[test]

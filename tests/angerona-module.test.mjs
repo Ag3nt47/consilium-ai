@@ -28,6 +28,6 @@ test("Angerona manifest cannot supply launcher, process, package or update autho
   assert.equal("package" in manifest.connector, false);
   assert.equal("update_url" in manifest.connector, false);
   assert.match(text, /never installs Angerona or accepts launcher paths/i);
-  assert.deepEqual(schema.$defs.connector.properties.adapter.enum, ["angerona", "optimus"]);
+  assert.deepEqual(schema.$defs.connector.properties.adapter.enum, ["angerona", "jarvis", "optimus"]);
   assert.equal(schema.$defs.connector.additionalProperties, false);
 });
