@@ -160,8 +160,9 @@ fn process_findings(deadline: Instant) -> (Vec<Finding>, bool) {
 /// Ordinary processes have at least one command-line element even when they
 /// have no arguments. An empty vector therefore means unavailable metadata,
 /// except for Linux kernel threads. Text/AI tools intentionally do not have
-/// their arguments inspected, and a confirmed finding cannot be hidden by the
-/// missing fields, so neither case makes the process scan incomplete.
+/// their arguments inspected, but their executable is still required because
+/// it can independently identify a miner. A confirmed finding cannot be hidden
+/// by missing fields, so it does not make the process scan incomplete.
 fn process_metadata_complete(
     name: &str,
     has_executable: bool,
@@ -171,8 +172,8 @@ fn process_metadata_complete(
 ) -> bool {
     confirmed
         || kernel_thread
-        || TEXT_TOOLS.contains(&stem(name).as_str())
-        || (has_executable && has_command)
+        || (has_executable
+            && (has_command || TEXT_TOOLS.contains(&stem(name).as_str())))
 }
 
 fn classify_process(pid: u32, name: &str, exe: &str, args: &str) -> Option<Finding> {
@@ -996,8 +997,16 @@ mod tests {
         assert!(process_metadata_complete("worker", true, true, false, false));
         // Linux kernel threads legitimately have neither executable nor command line.
         assert!(process_metadata_complete("kworker", false, false, true, false));
-        // These arguments are intentionally excluded from miner-marker matching.
-        assert!(process_metadata_complete("python3", false, false, false, false));
+        // Text-tool arguments are intentionally excluded from miner-marker matching,
+        // but its executable can still independently identify a miner.
+        assert!(process_metadata_complete("python3", true, false, false, false));
+        let complete = process_metadata_complete("python3", false, true, false, false);
+        assert!(!complete);
+        let unread = if complete { Vec::new() } else { vec!["running processes"] };
+        let report = summarize(Vec::new(), &unread);
+        assert_eq!(report[0].mark, Mark::Info);
+        assert!(report[0].text.contains("coverage incomplete"));
+        assert!(!report[0].text.contains("nothing found"));
         // A known miner is already detected even when protected metadata is absent.
         assert!(process_metadata_complete("xmrig", false, false, false, true));
     }
