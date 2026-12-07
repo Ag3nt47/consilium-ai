@@ -106,7 +106,7 @@ fn short(text: &str) -> String {
 }
 
 fn process_findings(deadline: Instant) -> (Vec<Finding>, bool) {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, ThreadKind, UpdateKind};
     if Instant::now() >= deadline {
         return (Vec::new(), false);
     }
@@ -125,6 +125,7 @@ fn process_findings(deadline: Instant) -> (Vec<Finding>, bool) {
     );
     let own = std::process::id();
     let mut found = Vec::new();
+    let mut complete = true;
     for (pid, process) in system.processes() {
         if Instant::now() >= deadline {
             return (found, false);
@@ -139,11 +140,39 @@ fn process_findings(deadline: Instant) -> (Vec<Finding>, bool) {
         let args = process.cmd().iter().skip(1)
             .map(|a| a.to_string_lossy())
             .collect::<Vec<_>>().join(" ");
-        if let Some(finding) = classify_process(pid.as_u32(), &name, &exe, &args) {
+        let finding = classify_process(pid.as_u32(), &name, &exe, &args);
+        complete &= process_metadata_complete(
+            &name,
+            process.exe().is_some(),
+            !process.cmd().is_empty(),
+            process.thread_kind() == Some(ThreadKind::Kernel),
+            finding.is_some(),
+        );
+        if let Some(finding) = finding {
             found.push(finding);
         }
     }
-    (found, Instant::now() < deadline)
+    (found, complete && Instant::now() < deadline)
+}
+
+/// Whether this process supplied enough metadata to apply every process rule.
+///
+/// Ordinary processes have at least one command-line element even when they
+/// have no arguments. An empty vector therefore means unavailable metadata,
+/// except for Linux kernel threads. Text/AI tools intentionally do not have
+/// their arguments inspected, and a confirmed finding cannot be hidden by the
+/// missing fields, so neither case makes the process scan incomplete.
+fn process_metadata_complete(
+    name: &str,
+    has_executable: bool,
+    has_command: bool,
+    kernel_thread: bool,
+    confirmed: bool,
+) -> bool {
+    confirmed
+        || kernel_thread
+        || TEXT_TOOLS.contains(&stem(name).as_str())
+        || (has_executable && has_command)
 }
 
 fn classify_process(pid: u32, name: &str, exe: &str, args: &str) -> Option<Finding> {
@@ -957,6 +986,20 @@ mod tests {
             classify_process(14, "xmrig.exe", "", "").unwrap().kind,
             Kind::Confirmed
         );
+    }
+
+    #[test]
+    fn unavailable_process_metadata_makes_coverage_incomplete_except_exempt_cases() {
+        assert!(!process_metadata_complete("worker", true, false, false, false));
+        assert!(!process_metadata_complete("worker", false, true, false, false));
+        // One command-line element is a legitimate process with no arguments.
+        assert!(process_metadata_complete("worker", true, true, false, false));
+        // Linux kernel threads legitimately have neither executable nor command line.
+        assert!(process_metadata_complete("kworker", false, false, true, false));
+        // These arguments are intentionally excluded from miner-marker matching.
+        assert!(process_metadata_complete("python3", false, false, false, false));
+        // A known miner is already detected even when protected metadata is absent.
+        assert!(process_metadata_complete("xmrig", false, false, false, true));
     }
 
     #[test]
