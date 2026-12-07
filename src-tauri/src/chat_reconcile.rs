@@ -584,13 +584,23 @@ pub(super) fn receive(
             let fresh_session = sync.reconciliation.progress.lock().unwrap()
                 .get(&(local.clone(), node.clone())).is_none_or(|prior| prior.session != session);
             // Old text-only checkpoints and reconnects with files must verify manifests again.
-            if cursor.attachment_version != ATTACHMENT_VERSION || (cursor.has_attachments && fresh_session) {
+            let reset_files = cursor.attachment_version != ATTACHMENT_VERSION || (cursor.has_attachments && fresh_session);
+            if reset_files {
                 cursor.through = 0;
+                cursor.high_water = high_water;
             }
-            if sync.store.last_seq(&local) < cursor.local_seq || cursor.through > frame.target {
+            let reset_log = sync.store.last_seq(&local) < cursor.local_seq || cursor.through > frame.target;
+            if reset_log {
                 cursor = Cursor { high_water, ..Cursor::default() };
             }
             if frame.kind == "chat_sync_probe" {
+                // The following page reloads its cursor after progress records this session.
+                // Persist the reset first or that page could ACK the old completed checkpoint.
+                if reset_files || reset_log {
+                    let mut mirrors = sync.mirrors.lock().unwrap();
+                    mirrors.chat_cursors.insert(key.clone(), cursor.clone());
+                    sync.save(&mirrors)?;
+                }
                 let mut request = Frame::new("chat_sync_request", sync.store.meta(&local)?, frame.request.clone(), frame.target);
                 request.conversation = frame.conversation.clone();
                 request.after = cursor.through;
@@ -1333,6 +1343,54 @@ mod tests {
         assert_eq!(std::fs::read(&restored[0].attachments[0].path).unwrap(), b"Files omitted by old history");
         assert_eq!(std::fs::read(log).unwrap(), before);
         assert!(restarted.reconciliation.progress.lock().unwrap().get(&(local, "owner-node".into())).unwrap().verified);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restarting_rechecks_every_attachment_page_before_acknowledging_the_old_target() {
+        let (root, owner, mirror, conversation) = setup();
+        attached(&owner, &conversation, "first.txt", b"First page still present");
+        attached(&owner, &conversation, "second.txt", b"Second page must return");
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let original = mirror.store.load(&local).unwrap();
+        let log = mirror.store.dir().join(format!("{local}.jsonl"));
+        let before = std::fs::read(&log).unwrap();
+        let missing = original[1].attachments[0].path.clone();
+        std::fs::remove_file(&missing).unwrap();
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        let key = format!("owner-node/{conversation}");
+        let mut pages = 0;
+        // repair_with deliberately reuses session generation 1 after constructing a new Sync.
+        let sent = repair_with(&owner, &restarted, &conversation, |frame| {
+            if frame["kind"] == "chat_sync_page" {
+                let cursor = restarted.mirrors.lock().unwrap().chat_cursors.get(&key).unwrap().clone();
+                assert_eq!(cursor.through, pages, "old progress cannot skip an unverified file page");
+                assert_eq!(cursor.local_seq, original.last().unwrap().seq, "keep the local admission baseline");
+                assert_eq!(cursor.high_water, 2, "keep the owner's high-water evidence");
+                assert!(!restarted.reconciliation.progress.lock().unwrap()
+                    .get(&(local.clone(), "owner-node".into())).unwrap().verified);
+                assert!(!owner.reconciliation.progress.lock().unwrap()
+                    .get(&(conversation.clone(), "mirror-node".into())).unwrap().verified);
+                if pages == 0 {
+                    let durable = Sync::new(mirror.store.clone(), &root.join("mirror"));
+                    assert_eq!(durable.mirrors.lock().unwrap().chat_cursors.get(&key).unwrap().through, 0,
+                        "the reset must reach disk before the first page is dispatched");
+                }
+                assert!(!std::path::Path::new(&missing).exists(), "the second file is not restored by the first page");
+                pages += 1;
+            }
+            true
+        }).unwrap();
+        assert_eq!(pages, 2);
+        assert_eq!(sent.iter().find(|frame| frame["kind"] == "chat_sync_request").unwrap()["after"], 0);
+        let restored = restarted.store.load(&local).unwrap();
+        assert_eq!(restored.iter().map(|event| &event.id).collect::<Vec<_>>(), original.iter().map(|event| &event.id).collect::<Vec<_>>());
+        assert_eq!(std::fs::read(&restored[1].attachments[0].path).unwrap(), b"Second page must return");
+        assert_eq!(std::fs::read(log).unwrap(), before);
+        assert!(restarted.reconciliation.progress.lock().unwrap().get(&(local, "owner-node".into())).unwrap().verified);
+        assert!(owner.reconciliation.progress.lock().unwrap().get(&(conversation, "mirror-node".into())).unwrap().verified);
         std::fs::remove_dir_all(root).unwrap();
     }
 
