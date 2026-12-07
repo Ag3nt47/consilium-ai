@@ -1973,7 +1973,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         .map(|peer| peer.node_id)
                         .collect();
                     connected.sort();
-                    let _ = s.poll_board_sync(&link);
+                    let _ = s.poll_board_sync(link);
                     let models = crate::customai::local_model_capabilities();
                     if model_capabilities_need_advertisement(
                         &connected,
@@ -2005,7 +2005,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     spawner.spawn_task(Box::pin(async move {
         loop {
             if let (Some(sync), Some(link)) = (SYNC.get(), crate::link_handle()) {
-                if link.enabled() && link.has_peers() { let _ = sync.poll_board_sync(&link); }
+                if link.enabled() && link.has_peers() { let _ = sync.poll_board_sync(link); }
             }
             tokio::time::sleep(BOARD_POLL_EVERY).await;
         }
@@ -2051,7 +2051,7 @@ pub fn share(e: &Event) {
     }
     if let Some(history) = s.history_for(e) {
         let _ = link.send(PacketKind::Chat, history);
-        let _ = s.poll_board_sync(&link);
+        let _ = s.poll_board_sync(link);
         for agent in crate::switched::off(s.store.dir(), &e.conversation) {
             if let Some(switched) = s.switched_packet(&e.conversation, &agent, false) {
                 let _ = link.send(PacketKind::Chat, switched);
@@ -2095,7 +2095,7 @@ pub fn share_board(_conversation: &str) {
     if !link.enabled() || !link.has_peers() {
         return;
     }
-    let _ = s.poll_board_sync(&link);
+    let _ = s.poll_board_sync(link);
 }
 
 /// Sends an AI's switched on/off state in `conversation` to linked computers.
