@@ -800,7 +800,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: Signal now immediately confirms every received message with shared task progress and each council member's usage left, before an AI answers. Also: failed desktop and Signal attachment batches preserve successful files and report actionable limits; signed modules can be safely installed, updated, removed and connected; install and elevation requests never auto-run; and stale update downloads are cleaned up at startup.";
+const WHATS_NEW: &str = "What's new: on Windows, application updates now replace the Signal watchdog with the worker from the installed build, verify that the new worker is ready, roll back safely if it is not, and prune superseded worker copies. Also: Antigravity retries one empty successful turn and records a useful terminal note instead of silently ending the council.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
