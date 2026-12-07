@@ -140,6 +140,7 @@ struct BoardPackets {
 
 struct BoardTransfer {
     snapshot: BoardPackets,
+    session: Option<u64>,
     next: usize,
     admitting: bool,
 }
@@ -172,6 +173,8 @@ pub struct Sync {
     reconciliation: reconcile::Reconciliation,
     /// Last task-board fingerprint successfully queued for each connected peer.
     board_sent: Mutex<HashMap<String, String>>,
+    /// Transport generation that earned each receipt; reconnects must receive a full cycle.
+    board_sessions: Mutex<HashMap<String, u64>>,
     board_transfers: Mutex<HashMap<String, BoardTransfer>>,
     board_cache: Mutex<Option<((std::time::SystemTime, u64), BoardPackets)>>,
     /// Tells every app window that a linked computer changed the universal board.
@@ -302,6 +305,7 @@ impl Sync {
             resources: Mutex::new(HashMap::new()),
             reconciliation: reconcile::Reconciliation::default(),
             board_sent: Mutex::new(HashMap::new()),
+            board_sessions: Mutex::new(HashMap::new()),
             board_transfers: Mutex::new(HashMap::new()),
             board_cache: Mutex::new(None),
             board_change: OnceLock::new(),
@@ -792,6 +796,20 @@ impl Sync {
         (encoded.packets.len() == 1).then(|| (encoded.fingerprint.clone(), encoded.packets[0].clone()))
     }
 
+    /// Forget both completed and partial cycles when a transport session changes, including a
+    /// reconnect entirely between background polls. Keep unchanged sessions' admission progress.
+    fn refresh_board_sessions(&self, connected: &[(String, u64)]) {
+        let mut sessions = self.board_sessions.lock().unwrap();
+        let unchanged: HashSet<&str> = connected.iter()
+            .filter(|(node, generation)| sessions.get(node) == Some(generation))
+            .map(|(node, _)| node.as_str()).collect();
+        // Board state always locks sessions before receipts/transfers. No guard reaches transport
+        // I/O, and completion checks the same generation before publishing a receipt.
+        self.board_sent.lock().unwrap().retain(|node, _| unchanged.contains(node.as_str()));
+        self.board_transfers.lock().unwrap().retain(|node, _| unchanged.contains(node.as_str()));
+        *sessions = connected.iter().cloned().collect();
+    }
+
     /// Queues the current replica for peers that just connected or have not seen this fingerprint.
     #[cfg(test)]
     fn queue_board_sync(
@@ -812,51 +830,65 @@ impl Sync {
     ) -> Result<(), String> {
         let peers: HashSet<&str> = peers.iter().map(String::as_str).collect();
         {
+            let mut sessions = self.board_sessions.lock().unwrap();
+            sessions.retain(|node, _| peers.contains(node.as_str()));
             let mut sent = self.board_sent.lock().unwrap();
             sent.retain(|node, _| peers.contains(node.as_str()));
+            self.board_transfers.lock().unwrap().retain(|node, _| peers.contains(node.as_str()));
         }
-        self.board_transfers.lock().unwrap().retain(|node, _| peers.contains(node.as_str()));
         if peers.is_empty() { return Ok(()); }
         let snapshot = self.board_packets()?;
         let mut first_error = None;
         for node in peers {
-            let already_sent = self.board_sent.lock().unwrap().get(node) == Some(&snapshot.fingerprint);
             let work = {
+                let sessions = self.board_sessions.lock().unwrap();
+                let session = sessions.get(node).copied();
+                let already_sent = self.board_sent.lock().unwrap().get(node) == Some(&snapshot.fingerprint);
                 let mut transfers = self.board_transfers.lock().unwrap();
                 if already_sent && !transfers.contains_key(node) { continue; }
                 let transfer = transfers.entry(node.to_string()).or_insert_with(|| BoardTransfer {
-                    snapshot: snapshot.clone(), next: 0, admitting: false,
+                    snapshot: snapshot.clone(), session, next: 0, admitting: false,
                 });
                 if transfer.admitting { continue; }
                 transfer.admitting = true;
-                (transfer.snapshot.fingerprint.clone(), transfer.next, transfer.snapshot.packets[transfer.next].clone())
+                (transfer.snapshot.fingerprint.clone(), transfer.next, transfer.snapshot.packets[transfer.next].clone(), transfer.session)
             };
             // Check readiness after reserving the per-peer admission slot. A second caller must
             // not reuse a queue-empty observation made before another caller sent its page.
             if !ready(node) {
                 if let Some(transfer) = self.board_transfers.lock().unwrap().get_mut(node)
-                    .filter(|transfer| transfer.snapshot.fingerprint == work.0 && transfer.next == work.1)
+                    .filter(|transfer| transfer.session == work.3 && transfer.snapshot.fingerprint == work.0 && transfer.next == work.1)
                 { transfer.admitting = false; }
                 continue;
             }
             // No sync/state mutex is held while the transport persists or sends the packet.
             let admitted = enqueue(node, work.2);
-            let completed = {
+            {
+                let sessions = self.board_sessions.lock().unwrap();
                 let mut transfers = self.board_transfers.lock().unwrap();
-                if let Some(transfer) = transfers.get_mut(node).filter(|transfer| transfer.snapshot.fingerprint == work.0 && transfer.next == work.1) {
+                if let Some(transfer) = transfers.get_mut(node).filter(|transfer| {
+                    sessions.get(node).copied() == work.3 && transfer.session == work.3
+                        && transfer.snapshot.fingerprint == work.0 && transfer.next == work.1
+                }) {
                     transfer.admitting = false;
                     if admitted.is_ok() { transfer.next += 1; }
-                    if transfer.next == transfer.snapshot.packets.len() { transfers.remove(node); true } else { false }
-                } else { false }
-            };
-            if completed { self.board_sent.lock().unwrap().insert(node.to_string(), work.0); }
+                    if transfer.next == transfer.snapshot.packets.len() {
+                        transfers.remove(node);
+                        drop(transfers);
+                        self.board_sent.lock().unwrap().insert(node.to_string(), work.0);
+                    }
+                }
+            }
             if let Err(error) = admitted { first_error.get_or_insert(error); }
         }
         first_error.map_or(Ok(()), Err)
     }
 
     fn poll_board_sync(&self, link: &crate::link::Link) -> Result<(), String> {
-        let connected = link.connected_peer_ids();
+        let sessions: Vec<_> = link.connected_peer_ids().into_iter()
+            .filter_map(|node| link.session_generation(&node).map(|generation| (node, generation))).collect();
+        self.refresh_board_sessions(&sessions);
+        let connected: Vec<_> = sessions.into_iter().map(|(node, _)| node).collect();
         self.queue_board_sync_ready(&connected, |node| link.peer_queue_idle(node), |node, packet| {
             link.send_connected_to(node, PacketKind::Chat, packet).map(|_| ())
         })
@@ -1962,8 +1994,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     }
                 } else {
                     resource_peers.clear();
-                    s.board_sent.lock().unwrap().clear();
-                    s.board_transfers.lock().unwrap().clear();
+                    s.refresh_board_sessions(&[]);
                 }
             }
             tokio::time::sleep(CATCH_UP_EVERY).await;
@@ -3590,6 +3621,84 @@ mod tests {
         }).collect();
         crate::tasks::apply(a.store.dir(), "any", "human", &ops).unwrap();
         (root, a, b)
+    }
+
+    #[test]
+    fn task_board_session_changes_reoffer_complete_and_partial_cycles() {
+        let (root, a, _) = large_task_replica();
+        let peers = ["node-b".to_string()];
+        let first_session = [("node-b".to_string(), 1)];
+        let next_session = [("node-b".to_string(), 2)];
+        let encoded = a.board_packets().unwrap();
+        assert_eq!(encoded.packets.len(), 2);
+        a.refresh_board_sessions(&first_session);
+        for _ in 0..encoded.packets.len() {
+            a.queue_board_sync(&peers, |_, _| Ok(())).unwrap();
+        }
+        assert_eq!(a.board_sent.lock().unwrap().get("node-b"), Some(&encoded.fingerprint));
+        a.refresh_board_sessions(&first_session);
+        a.queue_board_sync(&peers, |_, _| panic!("unchanged session already received this fingerprint")).unwrap();
+
+        // A reconnect need not be observed as offline to invalidate the completed receipt.
+        a.refresh_board_sessions(&next_session);
+        assert!(!a.board_sent.lock().unwrap().contains_key("node-b"));
+        a.queue_board_sync(&peers, |_, value| {
+            assert_eq!(value, encoded.packets[0]); Ok(())
+        }).unwrap();
+        a.refresh_board_sessions(&next_session);
+        a.queue_board_sync(&peers, |_, value| {
+            assert_eq!(value, encoded.packets[1], "unchanged session keeps partial progress"); Ok(())
+        }).unwrap();
+
+        a.refresh_board_sessions(&[]);
+        assert!(a.board_sessions.lock().unwrap().is_empty());
+        assert!(a.board_sent.lock().unwrap().is_empty());
+        a.refresh_board_sessions(&next_session);
+        a.queue_board_sync(&peers, |_, value| {
+            assert_eq!(value, encoded.packets[0]); Ok(())
+        }).unwrap();
+        let third_session = [("node-b".to_string(), 3)];
+        a.refresh_board_sessions(&third_session);
+        a.queue_board_sync(&peers, |_, value| {
+            assert_eq!(value, encoded.packets[0], "partial transfer restarts at page zero after reconnect"); Ok(())
+        }).unwrap();
+
+        // Process restart also replays from zero; repeated chunks merge idempotently.
+        let restarted = Sync::new(a.store.clone(), &root.join("a"));
+        restarted.refresh_board_sessions(&third_session);
+        restarted.queue_board_sync(&peers, |_, value| {
+            assert_eq!(value, encoded.packets[0]); Ok(())
+        }).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn task_board_old_session_admission_cannot_complete_a_new_sessions_cycle() {
+        let (root, a, _) = large_task_replica();
+        let peers = ["node-b".to_string()];
+        a.refresh_board_sessions(&[("node-b".to_string(), 1)]);
+        a.queue_board_sync(&peers, |_, _| {
+            // Model reconnect while transport persistence is in flight. The new cycle has the
+            // same fingerprint and next index, so those fields alone cannot fence completion.
+            a.refresh_board_sessions(&[("node-b".to_string(), 2)]);
+            assert!(a.queue_board_sync(&peers, |_, _| Err("new session admission failed".into())).is_err());
+            Ok(())
+        }).unwrap();
+        let transfers = a.board_transfers.lock().unwrap();
+        assert_eq!(transfers["node-b"].session, Some(2));
+        assert_eq!(transfers["node-b"].next, 0, "old admission cannot skip the new cycle's first page");
+        assert!(!transfers["node-b"].admitting);
+        drop(transfers);
+        assert!(!a.board_sent.lock().unwrap().contains_key("node-b"));
+        let encoded = a.board_packets().unwrap();
+        a.queue_board_sync(&peers, |_, value| {
+            assert_eq!(value, encoded.packets[0]); Ok(())
+        }).unwrap();
+        a.queue_board_sync(&peers, |_, value| {
+            assert_eq!(value, encoded.packets[1]); Ok(())
+        }).unwrap();
+        assert_eq!(a.board_sent.lock().unwrap().get("node-b"), Some(&encoded.fingerprint));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
