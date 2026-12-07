@@ -326,7 +326,14 @@ export function findCleanableTargets(opts = {}) {
     for (const wt of inspected) {
       if (wt.removable) {
         const kept = wt.branch ? `branch ${wt.branch} kept` : "no branch: it was on a detached commit";
-        add(wt.path, `finished worktree (${wt.reason}; ${kept})`, { extra: { worktreeOf: rootDir } });
+        // A clean, merged checkout can still be another agent's working directory. Git's
+        // timestamps do not record reads, and git worktree remove does not detect running
+        // processes, so keep source checkouts while a turn or build may be using them.
+        add(wt.path, `finished worktree (${wt.reason}; ${kept})`, {
+          buildSensitive: true,
+          turnSensitive: true,
+          extra: { worktreeOf: rootDir },
+        });
         continue;
       }
       if (wt.state === "main" || wt.state === "missing") continue;

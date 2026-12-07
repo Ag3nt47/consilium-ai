@@ -13,8 +13,8 @@
 // macOS uses a launchd agent, Windows a Task Scheduler task and Linux a systemd user timer, all
 // for the current user only: nothing here needs administrator rights.
 //
-// Each system starts the script often (hourly on macOS and Linux, nightly on Windows, where a
-// scheduled console program shows a window for a moment), and `clean.mjs --if-due N` lets a run
+// Each system starts the script often (hourly on macOS and Linux, nightly and at logon on
+// Windows), and `clean.mjs --if-due N` lets a run
 // through every N days, or sooner when the disk is nearly full. A plain "every N days" timer
 // starts counting again after a restart on all three systems, so a computer restarted daily
 // would never be cleaned. `--notify` posts a summary of a run that mattered in the newest
@@ -34,8 +34,6 @@ export const LABEL = `${ID}.long-run-clean`;
 export const TASK_NAME = "Consilium Long-Run Cleanup";
 export const UNIT = "consilium-long-run-clean";
 export const DEFAULT_DAYS = 2;
-/** Task Scheduler refuses a longer command line. */
-export const SCHTASKS_MAX_COMMAND = 261;
 
 // Paths are built for the system being scheduled, so a plan reads the same wherever it is made.
 const pathsOf = (os) => (os === "win32" ? win32 : posix);
@@ -100,19 +98,49 @@ ${args}
 `;
 }
 
-/** The command line Task Scheduler runs. Quoted, because both paths may contain spaces. */
-export function schtasksCommand({ node, script, days }) {
+/** A current-user task that catches up after a missed night, without stored credentials. */
+export function schtasksXml({ node, script, root, days, user }) {
   const [file, ...rest] = cleanArgs(script, days);
-  const command = `"${node}" "${file}" ${rest.join(" ")}`;
-  if (command.length > SCHTASKS_MAX_COMMAND) {
-    throw new Error(`Task Scheduler takes a command of at most ${SCHTASKS_MAX_COMMAND} characters and this one has ${command.length}. Move the checkout to a shorter path.`);
-  }
-  return command;
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2020-01-01T03:30:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>
+    </CalendarTrigger>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>${xml(user)}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="CurrentUser">
+      <UserId>${xml(user)}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+  </Settings>
+  <Actions Context="CurrentUser">
+    <Exec>
+      <Command>${xml(node)}</Command>
+      <Arguments>${xml(`"${file}" ${rest.join(" ")}`)}</Arguments>
+      <WorkingDirectory>${xml(root)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+`;
 }
 
-/** Arguments for `schtasks` that create the daily Windows task for the current user. */
-export function schtasksCreateArgs({ node, script, days }) {
-  return ["/Create", "/F", "/TN", TASK_NAME, "/SC", "DAILY", "/ST", "03:30", "/TR", schtasksCommand({ node, script, days })];
+/** XML supports missed-run settings and separate executable/argument paths without /TR's limit. */
+export function schtasksCreateArgs({ file }) {
+  return ["/Create", "/F", "/TN", TASK_NAME, "/XML", file];
 }
 
 const unitQuote = (text) => `"${String(text).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
@@ -174,11 +202,13 @@ export function plan({ os = platform(), home = homedir(), uid = userInfo().uid, 
     };
   }
   if (os === "win32") {
+    const file = join(data, "clean-task.xml");
+    const user = env.USERNAME ? [env.USERDOMAIN, env.USERNAME].filter(Boolean).join("\\") : userInfo().username;
     return {
       ...common,
       kind: "Task Scheduler task",
-      files: [],
-      install: [{ cmd: "schtasks", args: schtasksCreateArgs({ node, script, days }) }],
+      files: [{ path: file, content: schtasksXml({ node, script, root, days, user }) }],
+      install: [{ cmd: "schtasks", args: schtasksCreateArgs({ file }) }],
       status: { cmd: "schtasks", args: ["/Query", "/TN", TASK_NAME] },
       start: { cmd: "schtasks", args: ["/Run", "/TN", TASK_NAME] },
       remove: [{ cmd: "schtasks", args: ["/Delete", "/F", "/TN", TASK_NAME], optional: true }],
@@ -280,11 +310,15 @@ function selftest(p, { strictRun }) {
       const registered = run({ cmd: "schtasks", args: ["/Query", "/TN", TASK_NAME, "/XML"] }).replace(/\0/g, "");
       const command = /<Command>([^<]*)<\/Command>/.exec(registered)?.[1] ?? "";
       const args = /<Arguments>([^<]*)<\/Arguments>/.exec(registered)?.[1] ?? "";
-      const unxml = (text) => text.replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+      const unxml = (text) => text.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
       const whole = `${unxml(command)} ${unxml(args)}`.replace(/"/g, "").replace(/\s+/g, " ").trim();
       const wanted = `${p.node} ${cleanArgs(p.script, p.days).join(" ")}`;
       if (whole.toLowerCase() !== wanted.toLowerCase()) throw new Error(`Task Scheduler registered "${whole}" instead of "${wanted}"`);
       say("ok: Task Scheduler registered the exact command");
+      if (!/<StartWhenAvailable>true<\/StartWhenAvailable>/.test(registered) || !/<LogonTrigger[\s>]/.test(registered)) {
+        throw new Error("Task Scheduler did not register missed-run catch-up and the logon trigger");
+      }
+      say("ok: Task Scheduler catches up after a missed night and at logon");
     }
     run({ ...p.start, optional: true });
     // Starting is what proves the schedule. A real cleanup can take minutes on a busy computer,
@@ -348,7 +382,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     } else if (action === "install") {
       const p = plan({ root: stableRoot(), days });
       install(p);
-      console.log(`Scheduled: the ${p.kind} checks ${p.os === "win32" ? "each night" : "every hour"}, and runs the long-run cleanup every ${days} day(s) or sooner when the disk is nearly full. Its log is ${p.log}.`);
+      console.log(`Scheduled: the ${p.kind} checks ${p.os === "win32" ? "each night and at logon, catching up after a missed night" : "every hour"}, and runs the long-run cleanup every ${days} day(s) or sooner when the disk is nearly full. Its log is ${p.log}.`);
       console.log("It removes finished worktrees (branches kept), idle build caches and old snapshots, never touches conversations or task boards, and posts a summary in the newest conversation after a run that mattered.");
     } else if (action === "selftest") {
       // `--here` proves a checkout that is not the main one yet (a branch under review).

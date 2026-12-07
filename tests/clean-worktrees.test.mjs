@@ -59,6 +59,7 @@ const clean = (f, extra = {}) => ({
   customTmpDirs: [join(f.home, "no-tmp")],
   customDataDir: join(f.home, "no-data"),
   customRootDir: f.repo,
+  customProcessList: "",
   buildActive: false,
   turnActive: false,
   worktrees: true,
@@ -203,6 +204,29 @@ test("worktrees are left alone unless asked for", () => {
     f.worktree("finished");
     const targets = findCleanableTargets(clean(f, { worktrees: false }));
     assert.deepEqual(targets, []);
+  } finally {
+    f.done();
+  }
+});
+
+test("finished worktrees survive active turns, builds and failed process inspection, even with force", () => {
+  const f = fixture();
+  try {
+    const finished = f.worktree("finished");
+    const options = [
+      { buildActive: true },
+      { turnActive: true },
+      { customProcessList: null, buildActive: undefined, turnActive: undefined },
+    ];
+    for (const active of options) {
+      const result = quiet(() => runClean(clean(f, { force: true, ...active })));
+      assert.equal(result.count, 0);
+      assert.ok(existsSync(finished), "an active or uninspectable process may still use the checkout");
+      assert.equal(listWorktrees(f.repo).length, 2);
+    }
+    const idle = quiet(() => runClean(clean(f)));
+    assert.equal(idle.count, 1, "the finished checkout can be removed when agents and builds stop");
+    assert.ok(!existsSync(finished));
   } finally {
     f.done();
   }

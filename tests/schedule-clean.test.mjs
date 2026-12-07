@@ -1,10 +1,11 @@
 // Tests for scripts/schedule-clean.mjs: what gets scheduled on each system. Nothing is installed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LABEL, SCHTASKS_MAX_COMMAND, TASK_NAME, UNIT, cleanArgs, crontabLine, launchdPlist, parseDays, plan, schtasksCommand, stableRoot, systemdUnits } from "../scripts/schedule-clean.mjs";
+import { LABEL, TASK_NAME, UNIT, cleanArgs, crontabLine, launchdPlist, parseDays, plan, schtasksXml, stableRoot, systemdUnits } from "../scripts/schedule-clean.mjs";
 
 test("the interval is a whole number of days and defaults to two", () => {
   assert.equal(parseDays(undefined), 2);
@@ -39,20 +40,70 @@ test("paths with XML characters are escaped in the launchd agent", () => {
   assert.doesNotMatch(plist, /a & b/);
 });
 
-test("Windows schedules a daily Task Scheduler task for the current user", () => {
-  const p = plan({ os: "win32", home: "C:\\Users\\example", node: "C:\\Program Files\\nodejs\\node.exe", root: "D:\\src\\app", days: 2, env: {} });
+test("Windows catches up missed nightly cleanup and checks at the current user's logon", () => {
+  const p = plan({ os: "win32", home: "C:\\Users\\example", node: "C:\\Program Files\\nodejs\\node.exe", root: "D:\\src\\app", days: 2, env: { USERDOMAIN: "EXAMPLE-PC", USERNAME: "example" } });
   assert.equal(p.kind, "Task Scheduler task");
-  assert.deepEqual(p.files, []);
+  assert.equal(p.files.length, 1);
+  assert.equal(p.files[0].path, "C:\\Users\\example\\AppData\\Roaming\\io.github.ag3nt47.consilium\\clean-task.xml");
   const args = p.install[0].args;
-  assert.deepEqual(args.slice(0, 8), ["/Create", "/F", "/TN", TASK_NAME, "/SC", "DAILY", "/ST", "03:30"]);
-  assert.equal(args.at(-1), '"C:\\Program Files\\nodejs\\node.exe" "D:\\src\\app\\scripts\\clean.mjs" --long-run --if-due 2 --notify');
+  assert.deepEqual(args, ["/Create", "/F", "/TN", TASK_NAME, "/XML", p.files[0].path]);
   assert.ok(!args.includes("/RL") && !args.includes("/RU"), "no elevation and no other account");
+  const task = p.files[0].content;
+  assert.match(task, /<StartBoundary>[^<]*T03:30:00<\/StartBoundary>/);
+  assert.match(task, /<ScheduleByDay><DaysInterval>1<\/DaysInterval><\/ScheduleByDay>/);
+  assert.match(task, /<LogonTrigger>\s*<Enabled>true<\/Enabled>\s*<UserId>EXAMPLE-PC\\example<\/UserId>\s*<\/LogonTrigger>/);
+  assert.match(task, /<Principal id="CurrentUser">\s*<UserId>EXAMPLE-PC\\example<\/UserId>\s*<LogonType>InteractiveToken<\/LogonType>\s*<RunLevel>LeastPrivilege<\/RunLevel>/);
+  assert.match(task, /<StartWhenAvailable>true<\/StartWhenAvailable>/);
+  assert.match(task, /<MultipleInstancesPolicy>IgnoreNew<\/MultipleInstancesPolicy>/, "logon and catch-up cannot overlap cleanup");
+  assert.match(task, /<DisallowStartIfOnBatteries>false<\/DisallowStartIfOnBatteries>/);
+  assert.match(task, /<StopIfGoingOnBatteries>false<\/StopIfGoingOnBatteries>/);
+  assert.match(task, /<Command>C:\\Program Files\\nodejs\\node.exe<\/Command>/);
+  assert.match(task, /<Arguments>"D:\\src\\app\\scripts\\clean.mjs" --long-run --if-due 2 --notify<\/Arguments>/);
+  assert.match(task, /<WorkingDirectory>D:\\src\\app<\/WorkingDirectory>/);
   assert.equal(p.stamp, "C:\\Users\\example\\AppData\\Roaming\\io.github.ag3nt47.consilium\\clean-last-run.txt");
 });
 
-test("a Windows command too long for Task Scheduler is refused with a reason", () => {
+test("Windows XML preserves long paths and escapes XML characters without shell interpretation", () => {
   const deep = `D:\\${"very-long-folder-name\\".repeat(12)}app\\scripts\\clean.mjs`;
-  assert.throws(() => schtasksCommand({ node: "C:\\node.exe", script: deep, days: 2 }), new RegExp(`at most ${SCHTASKS_MAX_COMMAND} characters`));
+  const task = schtasksXml({ node: "C:\\node & tools\\node.exe", script: deep, root: "D:\\a & b", days: 2, user: "PC\\a & b" });
+  assert.ok(task.includes(`<Arguments>"${deep}" --long-run --if-due 2 --notify</Arguments>`), "XML avoids the schtasks /TR command-length limit");
+  assert.match(task, /<Command>C:\\node &amp; tools\\node.exe<\/Command>/);
+  assert.match(task, /<WorkingDirectory>D:\\a &amp; b<\/WorkingDirectory>/);
+  assert.match(task, /<UserId>PC\\a &amp; b<\/UserId>/);
+  assert.doesNotMatch(task, /cmd\.exe|powershell|HighestAvailable|Password/);
+});
+
+test("Windows accepts the task definition with both triggers and missed-run catch-up", { skip: process.platform !== "win32" }, () => {
+  const root = "D:\\source & test\\app";
+  const p = plan({ root });
+  // Validate through Task Scheduler without registering or running a task. XmlText is a COM
+  // Unicode string rather than a UTF-8 file, so omit only the file's encoding declaration.
+  const encoded = Buffer.from(p.files[0].content.replace(' encoding="UTF-8"', "")).toString("base64");
+  const readBack = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+$ErrorActionPreference = 'Stop'
+$service = New-Object -ComObject Schedule.Service
+$service.Connect()
+$definition = $service.NewTask(0)
+$definition.XmlText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))
+[pscustomobject]@{
+  Triggers = @($definition.Triggers.Item(1).Type, $definition.Triggers.Item(2).Type)
+  Command = $definition.Actions.Item(1).Path
+  Arguments = $definition.Actions.Item(1).Arguments
+  Directory = $definition.Actions.Item(1).WorkingDirectory
+  CatchUp = $definition.Settings.StartWhenAvailable
+  RunLevel = $definition.Principal.RunLevel
+  LogonType = $definition.Principal.LogonType
+} | ConvertTo-Json -Compress
+`], { encoding: "utf8", timeout: 20_000, windowsHide: true });
+  assert.deepEqual(JSON.parse(readBack), {
+    Triggers: [2, 9], // daily calendar and logon
+    Command: process.execPath,
+    Arguments: `"${p.script}" --long-run --if-due 2 --notify`,
+    Directory: root,
+    CatchUp: true,
+    RunLevel: 0, // least privilege
+    LogonType: 3, // current interactive user, no password stored
+  });
 });
 
 test("Linux schedules a systemd user timer that catches up after time switched off", () => {
