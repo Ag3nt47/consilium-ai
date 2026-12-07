@@ -1316,9 +1316,8 @@ impl Sync {
             let Some(generation) = link.session_generation(&packet.node_id) else { return Ok(None) };
             let mut transport_failed = false;
             let result = reconcile::receive(self, packet, computer, generation, |payload| {
-                link.send_connected_to(&packet.node_id, PacketKind::Chat, payload).map(|_| ()).map_err(|error| {
+                link.send_connected_to(&packet.node_id, PacketKind::Chat, payload).map(|_| ()).inspect_err(|_| {
                     transport_failed = true;
-                    error
                 })
             });
             // Inventories resume on the next poll. A route drop between validation and response
@@ -1727,7 +1726,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     let _ = s.queue_catch_up(&peers, |packet| {
                         link.send(PacketKind::Chat, packet).map(|_| ())
                     });
-                    reconcile::poll(s, &link);
+                    reconcile::poll(s, link);
 
                     // Capabilities are transient authenticated state. Re-advertise them after
                     // either app reconnects and whenever a local model is added or removed, so a
