@@ -4,7 +4,9 @@
 //   http://127.0.0.1:1420/?step=4&theme=retro84
 //
 // `step` (0-5) picks a moment in the scripted conversation; `setup=1` shows the first-run setup
-// state; `settings=1` opens Settings. Nothing here touches the network or real conversations.
+// state; `settings=1` opens Settings; `long=5000` puts that many invented earlier messages in
+// front of the script, to check a conversation the size a council reaches after days of work.
+// Nothing here touches the network or real conversations.
 import type { AgentInfo, ChatEvent, Conversation, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 
 const params = new URLSearchParams(location.search);
@@ -17,6 +19,7 @@ export const demoVoice = params.get("voice") === "1";
 export const demoWallpaper = params.get("wallpaper") === "1";
 export const demoAddAi = params.get("addai") === "1";
 const needsSetup = params.get("setup") === "1";
+const demoLong = Math.max(0, Math.min(50_000, Math.floor(Number(params.get("long") ?? 0)) || 0));
 
 const T0 = Date.UTC(2026, 10, 14, 15, 2);
 const CONV = "00000000-0000-4000-8000-000000000001";
@@ -244,9 +247,33 @@ const isBuild = demoScene === "build";
 const demoTitles = new Map<string, string>();
 const buildNow = isBuild ? buildState(demoStep) : null;
 const activeState = buildNow ?? state;
+
+/** `count` invented messages dated before the script, oldest first. */
+function longHistory(count: number): ChatEvent[] {
+  const speakers = ["human", "gpt", "claude", "gemini"];
+  return Array.from({ length: count }, (_, i) => {
+    const sender = speakers[i % speakers.length];
+    const output = i % 7 === 3 ? `\n\n\`\`\`text\n${Array.from({ length: 12 }, (_, line) => `step ${line + 1}: ok`).join("\n")}\n\`\`\`` : "";
+    return {
+      id: `demo-long-${i}`,
+      seq: i - count,
+      ts: T0 - (count - i) * 60e3,
+      conversation: ACTIVE_CONV,
+      sender,
+      kind: "message" as const,
+      to: [],
+      text: `Earlier message ${i + 1} of ${count}: progress on the long-running job.${output}`,
+      requests: [],
+      add_ai: [],
+      seen: [],
+      usage: null,
+    };
+  });
+}
 const activeAgents = isBuild ? buildAgents : agents;
 const activeBoard: TaskBoard = isBuild ? buildBoard(demoStep) : demoBoard;
 const ACTIVE_CONV = isBuild ? BUILD : CONV;
+const loadedEvents = demoLong ? [...longHistory(demoLong), ...activeState.events] : activeState.events;
 
 const demoCouncilForApprovals = { members: isBuild ? ALL : ["gpt", "claude", "gemini"], access: {}, default_workspace: null, default_access: "chat" as const, saved_grants: [] };
 
@@ -317,7 +344,7 @@ export const demoApi = {
   usage: async () => Object.fromEntries(activeAgents.flatMap((a) => (a.usage ? [[a.id, a.usage]] : []))),
   list: async () => listedConversations(),
   create: async () => (isBuild ? buildConversations[0] : conversations[0]),
-  load: async () => activeState.events,
+  load: async () => loadedEvents,
   tokenUsage: async () => ({
     conversation: {
       gpt: { input_tokens: 3520, output_tokens: 690, cache_read_tokens: 0, cache_creation_tokens: 0, thinking_tokens: 0, total_tokens: 4210 },
