@@ -210,9 +210,13 @@ fn progress(sync: &Sync, local: &str, peer: &str, frame: &Frame, session: u64, v
 /// Periodic inventory is small, rotates through every conversation and repairs existing shares.
 /// Legacy peers ignore these unknown Chat kinds and never earn a green synchronization receipt.
 pub(super) fn poll(sync: &Sync, link: &crate::link::Link) {
-    let connected = link.connected_peer_ids();
-    if connected.is_empty() { return; }
+    if link.connected_peer_ids().is_empty() { return; }
     retry_failed(sync, link);
+    // Keep an in-flight file page's nonce while its chunks drain, including on a slow link.
+    // Snapshot once for the whole inventory: checking after each head would admit only one chat.
+    let connected: Vec<_> = link.status().peers.into_iter()
+        .filter(|peer| peer.connected && peer.queued == 0).map(|peer| peer.node_id).collect();
+    if connected.is_empty() { return; }
     let conversations: Vec<_> = sync.store.list().into_iter().filter(|meta| !sync.is_mirror(&meta.id)).collect();
     if conversations.is_empty() { return; }
     let start = {
