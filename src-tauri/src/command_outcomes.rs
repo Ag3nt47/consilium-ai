@@ -37,10 +37,14 @@ fn handled_references(events: &[Event]) -> HashSet<String> {
     let mut references = HashSet::new();
     for event in events {
         if event.sender == "human" && event.kind == "message" {
-            for (start, _) in event.text.match_indices(PREFIX) {
-                let rest = &event.text[start..];
-                if let Some(end) = rest.find(')') {
-                    references.insert(rest[..=end].to_owned());
+            for closed in event.text.split_inclusive(')') {
+                if !closed.ends_with(')') {
+                    continue;
+                }
+                // An outer/malformed prefix can use the canonical fallback. Cache the
+                // innermost candidate once, without rescanning overlapping suffixes.
+                if let Some(start) = closed.rfind(PREFIX) {
+                    references.insert(closed[start..].to_owned());
                 }
             }
         } else if event.sender == CONSILIUM && event.kind == "system" {
