@@ -56,6 +56,48 @@ test("failed reads preserve the shared bubble and remove its green check", async
   } finally { reader.stop(); }
 });
 
+test("successful empty replies retain previously shared identity as red until fresh evidence returns", async () => {
+  let response = ready;
+  let latest;
+  const reader = createConversationSyncReader(async () => response, (snapshot) => { latest = snapshot; });
+  try {
+    await reader.refresh();
+    assert.equal(conversationSyncBadge(latest.statuses.chat, latest.verified).state, "synced");
+    response = {};
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await reader.refresh();
+      assert.equal(latest.statuses.chat.shared, true);
+      assert.equal(latest.statuses.chat.verified, false);
+      const badge = conversationSyncBadge(latest.statuses.chat, latest.verified);
+      assert.equal(badge.state, "unavailable");
+      assert.equal(badge.mark, "✕");
+      assert.equal(conversationSyncBadge(latest.statuses.local, latest.verified), null);
+    }
+    response = ready;
+    await reader.refresh();
+    assert.equal(conversationSyncBadge(latest.statuses.chat, latest.verified).state, "synced");
+  } finally { reader.stop(); }
+});
+
+test("partial replies verify only included chats, and only explicit shared:false removes a known bubble", async () => {
+  let response = { ...ready, other: shared(true, true) };
+  let latest;
+  const reader = createConversationSyncReader(async () => response, (snapshot) => { latest = snapshot; });
+  try {
+    await reader.refresh();
+    response = ready;
+    await reader.refresh();
+    assert.equal(conversationSyncBadge(latest.statuses.chat, latest.verified).state, "synced");
+    assert.equal(conversationSyncBadge(latest.statuses.other, latest.verified).state, "unavailable");
+    response = { ...ready, other: { shared: false, connected: false, synced: false } };
+    await reader.refresh();
+    assert.equal(conversationSyncBadge(latest.statuses.other, latest.verified), null);
+    response = {};
+    await reader.refresh();
+    assert.equal(latest.statuses.other, undefined, "the explicit local status is not pinned as shared later");
+  } finally { reader.stop(); }
+});
+
 test("overlapping polls coalesce into one follow-up read", async () => {
   const pending = deferred();
   let reads = 0;

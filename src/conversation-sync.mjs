@@ -1,7 +1,7 @@
 /** A shared chat is green only after the backend verifies its connection and reconciliation. */
 export function conversationSyncBadge(status, verified = true) {
   if (status?.shared !== true) return null;
-  if (!verified) return {
+  if (!verified || status.verified === false) return {
     state: "unavailable", mark: "✕", label: "Shared chat: sync status unavailable",
     reason: "The connection and latest changes could not be verified. Checking again automatically.",
   };
@@ -49,8 +49,18 @@ export function createConversationSyncReader(read, report, options = {}) {
           timer = setTimer(() => reject(expired), timeoutMs);
         });
         try {
-          const statuses = await Promise.race([read(), boundary]);
+          const received = await Promise.race([read(), boundary]);
           if (!stopped && issued === epoch) {
+            let statuses = received;
+            // Absence is not evidence that a formerly shared chat became local. Preserve its
+            // identity with a red, unverified status until the server reports it explicitly.
+            for (const [id, previous] of Object.entries(snapshot)) {
+              const current = received[id];
+              if (previous.shared === true && current?.shared !== true && current?.shared !== false) {
+                if (statuses === received) statuses = { ...received };
+                statuses[id] = { ...previous, verified: false };
+              }
+            }
             snapshot = statuses;
             report({ statuses, verified: true });
           }

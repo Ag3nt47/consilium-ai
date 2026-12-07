@@ -1,7 +1,9 @@
 import type { ConversationSyncStatus } from "./api";
 
-export type ConversationSyncSnapshot = { statuses: Record<string, ConversationSyncStatus>; verified: boolean };
-export function conversationSyncBadge(status: ConversationSyncStatus | undefined, verified?: boolean): {
+/** Client-only evidence marker when a response omitted a previously shared conversation. */
+export type ConversationSyncEvidence = ConversationSyncStatus & { verified?: boolean };
+export type ConversationSyncSnapshot = { statuses: Record<string, ConversationSyncEvidence>; verified: boolean };
+export function conversationSyncBadge(status: ConversationSyncEvidence | undefined, verified?: boolean): {
   state: "synced" | "syncing" | "disconnected" | "unavailable";
   mark: string;
   label: string;
