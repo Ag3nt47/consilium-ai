@@ -463,31 +463,14 @@ fn jarvis_installation(entry: PathBuf, platform: &str) -> Option<JarvisInstallat
         return None;
     }
     if platform == "windows" {
-        if ordinary_jarvis_windows_file(&entry) {
-            let internal = entry.parent()?.join("_internal");
-            let version = dist_info_version(
-                &internal,
-                &["jarvis_local-", "jarvis-local-"],
-                "jarvis-local",
-            );
-            return Some(JarvisInstallation {
-                process_paths: vec![entry.clone()],
-                entry,
-                runtime: None,
-                version,
-            });
-        }
         let name = entry.file_name()?;
-        if name.eq_ignore_ascii_case(OsStr::new("jarvis-desktop.exe"))
-            || name.eq_ignore_ascii_case(OsStr::new("jarvis.exe"))
-        {
-            let scripts = entry.parent()?;
-            if !scripts
+        let scripts = entry.parent()?;
+        if (name.eq_ignore_ascii_case(OsStr::new("jarvis-desktop.exe"))
+            || name.eq_ignore_ascii_case(OsStr::new("jarvis.exe")))
+            && scripts
                 .file_name()?
                 .eq_ignore_ascii_case(OsStr::new("Scripts"))
-            {
-                return None;
-            }
+        {
             let venv = scripts.parent()?;
             let version = dist_info_version(
                 &venv.join("Lib/site-packages"),
@@ -500,6 +483,19 @@ fn jarvis_installation(entry: PathBuf, platform: &str) -> Option<JarvisInstallat
                 process_paths: vec![entry.clone()],
                 entry,
                 runtime,
+                version: Some(version),
+            });
+        }
+        if ordinary_jarvis_windows_file(&entry) {
+            let version = dist_info_version(
+                &entry.parent()?.join("_internal"),
+                &["jarvis_local-", "jarvis-local-"],
+                "jarvis-local",
+            )?;
+            return Some(JarvisInstallation {
+                process_paths: vec![entry.clone()],
+                entry,
+                runtime: None,
                 version: Some(version),
             });
         }
@@ -1249,15 +1245,14 @@ mod tests {
     }
 
     #[test]
-    fn detects_windows_venv_jarvis_script_and_module_runtime() {
+    fn detects_windows_venv_jarvis_scripts_and_module_runtime() {
         let directory = temp_directory();
-        let entry = directory.join(".venv/Scripts/jarvis-desktop.exe");
+        let scripts = directory.join(".venv/Scripts");
         let python = directory.join(".venv/Scripts/python.exe");
         let metadata =
             directory.join(".venv/Lib/site-packages/jarvis_local-0.4.0.dist-info/METADATA");
-        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
         std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
-        std::fs::write(&entry, b"fixture launcher").unwrap();
         std::fs::write(&python, b"fixture python").unwrap();
         std::fs::write(
             metadata,
@@ -1265,19 +1260,43 @@ mod tests {
         )
         .unwrap();
 
+        for launcher in ["jarvis-desktop.exe", "jarvis.exe"] {
+            let entry = scripts.join(launcher);
+            std::fs::write(&entry, b"fixture launcher").unwrap();
+            let result = jarvis_status_with(
+                vec![entry.clone()],
+                &[ProcessObservation {
+                    name: "python.exe".into(),
+                    executable: Some(python.clone()),
+                    command: vec!["python.exe".into(), "-m".into(), "jarvis".into()],
+                }],
+                "windows",
+            );
+            assert_eq!(result.state, "running", "launcher: {launcher}");
+            assert_eq!(result.version.as_deref(), Some("0.4.0"));
+            assert_eq!(result.executable, Some(entry.display().to_string()));
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn rejects_unverified_windows_jarvis_executable() {
+        let directory = temp_directory();
+        let entry = directory.join("JARVIS.exe");
+        std::fs::write(&entry, b"unverified executable").unwrap();
         let result = jarvis_status_with(
             vec![entry.clone()],
             &[ProcessObservation {
-                name: "python.exe".into(),
-                executable: Some(python),
-                command: vec!["python.exe".into(), "-m".into(), "jarvis".into()],
+                name: "JARVIS.exe".into(),
+                executable: Some(entry),
+                command: Vec::new(),
             }],
             "windows",
         );
         std::fs::remove_dir_all(&directory).unwrap();
-        assert_eq!(result.state, "running");
-        assert_eq!(result.version.as_deref(), Some("0.4.0"));
-        assert_eq!(result.executable, Some(entry.display().to_string()));
+        assert_eq!(result.state, "not_installed");
+        assert!(!result.installed);
+        assert!(!result.running);
     }
 
     #[test]
