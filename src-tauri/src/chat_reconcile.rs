@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 const PAGE_EVENTS: usize = 32;
 const PAGE_BYTES: usize = 512 * 1024;
+const ATTACHMENT_VERSION: u32 = 1;
 const RECEIPT_LIFETIME: Duration = Duration::from_secs(90);
 static NOTIFIER: OnceLock<Box<dyn Fn() + Send + std::marker::Sync>> = OnceLock::new();
 
@@ -24,6 +25,10 @@ pub(super) struct Cursor {
     local_seq: u64,
     #[serde(default)]
     high_water: u64,
+    #[serde(default)]
+    attachment_version: u32,
+    #[serde(default)]
+    has_attachments: bool,
 }
 
 #[derive(Clone)]
@@ -146,6 +151,10 @@ struct Item {
     /// Immutable original node/event identity, preserved through owner relays.
     #[serde(default)]
     source_event: Option<String>,
+    #[serde(default)]
+    attachments: Vec<SharedAttachment>,
+    #[serde(default)]
+    attachments_omitted: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -166,12 +175,15 @@ struct Frame {
     complete: bool,
     #[serde(default)]
     events: Vec<Item>,
+    #[serde(default)]
+    attachment_version: u32,
 }
 
 impl Frame {
     fn new(kind: &str, meta: crate::store::ConversationMeta, request: String, target: u64) -> Self {
         Self { kind: kind.into(), conversation: meta.id, request, title: meta.title,
-            title_version: meta.title_version, after: 0, through: 0, target, complete: false, events: vec![] }
+            title_version: meta.title_version, after: 0, through: 0, target, complete: false, events: vec![],
+            attachment_version: ATTACHMENT_VERSION }
     }
 
     fn value(&self) -> Result<Value, String> {
@@ -266,7 +278,7 @@ fn retry_failed(sync: &Sync, link: &crate::link::Link) {
     }
 }
 
-fn owner_page(sync: &Sync, mut request: Frame) -> Result<Frame, String> {
+fn owner_page(sync: &Sync, mut request: Frame) -> Result<(Frame, Vec<Value>), String> {
     let meta = sync.store.meta(&request.conversation)?;
     let last = sync.store.last_seq(&request.conversation);
     let target = if request.target == 0 { last } else { request.target.min(last) };
@@ -275,7 +287,9 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<Frame, String> {
     page.after = request.after;
     page.through = target;
     page.complete = true;
-    if target == 0 { return Ok(page); }
+    if target == 0 { return Ok((page, vec![])); }
+    let repairs = sync.store.attachment_repairs(&request.conversation)?;
+    let mut chunks = Vec::new();
     let mut bytes = 0;
     let file = std::fs::File::open(sync.store.dir().join(format!("{}.jsonl", request.conversation)))
         .map_err(|error| error.to_string())?;
@@ -290,12 +304,29 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<Frame, String> {
         line.clear();
         let read = reader.read_line(&mut line).map_err(|error| error.to_string())?;
         if read == 0 || !line.ends_with('\n') { break; }
-        let Ok(event) = serde_json::from_str::<Event>(&line) else { position += read as u64; continue };
+        let Ok(mut event) = serde_json::from_str::<Event>(&line) else { position += read as u64; continue };
         if event.seq > target { break; }
         if event.kind != "message" || event.seq <= request.after { position += read as u64; continue; }
+        if let Some(attachments) = repairs.get(&event.id) { event.attachments = attachments.clone(); }
+        let attached = !event.attachments.is_empty();
+        // One attached message bounds queued file bytes to the existing 16 MiB/message budget.
+        if attached && !page.events.is_empty() {
+            page.complete = false;
+            page.through = page.events.last().map_or(request.after, |item| item.seq);
+            break;
+        }
+        if event.attachments.iter().any(|file| std::fs::metadata(&file.path)
+            .is_ok_and(|metadata| metadata.len() > MAX_SYNC_ATTACHMENT_BYTES as u64)) {
+            return Err("historical chat attachment exceeds the transfer limit".into());
+        }
+        let (prepared, omitted) = sync.prepared_attachments(&event);
+        if omitted > 0 { return Err("historical chat attachments are missing or exceed the transfer limit".into()); }
+        let manifests = prepared.iter().map(|attachment| attachment.file.clone()).collect();
+        let attachment_chunks = sync.attachment_packets(&event, &prepared);
         let source = event.source_event.clone().unwrap_or_else(|| format!("ev:{}/{}", sync.me.lock().unwrap(), event.id));
         let item = Item { seq: event.seq, id: event.id, sender: event.sender, to: event.to,
-            text: event.text, via: event.via, source_event: Some(source) };
+            text: event.text, via: event.via, source_event: Some(source),
+            attachments: manifests, attachments_omitted: omitted };
         let item_bytes = serde_json::to_vec(&item).map_err(|error| error.to_string())?.len();
         if !page.events.is_empty() && (page.events.len() >= PAGE_EVENTS || bytes + item_bytes > PAGE_BYTES) {
             page.complete = false;
@@ -304,14 +335,83 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<Frame, String> {
         }
         bytes += item_bytes;
         page.events.push(item);
+        chunks.extend(attachment_chunks);
         position += read as u64;
+        if attached {
+            page.through = page.events.last().map_or(request.after, |item| item.seq);
+            page.complete = page.through == target;
+            break;
+        }
     }
     {
         let mut offsets = sync.reconciliation.offsets.lock().unwrap();
         if offsets.len() >= 128 { offsets.clear(); }
         offsets.insert((request.conversation, page.through), position);
     }
-    Ok(page)
+    Ok((page, chunks))
+}
+
+fn validate_page_files(item: &Item) -> Result<(), String> {
+    if item.attachments_omitted > 0 || item.attachments.len() > MAX_SYNC_ATTACHMENTS {
+        return Err("chat reconciliation attachment manifest is incomplete".into());
+    }
+    let mut bytes = 0u64;
+    let mut ids = HashSet::new();
+    for file in &item.attachments {
+        validate_attachment(file)?;
+        bytes = bytes.saturating_add(file.size);
+        if !ids.insert(&file.id) || bytes > MAX_SYNC_MESSAGE_ATTACHMENT_BYTES as u64 {
+            return Err("chat reconciliation attachments exceed their byte limit".into());
+        }
+    }
+    Ok(())
+}
+
+fn local_files_match(sync: &Sync, local: &str, event: &Event, files: &[SharedAttachment]) -> bool {
+    event.attachments.len() == files.len() && event.attachments.iter().zip(files).all(|(saved, expected)| {
+        saved.name == expected.name && saved.size == expected.size
+            && crate::attach::belongs(&sync.store.files_dir(local), saved)
+            && std::fs::metadata(&saved.path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == expected.size)
+            && std::fs::read(&saved.path).is_ok_and(|bytes| bytes.len() as u64 == expected.size && sha256_hex(&bytes) == expected.sha256)
+    })
+}
+
+fn repair_page_files(sync: &Sync, node: &str, local: &str, event: &Event, item: &Item) -> Result<Option<Event>, String> {
+    validate_page_files(item)?;
+    if local_files_match(sync, local, event, &item.attachments) {
+        sync.discard_attachments(node, &item.attachments);
+        return Ok(None);
+    }
+    if item.attachments.is_empty() {
+        return Err("the owner omitted files already present on this chat message".into());
+    }
+    let attachments = take_page_files(sync, node, local, &item.attachments)?;
+    sync.store.repair_attachments(local, &event.id, attachments).map(Some)
+}
+
+fn take_page_files(sync: &Sync, node: &str, local: &str, files: &[SharedAttachment]) -> Result<Vec<crate::attach::Attachment>, String> {
+    sync.take_attachments(node, local, files).inspect_err(|_| sync.discard_attachments(node, files))
+}
+
+fn repair_replayed_files(sync: &Sync, node: &str, local: &str, frame: &Frame) -> Result<Option<Event>, String> {
+    if !frame.events.iter().any(|item| !item.attachments.is_empty() || item.attachments_omitted > 0) { return Ok(None); }
+    let events = sync.store.load(local)?;
+    let legacy = sync.mirrors.lock().unwrap().chat_legacy_matches.clone();
+    let me = sync.me.lock().unwrap().clone();
+    let mut last = None;
+    for item in &frame.events {
+        validate_page_files(item)?;
+        let source = item.source_event.clone().unwrap_or_else(|| format!("ev:{node}/{}", item.id));
+        let event = events.iter().find(|event| event.source_event.as_deref() == Some(source.as_str())
+            || legacy.get(&event.id) == Some(&source)
+            || source == format!("ev:{me}/{}", event.id))
+            .ok_or("replayed attachment page has no matching local event")?;
+        if fingerprint(&event.sender, &event.text) != fingerprint(&item.sender, &item.text) {
+            return Err("chat source identity changed its message".into());
+        }
+        if let Some(repaired) = repair_page_files(sync, node, local, event, item)? { last = Some(repaired); }
+    }
+    Ok(last)
 }
 
 fn local_mirror(sync: &Sync, node: &str, frame: &Frame) -> Result<Option<String>, String> {
@@ -428,10 +528,16 @@ pub(super) fn receive(
         return Err("oversized chat reconciliation frame".into());
     }
     let frame: Frame = serde_json::from_value(packet.payload.clone()).map_err(|error| error.to_string())?;
+    if frame.attachment_version != ATTACHMENT_VERSION {
+        return Err("linked chat reconciliation does not verify attachment manifests".into());
+    }
     if !crate::store::valid_id(&frame.conversation) || frame.request.len() > 128
         || frame.title.chars().count() > 200 || frame.events.len() > PAGE_EVENTS
         || frame.title_version.as_ref().is_some_and(|version| version.id.len() > 128)
     { return Err("invalid chat reconciliation frame".into()); }
+    if frame.events.iter().filter(|item| !item.attachments.is_empty()).count() > 1 {
+        return Err("a chat reconciliation page may contain only one attached message".into());
+    }
     let node = &packet.node_id;
     let mut last = None;
     match frame.kind.as_str() {
@@ -440,9 +546,10 @@ pub(super) fn receive(
             let pending = sync.reconciliation.progress.lock().unwrap().get(&(frame.conversation.clone(), node.clone())).cloned();
             if pending.is_none_or(|pending| pending.request != frame.request || pending.session != session) { return Ok(None); }
             sync.store.merge_title(&frame.conversation, &frame.title, frame.title_version.clone(), false)?;
-            let page = owner_page(sync, frame)?;
+            let (page, chunks) = owner_page(sync, frame)?;
             let payload = page.value()?;
             progress(sync, &page.conversation, node, &page, session, false, sync.reconciliation.epoch(&page.conversation));
+            for chunk in chunks { send(chunk)?; }
             send(payload)?;
         }
         "chat_sync_ack" => {
@@ -470,6 +577,12 @@ pub(super) fn receive(
             let mut cursor = sync.mirrors.lock().unwrap().chat_cursors.get(&key).cloned().unwrap_or_default();
             let high_water = cursor.high_water.max(cursor.through);
             let regressed = frame.target < high_water;
+            let fresh_session = sync.reconciliation.progress.lock().unwrap()
+                .get(&(local.clone(), node.clone())).is_none_or(|prior| prior.session != session);
+            // Old text-only checkpoints and reconnects with files must verify manifests again.
+            if cursor.attachment_version != ATTACHMENT_VERSION || (cursor.has_attachments && fresh_session) {
+                cursor.through = 0;
+            }
             if sync.store.last_seq(&local) < cursor.local_seq || cursor.through > frame.target {
                 cursor = Cursor { high_water, ..Cursor::default() };
             }
@@ -486,6 +599,7 @@ pub(super) fn receive(
                 // A durable response can be replayed after its page was applied. Re-send the
                 // current checkpoint rather than treating a harmless duplicate as a broken stream.
                 if frame.after < cursor.through && frame.through <= cursor.through {
+                    last = repair_replayed_files(sync, node, &local, &frame)?;
                     let complete = cursor.through == frame.target;
                     let mut response = Frame::new(if complete { "chat_sync_ack" } else { "chat_sync_request" },
                         sync.store.meta(&local)?, frame.request.clone(), frame.target);
@@ -499,7 +613,7 @@ pub(super) fn receive(
                     drop(_receiving);
                     send(response.value()?)?;
                     changed();
-                    return Ok(None);
+                    return Ok(last);
                 }
                 if frame.after != cursor.through || frame.through < frame.after || frame.through > frame.target
                     || frame.complete != (frame.through == frame.target)
@@ -508,23 +622,24 @@ pub(super) fn receive(
                         || !known_sender(&item.sender) || item.id.len() > 128
                         || item.source_event.as_ref().is_some_and(|source| !source.starts_with("ev:") || source.len() > 300))
                 { return Err("out-of-order chat reconciliation page".into()); }
+                for item in &frame.events { validate_page_files(item)?; }
                 // Empty checkpoint pages are the steady state: no log scan is needed. Nonempty
                 // pages compare immutable identities, never raw local-message text equality.
                 let existing = if frame.events.is_empty() { vec![] } else { sync.store.load(&local)? };
                 let old_matches = sync.mirrors.lock().unwrap().chat_legacy_matches.clone();
                 let me = sync.me.lock().unwrap().clone();
-                let mut sources: HashMap<String, String> = HashMap::new();
-                let mut legacy: HashMap<(String, Option<String>), Vec<String>> = HashMap::new();
+                let mut sources: HashMap<String, (String, Event)> = HashMap::new();
+                let mut legacy: HashMap<(String, Option<String>), Vec<Event>> = HashMap::new();
                 for event in existing {
                     let digest = fingerprint(&event.sender, &event.text);
-                    if let Some(source) = event.source_event.or_else(|| old_matches.get(&event.id).cloned()) {
-                        sources.insert(source, digest);
+                    if let Some(source) = event.source_event.clone().or_else(|| old_matches.get(&event.id).cloned()) {
+                        sources.insert(source, (digest, event));
                     } else if event.via.is_some() {
                         // Only a real imported legacy event may use fallback, once. Its persisted
                         // match prevents later identical messages from consuming it again.
-                        legacy.entry((digest, event.via)).or_default().push(event.id);
+                        legacy.entry((digest, event.via.clone())).or_default().push(event);
                     } else {
-                        sources.insert(format!("ev:{me}/{}", event.id), digest);
+                        sources.insert(format!("ev:{me}/{}", event.id), (digest, event));
                     }
                 }
                 let mut matches = Vec::new();
@@ -534,21 +649,34 @@ pub(super) fn receive(
                     let source = item.source_event.clone().unwrap_or_else(|| transport.clone());
                     let digest = fingerprint(&item.sender, &item.text);
                     let previous = sources.get(&source).or_else(|| sources.get(&transport));
-                    if let Some(previous) = previous {
+                    let saved = if let Some((previous, saved)) = previous {
                         if previous != &digest { return Err("chat source identity changed its message".into()); }
+                        if let Some(repaired) = repair_page_files(sync, node, &local, saved, item)? {
+                            last = Some(repaired.clone());
+                            repaired
+                        } else { saved.clone() }
                     } else {
                         let via = shown_via(&item.sender, &item.via, computer);
-                        if let Some(id) = legacy.get_mut(&(digest.clone(), via.clone())).and_then(Vec::pop) {
-                            matches.push((id, source.clone()));
+                        if let Some(saved) = legacy.get_mut(&(digest.clone(), via.clone())).and_then(Vec::pop) {
+                            matches.push((saved.id.clone(), source.clone()));
+                            if let Some(repaired) = repair_page_files(sync, node, &local, &saved, item)? {
+                                last = Some(repaired.clone());
+                                repaired
+                            } else { saved }
                         } else {
-                            last = Some(sync.store.append_imported(&local, &item.sender, "message", item.to.clone(), &item.text,
-                                via, Some(source.clone()))?);
+                            let attachments = take_page_files(sync, node, &local, &item.attachments)?;
+                            let saved = sync.store.append_imported_with_attachments(&local, &item.sender, "message", item.to.clone(), &item.text,
+                                attachments, via, Some(source.clone()))?;
+                            last = Some(saved.clone());
+                            saved
                         }
-                    }
-                    sources.insert(source.clone(), digest);
+                    };
+                    sources.insert(source.clone(), (digest, saved));
                     seen_sources.push(source);
                 }
-                cursor = Cursor { through: frame.through, local_seq: sync.store.last_seq(&local), high_water: high_water.max(frame.target) };
+                cursor = Cursor { through: frame.through, local_seq: sync.store.last_seq(&local), high_water: high_water.max(frame.target),
+                    attachment_version: ATTACHMENT_VERSION,
+                    has_attachments: cursor.has_attachments || frame.events.iter().any(|item| !item.attachments.is_empty()) };
                 {
                     let mut mirrors = sync.mirrors.lock().unwrap();
                     for (item, source) in frame.events.iter().zip(&seen_sources) {
@@ -605,25 +733,34 @@ mod tests {
     }
 
     fn repair(owner: &Sync, mirror: &Sync, conversation: &str) -> Vec<Value> {
+        repair_with(owner, mirror, conversation, |_| true).unwrap()
+    }
+
+    fn repair_with(owner: &Sync, mirror: &Sync, conversation: &str, mut deliver: impl FnMut(&mut Value) -> bool) -> Result<Vec<Value>, String> {
         let probe = Frame::new("chat_sync_probe", owner.store.meta(conversation).unwrap(),
             uuid::Uuid::new_v4().to_string(), owner.store.last_seq(conversation));
         progress(owner, conversation, "mirror-node", &probe, 1, false, owner.reconciliation.epoch(conversation));
         let mut pending = VecDeque::from([(true, probe.value().unwrap())]);
         let mut sent = Vec::new();
         let mut count = 0;
-        while let Some((to_mirror, value)) = pending.pop_front() {
+        while let Some((to_mirror, mut value)) = pending.pop_front() {
             count += 1;
             assert!(count < 1000, "reconciliation must terminate");
             let (receiver, sender, name) = if to_mirror { (mirror, "owner-node", "Mac") } else { (owner, "mirror-node", "PC") };
+            if !deliver(&mut value) { continue; }
             assert!(serde_json::to_vec(&value).unwrap().len() < 1024 * 1024);
+            if value["kind"] == "attachment_chunk" {
+                receiver.file(&packet(sender, value), name)?;
+                continue;
+            }
             receive(receiver, &packet(sender, value), name, 1, |response| {
                 assert!(receiver.mirrors.try_lock().is_ok(), "network dispatch must not hold mirrors");
                 sent.push(response.clone());
                 pending.push_back((!to_mirror, response));
                 Ok(())
-            }).unwrap();
+            })?;
         }
-        sent
+        Ok(sent)
     }
 
     #[test]
@@ -1122,6 +1259,145 @@ mod tests {
         assert_eq!(kept, vec![truncated.clone()], "repair cannot discard or silently overwrite append-only history");
         assert!(!mirror.reconciliation.progress.lock().unwrap().get(&(truncated.conversation, "owner-node".into())).unwrap().verified);
         assert!(!owner.reconciliation.progress.lock().unwrap().get(&(conversation, "mirror-node".into())).unwrap().verified);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn attached(owner: &Sync, conversation: &str, name: &str, bytes: &[u8]) -> Event {
+        let file = crate::attach::save(&owner.store.files_dir(conversation), name, bytes).unwrap();
+        owner.store.append_with_attachments(conversation, vec![], "Historical file", vec![file]).unwrap()
+    }
+
+    #[test]
+    fn historical_files_arrive_in_bounded_pages_and_replay_without_duplicate_messages_or_files() {
+        let (root, owner, mirror, conversation) = setup();
+        attached(&owner, &conversation, "first.txt", b"First historical bytes");
+        attached(&owner, &conversation, "second.txt", b"Second historical bytes");
+        let sent = repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let events = mirror.store.load(&local).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(std::fs::read(&events[0].attachments[0].path).unwrap(), b"First historical bytes");
+        assert_eq!(std::fs::read(&events[1].attachments[0].path).unwrap(), b"Second historical bytes");
+        let pages: Vec<_> = sent.iter().filter(|frame| frame["kind"] == "chat_sync_page").collect();
+        assert_eq!(pages.len(), 2);
+        assert!(pages.iter().all(|page| page["events"].as_array().unwrap().len() == 1));
+        let log = mirror.store.dir().join(format!("{local}.jsonl"));
+        let before = std::fs::read(&log).unwrap();
+        for chunk in sent.iter().filter(|frame| frame["kind"] == "attachment_chunk") {
+            mirror.file(&packet("owner-node", chunk.clone()), "Mac").unwrap();
+        }
+        for page in pages {
+            receive(&mirror, &packet("owner-node", page.clone()), "Mac", 1, |_| Ok(())).unwrap();
+        }
+        assert_eq!(mirror.store.load(&local).unwrap(), events);
+        assert_eq!(std::fs::read(log).unwrap(), before);
+        assert!(mirror.reconciliation.progress.lock().unwrap().get(&(local, "owner-node".into())).unwrap().verified);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_text_only_checkpoints_repair_existing_event_files_through_the_sidecar() {
+        let (root, owner, mirror, conversation) = setup();
+        let original = attached(&owner, &conversation, "legacy.txt", b"Files omitted by old history");
+        let history = owner.history(&conversation, None, "old-history").unwrap();
+        let old = mirror.file(&packet("owner-node", history), "Mac").unwrap().unwrap();
+        assert!(old.attachments.is_empty());
+        let local = old.conversation.clone();
+        {
+            let mut mirrors = mirror.mirrors.lock().unwrap();
+            mirrors.chat_cursors.insert(format!("owner-node/{conversation}"), Cursor {
+                through: original.seq, local_seq: old.seq, high_water: original.seq, ..Cursor::default()
+            });
+            mirror.save(&mirrors).unwrap();
+        }
+        let log = mirror.store.dir().join(format!("{local}.jsonl"));
+        let before = std::fs::read(&log).unwrap();
+        let sent = repair(&owner, &mirror, &conversation);
+        let first = sent.iter().find(|frame| frame["kind"] == "chat_sync_page").unwrap();
+        assert_eq!(first["after"], 0, "the old text-only checkpoint must revisit its manifests");
+        let saved = mirror.store.load(&local).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, old.id);
+        assert_eq!(std::fs::read(&saved[0].attachments[0].path).unwrap(), b"Files omitted by old history");
+        assert_eq!(std::fs::read(&log).unwrap(), before, "repair does not rewrite append-only history");
+        std::fs::remove_file(&saved[0].attachments[0].path).unwrap();
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        repair(&owner, &restarted, &conversation);
+        let restored = restarted.store.load(&local).unwrap();
+        assert_eq!(restored[0].id, old.id);
+        assert_eq!(std::fs::read(&restored[0].attachments[0].path).unwrap(), b"Files omitted by old history");
+        assert_eq!(std::fs::read(log).unwrap(), before);
+        assert!(restarted.reconciliation.progress.lock().unwrap().get(&(local, "owner-node".into())).unwrap().verified);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_or_corrupted_file_chunks_never_advance_the_checkpoint_and_can_retry() {
+        for failure in 0..3 {
+            let (root, owner, mirror, conversation) = setup();
+            attached(&owner, &conversation, "retry.txt", b"Hash-checked historical bytes");
+            let mut changed = false;
+            let error = repair_with(&owner, &mirror, &conversation, |frame| {
+                if failure == 2 && frame["kind"] == "chat_sync_page" {
+                    frame["events"][0]["attachments_omitted"] = Value::from(1u64);
+                }
+                if frame["kind"] != "attachment_chunk" { return true; }
+                if failure == 0 { return false; }
+                if failure == 1 && !changed {
+                    changed = true;
+                    let data = frame["attachment_chunk"]["data"].as_str().unwrap();
+                    let replacement = if data.starts_with('A') { "B" } else { "A" };
+                    let data = format!("{replacement}{}", &data[1..]);
+                    frame["attachment_chunk"]["data"] = Value::String(data);
+                }
+                true
+            }).unwrap_err();
+            assert!(error.contains("incomplete") || error.contains("integrity"), "{error}");
+            let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+            assert!(mirror.store.load(&local).unwrap().is_empty());
+            assert!(mirror.mirrors.lock().unwrap().chat_cursors.values().all(|cursor| cursor.through == 0));
+            assert!(!mirror.reconciliation.progress.lock().unwrap().get(&(local.clone(), "owner-node".into())).unwrap().verified);
+            assert!(!owner.reconciliation.progress.lock().unwrap().get(&(conversation.clone(), "mirror-node".into())).unwrap().verified);
+            repair(&owner, &mirror, &conversation);
+            let events = mirror.store.load(&local).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(std::fs::read(&events[0].attachments[0].path).unwrap(), b"Hash-checked historical bytes");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_omitted_or_oversized_owner_file_keeps_both_chats_unverified() {
+        for oversize in [false, true] {
+            let (root, owner, mirror, conversation) = setup();
+            let event = attached(&owner, &conversation, "unavailable.txt", b"Required bytes");
+            if oversize {
+                let file = std::fs::OpenOptions::new().write(true).open(&event.attachments[0].path).unwrap();
+                file.set_len(MAX_SYNC_ATTACHMENT_BYTES as u64 + 1).unwrap();
+            } else {
+                std::fs::remove_file(&event.attachments[0].path).unwrap();
+            }
+            let error = repair_with(&owner, &mirror, &conversation, |_| true).unwrap_err();
+            assert!(error.contains("missing") || error.contains("transfer limit"), "{error}");
+            assert!(!owner.reconciliation.progress.lock().unwrap().get(&(conversation, "mirror-node".into())).unwrap().verified);
+            assert!(mirror.reconciliation.progress.lock().unwrap().values().all(|receipt| !receipt.verified));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn streaming_owner_pages_include_sidecar_files_and_require_attachment_capability() {
+        let (root, owner, mirror, conversation) = setup();
+        let event = owner.store.append(&conversation, "human", "message", vec![], "Repaired owner file").unwrap();
+        let file = crate::attach::save(&owner.store.files_dir(&conversation), "sidecar.txt", b"Sidecar bytes").unwrap();
+        owner.store.repair_attachments(&conversation, &event.id, vec![file]).unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        assert_eq!(std::fs::read(&mirror.store.load(&local).unwrap()[0].attachments[0].path).unwrap(), b"Sidecar bytes");
+        let mut old = Frame::new("chat_sync_ack", owner.store.meta(&conversation).unwrap(), "old-peer".into(), event.seq).value().unwrap();
+        old.as_object_mut().unwrap().remove("attachment_version");
+        assert!(receive(&owner, &packet("mirror-node", old), "PC", 1, |_| Ok(())).unwrap_err().contains("attachment manifests"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
