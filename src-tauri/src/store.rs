@@ -526,6 +526,7 @@ impl Store {
         let _ = fs::remove_dir_all(self.files_dir(id));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks.json")));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks-reassignment.json")));
+        let _ = fs::remove_file(self.attachment_repairs_path(id));
         let _ = crate::waiting::clear_conversation(&self.dir, id);
         if let Some(path) = self.handoff_path(id) {
             let _ = fs::remove_file(path);
@@ -551,7 +552,53 @@ impl Store {
 
     pub fn load(&self, id: &str) -> Result<Vec<Event>, String> {
         Self::check(id)?;
-        Ok(read_events(&self.log_path(id)))
+        let mut events = read_events(&self.log_path(id));
+        let repairs = self.attachment_repairs(id)?;
+        for event in &mut events {
+            if let Some(attachments) = repairs.get(&event.id) {
+                event.attachments = attachments.clone();
+            }
+        }
+        Ok(events)
+    }
+
+    fn attachment_repairs_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.attachment-repairs.json"))
+    }
+
+    /// Reconnected peers can supply files omitted by an older history import. Keep these
+    /// repairs separate so neither the original event log nor its immutable IDs are rewritten.
+    pub(crate) fn attachment_repairs(&self, id: &str) -> Result<HashMap<String, Vec<crate::attach::Attachment>>, String> {
+        Self::check(id)?;
+        match fs::read(self.attachment_repairs_path(id)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| format!("Could not read linked file repairs: {error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(error) => Err(format!("Could not read linked file repairs: {error}")),
+        }
+    }
+
+    pub(crate) fn repair_attachments(
+        &self, id: &str, event_id: &str, attachments: Vec<crate::attach::Attachment>,
+    ) -> Result<Event, String> {
+        Self::check(id)?;
+        if attachments.is_empty() || attachments.iter().any(|attachment| {
+            !crate::attach::belongs(&self.files_dir(id), attachment) || !Path::new(&attachment.path).is_file()
+        }) {
+            return Err("Linked file repairs must reference saved conversation files".into());
+        }
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        let mut event = self.load(id)?.into_iter().find(|event| event.id == event_id)
+            .ok_or("The linked message to repair is missing")?;
+        if event.attachments != attachments {
+            let mut repairs = self.attachment_repairs(id)?;
+            repairs.insert(event.id.clone(), attachments.clone());
+            let bytes = serde_json::to_vec(&repairs).map_err(|error| error.to_string())?;
+            write_atomic(&self.attachment_repairs_path(id), &bytes).map_err(|error| error.to_string())?;
+            event.attachments = attachments;
+        }
+        Ok(event)
     }
 
     /// The sequence number of the conversation's newest entry, or 0 when it has none. Read from
@@ -1391,6 +1438,44 @@ mod tests {
 
         let following = store.append(&chat.id, "human", "message", vec![], "Continue").unwrap();
         assert_eq!(following.seq, event.seq + 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn linked_file_repairs_survive_restart_without_rewriting_history_or_sequence() {
+        let (store, dir) = temp_store();
+        let chat = store.create("Linked file repair").unwrap();
+        let event = store.append_imported(&chat.id, "human", "message", vec![], "A historical document",
+            Some("Mac".into()), Some("ev:owner/document".into())).unwrap();
+        let original = fs::read(store.log_path(&chat.id)).unwrap();
+        let attachment = crate::attach::save(&store.files_dir(&chat.id), "recovered.txt", b"kept document").unwrap();
+        let repaired = store.repair_attachments(&chat.id, &event.id, vec![attachment.clone()]).unwrap();
+        assert_eq!(repaired.id, event.id);
+        assert_eq!(repaired.source_event, event.source_event);
+        assert_eq!(fs::read(store.log_path(&chat.id)).unwrap(), original);
+        let restarted = Store::new(dir.clone()).unwrap();
+        let loaded = restarted.load(&chat.id).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].attachments, vec![attachment]);
+        let next = restarted.append(&chat.id, "human", "message", vec![], "After repair").unwrap();
+        assert_eq!(next.seq, event.seq + 1);
+        assert!(restarted.load(&chat.id).unwrap()[1].attachments.is_empty());
+        restarted.delete(&chat.id).unwrap();
+        assert!(!restarted.attachment_repairs_path(&chat.id).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn linked_file_repairs_reject_foreign_paths_and_corruption_is_not_silently_ignored() {
+        let (store, dir) = temp_store();
+        let chat = store.create("Repair validation").unwrap();
+        let event = store.append(&chat.id, "human", "message", vec![], "Keep my files").unwrap();
+        let other = store.create("Other chat").unwrap();
+        let foreign = crate::attach::save(&store.files_dir(&other.id), "foreign.txt", b"elsewhere").unwrap();
+        assert!(store.repair_attachments(&chat.id, &event.id, vec![foreign]).is_err());
+        assert!(!store.attachment_repairs_path(&chat.id).exists());
+        fs::write(store.attachment_repairs_path(&chat.id), b"incomplete repair metadata").unwrap();
+        assert!(store.load(&chat.id).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
