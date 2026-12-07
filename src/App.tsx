@@ -4,6 +4,7 @@ import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
+import { mergeConversationEvent } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement } from "./reset-forecast.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
@@ -1929,7 +1930,7 @@ export default function App() {
     }).catch((e) => setError(`Couldn't load your conversations: ${e}. Sending a message will try again.`));
     const un1 = onEvent((e) => {
       if (e.conversation === currentRef.current) {
-        setEvents((prev) => (prev.some((p) => p.id === e.id) ? prev : [...prev, e]));
+        setEvents((prev) => mergeConversationEvent(prev, e));
         // In voice chat, AI replies are read aloud as they arrive.
         if (voiceRef.current && e.kind === "message" && e.sender !== "human") {
           speakerRef.current?.say(e.sender, senderName(e.sender, agentsRef.current), e.text);
