@@ -78,7 +78,8 @@ See [the module authoring guide](docs/MODULES.md), the checked
 [JSON schema](docs/module.schema.json), and copy-ready examples for
 [release readiness](examples/modules/release-readiness/module.json),
 [Athena review](examples/modules/athena/module.json),
-[Angerona](examples/modules/angerona/module.json), and
+[Angerona](examples/modules/angerona/module.json),
+[JARVIS](examples/modules/jarvis/module.json), and
 [Optimus](examples/modules/optimus/module.json).
 
 ## Downloads
