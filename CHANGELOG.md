@@ -11,6 +11,11 @@
 - Reconcile shared history in bounded pages after reconnecting, preserve offline contributions,
   deduplicate imported events and converge edited conversation names across linked computers.
 - Keep mirror identity lookups independent of history copying and disk writes.
+- Keep one task list across conversations, chat deletion and restarts. Linked computers merge
+  offline task edits, and large boards synchronize in bounded batches without discarding
+  unfinished work. Only completed tasks can be removed.
+- Repair missing historical attachments through the verified file-transfer queue. Missing,
+  conflicting or oversized content keeps the chat visibly out of sync.
 
 ## 0.3.73
 

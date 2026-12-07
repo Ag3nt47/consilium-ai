@@ -43,7 +43,7 @@ The default Netrunner theme, visionOS Glass, and Retro ’84 are available in Se
 - Assign council members separate tasks. Use Git worktrees for isolated edits and review results before merging.
 - Pair computers on a local network and sync shared conversations and task state. Windows and macOS have been exercised over wired Ethernet.
 - Install optional prompt-and-file modules, then launch them from **Modules** without giving them a separate command-execution path.
-- Use the task board, token usage panel, and Settings to follow work. Development builds include per-document upgrade progress.
+- Use the task board, token usage panel, and Settings to follow work. The task list spans conversations, survives chat deletion and restarts, and merges offline edits from linked computers. Unfinished tasks are preserved; completed tasks can be removed. Development builds include per-document upgrade progress.
 
 ## Example projects
 
