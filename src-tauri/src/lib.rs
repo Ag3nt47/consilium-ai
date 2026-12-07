@@ -1679,6 +1679,11 @@ async fn link_status() -> Result<link::LinkStatus, String> {
 }
 
 #[tauri::command]
+async fn get_conversation_sync_status() -> HashMap<String, peer_sync::ConversationSyncStatus> {
+    peer_sync::conversation_sync_status()
+}
+
+#[tauri::command]
 fn bluetooth_status() -> bluetooth::Status {
     bluetooth::status()
 }
@@ -2058,6 +2063,13 @@ pub fn run() {
                 Err(e) => eprintln!("link: {e}"),
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
+            let emitter = app.handle().clone();
+            peer_sync::set_sync_notifier(Box::new(move || {
+                let handle = emitter.clone();
+                let _ = emitter.run_on_main_thread(move || {
+                    let _ = handle.emit("conversation-sync-changed", ());
+                });
+            }));
             // Frees disk held by installed or superseded builds and interrupted downloads,
             // before any new download can start.
             let swept = update::sweep_stale(&data);
@@ -2236,6 +2248,7 @@ pub fn run() {
             open_app,
             get_daily_wallpaper,
             link_status,
+            get_conversation_sync_status,
             bluetooth_status,
             bluetooth_set_enabled,
             bluetooth_pairing_begin,

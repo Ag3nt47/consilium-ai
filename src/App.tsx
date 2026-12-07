@@ -56,6 +56,7 @@ import { installHoverTips } from "./tooltip";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
 import { LinkIndicator, LinkSettings } from "./link";
+import { ConversationList } from "./ConversationList";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
 import { SecurityScanSettings } from "./security";
 import { ToolsSettings } from "./tools";
@@ -3428,18 +3429,7 @@ export default function App() {
         <button title="Start a new, empty conversation with the council" className="btn primary wide" onClick={newConversation}>
           + New conversation
         </button>
-        <nav className="conversations">
-          {conversations.map((c) => (
-            <button
-              key={c.id}
-              className={`conv ${c.id === current ? "active" : ""}`}
-              onClick={() => setCurrent(c.id)}
-              title={c.title}
-            >
-              {c.title}
-            </button>
-          ))}
-        </nav>
+        <ConversationList conversations={conversations} current={current} onSelect={setCurrent} onSyncChanged={refreshList} />
         <button
           type="button"
           className="link danger-link delete-all-conversations"

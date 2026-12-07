@@ -210,6 +210,13 @@ export interface Conversation {
   workspace: string | null;
 }
 
+/** Per-chat evidence from authenticated reconciliation, rather than transport connectivity alone. */
+export interface ConversationSyncStatus {
+  shared: boolean;
+  connected: boolean;
+  synced: boolean;
+}
+
 /** How much an AI may do in a conversation's project folder. */
 export type Access = "chat" | "read" | "edit" | "own" | "unrestricted";
 
@@ -716,6 +723,7 @@ const appApi = {
   /** Runs command box `index` of AI message `eventId` once; its output goes to that AI as your message. */
   linkDiscoverLan: (includeLegacy = true) => invoke<string[]>("link_discover_lan", { includeLegacy }),
   linkStatus: () => invoke<LinkStatus>("link_status"),
+  conversationSyncStatus: () => invoke<Record<string, ConversationSyncStatus>>("get_conversation_sync_status"),
   bluetoothStatus: () => invoke<BluetoothStatus>("bluetooth_status"),
   bluetoothSetEnabled: (enabled: boolean) => invoke<BluetoothStatus>("bluetooth_set_enabled", { enabled }),
   bluetoothPairingBegin: (nodeId: string) => invoke<BluetoothPairingStatus>("bluetooth_pairing_begin", { nodeId }),
@@ -939,7 +947,15 @@ export interface UpdateDownloadStatus {
   version: string;
 }
 
-export const api: typeof appApi = IN_APP ? appApi : (demoApi as unknown as typeof appApi);
+export const api: typeof appApi = IN_APP ? appApi : ({
+  ...demoApi,
+  conversationSyncStatus: async () => ({}),
+} as unknown as typeof appApi);
+
+export function onConversationSyncChanged(fn: () => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen("conversation-sync-changed", fn);
+}
 
 export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
