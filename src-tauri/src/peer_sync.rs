@@ -3667,7 +3667,10 @@ mod tests {
         let restarted = Sync::new(a.store.clone(), &root.join("a"));
         restarted.refresh_board_sessions(&third_session);
         restarted.queue_board_sync(&peers, |_, value| {
-            assert_eq!(value, encoded.packets[0]); Ok(())
+            let mut expected = encoded.packets[0].clone();
+            assert_ne!(value["id"], expected["id"], "restart allocates a fresh transport envelope");
+            expected["id"] = value["id"].clone();
+            assert_eq!(value, expected, "stable task records replay the same first page"); Ok(())
         }).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
