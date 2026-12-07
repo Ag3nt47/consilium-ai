@@ -1,7 +1,7 @@
 //! Bounded, resumable owner-to-mirror repair. Transport ACKs alone do not prove chat agreement.
 use super::*;
 use crate::store::TitleVersion;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
 const PAGE_EVENTS: usize = 32;
@@ -38,6 +38,12 @@ struct Progress {
     at: Instant,
 }
 
+#[derive(Clone, Default)]
+struct LocalScan {
+    offset: u64,
+    last_seq: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Reconciliation {
     progress: Mutex<HashMap<(String, String), Progress>>,
@@ -46,10 +52,17 @@ pub(super) struct Reconciliation {
     pub(super) receiving: Mutex<()>,
     rotation: Mutex<usize>,
     offsets: Mutex<HashMap<(String, u64), u64>>,
+    /// A restart scans a mirror once; later probes read only newly appended complete lines.
+    local_scans: Mutex<HashMap<String, LocalScan>>,
 }
 
 impl Reconciliation {
     pub(super) fn changed(&self, conversation: &str) {
+        self.invalidate(conversation);
+        changed();
+    }
+
+    fn invalidate(&self, conversation: &str) {
         {
             let mut epochs = self.epochs.lock().unwrap();
             let epoch = epochs.entry(conversation.to_string()).or_default();
@@ -61,7 +74,6 @@ impl Reconciliation {
                 if local == conversation { state.verified = false; }
             }
         }
-        changed();
     }
 
     fn epoch(&self, conversation: &str) -> u64 {
@@ -99,6 +111,7 @@ pub fn conversation_sync_status() -> HashMap<String, ConversationSyncStatus> {
     let receipts = sync.reconciliation.progress.lock().unwrap().clone();
     let unsent = sync.mirrors.lock().unwrap().chat_unsent.clone();
     let pending_events = sync.mirrors.lock().unwrap().chat_pending.clone();
+    let uncertain_events = sync.mirrors.lock().unwrap().chat_uncertain.clone();
     let pending_replies = sync.sent.lock().unwrap().clone();
     shared.into_iter().map(|(local, nodes)| {
         let connected = status.enabled && !nodes.is_empty()
@@ -106,6 +119,7 @@ pub fn conversation_sync_status() -> HashMap<String, ConversationSyncStatus> {
         let meta = sync.store.meta(&local).ok();
         let synced = connected && unsent.get(&local).is_none_or(HashSet::is_empty)
             && pending_events.get(&local).is_none_or(HashSet::is_empty)
+            && uncertain_events.get(&local).is_none_or(HashSet::is_empty)
             && !pending_replies.iter().any(|(conversation, _)| conversation == &local)
             && nodes.iter().all(|node| {
             let Some(receipt) = receipts.get(&(local.clone(), node.clone())) else { return false };
@@ -217,7 +231,14 @@ pub(super) fn poll(sync: &Sync, link: &crate::link::Link) {
 /// Re-admit only messages that failed before reaching the durable outbox. Stable source IDs
 /// make a retry safe if the admission succeeded but saving its local receipt was interrupted.
 fn retry_failed(sync: &Sync, link: &crate::link::Link) {
-    let pending = sync.mirrors.lock().unwrap().chat_unsent.clone();
+    let pending = {
+        let mirrors = sync.mirrors.lock().unwrap();
+        let mut pending = mirrors.chat_unsent.clone();
+        for (local, ids) in &mirrors.chat_pending {
+            pending.entry(local.clone()).or_default().extend(ids.iter().cloned());
+        }
+        pending
+    };
     for (local, ids) in pending {
         let Some((node, conversation)) = sync.origin(&local) else { continue };
         if link.session_generation(&node).is_none() { continue; }
@@ -314,9 +335,88 @@ fn local_mirror(sync: &Sync, node: &str, frame: &Frame) -> Result<Option<String>
     Ok(Some(local))
 }
 
-fn fingerprint(sender: &str, text: &str) -> String {
+pub(super) fn fingerprint(sender: &str, text: &str) -> String {
     let text = crate::redact::scrub(text);
     sha256_hex(&serde_json::to_vec(&(sender, text.trim())).unwrap_or_default())
+}
+
+/// Recover a crash between a local journal append and its pending/outbox receipt. The receiving
+/// mutex serializes these scans; disk access and hashing never hold the global mirrors mutex.
+/// Historical local messages without an admission baseline remain red instead of rerunning old
+/// council turns. Returns the complete journal bytes consumed, for incremental-scan regression tests.
+fn recover_local_pending(sync: &Sync, local: &str, key: &str) -> Result<u64, String> {
+    let me = sync.me.lock().unwrap().clone();
+    if me.is_empty() { return Err("local chat identity is not ready".into()); }
+    let baseline = sync.mirrors.lock().unwrap().chat_cursors.get(key).map(|cursor| cursor.local_seq);
+    let path = sync.store.dir().join(format!("{local}.jsonl"));
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.to_string()),
+    };
+    let length = file.metadata().map_err(|error| error.to_string())?.len();
+    let last_seq = sync.store.last_seq(local);
+    let previous = sync.reconciliation.local_scans.lock().unwrap().get(local).cloned()
+        .filter(|scan| scan.offset <= length && scan.last_seq <= last_seq);
+    let mut scanned = previous.clone().unwrap_or_default();
+    let start = scanned.offset;
+    file.seek(SeekFrom::Start(start)).map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(file.take(length - start));
+    let mut line = String::new();
+    let mut candidates = Vec::new();
+    loop {
+        line.clear();
+        let bytes = reader.read_line(&mut line).map_err(|error| error.to_string())?;
+        if bytes == 0 || !line.ends_with('\n') { break; }
+        scanned.offset += bytes as u64;
+        let Ok(event) = serde_json::from_str::<Event>(&line) else { continue };
+        scanned.last_seq = scanned.last_seq.max(event.seq);
+        if event.kind == "message" && event.via.is_none() && event.source_event.is_none()
+            && known_sender(&event.sender)
+        {
+            candidates.push((event.id, event.seq, fingerprint(&event.sender, &event.text)));
+        }
+    }
+    let mut changed = false;
+    {
+        let mut mirrors = sync.mirrors.lock().unwrap();
+        for (id, seq, digest) in candidates {
+            if let Some(expected) = mirrors.chat_fingerprints.get(&id) {
+                if expected != &digest { return Err("local chat source changed its message".into()); }
+            } else {
+                mirrors.chat_fingerprints.insert(id.clone(), digest);
+                changed = true;
+            }
+            if mirrors.chat_confirmed.contains(&id) || mirrors.filed.contains(&format!("ev:{me}/{id}")) {
+                changed |= mirrors.chat_confirmed.insert(id.clone());
+                if let Some(events) = mirrors.chat_pending.get_mut(local) { changed |= events.remove(&id); }
+                if let Some(events) = mirrors.chat_unsent.get_mut(local) { changed |= events.remove(&id); }
+                if let Some(events) = mirrors.chat_uncertain.get_mut(local) { changed |= events.remove(&id); }
+                continue;
+            }
+            let known_pending = mirrors.chat_pending.get(local).is_some_and(|events| events.contains(&id))
+                || mirrors.chat_unsent.get(local).is_some_and(|events| events.contains(&id));
+            let safely_new = baseline.is_some_and(|after| seq > after)
+                || previous.as_ref().is_some_and(|scan| seq > scan.last_seq);
+            if known_pending || safely_new {
+                changed |= mirrors.chat_pending.entry(local.to_string()).or_default().insert(id.clone());
+                changed |= mirrors.chat_unsent.entry(local.to_string()).or_default().insert(id.clone());
+                if let Some(events) = mirrors.chat_uncertain.get_mut(local) { changed |= events.remove(&id); }
+            } else {
+                changed |= mirrors.chat_uncertain.entry(local.to_string()).or_default().insert(id);
+            }
+        }
+        if changed { sync.save(&mirrors)?; }
+    }
+    sync.reconciliation.local_scans.lock().unwrap().insert(local.to_string(), scanned.clone());
+    if changed { sync.reconciliation.invalidate(local); }
+    Ok(scanned.offset - start)
+}
+
+fn local_pending_clear(sync: &Sync, local: &str) -> bool {
+    let mirrors = sync.mirrors.lock().unwrap();
+    mirrors.chat_pending.get(local).is_none_or(HashSet::is_empty)
+        && mirrors.chat_uncertain.get(local).is_none_or(HashSet::is_empty)
 }
 
 /// New controls bypass the live-message flood quota, but have strict page/byte bounds and no AI wake.
@@ -359,6 +459,13 @@ pub(super) fn receive(
             let _receiving = sync.reconciliation.receiving.lock().unwrap();
             let Some(local) = local_mirror(sync, node, &frame)? else { return Ok(None) };
             let key = format!("{node}/{}", frame.conversation);
+            if frame.kind == "chat_sync_probe" || frame.complete {
+                if let Err(error) = recover_local_pending(sync, &local, &key) {
+                    drop(_receiving);
+                    sync.reconciliation.changed(&local);
+                    return Err(error);
+                }
+            }
             sync.store.merge_title(&local, &frame.title, frame.title_version.clone(), true)?;
             let mut cursor = sync.mirrors.lock().unwrap().chat_cursors.get(&key).cloned().unwrap_or_default();
             let high_water = cursor.high_water.max(cursor.through);
@@ -387,10 +494,11 @@ pub(super) fn receive(
                     response.through = cursor.through;
                     response.complete = complete && !regressed
                         && prior.as_ref().is_some_and(|prior| prior.epoch == sync.reconciliation.epoch(&local))
-                        && sync.mirrors.lock().unwrap().chat_pending.get(&local).is_none_or(HashSet::is_empty)
+                        && local_pending_clear(sync, &local)
                         && response.title == frame.title && response.title_version == frame.title_version;
                     drop(_receiving);
                     send(response.value()?)?;
+                    changed();
                     return Ok(None);
                 }
                 if frame.after != cursor.through || frame.through < frame.after || frame.through > frame.target
@@ -443,12 +551,12 @@ pub(super) fn receive(
                 cursor = Cursor { through: frame.through, local_seq: sync.store.last_seq(&local), high_water: high_water.max(frame.target) };
                 {
                     let mut mirrors = sync.mirrors.lock().unwrap();
+                    for (item, source) in frame.events.iter().zip(&seen_sources) {
+                        sync.settle_pending_chat(&mut mirrors, &local, source, &item.sender, &item.text)?;
+                    }
                     mirrors.filed.extend(frame.events.iter().map(|item| format!("ev:{node}/{}", item.id)));
                     mirrors.filed.extend(seen_sources.iter().cloned());
                     mirrors.chat_legacy_matches.extend(matches);
-                    for (item, source) in frame.events.iter().zip(&seen_sources) {
-                        sync.settle_pending_chat(&mut mirrors, &local, source, &item.text);
-                    }
                     mirrors.chat_cursors.insert(key, cursor.clone());
                     sync.save(&mirrors)?;
                 }
@@ -459,9 +567,8 @@ pub(super) fn receive(
                 response.through = cursor.through;
                 response.complete = frame.complete;
                 let epoch = prior.map_or(0, |prior| prior.epoch);
-                let pending = sync.mirrors.lock().unwrap().chat_pending.get(&local).is_some_and(|events| !events.is_empty());
                 let verified = frame.complete && epoch == sync.reconciliation.epoch(&local)
-                    && !regressed && !pending && response.title == frame.title && response.title_version == frame.title_version;
+                    && !regressed && local_pending_clear(sync, &local) && response.title == frame.title && response.title_version == frame.title_version;
                 if frame.complete { response.complete = verified; }
                 drop(_receiving);
                 send(response.value()?)?;
@@ -813,6 +920,133 @@ mod tests {
         assert!(restarted.reconciliation.progress.lock().unwrap()
             .get(&(local.clone(), "owner-node".into())).unwrap().verified);
         assert_eq!(restarted.store.load(&local).unwrap().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_crash_before_the_pending_receipt_is_recovered_before_an_empty_checkpoint() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        // The journal write succeeded, then the process died before track_pending_chat/outbox.
+        let reply = mirror.store.append(&local, "human", "message", vec![], "Not yet admitted").unwrap();
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        repair(&owner, &restarted, &conversation);
+        {
+            let mirrors = restarted.mirrors.lock().unwrap();
+            assert!(mirrors.chat_pending.get(&local).unwrap().contains(&reply.id));
+            assert!(mirrors.chat_unsent.get(&local).unwrap().contains(&reply.id));
+            assert_eq!(mirrors.chat_fingerprints.get(&reply.id), Some(&fingerprint("human", &reply.text)));
+        }
+        assert!(!restarted.reconciliation.progress.lock().unwrap()
+            .get(&(local.clone(), "owner-node".into())).unwrap().verified);
+        assert!(!owner.reconciliation.progress.lock().unwrap()
+            .get(&(conversation.clone(), "mirror-node".into())).unwrap().verified);
+
+        let durable = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *durable.me.lock().unwrap() = "mirror-node".into();
+        assert!(durable.mirrors.lock().unwrap().chat_pending.get(&local).unwrap().contains(&reply.id));
+        owner.store.append_imported(&conversation, "human", "message", vec![], &reply.text,
+            Some("PC".into()), Some(format!("ev:mirror-node/{}", reply.id))).unwrap();
+        repair(&owner, &durable, &conversation);
+        assert!(local_pending_clear(&durable, &local));
+        assert!(durable.reconciliation.progress.lock().unwrap()
+            .get(&(local.clone(), "owner-node".into())).unwrap().verified);
+        assert_eq!(durable.store.load(&local).unwrap().len(), 2, "repair confirms the original local event, not a duplicate");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_history_is_not_replayed_but_new_journal_tail_is_recovered_incrementally() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let historical = mirror.store.append(&local, "gpt", "message", vec![], "Old ambiguous work").unwrap();
+        {
+            let mut mirrors = mirror.mirrors.lock().unwrap();
+            mirrors.chat_cursors.clear();
+            mirror.save(&mirrors).unwrap();
+        }
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        let key = format!("owner-node/{conversation}");
+        assert!(recover_local_pending(&restarted, &local, &key).unwrap() > 0);
+        assert_eq!(recover_local_pending(&restarted, &local, &key).unwrap(), 0, "unchanged history is not scanned again");
+        let fresh = restarted.store.append(&local, "human", "message", vec![], "New since the scan").unwrap();
+        assert!(recover_local_pending(&restarted, &local, &key).unwrap() > 0);
+        {
+            let mirrors = restarted.mirrors.lock().unwrap();
+            assert!(mirrors.chat_uncertain.get(&local).unwrap().contains(&historical.id));
+            assert!(!mirrors.chat_pending.get(&local).unwrap().contains(&historical.id));
+            assert!(!mirrors.chat_unsent.get(&local).unwrap().contains(&historical.id));
+            assert!(mirrors.chat_pending.get(&local).unwrap().contains(&fresh.id));
+            assert!(mirrors.chat_unsent.get(&local).unwrap().contains(&fresh.id));
+        }
+        repair(&owner, &restarted, &conversation);
+        assert!(!restarted.reconciliation.progress.lock().unwrap()
+            .get(&(local.clone(), "owner-node".into())).unwrap().verified);
+        let durable = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        assert!(durable.mirrors.lock().unwrap().chat_uncertain.get(&local).unwrap().contains(&historical.id));
+        assert_eq!(owner.store.load(&conversation).unwrap().len(), 1, "recovery never replays ambiguous old council turns");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_incomplete_local_tail_is_revisited_when_its_newline_arrives() {
+        use std::io::Write;
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let reply = mirror.store.append(&local, "human", "message", vec![], "Interrupted receipt").unwrap();
+        let path = mirror.store.dir().join(format!("{local}.jsonl"));
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        drop(file);
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        let key = format!("owner-node/{conversation}");
+        recover_local_pending(&restarted, &local, &key).unwrap();
+        assert!(local_pending_clear(&restarted, &local), "a partial line is not a durable local event");
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"\n").unwrap();
+        drop(file);
+        assert!(recover_local_pending(&restarted, &local, &key).unwrap() > 0);
+        assert!(restarted.mirrors.lock().unwrap().chat_pending.get(&local).unwrap().contains(&reply.id));
+        assert_eq!(recover_local_pending(&restarted, &local, &key).unwrap(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn proven_local_sources_repair_missing_descriptors_and_stale_pending_markers() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let (reply, _) = mirror.reply(&local, "Already admitted", &[]).unwrap();
+        let source = format!("ev:mirror-node/{}", reply.id);
+        owner.store.append_imported(&conversation, "human", "message", vec![], &reply.text,
+            Some("PC".into()), Some(source.clone())).unwrap();
+        {
+            let mut mirrors = mirror.mirrors.lock().unwrap();
+            mirrors.filed.insert(source);
+            mirrors.chat_fingerprints.remove(&reply.id);
+            mirrors.chat_unsent.entry(local.clone()).or_default().insert(reply.id.clone());
+            mirror.save(&mirrors).unwrap();
+        }
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        recover_local_pending(&restarted, &local, &format!("owner-node/{conversation}")).unwrap();
+        assert!(local_pending_clear(&restarted, &local));
+        {
+            let mirrors = restarted.mirrors.lock().unwrap();
+            assert!(mirrors.chat_confirmed.contains(&reply.id));
+            assert!(mirrors.chat_unsent.get(&local).unwrap().is_empty());
+            assert_eq!(mirrors.chat_fingerprints.get(&reply.id), Some(&fingerprint("human", &reply.text)));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

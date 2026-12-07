@@ -69,6 +69,8 @@ const MODEL_CAPABILITY_REFRESH: std::time::Duration = std::time::Duration::from_
 /// `filed` marker for a packet whose message is being written: its retry checks the conversation first.
 const PENDING: &str = "pending-event:";
 const LEGACY_PENDING: &str = "pending:";
+/// A human reply is pending until its canonical journal event is durably present.
+const PENDING_REPLY: &str = "pending-reply:";
 /// How many events to inspect when recovering a pending write from an older version.
 const RECHECK_EVENTS: usize = 50;
 /// Raw bytes in one attachment packet. Base64 plus the signed JSON envelope stays below the
@@ -112,6 +114,16 @@ struct Mirrors {
     /// One-to-one migration receipts for imports predating source event identities.
     #[serde(default)]
     chat_legacy_matches: HashMap<String, String>,
+    /// Relays confirmed by a source-bearing journal write, unlike old pre-write filed markers.
+    #[serde(default)]
+    chat_relayed: HashSet<String>,
+    /// Expected sender/body fingerprints for local mirror events, written with their pending IDs.
+    #[serde(default)]
+    chat_fingerprints: HashMap<String, String>,
+    /// Historical local events without a provable admission baseline stay visibly unverified;
+    /// replaying an ambiguous old human message could run its council twice.
+    #[serde(default)]
+    chat_uncertain: HashMap<String, HashSet<String>>,
 }
 
 const NETWORK_TASKS_KIND: &str = "network_tasks_v1";
@@ -146,6 +158,7 @@ pub struct Sync {
     board_sent: Mutex<HashMap<String, String>>,
     /// Tells every app window that a linked computer changed the universal board.
     board_change: OnceLock<BoardChange>,
+    reply_filing: Mutex<()>,
 }
 
 #[derive(Clone, Serialize)]
@@ -272,6 +285,7 @@ impl Sync {
             reconciliation: reconcile::Reconciliation::default(),
             board_sent: Mutex::new(HashMap::new()),
             board_change: OnceLock::new(),
+            reply_filing: Mutex::new(()),
         }
     }
 
@@ -375,26 +389,38 @@ impl Sync {
 
     fn track_pending_chat(&self, event: &Event) -> Result<(), String> {
         let source = format!("ev:{}/{}", self.me.lock().unwrap(), event.id);
+        let digest = reconcile::fingerprint(&event.sender, &event.text);
         let mut mirrors = self.mirrors.lock().unwrap();
         if mirrors.chat_confirmed.contains(&event.id) || mirrors.filed.contains(&source) { return Ok(()); }
+        mirrors.chat_fingerprints.insert(event.id.clone(), digest);
         mirrors.chat_pending.entry(event.conversation.clone()).or_default().insert(event.id.clone());
         self.save(&mirrors)
     }
 
     /// Settle only the local event named by the owner's canonical source identity. Text is an
     /// old live-UI echo hint, never the identity used for durable synchronization receipts.
-    fn settle_pending_chat(&self, mirrors: &mut Mirrors, local: &str, source: &str, text: &str) -> bool {
+    fn settle_pending_chat(&self, mirrors: &mut Mirrors, local: &str, source: &str, sender: &str, text: &str) -> Result<bool, String> {
         let prefix = format!("ev:{}/", self.me.lock().unwrap());
-        let Some(id) = source.strip_prefix(&prefix) else { return false };
-        let pending = mirrors.chat_pending.get_mut(local).is_some_and(|events| events.remove(id));
-        if !pending { return false; }
+        let Some(id) = source.strip_prefix(&prefix) else { return Ok(false) };
+        let pending = mirrors.chat_pending.get(local).is_some_and(|events| events.contains(id));
+        let uncertain = mirrors.chat_uncertain.get(local).is_some_and(|events| events.contains(id));
+        if let Some(expected) = mirrors.chat_fingerprints.get(id) {
+            if expected != &reconcile::fingerprint(sender, text) {
+                return Err("owner echo disagrees with the local source message".into());
+            }
+        } else if pending || uncertain {
+            return Err("owner echo source has not been checked against the local journal".into());
+        }
+        if !pending && !uncertain { return Ok(false); }
+        if let Some(events) = mirrors.chat_pending.get_mut(local) { events.remove(id); }
+        if let Some(events) = mirrors.chat_uncertain.get_mut(local) { events.remove(id); }
         mirrors.chat_confirmed.insert(id.to_string());
         if let Some(events) = mirrors.chat_unsent.get_mut(local) { events.remove(id); }
         let mut sent = self.sent.lock().unwrap();
         if let Some(index) = sent.iter().position(|(conversation, body)| conversation == local && body == text.trim()) {
             sent.remove(index);
         }
-        true
+        Ok(true)
     }
 
     /// A live task uses the same canonical identity as shared chat messages: the owning node
@@ -460,31 +486,65 @@ impl Sync {
 
     /// Hands a reply typed on `computer` to this computer's own conversation.
     fn take_reply(&self, packet: &PeerPacket, shared: Shared, computer: &str) -> Result<Option<Event>, String> {
-        let mut m = self.mirrors.lock().unwrap();
+        // Serialize duplicate attempts without holding the UI's mirror/state locks across the
+        // engine, its journal append, or a window callback.
+        let _filing = self.reply_filing.lock().unwrap();
         let source = format!("ev:{}/{}", packet.node_id, shared.id);
-        if m.filed.contains(&packet.id) || m.filed.contains(&source) {
-            return Ok(None);
-        }
         if shared.owner.as_deref() != Some(self.me.lock().unwrap().as_str()) {
             return Ok(None);
         }
         let valid = shared.sender == "human"
-            && !m.map.values().any(|v| *v == shared.conversation)
+            && !self.is_mirror(&shared.conversation)
             && self.store.meta(&shared.conversation).is_ok()
             && !shared.text.trim().is_empty()
             && shared.text.chars().count() <= MAX_TEXT;
-        // Recorded before acting, so a crash can't make the same answer count twice.
-        m.filed.insert(packet.id.clone());
-        m.filed.insert(source.clone());
-        self.save(&m)?;
-        drop(m);
-        if !valid || self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept {
+        if !valid { return Ok(None); }
+        let pending = format!("{PENDING_REPLY}{source}");
+        let recovering = {
+            let mirrors = self.mirrors.lock().unwrap();
+            if mirrors.chat_relayed.contains(&source) { return Ok(None); }
+            mirrors.filed.contains(&pending) || mirrors.filed.contains(&source) || mirrors.filed.contains(&packet.id)
+        };
+        if recovering {
+            // A relay can fail after its append or the app can quit before the receipt save.
+            // The journal proves the human message already exists: never invoke its AI wake again.
+            if let Some(event) = self.store.load(&shared.conversation)?.into_iter()
+                .find(|event| event.source_event.as_deref() == Some(source.as_str()))
+            {
+                if event.sender != "human" || event.text.trim() != crate::redact::scrub(shared.text.trim()) {
+                    return Err("relayed source identity disagrees with its journal message".into());
+                }
+                let mut mirrors = self.mirrors.lock().unwrap();
+                mirrors.filed.insert(packet.id.clone());
+                mirrors.filed.insert(source.clone());
+                mirrors.filed.remove(&pending);
+                mirrors.chat_relayed.insert(source);
+                self.save(&mirrors)?;
+                return Ok(None);
+            }
+        } else if self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept {
             return Ok(None);
         }
-        match self.relay.get() {
-            Some(relay) => relay(&shared.conversation, shared.text.trim(), shared.to, computer, &source).map(Some),
-            None => Ok(None),
+        {
+            let mut mirrors = self.mirrors.lock().unwrap();
+            // Old releases wrote these before the journal; a missing source is retryable.
+            mirrors.filed.remove(&packet.id);
+            mirrors.filed.remove(&source);
+            mirrors.filed.insert(pending.clone());
+            self.save(&mirrors)?;
         }
+        let relay = self.relay.get().ok_or("linked reply dispatch is not ready")?;
+        let event = relay(&shared.conversation, shared.text.trim(), shared.to, computer, &source)?;
+        if event.source_event.as_deref() != Some(source.as_str()) {
+            return Err("linked reply dispatch did not preserve the original source".into());
+        }
+        let mut mirrors = self.mirrors.lock().unwrap();
+        mirrors.filed.insert(packet.id.clone());
+        mirrors.filed.insert(source.clone());
+        mirrors.filed.remove(&pending);
+        mirrors.chat_relayed.insert(source);
+        self.save(&mirrors)?;
+        Ok(Some(event))
     }
 
     /// `computer` is installing an update and restarting: this computer follows (see
@@ -1392,7 +1452,7 @@ impl Sync {
             if let Some(source) = &canonical_source {
                 let key = format!("{}/{}", packet.node_id, shared.conversation);
                 if let Some(local) = m.map.get(&key).cloned() {
-                    if self.settle_pending_chat(&mut m, &local, source, &shared.text) { self.save(&m)?; }
+                    if self.settle_pending_chat(&mut m, &local, source, &shared.sender, &shared.text)? { self.save(&m)?; }
                 }
             }
             return Ok(None);
@@ -1439,7 +1499,10 @@ impl Sync {
             return self.file_history(&packet.node_id, &local, shared.history, computer);
         }
         let seen = format!("ev:{}/{}", packet.node_id, shared.id);
-        let settled = canonical_source.as_ref().is_some_and(|source| self.settle_pending_chat(&mut m, &local, source, &shared.text));
+        let settled = match &canonical_source {
+            Some(source) => self.settle_pending_chat(&mut m, &local, source, &shared.sender, &shared.text)?,
+            None => false,
+        };
         if settled || m.filed.contains(&seen) || canonical_source.as_ref().is_some_and(|source| m.filed.contains(source)) {
             m.filed.insert(packet.id.clone());
             m.filed.insert(seen);
@@ -2021,6 +2084,130 @@ fn valid_model_capability(capability: &crate::customai::ModelCapability) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_linked_reply_before_its_append_remains_retryable_after_restart() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!("peer-reply-retry-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::new(root.join("conversations")).unwrap());
+        let conversation = store.create("Retry a linked reply").unwrap().id;
+        let sync = Arc::new(Sync::new(store.clone(), &root));
+        *sync.me.lock().unwrap() = "owner-node".into();
+        let weak = Arc::downgrade(&sync);
+        let _ = sync.relay.set(Box::new(move |_, _, _, _, _| {
+            assert!(weak.upgrade().unwrap().mirrors.try_lock().is_ok(), "the engine must not run under mirrors.lock");
+            Err("injected failure before journal append".into())
+        }));
+        let incoming = packet("mirror-node", "reply-packet", serde_json::json!({
+            "conversation": conversation, "owner": "owner-node", "title": "", "id": "stable-reply",
+            "sender": "human", "kind": "message", "text": "Keep this reply", "to": []
+        }));
+        assert!(sync.file(&incoming, "PC").unwrap_err().contains("before journal"));
+        assert!(store.load(&conversation).unwrap().is_empty());
+        assert!(!sync.mirrors.lock().unwrap().filed.contains("ev:mirror-node/stable-reply"));
+
+        let restarted = Sync::new(store.clone(), &root);
+        *restarted.me.lock().unwrap() = "owner-node".into();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let calls = wakes.clone();
+        let written = store.clone();
+        let _ = restarted.relay.set(Box::new(move |id, text, to, computer, source| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            written.append_with_attachments_via_source(id, to, text, vec![], Some(computer), Some(source))
+        }));
+        assert!(restarted.file(&incoming, "PC").unwrap().is_some());
+        assert!(restarted.file(&incoming, "PC").unwrap().is_none());
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        let events = store.load(&conversation).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].source_event.as_deref(), Some("ev:mirror-node/stable-reply"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_relay_after_append_is_settled_without_repeating_its_wake() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!("peer-reply-written-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::new(root.join("conversations")).unwrap());
+        let conversation = store.create("Recover a written linked reply").unwrap().id;
+        let sync = Sync::new(store.clone(), &root);
+        *sync.me.lock().unwrap() = "owner-node".into();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let calls = wakes.clone();
+        let written = store.clone();
+        let _ = sync.relay.set(Box::new(move |id, text, to, computer, source| {
+            written.append_with_attachments_via_source(id, to, text, vec![], Some(computer), Some(source))?;
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err("injected failure after journal append".into())
+        }));
+        let incoming = packet("mirror-node", "written-packet", serde_json::json!({
+            "conversation": conversation, "owner": "owner-node", "title": "", "id": "written-reply",
+            "sender": "human", "kind": "message", "text": "Already written", "to": []
+        }));
+        assert!(sync.file(&incoming, "PC").unwrap_err().contains("after journal"));
+        assert!(sync.file(&incoming, "PC").unwrap().is_none(), "recovery must not publish or wake a written message again");
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(store.load(&conversation).unwrap().len(), 1);
+        let restarted = Sync::new(store.clone(), &root);
+        *restarted.me.lock().unwrap() = "owner-node".into();
+        assert!(restarted.file(&incoming, "PC").unwrap().is_none());
+        assert_eq!(store.load(&conversation).unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_prefiled_reply_markers_without_a_source_write_are_not_completion_proof() {
+        let root = std::env::temp_dir().join(format!("peer-reply-prefiled-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::new(root.join("conversations")).unwrap());
+        let conversation = store.create("Repair an old pre-write marker").unwrap().id;
+        let sync = Sync::new(store.clone(), &root);
+        *sync.me.lock().unwrap() = "owner-node".into();
+        {
+            let mut mirrors = sync.mirrors.lock().unwrap();
+            mirrors.filed.extend(["old-packet".into(), "ev:mirror-node/old-reply".into()]);
+            sync.save(&mirrors).unwrap();
+        }
+        let written = store.clone();
+        let _ = sync.relay.set(Box::new(move |id, text, to, computer, source| {
+            written.append_with_attachments_via_source(id, to, text, vec![], Some(computer), Some(source))
+        }));
+        let incoming = packet("mirror-node", "old-packet", serde_json::json!({
+            "conversation": conversation, "owner": "owner-node", "title": "", "id": "old-reply",
+            "sender": "human", "kind": "message", "text": "Previously lost reply", "to": []
+        }));
+        assert!(sync.file(&incoming, "PC").unwrap().is_some());
+        assert!(sync.file(&incoming, "PC").unwrap().is_none());
+        assert_eq!(store.load(&conversation).unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_live_owner_echo_cannot_confirm_a_local_source_with_another_sender_or_body() {
+        let root = std::env::temp_dir().join(format!("peer-echo-integrity-{}", uuid::Uuid::new_v4()));
+        let owner_dir = root.join("owner");
+        let mirror_dir = root.join("mirror");
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("conversations")).unwrap()), &owner_dir);
+        let mirror = Sync::new(Arc::new(Store::new(mirror_dir.join("conversations")).unwrap()), &mirror_dir);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        *mirror.me.lock().unwrap() = "mirror-node".into();
+        let conversation = owner.store.create("Check owner echoes").unwrap().id;
+        let seed = owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        let first = mirror.file(&packet("owner-node", "seed", owner.outgoing(&seed).unwrap()), "Mac").unwrap().unwrap();
+        let (reply, _) = mirror.reply(&first.conversation, "Original local body", &[]).unwrap();
+        let source = format!("ev:mirror-node/{}", reply.id);
+        for (number, sender, text) in [(1, "gpt", "Original local body"), (2, "human", "Changed owner body")] {
+            let echo = packet("owner-node", &format!("bad-echo-{number}"), serde_json::json!({
+                "conversation": conversation, "title": "Check owner echoes", "id": format!("owner-copy-{number}"),
+                "sender": sender, "kind": "message", "text": text, "source_event": source, "to": []
+            }));
+            assert!(mirror.file(&echo, "Mac").unwrap_err().contains("disagrees"));
+            assert!(mirror.mirrors.lock().unwrap().chat_pending.get(&first.conversation).unwrap().contains(&reply.id));
+            assert!(!mirror.mirrors.lock().unwrap().chat_confirmed.contains(&reply.id));
+            assert_eq!(mirror.store.load(&first.conversation).unwrap().len(), 2);
+            assert_eq!(mirror.sent.lock().unwrap().len(), 1);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_restart_between_polls_gets_a_periodic_capability_refresh() {
