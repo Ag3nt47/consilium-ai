@@ -2102,6 +2102,12 @@ impl Link {
         self.0.cfg.lock().unwrap().node_id.clone()
     }
 
+    /// A reconnect must earn a new reconciliation receipt, even between UI polls.
+    pub(crate) fn session_generation(&self, node_id: &str) -> Option<u64> {
+        self.0.peers.lock().unwrap().get(node_id)
+            .filter(|peer| peer.tx.is_some()).map(|peer| peer.generation)
+    }
+
     pub fn has_peers(&self) -> bool {
         !self.0.cfg.lock().unwrap().peers.is_empty()
     }

@@ -1,7 +1,7 @@
 //! Copies conversations between the user's linked computers (Document 3, first step).
 //!
 //! Each chat message shown on one computer is sent to every paired computer as a `Chat` packet.
-//! The receiver files it in a mirror conversation of its own, titled "<title> (<computer>)",
+//! The receiver files it in a mirror conversation of its own, with the same synchronized title,
 //! so the two councils never answer the same message: the computer the message was typed on
 //! owns the turn. Mirrors are never sent back, which keeps two computers from echoing forever.
 //! What the human types in a mirror (an answer to a REQUEST, or anything else) is not answered
@@ -17,6 +17,8 @@
 //!   on each computer (`may_react`), so two councils can never keep each other going.
 //! - A conversation started before the computers were linked, or before a new computer was
 //!   paired, is sent to it in full (`catch_up`), so its AIs can join in from the next message.
+//! - Resumable reconciliation pages repair older gaps on reconnect; verified receipts, separate
+//!   from transport acknowledgements, drive the shared-chat status shown in the sidebar.
 //!
 //! Fail-safes, because AIs on two computers may both be working:
 //! - Each AI from another computer is named "<AI> (<computer>)", e.g. "Claude (MacBook)", on
@@ -41,6 +43,10 @@ use sha2::{Digest, Sha256};
 
 use crate::peer_protocol::{PacketKind, PeerPacket};
 use crate::store::{Event, Store};
+
+#[path = "chat_reconcile.rs"]
+mod reconcile;
+pub use reconcile::{conversation_sync_status, set_sync_notifier, ConversationSyncStatus};
 
 /// How many recently shared event ids are remembered, so an event shown twice is sent once.
 const RECENT: usize = 4096;
@@ -97,6 +103,12 @@ struct Mirrors {
     /// Mirrors whose board comes from the owner: mirror id -> when the newest snapshot was taken.
     #[serde(default)]
     boards: HashMap<String, u64>,
+    /// Owner sequence checkpoints are separate from the local mirror's event numbers.
+    #[serde(default)]
+    chat_cursors: HashMap<String, reconcile::Cursor>,
+    /// Mirror messages whose durable transport admission failed; retried on the next inventory.
+    #[serde(default)]
+    chat_unsent: HashMap<String, HashSet<String>>,
 }
 
 /// The text of a "tasks" packet: the owner's board for the conversation.
@@ -137,6 +149,7 @@ pub struct Sync {
     addressed: Mutex<HashMap<String, (u64, u32)>>,
     /// Host resources reported by authenticated peer node ID.
     resources: Mutex<HashMap<String, PeerResourceReport>>,
+    reconciliation: reconcile::Reconciliation,
 }
 
 #[derive(Clone, Serialize)]
@@ -263,6 +276,7 @@ impl Sync {
             reacted: Mutex::new(HashMap::new()),
             addressed: Mutex::new(HashMap::new()),
             resources: Mutex::new(HashMap::new()),
+            reconciliation: reconcile::Reconciliation::default(),
         }
     }
 
@@ -365,6 +379,13 @@ impl Sync {
         self.mirror_origins.write().unwrap().insert(local.to_string(), identity);
     }
 
+    fn retain_failed_chat(&self, event: &Event) {
+        if !self.is_mirror(&event.conversation) { return; }
+        let mut mirrors = self.mirrors.lock().unwrap();
+        mirrors.chat_unsent.entry(event.conversation.clone()).or_default().insert(event.id.clone());
+        let _ = self.save(&mirrors);
+    }
+
     /// A live task uses the same canonical identity as shared chat messages: the owning node
     /// and its conversation id. Local mirror UUIDs are never meaningful on another computer.
     fn progress_origin(&self, conversation: &str) -> Option<(String, String)> {
@@ -402,6 +423,7 @@ impl Sync {
     fn reply(&self, mirror: &str, text: &str, targets: &[String]) -> Result<(Event, Value), String> {
         let (owner, conversation) = self.origin(mirror).ok_or("this isn't another computer's conversation")?;
         let event = self.store.append_imported(mirror, "human", "message", targets.to_vec(), text, None, None)?;
+        self.reconciliation.changed(mirror);
         self.sent.lock().unwrap().push((mirror.to_string(), text.to_string()));
         // Sent here, so `outgoing` doesn't send it a second time when the window shows it.
         self.first_time(&event.id);
@@ -460,7 +482,8 @@ impl Sync {
     /// Hands a reply typed on `computer` to this computer's own conversation.
     fn take_reply(&self, packet: &PeerPacket, shared: Shared, computer: &str) -> Result<Option<Event>, String> {
         let mut m = self.mirrors.lock().unwrap();
-        if m.filed.contains(&packet.id) {
+        let source = format!("ev:{}/{}", packet.node_id, shared.id);
+        if m.filed.contains(&packet.id) || m.filed.contains(&source) {
             return Ok(None);
         }
         if shared.owner.as_deref() != Some(self.me.lock().unwrap().as_str()) {
@@ -473,6 +496,7 @@ impl Sync {
             && shared.text.chars().count() <= MAX_TEXT;
         // Recorded before acting, so a crash can't make the same answer count twice.
         m.filed.insert(packet.id.clone());
+        m.filed.insert(source);
         self.save(&m)?;
         drop(m);
         if !valid || self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept {
@@ -1367,6 +1391,20 @@ impl Sync {
         if packet.kind != PacketKind::Chat {
             return Ok(None);
         }
+        if reconcile::is_packet(&packet.payload) {
+            let Some(link) = crate::link_handle() else { return Ok(None) };
+            let Some(generation) = link.session_generation(&packet.node_id) else { return Ok(None) };
+            let mut transport_failed = false;
+            let result = reconcile::receive(self, packet, computer, generation, |payload| {
+                link.send_connected_to(&packet.node_id, PacketKind::Chat, payload).map(|_| ()).map_err(|error| {
+                    transport_failed = true;
+                    error
+                })
+            });
+            // Inventories resume on the next poll. A route drop between validation and response
+            // must not pin an old control frame at the head of durable inbox replay.
+            return if transport_failed { Ok(None) } else { result };
+        }
         let shared: Shared = serde_json::from_value(packet.payload.clone()).map_err(|e| e.to_string())?;
         if shared.kind == "attachment_chunk" {
             self.take_attachment_chunk(packet, &shared)?;
@@ -1443,7 +1481,7 @@ impl Sync {
             }
             None => {
                 let title = if shared.title.trim().is_empty() { "Conversation".to_string() } else { shared.title.clone() };
-                let meta = self.store.create(&format!("{title} ({computer})"))?;
+                let meta = self.store.create(&title)?;
                 m.map.insert(key.clone(), meta.id.clone());
                 if let Err(error) = self.save(&m) {
                     m.map.remove(&key);
@@ -1467,7 +1505,8 @@ impl Sync {
             return Ok(None);
         }
         if shared.kind == "history" {
-            return self.file_history(&mut m, &packet.node_id, &local, shared.history, computer);
+            drop(m);
+            return self.file_history(&packet.node_id, &local, shared.history, computer);
         }
         let seen = format!("ev:{}/{}", packet.node_id, shared.id);
         if m.filed.contains(&seen) {
@@ -1518,6 +1557,7 @@ impl Sync {
         )?;
         self.settle(&mut m, &packet.id, Some(seen))?;
         drop(m);
+        self.reconciliation.changed(&local);
         // The AIs here answer the human's message too, and read the other computer's AIs.
         self.notify(&local, &event);
         Ok(Some(event))
@@ -1525,7 +1565,8 @@ impl Sync {
 
     /// Files a conversation's earlier messages in its mirror, skipping any already there (by id,
     /// or by sender and text for ones copied before ids were recorded). Returns the last one filed.
-    fn file_history(&self, m: &mut Mirrors, node: &str, local: &str, earlier: Vec<Earlier>, computer: &str) -> Result<Option<Event>, String> {
+    fn file_history(&self, node: &str, local: &str, earlier: Vec<Earlier>, computer: &str) -> Result<Option<Event>, String> {
+        let _receiving = self.reconciliation.receiving.lock().unwrap();
         let mut sources = HashSet::new();
         let mut legacy = HashSet::new();
         for event in self.store.load(local)? {
@@ -1539,11 +1580,11 @@ impl Sync {
         for item in earlier.into_iter().take(HISTORY_LIMIT) {
             let seen = format!("ev:{node}/{}", item.id);
             let text = capped(item.text);
-            if !known_sender(&item.sender) || m.filed.contains(&seen) {
+            if !known_sender(&item.sender) || self.mirrors.lock().unwrap().filed.contains(&seen) {
                 continue;
             }
             if sources.contains(&seen) {
-                m.filed.insert(seen);
+                self.mirrors.lock().unwrap().filed.insert(seen);
                 continue;
             }
             if legacy.contains(&(item.sender.clone(), crate::redact::scrub(&text))) {
@@ -1551,9 +1592,9 @@ impl Sync {
             }
             let via = shown_via(&item.sender, &item.via, computer);
             last = Some(self.store.append_imported(local, &item.sender, "message", item.to, &text, via, Some(seen.clone()))?);
-            m.filed.insert(seen);
+            self.mirrors.lock().unwrap().filed.insert(seen);
         }
-        self.save(m)?;
+        self.save(&self.mirrors.lock().unwrap())?;
         Ok(last)
     }
 
@@ -1747,6 +1788,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     let _ = s.queue_catch_up(&peers, |packet| {
                         link.send(PacketKind::Chat, packet).map(|_| ())
                     });
+                    reconcile::poll(s, &link);
 
                     // Capabilities are transient authenticated state. Re-advertise them after
                     // either app reconnects and whenever a local model is added or removed, so a
@@ -1835,12 +1877,11 @@ pub fn share(e: &Event) {
         }
     }
     if let Some((attachments, payload)) = s.outgoing_packets(e) {
+        s.reconciliation.changed(&e.conversation);
         // The durable link queue preserves order. Never queue a manifest unless every preceding
         // chunk was accepted, or the receiver would retain an incomplete message forever.
         let complete = attachments.into_iter().all(|chunk| link.send(PacketKind::Chat, chunk).is_ok());
-        if complete {
-            let _ = link.send(PacketKind::Chat, payload);
-        }
+        if !complete || link.send(PacketKind::Chat, payload).is_err() { s.retain_failed_chat(e); }
     }
 }
 
@@ -1856,7 +1897,10 @@ pub fn reply(conversation: &str, text: &str, targets: &[String]) -> Result<Event
             .into());
     };
     let (event, payload) = s.reply(conversation, text, targets)?;
-    link.send(PacketKind::Chat, payload)?;
+    if let Err(error) = link.send(PacketKind::Chat, payload) {
+        s.retain_failed_chat(&event);
+        return Err(error);
+    }
     Ok(event)
 }
 
@@ -2221,7 +2265,7 @@ mod tests {
 
         let p = packet("node-a", "p1", payload);
         let filed = b.file(&p, "MacBook").unwrap().expect("filed");
-        assert_eq!(b.store.meta(&filed.conversation).unwrap().title, "Plans (MacBook)");
+        assert_eq!(b.store.meta(&filed.conversation).unwrap().title, "Plans");
         assert_eq!(filed.via.as_deref(), Some("MacBook"));
         assert!(b.file(&p, "MacBook").unwrap().is_none(), "a re-read packet is filed once");
 
@@ -2868,7 +2912,7 @@ mod tests {
         b.file(&packet("node-a", "h1", sent[0].clone()), "PC").unwrap();
         b.file(&packet("node-a", "h2", sent[0].clone()), "PC").unwrap();
         let mirror = b.mirrors.lock().unwrap().map.values().next().cloned().unwrap();
-        assert_eq!(b.store.meta(&mirror).unwrap().title, "Old plans (PC)");
+        assert_eq!(b.store.meta(&mirror).unwrap().title, "Old plans");
         let texts: Vec<String> = b.store.load(&mirror).unwrap().into_iter().map(|e| e.text).collect();
         assert_eq!(texts, vec!["first", "second"], "each message once");
         assert!(b.catch_up(&["node-a".to_string()]).is_empty(), "copies aren't sent back");

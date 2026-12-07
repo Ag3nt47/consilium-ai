@@ -134,10 +134,19 @@ pub struct Event {
     pub source_event: Option<String>,
 }
 
+/// A title edit's deterministic order, independent of messages and conversation sorting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TitleVersion {
+    pub at: u64,
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConversationMeta {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_version: Option<TitleVersion>,
     pub created: u64,
     pub updated: u64,
     /// Project folder the AIs may work in (subject to each AI's access level), if any.
@@ -361,7 +370,7 @@ impl Store {
             .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&format!("{id}.json")) && n.ends_with(".tmp")))
             .filter_map(|e| serde_json::from_slice::<ConversationMeta>(&fs::read(e.path()).ok()?).ok())
             .filter(|m| m.id == id)
-            .max_by_key(|m| m.updated);
+            .max_by(|a, b| a.updated.cmp(&b.updated).then(a.title_version.cmp(&b.title_version)));
         let file_time = || {
             fs::metadata(&log).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
         };
@@ -378,6 +387,7 @@ impl Store {
                     .find(|e| e.sender == "human" && e.kind == "message")
                     .map(|e| clean_title(&e.text))
                     .unwrap_or_else(|| "Recovered conversation".into()),
+                title_version: None,
                 created: events.first().map(|e| e.ts).unwrap_or_else(file_time),
                 updated: last,
                 workspace: None,
@@ -392,6 +402,7 @@ impl Store {
         let meta = ConversationMeta {
             id: uuid::Uuid::new_v4().to_string(),
             title: clean_title(title),
+            title_version: None,
             created: t,
             updated: t,
             workspace: None,
@@ -417,14 +428,68 @@ impl Store {
     }
 
     pub fn rename(&self, id: &str, title: &str) -> Result<ConversationMeta, String> {
+        let _lock = self.lock_metadata(id)?;
         let mut meta = self.meta(id)?;
-        meta.title = clean_title(title);
+        let title = clean_title(title);
+        if meta.title == title {
+            return Ok(meta);
+        }
+        let at = match &meta.title_version {
+            Some(previous) => now_ms().max(previous.at.checked_add(1).ok_or("title revision exhausted")?),
+            None => now_ms(),
+        };
+        meta.title = title;
+        meta.title_version = Some(TitleVersion { at, id: uuid::Uuid::new_v4().to_string() });
         self.write_meta(&meta)?;
         Ok(meta)
     }
 
+    /// Merges a peer title without moving the conversation in the recent-chat list. A legacy
+    /// owner may normalize another legacy copy, but cannot overwrite an explicit title edit.
+    pub fn merge_title(
+        &self,
+        id: &str,
+        title: &str,
+        version: Option<TitleVersion>,
+        authoritative: bool,
+    ) -> Result<bool, String> {
+        let _lock = self.lock_metadata(id)?;
+        let mut meta = self.meta(id)?;
+        let newer = match (&version, &meta.title_version) {
+            (Some(incoming), Some(local)) => incoming > local,
+            (Some(_), None) => true,
+            (None, None) => authoritative,
+            (None, Some(_)) => false,
+        };
+        if !newer {
+            return Ok(false);
+        }
+        let title = clean_title(title);
+        if meta.title == title && meta.title_version == version {
+            return Ok(false);
+        }
+        meta.title = title;
+        meta.title_version = version;
+        self.write_meta(&meta)?;
+        Ok(true)
+    }
+
+    /// Serializes metadata rewrites with message appends, including writers in other processes.
+    fn lock_metadata(&self, id: &str) -> Result<fs::File, String> {
+        Self::check(id)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.append_lock_path(id))
+            .map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        Ok(lock)
+    }
+
     /// Sets or clears the project folder. Only existing folders are accepted.
     pub fn set_workspace(&self, id: &str, folder: Option<&str>) -> Result<ConversationMeta, String> {
+        let _lock = self.lock_metadata(id)?;
         let mut meta = self.meta(id)?;
         meta.workspace = match folder {
             None => None,
@@ -665,7 +730,6 @@ impl Store {
         f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_data().map_err(|e| e.to_string())?;
         drop(f);
-        drop(lock);
         if let Ok(mut meta) = self.meta(id) {
             meta.updated = event.ts;
             if meta.title == "New conversation" && sender == "human" {
@@ -673,6 +737,7 @@ impl Store {
             }
             let _ = self.write_meta(&meta);
         }
+        drop(lock);
         Ok(event)
     }
 }
@@ -838,6 +903,125 @@ mod tests {
         assert_eq!(s.meta(&m.id).unwrap().title, "Named by the human");
         // A title file with no log is not invented into a conversation.
         assert!(s.meta("0b1c2d3e-0000-4000-8000-000000000000").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn title_renames_advance_the_revision_without_reordering_the_chat() {
+        let (s, dir) = temp_store();
+        let created = s.create("Plans").unwrap();
+        assert!(created.title_version.is_none());
+        assert!(serde_json::to_value(&created).unwrap().get("title_version").is_none());
+        assert_eq!(s.rename(&created.id, " Plans ").unwrap(), created, "a normalized no-op creates no revision");
+
+        let prior = TitleVersion { at: u64::MAX - 2, id: "earlier-edit".into() };
+        assert!(s.merge_title(&created.id, "From another computer", Some(prior.clone()), false).unwrap());
+        let renamed = s.rename(&created.id, "Next plan").unwrap();
+        let version = renamed.title_version.as_ref().unwrap();
+        assert_eq!(version.at, prior.at + 1, "a future peer clock cannot make the next edit older");
+        assert!(uuid::Uuid::parse_str(&version.id).is_ok());
+        assert_eq!(renamed.updated, created.updated);
+        assert_eq!(s.rename(&created.id, "Next plan").unwrap(), renamed);
+
+        let exhausted = TitleVersion { at: u64::MAX, id: "last-edit".into() };
+        assert!(s.merge_title(&created.id, "Last plan", Some(exhausted), false).unwrap());
+        assert!(s.rename(&created.id, "Cannot wrap around").is_err());
+        assert_eq!(s.meta(&created.id).unwrap().title, "Last plan");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn offline_title_conflicts_converge_independent_of_delivery_order() {
+        let (s, dir) = temp_store();
+        let a = s.create("Initial A").unwrap();
+        let b = s.create("Initial B").unwrap();
+        let first = TitleVersion { at: 42, id: "edit-a".into() };
+        let winner = TitleVersion { at: 42, id: "edit-b".into() };
+        assert!(s.merge_title(&a.id, "Title A", Some(first.clone()), false).unwrap());
+        assert!(s.merge_title(&a.id, "Title B", Some(winner.clone()), false).unwrap());
+        assert!(s.merge_title(&b.id, "Title B", Some(winner.clone()), false).unwrap());
+        assert!(!s.merge_title(&b.id, "Title A", Some(first), true).unwrap());
+        assert!(!s.merge_title(&a.id, "Different text for the same edit", Some(winner.clone()), true).unwrap());
+        for id in [&a.id, &b.id] {
+            let meta = s.meta(id).unwrap();
+            assert_eq!(meta.title, "Title B");
+            assert_eq!(meta.title_version.as_ref(), Some(&winner));
+            assert!(!s.merge_title(id, "Old owner title", None, true).unwrap());
+        }
+        assert_eq!(s.meta(&a.id).unwrap().updated, a.updated);
+        assert_eq!(s.meta(&b.id).unwrap().updated, b.updated);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_an_authoritative_legacy_title_can_normalize_an_unversioned_copy() {
+        let (s, dir) = temp_store();
+        let copy = s.create("Plans (Old computer name)").unwrap();
+        assert!(!s.merge_title(&copy.id, "Untrusted legacy title", None, false).unwrap());
+        assert!(s.merge_title(&copy.id, "Plans", None, true).unwrap());
+        assert!(!s.merge_title(&copy.id, "Plans", None, true).unwrap());
+        let normalized = s.meta(&copy.id).unwrap();
+        assert_eq!(normalized.title, "Plans");
+        assert!(normalized.title_version.is_none());
+        assert_eq!(normalized.updated, copy.updated);
+
+        let revision = TitleVersion { at: 1, id: "first-versioned-edit".into() };
+        assert!(s.merge_title(&copy.id, "Plans", Some(revision.clone()), false).unwrap(), "an unchanged title still records a newer receipt");
+        assert!(!s.merge_title(&copy.id, "Plans", Some(revision), false).unwrap());
+        assert!(!s.merge_title(&copy.id, "Legacy replay", None, true).unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metadata_recovery_keeps_the_newest_title_receipt_when_chat_times_tie() {
+        let (s, dir) = temp_store();
+        let c = s.create("Plans").unwrap();
+        for (at, title) in [(2, "Newest title"), (1, "Stale title")] {
+            let mut candidate = c.clone();
+            candidate.title = title.into();
+            candidate.title_version = Some(TitleVersion { at, id: format!("edit-{at}") });
+            fs::write(
+                dir.join(format!("{}.json-{at}.tmp", c.id)),
+                serde_json::to_vec(&candidate).unwrap(),
+            ).unwrap();
+        }
+        fs::remove_file(s.meta_path(&c.id)).unwrap();
+        let recovered = s.meta(&c.id).unwrap();
+        assert_eq!(recovered.title, "Newest title");
+        assert_eq!(recovered.title_version, Some(TitleVersion { at: 2, id: "edit-2".into() }));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn title_receipts_survive_concurrent_message_and_workspace_metadata_updates() {
+        let (s, dir) = temp_store();
+        let c = s.create("Plans").unwrap();
+        let s = std::sync::Arc::new(s);
+        let threads: Vec<_> = (0..8)
+            .map(|worker| {
+                let (s, id) = (s.clone(), c.id.clone());
+                std::thread::spawn(move || {
+                    for step in 0..12 {
+                        let edit = worker * 12 + step + 1;
+                        s.append(&id, "human", "message", vec![], "A concurrent message").unwrap();
+                        s.merge_title(
+                            &id,
+                            &format!("Plan {edit}"),
+                            Some(TitleVersion { at: edit, id: format!("edit-{edit}") }),
+                            false,
+                        ).unwrap();
+                        s.set_workspace(&id, None).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let final_meta = s.meta(&c.id).unwrap();
+        assert_eq!(final_meta.title, "Plan 96");
+        assert_eq!(final_meta.title_version, Some(TitleVersion { at: 96, id: "edit-96".into() }));
+        assert_eq!(s.last_seq(&c.id), 96);
         let _ = fs::remove_dir_all(dir);
     }
 
