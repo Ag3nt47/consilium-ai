@@ -1,0 +1,293 @@
+// Tests for the long-run cleanup in scripts/clean.mjs: finished worktrees, idle build caches,
+// app-data upkeep and the health report. Real git repositories in temporary folders.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { findCleanableTargets, healthReport, runClean } from "../scripts/clean.mjs";
+import { inspectWorktrees, listWorktrees, worktreeState } from "../scripts/clean-worktrees.mjs";
+
+const DAY = 24 * 60 * 60 * 1000;
+const IDENTITY = {
+  GIT_AUTHOR_NAME: "Test",
+  GIT_AUTHOR_EMAIL: "test@localhost",
+  GIT_COMMITTER_NAME: "Test",
+  GIT_COMMITTER_EMAIL: "test@localhost",
+  GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+};
+
+function git(cwd, ...args) {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: { ...process.env, ...IDENTITY }, stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function commit(cwd, file, text, message) {
+  writeFileSync(join(cwd, file), text);
+  git(cwd, "add", file);
+  git(cwd, "commit", "-q", "-m", message);
+}
+
+/** A repository on `main` with one commit, in its own temporary folder. */
+function fixture() {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "consilium-test-worktrees-")));
+  const repo = join(home, "app");
+  mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  writeFileSync(join(repo, ".gitignore"), "node_modules/\nsrc-tauri/target/\n");
+  git(repo, "add", ".gitignore");
+  git(repo, "commit", "-q", "-m", "start");
+  const worktree = (name, branch = `ai/test/${name}`) => {
+    const path = join(home, `app-${name}`);
+    git(repo, "worktree", "add", "-q", path, "-b", branch);
+    return path;
+  };
+  return { home, repo, worktree, done: () => rmSync(home, { recursive: true, force: true }) };
+}
+
+const clean = (f, extra = {}) => ({
+  customTmpDirs: [join(f.home, "no-tmp")],
+  customDataDir: join(f.home, "no-data"),
+  customRootDir: f.repo,
+  buildActive: false,
+  turnActive: false,
+  worktrees: true,
+  nowMs: Date.now() + 2 * DAY,
+  ...extra,
+});
+
+function quiet(run) {
+  const { log, warn } = console;
+  console.log = console.warn = () => {};
+  try {
+    return run();
+  } finally {
+    console.log = log;
+    console.warn = warn;
+  }
+}
+
+test("lists every worktree with the main checkout first", () => {
+  const f = fixture();
+  try {
+    const path = f.worktree("one");
+    const list = listWorktrees(f.repo);
+    assert.equal(list.length, 2);
+    assert.equal(realpathSync(list[0].path), f.repo);
+    assert.equal(list[0].main, true);
+    assert.equal(realpathSync(list[1].path), path);
+    assert.equal(list[1].branch, "ai/test/one");
+    assert.equal(list[1].main, false);
+  } finally {
+    f.done();
+  }
+});
+
+test("a worktree is finished only when all of its work is on the default branch", () => {
+  const f = fixture();
+  try {
+    const merged = f.worktree("merged");
+    commit(merged, "merged.txt", "done\n", "merged work");
+    git(f.repo, "merge", "-q", "--no-ff", "-m", "merge", "ai/test/merged");
+
+    const squashed = f.worktree("squashed");
+    commit(squashed, "a.txt", "one\n", "first half");
+    commit(squashed, "b.txt", "two\n", "second half");
+    git(f.repo, "merge", "-q", "--squash", "ai/test/squashed");
+    git(f.repo, "commit", "-q", "-m", "squashed work (#1)");
+
+    const picked = f.worktree("picked");
+    commit(picked, "picked.txt", "picked\n", "picked work");
+    git(f.repo, "cherry-pick", "ai/test/picked");
+
+    const unmerged = f.worktree("unmerged");
+    commit(unmerged, "wip.txt", "not landed\n", "work in progress");
+
+    const untracked = f.worktree("untracked");
+    writeFileSync(join(untracked, "notes.txt"), "an AI's notes\n");
+
+    const edited = f.worktree("edited");
+    writeFileSync(join(edited, ".gitignore"), "changed\n");
+
+    const fresh = f.worktree("fresh");
+
+    assert.equal(worktreeState(merged, "main").state, "finished", "merged with a merge commit");
+    assert.equal(worktreeState(squashed, "main").state, "finished", "squash-merged");
+    assert.equal(worktreeState(picked, "main").state, "finished", "cherry-picked");
+    assert.equal(worktreeState(fresh, "main").state, "finished", "nothing committed");
+    assert.deepEqual(worktreeState(unmerged, "main"), { state: "unmerged", commits: 1 });
+    assert.equal(worktreeState(untracked, "main").state, "dirty");
+    assert.equal(worktreeState(edited, "main").state, "dirty");
+  } finally {
+    f.done();
+  }
+});
+
+test("a worktree used in the last day stays, even when it has nothing to lose", () => {
+  const f = fixture();
+  try {
+    const path = f.worktree("just-created");
+    const now = inspectWorktrees(f.repo).find((wt) => wt.path === path);
+    assert.equal(now.state, "finished");
+    assert.equal(now.removable, false, "an AI may be about to start work in it");
+    assert.match(now.reason, /last day/);
+
+    const later = inspectWorktrees(f.repo, { nowMs: Date.now() + 2 * DAY }).find((wt) => wt.path === path);
+    assert.equal(later.removable, true);
+  } finally {
+    f.done();
+  }
+});
+
+test("the main checkout, locked worktrees and the folder the command runs in are never removable", () => {
+  const f = fixture();
+  try {
+    const locked = f.worktree("locked");
+    git(f.repo, "worktree", "lock", locked);
+    const here = f.worktree("here");
+    const inspected = inspectWorktrees(f.repo, { nowMs: Date.now() + 2 * DAY, cwd: join(here, "src") });
+    const of = (path) => inspected.find((wt) => wt.path === path);
+    assert.equal(of(f.repo).state, "main");
+    assert.equal(of(f.repo).removable, false);
+    assert.equal(of(locked).removable, false);
+    assert.equal(of(here).removable, false);
+  } finally {
+    f.done();
+  }
+});
+
+test("cleanup removes finished worktrees, keeps their branches, and leaves unfinished work alone", () => {
+  const f = fixture();
+  try {
+    const finished = f.worktree("finished");
+    commit(finished, "done.txt", "done\n", "finished work");
+    git(f.repo, "merge", "-q", "--no-ff", "-m", "merge", "ai/test/finished");
+    mkdirSync(join(finished, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(finished, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+
+    const unmerged = f.worktree("unmerged");
+    commit(unmerged, "wip.txt", "not landed\n", "work in progress");
+    const dirty = f.worktree("dirty");
+    writeFileSync(join(dirty, "notes.txt"), "keep me\n");
+
+    const preview = quiet(() => runClean(clean(f, { dryRun: true })));
+    assert.deepEqual(preview.targets.map((t) => t.path), [finished]);
+    assert.ok(existsSync(finished), "a dry run removes nothing");
+
+    const result = quiet(() => runClean(clean(f)));
+    assert.equal(result.count, 1);
+    assert.ok(!existsSync(finished), "the finished worktree is gone");
+    assert.equal(git(f.repo, "rev-parse", "--verify", "ai/test/finished"), git(f.repo, "rev-parse", "main^2"), "its branch is kept");
+    assert.ok(existsSync(join(unmerged, "wip.txt")), "commits that are not on main stay");
+    assert.ok(existsSync(join(dirty, "notes.txt")), "untracked files stay");
+    assert.ok(existsSync(join(f.repo, ".gitignore")), "the main checkout stays");
+    assert.equal(listWorktrees(f.repo).length, 3);
+  } finally {
+    f.done();
+  }
+});
+
+test("worktrees are left alone unless asked for", () => {
+  const f = fixture();
+  try {
+    f.worktree("finished");
+    const targets = findCleanableTargets(clean(f, { worktrees: false }));
+    assert.deepEqual(targets, []);
+  } finally {
+    f.done();
+  }
+});
+
+test("an unfinished worktree keeps its source but gives up a day-old build cache", () => {
+  const f = fixture();
+  try {
+    const active = f.worktree("active");
+    commit(active, "wip.txt", "not landed\n", "work in progress");
+    const cache = join(active, "src-tauri", "target");
+    mkdirSync(join(cache, "debug"), { recursive: true });
+    writeFileSync(join(cache, "debug", "app.o"), "x".repeat(4096));
+
+    const now = Date.now();
+    assert.deepEqual(findCleanableTargets(clean(f, { nowMs: now })), [], "a cache built today may be in use");
+
+    const targets = findCleanableTargets(clean(f, { nowMs: now + 2 * DAY }));
+    assert.deepEqual(targets.map((t) => [t.path, t.category]), [[cache, "idle worktree build cache"]]);
+    assert.deepEqual(findCleanableTargets(clean(f, { nowMs: now + 2 * DAY, buildActive: true })), [], "never during a build");
+
+    quiet(() => runClean(clean(f, { nowMs: now + 2 * DAY })));
+    assert.ok(!existsSync(cache));
+    assert.ok(existsSync(join(active, "wip.txt")));
+  } finally {
+    f.done();
+  }
+});
+
+test("app-data upkeep keeps recent safety snapshots and never touches conversations", () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "consilium-test-data-")));
+  try {
+    const data = join(home, "data");
+    const now = Date.now();
+    const old = (path, ageMs) => utimesSync(path, (now - ageMs) / 1000, (now - ageMs) / 1000);
+    mkdirSync(join(data, "conversations"), { recursive: true });
+    for (const [i, age] of [30 * DAY, 20 * DAY, 10 * DAY, 9 * DAY, 2 * DAY, DAY].entries()) {
+      const dir = join(data, "safety", `session-${1000 + i}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "ledger.json"), "{}");
+      old(join(dir, "ledger.json"), age);
+      old(dir, age);
+    }
+    const log = join(data, "conversations", "c1.jsonl");
+    writeFileSync(log, '{"seq":1}\n');
+    const staleSave = join(data, "turns.json.53377-be1791c9.tmp");
+    writeFileSync(staleSave, "{}");
+    old(staleSave, 2 * DAY);
+    const staleMeta = join(data, "conversations", "c1.json.53394-c0394d23.tmp");
+    writeFileSync(staleMeta, "{}");
+    old(staleMeta, 2 * DAY);
+    const liveSave = join(data, "turns.json.777-abcdef01.tmp");
+    writeFileSync(liveSave, "{}");
+
+    const base = { customTmpDirs: [join(home, "no-tmp")], customDataDir: data, customRootDir: join(home, "no-root"), buildActive: false, turnActive: false, nowMs: now };
+    assert.deepEqual(findCleanableTargets(base), [], "nothing in app data is cleaned unless asked for");
+
+    const names = findCleanableTargets({ ...base, data: true }).map((t) => t.path.slice(data.length + 1).replace(/\\/g, "/")).sort();
+    assert.deepEqual(names, [
+      "conversations/c1.json.53394-c0394d23.tmp",
+      "safety/session-1000",
+      "safety/session-1001",
+      "safety/session-1002",
+      "turns.json.53377-be1791c9.tmp",
+    ]);
+    assert.ok(existsSync(log));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the health report names what slows a long-running council down", () => {
+  const f = fixture();
+  try {
+    const data = join(f.home, "data");
+    mkdirSync(join(data, "conversations"), { recursive: true });
+    const line = `${JSON.stringify({ seq: 1, text: "x".repeat(1000) })}\n`;
+    writeFileSync(join(data, "conversations", "long.jsonl"), line.repeat(6000));
+    writeFileSync(join(data, "conversations", "short.jsonl"), line);
+    for (let i = 0; i < 10; i++) f.worktree(`done-${i}`);
+
+    const opts = { customRootDir: f.repo, customDataDir: data, nowMs: Date.now() + 2 * DAY };
+    const low = healthReport({ ...opts, statfs: () => ({ bavail: 1_000_000, blocks: 30_000_000, bsize: 4096 }) });
+    assert.ok(low.lines.some((l) => /^Disk: /.test(l)));
+    assert.ok(low.lines.some((l) => /^Conversations: 2,/.test(l)));
+    assert.ok(low.lines.some((l) => /^Worktrees: 10 \(10 finished and removable/.test(l)), low.lines.join("\n"));
+    assert.ok(low.warnings.some((w) => /disk space is free/.test(w)));
+    assert.ok(low.warnings.some((w) => /Conversation long is .* \(6000 entries\)/.test(w)), low.warnings.join("\n"));
+    assert.ok(low.warnings.some((w) => /10 finished worktrees/.test(w)));
+    assert.ok(!low.warnings.some((w) => /Conversation short/.test(w)));
+
+    const roomy = healthReport({ ...opts, customDataDir: join(f.home, "empty"), customWorktrees: [], statfs: () => ({ bavail: 30_000_000, blocks: 60_000_000, bsize: 4096 }) });
+    assert.deepEqual(roomy.warnings, []);
+  } finally {
+    f.done();
+  }
+});
