@@ -803,7 +803,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: on Windows, application updates now replace the Signal watchdog with the worker from the installed build, verify that the new worker is ready, roll back safely if it is not, and prune superseded worker copies. Also: Antigravity retries one empty successful turn and records a useful terminal note instead of silently ending the council.";
+const WHATS_NEW: &str = "What's new: a conversation that has run for days no longer freezes the window. The chat draws its newest part (about 120 entries) and shows the rest with Show earlier messages; nothing is deleted and the AIs still see the whole conversation. Sending in a long conversation is faster too. From a source checkout, npm run health reports what has built up, npm run clean:long-run removes finished worktrees (branches kept) and idle build caches, and npm run clean:schedule runs that every two days and posts a summary in the chat.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs

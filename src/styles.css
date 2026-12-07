@@ -1208,6 +1208,17 @@ pre {
   letter-spacing: 0.5px;
 }
 
+/* Above the drawn part of a long conversation: the earlier messages are a click away. */
+.earlier-messages {
+  align-self: center;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  padding: 6px 0 2px;
+}
+
 .note {
   align-self: center;
   max-width: min(820px, 92%);

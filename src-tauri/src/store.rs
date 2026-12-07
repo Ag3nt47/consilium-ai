@@ -486,6 +486,15 @@ impl Store {
         Ok(read_events(&self.log_path(id)))
     }
 
+    /// The sequence number of the conversation's newest entry, or 0 when it has none. Read from
+    /// the end of the log, so asking costs the same however long the conversation is.
+    pub fn last_seq(&self, id: &str) -> u64 {
+        if Self::check(id).is_err() {
+            return 0;
+        }
+        last_seq(&self.log_path(id))
+    }
+
     pub fn token_usage_report(&self, id: &str, day_start: u64) -> Result<TokenUsageReport, String> {
         Self::check(id)?;
         let mut report = TokenUsageReport::default();
@@ -631,7 +640,7 @@ impl Store {
             .map_err(|e| e.to_string())?;
         // Another process may have appended since this one last looked, so the last sequence
         // number is read under the lock, from the file itself.
-        let last = read_events(&self.log_path(id)).last().map_or(0, |e| e.seq);
+        let last = last_seq(&self.log_path(id));
         let event = Event {
             id: uuid::Uuid::new_v4().to_string(),
             seq: last + 1,
@@ -699,9 +708,101 @@ fn read_events(path: &Path) -> Vec<Event> {
         .collect()
 }
 
+/// How much of the end of a log is read first to find its last entry. Entries are a few kilobytes
+/// at most in practice; a longer one is found by reading further back.
+const TAIL_WINDOW: u64 = 64 * 1024;
+
+/// The sequence number of the last complete entry in the log at `path`, or 0 for a log without one.
+///
+/// Every append needs this number. Reading the whole log for it made each message cost more as a
+/// conversation grew: after days of council work a 15 MB log was parsed in full, under the
+/// conversation's lock, for every message, read receipt and note. Only the end is read here.
+fn last_seq(path: &Path) -> u64 {
+    last_seq_within(path, TAIL_WINDOW)
+}
+
+fn last_seq_within(path: &Path, first_window: u64) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else { return 0 };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return 0 };
+    let mut window = first_window.max(1);
+    loop {
+        let start = len.saturating_sub(window);
+        let mut tail = Vec::new();
+        if file.seek(SeekFrom::Start(start)).is_err() || Read::by_ref(&mut file).take(len - start).read_to_end(&mut tail).is_err() {
+            return read_events(path).last().map_or(0, |e| e.seq);
+        }
+        // Only newline-terminated lines are complete; a trailing partial line is ignored.
+        let complete = match tail.iter().rposition(|&b| b == b'\n') {
+            Some(i) => &tail[..=i],
+            None => &tail[..0],
+        };
+        // Unless the window reaches the start of the file, its first line may be cut off.
+        let whole = if start == 0 {
+            complete
+        } else {
+            match complete.iter().position(|&b| b == b'\n') {
+                Some(i) => &complete[i + 1..],
+                None => &complete[..0],
+            }
+        };
+        // As in `read_events`, a line that is not an event is skipped.
+        let newest = whole
+            .split(|&b| b == b'\n')
+            .rev()
+            .filter(|line| !line.is_empty())
+            .find_map(|line| serde_json::from_slice::<Event>(line).ok());
+        if let Some(event) = newest {
+            return event.seq;
+        }
+        if start == 0 {
+            return 0;
+        }
+        window = window.saturating_mul(4);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_sequence_number_comes_from_the_end_of_the_log() {
+        let (store, dir) = temp_store();
+        let c = store.create("long").unwrap().id;
+        assert_eq!(store.last_seq(&c), 0, "an empty conversation");
+        let path = store.log_path(&c);
+        // Longer than the first window, so the end is read without the start.
+        let filler = "x".repeat(900);
+        for n in 1..=200u64 {
+            let event = store.append(&c, "human", "message", vec![], &format!("{n} {filler}")).unwrap();
+            assert_eq!(event.seq, n);
+        }
+        assert!(fs::metadata(&path).unwrap().len() > TAIL_WINDOW * 2);
+        assert_eq!(store.last_seq(&c), 200);
+        assert_eq!(store.load(&c).unwrap().last().unwrap().seq, 200);
+
+        // Every window size gives the whole-log answer, including ones smaller than an entry.
+        for window in [1, 7, 512, 1024, 4096, u64::MAX] {
+            assert_eq!(last_seq_within(&path, window), 200, "window {window}");
+        }
+
+        // An entry far longer than the window is still found.
+        let huge = "y".repeat((TAIL_WINDOW * 3) as usize);
+        assert_eq!(store.append(&c, "gpt", "message", vec![], &huge).unwrap().seq, 201);
+        assert_eq!(store.last_seq(&c), 201);
+
+        // A half-written last line and a line that is not an event are both skipped.
+        let mut log = OpenOptions::new().append(true).open(&path).unwrap();
+        log.write_all(b"not an event\n{\"id\":\"cut").unwrap();
+        drop(log);
+        assert_eq!(store.last_seq(&c), 201);
+        assert_eq!(last_seq_within(&path, 3), 201);
+        assert_eq!(store.load(&c).unwrap().last().unwrap().seq, 201);
+
+        assert_eq!(store.last_seq("../outside"), 0, "an id that could name a path");
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn replace_file_overwrites_and_removes_the_temporary_file() {

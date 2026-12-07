@@ -39,6 +39,30 @@ jobs:
       - run: node --test scripts/symbol-map.test.mjs scripts/local-preflight.test.mjs scripts/peer-sync-doctor.test.mjs scripts/usage-ready-effect.test.mjs tests/agent-progress-ui.test.mjs tests/voice-pick.test.mjs tests/voice-playback.test.mjs
       - run: npm audit --omit=dev --audit-level=high
 
+  long-run:
+    # The Node tests above run on Linux only. Cleanup removes worktrees and schedules itself
+    # through each system's own scheduler, so it is proved on all three.
+    name: Long-run cleanup (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - name: Cleanup, schedule and chat window tests
+        run: node --test tests/clean.test.mjs tests/clean-worktrees.test.mjs tests/schedule-clean.test.mjs tests/transcript-window.test.mjs
+      - name: Schedule the cleanup with this system's scheduler, start it once and remove it
+        run: node scripts/schedule-clean.mjs selftest
+      - name: Check the systemd units
+        if: runner.os == 'Linux'
+        run: |
+          node scripts/schedule-clean.mjs print --out "$RUNNER_TEMP/units"
+          systemd-analyze --user verify "$RUNNER_TEMP/units/consilium-long-run-clean.service" "$RUNNER_TEMP/units/consilium-long-run-clean.timer"
+
   core:
     name: Rust core (${{ matrix.os }})
     needs: frontend

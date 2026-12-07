@@ -3,6 +3,7 @@ import { TypedText, TYPED_THEMES } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
+import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement } from "./reset-forecast.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
@@ -1467,6 +1468,10 @@ export default function App() {
   const conversationReads = useRef({ issued: 0, applied: 0, list: [] as Conversation[] });
   const [current, setCurrent] = useState<string | null>(null);
   const [events, setEvents] = useState<ChatEvent[]>([]);
+  // The chat draws only the events from this index on (transcript-window.mjs). A council that ran
+  // for days has thousands of messages, and drawing them all made the window stop responding.
+  const [windowStart, setWindowStart] = useState(0);
+  const visibleEvents = useMemo(() => (windowStart > 0 ? events.slice(windowStart) : events), [events, windowStart]);
   const [turn, setTurn] = useState<TurnState | null>(null);
   const [activities, setActivities] = useState<Record<string, AgentActivity>>({});
   const draftBox = useRef<DraftHandle>(null);
@@ -2027,6 +2032,7 @@ export default function App() {
     api.load(current)
       .then((loaded) => {
         setEvents(loaded);
+        setWindowStart(initialStart(loaded.length));
         setRequestFloor(initializeRequestFloor(current, loaded));
       })
       .catch((e) => setError(String(e)));
@@ -2055,7 +2061,28 @@ export default function App() {
     } else if (shown > 0) {
       setUnseen((n) => n + shown);
     }
+    // While following the newest message, the oldest drawn ones are dropped so the chat stays the
+    // same size however long the council runs. A reader who scrolled up keeps what they see.
+    setWindowStart((start) => advanceStart(start, events.length, followRef.current));
   }, [events, prefs.effects]);
+
+  // "Show earlier messages" draws more above the view. The view keeps its distance from the end
+  // of the list, so the message being read stays where it was.
+  const earlierAnchorRef = useRef<number | null>(null);
+  function showEarlier() {
+    const el = messagesRef.current;
+    earlierAnchorRef.current = el ? el.scrollHeight - el.scrollTop : null;
+    followRef.current = false;
+    setWindowStart((start) => earlierStart(start));
+  }
+  useLayoutEffect(() => {
+    const el = messagesRef.current;
+    const fromEnd = earlierAnchorRef.current;
+    earlierAnchorRef.current = null;
+    if (!el || fromEnd === null) return;
+    el.scrollTop = el.scrollHeight - fromEnd;
+    lastScrollTopRef.current = el.scrollTop;
+  }, [windowStart]);
 
   // Shows the floating jump-to-latest button whenever the chat is scrolled off the bottom.
   const [awayFromLatest, setAwayFromLatest] = useState(false);
@@ -2854,6 +2881,14 @@ export default function App() {
     return at >= 0 ? at : Math.min(trayFocus.index, Math.max(pendingItems.length - 1, 0));
   })();
   const lastJumpRef = useRef<string | null>(null);
+  // A waiting item the human asked to see while it was outside the drawn part of the chat.
+  const undrawnJumpRef = useRef<PendingItem | null>(null);
+  useEffect(() => {
+    const item = undrawnJumpRef.current;
+    undrawnJumpRef.current = null;
+    if (item) showInChat(item);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [windowStart]);
 
   function focusTray(index: number) {
     const n = pendingItems.length;
@@ -2866,7 +2901,18 @@ export default function App() {
   // scrolls back down, so a new message doesn't yank them away.
   function showInChat(item: PendingItem) {
     const el = document.getElementById(item.kind === "request" ? requestElementId(item.key) : commandElementId(item.key));
-    if (!el) return;
+    if (!el) {
+      // The item is in the part of the conversation that isn't drawn: draw from there, then
+      // come back once it is on the page.
+      const at = events.findIndex((e) => e.id === item.event.id);
+      const start = startForIndex(windowStart, at);
+      if (start !== windowStart) {
+        followRef.current = false;
+        undrawnJumpRef.current = item;
+        setWindowStart(start);
+      }
+      return;
+    }
     followRef.current = false;
     lastJumpRef.current = item.key;
     el.scrollIntoView({ behavior: prefs.effects ? "smooth" : "auto", block: "center" });
@@ -3900,7 +3946,20 @@ export default function App() {
               )}
             </div>
           )}
-          {events.map((e) =>
+          {windowStart > 0 && (
+            <div className="earlier-messages">
+              <button
+                type="button"
+                className="btn small-btn"
+                onClick={showEarlier}
+                title="Long conversations open on their newest messages so the window stays fast. Nothing is deleted."
+              >
+                Show earlier messages
+              </button>
+              <span className="muted small">{num(windowStart)} earlier {windowStart === 1 ? "entry is" : "entries are"} not drawn</span>
+            </div>
+          )}
+          {visibleEvents.map((e) =>
             e.kind === "message" ? (
               <article key={e.id} className={`msg from-${e.sender}`}>
                 <div className="msg-head">

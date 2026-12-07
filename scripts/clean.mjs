@@ -7,14 +7,21 @@
 //   node scripts/clean.mjs --all      Deep clean: includes src-tauri/target build cache and cached repos
 //   node scripts/clean.mjs --target   Cleans src-tauri/target Rust build cache
 //   node scripts/clean.mjs --repos    Cleans cached GitHub repo shallow clones
+//   node scripts/clean.mjs --worktrees  Finished agent worktrees (branches kept) and idle worktree build caches
+//   node scripts/clean.mjs --data     App-data upkeep: old session-safety snapshots and stray temporary files
+//   node scripts/clean.mjs --long-run Everything a council needs to keep running for days: safe clean, --worktrees, --data
+//   node scripts/clean.mjs --report   Health report: free disk, long conversations, worktrees; deletes nothing
+//   node scripts/clean.mjs --if-due 2 Do nothing unless the last --if-due run was 2 days ago or the disk is nearly full (for the schedule)
+//   node scripts/clean.mjs --notify   After a run that mattered, post a summary in the newest conversation for every linked computer
 //   node scripts/clean.mjs --force    Ignore minimum age; live turns and builds remain protected
 //   node scripts/clean.mjs --dry-run  Lists files and bytes to clean without deleting
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
-import { homedir, platform, tmpdir } from "node:os";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { homedir, hostname, platform, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { WORKTREE_MIN_IDLE_MS, inspectWorktrees, pruneWorktrees, removeWorktree, runGit } from "./clean-worktrees.mjs";
 
 const ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
 const ID = "io.github.ag3nt47.consilium";
@@ -41,6 +48,85 @@ const TEMP_FILE_PATTERNS = [
 
 // A full hour avoids mistaking a slow AI turn or release link for abandoned work.
 const DEFAULT_MIN_AGE_MS = 60 * 60 * 1000;
+
+// Session-safety snapshots (copies of untracked files taken before Update Now) are kept for a
+// week, and the newest few are kept however old they are.
+const SAFETY_KEEP_NEWEST = 3;
+const SAFETY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+// An atomic save writes "<name>.<pid>-<random>.tmp" and renames it; a crash leaves the file behind.
+const ATOMIC_TMP = /\.\d+-[0-9a-f]+\.tmp$/;
+
+// Above this, a conversation is reported as long. The chat draws only its newest part, but every
+// AI turn still reads the log, so new work is cheaper in a new conversation.
+const LONG_CONVERSATION_BYTES = 5 * 1024 * 1024;
+const LOW_DISK_BYTES = 15 * 1024 * 1024 * 1024;
+
+// The schedule (scripts/schedule-clean.mjs) starts this script every day, and `--if-due N` lets it
+// through every N days. A daily check survives restarts and nights the computer was off, which a
+// plain "every N days" timer does not on any of the three systems.
+const DAY_MS = 24 * 60 * 60 * 1000;
+const LAST_RUN_FILE = "clean-last-run.txt";
+const LOG_FILE = "clean.log";
+const LOG_MAX_BYTES = 512 * 1024;
+
+// A nearly full disk is what bogs the computer down, so it brings a cleanup forward. If the
+// cleanup could not free enough, it is not repeated every hour.
+const LOW_DISK_RETRY_MS = 12 * 60 * 60 * 1000;
+// A summary goes to the chat only for a run that mattered, so the council is not told about
+// every emptied temp folder.
+const NOTIFY_MIN_BYTES = 100 * 1024 * 1024;
+
+/** Free bytes on the disk that holds `dir`, or null when the system will not say. */
+export function freeDiskBytes(dir, statfs = statfsSync) {
+  try {
+    const fs = statfs(existsSync(dir) ? dir : homedir());
+    return Number(fs.bavail) * Number(fs.bsize);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Why a scheduled cleanup should run now, or null when it should not: "first" (none ran yet),
+ * "interval" (the last one was `days` days ago) or "low-disk" (the disk is nearly full and the
+ * last one was not in the last half day).
+ */
+export function cleanupDue(dataDir, days, nowMs = Date.now(), freeBytes = null) {
+  let last = NaN;
+  try {
+    last = Number(readFileSync(join(dataDir, LAST_RUN_FILE), "utf8").trim());
+  } catch {}
+  // A time in the future is a changed clock, not a recent run.
+  if (!Number.isFinite(last) || last > nowMs) return "first";
+  // An hour of slack keeps a check made at the same time each day from slipping to the next day.
+  if (nowMs - last >= days * DAY_MS - 60 * 60 * 1000) return "interval";
+  if (freeBytes !== null && freeBytes < LOW_DISK_BYTES && nowMs - last >= LOW_DISK_RETRY_MS) return "low-disk";
+  return null;
+}
+
+/** Records that a scheduled cleanup ran now. */
+export function markCleaned(dataDir, nowMs = Date.now()) {
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, LAST_RUN_FILE), `${nowMs}\n`);
+}
+
+/** Copies everything this run prints to `<data>/clean.log`, which is started afresh once it is large. */
+function logTo(dataDir) {
+  const file = join(dataDir, LOG_FILE);
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    if (existsSync(file) && statSync(file).size > LOG_MAX_BYTES) rmSync(file, { force: true });
+  } catch {}
+  for (const method of ["log", "warn"]) {
+    const print = console[method].bind(console);
+    console[method] = (...parts) => {
+      print(...parts);
+      try {
+        appendFileSync(file, `${parts.join(" ")}\n`);
+      } catch {}
+    };
+  }
+}
 
 function processList() {
   try {
@@ -112,6 +198,9 @@ export function findCleanableTargets(opts = {}) {
     all = false,
     target = false,
     repos = false,
+    longRun = false,
+    worktrees = longRun,
+    data = longRun,
     force = false,
     minAgeMs = DEFAULT_MIN_AGE_MS,
     customTmpDirs = null,
@@ -127,12 +216,12 @@ export function findCleanableTargets(opts = {}) {
   const buildActive = opts.buildActive ?? detected.buildActive;
   const turnActive = opts.turnActive ?? detected.turnActive;
 
-  const add = (path, category, { aged = false, buildSensitive = false, turnSensitive = false } = {}) => {
-    const info = inspectPath(path);
-    if (aged && !force && minAgeMs > 0 && nowMs - info.newestMtimeMs < minAgeMs) return;
+  const add = (path, category, { aged = false, buildSensitive = false, turnSensitive = false, minAge = minAgeMs, extra = {} } = {}) => {
     if (buildSensitive && buildActive) return;
     if (turnSensitive && turnActive) return;
-    targets.push({ path, category, bytes: info.bytes });
+    const info = inspectPath(path);
+    if (aged && !force && minAge > 0 && nowMs - info.newestMtimeMs < minAge) return;
+    targets.push({ path, category, bytes: info.bytes, ...extra });
   };
 
   // 1. Temporary directories (system tmpdir and /tmp on Unix).
@@ -172,6 +261,32 @@ export function findCleanableTargets(opts = {}) {
     // Never clean agent-slots here. Their numeric names are capacity slot IDs,
     // not PIDs, and the engine already recovers abandoned file locks safely.
 
+    if (data) {
+      // Session-safety snapshots: the newest few always stay, older ones go after a week.
+      const safetyDir = join(dataDir, "safety");
+      if (existsSync(safetyDir)) {
+        try {
+          const sessions = readdirSync(safetyDir)
+            .map((name) => ({ name, at: Number(/^session-(\d+)$/.exec(name)?.[1] ?? NaN) }))
+            .filter((s) => Number.isFinite(s.at))
+            .sort((a, b) => b.at - a.at);
+          for (const session of sessions.slice(SAFETY_KEEP_NEWEST)) {
+            add(join(safetyDir, session.name), "old session-safety snapshot", { aged: true, minAge: SAFETY_MAX_AGE_MS });
+          }
+        } catch {}
+      }
+
+      // Files left by a save that was interrupted. Conversations, task boards and receipts are never touched.
+      for (const dir of [dataDir, join(dataDir, "conversations")]) {
+        if (!existsSync(dir)) continue;
+        try {
+          for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            if (entry.isFile() && ATOMIC_TMP.test(entry.name)) add(join(dir, entry.name), "interrupted save", { aged: true });
+          }
+        } catch {}
+      }
+    }
+
     // Cached ingested repositories (cleaned when --all or --repos is requested)
     if (all || repos) {
       const reposDir = join(dataDir, "repos");
@@ -205,7 +320,155 @@ export function findCleanableTargets(opts = {}) {
     }
   }
 
+  // 4. Agent worktrees whose work is on the default branch, and build caches in idle worktrees.
+  if (worktrees) {
+    const inspected = opts.customWorktrees ?? inspectWorktrees(rootDir, { git: opts.git, nowMs, force, base: opts.base });
+    for (const wt of inspected) {
+      if (wt.removable) {
+        const kept = wt.branch ? `branch ${wt.branch} kept` : "no branch: it was on a detached commit";
+        add(wt.path, `finished worktree (${wt.reason}; ${kept})`, { extra: { worktreeOf: rootDir } });
+        continue;
+      }
+      if (wt.state === "main" || wt.state === "missing") continue;
+      // A worktree that stays keeps its source, but a day-old Rust build cache is only disk space.
+      const cache = join(wt.path, "src-tauri", "target");
+      if (existsSync(cache)) add(cache, "idle worktree build cache", { aged: true, minAge: WORKTREE_MIN_IDLE_MS, buildSensitive: true });
+    }
+  }
+
   return targets;
+}
+
+function conversationLines(file) {
+  // Counts newlines without loading the log: a long one is tens of megabytes.
+  let lines = 0;
+  const fd = openSync(file, "r");
+  try {
+    const chunk = Buffer.allocUnsafe(1 << 16);
+    for (let read = readSync(fd, chunk, 0, chunk.length, null); read > 0; read = readSync(fd, chunk, 0, chunk.length, null)) {
+      for (let i = 0; i < read; i++) if (chunk[i] === 10) lines++;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return lines;
+}
+
+/** What a long-running council has built up, without deleting anything. Returns the report's lines. */
+export function healthReport(opts = {}) {
+  const rootDir = opts.customRootDir || ROOT;
+  const dataDir = opts.customDataDir || DATA;
+  const lines = [];
+  const warnings = [];
+
+  try {
+    const fs = (opts.statfs || statfsSync)(existsSync(dataDir) ? dataDir : homedir());
+    const free = Number(fs.bavail) * Number(fs.bsize);
+    const total = Number(fs.blocks) * Number(fs.bsize);
+    lines.push(`Disk: ${formatBytes(free)} free of ${formatBytes(total)}`);
+    if (free < LOW_DISK_BYTES) warnings.push(`Only ${formatBytes(free)} of disk space is free. Below ${formatBytes(LOW_DISK_BYTES)} the whole computer slows down; run \`npm run clean:long-run\`.`);
+  } catch {}
+
+  const conversations = join(dataDir, "conversations");
+  if (existsSync(conversations)) {
+    const logs = [];
+    try {
+      for (const name of readdirSync(conversations)) {
+        if (!name.endsWith(".jsonl")) continue;
+        const file = join(conversations, name);
+        logs.push({ id: name.slice(0, -".jsonl".length), file, bytes: statSync(file).size });
+      }
+    } catch {}
+    logs.sort((a, b) => b.bytes - a.bytes);
+    lines.push(`Conversations: ${logs.length}, ${formatBytes(logs.reduce((sum, log) => sum + log.bytes, 0))} of logs`);
+    for (const log of logs.filter((l) => l.bytes >= LONG_CONVERSATION_BYTES)) {
+      let entries = 0;
+      try {
+        entries = conversationLines(log.file);
+      } catch {}
+      warnings.push(`Conversation ${log.id} is ${formatBytes(log.bytes)} (${entries} entries). It still works, but every AI turn reads it: start a new conversation for new work.`);
+    }
+  }
+
+  let inspected = [];
+  try {
+    inspected = opts.customWorktrees ?? inspectWorktrees(rootDir, { git: opts.git, nowMs: opts.nowMs, base: opts.base });
+  } catch {}
+  const others = inspected.filter((wt) => wt.state !== "main");
+  if (others.length) {
+    const count = (state) => others.filter((wt) => wt.state === state).length;
+    const removable = others.filter((wt) => wt.removable).length;
+    lines.push(`Worktrees: ${others.length} (${removable} finished and removable, ${count("dirty")} with uncommitted files, ${count("unmerged")} with commits not on ${others[0].base ?? "the default branch"})`);
+    if (removable >= 10) warnings.push(`${removable} finished worktrees can be removed with \`npm run clean:long-run\` (their branches are kept).`);
+    let cacheBytes = 0;
+    for (const wt of others) {
+      const cache = join(wt.path, "src-tauri", "target");
+      if (existsSync(cache)) cacheBytes += inspectPath(cache).bytes;
+    }
+    if (cacheBytes) lines.push(`Worktree build caches: ${formatBytes(cacheBytes)}`);
+  }
+
+  if (existsSync(dataDir)) lines.push(`App data: ${formatBytes(inspectPath(dataDir).bytes)} in ${dataDir}`);
+  return { lines, warnings };
+}
+
+/** The conversation that was used last, where a notice reaches the council: its id, or null. */
+export function newestConversation(dataDir) {
+  let newest = null;
+  try {
+    const dir = join(dataDir, "conversations");
+    for (const name of readdirSync(dir)) {
+      if (!/^[0-9a-f-]{36}\.json$/.test(name)) continue;
+      try {
+        const meta = JSON.parse(readFileSync(join(dir, name), "utf8"));
+        const updated = Number(meta.updated) || 0;
+        if (typeof meta.id === "string" && (!newest || updated > newest.updated)) newest = { id: meta.id, updated };
+      } catch {}
+    }
+  } catch {}
+  return newest?.id ?? null;
+}
+
+/**
+ * The chat notice for one cleanup, or null when the run is not worth telling the council about.
+ * One paragraph of plain text: no command boxes, TASK or REQUEST lines, so nothing in it runs
+ * or changes the task board.
+ */
+export function cleanupNote({ reason, computer, result, freeBefore, freeAfter, warnings = [] }) {
+  const worktrees = result.removed.filter((item) => item.worktreeOf).length;
+  const caches = result.removed.filter((item) => /build cache/.test(item.category)).length;
+  if (reason !== "low-disk" && worktrees === 0 && result.totalBytes < NOTIFY_MIN_BYTES) return null;
+  const why = reason === "low-disk" && freeBefore !== null
+    ? `free disk space was down to ${formatBytes(freeBefore)}`
+    : "the scheduled upkeep was due";
+  const parts = [];
+  if (worktrees) parts.push(`${worktrees} finished worktree(s), branches kept`);
+  if (caches) parts.push(`${caches} idle build cache(s)`);
+  const other = result.count - worktrees - caches;
+  if (other > 0) parts.push(`${other} old snapshot(s) and temporary item(s)`);
+  const did = result.count
+    ? `Removed ${parts.join(", ")} and freed ${formatBytes(result.totalBytes)}.`
+    : "Nothing could be removed safely.";
+  const now = freeAfter !== null ? ` ${formatBytes(freeAfter)} is free now.` : "";
+  const still = warnings.length ? ` Still needs attention: ${warnings.map((w) => w.replace(/`/g, "'")).join(" ")}` : "";
+  return `[Consilium cleanup on ${computer} | automatic] Ran because ${why}. ${did}${now} Conversations and task boards were not touched; worktrees with uncommitted files or unmerged commits were left alone.${still}`;
+}
+
+/** Posts `text` in the conversation with the `consilium` command, which also sends it to linked computers. */
+export function postNote(dataDir, text, opts = {}) {
+  const conversation = opts.conversation ?? newestConversation(dataDir);
+  if (!conversation) return "there is no conversation to post in";
+  const commands = opts.commands ?? ["consilium", ...(OS === "darwin" ? ["/Applications/Consilium.app/Contents/MacOS/consilium"] : [])];
+  let failure = "the consilium command was not found";
+  for (const command of commands) {
+    try {
+      (opts.exec || execFileSync)(command, ["say", "-c", conversation, text], { stdio: ["ignore", "pipe", "pipe"], timeout: 60_000, windowsHide: true });
+      return null;
+    } catch (err) {
+      if (err.code !== "ENOENT") failure = String(err.stderr || err.message || err).trim().split("\n")[0];
+    }
+  }
+  return failure;
 }
 
 export function runClean(opts = {}) {
@@ -214,16 +477,25 @@ export function runClean(opts = {}) {
   const cleanableBytes = targets.reduce((sum, item) => sum + item.bytes, 0);
   let reclaimedBytes = 0;
   let cleanedCount = 0;
+  let prune = null;
+  const removed = [];
 
   for (const item of targets) {
     if (dryRun) {
       console.log(`[dry-run] Would remove: ${item.path} (${item.category}, ${formatBytes(item.bytes)})`);
     } else {
       try {
-        (opts.remove || rmSync)(item.path, { recursive: true, force: true });
+        if (item.worktreeOf) {
+          // Through git, never by deleting the folder: git refuses when a file would be lost.
+          (opts.removeWorktree || removeWorktree)(item.worktreeOf, item.path, opts.git || runGit);
+          prune = item.worktreeOf;
+        } else {
+          (opts.remove || rmSync)(item.path, { recursive: true, force: true });
+        }
         if (existsSync(item.path)) throw new Error("path still exists after removal");
         cleanedCount++;
         reclaimedBytes += item.bytes;
+        removed.push(item);
         console.log(`Removed: ${item.path} (${item.category}, ${formatBytes(item.bytes)})`);
       } catch (err) {
         console.warn(`Could not remove ${item.path}: ${err.message}`);
@@ -233,15 +505,17 @@ export function runClean(opts = {}) {
 
   if (dryRun) {
     console.log(`[dry-run] Total cleanable: ${targets.length} items, ${formatBytes(cleanableBytes)}.`);
-    return { count: targets.length, totalBytes: cleanableBytes, targets };
+    return { count: targets.length, totalBytes: cleanableBytes, targets, removed };
   }
+  if (prune) pruneWorktrees(prune, opts.git || runGit);
   console.log(`Clean complete: ${cleanedCount} items, reclaimed ${formatBytes(reclaimedBytes)}.`);
-  return { count: cleanedCount, totalBytes: reclaimedBytes, targets };
+  return { count: cleanedCount, totalBytes: reclaimedBytes, targets, removed };
 }
 
 // Direct CLI invocation
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
-  const args = new Set(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const args = new Set(argv);
   if (args.has("--help") || args.has("-h")) {
     console.log(`Usage: node scripts/clean.mjs [options]
 
@@ -250,11 +524,24 @@ Options:
   --all       Deep clean: temp artifacts, dist/, cached repos, and src-tauri/target
   --target    Clean src-tauri/target Rust build directory
   --repos     Clean cached shallow repo clones in Consilium data folder
-  --force     Ignore the one-hour age check (active work is still preserved)
+  --worktrees Remove finished agent worktrees and idle worktree build caches
+  --data      App-data upkeep: old session-safety snapshots, interrupted saves
+  --long-run  Safe clean plus --worktrees and --data, for councils that run for days
+  --report    Health report (disk, long conversations, worktrees); deletes nothing
+  --if-due N  Run only when the last --if-due run was N or more days ago, or sooner when
+              the disk is nearly full, and log to clean.log in the Consilium data folder
+              (used by npm run clean:schedule)
+  --notify    After a run that removed worktrees, freed real space or was caused by a
+              full disk, post a summary in the newest conversation; linked computers get it too
+  --force     Ignore the age checks (active work is still preserved)
   -h, --help  Show this help message
 
 Active AI turns, builds, staged updates, and agent capacity locks are always
 preserved. If the process table cannot be read, cleanup fails safe.
+
+A worktree is removed only when it has no uncommitted or untracked files, all
+of its commits are on the default branch, and it was not used for a day. Its
+branch is kept. Conversations and task boards are never touched.
 `);
     process.exit(0);
   }
@@ -264,6 +551,45 @@ preserved. If the process table cannot be read, cleanup fails safe.
   const target = args.has("--target");
   const repos = args.has("--repos");
   const force = args.has("--force");
+  const longRun = args.has("--long-run");
+  const worktrees = longRun || args.has("--worktrees");
+  const data = longRun || args.has("--data");
 
-  runClean({ dryRun, all, target, repos, force });
+  if (args.has("--report")) {
+    const { lines, warnings } = healthReport();
+    for (const line of lines) console.log(line);
+    for (const warning of warnings) console.log(`! ${warning}`);
+    if (!warnings.length) console.log("Nothing needs attention.");
+    process.exit(0);
+  }
+
+  const dueAt = argv.indexOf("--if-due");
+  const freeBefore = freeDiskBytes(DATA);
+  let reason = "requested";
+  if (dueAt >= 0) {
+    const days = Number(argv[dueAt + 1]);
+    if (!Number.isInteger(days) || days < 1 || days > 30) {
+      console.error("--if-due takes a whole number of days from 1 to 30");
+      process.exit(2);
+    }
+    reason = cleanupDue(DATA, days, Date.now(), freeBefore);
+    if (!reason) {
+      console.log(`The last scheduled cleanup was less than ${days} day(s) ago and the disk has room; nothing to do.`);
+      process.exit(0);
+    }
+    logTo(DATA);
+    console.log(`Consilium scheduled cleanup, ${new Date().toISOString()} (${reason})`);
+  }
+
+  const result = runClean({ dryRun, all, target, repos, worktrees, data, force });
+  if (dueAt >= 0 && !dryRun) markCleaned(DATA);
+  if (args.has("--notify") && !dryRun) {
+    const note = { reason, computer: hostname().replace(/\.local$/, ""), result, freeBefore, freeAfter: freeDiskBytes(DATA) };
+    // The health report walks every worktree again, so it is made only for a run worth reporting.
+    const text = cleanupNote(note) && cleanupNote({ ...note, warnings: healthReport().warnings });
+    if (text) {
+      const failure = postNote(DATA, text);
+      console.log(failure ? `Could not post the summary in the chat: ${failure}` : "Posted a summary in the newest conversation.");
+    }
+  }
 }
