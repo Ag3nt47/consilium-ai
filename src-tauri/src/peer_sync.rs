@@ -109,6 +109,15 @@ struct Mirrors {
     /// Mirror messages whose durable transport admission failed; retried on the next inventory.
     #[serde(default)]
     chat_unsent: HashMap<String, HashSet<String>>,
+    /// Locally authored mirror events remain pending until their original identity is seen on
+    /// the owner; unlike the live echo hint, these receipts survive app restart.
+    #[serde(default)]
+    chat_pending: HashMap<String, HashSet<String>>,
+    #[serde(default)]
+    chat_confirmed: HashSet<String>,
+    /// One-to-one migration receipts for imports predating source event identities.
+    #[serde(default)]
+    chat_legacy_matches: HashMap<String, String>,
 }
 
 /// The text of a "tasks" packet: the owner's board for the conversation.
@@ -240,8 +249,8 @@ struct PreparedAttachment {
 }
 
 /// Records a message typed in a mirror in the owner's conversation and runs its turn:
-/// (conversation, text, targets, sending computer's name).
-type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str) -> Result<Event, String> + Send + std::marker::Sync>;
+/// (conversation, text, targets, sending computer's name, stable source event identity).
+type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str, &str) -> Result<Event, String> + Send + std::marker::Sync>;
 
 /// Lets this computer's AIs answer a message filed from a linked computer:
 /// (conversation, the event, whether they may start a turn of their own). See `Engine::from_linked`.
@@ -386,6 +395,30 @@ impl Sync {
         let _ = self.save(&mirrors);
     }
 
+    fn track_pending_chat(&self, event: &Event) -> Result<(), String> {
+        let source = format!("ev:{}/{}", self.me.lock().unwrap(), event.id);
+        let mut mirrors = self.mirrors.lock().unwrap();
+        if mirrors.chat_confirmed.contains(&event.id) || mirrors.filed.contains(&source) { return Ok(()); }
+        mirrors.chat_pending.entry(event.conversation.clone()).or_default().insert(event.id.clone());
+        self.save(&mirrors)
+    }
+
+    /// Settle only the local event named by the owner's canonical source identity. Text is an
+    /// old live-UI echo hint, never the identity used for durable synchronization receipts.
+    fn settle_pending_chat(&self, mirrors: &mut Mirrors, local: &str, source: &str, text: &str) -> bool {
+        let prefix = format!("ev:{}/", self.me.lock().unwrap());
+        let Some(id) = source.strip_prefix(&prefix) else { return false };
+        let pending = mirrors.chat_pending.get_mut(local).is_some_and(|events| events.remove(id));
+        if !pending { return false; }
+        mirrors.chat_confirmed.insert(id.to_string());
+        if let Some(events) = mirrors.chat_unsent.get_mut(local) { events.remove(id); }
+        let mut sent = self.sent.lock().unwrap();
+        if let Some(index) = sent.iter().position(|(conversation, body)| conversation == local && body == text.trim()) {
+            sent.remove(index);
+        }
+        true
+    }
+
     /// A live task uses the same canonical identity as shared chat messages: the owning node
     /// and its conversation id. Local mirror UUIDs are never meaningful on another computer.
     fn progress_origin(&self, conversation: &str) -> Option<(String, String)> {
@@ -423,6 +456,7 @@ impl Sync {
     fn reply(&self, mirror: &str, text: &str, targets: &[String]) -> Result<(Event, Value), String> {
         let (owner, conversation) = self.origin(mirror).ok_or("this isn't another computer's conversation")?;
         let event = self.store.append_imported(mirror, "human", "message", targets.to_vec(), text, None, None)?;
+        self.track_pending_chat(&event)?;
         self.reconciliation.changed(mirror);
         self.sent.lock().unwrap().push((mirror.to_string(), text.to_string()));
         // Sent here, so `outgoing` doesn't send it a second time when the window shows it.
@@ -496,14 +530,14 @@ impl Sync {
             && shared.text.chars().count() <= MAX_TEXT;
         // Recorded before acting, so a crash can't make the same answer count twice.
         m.filed.insert(packet.id.clone());
-        m.filed.insert(source);
+        m.filed.insert(source.clone());
         self.save(&m)?;
         drop(m);
         if !valid || self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept {
             return Ok(None);
         }
         match self.relay.get() {
-            Some(relay) => relay(&shared.conversation, shared.text.trim(), shared.to, computer).map(Some),
+            Some(relay) => relay(&shared.conversation, shared.text.trim(), shared.to, computer, &source).map(Some),
             None => Ok(None),
         }
     }
@@ -1195,6 +1229,12 @@ impl Sync {
             return None;
         }
         if let Some((owner, conversation)) = origin {
+            let source = format!("ev:{}/{}", self.me.lock().unwrap(), e.id);
+            {
+                let mirrors = self.mirrors.lock().unwrap();
+                if mirrors.chat_confirmed.contains(&e.id) || mirrors.filed.contains(&source) { return None; }
+            }
+            if self.track_pending_chat(e).is_err() { return None; }
             if e.sender == "human" {
                 // Its copy coming back from the owner is already shown here.
                 self.sent.lock().unwrap().push((e.conversation.clone(), e.text.trim().to_string()));
@@ -1217,7 +1257,7 @@ impl Sync {
             .ok();
         }
         let title = self.store.meta(&e.conversation).map(|m| m.title).unwrap_or_default();
-        serde_json::to_value(Shared {
+        let mut payload = serde_json::to_value(Shared {
             conversation: e.conversation.clone(),
             title,
             id: e.id.clone(),
@@ -1232,7 +1272,12 @@ impl Sync {
             attachments_omitted,
             attachment_chunk: None,
         })
-        .ok()
+        .ok()?;
+        let node = self.me.lock().unwrap().clone();
+        if let Some(source) = e.source_event.clone().or_else(|| (!node.is_empty()).then(|| format!("ev:{node}/{}", e.id))) {
+            payload["source_event"] = Value::String(source);
+        }
+        Some(payload)
     }
 
     #[cfg(test)]
@@ -1403,6 +1448,7 @@ impl Sync {
             });
             // Inventories resume on the next poll. A route drop between validation and response
             // must not pin an old control frame at the head of durable inbox replay.
+            if let Err(error) = &result { eprintln!("peer chat reconciliation: {error}"); }
             return if transport_failed { Ok(None) } else { result };
         }
         let shared: Shared = serde_json::from_value(packet.payload.clone()).map_err(|e| e.to_string())?;
@@ -1463,8 +1509,16 @@ impl Sync {
         if !matches!(shared.kind.as_str(), "message" | "history") || !crate::store::valid_id(&shared.conversation) || !known_sender(&shared.sender) {
             return Ok(None);
         }
+        let canonical_source = packet.payload.get("source_event").and_then(Value::as_str)
+            .filter(|source| source.starts_with("ev:") && source.len() <= 300).map(str::to_string);
         let mut m = self.mirrors.lock().unwrap();
         if m.filed.contains(&packet.id) {
+            if let Some(source) = &canonical_source {
+                let key = format!("{}/{}", packet.node_id, shared.conversation);
+                if let Some(local) = m.map.get(&key).cloned() {
+                    if self.settle_pending_chat(&mut m, &local, source, &shared.text) { self.save(&m)?; }
+                }
+            }
             return Ok(None);
         }
         let flooding = self.admit(&packet.node_id, packet.timestamp_ms);
@@ -1509,13 +1563,16 @@ impl Sync {
             return self.file_history(&packet.node_id, &local, shared.history, computer);
         }
         let seen = format!("ev:{}/{}", packet.node_id, shared.id);
-        if m.filed.contains(&seen) {
+        let settled = canonical_source.as_ref().is_some_and(|source| self.settle_pending_chat(&mut m, &local, source, &shared.text));
+        if settled || m.filed.contains(&seen) || canonical_source.as_ref().is_some_and(|source| m.filed.contains(source)) {
             m.filed.insert(packet.id.clone());
+            m.filed.insert(seen);
+            if let Some(source) = canonical_source { m.filed.insert(source); }
             self.save(&m)?;
             return Ok(None);
         }
         // The human's own reply typed here, coming back from the owner: already shown.
-        if shared.sender == "human" {
+        if shared.sender == "human" && canonical_source.is_none() {
             let mut sent = self.sent.lock().unwrap();
             if let Some(i) = sent.iter().position(|(c, t)| *c == local && *t == shared.text.trim()) {
                 sent.remove(i);
@@ -1534,10 +1591,12 @@ impl Sync {
             ));
         }
         let text = capped(text);
+        let stored_source = canonical_source.unwrap_or_else(|| seen.clone());
         // Pending while it's written and filed after: a crash in between is retried without a copy.
         let pending = format!("{PENDING}{}", packet.id);
-        if self.already_written(&m, &packet.id, &local, &seen, &shared.sender, &text)? {
+        if self.already_written(&m, &packet.id, &local, &stored_source, &shared.sender, &text)? {
             self.discard_attachments(&packet.node_id, &shared.attachments);
+            m.filed.insert(stored_source);
             self.settle(&mut m, &packet.id, Some(seen))?;
             return Ok(None);
         }
@@ -1553,8 +1612,9 @@ impl Sync {
             &text,
             attachments,
             via,
-            Some(seen.clone()),
+            Some(stored_source.clone()),
         )?;
+        m.filed.insert(stored_source);
         self.settle(&mut m, &packet.id, Some(seen))?;
         drop(m);
         self.reconciliation.changed(&local);
@@ -1753,8 +1813,8 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
         crate::prompt::set_here(&link.status().name);
     }
     let relaying = engine.clone();
-    let _ = s.relay.set(Box::new(move |conversation: &str, text: &str, targets: Vec<String>, computer: &str| {
-        relaying.send_via(conversation, text, vec![], targets, 1, Some(computer))
+    let _ = s.relay.set(Box::new(move |conversation: &str, text: &str, targets: Vec<String>, computer: &str, source: &str| {
+        relaying.send_via_source(conversation, text, vec![], targets, 1, Some(computer), Some(source))
     }));
     let waking = engine.clone();
     let _ = s.wake.set(Box::new(move |conversation: &str, e: &Event, may_start: &dyn Fn() -> bool| {
@@ -2499,8 +2559,8 @@ mod tests {
         *a.me.lock().unwrap() = "node-a".into();
         *b.me.lock().unwrap() = "node-b".into();
         let store = a.store.clone();
-        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str| {
-            store.append_with_attachments_via(c, to, t, vec![], Some(pc))
+        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str| {
+            store.append_with_attachments_via_source(c, to, t, vec![], Some(pc), Some(source))
         }));
 
         let conv = a.store.create("Plans").unwrap();
@@ -2519,6 +2579,7 @@ mod tests {
 
         let taken = a.file(&theirs, "PC").unwrap().expect("the owner records it");
         assert_eq!((taken.conversation.as_str(), taken.via.as_deref()), (conv.id.as_str(), Some("PC")));
+        assert_eq!(taken.source_event.as_deref(), Some(format!("ev:node-b/{}", shown.id).as_str()));
         assert!(a.file(&theirs, "PC").unwrap().is_none(), "an answer counts once");
 
         let back = b.file(&packet("node-a", "p2", a.outgoing(&taken).unwrap()), "MacBook").unwrap();
@@ -3024,9 +3085,9 @@ mod tests {
         let relayed = Arc::new(Mutex::new(Vec::new()));
         let r = relayed.clone();
         let store = a.store.clone();
-        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str| {
+        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str| {
             r.lock().unwrap().push(t.to_string());
-            store.append_with_attachments_via(c, to, t, vec![], Some(pc))
+            store.append_with_attachments_via_source(c, to, t, vec![], Some(pc), Some(source))
         }));
         let conv = a.store.create("Plans").unwrap();
         let ask = a.store.append(&conv.id, "human", "message", vec![], "hello").unwrap();

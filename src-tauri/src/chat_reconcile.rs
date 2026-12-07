@@ -98,12 +98,14 @@ pub fn conversation_sync_status() -> HashMap<String, ConversationSyncStatus> {
     }
     let receipts = sync.reconciliation.progress.lock().unwrap().clone();
     let unsent = sync.mirrors.lock().unwrap().chat_unsent.clone();
+    let pending_events = sync.mirrors.lock().unwrap().chat_pending.clone();
     let pending_replies = sync.sent.lock().unwrap().clone();
     shared.into_iter().map(|(local, nodes)| {
         let connected = status.enabled && !nodes.is_empty()
             && nodes.iter().all(|node| peers.get(node).is_some_and(|peer| peer.connected));
         let meta = sync.store.meta(&local).ok();
         let synced = connected && unsent.get(&local).is_none_or(HashSet::is_empty)
+            && pending_events.get(&local).is_none_or(HashSet::is_empty)
             && !pending_replies.iter().any(|(conversation, _)| conversation == &local)
             && nodes.iter().all(|node| {
             let Some(receipt) = receipts.get(&(local.clone(), node.clone())) else { return false };
@@ -127,6 +129,9 @@ struct Item {
     text: String,
     #[serde(default)]
     via: Option<String>,
+    /// Immutable original node/event identity, preserved through owner relays.
+    #[serde(default)]
+    source_event: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -267,8 +272,9 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<Frame, String> {
         let Ok(event) = serde_json::from_str::<Event>(&line) else { position += read as u64; continue };
         if event.seq > target { break; }
         if event.kind != "message" || event.seq <= request.after { position += read as u64; continue; }
+        let source = event.source_event.clone().unwrap_or_else(|| format!("ev:{}/{}", sync.me.lock().unwrap(), event.id));
         let item = Item { seq: event.seq, id: event.id, sender: event.sender, to: event.to,
-            text: capped(event.text), via: event.via };
+            text: event.text, via: event.via, source_event: Some(source) };
         let item_bytes = serde_json::to_vec(&item).map_err(|error| error.to_string())?.len();
         if !page.events.is_empty() && (page.events.len() >= PAGE_EVENTS || bytes + item_bytes > PAGE_BYTES) {
             page.complete = false;
@@ -306,6 +312,11 @@ fn local_mirror(sync: &Sync, node: &str, frame: &Frame) -> Result<Option<String>
     }
     sync.remember_mirror(node, &frame.conversation, &local);
     Ok(Some(local))
+}
+
+fn fingerprint(sender: &str, text: &str) -> String {
+    let text = crate::redact::scrub(text);
+    sha256_hex(&serde_json::to_vec(&(sender, text.trim())).unwrap_or_default())
 }
 
 /// New controls bypass the live-message flood quota, but have strict page/byte bounds and no AI wake.
@@ -376,6 +387,7 @@ pub(super) fn receive(
                     response.through = cursor.through;
                     response.complete = complete && !regressed
                         && prior.as_ref().is_some_and(|prior| prior.epoch == sync.reconciliation.epoch(&local))
+                        && sync.mirrors.lock().unwrap().chat_pending.get(&local).is_none_or(HashSet::is_empty)
                         && response.title == frame.title && response.title_version == frame.title_version;
                     drop(_receiving);
                     send(response.value()?)?;
@@ -385,24 +397,58 @@ pub(super) fn receive(
                     || frame.complete != (frame.through == frame.target)
                     || frame.events.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
                     || frame.events.iter().any(|item| item.seq <= frame.after || item.seq > frame.through
-                        || !known_sender(&item.sender) || item.id.len() > 128 || item.text.chars().count() > MAX_TEXT)
+                        || !known_sender(&item.sender) || item.id.len() > 128
+                        || item.source_event.as_ref().is_some_and(|source| !source.starts_with("ev:") || source.len() > 300))
                 { return Err("out-of-order chat reconciliation page".into()); }
-                // Read/parse the log outside the global mirrors lock, which UI status also needs.
-                let existing = sync.store.load(&local)?;
-                let mut sources: HashSet<_> = existing.iter().filter_map(|event| event.source_event.clone()).collect();
-                let legacy: HashSet<_> = existing.into_iter().filter(|event| event.source_event.is_none())
-                    .map(|event| (event.sender, event.text)).collect();
+                // Empty checkpoint pages are the steady state: no log scan is needed. Nonempty
+                // pages compare immutable identities, never raw local-message text equality.
+                let existing = if frame.events.is_empty() { vec![] } else { sync.store.load(&local)? };
+                let old_matches = sync.mirrors.lock().unwrap().chat_legacy_matches.clone();
+                let me = sync.me.lock().unwrap().clone();
+                let mut sources: HashMap<String, String> = HashMap::new();
+                let mut legacy: HashMap<(String, Option<String>), Vec<String>> = HashMap::new();
+                for event in existing {
+                    let digest = fingerprint(&event.sender, &event.text);
+                    if let Some(source) = event.source_event.or_else(|| old_matches.get(&event.id).cloned()) {
+                        sources.insert(source, digest);
+                    } else if event.via.is_some() {
+                        // Only a real imported legacy event may use fallback, once. Its persisted
+                        // match prevents later identical messages from consuming it again.
+                        legacy.entry((digest, event.via)).or_default().push(event.id);
+                    } else {
+                        sources.insert(format!("ev:{me}/{}", event.id), digest);
+                    }
+                }
+                let mut matches = Vec::new();
+                let mut seen_sources = Vec::new();
                 for item in &frame.events {
-                    let source = format!("ev:{node}/{}", item.id);
-                    if sources.contains(&source) || legacy.contains(&(item.sender.clone(), crate::redact::scrub(&item.text))) { continue; }
-                    last = Some(sync.store.append_imported(&local, &item.sender, "message", item.to.clone(), &item.text,
-                        shown_via(&item.sender, &item.via, computer), Some(source.clone()))?);
-                    sources.insert(source);
+                    let transport = format!("ev:{node}/{}", item.id);
+                    let source = item.source_event.clone().unwrap_or_else(|| transport.clone());
+                    let digest = fingerprint(&item.sender, &item.text);
+                    let previous = sources.get(&source).or_else(|| sources.get(&transport));
+                    if let Some(previous) = previous {
+                        if previous != &digest { return Err("chat source identity changed its message".into()); }
+                    } else {
+                        let via = shown_via(&item.sender, &item.via, computer);
+                        if let Some(id) = legacy.get_mut(&(digest.clone(), via.clone())).and_then(Vec::pop) {
+                            matches.push((id, source.clone()));
+                        } else {
+                            last = Some(sync.store.append_imported(&local, &item.sender, "message", item.to.clone(), &item.text,
+                                via, Some(source.clone()))?);
+                        }
+                    }
+                    sources.insert(source.clone(), digest);
+                    seen_sources.push(source);
                 }
                 cursor = Cursor { through: frame.through, local_seq: sync.store.last_seq(&local), high_water: high_water.max(frame.target) };
                 {
                     let mut mirrors = sync.mirrors.lock().unwrap();
                     mirrors.filed.extend(frame.events.iter().map(|item| format!("ev:{node}/{}", item.id)));
+                    mirrors.filed.extend(seen_sources.iter().cloned());
+                    mirrors.chat_legacy_matches.extend(matches);
+                    for (item, source) in frame.events.iter().zip(&seen_sources) {
+                        sync.settle_pending_chat(&mut mirrors, &local, source, &item.text);
+                    }
                     mirrors.chat_cursors.insert(key, cursor.clone());
                     sync.save(&mirrors)?;
                 }
@@ -413,8 +459,9 @@ pub(super) fn receive(
                 response.through = cursor.through;
                 response.complete = frame.complete;
                 let epoch = prior.map_or(0, |prior| prior.epoch);
+                let pending = sync.mirrors.lock().unwrap().chat_pending.get(&local).is_some_and(|events| !events.is_empty());
                 let verified = frame.complete && epoch == sync.reconciliation.epoch(&local)
-                    && !regressed && response.title == frame.title && response.title_version == frame.title_version;
+                    && !regressed && !pending && response.title == frame.title && response.title_version == frame.title_version;
                 if frame.complete { response.complete = verified; }
                 drop(_receiving);
                 send(response.value()?)?;
@@ -674,6 +721,173 @@ mod tests {
             .get(&(conversation, "mirror-node".into())).unwrap().verified);
         assert!(mirror.reconciliation.progress.lock().unwrap()
             .get(&(local, "owner-node".into())).unwrap().verified);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn identical_ai_text_from_distinct_sources_remains_two_messages_after_repair() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let local_answer = mirror.store.append(&local, "gpt", "message", vec![], "OK").unwrap();
+        let contribution = mirror.outgoing(&local_answer).unwrap();
+        let owner_answer = owner.store.append(&conversation, "gpt", "message", vec![], "OK").unwrap();
+        let contributed = owner.file(&packet("mirror-node", contribution), "PC").unwrap().unwrap();
+        let contribution_source = format!("ev:mirror-node/{}", local_answer.id);
+        assert_eq!(contributed.source_event.as_deref(), Some(contribution_source.as_str()));
+        assert_ne!(owner_answer.id, contributed.id);
+
+        repair(&owner, &mirror, &conversation);
+        let answers: Vec<_> = mirror.store.load(&local).unwrap().into_iter()
+            .filter(|event| event.sender == "gpt" && event.text == "OK").collect();
+        assert_eq!(answers.len(), 2, "equal text is not an event identity");
+        assert!(answers.iter().any(|event| event.id == local_answer.id), "retain the original local contribution");
+        let owner_source = format!("ev:owner-node/{}", owner_answer.id);
+        assert!(answers.iter().any(|event| event.source_event.as_deref() == Some(owner_source.as_str())),
+            "the independently authored owner answer must be imported as its own source");
+        assert!(mirror.mirrors.lock().unwrap().chat_pending.get(&local).is_none_or(HashSet::is_empty));
+        assert!(mirror.reconciliation.progress.lock().unwrap()
+            .get(&(local.clone(), "owner-node".into())).unwrap().verified);
+        repair(&owner, &mirror, &conversation);
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 3);
+        assert_eq!(owner.store.load(&conversation).unwrap().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_page_confirming_a_local_human_reply_settles_it_before_the_live_echo_arrives() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let (reply, _) = mirror.reply(&local, "Typed on the PC", &[]).unwrap();
+        assert!(mirror.mirrors.lock().unwrap().chat_pending.get(&local)
+            .is_some_and(|pending| pending.contains(&reply.id)));
+        assert_eq!(mirror.sent.lock().unwrap().iter().filter(|(id, _)| id == &local).count(), 1);
+        let accepted = owner.store.append_imported(&conversation, "human", "message", vec![], &reply.text,
+            Some("PC".into()), Some(format!("ev:mirror-node/{}", reply.id))).unwrap();
+        let echo = owner.outgoing(&accepted).unwrap();
+
+        // Reconciliation wins the race with the ordinary live-message path.
+        repair(&owner, &mirror, &conversation);
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 2);
+        assert!(mirror.mirrors.lock().unwrap().chat_pending.get(&local).is_none_or(HashSet::is_empty));
+        assert!(!mirror.sent.lock().unwrap().iter().any(|(id, _)| id == &local));
+        assert!(mirror.file(&packet("owner-node", echo.clone()), "Mac").unwrap().is_none());
+        assert!(mirror.file(&packet("owner-node", echo), "Mac").unwrap().is_none());
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 2, "a late/replayed echo cannot append another copy");
+        assert!(!mirror.sent.lock().unwrap().iter().any(|(id, _)| id == &local));
+
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        assert!(restarted.mirrors.lock().unwrap().chat_pending.get(&local).is_none_or(HashSet::is_empty));
+        repair(&owner, &restarted, &conversation);
+        assert!(restarted.reconciliation.progress.lock().unwrap()
+            .get(&(local.clone(), "owner-node".into())).unwrap().verified);
+        assert_eq!(restarted.store.load(&local).unwrap().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unconfirmed_local_reply_survives_restart_and_cannot_earn_a_green_receipt() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let (reply, _) = mirror.reply(&local, "Still waiting to be admitted", &[]).unwrap();
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        assert!(restarted.mirrors.lock().unwrap().chat_pending.get(&local)
+            .is_some_and(|pending| pending.contains(&reply.id)), "the unresolved identity is durable");
+        repair(&owner, &restarted, &conversation);
+        assert!(!restarted.reconciliation.progress.lock().unwrap()
+            .get(&(local.clone(), "owner-node".into())).unwrap().verified,
+            "matching the owner's older prefix cannot confirm a local-only message");
+        assert_eq!(restarted.store.load(&local).unwrap().len(), 2);
+
+        owner.store.append_imported(&conversation, "human", "message", vec![], &reply.text,
+            Some("PC".into()), Some(format!("ev:mirror-node/{}", reply.id))).unwrap();
+        repair(&owner, &restarted, &conversation);
+        assert!(restarted.mirrors.lock().unwrap().chat_pending.get(&local).is_none_or(HashSet::is_empty));
+        assert!(restarted.reconciliation.progress.lock().unwrap()
+            .get(&(local.clone(), "owner-node".into())).unwrap().verified);
+        assert_eq!(restarted.store.load(&local).unwrap().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_mirror_activity_timestamps_do_not_override_canonical_or_explicit_titles() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let canonical = owner.store.meta(&conversation).unwrap();
+        let mut legacy = mirror.store.meta(&local).unwrap();
+        legacy.title = format!("{} (PC)", canonical.title);
+        legacy.title_version = None;
+        legacy.updated = canonical.updated.saturating_add(60_000);
+        std::fs::write(mirror.store.dir().join(format!("{local}.json")), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        repair(&owner, &mirror, &conversation);
+        assert_eq!(mirror.store.meta(&local).unwrap().title, canonical.title);
+        assert_eq!(mirror.store.meta(&local).unwrap().updated, legacy.updated,
+            "title authority is independent of conversation activity order");
+        assert!(mirror.store.meta(&local).unwrap().title_version.is_none());
+
+        let explicit = mirror.store.rename(&local, "Explicit title chosen on the PC").unwrap();
+        assert!(explicit.title_version.is_some());
+        repair(&owner, &mirror, &conversation);
+        assert_eq!(owner.store.meta(&conversation).unwrap().title, explicit.title);
+        assert_eq!(owner.store.meta(&conversation).unwrap().title_version, explicit.title_version);
+        assert_eq!(mirror.store.meta(&local).unwrap().title_version, explicit.title_version);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn repair_until_error(owner: &Sync, mirror: &Sync, conversation: &str) -> String {
+        let probe = Frame::new("chat_sync_probe", owner.store.meta(conversation).unwrap(),
+            uuid::Uuid::new_v4().to_string(), owner.store.last_seq(conversation));
+        progress(owner, conversation, "mirror-node", &probe, 1, false, owner.reconciliation.epoch(conversation));
+        let mut pending = VecDeque::from([(true, probe.value().unwrap())]);
+        for _ in 0..20 {
+            let Some((to_mirror, value)) = pending.pop_front() else { break };
+            let (receiver, sender) = if to_mirror { (mirror, "owner-node") } else { (owner, "mirror-node") };
+            if let Err(error) = receive(receiver, &packet(sender, value), "PC", 1, |response| {
+                pending.push_back((!to_mirror, response)); Ok(())
+            }) { return error; }
+        }
+        panic!("the divergent checkpoint must fail rather than acknowledge synchronization");
+    }
+
+    #[test]
+    fn messages_beyond_the_old_text_cap_are_complete_or_leave_the_checkpoint_unverified() {
+        let (root, owner, mirror, conversation) = setup();
+        let text = format!("{} retained tail", "x".repeat(MAX_TEXT + 17));
+        owner.store.append(&conversation, "human", "message", vec![], &text).unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        assert_eq!(mirror.store.load(&local).unwrap()[0].text, text);
+        owner.store.append(&conversation, "gpt", "message", vec![], &"x".repeat(PAGE_BYTES + 32 * 1024)).unwrap();
+        assert!(repair_until_error(&owner, &mirror, &conversation).contains("byte limit"));
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 1, "a too-large event is never truncated into the journal");
+        assert_eq!(mirror.mirrors.lock().unwrap().chat_cursors.values().next().unwrap().through, 1);
+        assert!(!mirror.reconciliation.progress.lock().unwrap().get(&(local, "owner-node".into())).unwrap().verified);
+        assert!(!owner.reconciliation.progress.lock().unwrap().get(&(conversation, "mirror-node".into())).unwrap().verified);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_already_truncated_legacy_copy_cannot_acknowledge_the_original_source_as_equal() {
+        let (root, owner, mirror, conversation) = setup();
+        let text = format!("{} original tail", "x".repeat(MAX_TEXT + 17));
+        let original = owner.store.append(&conversation, "human", "message", vec![], &text).unwrap();
+        let truncated = mirror.file(&packet("owner-node", owner.outgoing(&original).unwrap()), "PC").unwrap().unwrap();
+        assert_ne!(truncated.text, original.text, "this fixture exercises the previous live-copy text cap");
+        assert_eq!(truncated.source_event, Some(format!("ev:owner-node/{}", original.id)));
+        assert!(repair_until_error(&owner, &mirror, &conversation).contains("identity changed its message"));
+        let kept = mirror.store.load(&truncated.conversation).unwrap();
+        assert_eq!(kept, vec![truncated.clone()], "repair cannot discard or silently overwrite append-only history");
+        assert!(!mirror.reconciliation.progress.lock().unwrap().get(&(truncated.conversation, "owner-node".into())).unwrap().verified);
+        assert!(!owner.reconciliation.progress.lock().unwrap().get(&(conversation, "mirror-node".into())).unwrap().verified);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

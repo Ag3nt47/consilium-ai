@@ -605,7 +605,21 @@ impl Store {
         attachments: Vec<crate::attach::Attachment>,
         via: Option<&str>,
     ) -> Result<Event, String> {
-        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, None)
+        self.append_with_attachments_via_source(id, to, text, attachments, via, None)
+    }
+
+    /// Records a relayed human message's stable source in the same journal write as its text.
+    /// The engine may publish the returned event immediately, so this cannot be a later edit.
+    pub fn append_with_attachments_via_source(
+        &self,
+        id: &str,
+        to: Vec<String>,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        via: Option<&str>,
+        source_event: Option<&str>,
+    ) -> Result<Event, String> {
+        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, source_event.map(String::from))
     }
 
     pub fn append_with_usage(
@@ -1256,6 +1270,22 @@ mod tests {
         assert_eq!(e.text, "Found [REDACTED GitHub token] in .env");
         let raw = fs::read_to_string(s.log_path(&c.id)).unwrap();
         assert!(!raw.contains(&key));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_relayed_human_source_is_present_in_the_first_durable_event() {
+        let (store, dir) = temp_store();
+        let conversation = store.create("Shared plans").unwrap().id;
+        let source = "ev:remote-node/remote-human-message";
+        let event = store.append_with_attachments_via_source(
+            &conversation, vec!["claude".into()], "A linked reply", vec![], Some("PC"), Some(source),
+        ).unwrap();
+        assert_eq!(event.source_event.as_deref(), Some(source));
+        assert_eq!(event.via.as_deref(), Some("PC"));
+        assert_eq!(event.sender, "human");
+        let reopened = Store::new(dir.clone()).unwrap();
+        assert_eq!(reopened.load(&conversation).unwrap(), vec![event]);
         fs::remove_dir_all(dir).unwrap();
     }
 

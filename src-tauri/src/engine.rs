@@ -238,6 +238,21 @@ impl Engine {
         rounds: u32,
         via: Option<&str>,
     ) -> Result<Event, String> {
+        self.send_via_source(id, text, attachments, targets, rounds, via, None)
+    }
+
+    /// Preserves a linked human message's identity before any UI observer or council can see it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_via_source(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        targets: Vec<String>,
+        rounds: u32,
+        via: Option<&str>,
+        source_event: Option<&str>,
+    ) -> Result<Event, String> {
         if crate::peer_sync::is_mirror(id) {
             // Another computer owns this conversation: it records the message and answers.
             if !attachments.is_empty() {
@@ -287,7 +302,7 @@ impl Engine {
         // message in the log before it has been marked as local.
         let event = {
             let mut mine = self.mine.lock().unwrap();
-            let event = self.store.append_with_attachments_via(id, targets.clone(), text, attachments, via)?;
+            let event = self.store.append_with_attachments_via_source(id, targets.clone(), text, attachments, via, source_event)?;
             mine.insert(event.id.clone());
             event
         };
@@ -1745,6 +1760,39 @@ mod tests {
         fn event(&self, _e: &Event) {}
         fn turn(&self, _t: TurnState) {}
         fn activity(&self, _activity: &AgentActivity) {}
+    }
+
+    #[test]
+    fn a_linked_human_source_is_durable_before_the_window_observes_it() {
+        #[derive(Default)]
+        struct SourceCheck {
+            engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
+            events: Mutex<Vec<Event>>,
+        }
+        impl Ui for Arc<SourceCheck> {
+            fn event(&self, event: &Event) {
+                let engine = self.engine.get().and_then(std::sync::Weak::upgrade).unwrap();
+                let persisted = engine.store.load(&event.conversation).unwrap().into_iter()
+                    .find(|saved| saved.id == event.id).unwrap();
+                assert_eq!(persisted.source_event, event.source_event);
+                self.events.lock().unwrap().push(event.clone());
+            }
+            fn turn(&self, _turn: TurnState) {}
+            fn activity(&self, _activity: &AgentActivity) {}
+        }
+        let dir = std::env::temp_dir().join(format!("consilium-relay-source-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":[]}"#).unwrap();
+        let check = Arc::new(SourceCheck::default());
+        let ui: Arc<dyn Ui> = Arc::new(check.clone());
+        let engine = Arc::new(Engine::open(&dir, ui, Box::new(|_task| {})).unwrap());
+        check.engine.set(Arc::downgrade(&engine)).unwrap();
+        let conversation = engine.store.create("Shared plans").unwrap().id;
+        let source = "ev:remote-node/remote-human-message";
+        let event = engine.send_via_source(&conversation, "A linked reply", vec![], vec![], 1, Some("PC"), Some(source)).unwrap();
+        assert_eq!(event.source_event.as_deref(), Some(source));
+        assert_eq!(check.events.lock().unwrap().as_slice(), &[event]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// AIs that answer "<name> heard: <the human's newest message>" after `delay` ms.
