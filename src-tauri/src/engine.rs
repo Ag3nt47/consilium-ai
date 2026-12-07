@@ -83,6 +83,8 @@ pub trait Ui: Send + Sync + 'static {
     fn event(&self, e: &Event);
     fn turn(&self, t: TurnState);
     fn activity(&self, activity: &AgentActivity);
+    /// The one network-wide task board changed, regardless of which conversation caused it.
+    fn task_board_changed(&self) {}
 }
 
 pub type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -583,6 +585,7 @@ impl Engine {
         )? else {
             return Ok(None);
         };
+        self.ui.task_board_changed();
         let event = self
             .store
             .load(conversation)?
@@ -1376,7 +1379,7 @@ impl council::Host for RealHost {
         {
             system.push_str(&usage);
         }
-        // The conversation's shared task board, and how to change it.
+        // The one network-wide task board, included in every conversation's prompt.
         system.push_str(&crate::tasks::for_prompt(
             &crate::tasks::load(self.store.dir(), conv),
             agent.id,
@@ -1598,6 +1601,7 @@ checking what it would remove (list the folder first), so everything else still 
                 .into_iter()
                 .collect();
         if !notes.is_empty() {
+            self.ui.task_board_changed();
             crate::peer_sync::share_board(&self.conversation);
         }
         if let Some(title) = crate::tasks::title_line(reply) {

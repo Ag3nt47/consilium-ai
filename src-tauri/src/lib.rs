@@ -199,11 +199,15 @@ impl engine::Ui for Window {
         self.1.activity(activity);
         let _ = self.0.emit(ACTIVITY, activity);
     }
+    fn task_board_changed(&self) {
+        let _ = self.0.emit(TASK_BOARD_CHANGED, ());
+    }
 }
 
 const EVENT: &str = "consilium://event";
 const TURN: &str = "consilium://turn";
 const ACTIVITY: &str = "consilium://activity";
+const TASK_BOARD_CHANGED: &str = "consilium://task-board-changed";
 
 /// Every known AI with its install and sign-in state, council membership and access level.
 #[tauri::command]
@@ -645,7 +649,7 @@ fn set_voice(state: State<AppState>, id: String, on: bool) -> Result<Event, Stri
     state.engine.note(&id, text)
 }
 
-/// The conversation's shared task board.
+/// The network-wide task board, returned through any existing conversation.
 #[tauri::command]
 async fn tasks_get(state: State<'_, AppState>, id: String) -> Result<tasks::Board, String> {
     if !store::valid_id(&id) {
@@ -665,6 +669,7 @@ async fn tasks_apply(state: State<'_, AppState>, id: String, op: tasks::Op) -> R
     ui_request::blocking(move || {
         let dir = engine.store.dir();
         if let Some(note) = tasks::apply(dir, &id, "human", &[op])? {
+            engine.ui.task_board_changed();
             engine.note(&id, &note)?;
             peer_sync::share_board(&id);
         }
@@ -684,6 +689,7 @@ async fn tasks_stage_plan(
         engine.store.meta(&id)?;
         let (receipt, note) = tasks::stage_plan(engine.store.dir(), &id, &plan, priority)?;
         if let Some(note) = note {
+            engine.ui.task_board_changed();
             peer_sync::share_board(&id);
             let _ = engine.note(&id, &note);
         }

@@ -1432,7 +1432,7 @@ fn split_reason(arg: &str) -> (String, Option<String>) {
 /// The board and how to change it, for an AI's instructions.
 pub fn for_prompt(board: &Board, agent: &str, compact: bool) -> String {
     let mut s = String::from(
-        "\n\nTASK BOARD (shared across computers; editable by the human). \
+        "\n\nTASK BOARD (shared across every conversation and linked computer; editable by the human). \
 Before claiming a large task, divide it into independent tasks with affected files and a verification step. Within ready work, take high priority before normal or low. Only change your own or unassigned tasks. Claim once, coordinate shared edits through a handoff, and mark done after commit and checks. \
 Put each action on its own line: `TASK: take <title or #n>` (adds a new title), `TASK: done <title or #n>`, \
 `TASK: blocked <#n> - <why>`, `TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: priority <#n> <high|normal|low>`, `TASK: drop <#n>`. \

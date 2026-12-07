@@ -3876,7 +3876,6 @@ export default function App() {
           <TaskBoardPanel
             key={current}
             conversation={current}
-            changeKey={events.length}
             people={[{ id: "human", name: "You" }, ...members.map((m) => ({ id: m.id, name: m.name }))]}
           />
         </div>
