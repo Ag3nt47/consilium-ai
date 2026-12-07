@@ -27,6 +27,7 @@ mod link;
 mod lan_notes;
 mod live_turns;
 mod liveui;
+mod ui_request;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
 mod materials;
@@ -583,17 +584,19 @@ fn set_workspace(state: State<AppState>, id: String, folder: Option<String>) -> 
 /// Provider-reported token totals for the open conversation and across all conversations since
 /// local midnight. The front end supplies its local-day boundary because Rust has no UI timezone.
 #[tauri::command]
-fn token_usage_report(
-    state: State<AppState>,
+async fn token_usage_report(
+    state: State<'_, AppState>,
     id: String,
     day_start: u64,
 ) -> Result<store::TokenUsageReport, String> {
-    state.engine.store.token_usage_report(&id, day_start)
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.store.token_usage_report(&id, day_start)).await
 }
 
 #[tauri::command]
-fn list_conversations(state: State<AppState>) -> Vec<ConversationMeta> {
-    state.engine.store.list()
+async fn list_conversations(state: State<'_, AppState>) -> Result<Vec<ConversationMeta>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(engine.store.list())).await
 }
 
 #[tauri::command]
@@ -602,8 +605,9 @@ fn new_conversation(state: State<AppState>) -> Result<ConversationMeta, String> 
 }
 
 #[tauri::command]
-fn load_conversation(state: State<AppState>, id: String) -> Result<Vec<Event>, String> {
-    load_reconciled_conversation(&state.engine, &id)
+async fn load_conversation(state: State<'_, AppState>, id: String) -> Result<Vec<Event>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || load_reconciled_conversation(&engine, &id)).await
 }
 
 #[tauri::command]
@@ -643,47 +647,54 @@ fn set_voice(state: State<AppState>, id: String, on: bool) -> Result<Event, Stri
 
 /// The conversation's shared task board.
 #[tauri::command]
-fn tasks_get(state: State<AppState>, id: String) -> Result<tasks::Board, String> {
+async fn tasks_get(state: State<'_, AppState>, id: String) -> Result<tasks::Board, String> {
     if !store::valid_id(&id) {
         return Err("Unknown conversation.".into());
     }
-    Ok(tasks::load(state.engine.store.dir(), &id))
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(tasks::load(engine.store.dir(), &id))).await
 }
 
 /// A change the human made to the task board; Consilium notes it in the conversation.
 #[tauri::command]
-fn tasks_apply(state: State<AppState>, id: String, op: tasks::Op) -> Result<tasks::Board, String> {
+async fn tasks_apply(state: State<'_, AppState>, id: String, op: tasks::Op) -> Result<tasks::Board, String> {
     if !store::valid_id(&id) {
         return Err("Unknown conversation.".into());
     }
-    if let Some(owner) = peer_sync::board_owner(&id) {
-        return Err(format!("This board is kept on {owner}, so every computer sees the same tasks. Change it there, or ask an AI here with a TASK line."));
-    }
-    let dir = state.engine.store.dir();
-    if let Some(note) = tasks::apply(dir, &id, "human", &[op])? {
-        state.engine.note(&id, &note)?;
-        peer_sync::share_board(&id);
-    }
-    Ok(tasks::load(dir, &id))
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        if let Some(owner) = peer_sync::board_owner(&id) {
+            return Err(format!("This board is kept on {owner}, so every computer sees the same tasks. Change it there, or ask an AI here with a TASK line."));
+        }
+        let dir = engine.store.dir();
+        if let Some(note) = tasks::apply(dir, &id, "human", &[op])? {
+            engine.note(&id, &note)?;
+            peer_sync::share_board(&id);
+        }
+        Ok(tasks::load(dir, &id))
+    }).await
 }
 
 #[tauri::command]
-fn tasks_stage_plan(
-    state: State<AppState>, id: String, plan: String, priority: tasks::Priority,
+async fn tasks_stage_plan(
+    state: State<'_, AppState>, id: String, plan: String, priority: tasks::Priority,
 ) -> Result<tasks::PlanReceipt, String> {
     if !store::valid_id(&id) {
         return Err("Unknown conversation.".into());
     }
-    if let Some(owner) = peer_sync::board_owner(&id) {
-        return Err(format!("This board is kept on {owner}. Open the conversation there to stage the plan."));
-    }
-    state.engine.store.meta(&id)?;
-    let (receipt, note) = tasks::stage_plan(state.engine.store.dir(), &id, &plan, priority)?;
-    if let Some(note) = note {
-        peer_sync::share_board(&id);
-        let _ = state.engine.note(&id, &note);
-    }
-    Ok(receipt)
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        if let Some(owner) = peer_sync::board_owner(&id) {
+            return Err(format!("This board is kept on {owner}. Open the conversation there to stage the plan."));
+        }
+        engine.store.meta(&id)?;
+        let (receipt, note) = tasks::stage_plan(engine.store.dir(), &id, &plan, priority)?;
+        if let Some(note) = note {
+            peer_sync::share_board(&id);
+            let _ = engine.note(&id, &note);
+        }
+        Ok(receipt)
+    }).await
 }
 
 #[tauri::command]
