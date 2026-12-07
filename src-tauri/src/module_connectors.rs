@@ -1297,6 +1297,7 @@ mod tests {
     #[test]
     fn rejects_unverified_windows_jarvis_executable() {
         let directory = temp_directory();
+        std::fs::create_dir_all(&directory).unwrap();
         let entry = directory.join("JARVIS.exe");
         std::fs::write(&entry, b"unverified executable").unwrap();
         let result = jarvis_status_with(
