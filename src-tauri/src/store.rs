@@ -442,6 +442,9 @@ impl Store {
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
         Self::check(id)?;
+        // Task work belongs to the user's network, not to this conversation. Import every legacy
+        // per-conversation board before any one of those files can be removed.
+        crate::tasks::migrate(&self.dir)?;
         // A surviving log is rediscovered by list(), so do not hide it by deleting metadata after
         // its removal failed. Missing files are harmless: either half may already have been lost
         // or removed, and deleting the remaining half should still complete the cleanup.
@@ -1023,7 +1026,11 @@ mod tests {
         store.append(&two.id, "human", "message", vec![], "second").unwrap();
         fs::create_dir_all(store.files_dir(&one.id)).unwrap();
         fs::write(store.files_dir(&one.id).join("attachment.txt"), "kept until confirmed").unwrap();
-        fs::write(store.dir.join(format!("{}.tasks.json", one.id)), "{}").unwrap();
+        fs::write(
+            store.dir.join(format!("{}.tasks.json", one.id)),
+            r#"{"tasks":[{"id":7,"title":"Survive deletion","status":"doing","owner":"gpt","by":"gpt","updated":1}],"next":7}"#,
+        )
+        .unwrap();
         fs::write(store.handoff_path(&one.id).unwrap(), "handoff").unwrap();
         crate::waiting::set_ci(store.dir(), &one.id, "gpt", "abcdef1").unwrap();
         let ids = vec![one.id.clone(), two.id.clone()];
@@ -1038,6 +1045,11 @@ mod tests {
         assert!(store.list().is_empty());
         assert!(!store.files_dir(&one.id).exists());
         assert!(!store.dir.join(format!("{}.tasks.json", one.id)).exists());
+        assert!(store.dir.join("network.tasks.json").exists());
+        assert_eq!(
+            crate::tasks::load(store.dir(), &two.id).tasks[0].title,
+            "Survive deletion"
+        );
         assert!(!store.handoff_path(&one.id).unwrap().exists());
         assert!(!store.is_waiting(&one.id, "gpt"));
         fs::remove_dir_all(dir).unwrap();

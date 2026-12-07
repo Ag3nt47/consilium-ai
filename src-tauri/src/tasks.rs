@@ -1,17 +1,14 @@
-//! The conversation's shared task checklist.
+//! The user's shared task checklist.
 //!
 //! AIs say what they take, finish, hand off or are blocked on with `TASK:` lines in their
 //! messages; the human edits the same list in the app. Consilium keeps the list in
-//! `<conversation>.tasks.json` beside the conversation's log, posts a short note in the chat for
-//! each change (who did what, and overall progress), and gives the list to every AI each answer,
-//! so nobody has to scroll back to learn who is doing what.
-//!
-//! Linked computers share one board per conversation. The computer that owns the conversation
-//! keeps it: TASK lines from another computer's AIs are applied there (as "<agent>-<computer>",
-//! the same id as the AI's handle), and every change is sent back as a snapshot that replaces the
-//! copy's board (see `peer_sync`). So a task number means the same task on every computer.
+//! `network.tasks.json` beside the conversation logs, posts a short note in the chat where a
+//! change originated, and gives the same list to every AI in every conversation. Legacy
+//! `<conversation>.tasks.json` boards are imported once; mirror boards are skipped because their
+//! owner already has the authoritative tasks.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -24,6 +21,9 @@ const MAX_PLAN_BYTES: usize = 64 * 1024;
 /// Finished tasks shown to the AIs (the newest ones).
 const DONE_IN_PROMPT: usize = 5;
 const LOCAL_OPEN_IN_PROMPT: usize = 24;
+const NETWORK_BOARD_FILE: &str = "network.tasks.json";
+const NETWORK_BOARD_ID: &str = "network-task-board-v1";
+const NETWORK_BOARD_VERSION: u32 = 1;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -100,6 +100,32 @@ pub struct Board {
     pub next: u32,
 }
 
+/// On-disk envelope for the universal board. Keeping the identity and version outside `Board`
+/// leaves the command and peer payloads backwards-compatible while making future migrations
+/// explicit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct StoredBoard {
+    version: u32,
+    id: String,
+    board: Board,
+    #[serde(default)]
+    imported_legacy: BTreeSet<String>,
+    #[serde(default)]
+    legacy_migrated: bool,
+}
+
+impl Default for StoredBoard {
+    fn default() -> Self {
+        Self {
+            version: NETWORK_BOARD_VERSION,
+            id: NETWORK_BOARD_ID.into(),
+            board: Board::default(),
+            imported_legacy: BTreeSet::new(),
+            legacy_migrated: false,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct PlanReceipt {
     pub added: usize,
@@ -148,8 +174,8 @@ pub enum Op {
     },
 }
 
-pub fn path(conversations: &Path, conversation: &str) -> PathBuf {
-    conversations.join(format!("{conversation}.tasks.json"))
+pub fn path(conversations: &Path, _conversation: &str) -> PathBuf {
+    conversations.join(NETWORK_BOARD_FILE)
 }
 
 fn reassignment_path(conversations: &Path, conversation: &str) -> PathBuf {
@@ -205,21 +231,31 @@ pub fn acknowledge_reassignment(
     }
 }
 
-pub fn load(conversations: &Path, conversation: &str) -> Board {
-    std::fs::read_to_string(path(conversations, conversation))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+pub fn load(conversations: &Path, _conversation: &str) -> Board {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_stored(conversations)
+        .map(|stored| stored.board)
         .unwrap_or_default()
 }
 
-/// Replaces the conversation's board with `board` (a snapshot from the computer that owns it).
-/// Returns whether anything changed.
-pub fn replace(conversations: &Path, conversation: &str, board: &Board) -> Result<bool, String> {
+/// Completes the one-time legacy import before an operation such as conversation deletion can
+/// remove a legacy board. This is also useful at startup, but every read and write calls the same
+/// migration defensively.
+pub fn migrate(conversations: &Path) -> Result<Board, String> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_stored(conversations).map(|stored| stored.board)
+}
+
+/// Replaces the universal board with `board`. Peer synchronization still calls this through its
+/// conversation-shaped compatibility API until the network-board protocol lands.
+pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Result<bool, String> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if load(conversations, conversation) == *board {
+    let mut stored = load_stored(conversations)?;
+    if stored.board == *board {
         return Ok(false);
     }
-    save(conversations, conversation, board)?;
+    stored.board = board.clone();
+    save_stored(conversations, &stored)?;
     Ok(true)
 }
 
@@ -247,7 +283,8 @@ pub fn reassign_unavailable(
         .collect();
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pending) = load_pending_reassignment(conversations, conversation)? {
-        let mut board = load(conversations, conversation);
+        let mut stored = load_stored(conversations)?;
+        let board = &mut stored.board;
         let mut changed = false;
         let mut relevant = false;
         for change in &pending.changes {
@@ -270,7 +307,7 @@ pub fn reassign_unavailable(
             relevant = true;
         }
         if changed {
-            save(conversations, conversation, &board)?;
+            save_stored(conversations, &stored)?;
         }
         if relevant {
             return Ok(Some(pending.note));
@@ -282,7 +319,8 @@ pub fn reassign_unavailable(
         return Ok(None);
     }
 
-    let mut board = load(conversations, conversation);
+    let mut stored = load_stored(conversations)?;
+    let board = &mut stored.board;
     let mut loads: Vec<usize> = ready
         .iter()
         .map(|owner| {
@@ -359,7 +397,7 @@ pub fn reassign_unavailable(
         conversation,
         &PendingReassignment { note: note.clone(), changes: receipt_changes },
     )?;
-    save(conversations, conversation, &board)?;
+    save_stored(conversations, &stored)?;
     Ok(Some(note))
 }
 
@@ -398,19 +436,125 @@ pub fn owner_agent(id: &str) -> Option<&str> {
     crate::agents::by_id(id).map(|agent| agent.id).or_else(|| split_remote(id).map(|(agent, _)| agent))
 }
 
-fn save(conversations: &Path, conversation: &str, board: &Board) -> Result<(), String> {
-    let p = path(conversations, conversation);
-    let tmp = p.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(board).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    crate::store::replace_file(&tmp, &p).map_err(|e| e.to_string())
+fn save_stored(conversations: &Path, stored: &StoredBoard) -> Result<(), String> {
+    let text = serde_json::to_vec_pretty(stored).map_err(|e| e.to_string())?;
+    crate::store::write_atomic(&path(conversations, ""), &text).map_err(|e| e.to_string())
 }
 
-/// Applies `ops` by `who` to the conversation's board and saves it. Returns the note to post in
-/// the chat, or none if nothing changed.
+fn load_stored(conversations: &Path) -> Result<StoredBoard, String> {
+    let board_path = path(conversations, "");
+    let mut stored = match std::fs::read_to_string(&board_path) {
+        Ok(text) => match serde_json::from_str::<StoredBoard>(&text) {
+            Ok(stored) => stored,
+            // Accept a development build that wrote a plain Board at the new path.
+            Err(envelope_error) => serde_json::from_str::<Board>(&text)
+                .map(|board| StoredBoard { board, ..StoredBoard::default() })
+                .map_err(|_| format!("Could not read {}: {envelope_error}", board_path.display()))?,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => StoredBoard::default(),
+        Err(error) => return Err(format!("Could not read {}: {error}", board_path.display())),
+    };
+    if stored.version != NETWORK_BOARD_VERSION || stored.id != NETWORK_BOARD_ID {
+        return Err(format!(
+            "Unsupported task board {} version {} in {}",
+            stored.id,
+            stored.version,
+            board_path.display()
+        ));
+    }
+    if stored.legacy_migrated {
+        return Ok(stored);
+    }
+
+    import_legacy(conversations, &mut stored)?;
+    stored.legacy_migrated = true;
+    stored.board.trim();
+    save_stored(conversations, &stored)?;
+    Ok(stored)
+}
+
+fn import_legacy(conversations: &Path, stored: &mut StoredBoard) -> Result<(), String> {
+    let mirrors = legacy_mirror_ids(conversations);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(conversations)
+        .map_err(|error| format!("Could not scan legacy task boards: {error}"))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name != NETWORK_BOARD_FILE && name.ends_with(".tasks.json"))
+        })
+        .collect();
+    files.sort();
+
+    let mut legacy = Vec::new();
+    for file in files {
+        let Some(name) = file.file_name().and_then(|name| name.to_str()) else { continue };
+        let conversation = name.trim_end_matches(".tasks.json");
+        if mirrors.contains(conversation) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file)
+            .map_err(|error| format!("Could not read {}: {error}", file.display()))?;
+        let board: Board = serde_json::from_str(&text)
+            .map_err(|error| format!("Could not import {}: {error}", file.display()))?;
+        legacy.push((name.to_string(), board));
+    }
+
+    // Reserve every legacy number before remapping collisions. That preserves all unique task
+    // numbers and assigns collided tasks after the largest number from any source.
+    let mut next = stored
+        .board
+        .tasks
+        .iter()
+        .map(|task| task.id)
+        .chain(std::iter::once(stored.board.next))
+        .chain(legacy.iter().flat_map(|(_, board)| {
+            board.tasks.iter().map(|task| task.id).chain(std::iter::once(board.next))
+        }))
+        .max()
+        .unwrap_or(0);
+    let mut used: HashSet<u32> = stored.board.tasks.iter().map(|task| task.id).collect();
+    for (source, board) in legacy {
+        for mut task in board.tasks {
+            if task.id == 0 || !used.insert(task.id) {
+                loop {
+                    next = next.checked_add(1).ok_or("The task board ran out of task numbers")?;
+                    if used.insert(next) {
+                        task.id = next;
+                        break;
+                    }
+                }
+            }
+            stored.board.tasks.push(task);
+        }
+        stored.imported_legacy.insert(source);
+    }
+    stored.board.next = next.max(stored.board.tasks.iter().map(|task| task.id).max().unwrap_or(0));
+    Ok(())
+}
+
+/// Mirror ids are durable in `link/mirrors.json`. Only the values are local conversation ids;
+/// the keys identify their remote owners. Parsing just that field keeps task migration independent
+/// from the peer-sync implementation.
+fn legacy_mirror_ids(conversations: &Path) -> HashSet<String> {
+    let Some(data) = conversations.parent() else { return HashSet::new() };
+    let path = data.join("link").join("mirrors.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("map").and_then(|map| map.as_object()).cloned())
+        .into_iter()
+        .flat_map(|map| map.into_values())
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Applies `ops` by `who` to the universal board and saves it. Returns the note to post in the
+/// originating chat, or none if nothing changed.
 pub fn apply(
     conversations: &Path,
-    conversation: &str,
+    _conversation: &str,
     who: &str,
     ops: &[Op],
 ) -> Result<Option<String>, String> {
@@ -418,7 +562,8 @@ pub fn apply(
         return Ok(None);
     }
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut board = load(conversations, conversation);
+    let mut stored = load_stored(conversations)?;
+    let board = &mut stored.board;
     let now = crate::store::now_ms();
     let said: Vec<String> = ops
         .iter()
@@ -429,20 +574,21 @@ pub fn apply(
     }
     board.trim();
     // A hand-off to "@claude-<this computer>" means this computer's own Claude.
-    localize(&mut board, &crate::prompt::here_slug(), None);
-    save(conversations, conversation, &board)?;
+    localize(board, &crate::prompt::here_slug(), None);
+    let progress = board.progress();
+    save_stored(conversations, &stored)?;
     Ok(Some(format!(
         "Tasks: {} {}. {}",
         name(who),
         said.join("; "),
-        board.progress()
+        progress
     )))
 }
 
 /// Stage an unassigned task list as one board update. Repeated imports skip existing titles.
 pub fn stage_plan(
     conversations: &Path,
-    conversation: &str,
+    _conversation: &str,
     plan: &str,
     priority: Priority,
 ) -> Result<(PlanReceipt, Option<String>), String> {
@@ -458,7 +604,8 @@ pub fn stage_plan(
     }
 
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut board = load(conversations, conversation);
+    let mut stored = load_stored(conversations)?;
+    let board = &mut stored.board;
     let mut known: std::collections::HashSet<_> = board.tasks.iter().map(|task| task.title.to_lowercase()).collect();
     let total = titles.len();
     let new: Vec<_> = titles.into_iter().filter(|title| known.insert(title.to_lowercase())).collect();
@@ -476,9 +623,10 @@ pub fn stage_plan(
             .ok_or("The board could not allocate another task number.")?;
         board.tasks[index].priority = priority;
     }
-    save(conversations, conversation, &board)?;
+    let progress = board.progress();
+    save_stored(conversations, &stored)?;
     let noun = if receipt.added == 1 { "task" } else { "tasks" };
-    let note = format!("Tasks: The human staged {} unassigned {noun}. {}", receipt.added, board.progress());
+    let note = format!("Tasks: The human staged {} unassigned {noun}. {progress}", receipt.added);
     Ok((receipt, Some(note)))
 }
 
@@ -950,6 +1098,112 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn saved_task(id: u32, title: &str) -> Task {
+        Task {
+            id,
+            title: title.into(),
+            owner: Some("gpt".into()),
+            status: Status::Doing,
+            priority: Priority::Normal,
+            note: None,
+            by: "gpt".into(),
+            updated: id as u64,
+        }
+    }
+
+    #[test]
+    fn every_conversation_reads_and_updates_one_persistent_board() {
+        let conversations = dir();
+        assert_eq!(path(&conversations, "first"), path(&conversations, "second"));
+        apply(
+            &conversations,
+            "first",
+            "gpt",
+            &task_lines("TASK: take Persist shared work"),
+        )
+        .unwrap();
+        assert_eq!(load(&conversations, "second").tasks[0].title, "Persist shared work");
+
+        apply(
+            &conversations,
+            "second",
+            "gpt",
+            &task_lines("TASK: done #1"),
+        )
+        .unwrap();
+        assert_eq!(load(&conversations, "after-restart").tasks[0].status, Status::Done);
+        assert!(conversations.join(NETWORK_BOARD_FILE).is_file());
+        let _ = std::fs::remove_dir_all(conversations);
+    }
+
+    #[test]
+    fn legacy_boards_migrate_once_with_stable_numbers_and_mirrors_skipped() {
+        let data = dir();
+        let conversations = data.join("conversations");
+        let link = data.join("link");
+        std::fs::create_dir_all(&conversations).unwrap();
+        std::fs::create_dir_all(&link).unwrap();
+
+        let first = Board { tasks: vec![saved_task(3, "First local task")], next: 3 };
+        let second = Board {
+            tasks: vec![saved_task(3, "Colliding local task"), saved_task(8, "Unique local task")],
+            next: 8,
+        };
+        let mirror = Board { tasks: vec![saved_task(4, "Mirrored duplicate")], next: 4 };
+        for (name, board) in [("a", &first), ("b", &second), ("mirror", &mirror)] {
+            std::fs::write(
+                conversations.join(format!("{name}.tasks.json")),
+                serde_json::to_vec_pretty(board).unwrap(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            link.join("mirrors.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "map": {"remote-node/remote-conversation": "mirror"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let migrated = migrate(&conversations).unwrap();
+        assert_eq!(
+            migrated.tasks.iter().map(|task| (task.id, task.title.as_str())).collect::<Vec<_>>(),
+            vec![
+                (3, "First local task"),
+                (9, "Colliding local task"),
+                (8, "Unique local task"),
+            ]
+        );
+        assert_eq!(migrated.next, 9);
+        assert!(!migrated.tasks.iter().any(|task| task.title == "Mirrored duplicate"));
+
+        let stored: StoredBoard = serde_json::from_slice(
+            &std::fs::read(conversations.join(NETWORK_BOARD_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.id, NETWORK_BOARD_ID);
+        assert_eq!(stored.version, NETWORK_BOARD_VERSION);
+        assert!(stored.legacy_migrated);
+        assert_eq!(
+            stored.imported_legacy,
+            BTreeSet::from(["a.tasks.json".into(), "b.tasks.json".into()])
+        );
+
+        // A restart or a different conversation reads the same saved board and never imports a
+        // modified legacy source twice.
+        let mut changed_first = first;
+        changed_first.tasks.push(saved_task(10, "Late legacy edit"));
+        std::fs::write(
+            conversations.join("a.tasks.json"),
+            serde_json::to_vec_pretty(&changed_first).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(load(&conversations, "another-conversation"), migrated);
+        assert!(!load(&conversations, "a").tasks.iter().any(|task| task.title == "Late legacy edit"));
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]
