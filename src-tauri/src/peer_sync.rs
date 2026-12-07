@@ -250,7 +250,7 @@ struct PreparedAttachment {
 
 /// Records a message typed in a mirror in the owner's conversation and runs its turn:
 /// (conversation, text, targets, sending computer's name, stable source event identity).
-type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str, &str) -> Result<Event, String> + Send + std::marker::Sync>;
+type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str, &str, Vec<crate::attach::Attachment>) -> Result<Event, String> + Send + std::marker::Sync>;
 
 /// Lets this computer's AIs answer a message filed from a linked computer:
 /// (conversation, the event, whether they may start a turn of their own). See `Engine::from_linked`.
@@ -499,13 +499,18 @@ impl Sync {
             && !shared.text.trim().is_empty()
             && shared.text.chars().count() <= MAX_TEXT;
         if !valid { return Ok(None); }
+        self.validate_reply_attachments(&shared.attachments, shared.attachments_omitted)?;
         let pending = format!("{PENDING_REPLY}{source}");
-        let recovering = {
+        let (completed, recovering) = {
             let mirrors = self.mirrors.lock().unwrap();
-            if mirrors.chat_relayed.contains(&source) { return Ok(None); }
-            mirrors.filed.contains(&pending) || mirrors.filed.contains(&source) || mirrors.filed.contains(&packet.id)
+            (mirrors.chat_relayed.contains(&source),
+                mirrors.filed.contains(&pending) || mirrors.filed.contains(&source) || mirrors.filed.contains(&packet.id))
         };
-        if recovering {
+        if completed && shared.attachments.is_empty() {
+            self.discard_attachments(&packet.node_id, &shared.attachments);
+            return Ok(None);
+        }
+        if completed || recovering {
             // A relay can fail after its append or the app can quit before the receipt save.
             // The journal proves the human message already exists: never invoke its AI wake again.
             if let Some(event) = self.store.load(&shared.conversation)?.into_iter()
@@ -514,14 +519,24 @@ impl Sync {
                 if event.sender != "human" || event.text.trim() != crate::redact::scrub(shared.text.trim()) {
                     return Err("relayed source identity disagrees with its journal message".into());
                 }
+                let repaired = if let Err(error) = self.verify_reply_files(&event, &shared.attachments) {
+                    if shared.attachments.is_empty() { return Err(error); }
+                    let files = self.take_attachments(&packet.node_id, &shared.conversation, &shared.attachments)?;
+                    let repaired = self.store.repair_attachments(&event.conversation, &event.id, files)?;
+                    self.verify_reply_files(&repaired, &shared.attachments)?;
+                    Some(repaired)
+                } else { None };
                 let mut mirrors = self.mirrors.lock().unwrap();
                 mirrors.filed.insert(packet.id.clone());
                 mirrors.filed.insert(source.clone());
                 mirrors.filed.remove(&pending);
                 mirrors.chat_relayed.insert(source);
                 self.save(&mirrors)?;
-                return Ok(None);
+                drop(mirrors);
+                self.discard_attachments(&packet.node_id, &shared.attachments);
+                return Ok(repaired);
             }
+            if completed { return Err("completed linked reply is missing from its journal".into()); }
         } else if self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept {
             return Ok(None);
         }
@@ -534,10 +549,12 @@ impl Sync {
             self.save(&mirrors)?;
         }
         let relay = self.relay.get().ok_or("linked reply dispatch is not ready")?;
-        let event = relay(&shared.conversation, shared.text.trim(), shared.to, computer, &source)?;
+        let attachments = self.take_attachments(&packet.node_id, &shared.conversation, &shared.attachments)?;
+        let event = relay(&shared.conversation, shared.text.trim(), shared.to, computer, &source, attachments)?;
         if event.source_event.as_deref() != Some(source.as_str()) {
             return Err("linked reply dispatch did not preserve the original source".into());
         }
+        self.verify_reply_files(&event, &shared.attachments)?;
         let mut mirrors = self.mirrors.lock().unwrap();
         mirrors.filed.insert(packet.id.clone());
         mirrors.filed.insert(source.clone());
@@ -545,6 +562,36 @@ impl Sync {
         mirrors.chat_relayed.insert(source);
         self.save(&mirrors)?;
         Ok(Some(event))
+    }
+
+    fn validate_reply_attachments(&self, files: &[SharedAttachment], omitted: usize) -> Result<(), String> {
+        if omitted > 0 { return Err("linked reply has omitted files; it cannot be dispatched without them".into()); }
+        if files.len() > MAX_SYNC_ATTACHMENTS { return Err("linked reply has too many files".into()); }
+        let mut total = 0u64;
+        let mut ids = HashSet::new();
+        for file in files {
+            validate_attachment(file)?;
+            if !ids.insert(&file.id) { return Err("linked reply repeated a file identity".into()); }
+            total = total.checked_add(file.size).ok_or("linked reply file sizes overflow")?;
+            if total > MAX_SYNC_MESSAGE_ATTACHMENT_BYTES as u64 { return Err("linked reply files exceed the total byte limit".into()); }
+        }
+        Ok(())
+    }
+
+    /// Recovery checks the journal's existing saved files, not the already-consumed chunk cache.
+    /// A retry after append never creates another file or wakes the council a second time.
+    fn verify_reply_files(&self, event: &Event, files: &[SharedAttachment]) -> Result<(), String> {
+        if event.attachments.len() != files.len() { return Err("linked reply journal is missing its original files".into()); }
+        for (saved, file) in event.attachments.iter().zip(files) {
+            if saved.name != file.name || saved.size != file.size
+                || !crate::attach::belongs(&self.store.files_dir(&event.conversation), saved)
+            { return Err("linked reply journal file metadata disagrees with its manifest".into()); }
+            let metadata = std::fs::metadata(&saved.path).map_err(|_| "linked reply journal file is missing")?;
+            if metadata.len() != file.size { return Err("linked reply journal file has the wrong size".into()); }
+            let bytes = std::fs::read(&saved.path).map_err(|_| "linked reply journal file could not be read")?;
+            if sha256_hex(&bytes) != file.sha256 { return Err("linked reply journal file failed its digest check".into()); }
+        }
+        Ok(())
     }
 
     /// `computer` is installing an update and restarting: this computer follows (see
@@ -1752,8 +1799,8 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
         crate::prompt::set_here(&link.status().name);
     }
     let relaying = engine.clone();
-    let _ = s.relay.set(Box::new(move |conversation: &str, text: &str, targets: Vec<String>, computer: &str, source: &str| {
-        relaying.send_via_source(conversation, text, vec![], targets, 1, Some(computer), Some(source))
+    let _ = s.relay.set(Box::new(move |conversation: &str, text: &str, targets: Vec<String>, computer: &str, source: &str, attachments: Vec<crate::attach::Attachment>| {
+        relaying.send_via_source(conversation, text, attachments, targets, 1, Some(computer), Some(source))
     }));
     let waking = engine.clone();
     let _ = s.wake.set(Box::new(
@@ -2086,6 +2133,145 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_human_mirror_file_reaches_the_owner_journal_and_prompt_once_across_restart() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for fail_after_append in [false, true] {
+            let root = std::env::temp_dir().join(format!("peer-human-file-{}", uuid::Uuid::new_v4()));
+            let owner_dir = root.join("owner");
+            let mirror_dir = root.join("mirror");
+            let owner_store = Arc::new(Store::new(owner_dir.join("conversations")).unwrap());
+            let owner = Sync::new(owner_store.clone(), &owner_dir);
+            let mirror = Sync::new(Arc::new(Store::new(mirror_dir.join("conversations")).unwrap()), &mirror_dir);
+            *owner.me.lock().unwrap() = "owner-node".into();
+            *mirror.me.lock().unwrap() = "mirror-node".into();
+            let conversation = owner_store.create("Linked human files").unwrap().id;
+            let seed = owner_store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+            let first = mirror.file(&packet("owner-node", "seed", owner.outgoing(&seed).unwrap()), "Mac").unwrap().unwrap();
+            let bytes = b"Native file contents for the owner's AI prompt";
+            let attachment = crate::attach::save(&mirror.store.files_dir(&first.conversation), "brief.txt", bytes).unwrap();
+            let reply = mirror.store.append_with_attachments(&first.conversation, vec!["gpt".into()], "Read this file", vec![attachment]).unwrap();
+            let (chunks, payload) = mirror.outgoing_packets(&reply).unwrap();
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let called = wakes.clone();
+            let written = owner_store.clone();
+            let _ = owner.relay.set(Box::new(move |id, text, to, computer, source, files| {
+                assert_eq!(files.len(), 1);
+                assert!(crate::attach::for_transcript(&files, "gpt").contains("Native file contents for the owner's AI prompt"));
+                let event = written.append_with_attachments_via_source(id, to, text, files, Some(computer), Some(source))?;
+                assert_eq!(written.load(id)?.last().unwrap().attachments, event.attachments, "the file is durable before the council is woken");
+                called.fetch_add(1, Ordering::SeqCst);
+                if fail_after_append { return Err("injected failure after attached journal write".into()); }
+                Ok(event)
+            }));
+            let message = packet("mirror-node", "human-file", payload);
+            assert!(owner.file(&message, "PC").is_err(), "a manifest cannot wake the council before all bytes arrive");
+            assert_eq!(wakes.load(Ordering::SeqCst), 0);
+            for (number, chunk) in chunks.iter().cloned().enumerate() {
+                owner.file(&packet("mirror-node", &format!("file-chunk-{number}"), chunk), "PC").unwrap();
+            }
+            let result = owner.file(&message, "PC");
+            assert_eq!(result.is_err(), fail_after_append);
+            let source = format!("ev:mirror-node/{}", reply.id);
+            let events = owner_store.load(&conversation).unwrap();
+            let saved = events.iter().find(|event| event.source_event.as_deref() == Some(source.as_str())).unwrap();
+            assert_eq!(saved.attachments.len(), 1);
+            assert_eq!(std::fs::read(&saved.attachments[0].path).unwrap(), bytes);
+            let saved_path = saved.attachments[0].path.clone();
+            assert_eq!(wakes.load(Ordering::SeqCst), 1);
+            assert_eq!(std::fs::read_dir(owner_store.files_dir(&conversation)).unwrap().count(), 1);
+
+            let restarted = Sync::new(owner_store.clone(), &owner_dir);
+            *restarted.me.lock().unwrap() = "owner-node".into();
+            // Replayed chunks can be discarded using completion proof, without creating a new
+            // saved file; post-append recovery validates the journal's original file instead.
+            for (number, chunk) in chunks.into_iter().enumerate() {
+                restarted.file(&packet("mirror-node", &format!("replayed-chunk-{number}"), chunk), "PC").unwrap();
+            }
+            assert!(restarted.file(&message, "PC").unwrap().is_none());
+            assert!(restarted.file(&message, "PC").unwrap().is_none());
+            assert_eq!(wakes.load(Ordering::SeqCst), 1);
+            let kept = owner_store.load(&conversation).unwrap();
+            assert_eq!(kept.len(), 2);
+            assert_eq!(kept[1].attachments[0].path, saved_path);
+            assert_eq!(std::fs::read_dir(owner_store.files_dir(&conversation)).unwrap().count(), 1);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn omitted_or_over_budget_human_reply_files_never_reach_dispatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!("peer-human-file-budget-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::new(root.join("conversations")).unwrap());
+        let owner = Sync::new(store.clone(), &root);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        let conversation = store.create("File budgets").unwrap().id;
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let called = wakes.clone();
+        let _ = owner.relay.set(Box::new(move |_, _, _, _, _, _| {
+            called.fetch_add(1, Ordering::SeqCst);
+            Err("dispatch must not run for incomplete files".into())
+        }));
+        let mut payload = serde_json::json!({
+            "conversation": conversation, "owner": "owner-node", "title": "", "id": "omitted-files",
+            "sender": "human", "kind": "message", "text": "Review these files", "attachments_omitted": 1,
+        });
+        assert!(owner.file(&packet("mirror-node", "omitted", payload.clone()), "PC").unwrap_err().contains("omitted"));
+        payload["attachments_omitted"] = Value::from(0);
+        let files: Vec<_> = (0..3).map(|index| SharedAttachment {
+            id: format!("{index:064x}"), name: format!("file-{index}.bin"), size: MAX_SYNC_ATTACHMENT_BYTES as u64,
+            chunks: MAX_SYNC_ATTACHMENT_BYTES.div_ceil(ATTACHMENT_CHUNK_BYTES) as u32, sha256: "a".repeat(64),
+        }).collect();
+        payload["attachments"] = serde_json::to_value(files).unwrap();
+        assert!(owner.file(&packet("mirror-node", "over-budget", payload), "PC").unwrap_err().contains("total byte limit"));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(store.load(&conversation).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_repairs_an_old_text_only_human_relay_without_another_message_or_wake() {
+        let root = std::env::temp_dir().join(format!("peer-human-file-repair-{}", uuid::Uuid::new_v4()));
+        let owner_dir = root.join("owner");
+        let mirror_dir = root.join("mirror");
+        let owner_store = Arc::new(Store::new(owner_dir.join("conversations")).unwrap());
+        let owner = Sync::new(owner_store.clone(), &owner_dir);
+        let mirror = Sync::new(Arc::new(Store::new(mirror_dir.join("conversations")).unwrap()), &mirror_dir);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        *mirror.me.lock().unwrap() = "mirror-node".into();
+        let conversation = owner_store.create("Repair old reverse file loss").unwrap().id;
+        let seed = owner_store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        let first = mirror.file(&packet("owner-node", "seed", owner.outgoing(&seed).unwrap()), "Mac").unwrap().unwrap();
+        let attachment = crate::attach::save(&mirror.store.files_dir(&first.conversation), "brief.txt", b"Retained original bytes").unwrap();
+        let reply = mirror.store.append_with_attachments(&first.conversation, vec![], "Read the retained file", vec![attachment]).unwrap();
+        let (chunks, payload) = mirror.outgoing_packets(&reply).unwrap();
+        let source = format!("ev:mirror-node/{}", reply.id);
+        let old = owner_store.append_with_attachments_via_source(&conversation, vec![], &reply.text, vec![], Some("PC"), Some(&source)).unwrap();
+        {
+            let mut mirrors = owner.mirrors.lock().unwrap();
+            mirrors.chat_relayed.insert(source.clone());
+            mirrors.filed.insert(source);
+            owner.save(&mirrors).unwrap();
+        }
+        let log = owner_store.dir().join(format!("{conversation}.jsonl"));
+        let before = std::fs::read(&log).unwrap();
+        for (number, chunk) in chunks.into_iter().enumerate() {
+            owner.file(&packet("mirror-node", &format!("old-file-chunk-{number}"), chunk), "PC").unwrap();
+        }
+        let message = packet("mirror-node", "old-file-manifest", payload);
+        let repaired = owner.file(&message, "PC").unwrap().expect("file metadata repair is published without dispatch");
+        assert_eq!(repaired.id, old.id);
+        assert_eq!(repaired.attachments.len(), 1);
+        assert_eq!(std::fs::read(&repaired.attachments[0].path).unwrap(), b"Retained original bytes");
+        assert_eq!(std::fs::read(&log).unwrap(), before, "the append-only journal is preserved");
+        assert_eq!(owner_store.load(&conversation).unwrap().len(), 2);
+        assert_eq!(owner_store.load(&conversation).unwrap()[1].attachments, repaired.attachments);
+        assert!(owner.file(&message, "PC").unwrap().is_none());
+        assert_eq!(std::fs::read_dir(owner_store.files_dir(&conversation)).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_failed_linked_reply_before_its_append_remains_retryable_after_restart() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let root = std::env::temp_dir().join(format!("peer-reply-retry-{}", uuid::Uuid::new_v4()));
@@ -2094,7 +2280,7 @@ mod tests {
         let sync = Arc::new(Sync::new(store.clone(), &root));
         *sync.me.lock().unwrap() = "owner-node".into();
         let weak = Arc::downgrade(&sync);
-        let _ = sync.relay.set(Box::new(move |_, _, _, _, _| {
+        let _ = sync.relay.set(Box::new(move |_, _, _, _, _, _| {
             assert!(weak.upgrade().unwrap().mirrors.try_lock().is_ok(), "the engine must not run under mirrors.lock");
             Err("injected failure before journal append".into())
         }));
@@ -2111,9 +2297,9 @@ mod tests {
         let wakes = Arc::new(AtomicUsize::new(0));
         let calls = wakes.clone();
         let written = store.clone();
-        let _ = restarted.relay.set(Box::new(move |id, text, to, computer, source| {
+        let _ = restarted.relay.set(Box::new(move |id, text, to, computer, source, attachments| {
             calls.fetch_add(1, Ordering::SeqCst);
-            written.append_with_attachments_via_source(id, to, text, vec![], Some(computer), Some(source))
+            written.append_with_attachments_via_source(id, to, text, attachments, Some(computer), Some(source))
         }));
         assert!(restarted.file(&incoming, "PC").unwrap().is_some());
         assert!(restarted.file(&incoming, "PC").unwrap().is_none());
@@ -2135,8 +2321,8 @@ mod tests {
         let wakes = Arc::new(AtomicUsize::new(0));
         let calls = wakes.clone();
         let written = store.clone();
-        let _ = sync.relay.set(Box::new(move |id, text, to, computer, source| {
-            written.append_with_attachments_via_source(id, to, text, vec![], Some(computer), Some(source))?;
+        let _ = sync.relay.set(Box::new(move |id, text, to, computer, source, attachments| {
+            written.append_with_attachments_via_source(id, to, text, attachments, Some(computer), Some(source))?;
             calls.fetch_add(1, Ordering::SeqCst);
             Err("injected failure after journal append".into())
         }));
@@ -2168,8 +2354,8 @@ mod tests {
             sync.save(&mirrors).unwrap();
         }
         let written = store.clone();
-        let _ = sync.relay.set(Box::new(move |id, text, to, computer, source| {
-            written.append_with_attachments_via_source(id, to, text, vec![], Some(computer), Some(source))
+        let _ = sync.relay.set(Box::new(move |id, text, to, computer, source, attachments| {
+            written.append_with_attachments_via_source(id, to, text, attachments, Some(computer), Some(source))
         }));
         let incoming = packet("mirror-node", "old-packet", serde_json::json!({
             "conversation": conversation, "owner": "owner-node", "title": "", "id": "old-reply",
@@ -2619,8 +2805,8 @@ mod tests {
         *a.me.lock().unwrap() = "node-a".into();
         *b.me.lock().unwrap() = "node-b".into();
         let store = a.store.clone();
-        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str| {
-            store.append_with_attachments_via_source(c, to, t, vec![], Some(pc), Some(source))
+        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>| {
+            store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
         }));
 
         let conv = a.store.create("Plans").unwrap();
@@ -3225,9 +3411,9 @@ mod tests {
         let relayed = Arc::new(Mutex::new(Vec::new()));
         let r = relayed.clone();
         let store = a.store.clone();
-        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str| {
+        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>| {
             r.lock().unwrap().push(t.to_string());
-            store.append_with_attachments_via_source(c, to, t, vec![], Some(pc), Some(source))
+            store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
         }));
         let conv = a.store.create("Plans").unwrap();
         let ask = a.store.append(&conv.id, "human", "message", vec![], "hello").unwrap();
