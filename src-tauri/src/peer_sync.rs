@@ -33,7 +33,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -116,6 +116,9 @@ pub struct Sync {
     lan_notes: crate::lan_notes::Inbox,
     path: PathBuf,
     mirrors: Mutex<Mirrors>,
+    /// Identity reads serve synchronous UI requests and must not wait for history filing,
+    /// attachment work or durable writes performed under `mirrors`.
+    mirror_origins: RwLock<HashMap<String, (String, String)>>,
     recent: Mutex<(HashSet<String>, VecDeque<String>)>,
     /// Per computer: send times of recently accepted messages, and when it was last paused.
     rate: Mutex<HashMap<String, (VecDeque<u64>, u64)>>,
@@ -237,12 +240,19 @@ type Reassign = Box<dyn Fn(&str, &[String]) -> Result<Option<Event>, String> + S
 impl Sync {
     pub fn new(store: Arc<Store>, link_dir: &Path) -> Self {
         let path = link_dir.join("mirrors.json");
-        let mirrors = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mirrors: Mirrors = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mirror_origins = mirrors.map.iter().map(|(key, local)| {
+            // Even an unreadable legacy origin remains a mirror/tombstone, just as map.values()
+            // previously reported it. Only origin() needs a parseable owner/conversation pair.
+            let origin = key.split_once('/').map(|(node, remote)| (node.to_string(), remote.to_string())).unwrap_or_default();
+            (local.clone(), origin)
+        }).collect();
         Sync {
             store,
             lan_notes: crate::lan_notes::Inbox::open(link_dir),
             path,
             mirrors: Mutex::new(mirrors),
+            mirror_origins: RwLock::new(mirror_origins),
             recent: Mutex::new((HashSet::new(), VecDeque::new())),
             rate: Mutex::new(HashMap::new()),
             me: Mutex::new(String::new()),
@@ -337,14 +347,22 @@ impl Sync {
     }
 
     fn is_mirror(&self, conversation: &str) -> bool {
-        self.mirrors.lock().unwrap().map.values().any(|v| v == conversation)
+        self.mirror_origins.read().unwrap().contains_key(conversation)
     }
 
     /// The owning computer's node id and its conversation id, if `conversation` is a mirror.
     fn origin(&self, conversation: &str) -> Option<(String, String)> {
-        let m = self.mirrors.lock().unwrap();
-        let key = m.map.iter().find(|(_, v)| *v == conversation)?.0;
-        key.split_once('/').map(|(n, c)| (n.to_string(), c.to_string()))
+        let index = self.mirror_origins.read().unwrap();
+        let origin = index.get(conversation)?;
+        if origin.0.is_empty() && origin.1.is_empty() { return None; }
+        Some(origin.clone())
+    }
+
+    /// Publish an identity only after its mapping has been saved. Never perform I/O or acquire
+    /// `mirrors` while holding this tiny index lock.
+    fn remember_mirror(&self, node: &str, remote: &str, local: &str) {
+        let identity = (node.to_string(), remote.to_string());
+        self.mirror_origins.write().unwrap().insert(local.to_string(), identity);
     }
 
     /// A live task uses the same canonical identity as shared chat messages: the owning node
@@ -1426,7 +1444,12 @@ impl Sync {
             None => {
                 let title = if shared.title.trim().is_empty() { "Conversation".to_string() } else { shared.title.clone() };
                 let meta = self.store.create(&format!("{title} ({computer})"))?;
-                m.map.insert(key, meta.id.clone());
+                m.map.insert(key.clone(), meta.id.clone());
+                if let Err(error) = self.save(&m) {
+                    m.map.remove(&key);
+                    return Err(error);
+                }
+                self.remember_mirror(&packet.node_id, &shared.conversation, &meta.id);
                 meta.id
             }
         };
@@ -2054,6 +2077,79 @@ mod tests {
             payload_sha256: String::new(),
             mac: String::new(),
         }
+    }
+
+    #[test]
+    fn mirror_identity_reads_do_not_wait_for_history_filing() {
+        let root = std::env::temp_dir().join(format!("peer-mirror-index-{}", uuid::Uuid::new_v4()));
+        let sync = Arc::new(Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root));
+        let remote = uuid::Uuid::new_v4().to_string();
+        let event = sync.file(&packet("node-other", "first", serde_json::json!({
+            "conversation": remote, "title": "Plans", "id": "message-1",
+            "sender": "human", "kind": "message", "text": "Shared history",
+        })), "Other computer").unwrap().unwrap();
+        let local = event.conversation;
+        let held = sync.mirrors.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = sync.clone();
+        let queried = local.clone();
+        let worker = std::thread::spawn(move || {
+            sender.send((
+                reader.is_mirror(&queried),
+                reader.origin(&queried),
+                reader.is_mirror("not-a-mirror"),
+                reader.origin("not-a-mirror"),
+            )).unwrap();
+        });
+        let observed = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        // Always release the filing lock before joining, so a regression fails without hanging.
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(
+            observed.unwrap(),
+            (true, Some(("node-other".into(), remote)), false, None),
+            "identity reads must finish while a history write still owns the mirrors mutex",
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mirror_identity_index_survives_restart_and_preserves_deletion_tombstones() {
+        let root = std::env::temp_dir().join(format!("peer-mirror-index-restart-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::new(root.join("c")).unwrap());
+        let sync = Sync::new(store.clone(), &root);
+        let remote = uuid::Uuid::new_v4().to_string();
+        let payload = serde_json::json!({
+            "conversation": remote, "title": "Plans", "id": "message-1",
+            "sender": "human", "kind": "message", "text": "Shared history",
+        });
+        let local = sync.file(&packet("node-other", "first", payload.clone()), "Other computer")
+            .unwrap().unwrap().conversation;
+        assert!(sync.is_mirror(&local), "a newly saved mapping immediately updates the index");
+        assert_eq!(sync.origin(&local), Some(("node-other".into(), remote.clone())));
+        store.delete(&local).unwrap();
+        drop(sync);
+
+        let reopened = Sync::new(store.clone(), &root);
+        assert!(reopened.is_mirror(&local), "a deleted mirror remains a durable identity tombstone");
+        assert_eq!(reopened.origin(&local), Some(("node-other".into(), remote)));
+        assert!(reopened.file(&packet("node-other", "late", payload), "Other computer").unwrap().is_none());
+        assert!(store.list().is_empty(), "late packets must not recreate the deleted chat");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_unreadable_legacy_origin_still_counts_as_a_mirror() {
+        let root = std::env::temp_dir().join(format!("peer-mirror-legacy-index-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::new(root.join("c")).unwrap());
+        let local = uuid::Uuid::new_v4().to_string();
+        let mut mirrors = Mirrors::default();
+        mirrors.map.insert("legacy-entry-without-separator".into(), local.clone());
+        std::fs::write(root.join("mirrors.json"), serde_json::to_vec(&mirrors).unwrap()).unwrap();
+        let sync = Sync::new(store, &root);
+        assert!(sync.is_mirror(&local));
+        assert_eq!(sync.origin(&local), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
