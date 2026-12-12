@@ -1,5 +1,5 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
-import { TypedText, TYPED_THEMES } from "./typed";
+import { TypedText } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
@@ -3097,7 +3097,6 @@ export default function App() {
   const answered = useMemo(() => answeredRequests(events), [events]);
   const unanswered = useMemo(() => pendingRequests(events, answered, requestFloor), [events, answered, requestFloor]);
   const unansweredCmds = useMemo(() => pendingCommands(events, ranCommands, requestFloor, OS), [events, ranCommands, requestFloor]);
-  const typedActivity = TYPED_THEMES.has(prefs.theme);
 
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
@@ -4307,7 +4306,8 @@ export default function App() {
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
                 <div className="thinking-title">Explainability</div>
-                <TypedText text={thinking ?? "Working"} enabled={typedActivity} />
+                {/* Every theme types the Explainability line out at Netrunner's pace (reduced motion turns it off). */}
+                <TypedText text={thinking ?? "Working"} enabled />
                 {turn && turn.rounds > 1 ? ` · round ${turn.round} of ${turn.rounds}` : ""}
                 <span className="cursor" aria-hidden="true">▍</span>
               </div>
