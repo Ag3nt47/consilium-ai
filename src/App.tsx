@@ -95,9 +95,9 @@ const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
 const ModulesPanel = lazy(() => import("./ModulesPanel"));
 
 const THEMES = [
-  { id: "glass", name: "visionOS Glass", note: "Frosted translucent glass, ambient glow" },
-  { id: "retro84", name: "Retro '84", note: "Neon grid, scanlines, glow" },
-  { id: "netrunner", name: "Netrunner", note: "Black, neon green, cyberpunk (default)" },
+  { id: "glass", name: "GlassOS", note: "Translucent spatial panes, soft depth and liquid highlights" },
+  { id: "retro84", name: "Retro '84", note: "Synthwave CRT, neon frames and terminal readouts" },
+  { id: "netrunner", name: "Netrunner", note: "Tactical cyberdeck HUD, chamfers and dense telemetry (default)" },
 ] as const;
 
 /** Official account/key and plan portals used by the approval-gated Add AI wizard. */
@@ -1065,7 +1065,8 @@ function AgentDot({
     : { ready: "Ready", signin: "Not signed in", missing: "Not installed", benched: "Out of usage" }[state];
   return (
     <div
-      className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${controls ? " has-controls" : ""}`}
+      className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
+      data-hud-node={agent.id.toUpperCase()}
       title={
         isFrozen
           ? "Stalled: no provider activity for 25 seconds"
@@ -3589,9 +3590,9 @@ export default function App() {
     },
     { id: "full-capacity", name: "Full Capacity Mode", hint: "Enable unrestricted file & shell access", run: () => fullCapacity() },
     { id: "discuss", name: discuss ? "Disable Discuss Mode" : "Enable Discuss Mode", hint: "Multi-round debate", run: () => toggleDiscuss(!discuss) },
-    { id: "theme-glass", name: "Theme: visionOS Glass", hint: "Frosted translucent glass", run: () => setPrefs((p) => ({ ...p, theme: "glass" })) },
-    { id: "theme-retro84", name: "Theme: Retro '84", hint: "Neon grid, scanlines, glow", run: () => setPrefs((p) => ({ ...p, theme: "retro84" })) },
-    { id: "theme-netrunner", name: "Theme: Netrunner", hint: "Black, neon green, cyberpunk", run: () => setPrefs((p) => ({ ...p, theme: "netrunner" })) },
+    { id: "theme-glass", name: "Theme: GlassOS", hint: "Translucent spatial panes and liquid glass", run: () => setPrefs((p) => ({ ...p, theme: "glass" })) },
+    { id: "theme-retro84", name: "Theme: Retro '84", hint: "Synthwave CRT, neon frames and terminal readouts", run: () => setPrefs((p) => ({ ...p, theme: "retro84" })) },
+    { id: "theme-netrunner", name: "Theme: Netrunner", hint: "Tactical cyberdeck HUD and dense telemetry", run: () => setPrefs((p) => ({ ...p, theme: "netrunner" })) },
   ], [current, discuss, members, openUsage, requestingStatus]);
 
   // Spoken commands: "Consilium, open settings", "Computer, open Safari", "Consilium, stop".
@@ -4207,7 +4208,7 @@ export default function App() {
           )}
           {visibleEvents.map((e) =>
             e.kind === "message" ? (
-              <article key={e.id} className={`msg from-${e.sender}`}>
+              <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}>
                 <div className="msg-head">
                   <span className="who">{senderName(e.sender, agents, e.via)}</span>
                   {e.to.length > 0 && e.sender === "human" && (

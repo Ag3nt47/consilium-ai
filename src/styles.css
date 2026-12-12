@@ -38,50 +38,52 @@
 }
 
 [data-theme="retro84"] {
-  --bg: #080b1a;
-  --bg-2: #0d1026;
-  --panel: #10142e;
-  --panel-raised: #181d3f;
-  --border: #3a2a6e;
-  --text: #e8e6ff;
-  --muted: #9a93c9;
-  --accent: #ff3cac;
-  --accent-text: #12041a;
-  --accent-soft: #ff3cac1f;
-  --c-human: #20e3ff;
+  --bg: #1a0b2e;
+  --bg-2: rgba(28, 9, 49, 0.94);
+  --panel: rgba(42, 12, 69, 0.9);
+  --panel-raised: rgba(59, 13, 84, 0.94);
+  --border: rgba(255, 42, 133, 0.54);
+  --text: #f8edff;
+  --muted: #b9a5c9;
+  --accent: #ff2a85;
+  --accent-text: #1a0b2e;
+  --accent-soft: #ff2a8526;
+  --c-human: #00f5d4;
   --c-gpt: #8b5cf6;
-  --c-claude: #ffcc66;
-  --danger: #ff5f7e;
-  --request: #ff2f5b;
-  --radius: 4px;
-  --radius-sm: 3px;
+  --c-claude: #ffd166;
+  --danger: #ff4d6d;
+  --request: #ffd166;
+  --task-done: #00f5d4;
+  --task-blocked: #ffd166;
+  --radius: 8px;
+  --radius-sm: 5px;
   --font: var(--mono);
   --brand-font: var(--mono);
-  --glow: 0 0 8px #ff3cac66, 0 0 18px #20e3ff22;
+  --glow: 0 0 8px #ff2a8580, 0 0 20px #00f5d438;
 }
 
 [data-theme="glass"] {
-  --bg: #0b0d14;
-  --bg-2: rgba(16, 20, 32, 0.65);
-  --panel: rgba(22, 27, 44, 0.55);
-  --panel-raised: rgba(32, 38, 60, 0.65);
-  --border: rgba(255, 255, 255, 0.08);
+  --bg: #08101a;
+  --bg-2: rgba(13, 20, 33, 0.62);
+  --panel: rgba(22, 31, 48, 0.58);
+  --panel-raised: rgba(35, 46, 67, 0.68);
+  --border: rgba(255, 255, 255, 0.13);
   --text: #f3f5fa;
-  --muted: #8b92a5;
-  --accent: #5e9eff;
+  --muted: #94a3b8;
+  --accent: #72aaff;
   --accent-text: #061126;
-  --accent-soft: rgba(94, 158, 255, 0.15);
+  --accent-soft: rgba(114, 170, 255, 0.16);
   --c-human: #e0e4f0;
   --c-gpt: #10a37f;
   --c-claude: #f59e0b;
   --c-gemini: #60a5fa;
   --danger: #f87171;
   --request: #ef4444;
-  --radius: 12px;
-  --radius-sm: 8px;
+  --radius: 18px;
+  --radius-sm: 14px;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
   --brand-font: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
-  --glow: 0 8px 32px rgba(0, 0, 0, 0.35);
+  --glow: 0 18px 48px rgba(0, 0, 0, 0.38);
   color-scheme: dark;
 }
 
@@ -1778,11 +1780,11 @@ pre {
 }
 
 [data-preview="glass"] .swatch {
-  background: linear-gradient(120deg, #0b0d14 0 40%, rgba(94, 158, 255, 0.7) 40% 70%, rgba(255, 255, 255, 0.8) 70%);
+  background: linear-gradient(120deg, #08101a 0 34%, rgba(114, 170, 255, 0.74) 34% 66%, rgba(235, 244, 255, 0.9) 66%);
 }
 
 [data-preview="retro84"] .swatch {
-  background: linear-gradient(120deg, #080b1a 0 35%, #ff3cac 35% 55%, #20e3ff 55% 75%, #8b5cf6 75%);
+  background: linear-gradient(120deg, #1a0b2e 0 32%, #3b0d54 32% 47%, #ff2a85 47% 66%, #00f5d4 66% 82%, #ffd166 82%);
 }
 
 .toggle {
@@ -2001,6 +2003,9 @@ pre {
   min-width: 0;
   padding-inline: 8px;
   font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .agent-gemini .agent-name,
@@ -3247,31 +3252,33 @@ button.attachment {
 
 /* ---------- Netrunner: pure black, neon green text, cyberpunk magenta/cyan highlights ---------- */
 [data-theme="netrunner"] {
-  --bg: #000000;
-  --bg-2: #030805;
-  --panel: #050d07;
-  --panel-raised: #0a1a0e;
-  --border: #13532a;
-  --text: #39ff88;
-  --muted: #1fae5c;
-  --accent: #00ff66;
-  --accent-text: #000000;
-  --accent-soft: #00ff6618;
-  --c-human: #b6ffcf;
-  --c-gpt: #00e5ff;
-  --c-claude: #ff2bd6;
-  --c-gemini: #f3ff3a;
-  --danger: #ff3b5c;
-  --request: #ff2050;
+  --bg: #090b0e;
+  --bg-2: #0c1014;
+  --panel: #0e1418;
+  --panel-raised: #121b20;
+  --border: #294047;
+  --text: #d5f7f2;
+  --muted: #6f9098;
+  --accent: #00f0ff;
+  --accent-text: #05090b;
+  --accent-soft: #00f0ff1a;
+  --c-human: #c7fff4;
+  --c-gpt: #2eff7b;
+  --c-claude: #00f0ff;
+  --c-gemini: #ffb000;
+  --danger: #ff2a6d;
+  --request: #ffb000;
+  --task-done: #2eff7b;
+  --task-blocked: #ffb000;
   --radius: 2px;
   --radius-sm: 1px;
-  --font: var(--mono);
-  --brand-font: var(--mono);
-  --glow: 0 0 6px #00ff6666, 0 0 16px #ff2bd622;
+  --font: "Avenir Next", "Segoe UI", Arial, sans-serif;
+  --brand-font: "Avenir Next Condensed", "Arial Narrow", "Bahnschrift Condensed", var(--mono);
+  --glow: 0 0 7px #00f0ff66, 0 0 18px #2eff7b22;
 }
 
 [data-preview="netrunner"] .swatch {
-  background: linear-gradient(120deg, #000 0 45%, #39ff88 45% 70%, #ff2bd6 70% 85%, #00e5ff 85%);
+  background: linear-gradient(120deg, #090b0e 0 44%, #294047 44% 58%, #00f0ff 58% 74%, #2eff7b 74% 88%, #ff2a6d 88%);
 }
 
 [data-theme="netrunner"] a {
@@ -4293,11 +4300,9 @@ button.attachment {
   -webkit-backdrop-filter: none;
 }
 
-/* visionOS Glass over the wallpaper or a live backdrop: the main pane has no fill at all, so
-   the background shows through edge to edge. Only the messages (and the thinking rows) keep a
-   light pane of frosted glass so they stay readable. The top bar and composer float on clear
-   glass with a soft text shadow. REQUEST boxes stay solid so Approve/Deny never fades. Stealth
-   is excluded because that mode promises an opaque, quiet UI. */
+/* GlassOS over the wallpaper or a live backdrop: the conversation canvas stays clear while
+   cards and chrome keep a cool, readable frost. REQUEST boxes stay solid so Approve/Deny never
+   fades. Stealth is excluded because that mode promises an opaque, quiet UI. */
 [data-theme="glass"] .main.has-wallpaper .messages,
 [data-theme="glass"] .app[data-backdrop]:not([data-backdrop="stealth"]) .messages {
   background: transparent;
@@ -4311,11 +4316,13 @@ button.attachment {
 }
 [data-theme="glass"] .main.has-wallpaper :is(.topbar, .composer),
 [data-theme="glass"] .app[data-backdrop]:not([data-backdrop="stealth"]) :is(.topbar, .composer) {
-  background: transparent;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  border-color: transparent;
-  box-shadow: none;
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.02) 45%),
+    rgba(13, 21, 35, 0.58);
+  border-color: rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 18px 48px rgba(0, 0, 0, 0.3);
+  backdrop-filter: blur(26px) saturate(150%);
+  -webkit-backdrop-filter: blur(26px) saturate(150%);
 }
 [data-theme="glass"] .main.has-wallpaper :is(.topbar, .composer) :is(h1, .btn, .chip, label, span),
 [data-theme="glass"] .app[data-backdrop]:not([data-backdrop="stealth"]) :is(.topbar, .composer) :is(h1, .btn, .chip, label, span) {
@@ -5128,4 +5135,493 @@ button.attachment {
 @keyframes folder-row-in { from { opacity: 0; transform: translateX(6px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) {
   .update-menu-pop, .update-menu-item, .folder-panel, .folder-row, .folder-actions { transition: none; animation: none; }
+}
+
+/* ========================================================================== */
+/* Theme identities                                                           */
+/* These are component languages, not palette swaps. They intentionally sit   */
+/* after the shared UI so each theme can own its geometry, depth and motion.   */
+/* ========================================================================== */
+
+/* ---------- GlassOS: translucent spatial panes ---------- */
+[data-theme="glass"] body {
+  background:
+    radial-gradient(circle at 18% 12%, rgba(88, 151, 255, 0.2), transparent 32%),
+    radial-gradient(circle at 84% 82%, rgba(114, 72, 190, 0.15), transparent 38%),
+    #08101a;
+}
+
+[data-theme="glass"] :is(.sidebar, .topbar, .composer, .modal, .msg, .thinking, .agent, .agent-progress, .pc-pressure, .wifi-strength, .settings-pane, .task-pop, .update-menu-pop, .folder-panel) {
+  border-color: rgba(255, 255, 255, 0.14);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.015) 42%),
+    var(--panel);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 1px 0 0 rgba(255, 255, 255, 0.07),
+    0 16px 42px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(24px) saturate(145%);
+  -webkit-backdrop-filter: blur(24px) saturate(145%);
+}
+
+[data-theme="glass"] .sidebar {
+  background:
+    linear-gradient(110deg, rgba(255, 255, 255, 0.08), transparent 38%),
+    rgba(10, 17, 29, 0.68);
+  padding: 18px 14px;
+}
+
+[data-theme="glass"] .topbar {
+  margin: 8px 10px 0;
+  padding: 7px 13px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 16px;
+}
+
+[data-theme="glass"] .composer {
+  margin: 0 10px 10px;
+  padding: 10px 14px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 18px;
+}
+
+[data-theme="glass"] :is(.msg, .thinking, .agent-progress, .agent, .pc-pressure, .wifi-strength, .settings-pane) {
+  border-radius: 16px;
+}
+
+[data-theme="glass"] .msg {
+  padding: 13px 16px 15px;
+  border-left-color: var(--sender);
+}
+
+[data-theme="glass"] .from-human {
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.025) 46%),
+    var(--panel-raised);
+}
+
+[data-theme="glass"] .agent {
+  padding: 10px 12px;
+  transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 220ms ease, box-shadow 220ms ease;
+}
+
+[data-theme="glass"] .agent:hover:not(:has(:is(button, input, select, a):hover)) {
+  transform: translateY(-2px);
+  border-color: rgba(255, 255, 255, 0.28);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.25),
+    0 22px 44px rgba(0, 0, 0, 0.34),
+    0 0 28px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+[data-theme="glass"] :is(.brand-version, .tokens-tag, .usage-label, .usage-forecast, .pc-pressure-val, .pc-pressure-sub, .wifi-strength, .when, .agent-load, .task-chip-count, .ci-badge, .pv-tab) {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-theme="glass"] :is(.section-label, .agent-kind, .usage-label, .usage-forecast, .to, .when, .muted) {
+  color: #94a3b8;
+}
+
+[data-theme="glass"] :is(.chip, .brand-version, .tokens-tag, .forecast-pill, .task-pill, .task-chip, .ci-badge, .pv-tab, .folder-tag) {
+  border-radius: 999px;
+}
+
+[data-theme="glass"] :is(.btn.primary, .btn.on, .chip.on, .autorun-toggle, .update-control-ready) {
+  border-radius: 999px;
+  background-image:
+    linear-gradient(112deg, transparent 12%, rgba(255, 255, 255, 0.24) 42%, transparent 68%),
+    linear-gradient(180deg, color-mix(in srgb, var(--accent) 86%, white), var(--accent));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38), 0 8px 24px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+[data-theme="glass"] :is(.composer textarea, .feature-request-field input, .feature-request-field textarea) {
+  border-radius: 18px;
+  background: rgba(16, 24, 39, 0.62);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+[data-theme="glass"] :is(.usage-track, .pc-pressure-track, .task-progress) {
+  overflow: visible;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.24);
+}
+
+[data-theme="glass"] :is(.usage-track > span, .pc-pressure-bar, .task-progress > div) {
+  position: relative;
+  border-radius: 999px;
+  box-shadow: 0 0 10px currentColor, 0 0 20px color-mix(in srgb, currentColor 34%, transparent);
+}
+
+[data-theme="glass"] :is(.usage-track > span, .pc-pressure-bar, .task-progress > div)::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 9px currentColor;
+  transform: translate(45%, -50%);
+}
+
+/* ---------- Netrunner: tactical cyberdeck HUD ---------- */
+[data-theme="netrunner"] body {
+  background: #090b0e;
+}
+
+[data-effects="on"][data-theme="netrunner"] .main {
+  background-color: #090b0e;
+  background-image:
+    linear-gradient(30deg, rgba(0, 240, 255, 0.035) 12%, transparent 12.5%, transparent 87%, rgba(0, 240, 255, 0.035) 87.5%),
+    linear-gradient(150deg, rgba(0, 240, 255, 0.035) 12%, transparent 12.5%, transparent 87%, rgba(0, 240, 255, 0.035) 87.5%),
+    linear-gradient(30deg, rgba(0, 240, 255, 0.035) 12%, transparent 12.5%, transparent 87%, rgba(0, 240, 255, 0.035) 87.5%),
+    linear-gradient(150deg, rgba(0, 240, 255, 0.035) 12%, transparent 12.5%, transparent 87%, rgba(0, 240, 255, 0.035) 87.5%),
+    linear-gradient(60deg, rgba(46, 255, 123, 0.025) 25%, transparent 25.5%, transparent 75%, rgba(46, 255, 123, 0.025) 75%);
+  background-position: 0 0, 0 0, 24px 42px, 24px 42px, 0 0;
+  background-size: 48px 84px;
+}
+
+[data-effects="on"][data-theme="netrunner"] .main.has-wallpaper {
+  background:
+    linear-gradient(rgba(9, 11, 14, 0.42), rgba(9, 11, 14, 0.64)),
+    linear-gradient(30deg, rgba(0, 240, 255, 0.055) 12%, transparent 12.5%, transparent 87%, rgba(0, 240, 255, 0.055) 87.5%),
+    linear-gradient(150deg, rgba(46, 255, 123, 0.045) 12%, transparent 12.5%, transparent 87%, rgba(46, 255, 123, 0.045) 87.5%),
+    var(--bing-wallpaper) center / cover no-repeat fixed,
+    #090b0e;
+  background-size: auto, 48px 84px, 48px 84px, cover, auto;
+}
+
+[data-effects="on"][data-theme="netrunner"] .fx-scanlines {
+  background: repeating-linear-gradient(to bottom, transparent 0 3px, rgba(0, 240, 255, 0.025) 3px 4px);
+}
+
+[data-theme="netrunner"] .sidebar {
+  background:
+    linear-gradient(90deg, transparent calc(100% - 1px), rgba(0, 240, 255, 0.32) 100%),
+    repeating-linear-gradient(0deg, transparent 0 23px, rgba(86, 112, 120, 0.07) 23px 24px),
+    #0c1014;
+}
+
+[data-theme="netrunner"] :is(.agent, .msg, .thinking, .agent-progress, .pc-pressure, .wifi-strength, .modal, .settings-pane, .task-pop, .command-box) {
+  --hud-cut: 10px;
+  position: relative;
+  border-radius: 0;
+  border-color: #294047;
+  background-color: rgba(12, 18, 22, 0.96);
+  background-image:
+    linear-gradient(var(--accent), var(--accent)),
+    linear-gradient(var(--accent), var(--accent)),
+    linear-gradient(#2eff7b, #2eff7b),
+    linear-gradient(#2eff7b, #2eff7b);
+  background-repeat: no-repeat;
+  background-position: left top, left top, right bottom, right bottom;
+  background-size: 13px 1px, 1px 13px, 13px 1px, 1px 13px;
+  clip-path: polygon(0 0, calc(100% - var(--hud-cut)) 0, 100% var(--hud-cut), 100% 100%, var(--hud-cut) 100%, 0 calc(100% - var(--hud-cut)));
+  box-shadow: inset 0 0 0 1px rgba(0, 240, 255, 0.035);
+}
+
+[data-theme="netrunner"] .msg {
+  padding-top: 16px;
+  border-left-color: var(--sender);
+}
+
+[data-theme="netrunner"] .agent {
+  padding-top: 15px;
+}
+
+[data-theme="netrunner"] .agent::after,
+[data-theme="netrunner"] .msg::after {
+  content: "[" attr(data-hud-node) "]";
+  position: absolute;
+  top: 2px;
+  right: 15px;
+  color: var(--accent);
+  font: 700 8px/1 var(--mono);
+  letter-spacing: 0.12em;
+  opacity: 0.68;
+  pointer-events: none;
+}
+
+[data-theme="netrunner"] :is(.brand-name, .section-label, .topbar h1, .agent-name, .agent-state, .command-lang, .folder-panel-head, .pc-pressure-title, .task-current-label) {
+  font-family: var(--brand-font);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+[data-theme="netrunner"] :is(.usage-label, .usage-forecast, .agent-kind, .when, .tokens-tag, .pc-pressure-val, .pc-pressure-sub, .agent-load, .ci-badge, .pv-tab) {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.035em;
+}
+
+[data-theme="netrunner"] :is(.usage-track, .pc-pressure-track, .task-progress) {
+  border-radius: 0;
+  background: #172126;
+  box-shadow: inset 0 0 0 1px #294047;
+}
+
+[data-theme="netrunner"] :is(.usage-track > span, .pc-pressure-bar, .task-progress > div) {
+  border-radius: 0;
+  background-image: repeating-linear-gradient(90deg, transparent 0 10px, #090b0e 10px 13px);
+  box-shadow: 0 0 7px currentColor;
+}
+
+[data-theme="netrunner"] :is(.btn, .chip, .theme-card, .folder-row, .update-menu-item) {
+  border-radius: 0;
+  transition-duration: 70ms;
+  transition-timing-function: steps(1, end);
+}
+
+[data-theme="netrunner"] .btn {
+  clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px));
+  text-transform: uppercase;
+  letter-spacing: 0.045em;
+}
+
+[data-theme="netrunner"] :is(.btn.primary, .chip.on, .folder-check.on) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  box-shadow: 0 0 12px rgba(0, 240, 255, 0.28);
+}
+
+[data-theme="netrunner"] .request {
+  background: #211700;
+  border-color: #ffb000;
+  color: #ffe4aa;
+  box-shadow: inset 3px 0 0 #ffb000, 0 0 14px rgba(255, 176, 0, 0.14);
+}
+
+[data-theme="netrunner"] .agent-exhausted,
+[data-theme="netrunner"] .agent-frozen {
+  border-color: #ff2a6d;
+  background-color: #1a0c13;
+  box-shadow: inset 3px 0 0 #ff2a6d, 0 0 16px rgba(255, 42, 109, 0.16);
+}
+
+[data-theme="netrunner"] .agent-working .dot-working {
+  position: relative;
+}
+
+[data-theme="netrunner"] .agent-working .dot-working::after {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border: 1px solid #2eff7b;
+  border-radius: 50%;
+  animation: hud-ping 900ms steps(4, end) infinite;
+}
+
+[data-theme="netrunner"] .agent-working .agent-state::after {
+  content: " // 0xA1";
+  color: #2eff7b;
+  font: 700 8px var(--mono);
+  letter-spacing: 0.06em;
+}
+
+[data-theme="netrunner"] .agent-frozen .agent-state::after {
+  content: " // 0xEE";
+  color: #ff2a6d;
+  font: 700 8px var(--mono);
+}
+
+[data-effects="on"][data-theme="netrunner"] .msg {
+  animation: hud-acquire 160ms steps(2, end);
+}
+
+[data-theme="netrunner"] :is(.update-menu-pop, .folder-panel, .folder-actions) {
+  border-radius: 0;
+  border-color: #294047;
+  background: rgba(9, 13, 16, 0.98);
+  box-shadow: 8px 8px 0 rgba(0, 240, 255, 0.055), 0 0 24px rgba(0, 240, 255, 0.1);
+}
+
+@keyframes hud-ping {
+  0% { opacity: 1; transform: scale(0.7); }
+  100% { opacity: 0; transform: scale(1.65); }
+}
+
+@keyframes hud-acquire {
+  0% { border-color: #00f0ff; filter: brightness(1.5); }
+  50% { border-color: #2eff7b; }
+  100% { filter: none; }
+}
+
+/* ---------- Retro '84: synthwave CRT console ---------- */
+[data-theme="retro84"] body {
+  background:
+    radial-gradient(ellipse at 50% 105%, rgba(255, 42, 133, 0.36), transparent 46%),
+    linear-gradient(155deg, #1a0b2e 0%, #3b0d54 100%);
+}
+
+[data-theme="retro84"] .main {
+  position: relative;
+  isolation: isolate;
+  background:
+    radial-gradient(ellipse at 50% 115%, rgba(255, 42, 133, 0.2), transparent 48%),
+    linear-gradient(180deg, rgba(26, 11, 46, 0.72), rgba(59, 13, 84, 0.82));
+}
+
+[data-effects="on"][data-theme="retro84"] .main.has-wallpaper {
+  background:
+    linear-gradient(180deg, rgba(26, 11, 46, 0.28), rgba(59, 13, 84, 0.62)),
+    linear-gradient(to bottom, transparent 58%, rgba(255, 42, 133, 0.19) 100%),
+    repeating-linear-gradient(to right, rgba(0, 245, 212, 0.075) 0 1px, transparent 1px 64px),
+    var(--bing-wallpaper) center / cover no-repeat fixed,
+    #1a0b2e;
+}
+
+[data-effects="on"][data-theme="retro84"] .main::before {
+  content: "";
+  position: absolute;
+  inset: 54% 0 0;
+  pointer-events: none;
+  opacity: 0.24;
+  background:
+    repeating-linear-gradient(90deg, rgba(0, 245, 212, 0.28) 0 1px, transparent 1px 54px),
+    repeating-linear-gradient(0deg, rgba(255, 42, 133, 0.34) 0 1px, transparent 1px 28px);
+  transform: perspective(420px) rotateX(58deg) scale(1.35);
+  transform-origin: 50% 100%;
+}
+
+[data-effects="on"][data-theme="retro84"] .fx-scanlines {
+  background:
+    repeating-linear-gradient(to bottom, transparent 0 3px, rgba(255, 42, 133, 0.045) 3px 4px),
+    repeating-linear-gradient(to right, transparent 0 7px, rgba(0, 245, 212, 0.018) 7px 8px);
+}
+
+[data-theme="retro84"] .sidebar {
+  background:
+    linear-gradient(180deg, rgba(255, 42, 133, 0.11), transparent 30%),
+    rgba(26, 11, 46, 0.94);
+  border-right-color: rgba(0, 245, 212, 0.5);
+  box-shadow: 9px 0 30px rgba(255, 42, 133, 0.1);
+}
+
+[data-theme="retro84"] :is(.agent, .msg, .thinking, .agent-progress, .composer, .modal, .settings-pane, .pc-pressure, .wifi-strength, .command-box, .task-pop) {
+  position: relative;
+  border-color: rgba(255, 42, 133, 0.58);
+  background-color: rgba(29, 9, 50, 0.9);
+  box-shadow:
+    inset 0 0 20px rgba(139, 92, 246, 0.1),
+    0 0 9px rgba(255, 42, 133, 0.2),
+    0 0 22px rgba(0, 245, 212, 0.06);
+}
+
+[data-theme="retro84"] :is(.agent, .msg, .thinking, .agent-progress, .composer, .modal, .command-box)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-top: 1px solid rgba(0, 245, 212, 0.75);
+  border-bottom: 1px solid rgba(255, 42, 133, 0.74);
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0.72;
+}
+
+[data-theme="retro84"] .msg {
+  border-left-color: var(--sender);
+}
+
+[data-theme="retro84"] :is(.brand-name, .topbar h1, .section-label, .who) {
+  text-transform: uppercase;
+  letter-spacing: 0.075em;
+  text-shadow: 0 0 7px currentColor;
+}
+
+[data-theme="retro84"] .agent-name {
+  text-transform: uppercase;
+  letter-spacing: 0;
+  text-shadow: 0 0 7px currentColor;
+}
+
+[data-theme="retro84"] :is(.body, .command-box, pre, code, .tokens-tag, .usage-label, .usage-forecast, .pc-pressure-val, .pc-pressure-sub, .agent-load, .when) {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-theme="retro84"] .command-box {
+  background: rgba(6, 4, 19, 0.94);
+  border-color: #00f5d4;
+  color: #c9fff7;
+  box-shadow: inset 0 0 22px rgba(0, 245, 212, 0.08), 0 0 16px rgba(0, 245, 212, 0.16);
+}
+
+[data-theme="retro84"] :is(.btn.primary, .update-control-ready) {
+  background: #ff2a85;
+  border-color: #ff2a85;
+  color: #1a0b2e;
+  box-shadow: 0 0 8px rgba(255, 42, 133, 0.75), 0 0 24px rgba(255, 42, 133, 0.3);
+  text-transform: uppercase;
+  letter-spacing: 0.045em;
+}
+
+[data-theme="retro84"] :is(.chip.on, .folder-check.on, .task-item.done .task-meta, .task-progress-done, .check-ok) {
+  color: #00f5d4;
+  border-color: #00f5d4;
+  text-shadow: 0 0 7px rgba(0, 245, 212, 0.8);
+}
+
+[data-theme="retro84"] .persona-chips .chip {
+  color: #ffd166;
+  border-color: rgba(255, 209, 102, 0.55);
+}
+
+[data-theme="retro84"] :is(.persona-chips .chip.on, .chip-warn, .agent-state.benched, .task-item.blocked .task-meta, .forecast-chance) {
+  color: #ffd166;
+  border-color: #ffd166;
+  text-shadow: 0 0 7px rgba(255, 209, 102, 0.72);
+}
+
+[data-theme="retro84"] :is(.usage-track, .pc-pressure-track, .task-progress) {
+  background: rgba(4, 3, 14, 0.76);
+  border: 1px solid rgba(0, 245, 212, 0.24);
+  box-shadow: inset 0 0 7px rgba(0, 245, 212, 0.12);
+}
+
+[data-theme="retro84"] :is(.usage-track > span, .pc-pressure-bar, .task-progress > div) {
+  box-shadow: 0 0 8px currentColor, 0 0 18px currentColor;
+}
+
+[data-theme="retro84"] :is(.topbar, .composer) {
+  border-color: rgba(0, 245, 212, 0.38);
+}
+
+[data-theme="retro84"] :is(.update-menu-pop, .folder-panel, .folder-actions) {
+  background:
+    linear-gradient(145deg, rgba(255, 42, 133, 0.13), transparent 48%),
+    rgba(26, 7, 46, 0.97);
+  border-color: rgba(0, 245, 212, 0.5);
+  box-shadow: 0 0 14px rgba(255, 42, 133, 0.25), 0 0 28px rgba(0, 245, 212, 0.1);
+}
+
+/* Effects-off and reduced-motion still retain each theme's geometry and hierarchy. */
+@media (prefers-reduced-motion: reduce) {
+  [data-theme="glass"] .agent,
+  [data-theme="netrunner"] :is(.agent, .msg, .btn, .chip, .folder-row, .update-menu-item),
+  [data-theme="retro84"] :is(.agent, .msg, .btn, .chip) {
+    transition: none;
+    animation: none;
+  }
+
+  [data-theme="glass"] .agent:hover:not(:has(:is(button, input, select, a):hover)) {
+    transform: none;
+  }
+
+  [data-theme="netrunner"] .agent-working .dot-working::after {
+    animation: none;
+    opacity: 0.72;
+    transform: none;
+  }
+}
+
+[data-effects="off"][data-theme="netrunner"] .agent-working .dot-working::after,
+[data-effects="off"][data-theme="retro84"] .main::before {
+  display: none;
 }
