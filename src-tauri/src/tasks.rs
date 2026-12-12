@@ -94,6 +94,39 @@ impl Priority {
     }
 }
 
+/// Expected provider usage for one task. This is deliberately coarse: it guides which cloud AI
+/// claims work without pretending Consilium can predict exact tokens.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Heavy,
+    #[default]
+    Normal,
+    Light,
+}
+
+impl Effort {
+    fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
+
+    pub fn weight(self) -> usize {
+        match self {
+            Self::Heavy => 3,
+            Self::Normal => 2,
+            Self::Light => 1,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Heavy => "heavy",
+            Self::Normal => "normal",
+            Self::Light => "light",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Task {
     pub id: u32,
@@ -104,6 +137,9 @@ pub struct Task {
     pub status: Status,
     #[serde(default, skip_serializing_if = "Priority::is_normal")]
     pub priority: Priority,
+    /// Coarse provider-usage cost used by capacity-aware allocation.
+    #[serde(default, skip_serializing_if = "Effort::is_normal")]
+    pub effort: Effort,
     /// Why it's blocked, if it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -224,6 +260,8 @@ pub enum Op {
         owner: Option<String>,
         #[serde(default)]
         priority: Priority,
+        #[serde(default)]
+        effort: Effort,
     },
     /// Take a task and start it; a title that matches nothing becomes a new task.
     Take {
@@ -252,6 +290,10 @@ pub enum Op {
     Priority {
         task: String,
         priority: Priority,
+    },
+    Effort {
+        task: String,
+        effort: Effort,
     },
 }
 
