@@ -19,7 +19,7 @@ test("Modules is a first-class sidebar dialog backed by a registered typed comma
 
 test("module actions use ordinary attachments and council sends, not a manifest process runner", () => {
   assert.match(panel, /api\.attachFiles\(conversation, paths\)/);
-  assert.match(app, /api\.send\(current, prompt, to, discuss \? rounds : 1, false, attachments\)/);
+  assert.match(app, /api\.send\(current, prompt, to, composerRounds\(\), false, attachments\)/);
   assert.doesNotMatch(registry, /std::process::Command|tokio::process::Command/);
   assert.match(registry, /deny_unknown_fields/);
   assert.match(registry, /symlink_metadata/);

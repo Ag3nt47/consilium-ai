@@ -56,6 +56,8 @@ import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemble
 import { updateControl } from "./update-control.mjs";
 import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
 import { installHoverTips } from "./tooltip";
+import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX, wrappedFocusIndex } from "./feature-request.mjs";
+import { composerRoundCount, composerTargetIds } from "./composer-routing.mjs";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
 import { LinkIndicator, LinkSettings } from "./link";
@@ -118,7 +120,7 @@ const backdropModes = { rain: "Matrix code rain", static: "Static glass", stealt
 const defaultBackdrop: BackdropPrefs = { enabled: false, mode: "rain", filter: "all", opacity: 22, speed: 100, fps: 30 };
 const nextBackdrop = (mode: BackdropMode): BackdropMode => mode === "rain" ? "static" : mode === "static" ? "stealth" : "rain";
 
-type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; autoApplyUi: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs };
+type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; autoApplyUi: boolean; showComposerTools: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs };
 const PREFS_KEY = "consilium.prefs";
 /** macOS shows one update button in the main window: no banner, no separate Request / Apply /
  *  Update Now buttons and no sidebar emblem. Updates there come from GitHub's releases. */
@@ -127,7 +129,7 @@ const REQUEST_FLOOR_KEY = "consilium.request-floor.v2";
 
 function loadPrefs(): Prefs {
   // New installs start in Netrunner; anyone who has already picked a theme keeps it.
-  const defaults: Prefs = { theme: "netrunner", effects: true, autoUpdate: true, autoApplyUi: true, bingWallpaper: true, dailyTokenWarning: 0, backdrop: defaultBackdrop };
+  const defaults: Prefs = { theme: "netrunner", effects: true, autoUpdate: true, autoApplyUi: true, showComposerTools: false, bingWallpaper: true, dailyTokenWarning: 0, backdrop: defaultBackdrop };
   // Demo mode (README screenshots) uses Netrunner unless ?theme= says otherwise.
   if (!IN_APP) return { ...defaults, theme: knownTheme(demoTheme) ? demoTheme! : "netrunner", autoUpdate: false };
   try {
@@ -1537,6 +1539,12 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
   const [showModules, setShowModules] = useState(false);
+  const [showFeatureRequest, setShowFeatureRequest] = useState(false);
+  const [featureName, setFeatureName] = useState("");
+  const [featureDescription, setFeatureDescription] = useState("");
+  const [featureRequestError, setFeatureRequestError] = useState("");
+  const [featureRequestBusy, setFeatureRequestBusy] = useState(false);
+  const featureRequestTrigger = useRef<HTMLButtonElement>(null);
   const [quickSummonAvailable, setQuickSummonAvailable] = useState(false);
   const [addPanel, setAddPanel] = useState<"choose" | "ai" | "device" | null>(!IN_APP && demoAddAi ? "ai" : null);
   const addTrigger = useRef<HTMLButtonElement>(null);
@@ -1605,6 +1613,53 @@ export default function App() {
   const [downloadError, setDownloadError] = useState("");
   const [requestingInstallers, setRequestingInstallers] = useState(false);
   const [installerRequest, setInstallerRequest] = useState<{ message: string; url?: string } | null>(null);
+
+  function closeFeatureRequest() {
+    if (featureRequestBusy) return;
+    setShowFeatureRequest(false);
+    setFeatureRequestError("");
+    requestAnimationFrame(() => featureRequestTrigger.current?.focus());
+  }
+
+  async function submitFeatureRequest() {
+    if (!current || !members.length) {
+      setFeatureRequestError("Open a conversation with at least one AI first.");
+      return;
+    }
+    let prompt: string;
+    try {
+      prompt = buildFeatureRequest(featureName, featureDescription);
+    } catch (error) {
+      setFeatureRequestError(String(error instanceof Error ? error.message : error));
+      return;
+    }
+    const recipients = composerTargetIds(
+      members.map((member) => member.id),
+      [],
+      false,
+      members.filter(isExhausted).map((member) => member.id),
+    );
+    if (!recipients.length) {
+      setFeatureRequestError("Every council member is out of usage. Try again after one becomes available.");
+      return;
+    }
+    setFeatureRequestBusy(true);
+    setFeatureRequestError("");
+    ownSendRef.current = true;
+    try {
+      await api.send(current, prompt, recipients, 1);
+      setShowFeatureRequest(false);
+      setFeatureName("");
+      setFeatureDescription("");
+      setToast("Feature request sent to the council");
+      setTimeout(() => setToast(null), 3500);
+    } catch (error) {
+      ownSendRef.current = false;
+      setFeatureRequestError(`Couldn't send the feature request: ${error}`);
+    } finally {
+      setFeatureRequestBusy(false);
+    }
+  }
 
   async function buildInstallers() {
     setRequestingInstallers(true);
@@ -2464,6 +2519,15 @@ export default function App() {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exhaustedKey]);
+  // Compact mode has no visible targeting or Discuss state. In that mode every available member
+  // gets one answer, regardless of choices left over from an older session or command-palette use.
+  const composerTargets = () => composerTargetIds(
+    members.map((member) => member.id),
+    targets,
+    prefs.showComposerTools,
+    members.filter(isExhausted).map((member) => member.id),
+  );
+  const composerRounds = () => composerRoundCount(prefs.showComposerTools, discuss, rounds);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
 
   // Sending while the AIs are answering doesn't interrupt them: they read it and carry on. Stop interrupts.
@@ -2471,7 +2535,7 @@ export default function App() {
     const text = draftBox.current?.get() ?? "";
     if (budgetCheck.current || (!budgetChecked && budgetWarning) || (!text.trim() && !pending.length)) return;
     const limit = prefs.dailyTokenWarning;
-    if (!budgetChecked && current && discuss && !busy && Number.isSafeInteger(limit) && limit > 0) {
+    if (!budgetChecked && current && prefs.showComposerTools && discuss && !busy && Number.isSafeInteger(limit) && limit > 0) {
       budgetCheck.current = true;
       let message = "";
       try {
@@ -2514,9 +2578,9 @@ export default function App() {
     // If the app's engine doesn't answer, say so instead of leaving the box empty and silent.
     const slow = window.setTimeout(() => setError("Your message is taking unusually long to send. It will appear here once Consilium accepts it."), 15000);
     try {
-      const to = targets.filter((t) => members.some((m) => m.id === t));
+      const to = composerTargets();
       ownSendRef.current = true;
-      await api.send(id, withPersona(text, persona), to, discuss ? rounds : 1, false, files);
+      await api.send(id, withPersona(text, prefs.showComposerTools ? persona : ""), to, composerRounds(), false, files);
       setError((e) => (e?.startsWith("Your message is taking") ? null : e));
     } catch (e) {
       ownSendRef.current = false;
@@ -2530,10 +2594,10 @@ export default function App() {
 
   async function launchModule(prompt: string, attachments: Attachment[]) {
     if (!current) throw new Error("open a conversation first");
-    const to = targets.filter((target) => members.some((member) => member.id === target));
+    const to = composerTargets();
     ownSendRef.current = true;
     try {
-      await api.send(current, prompt, to, discuss ? rounds : 1, false, attachments);
+      await api.send(current, prompt, to, composerRounds(), false, attachments);
     } catch (error) {
       ownSendRef.current = false;
       throw error;
@@ -2712,9 +2776,9 @@ export default function App() {
   sendTextRef.current = (text: string) => {
     if (!current) return;
     setHeard("");
-    const to = targets.filter((t) => members.some((m) => m.id === t));
+    const to = composerTargets();
     ownSendRef.current = true;
-    api.send(current, text, to, discuss ? rounds : 1).catch((e) => setError(String(e)));
+    api.send(current, text, to, composerRounds()).catch((e) => setError(String(e)));
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
@@ -2811,9 +2875,9 @@ export default function App() {
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
       if (always) setCouncil(await api.saveApproval(request));
-      const selected = targets.filter((t) => members.some((m) => m.id === t));
+      const selected = composerTargets();
       const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, decisionText(request, approved), to, discuss ? rounds : 1);
+      await api.send(current, decisionText(request, approved), to, composerRounds());
     } catch (e) {
       setError(String(e));
     } finally {
@@ -2832,9 +2896,9 @@ export default function App() {
     setError(null);
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
-      const selected = targets.filter((t) => members.some((m) => m.id === t));
+      const selected = composerTargets();
       const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, responseText(request, response), to, discuss ? rounds : 1);
+      await api.send(current, responseText(request, response), to, composerRounds());
     } catch (e) {
       setError(String(e));
       throw e;
@@ -4177,28 +4241,47 @@ export default function App() {
               autoRun={!!council?.auto_run_commands || chatAutoRun}
             />
           )}
-          <div className="composer-controls collapsible-ask">
-            <span className="section-label">Ask</span>
-            {members.map((a) => (
-              <label
-                key={a.id}
-                className={`chip chip-${a.id} ${targets.includes(a.id) ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}`}
-                title={isExhausted(a) ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.` : undefined}
-              >
-                <input type="checkbox" checked={targets.includes(a.id)} onChange={() => toggleTarget(a.id)} />
-                {a.name}
-                {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
-              </label>
-            ))}
+          <div className="composer-controls collapsible-ask composer-feature-bar">
+            {prefs.showComposerTools && (
+              <>
+                <span className="section-label">Ask</span>
+                {members.map((a) => (
+                  <label
+                    key={a.id}
+                    className={`chip chip-${a.id} ${targets.includes(a.id) ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}`}
+                    title={isExhausted(a) ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.` : undefined}
+                  >
+                    <input type="checkbox" checked={targets.includes(a.id)} onChange={() => toggleTarget(a.id)} />
+                    {a.name}
+                    {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
+                  </label>
+                ))}
+              </>
+            )}
             <span className="spacer" />
+            {(prefs.showComposerTools || totalUnanswered > 0) && (
+              <button
+                type="button"
+                className="btn small respond-request"
+                disabled={totalUnanswered === 0}
+                onClick={jumpToNextRequest}
+                title={totalUnanswered ? `Scroll to the next request or command waiting for you in the chat (${totalUnanswered} waiting); press again for the one after` : "No unanswered requests"}
+              >
+                Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
+              </button>
+            )}
             <button
+              ref={featureRequestTrigger}
               type="button"
-              className="btn small respond-request"
-              disabled={totalUnanswered === 0}
-              onClick={jumpToNextRequest}
-              title={totalUnanswered ? `Scroll to the next request or command waiting for you in the chat (${totalUnanswered} waiting); press again for the one after` : "No unanswered requests"}
+              className="btn small add-feature"
+              onClick={() => {
+                setFeatureRequestError("");
+                setShowFeatureRequest(true);
+              }}
+              title="Describe a new button or feature and send it to the council to build"
+              aria-haspopup="dialog"
             >
-              Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
+              <span aria-hidden="true">＋</span> Add Button/Feature
             </button>
             {ONE_UPDATE_CONTROL ? (
               <button
@@ -4274,29 +4357,35 @@ export default function App() {
                 Auto-run / auto-approve off · turn on
               </button>
             )}
-            <button
-              className={`btn small voice-toggle ${voice ? "on" : ""}`}
-              onClick={() => switchVoice(!voice)}
-              disabled={!current}
-              title={voice ? "Back to reading and typing; the AIs write normally again" : "Speak to the council and hear the AIs' replies read aloud; the AIs switch to short spoken answers"}
-            >
-              {voice ? "Switch to Text Chat" : "Switch to Voice Chat"}
-            </button>
-            <label className={`chip ${discuss ? "on" : ""}`} title="Let the AIs respond to each other for several rounds">
-              <input type="checkbox" checked={discuss} onChange={(e) => toggleDiscuss(e.target.checked)} />
-              Discuss
-            </label>
-            {discuss && (
-              <label className="rounds">
-                rounds
-                <input
-                  type="number"
-                  min={2}
-                  max={8}
-                  value={rounds}
-                  onChange={(e) => setRounds(Math.max(2, Math.min(8, Number(e.target.value) || 2)))}
-                />
-              </label>
+            {(prefs.showComposerTools || voice) && (
+              <button
+                className={`btn small voice-toggle ${voice ? "on" : ""}`}
+                onClick={() => switchVoice(!voice)}
+                disabled={!current}
+                title={voice ? "Back to reading and typing; the AIs write normally again" : "Speak to the council and hear the AIs' replies read aloud; the AIs switch to short spoken answers"}
+              >
+                {voice ? "Switch to Text Chat" : "Switch to Voice Chat"}
+              </button>
+            )}
+            {prefs.showComposerTools && (
+              <>
+                <label className={`chip ${discuss ? "on" : ""}`} title="Let the AIs respond to each other for several rounds">
+                  <input type="checkbox" checked={discuss} onChange={(e) => toggleDiscuss(e.target.checked)} />
+                  Discuss
+                </label>
+                {discuss && (
+                  <label className="rounds">
+                    rounds
+                    <input
+                      type="number"
+                      min={2}
+                      max={8}
+                      value={rounds}
+                      onChange={(e) => setRounds(Math.max(2, Math.min(8, Number(e.target.value) || 2)))}
+                    />
+                  </label>
+                )}
+              </>
             )}
           </div>
           {pending.length > 0 && (
@@ -4369,7 +4458,7 @@ export default function App() {
               </div>
             </div>
           )}
-          <PersonaChips value={persona} onChange={setPersona} />
+          {prefs.showComposerTools && <PersonaChips value={persona} onChange={setPersona} />}
           <div className="composer-row">
             <DraftBox
               ref={draftBox}
@@ -4456,6 +4545,83 @@ export default function App() {
           </div>
         </aside>
       )}
+      {showFeatureRequest && (
+        <div className="modal-backdrop feature-request-backdrop" onClick={closeFeatureRequest}>
+          <form
+            className="modal feature-request-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="feature-request-title"
+            onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                closeFeatureRequest();
+                return;
+              }
+              if (event.key !== "Tab") return;
+              const focusable = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+                'input:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
+              )).filter((element) => !element.hasAttribute("hidden"));
+              const next = wrappedFocusIndex(
+                focusable.indexOf(document.activeElement as HTMLElement),
+                focusable.length,
+                event.shiftKey,
+              );
+              if (next >= 0) {
+                event.preventDefault();
+                focusable[next].focus();
+              }
+            }}
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitFeatureRequest();
+            }}
+          >
+            <h2 id="feature-request-title">Add Button/Feature</h2>
+            <p className="muted small">
+              Describe what should appear and how it should behave. Add sends the request to every council member with usage available.
+            </p>
+            <label className="feature-request-field">
+              <span>Name</span>
+              <input
+                autoFocus
+                value={featureName}
+                maxLength={FEATURE_NAME_MAX}
+                disabled={featureRequestBusy}
+                onChange={(event) => setFeatureName(event.target.value)}
+                placeholder="Example: Compare Branches"
+              />
+            </label>
+            <label className="feature-request-field">
+              <span>Description</span>
+              <textarea
+                value={featureDescription}
+                maxLength={FEATURE_DESCRIPTION_MAX}
+                disabled={featureRequestBusy}
+                onChange={(event) => setFeatureDescription(event.target.value)}
+                placeholder="What it should do, where it belongs, and any interaction or visual details…"
+                rows={6}
+              />
+            </label>
+            <div className="feature-request-count muted small">
+              {featureDescription.length.toLocaleString()} / {FEATURE_DESCRIPTION_MAX.toLocaleString()}
+            </div>
+            {featureRequestError && <p className="error small" role="alert">{featureRequestError}</p>}
+            <div className="row end">
+              <button type="button" className="btn ghost" disabled={featureRequestBusy} onClick={closeFeatureRequest}>Cancel</button>
+              <button
+                type="submit"
+                className="btn primary"
+                disabled={featureRequestBusy || !featureName.trim() || !featureDescription.trim()}
+              >
+                {featureRequestBusy ? "Sending…" : "Add"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
       {showSettings && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
@@ -4486,6 +4652,14 @@ export default function App() {
             <label className="toggle">
               <input type="checkbox" checked={prefs.effects} onChange={(e) => setPrefs({ ...prefs, effects: e.target.checked })} />
               Visual effects (scanlines, glow and animation in neon themes)
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={prefs.showComposerTools}
+                onChange={(e) => setPrefs({ ...prefs, showComposerTools: e.target.checked })}
+              />
+              Show persona and advanced chat controls (AI targeting, voice and discussion)
             </label>
             <label className="toggle">
               <input

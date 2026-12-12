@@ -10,6 +10,10 @@
   path once per prompt instead of twice. Prompt preparation now reads council settings once per
   answer instead of reparsing the same file for each setting; large log compaction no longer makes
   a full-size character-vector copy.
+- Keep the composer compact by default, with the persona, AI targeting, voice and discussion
+  controls available through an Appearance setting.
+- Add a focused Button/Feature request dialog that validates the name and description, then sends
+  the implementation request to the current council under its normal permissions and review flow.
 
 ## 0.3.74
 
