@@ -202,7 +202,7 @@ pub fn github_projects(root: &Path) -> Result<Vec<GithubProject>, String> {
             }
         }
     }
-    found.sort_by(|a, b| a.github.to_lowercase().cmp(&b.github.to_lowercase()));
+    found.sort_by_key(|a| a.github.to_lowercase());
     found.truncate(INVENTORY_PROJECTS);
     Ok(found)
 }
