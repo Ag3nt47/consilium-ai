@@ -1284,7 +1284,7 @@ const ADAPTIVE_MODE_HELP: Record<SystemPressure["adaptive_mode"], string> = {
   full: "Full: every effect on and the most AIs at once, because this PC has room to spare.",
 };
 
-/** Minimal Wi-Fi strength bar under PC pressure: 0-100% link quality from signal strength, red to green. */
+/** Minimal Wi-Fi strength bar inside the System Status box, under PC pressure: 0-100% link quality from signal strength, red to green. */
 function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
   if (!wifi) return null;
   const pct = wifi.connected ? Math.min(100, Math.max(0, Math.round(wifi.percent))) : 0;
@@ -2568,12 +2568,12 @@ export default function App() {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exhaustedKey]);
-  // Compact mode has no visible targeting or Discuss state. In that mode every available member
-  // gets one answer, regardless of choices left over from an older session or command-palette use.
+  // The AI chips above the chat box are always visible, so the chosen chips always decide who answers.
+  // Compact mode still hides Discuss, so a hidden Discuss state can't turn a message into a debate.
   const composerTargets = () => composerTargetIds(
     members.map((member) => member.id),
     targets,
-    prefs.showComposerTools,
+    true,
     members.filter(isExhausted).map((member) => member.id),
   );
   const composerRounds = () => composerRoundCount(prefs.showComposerTools, discuss, rounds);
@@ -3937,8 +3937,13 @@ export default function App() {
           </div>
         </div>
         <div className="sidebar-foot">
-        <ResourcePressureGauge pressure={pressure} names={agentNames} />
-        <WifiStrengthBar wifi={wifi} />
+        {(pressure || wifi) && (
+          <section className="system-status" aria-labelledby="system-status-title">
+            <div id="system-status-title" className="system-status-title">System Status</div>
+            <ResourcePressureGauge pressure={pressure} names={agentNames} />
+            <WifiStrengthBar wifi={wifi} />
+          </section>
+        )}
         {prefs.backdrop.enabled && (
           <button type="button" className="btn ghost small-btn" title="Cycle the performance backdrop (Ctrl+Shift+M)"
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>
@@ -4334,8 +4339,8 @@ export default function App() {
             />
           )}
           <div className="composer-controls collapsible-ask composer-feature-bar">
-            {prefs.showComposerTools && (
-              <>
+            {/* The AI chips stay visible even with the advanced controls hidden. */}
+            <>
                 <span className="section-label">Ask</span>
                 {members.map((a) => (
                   <label
@@ -4348,8 +4353,7 @@ export default function App() {
                     {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
                   </label>
                 ))}
-              </>
-            )}
+            </>
             <span className="spacer" />
             {(prefs.showComposerTools || totalUnanswered > 0) && (
               <button
@@ -4759,7 +4763,7 @@ export default function App() {
                 checked={prefs.showComposerTools}
                 onChange={(e) => setPrefs({ ...prefs, showComposerTools: e.target.checked })}
               />
-              Show persona and advanced chat controls (AI targeting, voice and discussion)
+              Show persona and advanced chat controls (voice and discussion)
             </label>
             <label className="toggle">
               <input

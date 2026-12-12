@@ -2676,6 +2676,41 @@ button.attachment {
 .wifi-strength .pc-pressure-header { margin-bottom: 3px; }
 .wifi-strength .pc-pressure-track { height: 3px; }
 
+/* System Status box: one panel (styled like the old PC pressure box) holding PC pressure and Wi-Fi.
+   The rows inside are flat so each theme frames only the outer box. */
+.system-status {
+  margin: 10px 0 6px 0;
+  padding: 7px 10px 6px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  backdrop-filter: blur(8px);
+}
+.system-status-title {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted, #8e8ea0);
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  margin-bottom: 4px;
+}
+.sidebar .system-status > :is(.pc-pressure, .wifi-strength) {
+  margin: 0;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  clip-path: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.sidebar .system-status > .wifi-strength {
+  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  padding-top: 5px;
+}
+.sidebar .system-status > .pc-pressure:hover { background: rgba(127, 127, 127, 0.08); }
+
 /* Detailed PC pressure summary, opened by clicking the sidebar meter. */
 .pc-detail h2 { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .pc-detail-label { font-size: 13px; font-weight: 500; }
@@ -5151,7 +5186,7 @@ button.attachment {
     #08101a;
 }
 
-[data-theme="glass"] :is(.sidebar, .topbar, .composer, .modal, .msg, .thinking, .agent, .agent-progress, .pc-pressure, .wifi-strength, .settings-pane, .task-pop, .update-menu-pop, .folder-panel) {
+[data-theme="glass"] :is(.sidebar, .topbar, .composer, .modal, .msg, .thinking, .agent, .agent-progress, .system-status, .settings-pane, .task-pop, .update-menu-pop, .folder-panel) {
   border-color: rgba(255, 255, 255, 0.14);
   background:
     linear-gradient(145deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.015) 42%),
@@ -5185,7 +5220,7 @@ button.attachment {
   border-radius: 18px;
 }
 
-[data-theme="glass"] :is(.msg, .thinking, .agent-progress, .agent, .pc-pressure, .wifi-strength, .settings-pane) {
+[data-theme="glass"] :is(.msg, .thinking, .agent-progress, .agent, .system-status, .settings-pane) {
   border-radius: 16px;
 }
 
@@ -5307,7 +5342,7 @@ button.attachment {
     #0c1014;
 }
 
-[data-theme="netrunner"] :is(.agent, .msg, .thinking, .agent-progress, .pc-pressure, .wifi-strength, .modal, .settings-pane, .task-pop, .command-box) {
+[data-theme="netrunner"] :is(.agent, .msg, .thinking, .agent-progress, .system-status, .modal, .settings-pane, .task-pop, .command-box) {
   --hud-cut: 10px;
   position: relative;
   border-radius: 0;
@@ -5504,7 +5539,7 @@ button.attachment {
   box-shadow: 9px 0 30px rgba(255, 42, 133, 0.1);
 }
 
-[data-theme="retro84"] :is(.agent, .msg, .thinking, .agent-progress, .composer, .modal, .settings-pane, .pc-pressure, .wifi-strength, .command-box, .task-pop) {
+[data-theme="retro84"] :is(.agent, .msg, .thinking, .agent-progress, .composer, .modal, .settings-pane, .system-status, .command-box, .task-pop) {
   position: relative;
   border-color: rgba(255, 42, 133, 0.58);
   background-color: rgba(29, 9, 50, 0.9);

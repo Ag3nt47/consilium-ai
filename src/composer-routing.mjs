@@ -2,7 +2,7 @@
 
 /**
  * Advanced mode honors the visible AI chips, including an exhausted AI the human explicitly
- * re-enabled. Compact mode has no visible chip state, so it addresses every available member.
+ * re-enabled. With controlsVisible false (no chip state shown) it addresses every available member.
  */
 export function composerTargetIds(memberIds, selectedIds, controlsVisible, exhaustedIds = []) {
   const members = new Set(memberIds);
