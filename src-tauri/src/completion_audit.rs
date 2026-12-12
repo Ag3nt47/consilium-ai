@@ -2,10 +2,14 @@
 //! to compare everything the human asked for in the chat with the board, so a request that never
 //! became a task (or was only partly done) is caught instead of silently dropped.
 //!
-//! To keep it cheap, Consilium does the gathering itself: it writes every message the human sent
-//! (not approvals, command reports or the AIs' replies) and the whole board, finished tasks
-//! included, to one file in the conversation's files folder, and wakes only the AI with the most
-//! plan usage left. That AI adds a `TASK:` line for each gap, or answers PASS.
+//! To keep it cheap, Consilium does the gathering itself: it writes the whole board, finished tasks
+//! included, and the whole conversation (every message in full, attachments listed, with the
+//! human's requests marked) to one file in the conversation's files folder, and wakes only the AI
+//! with the most plan usage left. That AI adds a `TASK:` line for each gap, or answers PASS.
+//!
+//! The board is shared with linked computers, so it is judged whole, not just this computer's
+//! part, and only the computer that made the board's last change runs the check, so two
+//! computers don't both start one.
 //!
 //! It runs once each time the board reaches 100%: a check that adds nothing isn't repeated until
 //! the board changes again, and at most `MAX_PER_HUMAN_MESSAGE` checks run between two messages
@@ -22,8 +26,6 @@ pub const PREFIX: &str = "Completion check";
 pub const FILE: &str = "completion-check.md";
 /// Checks allowed between two messages from the human.
 pub const MAX_PER_HUMAN_MESSAGE: usize = 3;
-/// Longest a single human message is quoted in the file, in characters.
-const MAX_MESSAGE_CHARS: usize = 4000;
 
 fn is_check_note(e: &Event) -> bool {
     e.sender == CONSILIUM && e.via.is_none() && e.text.starts_with(PREFIX)
@@ -43,11 +45,23 @@ fn is_human_request(e: &Event) -> bool {
         || t.starts_with("Denied:"))
 }
 
+/// Whether the board's newest change was made on another linked computer. Owners and authors
+/// from elsewhere carry the computer's name ("claude-lukes-mbp"); local ones are bare ids.
+fn last_change_is_remote(board: &Board) -> bool {
+    board
+        .tasks
+        .iter()
+        .max_by_key(|t| (t.updated, t.id))
+        .is_some_and(|t| crate::tasks::owner_agent(&t.by).is_some() && crate::agents::by_id(&t.by).is_none())
+}
+
 /// Whether the board has just reached 100% and hasn't been checked since it last changed.
+/// `board` must be the whole shared board, not this computer's part of it.
 pub fn due(events: &[Event], board: &Board) -> bool {
     if board.tasks.is_empty()
         || board.tasks.iter().any(|t| matches!(t.status, Status::Todo | Status::Doing))
         || !board.tasks.iter().any(|t| t.status == Status::Done)
+        || last_change_is_remote(board)
     {
         return false;
     }
@@ -78,16 +92,36 @@ fn status_word(s: Status) -> &'static str {
     }
 }
 
-fn clip(text: &str) -> String {
-    let text = text.trim();
-    if text.chars().count() <= MAX_MESSAGE_CHARS {
-        return text.to_string();
-    }
-    let cut: String = text.chars().take(MAX_MESSAGE_CHARS).collect();
-    format!("{cut}\n[… cut at {MAX_MESSAGE_CHARS} characters]")
+fn is_command_report(e: &Event) -> bool {
+    e.sender == "human"
+        && (e.text.starts_with(crate::autocontinue::RAN) || e.text.starts_with(crate::autocontinue::DENIED))
 }
 
-/// The file's contents: the whole board, then every human message, oldest first.
+/// What goes in the transcript: every message and status note, in full, except command-box
+/// reports (raw command output) and earlier completion checks.
+fn in_transcript(e: &Event) -> bool {
+    matches!(e.kind.as_str(), "message" | "system")
+        && !e.text.trim().is_empty()
+        && !is_command_report(e)
+        && !is_check_note(e)
+}
+
+fn who(e: &Event) -> String {
+    let name = if e.sender == "human" {
+        "Human"
+    } else if e.sender == CONSILIUM {
+        "Consilium"
+    } else {
+        crate::agents::by_id(&e.sender).map_or(e.sender.as_str(), |a| a.name)
+    };
+    match e.via.as_deref() {
+        Some(via) => format!("{name} ({via})"),
+        None => name.to_string(),
+    }
+}
+
+/// The file's contents: the whole board, then the whole conversation, oldest first, with each
+/// human request marked so it can be compared with the board.
 pub fn render(events: &[Event], board: &Board) -> String {
     let mut out = String::from("# Completion check\n\n## Task board (all tasks)\n\n");
     let mut tasks: Vec<_> = board.tasks.iter().collect();
@@ -100,14 +134,30 @@ pub fn render(events: &[Event], board: &Board) -> String {
         }
         out.push('\n');
     }
-    out.push_str("\n## Everything the human asked, oldest first\n");
-    let mut n = 0;
-    for e in events.iter().filter(|e| is_human_request(e)) {
-        n += 1;
-        out.push_str(&format!("\n### {n} · event {} · ts {}\n\n{}\n", e.id, e.ts, clip(&e.text)));
+    out.push_str(
+        "\n## Conversation, oldest first\n\nEvery message is complete. Entries marked REQUEST are what the human \
+         asked for; the AIs' messages and Consilium's notes are the evidence of what was done. Command-box output is \
+         left out.\n",
+    );
+    let mut requests = 0;
+    for e in events.iter().filter(|e| in_transcript(e)) {
+        let mark = if is_human_request(e) {
+            requests += 1;
+            format!(" · REQUEST {requests}")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("\n### {}{mark} · event {} · ts {}\n\n{}\n", who(e), e.id, e.ts, e.text.trim()));
+        for a in &e.attachments {
+            out.push_str(&format!("\n- Attachment: {} ({}, {} bytes) at {}", a.name, a.kind, a.size, a.path));
+            if let Some(text) = a.text_path.as_deref() {
+                out.push_str(&format!("; its text: {text}"));
+            }
+            out.push('\n');
+        }
     }
-    if n == 0 {
-        out.push_str("\n(none)\n");
+    if requests == 0 {
+        out.push_str("\n(The human has asked for nothing in this conversation.)\n");
     }
     out
 }
@@ -126,8 +176,8 @@ pub fn note(board: &Board, auditor_name: &str, file: &Path) -> String {
     let blocked = board.tasks.iter().filter(|t| t.status == Status::Blocked).count();
     let blocked = if blocked > 0 { format!(" ({blocked} blocked)") } else { String::new() };
     format!(
-        "{PREFIX}: every task on the board is finished: {done} done{blocked}. {auditor_name}, read {} . It lists the \
-         whole board and every message the human sent in this chat. Compare each request, including follow-ups and \
+        "{PREFIX}: every task on the board is finished: {done} done{blocked}. {auditor_name}, read {} . It holds the \
+         whole board and the whole conversation, with each of the human's requests marked. Compare each request, including follow-ups and \
          details added in later messages, with the board and with what was actually merged or shipped. For each one \
          that has no task, or was only partly done, add it with a TASK: add line and take it or hand it to someone. \
          Don't re-add finished work, requests the human withdrew or answered themselves, or plain questions that \
@@ -216,22 +266,53 @@ mod tests {
     }
 
     #[test]
-    fn file_lists_human_requests_and_the_whole_board() {
+    fn an_open_task_anywhere_on_the_shared_board_holds_the_check() {
+        let events = vec![ev(1, 10, "human", "Build it")];
+        let mut elsewhere = task(2, Status::Doing, 20);
+        elsewhere.owner = Some("gpt-msi-agent47".into());
+        assert!(!due(&events, &board(vec![task(1, Status::Done, 20), elsewhere])), "another computer's AI");
+        let mut off = task(2, Status::Doing, 20);
+        off.owner = Some("gemini".into());
+        assert!(!due(&events, &board(vec![task(1, Status::Done, 20), off])), "an AI that is out of usage");
+    }
+
+    #[test]
+    fn only_the_computer_that_finished_the_board_runs_the_check() {
+        let events = vec![ev(1, 10, "human", "Build it")];
+        let mut theirs = task(2, Status::Done, 30);
+        theirs.by = "gpt-msi-agent47".into();
+        assert!(!due(&events, &board(vec![task(1, Status::Done, 20), theirs.clone()])), "finished over there");
+        theirs.updated = 10;
+        assert!(due(&events, &board(vec![task(1, Status::Done, 20), theirs])), "finished here");
+    }
+
+    #[test]
+    fn file_holds_the_whole_conversation_with_requests_marked() {
+        let long = "x".repeat(10_000);
+        let mut with_file = ev(6, 6, "human", "Use this design");
+        with_file.attachments = vec![serde_json::from_value(serde_json::json!({
+            "name": "spec.pdf", "path": "/files/spec.pdf", "kind": "pdf", "size": 2048
+        }))
+        .unwrap()];
         let events = vec![
             ev(1, 1, "human", "Add a Wi-Fi bar"),
             ev(2, 2, "claude", "Done in PR #480"),
             ev(3, 3, "human", "Approved: Release v0.3.75?"),
             ev(4, 4, "human", "Ran command from Claude's message (exit 0)"),
-            ev(5, 5, "human", "Also add a delete button"),
+            ev(5, 5, "human", &long),
+            with_file,
+            ev(7, 7, CONSILIUM, "Completion check: earlier"),
         ];
         let mut t = task(7, Status::Blocked, 9);
         t.note = Some("needs a key".into());
         let text = render(&events, &board(vec![task(3, Status::Done, 9), t]));
         assert!(text.contains("- #3 [done · claude] Task 3"));
         assert!(text.contains("- #7 [blocked · claude] Task 7 (note: needs a key)"));
-        assert!(text.contains("Add a Wi-Fi bar") && text.contains("Also add a delete button"));
-        assert!(!text.contains("PR #480") && !text.contains("Approved:") && !text.contains("Ran command"));
-        let long = "x".repeat(MAX_MESSAGE_CHARS + 50);
-        assert!(render(&[ev(1, 1, "human", &long)], &board(vec![])).contains("[… cut at"));
+        assert!(text.contains("### Human · REQUEST 1 · event e1") && text.contains("Add a Wi-Fi bar"));
+        assert!(text.contains("### Claude · event e2") && text.contains("Done in PR #480"), "AI evidence kept");
+        assert!(text.contains("Approved: Release v0.3.75?") && !text.contains("REQUEST 4"));
+        assert!(text.contains(&long), "long messages aren't cut");
+        assert!(text.contains("REQUEST 3") && text.contains("Attachment: spec.pdf (pdf, 2048 bytes) at /files/spec.pdf"));
+        assert!(!text.contains("Ran command") && !text.contains("Completion check: earlier"));
     }
 }

@@ -763,14 +763,18 @@ impl Engine {
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
         // The board just reached 100%: before stopping, have one AI compare every request in the
         // chat with the board, so nothing the human asked for is silently dropped.
-        if crate::completion_audit::due(&events, &local) {
+        // Judge the whole shared board (localized, nothing filtered out): a task still open under
+        // an AI that is switched off, out of usage or on another computer means it isn't 100% yet.
+        let mut whole = board.clone();
+        crate::tasks::localize(&mut whole, &prompt::here_slug(), None);
+        if crate::completion_audit::due(&events, &whole) {
             let usage = crate::usage::load(&self.data);
             let auditor = crate::completion_audit::pick(&members, |id| usage.agents.get(id).map(|u| u.remaining_percent));
             if let Some(auditor) = auditor {
-                match crate::completion_audit::write(&self.store.files_dir(conv), &events, &board) {
+                match crate::completion_audit::write(&self.store.files_dir(conv), &events, &whole) {
                     Ok(path) => {
                         let name = agents::by_id(&auditor).map_or(auditor.as_str(), |a| a.name);
-                        let note = crate::completion_audit::note(&board, name, &path);
+                        let note = crate::completion_audit::note(&whole, name, &path);
                         let _ = self.note_for_targets(conv, &note, vec![auditor]);
                         return;
                     }

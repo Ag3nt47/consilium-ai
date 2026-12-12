@@ -2,10 +2,13 @@
 
 ## Unreleased
 
-- When every task on the board is finished, Consilium writes the whole board and every message the
-  human sent to `completion-check.md` and asks the AI with the most plan usage left to compare
-  them, adding a task for any request that was missed or only partly done. It runs once each time
-  the board reaches 100%, and at most three times between two messages from the human.
+- When every task on the shared board is finished (including tasks of AIs that are switched off,
+  out of usage or on a linked computer), Consilium writes the whole board and the whole
+  conversation, every message in full with attachments listed and the human's requests marked, to
+  `completion-check.md`, and asks the AI with the most plan usage left to compare them, adding a
+  task for any request that was missed or only partly done. Only the computer that made the
+  board's last change runs it. It runs once each time the board reaches 100%, and at most three
+  times between two messages from the human.
 
 ## 0.3.75
 
