@@ -653,6 +653,12 @@ export const demoApi = {
     { path: "/demo/consilium-ai", github: "demo/consilium-ai" },
     { path: "/demo/glass-tv", github: "demo/glass-tv" },
   ],
+  ciStatusOf: async (_workspace: string, paths: string[]) =>
+    paths.map((path, i) => ({
+      project: path.split("/").pop() ?? path, path, branch: "main", commit: i ? "4c1d2e9" : "9a2f1b0",
+      state: i ? "fail" : "pass", failed: i ? ["CI › Rust core (windows-latest)"] : [], runs: 2,
+      url: null, detail: null, checked_at: Date.now(),
+    })),
   restartApp: async () => undefined,
   setAutoInstallUpdates: async () => undefined,
   stageReleaseUpdate: async () => undefined,
