@@ -911,8 +911,8 @@ const appApi = {
   uiUpdateApply: () => invoke<string>("ui_update_apply"),
   /** Tells the app this page started, so it isn't rolled back. */
   uiLoaded: () => invoke<string | null>("ui_loaded"),
-  /** Fetches today's Bing wallpaper metadata and image data URL. */
-  getDailyWallpaper: () => invoke<DailyWallpaper | null>("get_daily_wallpaper"),
+  /** Fetches the Bing wallpaper from `index` days ago (0 = today): metadata and image data URL. */
+  getDailyWallpaper: (index = 0) => invoke<DailyWallpaper | null>("get_daily_wallpaper", { index }),
   /** Reads the most recent session safety snapshot ledger. */
   sessionSafetyStatus: () => invoke<SafetyLedger | null>("session_safety_status"),
   /** Restores a repository's session safety snapshot (merges tracked stash and restores untracked files). */
@@ -938,6 +938,8 @@ export interface DailyWallpaper {
   title?: string;
   copyright?: string;
   date: string;
+  /** Days before today (0 = today). */
+  index?: number;
 }
 
 export interface StagedUpdate {

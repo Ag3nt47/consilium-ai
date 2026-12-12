@@ -3073,6 +3073,83 @@ button.attachment {
   flex-wrap: wrap;
 }
 
+.wallpaper-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.wallpaper-nav-day { min-width: 74px; text-align: center; }
+
+/* Side preview card shown after Bing Previous/Next; sits above the Settings dialog. */
+.wallpaper-peek {
+  position: fixed;
+  top: 50%;
+  right: 24px;
+  z-index: 10001;
+  width: 320px;
+  border-radius: 16px;
+  overflow: hidden;
+  background: rgba(10, 14, 26, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  color: #e2e8f0;
+  transform: translateY(-50%);
+  animation: wallpaper-peek-in 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes wallpaper-peek-in {
+  from { opacity: 0; transform: translate(28px, -50%) scale(0.97); }
+  to { opacity: 1; transform: translate(0, -50%) scale(1); }
+}
+.wallpaper-peek-frame { aspect-ratio: 16 / 9; background: rgba(255, 255, 255, 0.04); }
+.wallpaper-peek-frame img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  animation: wallpaper-peek-fade 360ms ease;
+}
+@keyframes wallpaper-peek-fade { from { opacity: 0; } to { opacity: 1; } }
+.wallpaper-peek-placeholder {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  text-align: center;
+  font-size: 12px;
+  color: #94a3b8;
+}
+.wallpaper-peek.loading .wallpaper-peek-placeholder { animation: wallpaper-peek-pulse 1.2s ease-in-out infinite; }
+@keyframes wallpaper-peek-pulse { 50% { opacity: 0.45; } }
+.wallpaper-peek-meta { padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 3px; }
+.wallpaper-peek-day { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent, #93c5fd); }
+.wallpaper-peek-title { font-size: 14px; font-weight: 600; }
+.wallpaper-peek-sub { font-size: 11px; color: #94a3b8; overflow-wrap: anywhere; }
+.wallpaper-peek-close {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: 1;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+@media (max-width: 720px) {
+  .wallpaper-peek { width: min(320px, calc(100vw - 32px)); right: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wallpaper-peek,
+  .wallpaper-peek-frame img,
+  .wallpaper-peek.loading .wallpaper-peek-placeholder { animation: none; }
+}
+
 /* Messaging setup panel (from the top-left indicator and in Settings) */
 .msg-setup { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .msg-status-row { display: flex; align-items: center; gap: 8px; max-width: none; cursor: default; padding: 6px 10px; border-radius: 10px; font-size: 12px; }

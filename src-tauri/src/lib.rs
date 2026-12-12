@@ -1625,19 +1625,22 @@ fn security_scan_run(state: State<AppState>) -> Result<security_scan::ScanStatus
     state.security.request_run()
 }
 
-/// Fetches today's Bing daily wallpaper and caches it locally, returning a base64 data URL.
+/// Fetches the Bing wallpaper from `index` days ago (0 or omitted = today) and caches it locally,
+/// returning a base64 data URL. Offline, today's request falls back to the newest cached image;
+/// older days have no reliable offline match, so they report nothing instead of a wrong picture.
 #[tauri::command]
-async fn get_daily_wallpaper() -> Result<Option<wallpaper::DailyWallpaper>, String> {
+async fn get_daily_wallpaper(index: Option<u8>) -> Result<Option<wallpaper::DailyWallpaper>, String> {
+    let index = index.unwrap_or(0).min(wallpaper::BING_MAX_INDEX);
     let client = reqwest::Client::builder()
         .user_agent("ConsiliumDesktopApp/1.0")
         .build()
         .map_err(|e| format!("failed to create HTTP client: {e}"))?;
 
     let dir = wallpaper::wallpaper_dir();
-    match wallpaper::fetch_and_cache_daily_wallpaper(&client, &dir).await {
+    match wallpaper::fetch_and_cache_wallpaper(&client, &dir, index).await {
         Ok(wp) => Ok(Some(wp)),
         Err(e) => {
-            if let Some(fallback) = wallpaper::get_fallback_wallpaper(&dir) {
+            if let Some(fallback) = (index == 0).then(|| wallpaper::get_fallback_wallpaper(&dir)).flatten() {
                 Ok(Some(fallback))
             } else {
                 eprintln!("wallpaper fetch error: {e}");

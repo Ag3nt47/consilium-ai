@@ -7,6 +7,7 @@ import { advanceStart, earlierStart, initialStart, startForIndex } from "./trans
 import { mergeConversationEvent } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement, resetsAvailableLabel } from "./reset-forecast.mjs";
+import { BING_MAX_INDEX, formatBingDate, stepWallpaperIndex, wallpaperDayLabel } from "./wallpaper-nav.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
@@ -1517,6 +1518,11 @@ export default function App() {
   const [branchesOpen, setBranchesOpen] = useState(false);
   const [wallpaper, setWallpaper] = useState<DailyWallpaper | null>(null);
   const [wallpaperRefresh, setWallpaperRefresh] = useState(0);
+  /** Which Bing archive day is shown: 0 = today, up to 7 days back. */
+  const [wallpaperIndex, setWallpaperIndex] = useState(0);
+  /** The side preview card shown after Previous/Next, with the day it is waiting for. */
+  const [wallpaperPeek, setWallpaperPeek] = useState<{ index: number; status: "loading" | "ready" | "failed" } | null>(null);
+  const wallpaperPeekTimer = useRef<number | undefined>(undefined);
   const setPersona = (id: string) => {
     setPersonaState(id);
     savePersona(id);
@@ -1765,9 +1771,14 @@ export default function App() {
       lastDay = day;
       lastAttempt = now.getTime();
       pending = true;
-      api.getDailyWallpaper().then((next) => {
-        if (!disposed && next) setWallpaper(next);
-      }).catch(() => undefined).finally(() => { pending = false; });
+      const index = wallpaperIndex;
+      const settle = (status: "ready" | "failed") =>
+        setWallpaperPeek((peek) => (peek && peek.index === index ? { ...peek, status } : peek));
+      api.getDailyWallpaper(index).then((next) => {
+        if (disposed) return;
+        if (next) setWallpaper(next);
+        settle(next ? "ready" : "failed");
+      }).catch(() => { if (!disposed) settle("failed"); }).finally(() => { pending = false; });
     };
     refresh();
     const timer = window.setInterval(refresh, 60_000);
@@ -1779,7 +1790,23 @@ export default function App() {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [prefs.bingWallpaper, wallpaperRefresh]);
+  }, [prefs.bingWallpaper, wallpaperRefresh, wallpaperIndex]);
+
+  /** Previous/Next in Settings: load the neighbouring archive day and show it in the side card. */
+  const stepWallpaper = (direction: "prev" | "next") => {
+    const index = stepWallpaperIndex(wallpaperIndex, direction);
+    if (index === wallpaperIndex) return;
+    window.clearTimeout(wallpaperPeekTimer.current);
+    setWallpaperIndex(index);
+    setWallpaperPeek({ index, status: "loading" });
+  };
+
+  // The side card closes by itself a few seconds after its picture has loaded (or failed).
+  useEffect(() => {
+    if (!wallpaperPeek || wallpaperPeek.status === "loading") return;
+    wallpaperPeekTimer.current = window.setTimeout(() => setWallpaperPeek(null), 5000);
+    return () => window.clearTimeout(wallpaperPeekTimer.current);
+  }, [wallpaperPeek]);
 
   /** Shows who is answering in `id` and what each AI is doing, as the app knows it now. Turn and
    *  activity updates are sent once, when they happen: a window that was still loading (after a
@@ -4328,6 +4355,45 @@ export default function App() {
         </Suspense>
       )}
 
+      {wallpaperPeek && prefs.bingWallpaper && (
+        <aside
+          className={`wallpaper-peek ${wallpaperPeek.status}`}
+          role="status"
+          aria-live="polite"
+          onMouseEnter={() => window.clearTimeout(wallpaperPeekTimer.current)}
+          onMouseLeave={() => {
+            if (wallpaperPeek.status === "loading") return;
+            wallpaperPeekTimer.current = window.setTimeout(() => setWallpaperPeek(null), 2500);
+          }}
+        >
+          <button type="button" className="wallpaper-peek-close" aria-label="Close preview" onClick={() => setWallpaperPeek(null)}>
+            ×
+          </button>
+          <div className="wallpaper-peek-frame">
+            {wallpaperPeek.status === "ready" && wallpaper ? (
+              <img src={wallpaper.data_url} alt={wallpaper.title ?? "Current Bing wallpaper"} />
+            ) : (
+              <div className="wallpaper-peek-placeholder">
+                {wallpaperPeek.status === "failed" ? "Couldn't load this day's wallpaper" : "Loading…"}
+              </div>
+            )}
+          </div>
+          <div className="wallpaper-peek-meta">
+            <div className="wallpaper-peek-day">
+              {wallpaperDayLabel(wallpaperPeek.index)} · {wallpaperPeek.index + 1} of {BING_MAX_INDEX + 1}
+            </div>
+            {wallpaperPeek.status === "ready" && wallpaper && (
+              <>
+                <div className="wallpaper-peek-title">{wallpaper.title ?? formatBingDate(wallpaper.date)}</div>
+                <div className="wallpaper-peek-sub">
+                  {formatBingDate(wallpaper.date)}
+                  {wallpaper.copyright ? ` · ${wallpaper.copyright}` : ""}
+                </div>
+              </>
+            )}
+          </div>
+        </aside>
+      )}
       {showSettings && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
@@ -4373,10 +4439,34 @@ export default function App() {
                   type="button"
                   className="btn small-btn"
                   title="Download and apply today's wallpaper from Bing automatically"
-                  onClick={() => setWallpaperRefresh((request) => request + 1)}
+                  onClick={() => {
+                    setWallpaperIndex(0);
+                    setWallpaperRefresh((request) => request + 1);
+                  }}
                 >
                   🔄 Download & Apply Today's Wallpaper
                 </button>
+                <div className="wallpaper-nav" role="group" aria-label="Browse Bing wallpapers">
+                  <button
+                    type="button"
+                    className="btn small-btn"
+                    disabled={wallpaperIndex >= BING_MAX_INDEX}
+                    title="Show the previous day's Bing wallpaper"
+                    onClick={() => stepWallpaper("prev")}
+                  >
+                    ‹ Previous
+                  </button>
+                  <span className="muted small wallpaper-nav-day">{wallpaperDayLabel(wallpaperIndex)}</span>
+                  <button
+                    type="button"
+                    className="btn small-btn"
+                    disabled={wallpaperIndex <= 0}
+                    title="Show the next (newer) Bing wallpaper"
+                    onClick={() => stepWallpaper("next")}
+                  >
+                    Next ›
+                  </button>
+                </div>
                 {wallpaper && (
                   <span className="muted small">
                     {wallpaper.title ? `Active: ${wallpaper.title}` : `Active: ${wallpaper.date}`}
