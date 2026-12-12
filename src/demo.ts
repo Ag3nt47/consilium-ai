@@ -640,6 +640,14 @@ export const demoApi = {
   linuxPackageKind: async () => null,
   releaseCheckRequested: async () => false,
   requestPeerUpdate: async () => 0,
+  projectTree: async (_workspace: string | null, path?: string) =>
+    path
+      ? [{ name: "src", path: `${path}/src`, repo: false, github: null, has_children: true, worktrees: [] }]
+      : [
+          { name: "consilium-ai", path: "/demo/consilium-ai", repo: true, github: "demo/consilium-ai", has_children: true, worktrees: ["/demo/consilium-fix"] },
+          { name: "glass-tv", path: "/demo/glass-tv", repo: true, github: "demo/glass-tv", has_children: true, worktrees: [] },
+          { name: "notes", path: "/demo/notes", repo: false, github: null, has_children: true, worktrees: [] },
+        ],
   restartApp: async () => undefined,
   setAutoInstallUpdates: async () => undefined,
   stageReleaseUpdate: async () => undefined,

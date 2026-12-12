@@ -51,6 +51,7 @@ import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
+import { UpdateMenu, workspaceRepos, type Pick as ProjectPick } from "./UpdateMenu";
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
@@ -2590,6 +2591,37 @@ export default function App() {
     }
   }
 
+  // The update button's hover menu: focus on chosen projects, or review every GitHub project.
+  async function askCouncil(text: string, failure: string) {
+    if (!current || !members.length) return;
+    try {
+      await api.send(current, text, members.map((member) => member.id), 1);
+    } catch (e) {
+      setError(`${failure}: ${e}`);
+    }
+  }
+
+  function focusProjects(picks: ProjectPick[]) {
+    const list = picks.map((p) => `${p.label} (${p.path})`).join("; ");
+    void askCouncil(
+      picks.length === 1
+        ? `Project focus: work only on ${list} until I say otherwise. Read its open PRs, failing checks and task board items first, then carry on with what matters most there.`
+        : `Project focus: work only on these ${picks.length} projects until I say otherwise: ${list}. Split them among the council by remaining plan usage, claim each with a TASK: line, and work in worktrees.`,
+      "Couldn't send the project focus",
+    );
+    setToast(picks.length === 1 ? `Council focused on ${picks[0].label}` : `Council focused on ${picks.length} projects`);
+    setTimeout(() => setToast(null), 3000);
+  }
+
+  async function updateAllProjects() {
+    const folder = meta?.workspace ?? council?.default_workspace ?? null;
+    const repos = folder ? await workspaceRepos(folder).catch(() => [] as string[]) : [];
+    void askCouncil(
+      `Update All: review every GitHub project in ${folder ?? "the workspace"}${repos.length ? ` (${repos.join(", ")})` : ""} for dependency and toolchain updates, bug fixes, performance improvements and security patches (advisories, Dependabot and CodeQL alerts, failing checks). Skip projects I've put on hold. Reply first with one short plan: findings per project and owners, split by remaining plan usage, claimed with TASK: lines. Then work in worktrees, open one PR per project with one named reviewer, and merge only after checks pass.`,
+      "Couldn't request the project review",
+    );
+  }
+
   async function attachPaths(paths: string[]) {
     const conversation = current;
     if (!conversation || !paths.length) return;
@@ -4200,6 +4232,13 @@ export default function App() {
             >
               Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
             </button>
+            <UpdateMenu
+              workspace={meta?.workspace ?? council?.default_workspace ?? null}
+              canAsk={Boolean(current && members.length)}
+              onFocusProjects={focusProjects}
+              onRequestConsiliumUpdate={() => void requestUpdate()}
+              onUpdateAll={() => void updateAllProjects()}
+            >
             {ONE_UPDATE_CONTROL ? (
               <button
                 type="button"
@@ -4250,6 +4289,7 @@ export default function App() {
               )}
               </>
             )}
+            </UpdateMenu>
             {current && chatAutoRun && (
               <button
                 type="button"

@@ -47,6 +47,7 @@ mod pressure;
 mod profile_instance;
 mod process_audio;
 mod projects;
+mod project_tree;
 pub mod watchdog;
 mod prompt;
 mod reaper;
@@ -1516,6 +1517,15 @@ async fn project_versions(workspace: Option<String>) -> Vec<projects::ProjectVer
         .unwrap_or_default()
 }
 
+/// One level of folders in the workspace for the update button's project chooser.
+#[tauri::command]
+async fn project_tree(workspace: Option<String>, path: Option<String>) -> Result<Vec<project_tree::ProjectEntry>, String> {
+    let Some(folder) = workspace.filter(|w| !w.is_empty()) else { return Ok(Vec::new()) };
+    tauri::async_runtime::spawn_blocking(move || project_tree::list(std::path::Path::new(&folder), path.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// GitHub checks for the active projects in this folder: passing, failing or still running.
 #[tauri::command]
 async fn ci_status(workspace: Option<String>) -> Vec<ci::CiStatus> {
@@ -2190,6 +2200,7 @@ pub fn run() {
             signal_setup_state,
             signal_setup_cancel,
             project_versions,
+            project_tree,
             ci_status,
             ingest_repo,
             run_command,

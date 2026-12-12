@@ -1,0 +1,193 @@
+//! Folder browser for the update button's "Choose GitHub project" menu.
+//!
+//! Lists one folder level at a time inside the council's workspace, so the menu can expand
+//! deeper folders on hover without scanning the whole tree up front. Only plain file reads are
+//! used (no `git` processes), and every path is confined to the workspace.
+
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+/// Folders never worth showing: build output, dependencies and tool caches.
+const SKIP: &[&str] = &[
+    "node_modules", "target", "dist", "build", "out", "__pycache__", "venv", ".venv", "vendor",
+];
+/// Upper bound per level, so a huge folder can't stall the menu.
+const MAX_ENTRIES: usize = 400;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProjectEntry {
+    pub name: String,
+    pub path: String,
+    /// A git checkout (its own repository or a worktree of one).
+    pub repo: bool,
+    /// `owner/name` when the checkout's `origin` points at GitHub.
+    pub github: Option<String>,
+    /// Has sub-folders worth expanding.
+    pub has_children: bool,
+    /// For a main repository: the paths of its worktrees that sit in the listed folder.
+    pub worktrees: Vec<String>,
+}
+
+fn visible(name: &str) -> bool {
+    !name.starts_with('.') && !SKIP.contains(&name)
+}
+
+/// The main repository's `.git` directory for a worktree (whose `.git` is a file), if any.
+fn worktree_main(dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(dir.join(".git")).ok()?;
+    let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    // <main>/.git/worktrees/<name> → <main>/.git
+    let common = gitdir.parent()?.parent()?;
+    (common.file_name()? == ".git").then(|| common.to_path_buf())
+}
+
+/// `owner/name` from `origin`'s URL in a git config, when it is a GitHub remote.
+fn github_from_config(config: &str) -> Option<String> {
+    let mut in_origin = false;
+    for line in config.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_origin = line == "[remote \"origin\"]";
+        } else if in_origin {
+            if let Some(url) = line.strip_prefix("url").map(str::trim).and_then(|r| r.strip_prefix('=')) {
+                let url = url.trim();
+                let rest = url
+                    .strip_prefix("https://github.com/")
+                    .or_else(|| url.strip_prefix("git@github.com:")) // consilium-allow-secret-scan (GitHub SSH remote prefix)
+                    .or_else(|| url.strip_prefix("ssh://git@github.com/"))?; // consilium-allow-secret-scan (GitHub SSH remote prefix)
+                let slug = rest.trim_end_matches('/').trim_end_matches(".git");
+                return (slug.split('/').count() == 2 && !slug.contains("..")).then(|| slug.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn github_of(git_dir: &Path) -> Option<String> {
+    github_from_config(&std::fs::read_to_string(git_dir.join("config")).ok()?)
+}
+
+fn has_subfolders(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten().any(|e| {
+                e.file_type().is_ok_and(|t| t.is_dir())
+                    && e.file_name().to_str().is_some_and(visible)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Canonical `path`, only when it is the workspace or inside it.
+fn confine(workspace: &Path, path: Option<&str>) -> Result<(PathBuf, PathBuf), String> {
+    let root = std::fs::canonicalize(workspace).map_err(|e| format!("workspace: {e}"))?;
+    let target = match path.filter(|p| !p.is_empty()) {
+        Some(p) => std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))?,
+        None => root.clone(),
+    };
+    if !target.starts_with(&root) {
+        return Err("That folder is outside the council's workspace.".into());
+    }
+    Ok((root, target))
+}
+
+/// One level of folders under `path` (the workspace itself when `None`). Repositories come
+/// first; a repository's worktrees are folded under it instead of listed beside it.
+pub fn list(workspace: &Path, path: Option<&str>) -> Result<Vec<ProjectEntry>, String> {
+    let (_, dir) = confine(workspace, path)?;
+    let mut entries: Vec<ProjectEntry> = Vec::new();
+    // Worktree folder → its main repository's `.git` directory.
+    let mut folded: Vec<(PathBuf, String)> = Vec::new();
+    let read = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for e in read.flatten().take(MAX_ENTRIES * 2) {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+        if !visible(&name) {
+            continue;
+        }
+        let p = e.path();
+        let git = p.join(".git");
+        let (repo, github) = if git.is_dir() {
+            (true, github_of(&git))
+        } else if git.is_file() {
+            let main = worktree_main(&p);
+            let github = main.as_deref().and_then(github_of);
+            if let Some(main) = main {
+                folded.push((main, p.to_string_lossy().into_owned()));
+            }
+            (true, github)
+        } else {
+            (false, None)
+        };
+        entries.push(ProjectEntry {
+            name,
+            path: p.to_string_lossy().into_owned(),
+            repo,
+            github,
+            has_children: has_subfolders(&p),
+            worktrees: Vec::new(),
+        });
+    }
+    // Fold worktrees under their main repository when it is listed here too.
+    let mut hidden: Vec<String> = Vec::new();
+    for (main, wt) in folded {
+        let Some(owner) = main.parent().and_then(|o| std::fs::canonicalize(o).ok()) else { continue };
+        if let Some(entry) = entries.iter_mut().find(|x| Path::new(&x.path) == owner) {
+            entry.worktrees.push(wt.clone());
+            hidden.push(wt);
+        }
+    }
+    entries.retain(|e| !hidden.contains(&e.path));
+    for e in &mut entries {
+        e.worktrees.sort();
+        e.has_children |= !e.worktrees.is_empty();
+    }
+    entries.sort_by(|a, b| b.repo.cmp(&a.repo).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    entries.truncate(MAX_ENTRIES);
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_github_slugs_from_origin_only() {
+        let cfg = "[core]\n\tbare = false\n[remote \"upstream\"]\n\turl = https://github.com/a/b.git\n[remote \"origin\"]\n\turl = git@github.com:Me/proj.git\n"; // consilium-allow-secret-scan (GitHub SSH remote in a test)
+        assert_eq!(github_from_config(cfg).as_deref(), Some("Me/proj"));
+        assert_eq!(github_from_config("[remote \"origin\"]\n url = https://github.com/x/y\n").as_deref(), Some("x/y"));
+        assert_eq!(github_from_config("[remote \"origin\"]\n url = https://gitlab.com/x/y\n"), None);
+        assert_eq!(github_from_config("[remote \"origin\"]\n url = https://github.com/x/y/z\n"), None);
+    }
+
+    #[test]
+    fn lists_repos_first_folds_worktrees_and_stays_in_the_workspace() {
+        let root = std::env::temp_dir().join(format!("consilium-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let main = root.join("app");
+        std::fs::create_dir_all(main.join(".git/worktrees/app-fix")).unwrap();
+        std::fs::write(main.join(".git/config"), "[remote \"origin\"]\n\turl = https://github.com/o/app.git\n").unwrap();
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        let wt = root.join("app-fix");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees/app-fix").display())).unwrap();
+        std::fs::create_dir_all(root.join("notes/deeper")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+
+        let got = list(&root, None).unwrap();
+        let names: Vec<&str> = got.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["app", "notes"]);
+        assert_eq!(got[0].github.as_deref(), Some("o/app"));
+        assert_eq!(got[0].worktrees.len(), 1);
+        assert!(got[0].worktrees[0].ends_with("app-fix"));
+        assert!(got[1].has_children && !got[1].repo);
+
+        let deeper = list(&root, Some(root.join("notes").to_str().unwrap())).unwrap();
+        assert_eq!(deeper[0].name, "deeper");
+        assert!(list(&root, Some(std::env::temp_dir().to_str().unwrap())).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
