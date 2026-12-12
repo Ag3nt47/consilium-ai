@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.75
+
 - Keep cloud prompts bounded: compact oversized individual messages, reduce the rolling transcript
   ceiling, deduplicate repeated status and digest entries, and preserve extra room for the newest
   human request.
@@ -16,6 +18,17 @@
   the implementation request to the current council under its normal permissions and review flow.
 - Skip the empty Git diff process for clean and untracked-only projects, initialize the shared
   skill-library path once, and stop opening every runbook merely to count it for flagship prompts.
+- Keep provider prompt prefixes stable across turns by moving live plan, task, CI, repository and
+  linked-computer status to the end, improving prompt-cache reuse.
+- Show the current app version and updated Consilium icon beside the title.
+- Add a smooth update-button menu for choosing one or several GitHub projects, requesting a
+  Consilium update, or starting a bounded review of all discovered projects.
+- Apply screen-only UI updates automatically when it is safe, while preserving the active
+  conversation, unsent text and rollback state. The behavior remains optional in Settings.
+- Browse the current and previous seven Bing wallpapers with Previous and Next controls and a
+  temporary side preview card.
+- Show a compact, color-coded Wi-Fi link-quality bar under PC Pressure, with bounded, cached
+  platform probes and signal/link-speed details in its tooltip.
 
 ## 0.3.74
 
