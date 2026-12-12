@@ -716,7 +716,7 @@ mod tests {
     fn capability_names_the_request_form_and_the_host_tools() {
         let directory = std::env::temp_dir().join(format!("consilium-toolbox-capability-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
-        let brew = directory.join("brew");
+        let brew = directory.join(if cfg!(windows) { "brew.exe" } else { "brew" });
         std::fs::write(&brew, b"").unwrap();
         let text = capability_in("macos", std::slice::from_ref(&directory));
         std::fs::remove_file(&brew).unwrap();
