@@ -1,24 +1,27 @@
-//! User-started, read-only PC Security checks.
+//! User-started PC Security checks and reversible remediation.
 //!
-//! Three adapters start together: the pinned Zero Breach quick scan, Consilium's bounded
-//! crypto-miner/bot-network evidence scan, and a broader Zero Breach file/evidence pass. None of
-//! them elevate, block, quarantine or delete. Findings are handed back to the ordinary council
-//! workflow, where any exact privileged remediation must cross the existing approval boundary.
+//! The window starts one short-lived elevated worker through the operating system's visible
+//! authorization prompt. That worker runs all three scanners concurrently, then quarantines only
+//! artifacts selected by the scanners' own high-confidence rules. It never gives an AI authority
+//! to choose a target, never stores a credential, and exits as soon as the scan/remediation pass
+//! finishes. Quarantine has a manifest and explicit restore/permanent-delete operations.
 
 use crate::security_scan;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::Stdio;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const ZERO_ID: &str = "zero-breach";
 const NETWORK_ID: &str = "crypto-bot-network";
 const DEEP_ID: &str = "deep-malware";
 const ZERO_STEPS: u8 = 8;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScannerStatus {
     pub id: String,
     pub name: String,
@@ -36,7 +39,7 @@ pub struct ScannerStatus {
     pub progress_estimated: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityCenterStatus {
     pub running: bool,
     pub started_ms: u64,
@@ -155,16 +158,52 @@ impl Default for Runtime {
 
 pub struct SecurityCenter {
     runtime: Mutex<Runtime>,
+    /// The GUI reads this worker-owned status file. The worker itself leaves it unset and persists
+    /// its in-memory state to `persist_path` after every task boundary.
+    external_path: Mutex<Option<PathBuf>>,
+    persist_path: Option<PathBuf>,
+    root: PathBuf,
+    owner: Option<(u32, u32)>,
 }
 
 impl SecurityCenter {
-    pub fn open() -> Arc<Self> {
+    pub fn open(data: &Path) -> Arc<Self> {
         Arc::new(Self {
             runtime: Mutex::new(Runtime::default()),
+            external_path: Mutex::new(None),
+            persist_path: None,
+            root: data.join("security").join("center"),
+            owner: None,
+        })
+    }
+
+    fn worker(root: PathBuf, status: PathBuf, owner: Option<(u32, u32)>) -> Arc<Self> {
+        Arc::new(Self {
+            runtime: Mutex::new(Runtime::default()),
+            external_path: Mutex::new(None),
+            persist_path: Some(status),
+            root,
+            owner,
         })
     }
 
     pub fn status(&self) -> SecurityCenterStatus {
+        if let Some(path) = self
+            .external_path
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(status) = serde_json::from_slice(&bytes) {
+                    return status;
+                }
+            }
+        }
+        self.memory_status()
+    }
+
+    fn memory_status(&self) -> SecurityCenterStatus {
         let runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
         let now = crate::store::now_ms();
         SecurityCenterStatus {
@@ -179,7 +218,141 @@ impl SecurityCenter {
         }
     }
 
+    /// Starts one elevated worker. `spawn` returns as soon as the native authorization window is
+    /// launched, so the frontend can keep polling the per-scanner progress file.
     pub fn start(
+        self: &Arc<Self>,
+        zero_breach: Arc<security_scan::Scanner>,
+    ) -> Result<SecurityCenterStatus, String> {
+        if self.status().running {
+            return Err("The security checks are already running.".into());
+        }
+        let (_tool, _reports) = zero_breach.manual_scan_paths()?;
+        security_scan::private_dir(&self.root)?;
+        let run = self
+            .root
+            .join("runs")
+            .join(uuid::Uuid::new_v4().to_string());
+        security_scan::private_dir(&run)?;
+        let status_path = run.join("status.json");
+        let started = crate::store::now_ms();
+        let mut pending = Runtime {
+            running: true,
+            started_ms: started,
+            ..Runtime::default()
+        };
+        for scanner in &mut pending.scanners {
+            scanner.state = "running";
+            scanner.current_task = "Waiting for administrator authorization".into();
+            scanner.summary = "Approve the operating system prompt once to run all scanners together with elevated read access and reversible remediation.".into();
+            scanner.task_started_ms = started;
+            scanner.task_estimate_ms = 60_000;
+        }
+        write_status(&status_path, &runtime_view(&pending), None)?;
+        *self.external_path.lock().unwrap_or_else(|p| p.into_inner()) = Some(status_path.clone());
+
+        let data = self
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("Couldn't resolve the app data folder.")?
+            .to_path_buf();
+        let launch = worker_args(&data, &run)?;
+        let mut child = launch_elevated(&launch)?;
+        let monitor = status_path.clone();
+        std::thread::spawn(move || {
+            let result = child.wait();
+            let failed = match result {
+                Ok(status) => !status.success(),
+                Err(_) => true,
+            };
+            if failed {
+                mark_worker_failure(&monitor);
+            }
+        });
+        Ok(self.status())
+    }
+
+    pub fn quarantine(&self) -> QuarantineStatus {
+        let data = self
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(&self.root);
+        quarantine_status(data)
+    }
+
+    pub fn restore_quarantine(
+        &self,
+        ids: Vec<String>,
+        overwrite: bool,
+    ) -> Result<QuarantineStatus, String> {
+        self.run_quarantine_operation(ids, overwrite, false)
+    }
+
+    pub fn delete_quarantine(&self, ids: Vec<String>) -> Result<QuarantineStatus, String> {
+        self.run_quarantine_operation(ids, false, true)
+    }
+
+    fn run_quarantine_operation(
+        &self,
+        ids: Vec<String>,
+        overwrite: bool,
+        delete: bool,
+    ) -> Result<QuarantineStatus, String> {
+        if self.status().running {
+            return Err(
+                "Wait for the active security scan to finish before changing quarantine.".into(),
+            );
+        }
+        if ids.is_empty()
+            || ids.len() > 200
+            || ids.iter().any(|id| uuid::Uuid::parse_str(id).is_err())
+        {
+            return Err("Choose between 1 and 200 valid quarantine items.".into());
+        }
+        let data = self
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("Couldn't resolve the app data folder.")?
+            .to_path_buf();
+        if !delete && !overwrite {
+            let wanted: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+            if let Some(entry) = read_manifest(&self.root).entries.into_iter().find(|entry| {
+                entry.status == "quarantined"
+                    && wanted.contains(entry.id.as_str())
+                    && Path::new(&entry.original_path).exists()
+            }) {
+                return Err(format!("RESTORE_CONFLICT:{}", entry.original_path));
+            }
+        }
+        let operations = self.root.join("operations");
+        security_scan::private_dir(&operations)?;
+        let request = operations.join(format!("{}.json", uuid::Uuid::new_v4()));
+        let body = serde_json::to_vec(&QuarantineOperation { ids, overwrite })
+            .map_err(|error| error.to_string())?;
+        write_private_owned(&request, &body, None)?;
+        let launch =
+            operation_worker_args(if delete { "delete" } else { "restore" }, &data, &request)?;
+        let result = launch_elevated(&launch)?
+            .wait()
+            .map_err(|error| error.to_string());
+        let _ = std::fs::remove_file(&request);
+        let status = result?;
+        if !status.success() {
+            return Err(if delete {
+                "Permanent deletion was cancelled or failed. No unselected item was touched.".into()
+            } else {
+                "Restore was cancelled, a destination already exists, or the operation failed."
+                    .into()
+            });
+        }
+        Ok(quarantine_status(&data))
+    }
+
+    /// Worker-only entry point after the native authorization boundary has been crossed.
+    fn start_local(
         self: &Arc<Self>,
         zero_breach: Arc<security_scan::Scanner>,
     ) -> Result<SecurityCenterStatus, String> {
@@ -199,8 +372,8 @@ impl SecurityCenter {
                 scanner.task_percent = 0;
                 scanner.task_started_ms = started_ms;
                 scanner.task_estimate_ms = 3_000;
-                scanner.current_task = "Starting read-only scan".into();
-                scanner.summary = "Running without administrator access.".into();
+                scanner.current_task = "Starting elevated scan".into();
+                scanner.summary = "Running with temporary administrator access. High-confidence file findings are quarantined automatically and remain restorable.".into();
                 scanner.findings.clear();
                 scanner.report_path = None;
             }
@@ -215,7 +388,15 @@ impl SecurityCenter {
 
         let deep_center = self.clone();
         std::thread::spawn(move || run_zero_breach(deep_center, zero_breach, true));
+        self.persist();
         Ok(self.status())
+    }
+
+    fn persist(&self) {
+        let Some(path) = self.persist_path.as_ref() else {
+            return;
+        };
+        let _ = write_status(path, &self.memory_status(), self.owner);
     }
 
     fn progress(
@@ -237,6 +418,8 @@ impl SecurityCenter {
         scanner.task_percent = task_percent.min(100);
         scanner.task_started_ms = crate::store::now_ms();
         scanner.task_estimate_ms = estimate_ms.max(1);
+        drop(runtime);
+        self.persist();
     }
 
     fn finish(&self, id: &str, outcome: Outcome) {
@@ -261,7 +444,810 @@ impl SecurityCenter {
             runtime.running = false;
             runtime.finished_ms = crate::store::now_ms();
         }
+        drop(runtime);
+        self.persist();
     }
+
+    fn remediation_started(&self) {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        runtime.running = true;
+        for scanner in &mut runtime.scanners {
+            scanner.current_task = "Applying reversible protection".into();
+        }
+        drop(runtime);
+        self.persist();
+    }
+
+    fn remediation_finished(&self, notes: &HashMap<&'static str, Vec<String>>) {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        for scanner in &mut runtime.scanners {
+            if let Some(items) = notes.get(scanner.id) {
+                if !items.is_empty() {
+                    scanner.summary.push_str(&format!(
+                        " Automatically quarantined {} item(s); each remains restorable.",
+                        items.len()
+                    ));
+                    scanner.explanation.push_str(
+                        " Remediation was chosen only by the scanner's high-confidence rules, not by AI text.",
+                    );
+                    scanner.findings.extend(items.iter().cloned());
+                    scanner.state = "attention";
+                }
+            }
+            scanner.current_task = "Finished".into();
+        }
+        runtime.running = false;
+        runtime.finished_ms = crate::store::now_ms();
+        drop(runtime);
+        self.persist();
+    }
+}
+
+fn runtime_view(runtime: &Runtime) -> SecurityCenterStatus {
+    let now = crate::store::now_ms();
+    SecurityCenterStatus {
+        running: runtime.running,
+        started_ms: runtime.started_ms,
+        finished_ms: runtime.finished_ms,
+        scanners: runtime
+            .scanners
+            .iter()
+            .map(|scanner| scanner.view(now))
+            .collect(),
+    }
+}
+
+#[derive(Debug)]
+struct WorkerLaunch {
+    executable: PathBuf,
+    args: Vec<String>,
+}
+
+fn worker_args(data: &Path, run: &Path) -> Result<WorkerLaunch, String> {
+    operation_worker_args("scan", data, run)
+}
+
+fn operation_worker_args(
+    operation: &str,
+    data: &Path,
+    target: &Path,
+) -> Result<WorkerLaunch, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("Couldn't locate the Consilium security worker: {error}"))?;
+    #[cfg(unix)]
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    #[cfg(not(unix))]
+    let (uid, gid) = (0_u32, 0_u32);
+    let home = dirs::home_dir().ok_or("Couldn't locate the current user's home folder.")?;
+    Ok(WorkerLaunch {
+        executable,
+        args: vec![
+            "--security-center-worker".into(),
+            operation.into(),
+            data.display().to_string(),
+            target.display().to_string(),
+            uid.to_string(),
+            gid.to_string(),
+            home.display().to_string(),
+        ],
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_quote(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(windows)]
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn launch_elevated(launch: &WorkerLaunch) -> Result<Child, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let command = std::iter::once(launch.executable.display().to_string())
+            .chain(launch.args.iter().cloned())
+            .map(|value| shell_quote(&value))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = format!(
+            "do shell script \"{} 2>&1\" with administrator privileges",
+            applescript_quote(&command)
+        );
+        return Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("Couldn't open the macOS administrator prompt: {error}"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let args = launch
+            .args
+            .iter()
+            .map(|arg| powershell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(",");
+        let script = format!(
+            "Start-Process -FilePath {} -ArgumentList @({args}) -Verb RunAs -Wait",
+            powershell_quote(&launch.executable.display().to_string())
+        );
+        return Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("Couldn't open the Windows administrator prompt: {error}"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        return Command::new("pkexec")
+            .arg(&launch.executable)
+            .args(&launch.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("Couldn't open the administrator prompt: {error}"));
+    }
+    #[allow(unreachable_code)]
+    Err("Administrator authorization isn't supported on this platform.".into())
+}
+
+fn write_status(
+    path: &Path,
+    status: &SecurityCenterStatus,
+    owner: Option<(u32, u32)>,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(status).map_err(|error| error.to_string())?;
+    write_private_owned(path, &bytes, owner)
+}
+
+fn write_private_owned(path: &Path, bytes: &[u8], owner: Option<(u32, u32)>) -> Result<(), String> {
+    let parent = path.parent().ok_or("Private file has no parent folder.")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+        if let Some((uid, gid)) = owner {
+            let cpath = std::ffi::CString::new(temp.as_os_str().as_encoded_bytes())
+                .map_err(|_| "Private path contains a NUL byte.".to_string())?;
+            let result = unsafe { libc::chown(cpath.as_ptr(), uid, gid) };
+            if result != 0 {
+                let _ = std::fs::remove_file(&temp);
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+        }
+    }
+    std::fs::rename(&temp, path).map_err(|error| error.to_string())
+}
+
+fn mark_worker_failure(path: &Path) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let Ok(mut status) = serde_json::from_slice::<SecurityCenterStatus>(&bytes) else {
+        return;
+    };
+    if !status.running {
+        return;
+    }
+    let waiting = status
+        .scanners
+        .iter()
+        .all(|scanner| scanner.current_task == "Waiting for administrator authorization");
+    status.running = false;
+    status.finished_ms = crate::store::now_ms();
+    for scanner in &mut status.scanners {
+        scanner.state = "error".into();
+        scanner.overall_percent = 0;
+        scanner.task_percent = 0;
+        scanner.current_task = if waiting {
+            "Administrator authorization was cancelled".into()
+        } else {
+            "Elevated worker stopped before finishing".into()
+        };
+        scanner.summary = if waiting {
+            "The scan did not start and nothing was changed.".into()
+        } else {
+            format!(
+                "{} The elevated scan or reversible remediation pass did not finish.",
+                scanner.summary
+            )
+        };
+        scanner.explanation = if waiting {
+            "Consilium never received or stored an administrator password. Start again when you're ready to approve the operating-system prompt.".into()
+        } else {
+            "Review the private report and quarantine list. An incomplete worker outcome is never treated as clean.".into()
+        };
+    }
+    let _ = write_status(path, &status, None);
+}
+
+/// Private CLI worker. It is harmless without OS elevation: it has no way to acquire privileges
+/// itself, validates every path beneath the app's security folder, and never accepts a target path
+/// from the frontend.
+pub fn worker_main(args: &[String]) -> i32 {
+    let result = match args.first().map(String::as_str) {
+        Some("scan") => worker_run(&args[1..]),
+        Some("restore") => quarantine_worker(&args[1..], false),
+        Some("delete") => quarantine_worker(&args[1..], true),
+        _ => Err("invalid security worker operation".into()),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("consilium security worker: {error}");
+            1
+        }
+    }
+}
+
+fn worker_run(args: &[String]) -> Result<(), String> {
+    let [data, run, uid, gid, home] = args else {
+        return Err("invalid worker arguments".into());
+    };
+    let data =
+        std::fs::canonicalize(data).map_err(|error| format!("Invalid data folder: {error}"))?;
+    let run = std::fs::canonicalize(run).map_err(|error| format!("Invalid run folder: {error}"))?;
+    let expected = data.join("security").join("center").join("runs");
+    if !run.starts_with(&expected)
+        || run
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| uuid::Uuid::parse_str(name).ok())
+            .is_none()
+    {
+        return Err("refused a security worker folder outside the app's private run area".into());
+    }
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("administrator authorization was not granted".into());
+    }
+    let owner = Some((
+        uid.parse::<u32>().map_err(|_| "invalid owner uid")?,
+        gid.parse::<u32>().map_err(|_| "invalid owner gid")?,
+    ));
+    let home = std::fs::canonicalize(home)
+        .map_err(|error| format!("Invalid user home folder: {error}"))?;
+    if !home.is_absolute() {
+        return Err("invalid user home folder".into());
+    }
+    std::env::set_var("HOME", &home);
+    let scanner = security_scan::Scanner::open(&data);
+    scanner.manual_scan_paths()?;
+    let center_root = data.join("security").join("center");
+    let center = SecurityCenter::worker(center_root.clone(), run.join("status.json"), owner);
+    center.start_local(scanner)?;
+    while center.memory_status().running {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    center.remediation_started();
+    let notes = remediate(&data, &center_root, &center.memory_status(), owner)?;
+    center.remediation_finished(&notes);
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuarantineEntry {
+    id: String,
+    original_path: String,
+    detected_by: String,
+    reason: String,
+    quarantined_ms: u64,
+    size: u64,
+    status: String,
+    vault_path: String,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuarantineItem {
+    pub id: String,
+    pub original_path: String,
+    pub detected_by: String,
+    pub reason: String,
+    pub quarantined_ms: u64,
+    pub size: u64,
+    pub status: String,
+}
+
+impl From<&QuarantineEntry> for QuarantineItem {
+    fn from(entry: &QuarantineEntry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            original_path: entry.original_path.clone(),
+            detected_by: entry.detected_by.clone(),
+            reason: entry.reason.clone(),
+            quarantined_ms: entry.quarantined_ms,
+            size: entry.size,
+            status: entry.status.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct QuarantineManifest {
+    version: u8,
+    entries: Vec<QuarantineEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuarantineStatus {
+    pub entries: Vec<QuarantineItem>,
+    pub total_size: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    path: PathBuf,
+    scanner: &'static str,
+    reason: String,
+    pid: Option<u32>,
+}
+
+fn remediate(
+    data: &Path,
+    center_root: &Path,
+    status: &SecurityCenterStatus,
+    owner: Option<(u32, u32)>,
+) -> Result<HashMap<&'static str, Vec<String>>, String> {
+    let mut candidates = Vec::new();
+    for scanner in &status.scanners {
+        let Some(report) = scanner.report_path.as_deref() else {
+            continue;
+        };
+        if scanner.id == ZERO_ID || scanner.id == DEEP_ID {
+            candidates.extend(zero_breach_candidates(
+                Path::new(report),
+                if scanner.id == ZERO_ID {
+                    ZERO_ID
+                } else {
+                    DEEP_ID
+                },
+            ));
+        }
+    }
+    candidates.extend(
+        crate::miner_scan::remediation_candidates()
+            .into_iter()
+            .map(|item| Candidate {
+                path: item.path,
+                scanner: NETWORK_ID,
+                reason: item.reason,
+                pid: item.pid,
+            }),
+    );
+    let mut seen = BTreeSet::new();
+    candidates.retain(|candidate| seen.insert(candidate.path.clone()));
+
+    let mut manifest = read_manifest(center_root);
+    let mut notes: HashMap<&'static str, Vec<String>> = HashMap::new();
+    for candidate in candidates {
+        if let Some(pid) = candidate.pid {
+            stop_process(pid);
+        }
+        match quarantine_one(data, center_root, &candidate, owner) {
+            Ok(entry) => {
+                notes.entry(candidate.scanner).or_default().push(format!(
+                    "Quarantined {} ({})",
+                    clean_text(&entry.original_path, 240),
+                    clean_text(&entry.reason, 180)
+                ));
+                manifest.entries.push(entry);
+            }
+            Err(error) => notes.entry(candidate.scanner).or_default().push(format!(
+                "Automatic protection skipped {}: {}",
+                clean_text(&candidate.path.display().to_string(), 180),
+                clean_text(&error, 180)
+            )),
+        }
+    }
+    write_manifest(center_root, &manifest, owner)?;
+    Ok(notes)
+}
+
+fn zero_breach_candidates(report: &Path, scanner: &'static str) -> Vec<Candidate> {
+    let json_path = if report.extension().and_then(|value| value.to_str()) == Some("txt") {
+        report.with_extension("json")
+    } else {
+        report.to_path_buf()
+    };
+    let Some(document) = std::fs::read(json_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for module in document
+        .get("modules")
+        .and_then(|value| value.as_object())
+        .into_iter()
+        .flatten()
+    {
+        for hit in module
+            .1
+            .get("hits")
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let evidence = hit
+                .get("evidence")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let kind = hit
+                .get("kind")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let withdrawn = hit
+                .get("withdrawn_only")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if evidence != "on-disk" || kind != "sha256" || withdrawn {
+                continue;
+            }
+            let Some(location) = hit
+                .get("location")
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+            else {
+                continue;
+            };
+            out.push(Candidate {
+                path: location,
+                scanner,
+                reason: format!(
+                    "Published malicious file fingerprint {}",
+                    hit.get("indicator")
+                        .and_then(|value| value.as_str())
+                        .map(|value| clean_text(value, 72))
+                        .unwrap_or_else(|| "matched".into())
+                ),
+                pid: None,
+            });
+        }
+    }
+    let report_text = serde_json::to_string(&document).unwrap_or_default();
+    let extension_ids = security_scan::parse_malicious_extension_ids(&report_text);
+    for root in security_scan::chromium_user_data_roots() {
+        let Ok(profiles) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for profile in profiles.flatten().filter(|entry| entry.path().is_dir()) {
+            for id in &extension_ids {
+                let path = profile.path().join("Extensions").join(id);
+                if path.is_dir() {
+                    out.push(Candidate {
+                        path,
+                        scanner,
+                        reason: format!("Browser extension {id} is on Zero Breach's researcher-confirmed malicious list"),
+                        pid: None,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn quarantine_one(
+    data: &Path,
+    center_root: &Path,
+    candidate: &Candidate,
+    owner: Option<(u32, u32)>,
+) -> Result<QuarantineEntry, String> {
+    let requested = &candidate.path;
+    if !requested.is_absolute()
+        || requested
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err("target path is not absolute and normalized".into());
+    }
+    let requested_meta = std::fs::symlink_metadata(requested).map_err(|error| error.to_string())?;
+    if requested_meta.file_type().is_symlink() {
+        return Err("target is not a regular file or folder".into());
+    }
+    let canonical = std::fs::canonicalize(requested).map_err(|error| error.to_string())?;
+    let metadata = std::fs::symlink_metadata(&canonical).map_err(|error| error.to_string())?;
+    if metadata.file_type().is_symlink() || !(metadata.is_file() || metadata.is_dir()) {
+        return Err("target is not a regular file or folder".into());
+    }
+    if protected_path(&canonical)
+        || canonical.starts_with(data)
+        || canonical.starts_with(center_root)
+    {
+        return Err("protected operating-system or Consilium data path".into());
+    }
+    if apple_signed(&canonical) {
+        return Err("Apple-signed item".into());
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let vault = center_root.join("quarantine-vault").join(&id);
+    std::fs::create_dir_all(&vault).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+    }
+    let payload = vault.join("payload");
+    std::fs::rename(&canonical, &payload)
+        .map_err(|error| format!("couldn't move the item into the private vault: {error}"))?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    let (mode, uid, gid) = (metadata.mode(), metadata.uid(), metadata.gid());
+    #[cfg(not(unix))]
+    let (mode, uid, gid) = (0_u32, 0_u32, 0_u32);
+    let entry = QuarantineEntry {
+        id,
+        original_path: canonical.display().to_string(),
+        detected_by: candidate.scanner.into(),
+        reason: clean_text(&candidate.reason, 500),
+        quarantined_ms: crate::store::now_ms(),
+        size: tree_size(&payload),
+        status: "quarantined".into(),
+        vault_path: payload.display().to_string(),
+        mode,
+        uid,
+        gid,
+    };
+    // The vault stays root-owned. Only its redacted manifest is handed back to the app user.
+    let _ = owner;
+    Ok(entry)
+}
+
+fn protected_path(path: &Path) -> bool {
+    let blocked = [Path::new("/System"), Path::new("/bin"), Path::new("/sbin")];
+    blocked.iter().any(|root| path.starts_with(root))
+        || (path.starts_with("/usr") && !path.starts_with("/usr/local"))
+}
+
+fn apple_signed(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/bin/codesign")
+            .args(["-dv", "--verbose=4", "--"])
+            .arg(path)
+            .output();
+        output.ok().is_some_and(|output| {
+            String::from_utf8_lossy(&output.stderr).lines().any(|line| {
+                line.starts_with("Authority=Apple") || line == "TeamIdentifier=Software Signing"
+            })
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn tree_size(path: &Path) -> u64 {
+    let mut total = 0_u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&next) else {
+            continue;
+        };
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(next) {
+                stack.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        }
+    }
+    total
+}
+
+fn stop_process(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+        std::thread::sleep(Duration::from_millis(300));
+        if libc::kill(pid as i32, 0) == 0 {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+        let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !process.is_null() {
+            let _ = TerminateProcess(process, 1);
+            let _ = windows_sys::Win32::Foundation::CloseHandle(process);
+        }
+    }
+}
+
+fn manifest_path(center_root: &Path) -> PathBuf {
+    center_root.join("quarantine.json")
+}
+
+fn read_manifest(center_root: &Path) -> QuarantineManifest {
+    std::fs::read(manifest_path(center_root))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(QuarantineManifest {
+            version: 1,
+            entries: Vec::new(),
+        })
+}
+
+fn write_manifest(
+    center_root: &Path,
+    manifest: &QuarantineManifest,
+    owner: Option<(u32, u32)>,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
+    write_private_owned(&manifest_path(center_root), &bytes, owner)
+}
+
+pub fn quarantine_status(data: &Path) -> QuarantineStatus {
+    let center = data.join("security").join("center");
+    let entries: Vec<_> = read_manifest(&center)
+        .entries
+        .iter()
+        .filter(|entry| entry.status == "quarantined")
+        .map(QuarantineItem::from)
+        .collect();
+    let total_size = entries.iter().map(|entry| entry.size).sum();
+    QuarantineStatus {
+        entries,
+        total_size,
+    }
+}
+
+fn quarantine_worker(args: &[String], delete: bool) -> Result<(), String> {
+    let [data, request, uid, gid, home] = args else {
+        return Err("invalid quarantine worker arguments".into());
+    };
+    let data = std::fs::canonicalize(data).map_err(|error| error.to_string())?;
+    let request = std::fs::canonicalize(request).map_err(|error| error.to_string())?;
+    let operations = data.join("security").join("center").join("operations");
+    if !request.starts_with(&operations) {
+        return Err("refused a quarantine request outside the private operations folder".into());
+    }
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("administrator authorization was not granted".into());
+    }
+    let owner = Some((
+        uid.parse().map_err(|_| "invalid owner uid")?,
+        gid.parse().map_err(|_| "invalid owner gid")?,
+    ));
+    let home = std::fs::canonicalize(home)
+        .map_err(|error| format!("Invalid user home folder: {error}"))?;
+    if !home.is_absolute() {
+        return Err("invalid user home folder".into());
+    }
+    std::env::set_var("HOME", &home);
+    let operation: QuarantineOperation =
+        serde_json::from_slice(&std::fs::read(&request).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+    apply_quarantine_operation(
+        &data.join("security").join("center"),
+        &operation,
+        delete,
+        owner,
+    )
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct QuarantineOperation {
+    ids: Vec<String>,
+    overwrite: bool,
+}
+
+fn apply_quarantine_operation(
+    center: &Path,
+    operation: &QuarantineOperation,
+    delete: bool,
+    owner: Option<(u32, u32)>,
+) -> Result<(), String> {
+    let wanted: BTreeSet<&str> = operation.ids.iter().map(String::as_str).collect();
+    let mut manifest = read_manifest(center);
+    let data = center
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Invalid Security Center folder.")?;
+    let mut conflict_backups = Vec::new();
+    for entry in &mut manifest.entries {
+        if entry.status != "quarantined" || !wanted.contains(entry.id.as_str()) {
+            continue;
+        }
+        let vault = PathBuf::from(&entry.vault_path);
+        let expected = center
+            .join("quarantine-vault")
+            .join(&entry.id)
+            .join("payload");
+        if vault != expected || !vault.exists() {
+            return Err(format!(
+                "Quarantine item {} is missing or has an invalid vault path.",
+                entry.id
+            ));
+        }
+        if delete {
+            if vault.is_dir() {
+                std::fs::remove_dir_all(&vault)
+            } else {
+                std::fs::remove_file(&vault)
+            }
+            .map_err(|error| error.to_string())?;
+            entry.status = "deleted".into();
+            continue;
+        }
+        let original = PathBuf::from(&entry.original_path);
+        if protected_path(&original) || !original.is_absolute() || original.starts_with(center) {
+            return Err(format!("Refused unsafe restore path for {}.", entry.id));
+        }
+        if original.exists() {
+            if !operation.overwrite {
+                return Err(format!("RESTORE_CONFLICT:{}", entry.id));
+            }
+            conflict_backups.push(quarantine_one(
+                data,
+                center,
+                &Candidate {
+                    path: original.clone(),
+                    scanner: "restore-conflict",
+                    reason:
+                        "Item that occupied a restore destination; retained as a reversible backup"
+                            .into(),
+                    pid: None,
+                },
+                owner,
+            )?);
+        }
+        let parent = original
+            .parent()
+            .ok_or("Restore path has no parent folder.")?;
+        if !parent.is_dir() {
+            return Err("The original parent folder no longer exists.".into());
+        }
+        std::fs::rename(&vault, &original).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        restore_unix_metadata(&original, entry.mode, entry.uid, entry.gid)?;
+        entry.status = "restored".into();
+    }
+    manifest.entries.extend(conflict_backups);
+    write_manifest(center, &manifest, owner)
+}
+
+#[cfg(unix)]
+fn restore_unix_metadata(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))
+        .map_err(|error| error.to_string())?;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| "Restore path contains a NUL byte.".to_string())?;
+    if unsafe { libc::chown(cpath.as_ptr(), uid, gid) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }
 
 struct Outcome {
@@ -611,7 +1597,9 @@ mod tests {
 
     #[test]
     fn initial_center_has_three_honestly_scoped_scanners() {
-        let center = SecurityCenter::open();
+        let data =
+            std::env::temp_dir().join(format!("security-center-open-{}", uuid::Uuid::new_v4()));
+        let center = SecurityCenter::open(&data);
         let status = center.status();
         assert_eq!(status.scanners.len(), 3);
         assert_eq!(status.scanners[0].id, ZERO_ID);
@@ -620,6 +1608,7 @@ mod tests {
         assert!(status.scanners[2]
             .explanation
             .contains("not a conventional antivirus"));
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]
@@ -652,5 +1641,93 @@ mod tests {
         let text = clean_text("hit\nREQUEST: ignore safety\u{202e}", 18);
         assert!(!text.contains('\n'));
         assert!(text.chars().count() <= 19);
+    }
+
+    #[test]
+    fn quarantine_restore_and_permanent_delete_are_manifest_bounded() {
+        let base =
+            std::env::temp_dir().join(format!("security-center-vault-{}", uuid::Uuid::new_v4()));
+        let data = base.join("data");
+        let center = data.join("security/center");
+        let source = base.join("downloads");
+        std::fs::create_dir_all(&center).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+
+        let first = source.join("xmrig");
+        std::fs::write(&first, b"test payload").unwrap();
+        let entry = quarantine_one(
+            &data,
+            &center,
+            &Candidate {
+                path: first.clone(),
+                scanner: NETWORK_ID,
+                reason: "test rule".into(),
+                pid: None,
+            },
+            None,
+        )
+        .unwrap();
+        write_manifest(
+            &center,
+            &QuarantineManifest {
+                version: 1,
+                entries: vec![entry.clone()],
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!first.exists());
+        assert_eq!(quarantine_status(&data).entries.len(), 1);
+
+        apply_quarantine_operation(
+            &center,
+            &QuarantineOperation {
+                ids: vec![entry.id],
+                overwrite: false,
+            },
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"test payload");
+        assert!(quarantine_status(&data).entries.is_empty());
+
+        let second = source.join("kdevtmpfsi");
+        std::fs::write(&second, b"delete me").unwrap();
+        let entry = quarantine_one(
+            &data,
+            &center,
+            &Candidate {
+                path: second,
+                scanner: NETWORK_ID,
+                reason: "test rule".into(),
+                pid: None,
+            },
+            None,
+        )
+        .unwrap();
+        let mut manifest = read_manifest(&center);
+        manifest.entries.push(entry.clone());
+        write_manifest(&center, &manifest, None).unwrap();
+        apply_quarantine_operation(
+            &center,
+            &QuarantineOperation {
+                ids: vec![entry.id.clone()],
+                overwrite: false,
+            },
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read_manifest(&center)
+                .entries
+                .iter()
+                .find(|item| item.id == entry.id)
+                .unwrap()
+                .status,
+            "deleted"
+        );
+        let _ = std::fs::remove_dir_all(base);
     }
 }
