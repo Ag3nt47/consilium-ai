@@ -1409,6 +1409,23 @@ pre {
   flex-wrap: wrap;
 }
 
+.composer-feature-bar {
+  min-height: 30px;
+}
+
+.add-feature {
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--border));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 18%, var(--panel)), var(--panel));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, white 12%, transparent), 0 0 18px color-mix(in srgb, var(--accent) 10%, transparent);
+  white-space: nowrap;
+}
+
+.add-feature:hover,
+.add-feature:focus-visible {
+  border-color: var(--accent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, white 16%, transparent), 0 0 22px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
 .spacer {
   flex: 1;
 }
@@ -1537,6 +1554,54 @@ pre {
 .modal h2 {
   margin: 0;
   font: 600 20px var(--brand-font);
+}
+
+.feature-request-modal {
+  width: min(560px, 92vw);
+}
+
+.feature-request-backdrop {
+  z-index: 10020;
+}
+
+.feature-request-modal > p {
+  margin: -3px 0 2px;
+}
+
+.feature-request-field {
+  display: grid;
+  gap: 5px;
+  font-weight: 600;
+}
+
+.feature-request-field input,
+.feature-request-field textarea {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  padding: 9px 11px;
+  font-weight: 400;
+  outline: none;
+}
+
+.feature-request-field textarea {
+  resize: vertical;
+  min-height: 126px;
+  max-height: 40vh;
+}
+
+.feature-request-field input:focus,
+.feature-request-field textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.feature-request-count {
+  margin-top: -9px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .modules-modal { width: min(760px, 92vw); }
