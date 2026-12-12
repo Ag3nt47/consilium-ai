@@ -62,6 +62,11 @@ function readCache(): Cache {
   }
 }
 
+/** The version on main whose release is still being built, if the last check found one. */
+export function expectedRelease(): string | null {
+  return readCache().expected || null;
+}
+
 export function nextUpdateCheckDelay(): number {
   return nextCheckDelay(readCache());
 }

@@ -5625,3 +5625,150 @@ button.attachment {
 [data-effects="off"][data-theme="retro84"] .main::before {
   display: none;
 }
+/* Release "Building" emblem in the top bar: a hammer tapping a nail, the stage, a percentage and a
+   thin meter, while GitHub builds the installers for a new version. */
+.build-badge {
+  display: inline-flex; align-items: center; gap: 5px; flex: none; position: relative;
+  height: 24px; margin-right: 4px; padding: 0 9px 0 6px; overflow: hidden;
+  font: inherit; font-size: 11px; white-space: nowrap; cursor: pointer;
+  color: var(--text); background: color-mix(in srgb, #f59e0b 10%, var(--panel, transparent));
+  border: 1px solid color-mix(in srgb, #f59e0b 55%, var(--border)); border-radius: 999px;
+  animation: build-badge-in .35s cubic-bezier(.2, .8, .2, 1);
+}
+.build-badge:hover { border-color: #f59e0b; }
+.build-badge:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 1px; }
+.build-badge-publishing { border-color: color-mix(in srgb, #22c55e 60%, var(--border)); background: color-mix(in srgb, #22c55e 10%, var(--panel, transparent)); }
+.build-badge-icon { width: 16px; height: 16px; flex: none; overflow: visible; }
+.build-badge-icon path { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.build-badge-board { stroke: var(--muted) !important; }
+.build-badge-nail path { stroke: #cbd5e1; }
+.build-badge-nail-head { stroke-width: 2 !important; }
+.build-badge-head { fill: #f59e0b !important; stroke: #f59e0b !important; }
+.build-badge-handle { stroke: #b45309 !important; stroke-width: 2.1 !important; }
+.build-badge-spark path { stroke: #fde68a; stroke-width: 1.3; }
+.build-badge-hammer {
+  transform-box: view-box; transform-origin: 19.8px 17px;
+  animation: build-badge-swing 1.1s cubic-bezier(.5, 0, .9, .6) infinite;
+}
+.build-badge-nail { animation: build-badge-drive 1.1s steps(1, end) infinite; }
+.build-badge-spark { opacity: 0; animation: build-badge-spark 1.1s ease-out infinite; }
+.build-badge-percent { font-variant-numeric: tabular-nums; font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); color: #f59e0b; }
+.build-badge-publishing .build-badge-percent { color: #22c55e; }
+.build-badge-meter { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: color-mix(in srgb, var(--border) 60%, transparent); }
+.build-badge-meter span { display: block; height: 100%; background: linear-gradient(90deg, #f59e0b, #fde68a); box-shadow: 0 0 6px #f59e0b; transition: width .8s ease; }
+.build-badge-publishing .build-badge-meter span { background: linear-gradient(90deg, #22c55e, #bbf7d0); box-shadow: 0 0 6px #22c55e; }
+@keyframes build-badge-swing {
+  0%, 100% { transform: rotate(14deg); }
+  55% { transform: rotate(14deg); }
+  72% { transform: rotate(-28deg); }
+  80% { transform: rotate(-24deg); }
+}
+@keyframes build-badge-drive { 0%, 71% { transform: translateY(0); } 72%, 100% { transform: translateY(.6px); } }
+@keyframes build-badge-spark { 0%, 71% { opacity: 0; } 74% { opacity: 1; } 90%, 100% { opacity: 0; } }
+@keyframes build-badge-in { from { opacity: 0; transform: translateY(-4px) scale(.96); } }
+@media (prefers-reduced-motion: reduce) {
+  .build-badge, .build-badge-hammer, .build-badge-nail, .build-badge-spark { animation: none; }
+  .build-badge-meter span { transition: none; }
+}
+[data-effects="off"] .build-badge, [data-effects="off"] .build-badge-hammer, [data-effects="off"] .build-badge-nail, [data-effects="off"] .build-badge-spark { animation: none; }
+[data-performance="eco"] .build-badge-hammer, [data-performance="eco"] .build-badge-nail, [data-performance="eco"] .build-badge-spark { animation-duration: 2.2s; }
+
+/* Building emblem, one look per theme. */
+/* GlassOS: a frosted pill with a specular rim, silver hammer and a soft glowing meter. */
+[data-theme="glass"] .build-badge {
+  height: 26px; padding: 0 11px 0 7px; border-radius: 999px;
+  color: #e2e8f0; background: rgba(148, 163, 184, .14);
+  border: 1px solid rgba(255, 255, 255, .22);
+  box-shadow: inset 1px 1px 0 rgba(255, 255, 255, .28), 0 6px 18px rgba(2, 6, 23, .28);
+  backdrop-filter: blur(14px) saturate(1.4); -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  animation-timing-function: cubic-bezier(.16, 1, .3, 1);
+}
+[data-theme="glass"] .build-badge:hover { border-color: rgba(255, 255, 255, .4); transform: translateY(-1px); transition: transform .25s ease; }
+[data-theme="glass"] .build-badge-head { fill: #e2e8f0 !important; stroke: #f8fafc !important; }
+[data-theme="glass"] .build-badge-handle { stroke: #94a3b8 !important; }
+[data-theme="glass"] .build-badge-spark path { stroke: #bae6fd; }
+[data-theme="glass"] .build-badge-percent { color: #bae6fd; }
+[data-theme="glass"] .build-badge-meter { left: 10px; right: 10px; bottom: 2px; border-radius: 999px; background: rgba(255, 255, 255, .1); }
+[data-theme="glass"] .build-badge-meter span { border-radius: 999px; background: linear-gradient(90deg, rgba(186, 230, 253, .35), #bae6fd); box-shadow: 0 0 8px rgba(186, 230, 253, .8); }
+[data-theme="glass"] .build-badge-hammer { animation-timing-function: cubic-bezier(.45, 0, .55, 1); }
+[data-theme="glass"] .build-badge-publishing .build-badge-percent { color: #86efac; }
+[data-theme="glass"] .build-badge-publishing .build-badge-meter span { background: linear-gradient(90deg, rgba(134, 239, 172, .35), #86efac); box-shadow: 0 0 8px rgba(134, 239, 172, .8); }
+
+/* Netrunner: a chamfered HUD tag in toxic cyan with an index label, block meter and snap motion. */
+[data-theme="netrunner"] .build-badge {
+  height: 24px; padding: 0 10px 0 6px; border-radius: 0;
+  color: #00f0ff; border: 1px solid #00f0ff;
+  --hair: linear-gradient(to bottom left, transparent calc(50% - .7px), currentColor calc(50% - .7px) calc(50% + .7px), transparent calc(50% + .7px));
+  background: var(--hair) top right / 7px 7px no-repeat, var(--hair) bottom left / 7px 7px no-repeat, #090b0e;
+  clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px));
+  font-family: var(--mono); text-transform: uppercase; letter-spacing: .08em; font-size: 10.5px;
+  animation: build-badge-flash .45s steps(2, end);
+}
+[data-theme="netrunner"] .build-badge::before {
+  content: "SYS.BLD"; font-size: 8px; letter-spacing: .1em; color: #5b6b78;
+  padding-right: 5px; margin-right: 1px; border-right: 1px solid #1f2a33;
+}
+[data-theme="netrunner"] .build-badge:hover { background: var(--hair) top right / 7px 7px no-repeat, var(--hair) bottom left / 7px 7px no-repeat, #0d1a1f; }
+[data-theme="netrunner"] .build-badge-head { fill: #00f0ff !important; stroke: #00f0ff !important; }
+[data-theme="netrunner"] .build-badge-handle { stroke: #3a4a55 !important; }
+[data-theme="netrunner"] .build-badge-nail path { stroke: #8899a6; }
+[data-theme="netrunner"] .build-badge-spark path { stroke: #ffb000; }
+[data-theme="netrunner"] .build-badge-percent { color: #00f0ff; text-shadow: 0 0 6px rgba(0, 240, 255, .6); }
+[data-theme="netrunner"] .build-badge-meter { height: 3px; background: repeating-linear-gradient(90deg, #1f2a33 0 5px, transparent 5px 7px); }
+[data-theme="netrunner"] .build-badge-meter span {
+  background: repeating-linear-gradient(90deg, #00f0ff 0 5px, transparent 5px 7px);
+  box-shadow: none; transition: width .2s steps(4, end);
+}
+[data-theme="netrunner"] .build-badge-hammer { animation-timing-function: steps(3, end); }
+[data-theme="netrunner"] .build-badge-publishing { color: #2eff7b; border-color: #2eff7b; }
+[data-theme="netrunner"] .build-badge-publishing .build-badge-percent { color: #2eff7b; text-shadow: 0 0 6px rgba(46, 255, 123, .6); }
+[data-theme="netrunner"] .build-badge-publishing .build-badge-head { fill: #2eff7b !important; stroke: #2eff7b !important; }
+[data-theme="netrunner"] .build-badge-publishing .build-badge-meter span { background: repeating-linear-gradient(90deg, #2eff7b 0 5px, transparent 5px 7px); }
+@keyframes build-badge-flash { 0% { border-color: #fff; } 100% { border-color: currentColor; } }
+
+/* Retro84: a violet-magenta neon cabinet with CRT scanlines, magenta hammer and cyan readout. */
+[data-theme="retro84"] .build-badge {
+  height: 25px; padding: 0 10px 0 7px; border-radius: 6px;
+  color: #ffd166; background: linear-gradient(135deg, #1a0b2e, #3b0d54);
+  border: 1px solid #ff2a85;
+  box-shadow: 0 0 8px rgba(255, 42, 133, .55), inset 0 0 6px rgba(0, 245, 212, .18);
+  font-family: var(--mono); letter-spacing: .04em;
+}
+[data-theme="retro84"] .build-badge::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: repeating-linear-gradient(0deg, rgba(255, 255, 255, .06) 0 1px, transparent 1px 3px);
+}
+[data-theme="retro84"] .build-badge:hover { box-shadow: 0 0 14px rgba(255, 42, 133, .8), inset 0 0 8px rgba(0, 245, 212, .25); }
+[data-theme="retro84"] .build-badge-head { fill: #ff2a85 !important; stroke: #ff2a85 !important; }
+[data-theme="retro84"] .build-badge-handle { stroke: #ffd166 !important; }
+[data-theme="retro84"] .build-badge-nail path { stroke: #c4b5fd; }
+[data-theme="retro84"] .build-badge-spark path { stroke: #00f5d4; }
+[data-theme="retro84"] .build-badge-percent { color: #00f5d4; text-shadow: 0 0 6px rgba(0, 245, 212, .7); }
+[data-theme="retro84"] .build-badge-meter { height: 2px; background: rgba(255, 42, 133, .2); }
+[data-theme="retro84"] .build-badge-meter span { background: linear-gradient(90deg, #ff2a85, #ffd166, #00f5d4); box-shadow: 0 0 8px #ff2a85; }
+[data-theme="retro84"] .build-badge-publishing { border-color: #00f5d4; box-shadow: 0 0 8px rgba(0, 245, 212, .55); }
+[data-theme="retro84"] .build-badge-publishing .build-badge-meter span { background: linear-gradient(90deg, #00f5d4, #a7fff2); box-shadow: 0 0 8px #00f5d4; }
+
+@media (prefers-reduced-motion: reduce) {
+  [data-theme] .build-badge, [data-theme] .build-badge:hover { animation: none; transform: none; transition: none; }
+}
+[data-effects="off"][data-theme] .build-badge { animation: none; }
+[data-performance="eco"][data-theme="glass"] .build-badge { backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(30, 41, 59, .85); }
+
+/* Building emblem: failed state (stays until a newer release run replaces it) and compact width. */
+.build-badge-failed, [data-theme] .build-badge-failed { color: #fecaca; border-color: #ef4444; background: color-mix(in srgb, #ef4444 14%, var(--panel, transparent)); box-shadow: none; }
+.build-badge-failed .build-badge-hammer, .build-badge-failed .build-badge-nail, .build-badge-failed .build-badge-spark { animation: none; }
+.build-badge-failed .build-badge-spark { display: none; }
+.build-badge-failed .build-badge-head { fill: #ef4444 !important; stroke: #ef4444 !important; }
+.build-badge-failed .build-badge-percent { color: #f87171; text-shadow: none; }
+.build-badge-failed .build-badge-meter span { background: #ef4444; box-shadow: none; }
+[data-theme="glass"] .build-badge-failed { background: rgba(127, 29, 29, .35); border-color: rgba(248, 113, 113, .55); }
+[data-theme="netrunner"] .build-badge-failed { color: #ff2a6d; border-color: #ff2a6d; background: #1a0b10; }
+[data-theme="netrunner"] .build-badge-failed .build-badge-head { fill: #ff2a6d !important; stroke: #ff2a6d !important; }
+[data-theme="netrunner"] .build-badge-failed .build-badge-percent { color: #ff2a6d; }
+[data-theme="netrunner"] .build-badge-failed .build-badge-meter span { background: repeating-linear-gradient(90deg, #ff2a6d 0 5px, transparent 5px 7px); }
+[data-theme="retro84"] .build-badge-failed { color: #ffd166; border-color: #ff2a6d; box-shadow: 0 0 8px rgba(255, 42, 109, .6); }
+@media (max-width: 780px) {
+  .build-badge-text { display: none; }
+  .build-badge { gap: 4px; padding: 0 7px 0 5px; }
+}

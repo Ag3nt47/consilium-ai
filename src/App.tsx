@@ -64,6 +64,7 @@ import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX, wrapped
 import { composerRoundCount, composerTargetIds } from "./composer-routing.mjs";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
+import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
 import { LinkIndicator, LinkSettings } from "./link";
 import { ConversationList } from "./ConversationList";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
@@ -4019,6 +4020,7 @@ export default function App() {
           </div>
           <div className="topbar-actions">
             <div className="topbar-status">
+              <ReleaseBuildBadge onFinished={() => void checkForUpdate(true, updateHooks).then(setUpdate).catch(() => undefined)} />
               <MessagingIndicator />
               <LinkIndicator onConnectedCount={prefs.backdrop.enabled && prefs.backdrop.mode === "rain" ? setMeshPeers : undefined} onStatus={setLinkStatus} />
               {wallpaper && prefs.bingWallpaper && wallpaper.title && (
