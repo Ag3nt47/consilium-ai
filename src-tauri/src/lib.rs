@@ -629,6 +629,50 @@ fn delete_conversation(state: State<AppState>, id: String) -> Result<(), String>
     state.engine.store.delete(&id)
 }
 
+/// Deletes one of the human's messages: it leaves the window and every AI's transcript, the turn
+/// answering it stops if it is the newest, unfinished tasks it started are dropped, and a note
+/// tells the AIs to disregard it without repeating what it said.
+#[tauri::command]
+async fn delete_message(state: State<'_, AppState>, id: String, event: String) -> Result<(), String> {
+    if !store::valid_id(&id) {
+        return Err("Unknown conversation.".into());
+    }
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        let events = engine.store.load(&id)?;
+        let at = events.iter().position(|e| e.id == event)
+            .ok_or("That message is already deleted or no longer exists.")?;
+        engine.store.retract(&id, &event)?;
+        let human = |e: &Event| e.sender == "human" && e.kind == "message";
+        let newest = events.iter().rposition(human) == Some(at);
+        let stopped = newest && engine.busy(&id) && engine.stop(&id);
+        let started: Vec<u32> = events[at + 1..].iter()
+            .take_while(|e| !human(e))
+            .filter(|e| e.kind == "system")
+            .flat_map(|e| tasks::added_in_note(&e.text))
+            .collect();
+        let dropped = tasks::cancel_for_deleted_message(engine.store.dir(), &started)?;
+        engine.note(&id, &deleted_message_note(stopped))?;
+        if let Some(note) = dropped {
+            engine.ui.task_board_changed();
+            engine.note(&id, &note)?;
+            peer_sync::share_board(&id);
+        }
+        Ok(())
+    }).await
+}
+
+fn deleted_message_note(stopped: bool) -> String {
+    let mut note = String::from(
+        "The human deleted one of their messages. Disregard it completely: don't act on it, answer \
+         it, or continue any work it asked for. Replies that only answered it no longer apply.",
+    );
+    if stopped {
+        note.push_str(" The turn answering it was stopped.");
+    }
+    note
+}
+
 #[tauri::command]
 async fn delete_all_conversations(state: State<'_, AppState>) -> Result<usize, String> {
     let conversations = state.engine.store.list();
@@ -2186,6 +2230,7 @@ pub fn run() {
             token_usage_report,
             rename_conversation,
             delete_conversation,
+            delete_message,
             delete_all_conversations,
             export_markdown,
             materials::save_material,
