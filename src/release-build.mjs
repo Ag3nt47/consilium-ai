@@ -1,24 +1,26 @@
-// Works out whether a Consilium release is being built on GitHub, and roughly how far along it is,
-// for the "Building" emblem in the top bar. The inputs are the public Actions API's answers for the
-// Release workflow (a list of runs, and one run's jobs); nothing here talks to the network.
+// Works out whether a Consilium release is being built on GitHub, and how far along it is, for the
+// "Building" emblem in the top bar. The inputs are the public Actions API's answers for the Release
+// workflow (a list of runs, and one run's jobs with their steps); nothing here talks to the network.
 //
-// GitHub doesn't report a percentage for a running job, so progress is estimated from time: how
-// long this run has been going compared with how long recent real release builds took. Finished
-// installer jobs are counted exactly, and the figure never claims 100% until the run is over.
+// Progress is workflow progress, counted from GitHub's own job steps: the prepare job, each
+// installer build's completed/total steps, and the publish job. Historical build length is used
+// only for the "about N min left" hint in the tooltip, never for the percentage.
 
 /** Used when no recent release build is known: the middle of the 20–45 minute range seen so far. */
 export const DEFAULT_BUILD_MS = 30 * 60 * 1000;
 /** Shorter successful runs are "already published, nothing to do" runs, not real builds. */
 export const MIN_REAL_BUILD_MS = 8 * 60 * 1000;
-/** The highest figure shown while installers are still building. */
-export const BUILDING_CAP = 95;
-/** Shown once every installer is built and only the publish step is left. */
-export const PUBLISHING_PERCENT = 98;
+/** Shares of the bar: prepare, all installer builds together, publish. */
+export const WEIGHTS = { prepare: 5, builds: 85, publish: 10 };
+/** The highest figure shown before the publish job has finished. */
+export const ACTIVE_CAP = 99;
 
 const ms = (iso) => {
   const t = Date.parse(iso || "");
   return Number.isFinite(t) ? t : null;
 };
+const BAD = new Set(["failure", "cancelled", "timed_out", "startup_failure", "action_required"]);
+const failedJob = (job) => job?.status === "completed" && BAD.has(job.conclusion);
 
 /** A run counts only when it can publish an update: started by CI passing on main or by a version
  * tag. Manual runs default to drafts, which never reach anyone's update button. */
@@ -49,6 +51,15 @@ export function typicalBuildMs(runs) {
   return lengths.length % 2 ? lengths[mid] : Math.round((lengths[mid - 1] + lengths[mid]) / 2);
 }
 
+/** How much of one job is done, 0–1, from its steps. A finished job is 1 whatever its steps say. */
+export function jobFraction(job) {
+  if (!job) return 0;
+  if (job.status === "completed") return 1;
+  const steps = Array.isArray(job.steps) ? job.steps : [];
+  if (!steps.length) return 0;
+  return steps.filter((step) => step?.status === "completed").length / steps.length;
+}
+
 /** Installer jobs ("build (…)") in a run, and how many have finished successfully. Null until the
  * prepare job has decided there is something to build. Skipped builds mean nothing will publish. */
 export function installerJobs(jobs) {
@@ -56,38 +67,49 @@ export function installerJobs(jobs) {
   const builds = jobs.filter((job) => typeof job?.name === "string" && /^build\b/i.test(job.name));
   if (!builds.length || builds.every((job) => job.conclusion === "skipped")) return null;
   const done = builds.filter((job) => job.status === "completed" && job.conclusion === "success").length;
-  const failed = builds.some((job) => job.status === "completed" && job.conclusion && job.conclusion !== "success" && job.conclusion !== "skipped");
-  return { total: builds.length, done, failed };
+  return { total: builds.length, done, failed: builds.some(failedJob), builds };
 }
 
 /**
- * What the emblem shows for an active run: { percent, stage, label }, or null when it shouldn't show
- * (the run isn't building installers, or one of them failed).
+ * What the emblem shows: { percent, stage, label }, where stage is "building", "publishing" or
+ * "failed"; or null when it shouldn't show (no run, or the run turned out to have nothing to build).
  */
 export function buildProgress(run, jobs, typicalMs = DEFAULT_BUILD_MS, now = Date.now()) {
   if (!run) return null;
+  const list = Array.isArray(jobs) ? jobs : [];
+  const prepare = list.find((job) => job?.name === "prepare");
+  const publish = list.find((job) => job?.name === "publish");
   const installers = installerJobs(jobs);
-  if (jobs && !installers) {
-    // Prepare has finished and decided there is nothing to build: this run publishes nothing.
-    const prepare = jobs.find((job) => job?.name === "prepare");
-    if (prepare?.status === "completed") return null;
-  }
-  if (installers?.failed) return null;
-  const start = ms(run.run_started_at) ?? ms(run.created_at) ?? now;
-  const elapsed = Math.max(0, now - start);
-  let percent = Math.floor((elapsed / Math.max(typicalMs, 60_000)) * 100);
+  if (prepare?.status === "completed" && prepare.conclusion === "success" && !installers) return null;
+
+  const prepareDone = jobFraction(prepare);
+  const buildsDone = installers ? installers.builds.reduce((sum, job) => sum + jobFraction(job), 0) / installers.total : 0;
+  const publishDone = publish && publish.conclusion !== "skipped" ? jobFraction(publish) : 0;
+  const raw = WEIGHTS.prepare * prepareDone + WEIGHTS.builds * buildsDone + WEIGHTS.publish * publishDone;
+  const finished = publish?.status === "completed" && publish.conclusion === "success";
+  const failed = failedJob(prepare) || failedJob(publish) || !!installers?.failed ||
+    (run.status === "completed" && run.conclusion !== "success");
+  const percent = finished ? 100 : Math.min(ACTIVE_CAP, Math.max(1, Math.floor(raw)));
+
+  const parts = [];
   let stage = "building";
-  if (installers && installers.done === installers.total) {
-    percent = PUBLISHING_PERCENT;
+  if (failed) {
+    stage = "failed";
+    parts.push("The release build failed");
+  } else if (installers && installers.done === installers.total) {
     stage = "publishing";
+    parts.push("Publishing the release");
   } else {
-    // Each finished installer is at least its share of the work.
-    if (installers) percent = Math.max(percent, Math.floor((installers.done / installers.total) * 90));
-    percent = Math.min(BUILDING_CAP, Math.max(1, percent));
+    parts.push(installers ? "Building installers" : "Preparing the build");
   }
-  const remainingMin = Math.max(1, Math.round((typicalMs - elapsed) / 60_000));
-  const parts = [stage === "publishing" ? "Publishing the release" : "Building installers"];
   if (installers) parts.push(`${installers.done} of ${installers.total} installers built`);
-  if (stage === "building") parts.push(elapsed < typicalMs ? `about ${remainingMin} min left` : "taking longer than usual");
+  parts.push(`${percent}% of workflow steps done`);
+  if (!failed && !finished) {
+    const start = ms(run.run_started_at) ?? ms(run.created_at);
+    if (start !== null) {
+      const left = typicalMs - Math.max(0, now - start);
+      parts.push(left > 0 ? `about ${Math.max(1, Math.round(left / 60_000))} min left if it takes as long as recent builds` : "taking longer than recent builds");
+    }
+  }
   return { percent, stage, label: parts.join(" · ") };
 }

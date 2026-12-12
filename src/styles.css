@@ -5754,3 +5754,21 @@ button.attachment {
 }
 [data-effects="off"][data-theme] .build-badge { animation: none; }
 [data-performance="eco"][data-theme="glass"] .build-badge { backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(30, 41, 59, .85); }
+
+/* Building emblem: failed state (stays until a newer release run replaces it) and compact width. */
+.build-badge-failed, [data-theme] .build-badge-failed { color: #fecaca; border-color: #ef4444; background: color-mix(in srgb, #ef4444 14%, var(--panel, transparent)); box-shadow: none; }
+.build-badge-failed .build-badge-hammer, .build-badge-failed .build-badge-nail, .build-badge-failed .build-badge-spark { animation: none; }
+.build-badge-failed .build-badge-spark { display: none; }
+.build-badge-failed .build-badge-head { fill: #ef4444 !important; stroke: #ef4444 !important; }
+.build-badge-failed .build-badge-percent { color: #f87171; text-shadow: none; }
+.build-badge-failed .build-badge-meter span { background: #ef4444; box-shadow: none; }
+[data-theme="glass"] .build-badge-failed { background: rgba(127, 29, 29, .35); border-color: rgba(248, 113, 113, .55); }
+[data-theme="netrunner"] .build-badge-failed { color: #ff2a6d; border-color: #ff2a6d; background: #1a0b10; }
+[data-theme="netrunner"] .build-badge-failed .build-badge-head { fill: #ff2a6d !important; stroke: #ff2a6d !important; }
+[data-theme="netrunner"] .build-badge-failed .build-badge-percent { color: #ff2a6d; }
+[data-theme="netrunner"] .build-badge-failed .build-badge-meter span { background: repeating-linear-gradient(90deg, #ff2a6d 0 5px, transparent 5px 7px); }
+[data-theme="retro84"] .build-badge-failed { color: #ffd166; border-color: #ff2a6d; box-shadow: 0 0 8px rgba(255, 42, 109, .6); }
+@media (max-width: 780px) {
+  .build-badge-text { display: none; }
+  .build-badge { gap: 4px; padding: 0 7px 0 5px; }
+}

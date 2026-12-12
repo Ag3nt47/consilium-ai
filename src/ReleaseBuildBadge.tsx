@@ -11,6 +11,7 @@ import { expectedRelease, REPO } from "./updates";
 const IDLE_POLL_MS = 10 * 60 * 1000;
 const ACTIVE_POLL_MS = 3 * 60 * 1000;
 const TICK_MS = 15 * 1000;
+const MIN_GAP_MS = 60 * 1000;
 const TIMEOUT_MS = 15 * 1000;
 const API = `https://api.github.com/repos/${REPO}/actions`;
 
@@ -32,46 +33,74 @@ interface Seen {
   typicalMs: number;
 }
 
-/** `onFinished` runs once when a build this badge was showing ends, so the update check can look
- * for the new release straight away instead of at its next scheduled time. */
+/** `onFinished` runs once when a build this badge was showing ends well, so the update check can
+ * look for the new release straight away instead of at its next scheduled time. A build that ends
+ * badly stays on screen as "Failed" (linking to the run) until a newer release run replaces it. */
 export function ReleaseBuildBadge({ onFinished }: { onFinished?: () => void }) {
   const [seen, setSeen] = useState<Seen | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const finished = useRef(onFinished);
   finished.current = onFinished;
-  const wasBuilding = useRef(false);
+  const shown = useRef<Seen | null>(null);
 
   useEffect(() => {
     let stopped = false;
     let timer = 0;
-    const poll = async () => {
+    let inFlight = false;
+    let lastStart = 0;
+    const show = (next: Seen | null) => {
+      shown.current = next;
+      setSeen(next);
+      setNow(Date.now());
+    };
+    const jobsOf = async (id: number) => {
+      const answer = (await getJson(`${API}/runs/${id}/jobs?per_page=30`).catch(() => null)) as { jobs?: ReleaseJob[] } | null;
+      return Array.isArray(answer?.jobs) ? answer.jobs : null;
+    };
+    const poll = async (force: boolean) => {
+      // One read at a time, and visibility flips (lock/unlock, tab switches) can't trigger reads
+      // closer together than MIN_GAP_MS: the anonymous API allows only 60 requests an hour.
+      if (inFlight || (!force && Date.now() - lastStart < MIN_GAP_MS)) return;
       window.clearTimeout(timer);
-      let building = wasBuilding.current;
-      if (document.visibilityState === "visible") {
-        try {
+      inFlight = true;
+      lastStart = Date.now();
+      try {
+        if (document.visibilityState === "visible") {
           const list = (await getJson(`${API}/workflows/release.yml/runs?branch=main&per_page=20`)) as { workflow_runs?: ReleaseRun[] };
           const runs = Array.isArray(list?.workflow_runs) ? list.workflow_runs : [];
+          const typicalMs = typicalBuildMs(runs);
           const run = activeReleaseRun(runs);
-          let jobs: ReleaseJob[] | null = null;
+          const previous = shown.current;
           if (run?.id) {
-            const answer = (await getJson(`${API}/runs/${run.id}/jobs?per_page=30`).catch(() => null)) as { jobs?: ReleaseJob[] } | null;
-            jobs = Array.isArray(answer?.jobs) ? answer.jobs : null;
+            const jobs = await jobsOf(run.id);
+            if (!stopped) show({ run, jobs, typicalMs });
+          } else if (previous?.run.id) {
+            const ended = runs.find((r) => r.id === previous.run.id);
+            const newer = runs.some((r) => (r.id ?? 0) > (previous.run.id ?? 0) && r.status === "completed" && r.conclusion === "success");
+            if (newer || !ended) {
+              if (!stopped) show(null);
+            } else if (ended.status === "completed" && previous.run.status !== "completed") {
+              if (ended.conclusion === "success" || ended.conclusion === "skipped") {
+                if (!stopped) show(null);
+                finished.current?.();
+              } else {
+                const jobs = await jobsOf(ended.id!);
+                if (!stopped) show({ run: ended, jobs: jobs ?? previous.jobs, typicalMs });
+              }
+            }
           }
-          if (stopped) return;
-          building = !!run;
-          setSeen(run ? { run, jobs, typicalMs: typicalBuildMs(runs) } : null);
-          setNow(Date.now());
-          if (wasBuilding.current && !building) finished.current?.();
-          wasBuilding.current = building;
-        } catch {
-          // Offline or rate-limited: keep what was last seen and try again on schedule.
         }
+      } catch {
+        // Offline or rate-limited: keep what was last seen and try again on schedule.
+      } finally {
+        inFlight = false;
+        const active = shown.current && shown.current.run.status !== "completed";
+        if (!stopped) timer = window.setTimeout(() => void poll(true), active ? ACTIVE_POLL_MS : IDLE_POLL_MS);
       }
-      if (!stopped) timer = window.setTimeout(poll, building ? ACTIVE_POLL_MS : IDLE_POLL_MS);
     };
-    void poll();
+    void poll(true);
     const onShow = () => {
-      if (document.visibilityState === "visible") void poll();
+      if (document.visibilityState === "visible") void poll(false);
     };
     document.addEventListener("visibilitychange", onShow);
     return () => {
@@ -83,7 +112,7 @@ export function ReleaseBuildBadge({ onFinished }: { onFinished?: () => void }) {
 
   // Between GitHub reads the estimate moves on by itself.
   useEffect(() => {
-    if (!seen) return;
+    if (!seen || seen.run.status === "completed") return;
     const tick = window.setInterval(() => setNow(Date.now()), TICK_MS);
     return () => window.clearInterval(tick);
   }, [seen]);
@@ -91,9 +120,12 @@ export function ReleaseBuildBadge({ onFinished }: { onFinished?: () => void }) {
   const progress: BuildProgress | null = seen ? buildProgress(seen.run, seen.jobs, seen.typicalMs, now) : null;
   if (!seen || !progress) return null;
   const version = expectedRelease();
-  const title = `Consilium ${version ? `v${version.replace(/^v/i, "")}` : "update"} is being built on GitHub: ${progress.label}. ` +
-    "The percentage is an estimate from how long recent builds took. Click to open the build.";
+  const name = `Consilium ${version ? `v${version.replace(/^v/i, "")}` : "update"}`;
+  const title = progress.stage === "failed"
+    ? `${name} release build failed on GitHub: ${progress.label}. Click to open the run.`
+    : `${name} is being built on GitHub: ${progress.label}. Click to open the build.`;
   const url = seen.run.id ? `https://github.com/${REPO}/actions/runs/${seen.run.id}` : `https://github.com/${REPO}/actions`;
+  const word = progress.stage === "failed" ? "Failed" : progress.stage === "publishing" ? "Publishing" : "Building";
   return (
     <button
       type="button"
@@ -116,7 +148,7 @@ export function ReleaseBuildBadge({ onFinished }: { onFinished?: () => void }) {
           <path d="M5 10.6l-1.3-1.3M9 9.6V8M12.6 10.8l1.2-1.1" />
         </g>
       </svg>
-      <span className="build-badge-text">{progress.stage === "publishing" ? "Publishing" : "Building"}</span>
+      <span className="build-badge-text">{word}</span>
       <span className="build-badge-percent">{progress.percent}%</span>
       <span className="build-badge-meter" aria-hidden="true">
         <span style={{ width: `${progress.percent}%` }} />
