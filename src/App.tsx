@@ -51,6 +51,8 @@ import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
+import { UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
+import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
@@ -2654,6 +2656,47 @@ export default function App() {
     }
   }
 
+  // The update button's hover menu: focus on chosen projects, or review every GitHub project.
+  // Each resolves only once the council has the message; failures reject so the menu shows them.
+  async function focusProjects(picks: ProjectPick[]) {
+    if (!current || !members.length) throw new Error("Open a conversation with council members first.");
+    const root = council?.default_workspace ?? meta?.workspace ?? null;
+    if (!root) throw new Error("Choose a default project folder in Settings first.");
+    let target = current;
+    if (!picks.every((pick) => folderContains(meta?.workspace, pick.path))) {
+      // This conversation can't reach a chosen project: focus in a new one scoped to the picks.
+      const fresh = await api.create();
+      await api.setWorkspace(fresh.id, focusScope(picks, root));
+      await refreshList();
+      setCurrent(fresh.id);
+      target = fresh.id;
+    }
+    await api.send(target, focusPrompt(picks), members.map((member) => member.id), 1);
+    setToast(picks.length === 1 ? `Council focused on ${picks[0].label}` : `Council focused on ${picks.length} projects`);
+    setTimeout(() => setToast(null), 3000);
+  }
+
+  async function updateAllProjects() {
+    if (!current || !members.length) throw new Error("Open a conversation with council members first.");
+    // The whole project folder, not the one repository this conversation may be focused on.
+    const root = council?.default_workspace ?? meta?.workspace ?? null;
+    if (!root) throw new Error("Choose a default project folder in Settings first.");
+    const projects = await api.githubProjects(root);
+    if (!projects.length) throw new Error(`No GitHub projects found in ${root}.`);
+    let target = current;
+    if (!folderContains(meta?.workspace, root)) {
+      // This conversation can't reach the other projects: review them in a new one over the root.
+      const fresh = await api.create();
+      await api.setWorkspace(fresh.id, root);
+      await refreshList();
+      setCurrent(fresh.id);
+      target = fresh.id;
+    }
+    await api.send(target, updateAllPrompt(root, projects), members.map((member) => member.id), 1);
+    setToast(`Council asked to review ${projects.length} GitHub project${projects.length === 1 ? "" : "s"}`);
+    setTimeout(() => setToast(null), 3000);
+  }
+
   async function attachPaths(paths: string[]) {
     const conversation = current;
     if (!conversation || !paths.length) return;
@@ -3923,7 +3966,7 @@ export default function App() {
                   + Add project folder
                 </button>
               )}
-              <ProjectVersions workspace={meta?.workspace ?? council?.default_workspace ?? null} />
+              <ProjectVersions workspace={council?.default_workspace ?? meta?.workspace ?? null} />
               <CiBadge workspace={meta?.workspace ?? council?.default_workspace ?? null} />
             </div>
           </div>
@@ -4283,6 +4326,13 @@ export default function App() {
             >
               <span aria-hidden="true">＋</span> Add Button/Feature
             </button>
+            <UpdateMenu
+              workspace={meta?.workspace ?? council?.default_workspace ?? null}
+              canAsk={Boolean(current && members.length)}
+              onFocusProjects={focusProjects}
+              onRequestConsiliumUpdate={() => void requestUpdate()}
+              onUpdateAll={updateAllProjects}
+            >
             {ONE_UPDATE_CONTROL ? (
               <button
                 type="button"
@@ -4333,6 +4383,7 @@ export default function App() {
               )}
               </>
             )}
+            </UpdateMenu>
             {current && chatAutoRun && (
               <button
                 type="button"

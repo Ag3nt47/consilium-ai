@@ -22,6 +22,23 @@ export interface ModuleFiles {
   extensions: string[];
 }
 
+/** A folder in the workspace, as the update button's project chooser shows it. */
+export interface GithubProject {
+  path: string;
+  github: string;
+}
+
+export interface ProjectEntry {
+  name: string;
+  path: string;
+  repo: boolean;
+  /** `owner/name` when `origin` is on GitHub. */
+  github: string | null;
+  has_children: boolean;
+  /** For a main repository: its worktrees in the same folder. */
+  worktrees: string[];
+}
+
 /** A workflow a local module can launch through the ordinary council conversation. */
 export interface ModuleAction {
   id: string;
@@ -780,6 +797,9 @@ const appApi = {
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),
   requestPeerUpdate: () => invoke<number>("request_peer_update"),
+  /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
+  projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
+  githubProjects: (root: string) => invoke<GithubProject[]>("github_projects", { root }),
   /** Restarts Consilium on this computer, targeted linked computers, or all computers. */
   restartApp: (targets: string[]) => invoke<void>("restart_app", { targets }),
   /** Moves the link onto each route in turn, verifies it, and posts the results in the chat. */

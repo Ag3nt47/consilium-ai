@@ -4988,3 +4988,133 @@ button.attachment {
     max-height: 65dvh;
   }
 }
+
+/* Update button hover menu: three options rise above the button; "Choose GitHub project"
+   opens a cascading folder browser that expands leftward on hover. */
+.update-menu { position: relative; display: inline-flex; }
+.update-menu-pop {
+  position: absolute; right: 0; bottom: calc(100% + 10px); z-index: 60;
+  display: flex; flex-direction: column; gap: 4px; width: 288px; padding: 8px;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
+  background:
+    linear-gradient(160deg, color-mix(in srgb, var(--accent) 9%, transparent), transparent 46%),
+    color-mix(in srgb, var(--panel-raised) 90%, transparent);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48), 0 2px 0 rgba(255, 255, 255, 0.05) inset;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transform: translateY(10px) scale(0.96); transform-origin: 85% 100%;
+  transition: opacity 0.2s ease, transform 0.32s cubic-bezier(0.2, 0.9, 0.25, 1.15), visibility 0s linear 0.32s;
+}
+/* Invisible bridge so the pointer can travel from the button up into the menu. */
+.update-menu-pop::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 12px; }
+.update-menu.open .update-menu-pop {
+  opacity: 1; visibility: visible; pointer-events: auto; transform: none;
+  transition: opacity 0.2s ease, transform 0.32s cubic-bezier(0.2, 0.9, 0.25, 1.15), visibility 0s;
+}
+.update-menu-item {
+  position: relative; display: flex; align-items: center; gap: 11px; width: 100%;
+  padding: 9px 11px; border: 1px solid transparent; border-radius: 11px;
+  background: transparent; color: var(--text); text-align: left; cursor: pointer; font: inherit;
+  opacity: 0; transform: translateY(6px);
+  transition: background 0.18s ease, border-color 0.18s ease, opacity 0.25s ease, transform 0.3s cubic-bezier(0.2, 0.9, 0.25, 1.1);
+}
+.update-menu.open .update-menu-item {
+  opacity: 1; transform: none; transition-delay: 0s, 0s, calc(var(--i, 0) * 45ms), calc(var(--i, 0) * 45ms);
+}
+.update-menu-item:hover:not(:disabled):not([aria-disabled="true"]),
+.update-menu-item.open,
+.update-menu-item:focus-visible {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 22%, transparent), color-mix(in srgb, var(--accent) 6%, transparent));
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  outline: none;
+}
+.update-menu-item:disabled, .update-menu-item[aria-disabled="true"] { cursor: default; color: var(--muted); }
+.update-menu-glyph {
+  display: grid; place-items: center; width: 28px; height: 28px; flex: 0 0 28px; border-radius: 9px;
+  color: var(--accent); font-size: 14px;
+  background: radial-gradient(circle at 30% 25%, color-mix(in srgb, var(--accent) 30%, transparent), color-mix(in srgb, var(--accent) 8%, transparent));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent) inset;
+}
+.update-menu-text { display: flex; flex-direction: column; min-width: 0; flex: 1; line-height: 1.25; }
+.update-menu-text b { font-weight: 600; font-size: 13px; }
+.update-menu-text small { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.update-menu-caret { color: var(--accent); font-size: 16px; transition: transform 0.2s ease; }
+.update-menu-item.open .update-menu-caret { transform: translateX(-3px); }
+
+/* Folder browser: the first level rises above "Choose GitHub project"; deeper levels open to the left,
+   bottom-aligned like columns, each sliding in. */
+.folder-root {
+  position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 61; cursor: default;
+  display: flex; flex-direction: column; align-items: flex-end; gap: 6px;
+}
+.folder-root::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 16px; }
+.folder-panel {
+  position: relative; width: 268px; padding: 6px; border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
+  background:
+    linear-gradient(170deg, color-mix(in srgb, var(--accent) 7%, transparent), transparent 40%),
+    color-mix(in srgb, var(--panel-raised) 92%, transparent);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.5);
+  animation: folder-in 0.28s cubic-bezier(0.2, 0.9, 0.25, 1.1) both;
+}
+.folder-panel-head {
+  padding: 4px 8px 6px; font-size: 10.5px; letter-spacing: 0.12em; text-transform: uppercase;
+  color: var(--accent); border-bottom: 1px solid color-mix(in srgb, var(--accent) 18%, transparent); margin-bottom: 4px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.folder-list {
+  list-style: none; margin: 0; padding: 0; max-height: min(380px, 52vh); overflow-y: auto;
+  scrollbar-width: thin; overscroll-behavior: contain;
+}
+.folder-row {
+  display: flex; align-items: center; gap: 7px; padding: 5px 6px; border-radius: 8px; cursor: pointer;
+  font-size: 12.5px; color: var(--text);
+  animation: folder-row-in 0.3s ease both; animation-delay: calc(var(--i, 0) * 18ms);
+  transition: background 0.15s ease;
+}
+.folder-row:hover, .folder-row.open { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.folder-row.picked { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+.folder-row:not(.repo) .folder-name { color: var(--muted); }
+.folder-check {
+  display: grid; place-items: center; width: 14px; height: 14px; flex: 0 0 14px; border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--muted) 60%, transparent); font-size: 10px; line-height: 1;
+  color: var(--bg, #000); transition: background 0.15s ease, border-color 0.15s ease;
+}
+.folder-check.on { background: var(--accent); border-color: var(--accent); }
+.folder-check.none { border-color: transparent; }
+.folder-row:focus-visible { outline: 1px solid color-mix(in srgb, var(--accent) 70%, transparent); outline-offset: -1px; }
+.update-menu-status { padding: 6px 10px 2px; font-size: 11.5px; color: var(--muted); }
+.update-menu-status.error { color: var(--danger, #e66); }
+.folder-icon { color: var(--muted); font-size: 11px; width: 12px; text-align: center; }
+.folder-icon.repo { color: var(--accent); }
+.folder-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.folder-tag {
+  font-size: 9.5px; padding: 1px 6px; border-radius: 999px; color: var(--muted);
+  border: 1px solid color-mix(in srgb, var(--muted) 35%, transparent);
+}
+.folder-tag.gh { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.folder-chevron {
+  color: var(--muted); padding: 0 2px; font-size: 15px; line-height: 1;
+  transition: color 0.15s ease, transform 0.2s ease;
+}
+.folder-row.open .folder-chevron { color: var(--accent); transform: translateX(-2px); }
+.folder-note { padding: 8px; color: var(--muted); font-size: 12px; }
+.folder-note.error { color: var(--danger, #e66); }
+.folder-cascade { position: absolute; right: calc(100% + 8px); bottom: 0; }
+.folder-cascade::after { content: ""; position: absolute; top: 0; bottom: 0; left: 100%; width: 10px; }
+.folder-actions {
+  display: flex; gap: 6px; padding: 6px; border-radius: 12px;
+  background: color-mix(in srgb, var(--panel-raised) 94%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+  animation: folder-in 0.22s ease both;
+}
+@keyframes folder-in { from { opacity: 0; transform: translateX(12px) scale(0.97); } to { opacity: 1; transform: none; } }
+@keyframes folder-row-in { from { opacity: 0; transform: translateX(6px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .update-menu-pop, .update-menu-item, .folder-panel, .folder-row, .folder-actions { transition: none; animation: none; }
+}
