@@ -17,7 +17,7 @@ export const MAX_PACKAGE_BYTES = 128 * 1024;
 export const MAX_MANIFEST_BYTES = 64 * 1024;
 export const MAX_ACTIONS = 16;
 export const MAX_PROMPT_BYTES = 16 * 1024;
-const KNOWN_CONNECTOR_ADAPTERS = new Set(["angerona", "optimus"]);
+const KNOWN_CONNECTOR_ADAPTERS = new Set(["angerona", "jarvis", "optimus"]);
 const SPKI_ED25519_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const MAX_SEMVER_U64 = 18446744073709551615n;
 

@@ -220,6 +220,11 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
       "angerona",
     );
 
+    // The signer accepts every adapter the app knows (parity with module_connectors::known).
+    for (const adapter of ["angerona", "jarvis", "optimus"]) {
+      assert.equal(validateManifest(JSON.stringify({ ...baseManifest, connector: { adapter } })).connector.adapter, adapter);
+    }
+
     // Unknown outer package fields and oversized packages are rejected.
     assert.throws(
       () => verifyModulePackage({ ...signed, unexpected: 1 }, pubJson.public_key),
