@@ -125,6 +125,10 @@ export interface OllamaModel {
   };
 }
 
+export interface StrataModel {
+  id: string;
+}
+
 export interface LocalModelConfig {
   id: string;
   name: string;
@@ -865,6 +869,7 @@ const appApi = {
     invoke<string>("add_custom_ai", { name, baseUrl, model, local, key }),
   removeCustomAi: (id: string) => invoke<void>("remove_custom_ai", { id }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
+  probeStrata: (baseUrl?: string) => invoke<StrataModel[]>("probe_strata", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
     invoke<string>("import_ollama_model", { model, baseUrl }),
   localModels: () => invoke<LocalModelConfig[]>("get_local_models"),

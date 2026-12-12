@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type OllamaModel } from "./api";
 import { LocalModelFit } from "./LocalModelFit";
 
 /** Common services and local model servers. Each only fills in the form; the person can change anything. */
 const PRESETS: { label: string; name: string; url: string; local: boolean; model?: string; hint: string }[] = [
   { label: "Ollama (this computer)", name: "Llama", url: "http://localhost:11434/v1", local: true, model: "llama3.2", hint: "Install Ollama, run `ollama pull llama3.2`, and leave it running. No key needed." },
+  { label: "Strata (this computer)", name: "Strata", url: "http://127.0.0.1:8080/v1", local: true, hint: "Optional: install Strata from its official release, launch a model, then scan it here. No key is needed for the default local-only server." },
   { label: "LM Studio (this computer)", name: "LMStudio", url: "http://localhost:1234/v1", local: true, hint: "In LM Studio, load a model and start the local server. No key needed." },
   { label: "OpenRouter", name: "OpenRouter", url: "https://openrouter.ai/api/v1", local: false, hint: "One key for hundreds of models. Create it at openrouter.ai/keys." },
   { label: "Mistral", name: "Mistral", url: "https://api.mistral.ai/v1", local: false, model: "mistral-large-latest", hint: "Create a key at console.mistral.ai." },
@@ -25,9 +27,18 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
   const [busy, setBusy] = useState(false);
   const [ollamaModels, setOllamaModels] = useState<OllamaModel[]>([]);
   const [probingOllama, setProbingOllama] = useState(false);
+  const [strataModels, setStrataModels] = useState<string[]>([]);
+  const [probingStrata, setProbingStrata] = useState(false);
+  const strataScan = useRef(0);
   const [placementRevision, setPlacementRevision] = useState(0);
 
+  function invalidateStrataScan() {
+    strataScan.current += 1;
+    setProbingStrata(false);
+  }
+
   function pick(i: number) {
+    invalidateStrataScan();
     setPreset(i);
     const p = PRESETS[i];
     if (!p) return;
@@ -36,8 +47,30 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
     setModel(p.model ?? "");
     setLocal(p.local);
     setOllamaModels([]);
+    setStrataModels([]);
     if (p.label.startsWith("Ollama")) {
       scanOllama(p.url);
+    } else if (p.label.startsWith("Strata")) {
+      scanStrata(p.url);
+    }
+  }
+
+  async function scanStrata(customUrl?: string) {
+    const scan = ++strataScan.current;
+    setProbingStrata(true);
+    try {
+      const target = customUrl ?? (url.trim() ? url.trim() : undefined);
+      const models = await api.probeStrata(target);
+      if (scan !== strataScan.current) return;
+      setStrataModels(models.map(({ id }) => id));
+      if (models.length === 1) setModel(models[0].id);
+      if (models.length === 0 && !customUrl) {
+        onError("Strata connected, but no running model was reported. Launch one in Strata, then scan again.");
+      }
+    } catch (e) {
+      if (scan === strataScan.current && !customUrl) onError(String(e));
+    } finally {
+      if (scan === strataScan.current) setProbingStrata(false);
     }
   }
 
@@ -104,6 +137,18 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
         ))}
       </div>
       {preset >= 0 && <p className="muted small">{PRESETS[preset].hint}</p>}
+      {PRESETS[preset]?.label.startsWith("Strata") && (
+        <p className="muted small">
+          <button
+            type="button"
+            className="link"
+            onClick={() => void openUrl("https://github.com/Niko1221/Strata/releases/latest").catch((e) => onError(`Couldn't open the Strata download: ${e}`))}
+          >
+            Download Strata from the official release
+          </button>
+          {" "}· Windows, Linux, and Apple-silicon Mac
+        </p>
+      )}
       <LocalModelFit availableGiB={availableGiB} ollamaModels={ollamaModels} refreshKey={placementRevision} />
       <div className="custom-ai-fields">
         <label>
@@ -112,7 +157,15 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
         </label>
         <label>
           API address
-          <input value={url} spellCheck={false} onChange={(e) => setUrl(e.target.value)} placeholder="https://api.example.com/v1" />
+          <input
+            value={url}
+            spellCheck={false}
+            onChange={(e) => {
+              invalidateStrataScan();
+              setUrl(e.target.value);
+            }}
+            placeholder="https://api.example.com/v1"
+          />
         </label>
         {(preset === 0 || url.includes("11434")) && (
           <div className="ollama-scan-box" style={{ marginTop: "4px", marginBottom: "4px" }}>
@@ -140,9 +193,43 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
             </div>
           </div>
         )}
+        {(PRESETS[preset]?.label.startsWith("Strata") || url.includes(":8080/v1")) && (
+          <div className="ollama-scan-box" style={{ marginTop: "4px", marginBottom: "4px" }}>
+            <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn ghost small-btn"
+                disabled={probingStrata || busy}
+                onClick={() => scanStrata()}
+              >
+                {probingStrata ? "Scanning Strata…" : "Scan Running Strata Models"}
+              </button>
+              {strataModels.map((id) => (
+                <button
+                  key={id}
+                  type="button"
+                  title={`Use ${id} for this council AI`}
+                  className={`btn secondary small-btn${model === id ? " active" : ""}`}
+                  disabled={busy}
+                  onClick={() => setModel(id)}
+                >
+                  {id}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         <label>
           Model <span className="muted small">(optional: blank uses the first the service lists)</span>
-          <input value={model} spellCheck={false} onChange={(e) => setModel(e.target.value)} placeholder="model-name" />
+          <input
+            value={model}
+            spellCheck={false}
+            onChange={(e) => {
+              invalidateStrataScan();
+              setModel(e.target.value);
+            }}
+            placeholder="model-name"
+          />
         </label>
         <label className="row">
           <input type="checkbox" checked={local} onChange={(e) => setLocal(e.target.checked)} />
