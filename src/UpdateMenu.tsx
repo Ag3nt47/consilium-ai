@@ -5,7 +5,10 @@
 // Keyboard: arrows move within a level, Left opens the next level, Right or Escape goes back,
 // Enter focuses the council on a project, Space ticks it.
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
-import { api, type ProjectEntry } from "./api";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { api, IN_APP, type ProjectEntry } from "./api";
+import { ciDotTitle, makeCiDots } from "./project-ci.mjs";
+import type { CiStatus } from "./projects";
 
 const OPEN_DELAY = 90;
 const CLOSE_DELAY = 320;
@@ -24,6 +27,13 @@ function listFolder(workspace: string, path?: string): Promise<ProjectEntry[]> {
     listings.set(key, found);
   }
   return found;
+}
+
+/** GitHub checks for published projects, one batch per folder level, kept two minutes. */
+let ciDots: ((paths: string[]) => Promise<Map<string, CiStatus>>) | null = null;
+function ciFor(workspace: string, paths: string[]) {
+  ciDots ??= makeCiDots((want) => api.ciStatusOf(workspace, want));
+  return ciDots(paths);
 }
 
 function baseName(path: string) {
@@ -64,6 +74,7 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
   const [entries, setEntries] = useState<ProjectEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<{ entry: ProjectEntry; byKey: boolean } | null>(null);
+  const [ci, setCi] = useState<Map<string, CiStatus>>(new Map());
   const timer = useRef<number | undefined>(undefined);
   const list = useRef<HTMLUListElement>(null);
 
@@ -82,6 +93,17 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
       window.clearTimeout(timer.current);
     };
   }, [workspace, path, worktrees]);
+
+  // Status dots: ask GitHub's checks for this level's published projects once it has loaded.
+  useEffect(() => {
+    const published = entries?.filter((e) => e.github).map((e) => e.path) ?? [];
+    if (!published.length) return;
+    let live = true;
+    ciFor(workspace, published).then((found) => live && setCi(found)).catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [workspace, entries]);
 
   useEffect(() => {
     if (autoFocus && entries?.length) list.current?.querySelector<HTMLElement>(".folder-row")?.focus();
@@ -159,13 +181,20 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
                 onClick={(ev) => {
                   // On a project, a click on the tick box or Cmd/Ctrl/Shift-click adds to the
                   // selection and a plain click focuses the council on it. A folder just opens.
+                  const dot = (ev.target as HTMLElement).closest(".folder-ci");
+                  const run = ci.get(e.path)?.url;
+                  if (dot && run) {
+                    ev.stopPropagation();
+                    if (IN_APP) void openUrl(run);
+                    return;
+                  }
                   const onBox = (ev.target as HTMLElement).closest(".folder-check");
                   const onChevron = (ev.target as HTMLElement).closest(".folder-chevron");
                   if (onChevron && e.has_children) setOpen(expanded ? null : { entry: e, byKey: false });
                   else choose(e, Boolean(onBox) || ev.metaKey || ev.ctrlKey || ev.shiftKey, false);
                 }}
                 title={e.repo
-                  ? `${e.path}${e.github ? `\nGitHub: ${e.github}` : ""}\nClick or Enter to focus the council here; tick, Space or ⌘/Ctrl-click to choose several.`
+                  ? `${e.path}${e.github ? `\nGitHub: ${e.github}` : ""}${ci.get(e.path) ? `\n${ciDotTitle(ci.get(e.path)!).split("\n")[0]}` : ""}\nClick or Enter to focus the council here; tick, Space or ⌘/Ctrl-click to choose several.`
                   : `${e.path}\nClick, Enter or hover to open this folder.`}
               >
                 {e.repo
@@ -176,6 +205,7 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
                 {worktrees && <span className="folder-tag">worktree</span>}
                 {e.github && <span className="folder-tag gh">GitHub</span>}
                 {!!e.worktrees.length && <span className="folder-tag">+{e.worktrees.length}</span>}
+                {e.github && <CiDot status={ci.get(e.path)} />}
                 {e.has_children && <span className="folder-chevron" aria-hidden>‹</span>}
               </div>
             </li>
@@ -198,6 +228,21 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
         </div>
       )}
     </div>
+  );
+}
+
+/** GitHub checks light at the right of a published project: green passing, red failing, amber
+ *  running, grey while unknown. Its tooltip names the commit and any failed jobs. */
+function CiDot({ status }: { status?: CiStatus }) {
+  const state = status?.state ?? "loading";
+  const word = { pass: "passing", fail: "failing", running: "running", none: "no checks", error: "unknown", loading: "loading" }[state];
+  return (
+    <span
+      className={`folder-ci ci-${state}`}
+      title={status ? ciDotTitle(status) : "Reading GitHub checks…"}
+      role="img"
+      aria-label={`GitHub checks ${word}`}
+    />
   );
 }
 
