@@ -10,7 +10,7 @@
 //! `try_turn_lock`).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -527,6 +527,7 @@ impl Store {
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks.json")));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks-reassignment.json")));
         let _ = fs::remove_file(self.attachment_repairs_path(id));
+        let _ = fs::remove_file(self.retracted_path(id));
         let _ = crate::waiting::clear_conversation(&self.dir, id);
         if let Some(path) = self.handoff_path(id) {
             let _ = fs::remove_file(path);
@@ -553,6 +554,10 @@ impl Store {
     pub fn load(&self, id: &str) -> Result<Vec<Event>, String> {
         Self::check(id)?;
         let mut events = read_events(&self.log_path(id));
+        let retracted = self.retracted(id);
+        if !retracted.is_empty() {
+            events.retain(|event| !retracted.contains(&event.id));
+        }
         let repairs = self.attachment_repairs(id)?;
         for event in &mut events {
             if let Some(attachments) = repairs.get(&event.id) {
@@ -560,6 +565,37 @@ impl Store {
             }
         }
         Ok(events)
+    }
+
+    fn retracted_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.retracted.json"))
+    }
+
+    /// Ids of the human messages deleted from this conversation. The log itself stays
+    /// append-only; `load` leaves these out, so neither the window nor any AI's transcript has them.
+    pub fn retracted(&self, id: &str) -> HashSet<String> {
+        fs::read(self.retracted_path(id)).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Deletes one of the human's own messages and returns it. Only the human's messages can be
+    /// deleted: an AI reply or a Consilium note is part of the shared record.
+    pub fn retract(&self, id: &str, event_id: &str) -> Result<Event, String> {
+        Self::check(id)?;
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        let event = self.load(id)?.into_iter().find(|event| event.id == event_id)
+            .ok_or("That message is already deleted or no longer exists.")?;
+        if event.sender != "human" || event.kind != "message" {
+            return Err("Only your own messages can be deleted.".into());
+        }
+        let mut retracted = self.retracted(id);
+        retracted.insert(event.id.clone());
+        let bytes = serde_json::to_vec(&retracted).map_err(|error| error.to_string())?;
+        write_atomic(&self.retracted_path(id), &bytes).map_err(|error| error.to_string())?;
+        Ok(event)
     }
 
     fn attachment_repairs_path(&self, id: &str) -> PathBuf {
@@ -894,6 +930,29 @@ fn last_seq_within(path: &Path, first_window: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deleted_human_message_leaves_every_load_but_not_the_log() {
+        let (store, dir) = temp_store();
+        let c = store.create("retract").unwrap().id;
+        let kept = store.append(&c, "human", "message", vec![], "keep this").unwrap();
+        let gone = store.append(&c, "human", "message", vec![], "never mind this").unwrap();
+        let reply = store.append(&c, "claude", "message", vec![], "on it").unwrap();
+
+        assert!(store.retract(&c, &reply.id).is_err(), "an AI's reply is not the human's to delete");
+        assert_eq!(store.retract(&c, &gone.id).unwrap().text, "never mind this");
+        assert!(store.retract(&c, &gone.id).is_err(), "already deleted");
+
+        let ids: Vec<String> = store.load(&c).unwrap().into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![kept.id, reply.id]);
+        // The log stays append-only, and new entries keep counting from its real end.
+        assert_eq!(store.last_seq(&c), 3);
+        assert_eq!(store.append(&c, "human", "message", vec![], "next").unwrap().seq, 4);
+
+        store.delete(&c).unwrap();
+        assert!(!store.retracted_path(&c).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn the_next_sequence_number_comes_from_the_end_of_the_log() {

@@ -293,6 +293,8 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<(Frame, Vec<Value>), St
     page.complete = true;
     if target == 0 { return Ok((page, vec![])); }
     let repairs = sync.store.attachment_repairs(&request.conversation)?;
+    // A message the human deleted is not handed to a linked computer's history either.
+    let retracted = sync.store.retracted(&request.conversation);
     let mut chunks = Vec::new();
     let mut bytes = 0;
     let file = std::fs::File::open(sync.store.dir().join(format!("{}.jsonl", request.conversation)))
@@ -310,7 +312,7 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<(Frame, Vec<Value>), St
         if read == 0 || !line.ends_with('\n') { break; }
         let Ok(mut event) = serde_json::from_str::<Event>(&line) else { position += read as u64; continue };
         if event.seq > target { break; }
-        if event.kind != "message" || event.seq <= request.after { position += read as u64; continue; }
+        if event.kind != "message" || event.seq <= request.after || retracted.contains(&event.id) { position += read as u64; continue; }
         if let Some(attachments) = repairs.get(&event.id) { event.attachments = attachments.clone(); }
         let attached = !event.attachments.is_empty();
         // One attached message bounds queued file bytes to the existing 16 MiB/message budget.

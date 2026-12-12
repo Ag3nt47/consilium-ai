@@ -1001,6 +1001,39 @@ code {
   transform: rotate(-20deg);
 }
 
+.msg-delete {
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  padding: 1px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, color 0.12s, background 0.12s;
+}
+
+.msg:hover .msg-delete,
+.msg-delete:focus-visible,
+.msg-delete.armed {
+  opacity: 1;
+}
+
+.msg-delete:hover {
+  color: #f87171;
+}
+
+.msg-delete.armed {
+  color: #fff;
+  background: #dc2626;
+  font-weight: 600;
+}
+
+@media (hover: none) {
+  .msg-delete { opacity: 0.6; }
+}
+
 .tokens-tag {
   color: var(--muted);
   font-size: 11px;
