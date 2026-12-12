@@ -46,6 +46,8 @@ enum Cost {
     /// `airport`, `netsh`, `/proc` + `iw`: tens of milliseconds.
     Cheap,
     /// macOS `system_profiler`: several seconds of CPU, so at most once a minute.
+    /// Only built on macOS and unsupported platforms (and in tests).
+    #[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
     Heavy,
 }
 
