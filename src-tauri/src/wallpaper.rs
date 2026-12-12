@@ -15,8 +15,12 @@ const CACHE_KEEP: usize = BING_MAX_INDEX as usize + 1;
 
 /// Archive request for the image `idx` days before today, clamped to what Bing serves.
 pub fn bing_api_url(idx: u8) -> String {
+    archive_url(BING_BASE_URL, idx)
+}
+
+fn archive_url(base: &str, idx: u8) -> String {
     let idx = idx.min(BING_MAX_INDEX);
-    format!("{BING_BASE_URL}/HPImageArchive.aspx?format=js&idx={idx}&n=1&mkt=en-US")
+    format!("{base}/HPImageArchive.aspx?format=js&idx={idx}&n=1&mkt=en-US")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,16 +108,28 @@ pub fn prune_cache(dir: &Path, keep: usize) {
 /// Fetches the Bing wallpaper from `idx` days ago (0 = today), downloads the image if missing,
 /// and caches it. Keeps only the eight newest cached images, so browsing back through the
 /// archive doesn't grow the folder without bound.
+///
+/// Every failure is an error: this never substitutes another cached day, because the caller
+/// would label that picture as day `idx`. Only today's request may fall back (in the caller).
 pub async fn fetch_and_cache_wallpaper(
     client: &reqwest::Client,
     dir: &Path,
     idx: u8,
 ) -> Result<DailyWallpaper, String> {
+    fetch_from(client, dir, idx, BING_BASE_URL).await
+}
+
+async fn fetch_from(
+    client: &reqwest::Client,
+    dir: &Path,
+    idx: u8,
+    base: &str,
+) -> Result<DailyWallpaper, String> {
     let _ = std::fs::create_dir_all(dir);
     let idx = idx.min(BING_MAX_INDEX);
 
     let resp = client
-        .get(bing_api_url(idx))
+        .get(archive_url(base, idx))
         .header(reqwest::header::USER_AGENT, "ConsiliumDesktopApp/1.0")
         .timeout(std::time::Duration::from_secs(5))
         .send()
@@ -121,8 +137,7 @@ pub async fn fetch_and_cache_wallpaper(
         .map_err(|e| format!("Bing API request failed: {e}"))?;
 
     if !resp.status().is_success() {
-        return get_fallback_wallpaper(dir)
-            .ok_or_else(|| format!("Bing API returned status {}", resp.status()));
+        return Err(format!("Bing API returned status {}", resp.status()));
     }
 
     let bing_data = resp
@@ -148,7 +163,7 @@ pub async fn fetch_and_cache_wallpaper(
         let img_url = if info.url.starts_with("http://") || info.url.starts_with("https://") {
             info.url.clone()
         } else {
-            format!("{BING_BASE_URL}{}", info.url)
+            format!("{base}{}", info.url)
         };
 
         let img_resp = client
@@ -160,8 +175,7 @@ pub async fn fetch_and_cache_wallpaper(
             .map_err(|e| format!("failed to download Bing wallpaper image: {e}"))?;
 
         if !img_resp.status().is_success() {
-            return get_fallback_wallpaper(dir)
-                .ok_or_else(|| format!("failed to download image: HTTP {}", img_resp.status()));
+            return Err(format!("failed to download image: HTTP {}", img_resp.status()));
         }
 
         let bytes = img_resp
@@ -270,6 +284,56 @@ mod tests {
             format!("data:image/jpeg;base64,{}", to_base64(b"newer"))
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Serves `responses` in order (one per connection) on a local port and returns its base URL.
+    fn serve(responses: Vec<String>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for body in responses {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+        base
+    }
+
+    fn reply(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn cache_with_newest_day() -> PathBuf {
+        let tmp = std::env::temp_dir().join(format!("consilium-wp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("bing_20261212.jpg"), b"newest").unwrap();
+        tmp
+    }
+
+    #[tokio::test]
+    async fn older_day_api_failure_never_returns_another_cached_day() {
+        let tmp = cache_with_newest_day();
+        let base = serve(vec![reply("503 Service Unavailable", "")]);
+        let result = fetch_from(&reqwest::Client::new(), &tmp, 3, &base).await;
+        assert!(result.is_err(), "expected an error, got {result:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn older_day_image_failure_never_returns_another_cached_day() {
+        let tmp = cache_with_newest_day();
+        let meta = r#"{"images":[{"url":"/img/old.jpg","startdate":"20261209","title":"Old","copyright":"c"}]}"#;
+        let base = serve(vec![reply("200 OK", meta), reply("404 Not Found", "")]);
+        let result = fetch_from(&reqwest::Client::new(), &tmp, 3, &base).await;
+        assert!(result.is_err(), "expected an error, got {result:?}");
+        assert!(!tmp.join("bing_20261209.jpg").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
