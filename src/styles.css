@@ -5807,3 +5807,50 @@ button.attachment {
   .build-badge-text { display: none; }
   .build-badge { gap: 4px; padding: 0 7px 0 5px; }
 }
+
+/* Netrunner and Retro '84: the project chooser's boxes draw in from a line. The first level's line
+   rises up from "Choose GitHub project", then opens leftwards into the box; each deeper level's line
+   runs out to the side along the bottom, then opens upwards. A short connector bridges the gap.
+   The fill mode is `backwards`, so the clip ends with the animation and never clips the glow. */
+@keyframes chooser-line-up {
+  0% { clip-path: inset(100% 0 0 calc(100% - 2px)); border-right-color: var(--accent); }
+  45% { clip-path: inset(0 0 0 calc(100% - 2px)); border-right-color: var(--accent); }
+  100% { clip-path: inset(0); }
+}
+@keyframes chooser-line-side {
+  0% { clip-path: inset(calc(100% - 2px) 0 0 100%); border-bottom-color: var(--accent); }
+  45% { clip-path: inset(calc(100% - 2px) 0 0 0); border-bottom-color: var(--accent); }
+  100% { clip-path: inset(0); }
+}
+@keyframes chooser-link-up { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+@keyframes chooser-link-side { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+[data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .folder-root > .folder-panel {
+  animation: chooser-line-up var(--chooser-line-time) var(--chooser-line-ease) backwards;
+}
+[data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .folder-cascade > .folder-panel {
+  animation: chooser-line-side var(--chooser-line-time) var(--chooser-line-ease) backwards;
+}
+[data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .folder-root::before,
+[data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .folder-cascade::before {
+  content: ""; position: absolute; pointer-events: none; background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+}
+/* From the menu item up to the first box, at its right edge. */
+[data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .folder-root::before {
+  right: 1px; top: 100%; width: 1px; height: 8px; transform-origin: bottom;
+  animation: chooser-link-up calc(var(--chooser-line-time) * 0.3) var(--chooser-line-ease) both;
+}
+/* From the row's box across to the next box, along their bottom edges. */
+[data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .folder-cascade::before {
+  left: 100%; bottom: 0; width: 8px; height: 1px; transform-origin: right;
+  animation: chooser-link-side calc(var(--chooser-line-time) * 0.3) var(--chooser-line-ease) both;
+}
+/* Netrunner snaps open in hard steps; Retro '84 glides like a neon tube warming up. */
+[data-theme="netrunner"] { --chooser-line-time: 260ms; --chooser-line-ease: steps(8, end); }
+[data-theme="retro84"] { --chooser-line-time: 380ms; --chooser-line-ease: cubic-bezier(0.3, 0.7, 0.2, 1); }
+@media (prefers-reduced-motion: reduce) {
+  [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) :is(.folder-root, .folder-cascade) > .folder-panel,
+  [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) :is(.folder-root, .folder-cascade)::before {
+    animation: none;
+  }
+}
