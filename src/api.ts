@@ -210,6 +210,15 @@ export interface Conversation {
   workspace: string | null;
 }
 
+/** One folder in the lazy, cascading GitHub-project picker. */
+export interface ProjectFolder {
+  name: string;
+  path: string;
+  is_repo: boolean;
+  github_remote: string | null;
+  has_children: boolean;
+}
+
 /** Per-chat evidence from authenticated reconciliation, rather than transport connectivity alone. */
 export interface ConversationSyncStatus {
   shared: boolean;
@@ -852,6 +861,11 @@ const appApi = {
   setModel: (agent: string, model: string | null) => invoke<void>("set_model", { agent, model }),
   listModels: (agent: string) => invoke<ModelChoice[]>("list_models", { agent }),
   setWorkspace: (id: string, folder: string | null) => invoke<Conversation>("set_workspace", { id, folder }),
+  /** Roots and lazy child levels for the update button's project picker. */
+  projectBrowserRoots: () => invoke<ProjectFolder[]>("project_browser_roots"),
+  projectBrowserEntries: (path: string) => invoke<ProjectFolder[]>("project_browser_entries", { path }),
+  /** Inventories every GitHub-backed main checkout under the known project roots. */
+  githubProjects: () => invoke<ProjectFolder[]>("github_projects"),
   /** Shows the system folder picker; returns the chosen folder or null. */
   pickFolder: async (): Promise<string | null> => {
     const r = await openDialog({ directory: true, multiple: false, title: "Choose the project folder for this conversation" });

@@ -5,7 +5,7 @@
 //! The workspace itself is checked if it is a git repo, otherwise each git repo directly inside it.
 
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -18,6 +18,20 @@ const FETCH_EVERY: Duration = Duration::from_secs(120);
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// A workspace like ~/Projects can hold many repos; never report more than this.
 const MAX_PROJECTS: usize = 6;
+/// A project browser is deliberately bounded: a large monorepo or mounted drive must not make the
+/// update menu walk the machine forever.
+const MAX_BROWSER_ENTRIES: usize = 160;
+const MAX_DISCOVERED_REPOS: usize = 200;
+const MAX_DISCOVERY_DEPTH: usize = 5;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProjectFolder {
+    pub name: String,
+    pub path: String,
+    pub is_repo: bool,
+    pub github_remote: Option<String>,
+    pub has_children: bool,
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ProjectVersion {
@@ -138,6 +152,168 @@ fn modified_recently(path: &Path) -> bool {
 
 fn is_repo(dir: &Path) -> bool {
     dir.join(".git").exists()
+}
+
+/// Only main checkouts belong in the picker. A `.git` file is a worktree or submodule, and showing
+/// all of those beside their main checkout makes "Update all" duplicate work.
+fn is_main_repo(dir: &Path) -> bool {
+    dir.join(".git").is_dir()
+}
+
+fn visible_dir(path: &Path) -> bool {
+    path.is_dir()
+        && !path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name.starts_with('.')
+                || matches!(
+                    name.as_ref(),
+                    "node_modules" | "target" | "dist" | "build" | "vendor"
+                )
+        })
+}
+
+fn github_remote(dir: &Path) -> Option<String> {
+    let remote = git(dir, &["remote", "get-url", "origin"])?;
+    let normalized = remote.trim();
+    (normalized.contains("github.com") || normalized.starts_with("github:"))
+        .then(|| normalized.to_string())
+}
+
+fn has_visible_children(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .any(|path| visible_dir(&path))
+}
+
+fn folder(path: PathBuf) -> Option<ProjectFolder> {
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let repo = is_main_repo(&path);
+    Some(ProjectFolder {
+        name,
+        path: path.to_string_lossy().into_owned(),
+        is_repo: repo,
+        github_remote: repo.then(|| github_remote(&path)).flatten(),
+        has_children: has_visible_children(&path),
+    })
+}
+
+fn push_unique(paths: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
+    if !path.is_dir() {
+        return;
+    }
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    if seen.insert(path.clone()) {
+        paths.push(path);
+    }
+}
+
+/// The places shown in the first column of the cascading picker. The always-present Projects
+/// folder means "Update all" does what it says even when this chat currently focuses one repo.
+pub fn browser_roots(engine: &crate::engine::Engine) -> Vec<ProjectFolder> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(workspace) = engine
+        .config
+        .get()
+        .default_workspace
+        .filter(|value| !value.trim().is_empty())
+    {
+        push_unique(&mut paths, &mut seen, PathBuf::from(workspace));
+    }
+    for conversation in engine.store.list() {
+        if let Some(workspace) = conversation
+            .workspace
+            .filter(|value| !value.trim().is_empty())
+        {
+            push_unique(&mut paths, &mut seen, PathBuf::from(workspace));
+        }
+    }
+    if let Some(projects) = dirs::home_dir().map(|home| home.join("Projects")) {
+        push_unique(&mut paths, &mut seen, projects);
+    }
+    paths.sort();
+    paths.into_iter().filter_map(folder).collect()
+}
+
+/// One lazy level of the project browser. Hidden and generated folders are skipped both for speed
+/// and so hovering a repository doesn't explode into `.git`, build-cache, and dependency columns.
+pub fn browser_entries(parent: &Path) -> Result<Vec<ProjectFolder>, String> {
+    if !parent.is_dir() {
+        return Err(format!("{} isn't a folder", parent.display()));
+    }
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(parent)
+        .map_err(|error| format!("couldn't open {}: {error}", parent.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| visible_dir(path))
+        .collect();
+    paths.sort_by_key(|path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+    });
+    paths.truncate(MAX_BROWSER_ENTRIES);
+    Ok(paths.into_iter().filter_map(folder).collect())
+}
+
+/// The renderer may only descend from roots the engine already exposed. Canonicalizing both sides
+/// also prevents a symlink inside a root from turning the picker into an arbitrary local browser.
+pub fn browser_entries_for(
+    engine: &crate::engine::Engine,
+    parent: &Path,
+) -> Result<Vec<ProjectFolder>, String> {
+    let parent = std::fs::canonicalize(parent)
+        .map_err(|error| format!("couldn't open {}: {error}", parent.display()))?;
+    let allowed = browser_roots(engine).into_iter().any(|root| {
+        std::fs::canonicalize(root.path)
+            .ok()
+            .is_some_and(|root| parent.starts_with(root))
+    });
+    if !allowed {
+        return Err("that folder is outside the known project locations".into());
+    }
+    browser_entries(&parent)
+}
+
+fn discover_from(root: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+    if found.len() >= MAX_DISCOVERED_REPOS || depth > MAX_DISCOVERY_DEPTH || !root.is_dir() {
+        return;
+    }
+    if is_main_repo(root) {
+        if github_remote(root).is_some() {
+            found.push(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+        }
+        return;
+    }
+    let mut children: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| visible_dir(path))
+        .collect();
+    children.sort();
+    for child in children {
+        discover_from(&child, depth + 1, found);
+        if found.len() >= MAX_DISCOVERED_REPOS {
+            break;
+        }
+    }
+}
+
+/// Every GitHub-backed main checkout below the browser roots, for the explicit "Update all"
+/// council workflow. This only inventories repositories; it never fetches, installs, or mutates.
+pub fn github_projects(engine: &crate::engine::Engine) -> Vec<ProjectFolder> {
+    let mut found = Vec::new();
+    for root in browser_roots(engine) {
+        discover_from(Path::new(&root.path), 0, &mut found);
+    }
+    found.sort();
+    found.dedup();
+    found.into_iter().filter_map(folder).collect()
 }
 
 fn candidates(workspace: &Path) -> Vec<PathBuf> {
@@ -293,9 +469,10 @@ pub fn active(workspace: &Path) -> Vec<ProjectVersion> {
         .iter()
         .filter_map(|members| {
             let main = main_checkout(members);
-            let sibling_active = members.iter().filter(|m| *m != main).any(|m| {
-                dirty_count(m).is_some_and(|dirty| is_active(m, dirty))
-            });
+            let sibling_active = members
+                .iter()
+                .filter(|m| *m != main)
+                .any(|m| dirty_count(m).is_some_and(|dirty| is_active(m, dirty)));
             inspect(main, sibling_active)
         })
         .take(MAX_PROJECTS)
@@ -333,11 +510,20 @@ mod tests {
     fn worktrees_of_one_repo_are_one_project() {
         let key = |d: &Path| {
             let name = d.file_name().unwrap().to_string_lossy().into_owned();
-            PathBuf::from(if name.starts_with("consilium") { "repo-a" } else { "repo-b" })
+            PathBuf::from(if name.starts_with("consilium") {
+                "repo-a"
+            } else {
+                "repo-b"
+            })
         };
-        let dirs = ["consilium-ai", "consilium-autorun", "other", "consilium-retro"]
-            .map(PathBuf::from)
-            .to_vec();
+        let dirs = [
+            "consilium-ai",
+            "consilium-autorun",
+            "other",
+            "consilium-retro",
+        ]
+        .map(PathBuf::from)
+        .to_vec();
         let groups = group_by_repo(dirs, key);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].len(), 3);
@@ -359,10 +545,22 @@ mod tests {
         let committed = git(&main, &["add", "-A"]).is_some()
             && git(
                 &main,
-                &["-c", "user.name=t", "-c", "user.email=test", "commit", "-qm", "init"],
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=test",
+                    "commit",
+                    "-qm",
+                    "init",
+                ],
             )
             .is_some()
-            && git(&main, &["worktree", "add", "-q", "../app-feature", "-b", "feature"]).is_some();
+            && git(
+                &main,
+                &["worktree", "add", "-q", "../app-feature", "-b", "feature"],
+            )
+            .is_some();
         if committed {
             let found = active(&dir);
             assert_eq!(found.len(), 1, "{found:?}");
@@ -394,6 +592,66 @@ mod tests {
         assert_eq!(found[0].local_version.as_deref(), Some("0.1.0"));
         assert_eq!(found[0].remote_version, None);
         assert!(found[0].dirty >= 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_is_lazy_sorted_and_skips_generated_folders() {
+        let dir = std::env::temp_dir().join(format!(
+            "consilium-project-browser-{}",
+            uuid::Uuid::new_v4()
+        ));
+        for child in ["Zulu", "alpha", "node_modules", ".secret"] {
+            std::fs::create_dir_all(dir.join(child)).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("alpha").join("nested")).unwrap();
+
+        let found = browser_entries(&dir).unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "Zulu"]
+        );
+        assert!(found[0].has_children);
+        assert!(!found[1].has_children);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_returns_only_github_backed_main_checkouts() {
+        let dir = std::env::temp_dir().join(format!(
+            "consilium-project-discovery-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let github = dir.join("group").join("github-project");
+        let local = dir.join("local-project");
+        for repo in [&github, &local] {
+            std::fs::create_dir_all(repo).unwrap();
+            if git(repo, &["init", "-q"]).is_none() {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        }
+        assert!(git(
+            &github,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/project.git"
+            ]
+        )
+        .is_some());
+
+        let mut found = Vec::new();
+        discover_from(&dir, 0, &mut found);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].file_name().and_then(|name| name.to_str()),
+            Some("github-project")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

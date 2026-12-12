@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Expand the macOS update control on hover or keyboard focus with review-first Consilium, selected
+  GitHub-project and all-project workflows. Browse nested project folders in lazy columns, select
+  several repositories, and preserve the ordinary click-to-check behavior.
+
 ## 0.3.74
 
 - Keep conversation and task reads off the native window thread, and avoid rereading the full

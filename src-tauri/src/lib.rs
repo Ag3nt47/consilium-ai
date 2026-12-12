@@ -1516,6 +1516,43 @@ async fn project_versions(workspace: Option<String>) -> Vec<projects::ProjectVer
         .unwrap_or_default()
 }
 
+/// Known workspace roots for the update button's cascading project picker.
+#[tauri::command]
+async fn project_browser_roots(
+    state: State<'_, AppState>,
+) -> Result<Vec<projects::ProjectFolder>, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || projects::browser_roots(&engine))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// One directory level for the lazy project picker. Reading a level never fetches or changes a
+/// repository, and generated/hidden folders are filtered by the backend.
+#[tauri::command]
+async fn project_browser_entries(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<projects::ProjectFolder>, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        projects::browser_entries_for(&engine, std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Every GitHub-backed project under the known roots, for the explicit "Update all" workflow.
+#[tauri::command]
+async fn github_projects(
+    state: State<'_, AppState>,
+) -> Result<Vec<projects::ProjectFolder>, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || projects::github_projects(&engine))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// GitHub checks for the active projects in this folder: passing, failing or still running.
 #[tauri::command]
 async fn ci_status(workspace: Option<String>) -> Vec<ci::CiStatus> {
@@ -2187,6 +2224,9 @@ pub fn run() {
             signal_setup_state,
             signal_setup_cancel,
             project_versions,
+            project_browser_roots,
+            project_browser_entries,
+            github_projects,
             ci_status,
             ingest_repo,
             run_command,

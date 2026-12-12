@@ -452,6 +452,17 @@ export const demoApi = {
   setMember: async () => undefined,
   setAccess: async () => undefined,
   setWorkspace: async () => conversations[0],
+  projectBrowserRoots: async () => [
+    { name: "projects", path: "/projects", is_repo: false, github_remote: null, has_children: true },
+  ],
+  projectBrowserEntries: async (path: string) => path === "/projects" ? [
+    { name: "fieldline", path: "/projects/fieldline", is_repo: true, github_remote: "https://github.com/example/fieldline.git", has_children: false },
+    { name: "image-service", path: "/projects/image-service", is_repo: true, github_remote: "https://github.com/example/image-service.git", has_children: false },
+  ] : [],
+  githubProjects: async () => [
+    { name: "fieldline", path: "/projects/fieldline", is_repo: true, github_remote: "https://github.com/example/fieldline.git", has_children: false },
+    { name: "image-service", path: "/projects/image-service", is_repo: true, github_remote: "https://github.com/example/image-service.git", has_children: false },
+  ],
   pickFolder: async () => null,
   getCouncil: async () => ({ members: isBuild ? ALL : ["gpt", "claude"], access: {}, default_workspace: "/projects", default_access: "edit" as const }),
   setDefaultAccess: async () => undefined,

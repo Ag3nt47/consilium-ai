@@ -306,6 +306,273 @@ code {
   cursor: progress;
 }
 
+/* The update action orbit. Hover/focus lifts the three common update workflows above the normal
+   button; the project picker then unfolds another level above them in Finder-style columns. */
+.update-orbit {
+  position: relative;
+  z-index: 45;
+  display: inline-flex;
+}
+
+.update-orbit-menu,
+.project-cascade {
+  position: absolute;
+  right: 0;
+  color: var(--text);
+  background:
+    linear-gradient(145deg, color-mix(in srgb, var(--panel) 94%, var(--accent) 6%), color-mix(in srgb, var(--bg-2) 96%, transparent));
+  border: 1px solid color-mix(in srgb, var(--border) 72%, var(--accent) 28%);
+  box-shadow: 0 22px 65px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.025) inset;
+  -webkit-backdrop-filter: blur(22px) saturate(1.25);
+  backdrop-filter: blur(22px) saturate(1.25);
+}
+
+.update-orbit-menu {
+  bottom: calc(100% + 9px);
+  z-index: 2;
+  width: 310px;
+  padding: 7px;
+  border-radius: 16px;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(10px) scale(0.965);
+  transform-origin: right bottom;
+  transition:
+    opacity 180ms ease,
+    transform 280ms cubic-bezier(0.16, 1, 0.3, 1),
+    visibility 0s linear 280ms;
+}
+
+.update-orbit.is-open .update-orbit-menu {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: none;
+  transition-delay: 0s;
+}
+
+.update-orbit-action {
+  appearance: none;
+  width: 100%;
+  min-height: 52px;
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) 14px;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease, transform 180ms ease;
+}
+
+.update-orbit-action:hover,
+.update-orbit-action:focus-visible,
+.update-orbit-action.active {
+  outline: none;
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  transform: translateX(-2px);
+}
+
+.update-orbit-action:disabled {
+  opacity: 0.48;
+  cursor: progress;
+  transform: none;
+}
+
+.update-orbit-action > span:nth-child(2) {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.update-orbit-action strong {
+  font-size: 12.5px;
+  line-height: 1.25;
+}
+
+.update-orbit-action small {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.25;
+}
+
+.update-orbit-icon {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: 0 0 18px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.update-orbit-all .update-orbit-icon {
+  color: #f6c760;
+  background: color-mix(in srgb, #f6c760 12%, transparent);
+}
+
+.update-orbit-chevron,
+.project-cascade-arrow {
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.project-cascade {
+  bottom: calc(100% + 190px);
+  z-index: 3;
+  max-width: min(920px, calc(100vw - 36px));
+  border-radius: 18px;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(12px) scale(0.975);
+  transform-origin: right bottom;
+  animation: project-cascade-in 300ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.update-orbit.has-browser .project-cascade {
+  pointer-events: auto;
+}
+
+@keyframes project-cascade-in {
+  to { opacity: 1; transform: none; }
+}
+
+.project-cascade-columns {
+  display: flex;
+  flex-direction: row-reverse;
+  max-width: min(920px, calc(100vw - 36px));
+  max-height: min(390px, 48vh);
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.project-cascade-column {
+  flex: 0 0 226px;
+  min-width: 0;
+  padding: 8px;
+  border-left: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+  animation: project-column-in 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.project-cascade-column:first-child { border-left: 0; }
+
+@keyframes project-column-in {
+  from { opacity: 0; transform: translateX(8px); }
+}
+
+.project-cascade-title {
+  padding: 3px 7px 6px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-cascade-list {
+  max-height: min(340px, 42vh);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.project-cascade-entry {
+  appearance: none;
+  width: 100%;
+  display: grid;
+  grid-template-columns: 17px 18px minmax(0, 1fr) auto 12px;
+  align-items: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: default;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.project-cascade-entry:hover,
+.project-cascade-entry:focus-visible,
+.project-cascade-entry.active {
+  outline: none;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.project-cascade-entry.selected {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+}
+
+.project-cascade-check {
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.project-cascade-folder { color: color-mix(in srgb, var(--accent) 78%, #fff 22%); }
+.project-cascade-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.project-cascade-entry small { color: var(--muted); font-size: 9px; text-transform: uppercase; }
+.project-cascade-empty { padding: 15px 9px; color: var(--muted); font-size: 11px; }
+.project-cascade-error { padding: 7px 11px; border-top: 1px solid var(--border); color: #ff8f9d; font-size: 11px; }
+
+.project-cascade-footer {
+  min-height: 46px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 9px;
+  padding: 7px 9px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.project-cascade-footer > span { margin-right: auto; }
+
+[data-theme="netrunner"] .update-orbit-menu,
+[data-theme="netrunner"] .project-cascade {
+  border-radius: 0;
+  box-shadow: 7px 7px 0 rgba(0, 179, 255, 0.13), 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+
+[data-theme="netrunner"] .update-orbit-action,
+[data-theme="netrunner"] .project-cascade-entry,
+[data-theme="netrunner"] .update-orbit-icon { border-radius: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  .update-orbit-menu,
+  .project-cascade,
+  .project-cascade-column,
+  .update-orbit-action {
+    animation: none;
+    transition: none;
+    transform: none;
+  }
+  .project-cascade { opacity: 1; }
+}
+
+@media (max-height: 640px) {
+  .project-cascade { bottom: calc(100% + 176px); }
+  .update-orbit-action { min-height: 46px; }
+}
+
 .update-status {
   display: inline-flex;
   align-items: center;

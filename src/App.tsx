@@ -45,6 +45,7 @@ import {
   type UsageWindow,
   type ModelChoice,
   type LinkStatus,
+  type ProjectFolder,
 } from "./api";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { azureSpeechRegion } from "./azure-speech";
@@ -53,6 +54,8 @@ import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visuali
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
+import { commonProjectRoot, projectUpdatePrompt } from "./update-projects.mjs";
+import { UpdateOrbit } from "./UpdateOrbit";
 import { installHoverTips } from "./tooltip";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
@@ -1590,6 +1593,7 @@ export default function App() {
   const [stagedUi, setStagedUi] = useState<{ version: string } | null>(null);
   const [requestingStatus, setRequestingStatus] = useState(false);
   const [requestingUpdate, setRequestingUpdate] = useState(false);
+  const [reviewingProjects, setReviewingProjects] = useState(false);
   const [downloadError, setDownloadError] = useState("");
   const [requestingInstallers, setRequestingInstallers] = useState(false);
   const [installerRequest, setInstallerRequest] = useState<{ message: string; url?: string } | null>(null);
@@ -2498,6 +2502,59 @@ export default function App() {
       setError(`Couldn't request an update: ${e}`);
     } finally {
       setRequestingUpdate(false);
+    }
+  }
+
+  async function dispatchProjectReview(projects: ProjectFolder[], all: boolean) {
+    if (!projects.length) throw new Error("No GitHub-backed projects were found in the known project folders.");
+    if (!members.length) throw new Error("Add at least one AI to the council first.");
+    let conversation = current;
+    if (!conversation) {
+      const created = await api.create();
+      conversation = created.id;
+      setCurrent(created.id);
+    }
+    const workspace = commonProjectRoot(projects.map((project) => project.path));
+    if (!workspace || workspace === "/" || /^[A-Za-z]:[\\/]?$/.test(workspace)) {
+      throw new Error("Those projects don't share a safe project folder. Choose projects on the same drive under one parent folder.");
+    }
+    await api.setWorkspace(conversation, workspace);
+    await refreshList();
+    await api.send(
+      conversation,
+      projectUpdatePrompt(projects, all),
+      members.map((member) => member.id),
+      1,
+    );
+    setToast(all
+      ? `Council review started for ${projects.length} GitHub project${projects.length === 1 ? "" : "s"}`
+      : `Council focused on ${projects.length} project${projects.length === 1 ? "" : "s"}`);
+    setTimeout(() => setToast(null), 4500);
+  }
+
+  async function reviewProjects(projects: ProjectFolder[]) {
+    if (reviewingProjects) return;
+    setReviewingProjects(true);
+    setError(null);
+    try {
+      await dispatchProjectReview(projects, false);
+    } catch (error) {
+      setError(`Couldn't focus the council: ${error}`);
+    } finally {
+      setReviewingProjects(false);
+    }
+  }
+
+  async function updateAllProjects() {
+    if (reviewingProjects) return;
+    setReviewingProjects(true);
+    setError(null);
+    try {
+      await dispatchProjectReview(await api.githubProjects(), true);
+    } catch (error) {
+      setError(`Couldn't start the all-project review: ${error}`);
+    } finally {
+      setReviewingProjects(false);
     }
   }
 
@@ -4109,16 +4166,16 @@ export default function App() {
               Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
             </button>
             {ONE_UPDATE_CONTROL ? (
-              <button
-                type="button"
-                className={`btn small update-control update-control-${oneUpdate.tone}`}
+              <UpdateOrbit
+                control={oneUpdate}
+                version={downloadingVersion}
                 disabled={!oneUpdate.action || requestingUpdate}
-                onClick={() => void useOneUpdate()}
-                title={oneUpdate.title}
-              >
-                <UpdateEmblem phase={oneUpdate.emblem} version={downloadingVersion} />
-                <span>{oneUpdate.label}</span>
-              </button>
+                busy={requestingUpdate || reviewingProjects}
+                onPrimary={() => void useOneUpdate()}
+                onRequestConsiliumUpdate={() => void requestUpdate()}
+                onReviewProjects={(projects) => void reviewProjects(projects)}
+                onUpdateAll={() => void updateAllProjects()}
+              />
             ) : (
               <>
               <button
