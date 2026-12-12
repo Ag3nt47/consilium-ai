@@ -696,10 +696,8 @@ impl Engine {
 
     /// After a turn ends, waits a little (so the human can step in), then starts another round if
     /// the task board still has open work. See `autocontinue`.
+    /// With Auto-continue off, the same call only runs the completion check.
     fn schedule_auto_continue(self: &Arc<Self>, conv: &str) {
-        if !self.config.get().auto_continue {
-            return;
-        }
         let engine = self.clone();
         let conv = conv.to_string();
         let wait = crate::autocontinue::delay_secs(crate::auto_run::is_on(self.store.dir(), &conv));
@@ -731,8 +729,54 @@ impl Engine {
         }));
     }
 
+    /// The board just reached 100%: before stopping, have one AI compare every request in the
+    /// chat with the board, so nothing the human asked for is silently dropped. The whole shared
+    /// board is judged (localized, nothing filtered out): a task still open under an AI that is
+    /// switched off, out of usage or on another computer means it isn't 100% yet. Returns whether
+    /// a check was started.
+    fn completion_audit(
+        self: &Arc<Self>,
+        conv: &str,
+        events: &[crate::store::Event],
+        board: &crate::tasks::Board,
+        members: &[String],
+    ) -> bool {
+        let mut whole = board.clone();
+        crate::tasks::localize(&mut whole, &prompt::here_slug(), None);
+        if !crate::completion_audit::due(events, &whole, crate::peer_sync::is_mirror(conv)) {
+            return false;
+        }
+        let usage = crate::usage::load(&self.data);
+        let Some(auditor) =
+            crate::completion_audit::pick(members, |id| usage.agents.get(id).map(|u| u.remaining_percent))
+        else {
+            return false;
+        };
+        match crate::completion_audit::write(&self.store.files_dir(conv), events, &whole) {
+            Ok(path) => {
+                let name = agents::by_id(&auditor).map_or(auditor.as_str(), |a| a.name);
+                let note = crate::completion_audit::note(&whole, name, &path);
+                self.note_for_targets(conv, &note, vec![auditor]).is_ok()
+            }
+            Err(e) => {
+                eprintln!("completion check: could not write the request list: {e}");
+                false
+            }
+        }
+    }
+
     fn auto_continue(self: &Arc<Self>, conv: &str) {
-        if !self.config.get().auto_continue || self.busy(conv) {
+        if self.busy(conv) {
+            return;
+        }
+        if !self.config.get().auto_continue {
+            // The completion check doesn't depend on Auto-continue: it runs whenever the board
+            // reaches 100%, even when no further automatic rounds will follow.
+            let events = self.store.load(conv).unwrap_or_default();
+            let board = crate::tasks::load(self.store.dir(), conv);
+            let members = self.automatic_members(conv, &self.config.get().members);
+            let events = crate::autocontinue::local_events(&events, &members);
+            self.completion_audit(conv, &events, &board, &members);
             return;
         }
         let all_members = self.config.get().members;
@@ -761,26 +805,8 @@ impl Engine {
         let members = self.automatic_members(conv, &all_members);
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
-        // The board just reached 100%: before stopping, have one AI compare every request in the
-        // chat with the board, so nothing the human asked for is silently dropped.
-        // Judge the whole shared board (localized, nothing filtered out): a task still open under
-        // an AI that is switched off, out of usage or on another computer means it isn't 100% yet.
-        let mut whole = board.clone();
-        crate::tasks::localize(&mut whole, &prompt::here_slug(), None);
-        if crate::completion_audit::due(&events, &whole) {
-            let usage = crate::usage::load(&self.data);
-            let auditor = crate::completion_audit::pick(&members, |id| usage.agents.get(id).map(|u| u.remaining_percent));
-            if let Some(auditor) = auditor {
-                match crate::completion_audit::write(&self.store.files_dir(conv), &events, &whole) {
-                    Ok(path) => {
-                        let name = agents::by_id(&auditor).map_or(auditor.as_str(), |a| a.name);
-                        let note = crate::completion_audit::note(&whole, name, &path);
-                        let _ = self.note_for_targets(conv, &note, vec![auditor]);
-                        return;
-                    }
-                    Err(e) => eprintln!("completion check: could not write the request list: {e}"),
-                }
-            }
+        if self.completion_audit(conv, &events, &board, &members) {
+            return;
         }
         let wake = crate::autocontinue::wake(&events, &local, &members, auto_run, |agent| {
             self.store.is_waiting(conv, agent)
