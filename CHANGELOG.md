@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 0.3.74
+
+- Keep conversation and task reads off the native window thread, and avoid rereading the full
+  chat for each completed command when opening a long-running conversation.
+- Show shared chats in a status capsule: a green check requires a connected peer and a verified
+  synchronization checkpoint; disconnected, pending and unverified copies show a red X.
+- Reconcile shared history in bounded pages after reconnecting, preserve offline contributions,
+  deduplicate imported events and converge edited conversation names across linked computers.
+- Keep mirror identity lookups independent of history copying and disk writes.
+- Keep one task list across conversations, chat deletion and restarts. Linked computers merge
+  offline task edits, and large boards synchronize in bounded batches without discarding
+  unfinished work. Only completed tasks can be removed.
+- Repair missing historical attachments through the verified file-transfer queue. Missing,
+  conflicting or oversized content keeps the chat visibly out of sync.
+
+## 0.3.73
+
 - **Long conversations no longer freeze the window**: the chat draws the newest part of a
   conversation (about 120 entries) instead of every message, with **Show earlier messages** above
   it. A council that had worked for days in one 7,599-entry conversation took the window to 1.7 GB

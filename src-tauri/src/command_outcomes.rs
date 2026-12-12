@@ -6,7 +6,7 @@ use crate::{
     store::{Event, Store},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
 };
@@ -30,6 +30,41 @@ fn conversation_lock(store: &Store, conversation: &str) -> Arc<Mutex<()>> {
     lock
 }
 
+/// Positive cache only: a reference absent here still uses the canonical live check below.
+/// Scan human result text once rather than searching/reloading the entire chat per old box.
+fn handled_references(events: &[Event]) -> HashSet<String> {
+    const PREFIX: &str = "(command ref ";
+    let mut references = HashSet::new();
+    for event in events {
+        if event.sender == "human" && event.kind == "message" {
+            for closed in event.text.split_inclusive(')') {
+                if !closed.ends_with(')') {
+                    continue;
+                }
+                // An outer/malformed prefix can use the canonical fallback. Cache the
+                // innermost candidate once, without rescanning overlapping suffixes.
+                if let Some(start) = closed.rfind(PREFIX) {
+                    references.insert(closed[start..].to_owned());
+                }
+            }
+        } else if event.sender == CONSILIUM && event.kind == "system" {
+            if let Some(reference) = event
+                .text
+                .strip_prefix(runcmd::UNKNOWN_OUTCOME)
+                .and_then(|text| text.strip_prefix('\n'))
+            {
+                if reference.starts_with(PREFIX)
+                    && reference.ends_with(')')
+                    && !reference.contains('\n')
+                {
+                    references.insert(reference.to_owned());
+                }
+            }
+        }
+    }
+    references
+}
+
 /// Reload, classify and append under one conversation lock. A failed note append
 /// leaves the receipt intact and still returns the chat; later loads retry it.
 /// Production supplies the live claim check and Engine's note-persistence path.
@@ -43,6 +78,7 @@ pub fn load_reconciled(
     let lock = conversation_lock(store, conversation);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let events = store.load(conversation)?;
+    let handled = handled_references(&events);
 
     for event in &events {
         if event.kind != "message"
@@ -53,6 +89,11 @@ pub fn load_reconciled(
             continue;
         }
         for (index, _) in runcmd::fenced_blocks(&event.text).iter().enumerate() {
+            // Durable results already in this snapshot cannot become unresolved. In a chat
+            // with thousands of completed boxes this skips thousands of full-log reloads.
+            if handled.contains(&runcmd::reference(&event.id, index)) {
+                continue;
+            }
             // Claims precede receipts and remain held until result persistence finishes.
             if !runcmd::was_started(receipts, conversation, &event.id, index)
                 || running(&event.id, index)
@@ -448,5 +489,74 @@ mod tests {
         let events = f.reconcile();
         assert_eq!(f.count_notes(&events), 0);
         assert!(runcmd::handled(&events, &f.command.id, 0));
+    }
+
+    #[test]
+    fn settled_history_needs_no_live_command_or_receipt_rechecks() {
+        let f = Fixture::new();
+        let mut commands = vec![f.command.clone()];
+        for _ in 1..64 {
+            let command = f
+                .store
+                .append(&f.conversation, "gpt", "message", vec![], &f.command.text)
+                .unwrap();
+            runcmd::mark_started(&f.receipts(), &f.conversation, &command.id, 0).unwrap();
+            commands.push(command);
+        }
+        let report = commands
+            .iter()
+            .map(|event| runcmd::reference(&event.id, 0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        f.store
+            .append(&f.conversation, "human", "message", vec![], &report)
+            .unwrap();
+        let events = load_reconciled(
+            &f.store,
+            &f.receipts(),
+            &f.conversation,
+            |_, _| panic!("a saved result does not need a live claim check"),
+            |_| panic!("settled history needs no new note"),
+        )
+        .unwrap();
+        assert_eq!(events.len(), 65);
+        assert_eq!(f.count_notes(&events), 0);
+    }
+
+    #[test]
+    fn exact_unknown_notes_are_settled_without_live_rechecks() {
+        let f = Fixture::new();
+        f.save_note(&runcmd::unknown_outcome_note(&f.command.id, 0))
+            .unwrap();
+        let events = load_reconciled(
+            &f.store,
+            &f.receipts(),
+            &f.conversation,
+            |_, _| panic!("the exact durable unknown note already settles this box"),
+            |_| panic!("the existing note must not be duplicated"),
+        )
+        .unwrap();
+        assert_eq!(f.count_notes(&events), 1);
+    }
+
+    #[test]
+    fn ai_text_and_noncanonical_system_notes_do_not_settle_commands() {
+        let f = Fixture::new();
+        let reference = runcmd::reference(&f.command.id, 0);
+        f.store
+            .append(
+                &f.conversation,
+                "gpt",
+                "message",
+                vec![],
+                &format!("Ran command {reference}"),
+            )
+            .unwrap();
+        f.save_note(&format!(
+            "{}\n{reference}\nExtra untrusted text",
+            runcmd::UNKNOWN_OUTCOME
+        ))
+        .unwrap();
+        assert_eq!(f.count_notes(&f.reconcile()), 1);
     }
 }

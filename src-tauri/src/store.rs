@@ -134,10 +134,19 @@ pub struct Event {
     pub source_event: Option<String>,
 }
 
+/// A title edit's deterministic order, independent of messages and conversation sorting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TitleVersion {
+    pub at: u64,
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConversationMeta {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_version: Option<TitleVersion>,
     pub created: u64,
     pub updated: u64,
     /// Project folder the AIs may work in (subject to each AI's access level), if any.
@@ -361,7 +370,7 @@ impl Store {
             .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&format!("{id}.json")) && n.ends_with(".tmp")))
             .filter_map(|e| serde_json::from_slice::<ConversationMeta>(&fs::read(e.path()).ok()?).ok())
             .filter(|m| m.id == id)
-            .max_by_key(|m| m.updated);
+            .max_by(|a, b| a.updated.cmp(&b.updated).then(a.title_version.cmp(&b.title_version)));
         let file_time = || {
             fs::metadata(&log).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
         };
@@ -378,6 +387,7 @@ impl Store {
                     .find(|e| e.sender == "human" && e.kind == "message")
                     .map(|e| clean_title(&e.text))
                     .unwrap_or_else(|| "Recovered conversation".into()),
+                title_version: None,
                 created: events.first().map(|e| e.ts).unwrap_or_else(file_time),
                 updated: last,
                 workspace: None,
@@ -392,6 +402,7 @@ impl Store {
         let meta = ConversationMeta {
             id: uuid::Uuid::new_v4().to_string(),
             title: clean_title(title),
+            title_version: None,
             created: t,
             updated: t,
             workspace: None,
@@ -417,14 +428,68 @@ impl Store {
     }
 
     pub fn rename(&self, id: &str, title: &str) -> Result<ConversationMeta, String> {
+        let _lock = self.lock_metadata(id)?;
         let mut meta = self.meta(id)?;
-        meta.title = clean_title(title);
+        let title = clean_title(title);
+        if meta.title == title {
+            return Ok(meta);
+        }
+        let at = match &meta.title_version {
+            Some(previous) => now_ms().max(previous.at.checked_add(1).ok_or("title revision exhausted")?),
+            None => now_ms(),
+        };
+        meta.title = title;
+        meta.title_version = Some(TitleVersion { at, id: uuid::Uuid::new_v4().to_string() });
         self.write_meta(&meta)?;
         Ok(meta)
     }
 
+    /// Merges a peer title without moving the conversation in the recent-chat list. A legacy
+    /// owner may normalize another legacy copy, but cannot overwrite an explicit title edit.
+    pub fn merge_title(
+        &self,
+        id: &str,
+        title: &str,
+        version: Option<TitleVersion>,
+        authoritative: bool,
+    ) -> Result<bool, String> {
+        let _lock = self.lock_metadata(id)?;
+        let mut meta = self.meta(id)?;
+        let newer = match (&version, &meta.title_version) {
+            (Some(incoming), Some(local)) => incoming > local,
+            (Some(_), None) => true,
+            (None, None) => authoritative,
+            (None, Some(_)) => false,
+        };
+        if !newer {
+            return Ok(false);
+        }
+        let title = clean_title(title);
+        if meta.title == title && meta.title_version == version {
+            return Ok(false);
+        }
+        meta.title = title;
+        meta.title_version = version;
+        self.write_meta(&meta)?;
+        Ok(true)
+    }
+
+    /// Serializes metadata rewrites with message appends, including writers in other processes.
+    fn lock_metadata(&self, id: &str) -> Result<fs::File, String> {
+        Self::check(id)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.append_lock_path(id))
+            .map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        Ok(lock)
+    }
+
     /// Sets or clears the project folder. Only existing folders are accepted.
     pub fn set_workspace(&self, id: &str, folder: Option<&str>) -> Result<ConversationMeta, String> {
+        let _lock = self.lock_metadata(id)?;
         let mut meta = self.meta(id)?;
         meta.workspace = match folder {
             None => None,
@@ -461,6 +526,7 @@ impl Store {
         let _ = fs::remove_dir_all(self.files_dir(id));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks.json")));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks-reassignment.json")));
+        let _ = fs::remove_file(self.attachment_repairs_path(id));
         let _ = crate::waiting::clear_conversation(&self.dir, id);
         if let Some(path) = self.handoff_path(id) {
             let _ = fs::remove_file(path);
@@ -486,7 +552,53 @@ impl Store {
 
     pub fn load(&self, id: &str) -> Result<Vec<Event>, String> {
         Self::check(id)?;
-        Ok(read_events(&self.log_path(id)))
+        let mut events = read_events(&self.log_path(id));
+        let repairs = self.attachment_repairs(id)?;
+        for event in &mut events {
+            if let Some(attachments) = repairs.get(&event.id) {
+                event.attachments = attachments.clone();
+            }
+        }
+        Ok(events)
+    }
+
+    fn attachment_repairs_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.attachment-repairs.json"))
+    }
+
+    /// Reconnected peers can supply files omitted by an older history import. Keep these
+    /// repairs separate so neither the original event log nor its immutable IDs are rewritten.
+    pub(crate) fn attachment_repairs(&self, id: &str) -> Result<HashMap<String, Vec<crate::attach::Attachment>>, String> {
+        Self::check(id)?;
+        match fs::read(self.attachment_repairs_path(id)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| format!("Could not read linked file repairs: {error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(error) => Err(format!("Could not read linked file repairs: {error}")),
+        }
+    }
+
+    pub(crate) fn repair_attachments(
+        &self, id: &str, event_id: &str, attachments: Vec<crate::attach::Attachment>,
+    ) -> Result<Event, String> {
+        Self::check(id)?;
+        if attachments.is_empty() || attachments.iter().any(|attachment| {
+            !crate::attach::belongs(&self.files_dir(id), attachment) || !Path::new(&attachment.path).is_file()
+        }) {
+            return Err("Linked file repairs must reference saved conversation files".into());
+        }
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        let mut event = self.load(id)?.into_iter().find(|event| event.id == event_id)
+            .ok_or("The linked message to repair is missing")?;
+        if event.attachments != attachments {
+            let mut repairs = self.attachment_repairs(id)?;
+            repairs.insert(event.id.clone(), attachments.clone());
+            let bytes = serde_json::to_vec(&repairs).map_err(|error| error.to_string())?;
+            write_atomic(&self.attachment_repairs_path(id), &bytes).map_err(|error| error.to_string())?;
+            event.attachments = attachments;
+        }
+        Ok(event)
     }
 
     /// The sequence number of the conversation's newest entry, or 0 when it has none. Read from
@@ -543,7 +655,21 @@ impl Store {
         attachments: Vec<crate::attach::Attachment>,
         via: Option<&str>,
     ) -> Result<Event, String> {
-        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, None)
+        self.append_with_attachments_via_source(id, to, text, attachments, via, None)
+    }
+
+    /// Records a relayed human message's stable source in the same journal write as its text.
+    /// The engine may publish the returned event immediately, so this cannot be a later edit.
+    pub fn append_with_attachments_via_source(
+        &self,
+        id: &str,
+        to: Vec<String>,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        via: Option<&str>,
+        source_event: Option<&str>,
+    ) -> Result<Event, String> {
+        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, source_event.map(String::from))
     }
 
     pub fn append_with_usage(
@@ -668,7 +794,6 @@ impl Store {
         f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_data().map_err(|e| e.to_string())?;
         drop(f);
-        drop(lock);
         if let Ok(mut meta) = self.meta(id) {
             meta.updated = event.ts;
             if meta.title == "New conversation" && sender == "human" {
@@ -676,6 +801,7 @@ impl Store {
             }
             let _ = self.write_meta(&meta);
         }
+        drop(lock);
         Ok(event)
     }
 }
@@ -841,6 +967,125 @@ mod tests {
         assert_eq!(s.meta(&m.id).unwrap().title, "Named by the human");
         // A title file with no log is not invented into a conversation.
         assert!(s.meta("0b1c2d3e-0000-4000-8000-000000000000").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn title_renames_advance_the_revision_without_reordering_the_chat() {
+        let (s, dir) = temp_store();
+        let created = s.create("Plans").unwrap();
+        assert!(created.title_version.is_none());
+        assert!(serde_json::to_value(&created).unwrap().get("title_version").is_none());
+        assert_eq!(s.rename(&created.id, " Plans ").unwrap(), created, "a normalized no-op creates no revision");
+
+        let prior = TitleVersion { at: u64::MAX - 2, id: "earlier-edit".into() };
+        assert!(s.merge_title(&created.id, "From another computer", Some(prior.clone()), false).unwrap());
+        let renamed = s.rename(&created.id, "Next plan").unwrap();
+        let version = renamed.title_version.as_ref().unwrap();
+        assert_eq!(version.at, prior.at + 1, "a future peer clock cannot make the next edit older");
+        assert!(uuid::Uuid::parse_str(&version.id).is_ok());
+        assert_eq!(renamed.updated, created.updated);
+        assert_eq!(s.rename(&created.id, "Next plan").unwrap(), renamed);
+
+        let exhausted = TitleVersion { at: u64::MAX, id: "last-edit".into() };
+        assert!(s.merge_title(&created.id, "Last plan", Some(exhausted), false).unwrap());
+        assert!(s.rename(&created.id, "Cannot wrap around").is_err());
+        assert_eq!(s.meta(&created.id).unwrap().title, "Last plan");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn offline_title_conflicts_converge_independent_of_delivery_order() {
+        let (s, dir) = temp_store();
+        let a = s.create("Initial A").unwrap();
+        let b = s.create("Initial B").unwrap();
+        let first = TitleVersion { at: 42, id: "edit-a".into() };
+        let winner = TitleVersion { at: 42, id: "edit-b".into() };
+        assert!(s.merge_title(&a.id, "Title A", Some(first.clone()), false).unwrap());
+        assert!(s.merge_title(&a.id, "Title B", Some(winner.clone()), false).unwrap());
+        assert!(s.merge_title(&b.id, "Title B", Some(winner.clone()), false).unwrap());
+        assert!(!s.merge_title(&b.id, "Title A", Some(first), true).unwrap());
+        assert!(!s.merge_title(&a.id, "Different text for the same edit", Some(winner.clone()), true).unwrap());
+        for id in [&a.id, &b.id] {
+            let meta = s.meta(id).unwrap();
+            assert_eq!(meta.title, "Title B");
+            assert_eq!(meta.title_version.as_ref(), Some(&winner));
+            assert!(!s.merge_title(id, "Old owner title", None, true).unwrap());
+        }
+        assert_eq!(s.meta(&a.id).unwrap().updated, a.updated);
+        assert_eq!(s.meta(&b.id).unwrap().updated, b.updated);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_an_authoritative_legacy_title_can_normalize_an_unversioned_copy() {
+        let (s, dir) = temp_store();
+        let copy = s.create("Plans (Old computer name)").unwrap();
+        assert!(!s.merge_title(&copy.id, "Untrusted legacy title", None, false).unwrap());
+        assert!(s.merge_title(&copy.id, "Plans", None, true).unwrap());
+        assert!(!s.merge_title(&copy.id, "Plans", None, true).unwrap());
+        let normalized = s.meta(&copy.id).unwrap();
+        assert_eq!(normalized.title, "Plans");
+        assert!(normalized.title_version.is_none());
+        assert_eq!(normalized.updated, copy.updated);
+
+        let revision = TitleVersion { at: 1, id: "first-versioned-edit".into() };
+        assert!(s.merge_title(&copy.id, "Plans", Some(revision.clone()), false).unwrap(), "an unchanged title still records a newer receipt");
+        assert!(!s.merge_title(&copy.id, "Plans", Some(revision), false).unwrap());
+        assert!(!s.merge_title(&copy.id, "Legacy replay", None, true).unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metadata_recovery_keeps_the_newest_title_receipt_when_chat_times_tie() {
+        let (s, dir) = temp_store();
+        let c = s.create("Plans").unwrap();
+        for (at, title) in [(2, "Newest title"), (1, "Stale title")] {
+            let mut candidate = c.clone();
+            candidate.title = title.into();
+            candidate.title_version = Some(TitleVersion { at, id: format!("edit-{at}") });
+            fs::write(
+                dir.join(format!("{}.json-{at}.tmp", c.id)),
+                serde_json::to_vec(&candidate).unwrap(),
+            ).unwrap();
+        }
+        fs::remove_file(s.meta_path(&c.id)).unwrap();
+        let recovered = s.meta(&c.id).unwrap();
+        assert_eq!(recovered.title, "Newest title");
+        assert_eq!(recovered.title_version, Some(TitleVersion { at: 2, id: "edit-2".into() }));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn title_receipts_survive_concurrent_message_and_workspace_metadata_updates() {
+        let (s, dir) = temp_store();
+        let c = s.create("Plans").unwrap();
+        let s = std::sync::Arc::new(s);
+        let threads: Vec<_> = (0..8)
+            .map(|worker| {
+                let (s, id) = (s.clone(), c.id.clone());
+                std::thread::spawn(move || {
+                    for step in 0..12 {
+                        let edit = worker * 12 + step + 1;
+                        s.append(&id, "human", "message", vec![], "A concurrent message").unwrap();
+                        s.merge_title(
+                            &id,
+                            &format!("Plan {edit}"),
+                            Some(TitleVersion { at: edit, id: format!("edit-{edit}") }),
+                            false,
+                        ).unwrap();
+                        s.set_workspace(&id, None).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let final_meta = s.meta(&c.id).unwrap();
+        assert_eq!(final_meta.title, "Plan 96");
+        assert_eq!(final_meta.title_version, Some(TitleVersion { at: 96, id: "edit-96".into() }));
+        assert_eq!(s.last_seq(&c.id), 96);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1088,6 +1333,22 @@ mod tests {
     }
 
     #[test]
+    fn a_relayed_human_source_is_present_in_the_first_durable_event() {
+        let (store, dir) = temp_store();
+        let conversation = store.create("Shared plans").unwrap().id;
+        let source = "ev:remote-node/remote-human-message";
+        let event = store.append_with_attachments_via_source(
+            &conversation, vec!["claude".into()], "A linked reply", vec![], Some("PC"), Some(source),
+        ).unwrap();
+        assert_eq!(event.source_event.as_deref(), Some(source));
+        assert_eq!(event.via.as_deref(), Some("PC"));
+        assert_eq!(event.sender, "human");
+        let reopened = Store::new(dir.clone()).unwrap();
+        assert_eq!(reopened.load(&conversation).unwrap(), vec![event]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn append_and_load_round_trip_with_sequence_numbers() {
         let (s, dir) = temp_store();
         let c = s.create("New conversation").unwrap();
@@ -1177,6 +1438,44 @@ mod tests {
 
         let following = store.append(&chat.id, "human", "message", vec![], "Continue").unwrap();
         assert_eq!(following.seq, event.seq + 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn linked_file_repairs_survive_restart_without_rewriting_history_or_sequence() {
+        let (store, dir) = temp_store();
+        let chat = store.create("Linked file repair").unwrap();
+        let event = store.append_imported(&chat.id, "human", "message", vec![], "A historical document",
+            Some("Mac".into()), Some("ev:owner/document".into())).unwrap();
+        let original = fs::read(store.log_path(&chat.id)).unwrap();
+        let attachment = crate::attach::save(&store.files_dir(&chat.id), "recovered.txt", b"kept document").unwrap();
+        let repaired = store.repair_attachments(&chat.id, &event.id, vec![attachment.clone()]).unwrap();
+        assert_eq!(repaired.id, event.id);
+        assert_eq!(repaired.source_event, event.source_event);
+        assert_eq!(fs::read(store.log_path(&chat.id)).unwrap(), original);
+        let restarted = Store::new(dir.clone()).unwrap();
+        let loaded = restarted.load(&chat.id).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].attachments, vec![attachment]);
+        let next = restarted.append(&chat.id, "human", "message", vec![], "After repair").unwrap();
+        assert_eq!(next.seq, event.seq + 1);
+        assert!(restarted.load(&chat.id).unwrap()[1].attachments.is_empty());
+        restarted.delete(&chat.id).unwrap();
+        assert!(!restarted.attachment_repairs_path(&chat.id).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn linked_file_repairs_reject_foreign_paths_and_corruption_is_not_silently_ignored() {
+        let (store, dir) = temp_store();
+        let chat = store.create("Repair validation").unwrap();
+        let event = store.append(&chat.id, "human", "message", vec![], "Keep my files").unwrap();
+        let other = store.create("Other chat").unwrap();
+        let foreign = crate::attach::save(&store.files_dir(&other.id), "foreign.txt", b"elsewhere").unwrap();
+        assert!(store.repair_attachments(&chat.id, &event.id, vec![foreign]).is_err());
+        assert!(!store.attachment_repairs_path(&chat.id).exists());
+        fs::write(store.attachment_repairs_path(&chat.id), b"incomplete repair metadata").unwrap();
+        assert!(store.load(&chat.id).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

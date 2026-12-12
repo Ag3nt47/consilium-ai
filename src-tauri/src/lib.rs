@@ -27,6 +27,7 @@ mod link;
 mod lan_notes;
 mod live_turns;
 mod liveui;
+mod ui_request;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
 mod materials;
@@ -198,11 +199,15 @@ impl engine::Ui for Window {
         self.1.activity(activity);
         let _ = self.0.emit(ACTIVITY, activity);
     }
+    fn task_board_changed(&self) {
+        let _ = self.0.emit(TASK_BOARD_CHANGED, ());
+    }
 }
 
 const EVENT: &str = "consilium://event";
 const TURN: &str = "consilium://turn";
 const ACTIVITY: &str = "consilium://activity";
+const TASK_BOARD_CHANGED: &str = "consilium://task-board-changed";
 
 /// Every known AI with its install and sign-in state, council membership and access level.
 #[tauri::command]
@@ -583,17 +588,19 @@ fn set_workspace(state: State<AppState>, id: String, folder: Option<String>) -> 
 /// Provider-reported token totals for the open conversation and across all conversations since
 /// local midnight. The front end supplies its local-day boundary because Rust has no UI timezone.
 #[tauri::command]
-fn token_usage_report(
-    state: State<AppState>,
+async fn token_usage_report(
+    state: State<'_, AppState>,
     id: String,
     day_start: u64,
 ) -> Result<store::TokenUsageReport, String> {
-    state.engine.store.token_usage_report(&id, day_start)
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.store.token_usage_report(&id, day_start)).await
 }
 
 #[tauri::command]
-fn list_conversations(state: State<AppState>) -> Vec<ConversationMeta> {
-    state.engine.store.list()
+async fn list_conversations(state: State<'_, AppState>) -> Result<Vec<ConversationMeta>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(engine.store.list())).await
 }
 
 #[tauri::command]
@@ -602,8 +609,9 @@ fn new_conversation(state: State<AppState>) -> Result<ConversationMeta, String> 
 }
 
 #[tauri::command]
-fn load_conversation(state: State<AppState>, id: String) -> Result<Vec<Event>, String> {
-    load_reconciled_conversation(&state.engine, &id)
+async fn load_conversation(state: State<'_, AppState>, id: String) -> Result<Vec<Event>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || load_reconciled_conversation(&engine, &id)).await
 }
 
 #[tauri::command]
@@ -641,49 +649,52 @@ fn set_voice(state: State<AppState>, id: String, on: bool) -> Result<Event, Stri
     state.engine.note(&id, text)
 }
 
-/// The conversation's shared task board.
+/// The network-wide task board, returned through any existing conversation.
 #[tauri::command]
-fn tasks_get(state: State<AppState>, id: String) -> Result<tasks::Board, String> {
+async fn tasks_get(state: State<'_, AppState>, id: String) -> Result<tasks::Board, String> {
     if !store::valid_id(&id) {
         return Err("Unknown conversation.".into());
     }
-    Ok(tasks::load(state.engine.store.dir(), &id))
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(tasks::load(engine.store.dir(), &id))).await
 }
 
 /// A change the human made to the task board; Consilium notes it in the conversation.
 #[tauri::command]
-fn tasks_apply(state: State<AppState>, id: String, op: tasks::Op) -> Result<tasks::Board, String> {
+async fn tasks_apply(state: State<'_, AppState>, id: String, op: tasks::Op) -> Result<tasks::Board, String> {
     if !store::valid_id(&id) {
         return Err("Unknown conversation.".into());
     }
-    if let Some(owner) = peer_sync::board_owner(&id) {
-        return Err(format!("This board is kept on {owner}, so every computer sees the same tasks. Change it there, or ask an AI here with a TASK line."));
-    }
-    let dir = state.engine.store.dir();
-    if let Some(note) = tasks::apply(dir, &id, "human", &[op])? {
-        state.engine.note(&id, &note)?;
-        peer_sync::share_board(&id);
-    }
-    Ok(tasks::load(dir, &id))
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        let dir = engine.store.dir();
+        if let Some(note) = tasks::apply(dir, &id, "human", &[op])? {
+            engine.ui.task_board_changed();
+            engine.note(&id, &note)?;
+            peer_sync::share_board(&id);
+        }
+        Ok(tasks::load(dir, &id))
+    }).await
 }
 
 #[tauri::command]
-fn tasks_stage_plan(
-    state: State<AppState>, id: String, plan: String, priority: tasks::Priority,
+async fn tasks_stage_plan(
+    state: State<'_, AppState>, id: String, plan: String, priority: tasks::Priority,
 ) -> Result<tasks::PlanReceipt, String> {
     if !store::valid_id(&id) {
         return Err("Unknown conversation.".into());
     }
-    if let Some(owner) = peer_sync::board_owner(&id) {
-        return Err(format!("This board is kept on {owner}. Open the conversation there to stage the plan."));
-    }
-    state.engine.store.meta(&id)?;
-    let (receipt, note) = tasks::stage_plan(state.engine.store.dir(), &id, &plan, priority)?;
-    if let Some(note) = note {
-        peer_sync::share_board(&id);
-        let _ = state.engine.note(&id, &note);
-    }
-    Ok(receipt)
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        engine.store.meta(&id)?;
+        let (receipt, note) = tasks::stage_plan(engine.store.dir(), &id, &plan, priority)?;
+        if let Some(note) = note {
+            engine.ui.task_board_changed();
+            peer_sync::share_board(&id);
+            let _ = engine.note(&id, &note);
+        }
+        Ok(receipt)
+    }).await
 }
 
 #[tauri::command]
@@ -1668,6 +1679,11 @@ async fn link_status() -> Result<link::LinkStatus, String> {
 }
 
 #[tauri::command]
+async fn get_conversation_sync_status() -> HashMap<String, peer_sync::ConversationSyncStatus> {
+    peer_sync::conversation_sync_status()
+}
+
+#[tauri::command]
 fn bluetooth_status() -> bluetooth::Status {
     bluetooth::status()
 }
@@ -2047,6 +2063,13 @@ pub fn run() {
                 Err(e) => eprintln!("link: {e}"),
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
+            let emitter = app.handle().clone();
+            peer_sync::set_sync_notifier(Box::new(move || {
+                let handle = emitter.clone();
+                let _ = emitter.run_on_main_thread(move || {
+                    let _ = handle.emit("conversation-sync-changed", ());
+                });
+            }));
             // Frees disk held by installed or superseded builds and interrupted downloads,
             // before any new download can start.
             let swept = update::sweep_stale(&data);
@@ -2225,6 +2248,7 @@ pub fn run() {
             open_app,
             get_daily_wallpaper,
             link_status,
+            get_conversation_sync_status,
             bluetooth_status,
             bluetooth_set_enabled,
             bluetooth_pairing_begin,

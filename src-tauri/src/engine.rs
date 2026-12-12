@@ -83,6 +83,8 @@ pub trait Ui: Send + Sync + 'static {
     fn event(&self, e: &Event);
     fn turn(&self, t: TurnState);
     fn activity(&self, activity: &AgentActivity);
+    /// The one network-wide task board changed, regardless of which conversation caused it.
+    fn task_board_changed(&self) {}
 }
 
 pub type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -238,6 +240,21 @@ impl Engine {
         rounds: u32,
         via: Option<&str>,
     ) -> Result<Event, String> {
+        self.send_via_source(id, text, attachments, targets, rounds, via, None)
+    }
+
+    /// Preserves a linked human message's identity before any UI observer or council can see it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_via_source(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        targets: Vec<String>,
+        rounds: u32,
+        via: Option<&str>,
+        source_event: Option<&str>,
+    ) -> Result<Event, String> {
         if crate::peer_sync::is_mirror(id) {
             // Another computer owns this conversation: it records the message and answers.
             if !attachments.is_empty() {
@@ -287,7 +304,7 @@ impl Engine {
         // message in the log before it has been marked as local.
         let event = {
             let mut mine = self.mine.lock().unwrap();
-            let event = self.store.append_with_attachments_via(id, targets.clone(), text, attachments, via)?;
+            let event = self.store.append_with_attachments_via_source(id, targets.clone(), text, attachments, via, source_event)?;
             mine.insert(event.id.clone());
             event
         };
@@ -548,15 +565,15 @@ impl Engine {
         )
     }
 
-    /// Reassigns unfinished tasks whose owners are benched. Mirrors ask the computer that owns
-    /// the shared board to perform the same authenticated change, so ownership never forks.
-    fn reassign_exhausted_tasks(self: &Arc<Self>, conversation: &str, exhausted: &[String]) -> Result<Option<Event>, String> {
+    /// Reassigns unfinished tasks whose owners are benched. The universal board is writable on
+    /// every computer, so a mirrored conversation uses the same local mutation and replication.
+    fn reassign_exhausted_tasks(
+        self: &Arc<Self>,
+        conversation: &str,
+        exhausted: &[String],
+    ) -> Result<Option<Event>, String> {
         let pending = crate::tasks::has_pending_reassignment(self.store.dir(), conversation);
         if exhausted.is_empty() && !pending {
-            return Ok(None);
-        }
-        if crate::peer_sync::is_mirror(conversation) {
-            crate::peer_sync::request_task_reassignment(conversation, exhausted)?;
             return Ok(None);
         }
         let ready = self.ready_task_owners(conversation);
@@ -568,6 +585,7 @@ impl Engine {
         )? else {
             return Ok(None);
         };
+        self.ui.task_board_changed();
         let event = self
             .store
             .load(conversation)?
@@ -583,17 +601,6 @@ impl Engine {
         crate::peer_sync::share_board(conversation);
         crate::tasks::acknowledge_reassignment(self.store.dir(), conversation, &note)?;
         Ok(Some(event))
-    }
-
-    /// Applies an authenticated linked computer's exhaustion report on the authoritative board,
-    /// then immediately dispatches the newly assigned local work. Remote assignees wake when the
-    /// resulting board snapshot reaches their computer.
-    pub(crate) fn receive_task_reassignment(self: &Arc<Self>, conversation: &str, exhausted: &[String]) -> Result<Option<Event>, String> {
-        let event = self.reassign_exhausted_tasks(conversation, exhausted)?;
-        if event.is_some() {
-            self.auto_continue(conversation);
-        }
-        Ok(event)
     }
 
     /// Tiered candidate selection: flagship paid models take work first; local offline models act
@@ -1372,7 +1379,7 @@ impl council::Host for RealHost {
         {
             system.push_str(&usage);
         }
-        // The conversation's shared task board, and how to change it.
+        // The one network-wide task board, included in every conversation's prompt.
         system.push_str(&crate::tasks::for_prompt(
             &crate::tasks::load(self.store.dir(), conv),
             agent.id,
@@ -1587,13 +1594,14 @@ checking what it would remove (list the folder first), so everything else still 
 
     fn tasks(&self, agent: &'static Agent, reply: &str) -> Option<String> {
         let ops = crate::tasks::task_lines(reply);
-        // In a copy whose board the owning computer keeps, the answer goes there and counts there.
-        let mut notes: Vec<String> = if crate::peer_sync::board_owner(&self.conversation).is_some() {
-            vec![]
-        } else {
-            crate::tasks::apply(self.store.dir(), &self.conversation, agent.id, &ops).ok().flatten().into_iter().collect()
-        };
+        let mut notes: Vec<String> =
+            crate::tasks::apply(self.store.dir(), &self.conversation, agent.id, &ops)
+                .ok()
+                .flatten()
+                .into_iter()
+                .collect();
         if !notes.is_empty() {
+            self.ui.task_board_changed();
             crate::peer_sync::share_board(&self.conversation);
         }
         if let Some(title) = crate::tasks::title_line(reply) {
@@ -1745,6 +1753,39 @@ mod tests {
         fn event(&self, _e: &Event) {}
         fn turn(&self, _t: TurnState) {}
         fn activity(&self, _activity: &AgentActivity) {}
+    }
+
+    #[test]
+    fn a_linked_human_source_is_durable_before_the_window_observes_it() {
+        #[derive(Default)]
+        struct SourceCheck {
+            engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
+            events: Mutex<Vec<Event>>,
+        }
+        impl Ui for Arc<SourceCheck> {
+            fn event(&self, event: &Event) {
+                let engine = self.engine.get().and_then(std::sync::Weak::upgrade).unwrap();
+                let persisted = engine.store.load(&event.conversation).unwrap().into_iter()
+                    .find(|saved| saved.id == event.id).unwrap();
+                assert_eq!(persisted.source_event, event.source_event);
+                self.events.lock().unwrap().push(event.clone());
+            }
+            fn turn(&self, _turn: TurnState) {}
+            fn activity(&self, _activity: &AgentActivity) {}
+        }
+        let dir = std::env::temp_dir().join(format!("consilium-relay-source-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":[]}"#).unwrap();
+        let check = Arc::new(SourceCheck::default());
+        let ui: Arc<dyn Ui> = Arc::new(check.clone());
+        let engine = Arc::new(Engine::open(&dir, ui, Box::new(|_task| {})).unwrap());
+        check.engine.set(Arc::downgrade(&engine)).unwrap();
+        let conversation = engine.store.create("Shared plans").unwrap().id;
+        let source = "ev:remote-node/remote-human-message";
+        let event = engine.send_via_source(&conversation, "A linked reply", vec![], vec![], 1, Some("PC"), Some(source)).unwrap();
+        assert_eq!(event.source_event.as_deref(), Some(source));
+        assert_eq!(check.events.lock().unwrap().as_slice(), &[event]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// AIs that answer "<name> heard: <the human's newest message>" after `delay` ms.

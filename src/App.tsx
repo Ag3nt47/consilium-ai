@@ -4,6 +4,7 @@ import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
+import { mergeConversationEvent } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement } from "./reset-forecast.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
@@ -56,6 +57,7 @@ import { installHoverTips } from "./tooltip";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
 import { LinkIndicator, LinkSettings } from "./link";
+import { ConversationList } from "./ConversationList";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
 import { SecurityScanSettings } from "./security";
 import { ToolsSettings } from "./tools";
@@ -1928,7 +1930,7 @@ export default function App() {
     }).catch((e) => setError(`Couldn't load your conversations: ${e}. Sending a message will try again.`));
     const un1 = onEvent((e) => {
       if (e.conversation === currentRef.current) {
-        setEvents((prev) => (prev.some((p) => p.id === e.id) ? prev : [...prev, e]));
+        setEvents((prev) => mergeConversationEvent(prev, e));
         // In voice chat, AI replies are read aloud as they arrive.
         if (voiceRef.current && e.kind === "message" && e.sender !== "human") {
           speakerRef.current?.say(e.sender, senderName(e.sender, agentsRef.current), e.text);
@@ -3428,18 +3430,7 @@ export default function App() {
         <button title="Start a new, empty conversation with the council" className="btn primary wide" onClick={newConversation}>
           + New conversation
         </button>
-        <nav className="conversations">
-          {conversations.map((c) => (
-            <button
-              key={c.id}
-              className={`conv ${c.id === current ? "active" : ""}`}
-              onClick={() => setCurrent(c.id)}
-              title={c.title}
-            >
-              {c.title}
-            </button>
-          ))}
-        </nav>
+        <ConversationList conversations={conversations} current={current} onSelect={setCurrent} onSyncChanged={refreshList} />
         <button
           type="button"
           className="link danger-link delete-all-conversations"
@@ -3886,7 +3877,6 @@ export default function App() {
           <TaskBoardPanel
             key={current}
             conversation={current}
-            changeKey={events.length}
             people={[{ id: "human", name: "You" }, ...members.map((m) => ({ id: m.id, name: m.name }))]}
           />
         </div>
