@@ -1044,29 +1044,80 @@ fn install_package_in_with_hook(
                 .into(),
         );
     }
+    let mut backup_warning = None;
     if target_exists {
-        let target_meta = fs::symlink_metadata(&target).map_err(|error| error.to_string())?;
+        let target_meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(error.to_string());
+            }
+        };
         if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
             let _ = fs::remove_dir_all(&staging);
             return Err("Refusing to replace a non-directory module path.".into());
         }
         let backup = modules_dir.join(format!(".backup-{}", uuid::Uuid::new_v4()));
-        if let Err(error) = fs::rename(&target, &backup) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error.to_string());
-        }
-        if let Err(error) = fs::rename(&staging, &target) {
-            let _ = fs::rename(&backup, &target);
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error.to_string());
-        }
-        let _ = fs::remove_dir_all(&backup);
+        backup_warning = replace_module_dir(&staging, &target, &backup)?;
     } else if let Err(error) = fs::rename(&staging, &target) {
         let _ = fs::remove_dir_all(&staging);
-        return Err(error.to_string());
+        return Err(format!("Failed to install staged module: {error}"));
     }
 
-    modules::catalog_in(modules_dir)
+    let mut catalog = modules::catalog_in(modules_dir)?;
+    if let Some(warning) = backup_warning {
+        catalog.issues.push(warning);
+    }
+    Ok(catalog)
+}
+
+fn replace_module_dir(
+    staging: &Path,
+    target: &Path,
+    backup: &Path,
+) -> Result<Option<String>, String> {
+    replace_module_dir_with(
+        staging,
+        target,
+        backup,
+        |from, to| fs::rename(from, to),
+        |dir| fs::remove_dir_all(dir),
+    )
+}
+
+fn replace_module_dir_with(
+    staging: &Path,
+    target: &Path,
+    backup: &Path,
+    mut rename_dir: impl FnMut(&Path, &Path) -> io::Result<()>,
+    mut remove_dir: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<Option<String>, String> {
+    if let Err(error) = rename_dir(target, backup) {
+        let _ = remove_dir(staging);
+        return Err(format!(
+            "Failed to move existing module aside before update: {error}"
+        ));
+    }
+    if let Err(install_error) = rename_dir(staging, target) {
+        let rollback_result = rename_dir(backup, target);
+        let _ = remove_dir(staging);
+        return match rollback_result {
+            Ok(()) => Err(format!(
+                "Failed to install staged module ({install_error}); restored the previous module."
+            )),
+            Err(rollback_error) => Err(format!(
+                "Failed to install staged module ({install_error}) and failed to restore the previous module from `{}` ({rollback_error}).",
+                backup.display()
+            )),
+        };
+    }
+    if let Err(error) = remove_dir(backup) {
+        return Ok(Some(format!(
+            "Installed updated module, but could not remove backup folder `{}`: {error}",
+            backup.display()
+        )));
+    }
+    Ok(None)
 }
 
 fn remove_module_in(modules_dir: &Path, id: &str) -> Result<ModuleCatalog, String> {
@@ -1875,5 +1926,113 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn replace_module_dir_handles_backup_install_and_rollback_errors() {
+        let root = temp_dir();
+        let staging = root.join(".staging-1");
+        let target = root.join("demo");
+        let backup = root.join(".backup-1");
+
+        // Moving target to backup fails: staging is cleaned up and target stays untouched.
+        let mut removed = Vec::new();
+        let err = replace_module_dir_with(
+            &staging,
+            &target,
+            &backup,
+            |from, _| {
+                assert_eq!(from, target);
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "busy"))
+            },
+            |dir| {
+                removed.push(dir.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("move existing module aside"), "{err}");
+        assert!(err.contains("busy"), "{err}");
+        assert_eq!(removed, vec![staging.clone()]);
+
+        // Staging rename fails, rollback succeeds: staging is removed and error notes restore.
+        let mut removed = Vec::new();
+        let mut calls = Vec::new();
+        let err = replace_module_dir_with(
+            &staging,
+            &target,
+            &backup,
+            |from, to| {
+                calls.push((from.to_path_buf(), to.to_path_buf()));
+                if from == staging && to == target {
+                    Err(io::Error::other("swap failed"))
+                } else {
+                    Ok(())
+                }
+            },
+            |dir| {
+                removed.push(dir.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("swap failed"), "{err}");
+        assert!(err.contains("restored the previous module"), "{err}");
+        assert_eq!(
+            calls,
+            vec![
+                (target.clone(), backup.clone()),
+                (staging.clone(), target.clone()),
+                (backup.clone(), target.clone()),
+            ]
+        );
+        assert_eq!(removed, vec![staging.clone()]);
+
+        // Staging rename fails AND rollback fails: error surfaces both causes and backup path.
+        let mut removed = Vec::new();
+        let err = replace_module_dir_with(
+            &staging,
+            &target,
+            &backup,
+            |from, to| {
+                if from == staging && to == target {
+                    Err(io::Error::other("swap failed"))
+                } else if from == backup && to == target {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+                } else {
+                    Ok(())
+                }
+            },
+            |dir| {
+                removed.push(dir.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("swap failed"), "{err}");
+        assert!(err.contains("failed to restore"), "{err}");
+        assert!(err.contains("locked"), "{err}");
+        assert!(err.contains(&backup.display().to_string()), "{err}");
+        assert_eq!(removed, vec![staging.clone()]);
+
+        // Replacement succeeds, backup removal fails: succeeds with non-fatal warning.
+        let warning = replace_module_dir_with(
+            &staging,
+            &target,
+            &backup,
+            |_, _| Ok(()),
+            |dir| {
+                assert_eq!(dir, backup);
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "in use"))
+            },
+        )
+        .unwrap()
+        .expect("expected backup cleanup warning");
+        assert!(
+            warning.contains("could not remove backup folder"),
+            "{warning}"
+        );
+        assert!(warning.contains(&backup.display().to_string()), "{warning}");
+        assert!(warning.contains("in use"), "{warning}");
     }
 }

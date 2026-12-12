@@ -5,9 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  MAX_MANIFEST_BYTES,
+  MAX_PACKAGE_BYTES,
+  MAX_PROMPT_BYTES,
   generateKeyPair,
   isValidSemver,
   signModulePackage,
+  validateManifest,
   verifyModulePackage,
 } from "../scripts/module-package.mjs";
 
@@ -158,6 +162,112 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
         invalidVersion,
       );
     }
+
+    const privateKeyPem = readFileSync(keyOut.privatePath, "utf8");
+    const baseManifest = {
+      schema_version: 1,
+      id: "demo-tool",
+      name: "Demo Tool",
+      version: "1.0.0",
+      description: "Demo workflow.",
+      actions: [{ id: "run", name: "Run check", prompt: "Run check." }],
+    };
+
+    const invalidManifestCases = [
+      ["unknown root field", { ...baseManifest, extra: true }, /Unknown field `extra`/],
+      ["unknown connector", { ...baseManifest, connector: { adapter: "unknown-tool" } }, /unsupported connector adapter/],
+      ["unknown connector field", { ...baseManifest, connector: { adapter: "optimus", cmd: "x" } }, /Unknown field `cmd`/],
+      ["duplicate action id", { ...baseManifest, actions: [baseManifest.actions[0], { ...baseManifest.actions[0] }] }, /invalid or duplicated/],
+      ["oversized prompt", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "a".repeat(MAX_PROMPT_BYTES + 1) }] }, /16384 bytes/],
+      ["control char in name", { ...baseManifest, name: "Demo\nTool" }, /control character/],
+      ["invalid extension", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "Go.", files: { extensions: ["bad ext"] } }] }, /invalid file extension/],
+      ["too many extensions", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "Go.", files: { extensions: Array.from({ length: 17 }, (_, i) => `e${i}`) } }] }, /more than 16/],
+      ["unknown files field", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "Go.", files: { glob: "*" } }] }, /Unknown field `glob`/],
+    ];
+
+    for (const [label, candidate, pattern] of invalidManifestCases) {
+      assert.throws(
+        () =>
+          signModulePackage({
+            manifestJson: JSON.stringify(candidate),
+            privateKeyPem,
+            publisherId: "acme",
+            keyId: "main-1",
+          }),
+        pattern,
+        label,
+      );
+      assert.throws(() => validateManifest(JSON.stringify(candidate)), pattern, label);
+    }
+
+    // Valid connector + normalized files metadata passes parity validation.
+    assert.equal(
+      validateManifest(
+        JSON.stringify({
+          ...baseManifest,
+          connector: { adapter: "angerona" },
+          actions: [
+            {
+              id: "run",
+              name: "Run",
+              description: "Check\tmultiline\nok",
+              prompt: "Go.",
+              files: { required: true, multiple: false, extensions: [".MD", "json"] },
+            },
+          ],
+        }),
+      ).connector.adapter,
+      "angerona",
+    );
+
+    // The signer accepts every adapter the app knows (parity with module_connectors::known).
+    for (const adapter of ["angerona", "jarvis", "optimus"]) {
+      assert.equal(validateManifest(JSON.stringify({ ...baseManifest, connector: { adapter } })).connector.adapter, adapter);
+    }
+
+    // Unknown outer package fields and oversized packages are rejected.
+    assert.throws(
+      () => verifyModulePackage({ ...signed, unexpected: 1 }, pubJson.public_key),
+      /Unknown field `unexpected`/,
+    );
+
+    // Escaped quotes can fit in <=64 KiB manifest_json yet exceed 128 KiB when wrapped in a formatted package.
+    const denseQuotes = {
+      ...baseManifest,
+      actions: Array.from({ length: 5 }, (_, index) => ({
+        id: `a${index}`,
+        name: `A${index}`,
+        prompt: '"'.repeat(6520),
+      })),
+    };
+    const denseJson = JSON.stringify(denseQuotes);
+    assert.ok(Buffer.byteLength(denseJson, "utf8") <= MAX_MANIFEST_BYTES);
+    assert.throws(
+      () =>
+        signModulePackage({
+          manifestJson: denseJson,
+          privateKeyPem,
+          publisherId: "acme",
+          keyId: "main-1",
+        }),
+      /exceeds 131072 bytes/,
+    );
+
+    const oversizedPkgPath = join(dir, "oversized.consilium-module.json");
+    writeFileSync(
+      oversizedPkgPath,
+      JSON.stringify({ ...signed, signature: "A".repeat(MAX_PACKAGE_BYTES) }),
+      "utf8",
+    );
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          ["scripts/module-package.mjs", "verify", "--package", oversizedPkgPath, "--public-key", pubJson.public_key],
+          { encoding: "utf8", stdio: "pipe" },
+        ),
+      /exceeds 131072 bytes/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
