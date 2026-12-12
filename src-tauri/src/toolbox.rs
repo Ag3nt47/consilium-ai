@@ -251,7 +251,11 @@ pub(crate) fn audit_tools() -> Vec<(&'static str, bool)> {
 }
 
 fn inventory_in(dirs_: &[PathBuf]) -> Vec<(String, PathBuf)> {
-    known_tools(std::env::consts::OS)
+    inventory_for(std::env::consts::OS, dirs_)
+}
+
+fn inventory_for(os: &str, dirs_: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    known_tools(os)
         .iter()
         .chain(&["ollama", "llama-cli", "llama-server", "ggml-rpc-server", "rpc-server"])
         .filter_map(|name| present(name, dirs_).map(|path| (name.to_string(), path)))
@@ -266,7 +270,7 @@ pub fn capability(os: &str) -> String {
 }
 
 fn capability_in(os: &str, dirs_: &[PathBuf]) -> String {
-    let installed = inventory_in(dirs_);
+    let installed = inventory_for(os, dirs_);
     let have = if installed.is_empty() {
         "none of the usual ones were found".to_string()
     } else {
