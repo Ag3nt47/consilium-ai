@@ -144,11 +144,25 @@ impl Wake {
 /// Selects candidates with actionable work, unassigned work, or an outstanding local approval.
 /// An approval can wake an agent after a conversational waiting line. A durable wait takes
 /// precedence because the council would skip that agent and leave its approval undelivered.
+#[cfg(test)]
 pub fn wake(
     events: &[Event],
     local: &Board,
     candidates: &[String],
     auto_run: bool,
+    is_waiting: impl Fn(&str) -> bool,
+) -> Wake {
+    wake_with_unowned_lead(events, local, candidates, auto_run, None, is_waiting)
+}
+
+/// Usage-aware wake selection. Explicit owners and approval requesters are unchanged; only truly
+/// unowned work is focused on one lead so every cloud AI does not spend a turn racing to claim it.
+pub fn wake_with_unowned_lead(
+    events: &[Event],
+    local: &Board,
+    candidates: &[String],
+    auto_run: bool,
+    unowned_lead: Option<&str>,
     is_waiting: impl Fn(&str) -> bool,
 ) -> Wake {
     let open: Vec<_> = local.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
@@ -164,7 +178,10 @@ pub fn wake(
     let mut wake = Wake::default();
     for id in candidates {
         let asks = asking.iter().any(|(asker, _)| asker == id);
-        if !asks && !open.iter().any(|t| t.owner.as_ref().is_none_or(|owner| owner == id)) {
+        let owns = open.iter().any(|task| task.owner.as_deref() == Some(id));
+        let may_claim = open.iter().any(|task| task.owner.is_none())
+            && unowned_lead.is_none_or(|lead| lead == id);
+        if !asks && !owns && !may_claim {
             wake.skipped_no_task += 1;
         } else if is_waiting(id) || (!asks && asleep(since, id)) {
             wake.skipped_waiting += 1;
@@ -477,6 +494,37 @@ mod tests {
             assert_eq!(targets(&[], &local, &members, false), members);
             assert!(matches!(decide(&[], &local, false), Decision::Continue(_)));
         }
+    }
+
+    #[test]
+    fn usage_lead_claims_unowned_work_without_silencing_owners_or_requesters() {
+        let members = ids(&["gpt", "claude"]);
+        let mut unowned = board(Status::Todo, 1);
+        unowned.tasks[0].owner = None;
+        let lead_only = wake_with_unowned_lead(&[], &unowned, &members, false, Some("gpt"), |_| false);
+        assert_eq!(lead_only.woken, ids(&["gpt"]));
+        assert_eq!(lead_only.skipped_no_task, 1);
+
+        let mut mixed = unowned.clone();
+        let mut owned = mixed.tasks[0].clone();
+        owned.id = 2;
+        owned.owner = Some("claude".into());
+        mixed.tasks.push(owned);
+        assert_eq!(
+            wake_with_unowned_lead(&[], &mixed, &members, false, Some("gpt"), |_| false).woken,
+            members,
+            "the lead claims unowned work while an explicit owner keeps its turn",
+        );
+
+        let events = vec![
+            ev(1, 10, "human", "message", "go", vec![]),
+            ev(2, 20, "claude", "message", "REQUEST: review the result?", vec!["review the result?".into()]),
+        ];
+        assert_eq!(
+            wake_with_unowned_lead(&events, &unowned, &members, true, Some("gpt"), |_| false).woken,
+            members,
+            "an outstanding approval still wakes its support AI",
+        );
     }
 
     #[test]

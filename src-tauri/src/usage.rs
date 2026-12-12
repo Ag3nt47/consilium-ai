@@ -272,6 +272,78 @@ fn describe(m: &agents::UsageMeter, now: u64) -> String {
     format!("{}% left ({})", m.remaining_percent, resets.join("; "))
 }
 
+/// Effective provider capacity for a cloud AI: the lowest currently binding model or whole-plan
+/// window. A missing meter stays unknown; guessing would make an unreported quota look free.
+pub fn capacity_percent(snapshot: &Snapshot, agent: &str) -> Option<u8> {
+    agents::by_id(agent)
+        .filter(|candidate| !agents::is_local(candidate))
+        .and_then(|_| snapshot.agents.get(agent))
+        .map(|usage| usage.remaining_percent)
+}
+
+/// Highest-capacity ready cloud AI, with council order breaking exact ties. Zero-percent and
+/// unknown meters never displace a provider that has reported positive capacity.
+pub fn allocation_lead(snapshot: &Snapshot, members: &[String]) -> Option<String> {
+    members.iter().enumerate().filter_map(|(index, id)| {
+        capacity_percent(snapshot, id).filter(|percent| *percent > 0).map(|percent| (index, id, percent))
+    }).max_by(|left, right| left.2.cmp(&right.2).then_with(|| right.0.cmp(&left.0)))
+        .map(|(_, id, _)| id.clone())
+}
+
+/// Weighted-fair shares for already authenticated, ready task owners. Known percentages supply
+/// the relative support weights. The lead is raised just enough to own a majority of newly
+/// transferred work; a later refresh can naturally elect a different lead as capacity evens out.
+/// Unknown and remote-owner quotas receive a conservative support weight rather than being
+/// mistaken for unlimited capacity. If nobody reports usage, every owner keeps the old equal
+/// distribution.
+pub fn allocation_weights(snapshot: &Snapshot, owners: &[String]) -> Vec<u32> {
+    let capacities: Vec<Option<u8>> = owners.iter().map(|owner| capacity_percent(snapshot, owner)).collect();
+    let lead = capacities.iter().enumerate().filter_map(|(index, percent)| {
+        percent.filter(|percent| *percent > 0).map(|percent| (index, percent))
+    }).max_by(|left, right| left.1.cmp(&right.1).then_with(|| right.0.cmp(&left.0)))
+        .map(|(index, _)| index);
+    let Some(lead) = lead else { return vec![1; owners.len()] };
+    let mut weights: Vec<u32> = capacities.iter()
+        .map(|percent| u32::from(percent.unwrap_or(1).max(1))).collect();
+    let support: u32 = weights.iter().enumerate()
+        .filter(|(index, _)| *index != lead).map(|(_, weight)| *weight).sum();
+    weights[lead] = weights[lead].max(support.saturating_add(1));
+    weights
+}
+
+fn allocation_for_prompt(snapshot: &Snapshot, members: &[String], me: &str) -> Option<String> {
+    let cloud: Vec<&String> = members.iter()
+        .filter(|id| agents::by_id(id).is_some_and(|agent| !agents::is_local(agent))).collect();
+    if cloud.len() < 2 { return None }
+    let lead = allocation_lead(snapshot, members);
+    let mut lines = Vec::with_capacity(cloud.len());
+    for id in cloud {
+        let name = agents::by_id(id).map_or(id.as_str(), |agent| agent.name);
+        let who = if id == me { format!("{name} (you)") } else { name.to_string() };
+        let line = match capacity_percent(snapshot, id) {
+            Some(0) => format!("- {who}: paused at 0%; don't assign work until its reported reset."),
+            Some(percent) if lead.as_deref() == Some(id.as_str()) => format!(
+                "- {who}: lead at {percent}% effective capacity; take the majority of high-cost implementation, integration, and verification work."
+            ),
+            Some(percent) => format!(
+                "- {who}: support at {percent}% effective capacity; take bounded independent work, reviews, and lighter verification, then help the lead."
+            ),
+            None => format!(
+                "- {who}: support (the CLI reports no comparable plan meter); take bounded work and don't treat unknown quota as unlimited."
+            ),
+        };
+        lines.push(line);
+    }
+    let mut note = format!(
+        "\n\nUsage-aware task allocation (effective capacity is the lowest provider-reported model or plan window):\n{}",
+        lines.join("\n")
+    );
+    note.push_str(
+        "\nFor unowned ready work, the lead claims first and keeps most usage-intensive tasks. Preserve explicit human and AI ownership; don't move in-progress work merely because a meter changes. Split large work into independently verifiable tasks before sharing the remainder."
+    );
+    Some(note)
+}
+
 /// The usage section of an AI's instructions: every council member's model and overall usage with
 /// reset times, `me` marked as "you", and the forecast if there is one.
 pub fn for_prompt(s: &Snapshot, members: &[String], me: &str, now: u64) -> Option<String> {
@@ -334,6 +406,9 @@ splitting work, and tell the human when someone will be back if it matters.",
     }
     if let Some(r) = &s.claude_resets {
         out.push_str(&crate::claude_resets::prompt_line(r, now));
+    }
+    if let Some(allocation) = allocation_for_prompt(s, members, me) {
+        out.push_str(&allocation);
     }
     Some(out)
 }
@@ -448,8 +523,55 @@ mod tests {
         assert!(text.contains("- ChatGPT: current model GPT-6.1-Sol has no separate limit"), "{text}");
         assert!(text.contains("- Claude (you): current model Fable: 0% left (weekly limit 0% left, resets Tue 2026-11-17 19:00 UTC (in 1 h 0 min))"), "{text}");
         assert!(text.contains("overall: 41% left"), "{text}");
+        assert!(text.contains("Usage-aware task allocation"), "{text}");
+        assert!(text.contains("ChatGPT: lead at 14%"), "{text}");
+        assert!(text.contains("Claude (you): paused at 0%"), "{text}");
         assert!(!text.contains("codex-reset"), "no forecast unless it's on");
         assert_eq!(for_prompt(&Snapshot::default(), &members, "gpt", now), None);
+    }
+
+    #[test]
+    fn task_allocation_uses_effective_capacity_and_keeps_unknown_quota_conservative() {
+        let mut snapshot = Snapshot::default();
+        snapshot.agents.insert("gpt".into(), UsageStatus {
+            remaining_percent: 100, windows: vec![],
+            model: Some(meter("GPT", 100, None, true)), overall: Some(meter("ChatGPT", 100, None, false)),
+        });
+        snapshot.agents.insert("claude".into(), UsageStatus {
+            remaining_percent: 98, windows: vec![],
+            model: Some(meter("Opus", 98, None, true)), overall: Some(meter("Claude", 98, None, false)),
+        });
+        snapshot.agents.insert("gemini".into(), UsageStatus {
+            remaining_percent: 0, windows: vec![],
+            model: Some(meter("Gemini", 0, None, true)), overall: Some(meter("Gemini", 0, None, false)),
+        });
+        let members = vec!["gpt".into(), "claude".into(), "gemini".into(), "grok".into(), "qwen".into()];
+        assert_eq!(allocation_lead(&snapshot, &members).as_deref(), Some("gpt"));
+        assert_eq!(capacity_percent(&snapshot, "qwen"), None, "local AIs don't have cloud-plan capacity");
+        let owners = vec!["gpt".into(), "claude".into(), "grok".into(), "gpt-other-computer".into()];
+        let weights = allocation_weights(&snapshot, &owners);
+        assert!(weights[0] > weights[1..].iter().sum(), "the lead owns a majority: {weights:?}");
+        assert_eq!(&weights[1..], &[98, 1, 1], "unknown and remote quotas are support-only");
+        let text = allocation_for_prompt(&snapshot, &members, "gpt").unwrap();
+        assert!(text.contains("ChatGPT (you): lead at 100%"), "{text}");
+        assert!(text.contains("Claude: support at 98%"), "{text}");
+        assert!(text.contains("Gemini: paused at 0%"), "{text}");
+        assert!(text.contains("Grok: support (the CLI reports no comparable plan meter)"), "{text}");
+        assert!(!text.contains("Qwen"), "local models are outside cloud-plan allocation");
+    }
+
+    #[test]
+    fn allocation_ties_follow_council_order_and_missing_readings_keep_equal_distribution() {
+        let mut snapshot = Snapshot::default();
+        for id in ["gpt", "claude"] {
+            snapshot.agents.insert(id.into(), UsageStatus {
+                remaining_percent: 50, windows: vec![], model: None,
+                overall: Some(meter(id, 50, None, false)),
+            });
+        }
+        let members = vec!["claude".into(), "gpt".into()];
+        assert_eq!(allocation_lead(&snapshot, &members).as_deref(), Some("claude"));
+        assert_eq!(allocation_weights(&Snapshot::default(), &members), vec![1, 1]);
     }
 
     #[test]

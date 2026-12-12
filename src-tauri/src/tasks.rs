@@ -350,22 +350,38 @@ pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Resu
 /// board-owner ids (plain local ids or `<agent>-<computer>` handles) and only ids it has already
 /// authenticated as ready. Work is spread over the least-loaded ready owners, with council order
 /// breaking ties, so repeated calls are deterministic and idempotent.
+#[cfg(test)]
 pub fn reassign_unavailable(
     conversations: &Path,
     conversation: &str,
     unavailable: &[String],
     ready: &[String],
 ) -> Result<Option<String>, String> {
+    reassign_unavailable_weighted(conversations, conversation, unavailable, ready, &[])
+}
+
+/// Usage-aware form of [`reassign_unavailable`]. `weights` is parallel to `ready`; absent or zero
+/// weights fall back to one. Existing load is divided by capacity, so transfers converge on the
+/// requested share without moving any task whose owner is still available.
+pub fn reassign_unavailable_weighted(
+    conversations: &Path,
+    conversation: &str,
+    unavailable: &[String],
+    ready: &[String],
+    weights: &[u32],
+) -> Result<Option<String>, String> {
     let unavailable: std::collections::HashSet<&str> = unavailable.iter().map(String::as_str).collect();
     let mut seen = std::collections::HashSet::new();
-    let ready: Vec<&str> = ready
+    let ready: Vec<(&str, u32)> = ready
         .iter()
-        .map(String::as_str)
-        .filter(|id| {
-            !id.is_empty()
+        .enumerate()
+        .filter_map(|(index, id)| {
+            let id = id.as_str();
+            (!id.is_empty()
                 && !unavailable.contains(id)
                 && owner_agent(id).is_some()
-                && seen.insert(*id)
+                && seen.insert(id))
+                .then_some((id, weights.get(index).copied().unwrap_or(1).max(1)))
         })
         .collect();
     let _g = lock_board(conversations)?;
@@ -413,7 +429,7 @@ pub fn reassign_unavailable(
     let board = &mut stored.board;
     let mut loads: Vec<usize> = ready
         .iter()
-        .map(|owner| {
+        .map(|(owner, _)| {
             board
                 .tasks
                 .iter()
@@ -448,10 +464,13 @@ pub fn reassign_unavailable(
         let target_index = loads
             .iter()
             .enumerate()
-            .min_by_key(|(index, load)| (**load, *index))
+            .min_by_key(|(index, load)| {
+                let weight = ready[*index].1 as usize;
+                (load.saturating_mul(1_000_000) / weight, std::cmp::Reverse(weight), *index)
+            })
             .map(|(index, _)| index)
             .expect("ready owners are nonempty");
-        let target = ready[target_index];
+        let target = ready[target_index].0;
         loads[target_index] += 1;
         let task = &mut board.tasks[task_index];
         let previous = task.owner.replace(target.to_string()).unwrap_or_default();
@@ -2058,6 +2077,41 @@ mod tests {
         )
         .unwrap()
         .is_none(), "a repeated failover is idempotent");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn exhausted_work_follows_usage_weights_without_moving_available_owners() {
+        let d = dir();
+        let mut tasks = Vec::new();
+        for id in 1..=8 {
+            tasks.push(Task {
+                id, title: format!("Transferred task {id}"), owner: Some("gemini".into()),
+                status: Status::Doing, priority: Priority::Normal, note: None,
+                by: "gemini".into(), updated: id as u64,
+            });
+        }
+        tasks.push(Task {
+            id: 9, title: "Claude keeps its work".into(), owner: Some("claude".into()),
+            status: Status::Doing, priority: Priority::High, note: None,
+            by: "claude".into(), updated: 9,
+        });
+        replace(&d, "c", &Board { tasks, next: 9 }).unwrap();
+        let note = reassign_unavailable_weighted(
+            &d, "c", &["gemini".into()], &["gpt".into(), "claude".into()], &[3, 1],
+        ).unwrap().expect("exhausted work moves");
+        let board = load(&d, "c");
+        let gpt = board.tasks[..8].iter().filter(|task| task.owner.as_deref() == Some("gpt")).count();
+        let claude = board.tasks[..8].iter().filter(|task| task.owner.as_deref() == Some("claude")).count();
+        assert_eq!((gpt, claude), (7, 1), "existing load counts toward the weighted share");
+        assert_eq!(board.tasks[8].owner.as_deref(), Some("claude"));
+        assert_eq!(
+            board.tasks.iter().filter(|task| task.owner.as_deref() == Some("claude")).count(),
+            2,
+            "Claude's preserved task plus one transfer remains the support load",
+        );
+        assert!(note.contains("previous owner is out of usage"), "{note}");
+        acknowledge_reassignment(&d, "c", &note).unwrap();
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -472,7 +472,9 @@ impl Engine {
                 let candidates = self.automatic_members(id, &members);
                 let board = crate::tasks::load(self.store.dir(), id);
                 let local = crate::autocontinue::local_board(&board, &candidates, &prompt::here_slug());
-                let wake = crate::autocontinue::wake(&[], &local, &candidates, false, |agent| {
+                let usage = crate::usage::load(&self.data);
+                let lead = crate::usage::allocation_lead(&usage, &candidates);
+                let wake = crate::autocontinue::wake_with_unowned_lead(&[], &local, &candidates, false, lead.as_deref(), |agent| {
                     self.store.is_waiting(id, agent)
                 });
                 select_tier_targets(&wake.woken, agents::is_local_id, |_| true)
@@ -577,11 +579,14 @@ impl Engine {
             return Ok(None);
         }
         let ready = self.ready_task_owners(conversation);
-        let Some(note) = crate::tasks::reassign_unavailable(
+        let usage = crate::usage::load(&self.data);
+        let weights = crate::usage::allocation_weights(&usage, &ready);
+        let Some(note) = crate::tasks::reassign_unavailable_weighted(
             self.store.dir(),
             conversation,
             exhausted,
             &ready,
+            &weights,
         )? else {
             return Ok(None);
         };
@@ -757,7 +762,9 @@ impl Engine {
         let members = self.automatic_members(conv, &all_members);
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
-        let wake = crate::autocontinue::wake(&events, &local, &members, auto_run, |agent| {
+        let usage = crate::usage::load(&self.data);
+        let lead = crate::usage::allocation_lead(&usage, &members);
+        let wake = crate::autocontinue::wake_with_unowned_lead(&events, &local, &members, auto_run, lead.as_deref(), |agent| {
             self.store.is_waiting(conv, agent)
         });
         // Apply standby-model tiering after ownership: an unrelated flagship AI must not
