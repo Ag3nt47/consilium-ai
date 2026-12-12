@@ -304,7 +304,10 @@ export interface UsageStatus {
   model?: UsageMeterInfo | null;
   /** The AI's whole plan, across its models. */
   overall?: UsageMeterInfo | null;
+  /** Usage resets granted to the account and not yet used, when its CLI reports them. */
+  resets_available?: number | null;
 }
+
 
 /** codex-reset.com's unofficial forecast of the next global Codex usage reset. */
 export interface ResetForecast {

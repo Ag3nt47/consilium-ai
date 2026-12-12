@@ -117,6 +117,10 @@ pub struct UsageStatus {
     pub model: Option<UsageMeter>,
     /// The AI's whole plan, across its models.
     pub overall: Option<UsageMeter>,
+    /// Usage resets granted to the account and not yet used, when the CLI reports them (Codex's
+    /// `rateLimitResetCredits.availableCount`). `None` means the CLI doesn't say.
+    #[serde(default)]
+    pub resets_available: Option<u32>,
 }
 
 /// One meter: the limits of the model in use, or of the AI's whole plan.
@@ -449,7 +453,7 @@ fn usage_from(model_name: Option<String>, model: Option<UsageMeter>, overall: Op
         windows.extend(m.windows.iter().cloned());
     }
     let remaining_percent = windows.iter().map(|w| w.remaining_percent).min()?;
-    Some(UsageStatus { remaining_percent, windows, model, overall })
+    Some(UsageStatus { remaining_percent, windows, model, overall, resets_available: None })
 }
 
 /// "claude-opus-5-5" or "opus" → "Opus 5.5" / "Opus", for model ids that carry no display name.
@@ -521,7 +525,9 @@ fn codex_usage_from(limits: &serde_json::Value, models: &serde_json::Value, conf
         })
     });
     let model = own.and_then(|(_, b)| meter(name.clone().unwrap_or_default(), codex_windows(b)));
-    usage_from(name, model, overall)
+    let mut usage = usage_from(name, model, overall)?;
+    usage.resets_available = r["rateLimitResetCredits"]["availableCount"].as_u64().map(|n| n.min(u64::from(u32::MAX)) as u32);
+    Some(usage)
 }
 
 /// The model set in Codex's config.toml (`model = "..."`, before any [section]), if any.
@@ -3321,6 +3327,20 @@ mod plan_tests {
     fn pct(m: &Option<UsageMeter>) -> (String, u8, bool) {
         let m = m.as_ref().expect("a meter");
         (m.label.clone(), m.remaining_percent, m.shared)
+    }
+
+    #[test]
+    fn codex_usage_reports_unused_reset_credits() {
+        let models: serde_json::Value = serde_json::from_str(r#"{"id":3,"result":{"data":[]}}"#).unwrap();
+        let with = |credits: &str| -> serde_json::Value {
+            serde_json::from_str(&format!(r#"{{"id":2,"result":{{"rateLimits":{{"limitId":"codex","primary":{{"usedPercent":40,"windowDurationMins":10080}}}}{credits}}}}}"#)).unwrap()
+        };
+        let two = with(r#","rateLimitResetCredits":{"availableCount":2,"credits":[{},{}]}"#);
+        assert_eq!(codex_usage_from(&two, &models, None).unwrap().resets_available, Some(2));
+        let none = with(r#","rateLimitResetCredits":{"availableCount":0,"credits":[]}"#);
+        assert_eq!(codex_usage_from(&none, &models, None).unwrap().resets_available, Some(0));
+        // Older Codex builds don't report reset credits at all.
+        assert_eq!(codex_usage_from(&with(""), &models, None).unwrap().resets_available, None);
     }
 
     #[test]
