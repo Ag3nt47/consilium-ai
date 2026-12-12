@@ -1501,13 +1501,11 @@ fn split_reason(arg: &str) -> (String, Option<String>) {
 /// The board and how to change it, for an AI's instructions.
 pub fn for_prompt(board: &Board, agent: &str, compact: bool) -> String {
     let mut s = String::from(
-        "\n\nTASK BOARD (shared across every conversation and linked computer; editable by the human). \
-Before claiming a large task, divide it into independent tasks with affected files and a verification step. Within ready work, take high priority before normal or low. Only change your own or unassigned tasks. Claim once, coordinate shared edits through a handoff, and mark done after commit and checks. \
-Unfinished tasks stay on this list until completed; only completed tasks can be removed. \
-Put each action on its own line: `TASK: take <title or #n>` (adds a new title), `TASK: done <title or #n>`, \
-`TASK: blocked <#n> - <why>`, `TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: priority <#n> <high|normal|low>`, `TASK: drop <#n>`. \
-Task numbers are shared. An owner shown as \"<AI> (<computer>)\" is remote. \
-Rename the conversation with `TITLE: <short new title>` (max 60 characters).",
+        "\n\nTASK BOARD (shared across chats and linked computers; human-editable). \
+For large work, split independent tasks by files and verification. Take high priority first; change only your or unassigned tasks. Claim once, hand off shared edits, and mark done only after commit and checks. Unfinished tasks remain; only done tasks may be removed. \
+One action per line: `TASK: take <title or #n>`, `TASK: done <title or #n>`, `TASK: blocked <#n> - <why>`, \
+`TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: priority <#n> <high|normal|low>`, `TASK: drop <#n>`. \
+Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>` (max 60 chars).",
     );
     if board.tasks.is_empty() {
         s.push_str("\nThe board is empty.");
@@ -1870,6 +1868,16 @@ mod tests {
         assert_eq!(load(&a, "first").tasks[0].owner.as_deref(), Some("gpt"));
         let _ = std::fs::remove_dir_all(a);
         let _ = std::fs::remove_dir_all(b);
+    }
+
+    #[test]
+    fn empty_task_board_prompt_keeps_the_full_protocol_compact() {
+        let prompt = for_prompt(&Board::default(), "gpt", false);
+        assert!(prompt.contains("TASK: take <title or #n>"));
+        assert!(prompt.contains("TASK: blocked <#n> - <why>"));
+        assert!(prompt.contains("TITLE: <text>"));
+        assert!(prompt.ends_with("The board is empty."));
+        assert!(prompt.chars().count() < 800, "{} prompt characters", prompt.chars().count());
     }
 
     #[test]

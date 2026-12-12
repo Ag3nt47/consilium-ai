@@ -440,6 +440,9 @@ if it matters, say so and let another AI describe it.]",
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Files {
     pub dir: Option<PathBuf>,
+    /// Other read-only folders needed for this turn, such as recoverable long-message text.
+    /// These are never granted at Chat access.
+    pub extra_dirs: Vec<PathBuf>,
     pub images: Vec<PathBuf>,
 }
 
@@ -451,7 +454,7 @@ pub fn files_for(events: &[crate::store::Event], dir: &Path) -> Files {
     let mut images: Vec<PathBuf> =
         all.iter().rev().filter(|a| a.kind == "image").map(|a| PathBuf::from(&a.path)).filter(|p| p.is_file()).take(MAX_IMAGES).collect();
     images.reverse();
-    Files { dir: Some(dir.to_path_buf()).filter(|d| d.is_dir()), images }
+    Files { dir: Some(dir.to_path_buf()).filter(|d| d.is_dir()), extra_dirs: Vec::new(), images }
 }
 
 #[cfg(test)]

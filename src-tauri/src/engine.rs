@@ -21,7 +21,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1325,28 +1325,41 @@ async fn refresh_git_summary(path: PathBuf) {
     }
 }
 
+/// Whether this turn can follow a prompt path to recover a clipped cloud message.
+fn can_recover_cloud_message(local_process: bool, access: Access, workspace: Option<&Path>) -> bool {
+    local_process && access != Access::Chat && workspace.is_some()
+}
+
 impl council::Host for RealHost {
     fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
         let conv = self.conversation.as_str();
-        // Read the folder fresh each time, so a change in the UI applies from the next answer.
-        // A conversation without its own folder uses the council's default one, if set.
-        let workspace = self.workspace();
+        // One settings read per answer keeps UI/terminal changes fresh without reparsing
+        // council.json separately for access, model, members, grants and isolation.
+        let settings = self.config.get();
+        let workspace = self.store
+            .meta(&self.conversation)
+            .ok()
+            .and_then(|m| m.workspace)
+            .or_else(|| settings.default_workspace.clone())
+            .filter(|workspace| std::path::Path::new(workspace).is_dir());
+        let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
         let access = agents::effective_access(
             agent.id,
-            if workspace.is_some() { self.config.access(agent.id) } else { Access::Chat },
+            if workspace.is_some() { configured_access } else { Access::Chat },
             workspace.is_some(),
         );
         // The model chosen in this AI's council box (#29), read fresh like the folder.
-        let chosen_model = self.config.model(agent.id);
+        let chosen_model = settings.models.get(agent.id).cloned();
         // Keep project notes and shared memory compact for local models' smaller context windows.
         let local = agents::is_local(agent);
         let notes = workspace.as_deref().and_then(|w| memory::project_notes(std::path::Path::new(w), local));
         let shared = if local { self.memory.for_prompt_within(LOCAL_MEMORY_CHARS) } else { self.memory.for_prompt() };
-        let members = self.config.get().members;
+        let members = settings.members.clone();
+        let prompt_access = agents::prompt_access(agents::effective_kind(agent), access);
         let ctx = prompt::Context {
             members: &members,
             workspace: workspace.as_deref(),
-            access,
+            access: prompt_access,
             memory: shared.as_deref(),
             project_notes: notes.as_deref(),
         };
@@ -1396,8 +1409,8 @@ impl council::Host for RealHost {
             elevated_commands.push(format!("{}{command}", prompt::INSTALL_GRANT_PREFIX));
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.
-        let saved_grants = self.config.get().saved_grants;
-        if access == Access::Unrestricted && self.config.get().auto_run_commands {
+        let saved_grants = settings.saved_grants.clone();
+        if access == Access::Unrestricted && settings.auto_run_commands {
             system.push_str(
                 "\n\nAlways run is on: command boxes you post run on this computer by themselves and the output comes back to you, \
 so the human isn't asked to click Run. Prefer running commands yourself; admin and install commands still wait for the human. \
@@ -1417,13 +1430,14 @@ checking what it would remove (list the folder first), so everything else still 
                 }
             }
         }
-        let files = crate::attach::files_for(&events, &self.store.files_dir(conv));
+        let conversation_files = self.store.files_dir(conv);
+        let mut files = crate::attach::files_for(&events, &conversation_files);
         let mut ws_path = workspace.map(PathBuf::from);
         // Full capacity with isolated copies on: the AI works in its own worktree of each repo.
         // A copy that can't be prepared fails safe: the AI is held to Edit access in the real
         // folder rather than running unrestricted where isolation was asked for.
         let mut access = access;
-        if access == Access::Unrestricted && self.config.get().isolate_agents {
+        if access == Access::Unrestricted && settings.isolate_agents {
             if let Some(ws) = ws_path.clone() {
                 match crate::worktree::prepare(&self.data, &ws, agent.id) {
                     Ok(Some(iso)) => {
@@ -1516,6 +1530,17 @@ checking what it would remove (list the folder first), so everything else still 
             };
             let transcript = if local {
                 prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &system)
+            } else if can_recover_cloud_message(local_process, access, ws_path.as_deref()) {
+                // Keep recoverable cloud-CLI text scoped to this conversation. Claude and Gemini
+                // need an explicit folder grant outside the project; Codex can already read it.
+                let transcript = prompt::cli_transcript(&events, agent.id, &conversation_files);
+                let offload_dir = crate::offload::dir(&conversation_files);
+                if offload_dir.is_dir()
+                    && files.dir.as_ref().is_none_or(|attachments| !offload_dir.starts_with(attachments))
+                {
+                    files.extra_dirs.push(offload_dir);
+                }
+                transcript
             } else {
                 prompt::transcript(&events, agent.id)
             };
@@ -1746,6 +1771,15 @@ mod tests {
         let t = today();
         assert_eq!(t.len(), 10);
         assert!(t.starts_with("20") && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-');
+    }
+
+    #[test]
+    fn chat_access_never_gets_a_recoverable_file_instruction() {
+        let workspace = Path::new("workspace");
+        assert!(can_recover_cloud_message(true, Access::Read, Some(workspace)));
+        assert!(!can_recover_cloud_message(true, Access::Chat, Some(workspace)));
+        assert!(!can_recover_cloud_message(false, Access::Read, Some(workspace)));
+        assert!(!can_recover_cloud_message(true, Access::Read, None));
     }
 
     struct Quiet;
