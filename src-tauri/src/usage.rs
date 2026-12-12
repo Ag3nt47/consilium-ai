@@ -291,6 +291,11 @@ pub fn for_prompt(s: &Snapshot, members: &[String], me: &str, now: u64) -> Optio
         if let Some(o) = &u.overall {
             parts.push(format!("overall: {}", describe(o, now)));
         }
+        match u.resets_available {
+            Some(1) => parts.push("1 usage reset available to redeem".into()),
+            Some(n) if n > 1 => parts.push(format!("{n} usage resets available to redeem")),
+            _ => {}
+        }
         if !parts.is_empty() {
             lines.push(format!("- {who}: {}", parts.join("; ")));
         }
@@ -422,6 +427,7 @@ mod tests {
                 windows: vec![],
                 model: Some(meter("Fable", 0, Some(1_794_942_000_000), false)),
                 overall: Some(meter("Claude", 41, None, false)),
+                resets_available: None,
             },
         );
         s.agents.insert(
@@ -431,11 +437,14 @@ mod tests {
                 windows: vec![],
                 model: Some(meter("GPT-6.1-Sol", 14, None, true)),
                 overall: Some(meter("ChatGPT", 14, None, false)),
+                resets_available: Some(2),
             },
         );
         let members = vec!["gpt".to_string(), "claude".to_string()];
         let text = for_prompt(&s, &members, "claude", now).unwrap();
         assert!(text.contains("(2 min ago)"), "{text}");
+        assert!(text.contains("2 usage resets available to redeem"), "{text}");
+        assert_eq!(text.matches("available to redeem").count(), 1, "only ChatGPT has resets: {text}");
         assert!(text.contains("- ChatGPT: current model GPT-6.1-Sol has no separate limit"), "{text}");
         assert!(text.contains("- Claude (you): current model Fable: 0% left (weekly limit 0% left, resets Tue 2026-11-17 19:00 UTC (in 1 h 0 min))"), "{text}");
         assert!(text.contains("overall: 41% left"), "{text}");

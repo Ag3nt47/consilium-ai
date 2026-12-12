@@ -731,6 +731,20 @@ code {
   color: #e67e22;
 }
 
+/* A reset the account can redeem now beats any forecast, so it reads as good news. */
+.forecast-pill.resets-available-pill,
+.agent.agent-exhausted .forecast-pill.resets-available-pill {
+  background: color-mix(in srgb, #4cdd8a 20%, transparent);
+  color: #4cdd8a;
+  cursor: default;
+}
+
+.forecast-chance.resets-available,
+.usage-resets-available .usage-forecast-summary {
+  color: #4cdd8a;
+  font-weight: 500;
+}
+
 .forecast-chance {
   color: #e67e22;
   font-weight: 500;

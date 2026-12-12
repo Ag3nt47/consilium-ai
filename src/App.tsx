@@ -6,7 +6,7 @@ import { hiddenFromTray } from "./tray-filter.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
-import { resetAnnouncement } from "./reset-forecast.mjs";
+import { resetAnnouncement, resetsAvailableLabel } from "./reset-forecast.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
@@ -973,7 +973,12 @@ function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forec
           aria={`${model.label} usage remaining`}
         />
       )}
-      {forecast && (
+      {resetsAvailableLabel(usage) && (
+        <div className="usage-forecast usage-resets-available" title="Usage resets granted to this account that haven't been used yet, as reported by its own CLI">
+          <span className="usage-forecast-summary">{resetsAvailableLabel(usage)}</span>
+        </div>
+      )}
+      {forecast && !resetsAvailableLabel(usage) && (
         <div className="usage-forecast" title={`Unofficial estimate${forecast.confidence ? `, ${forecast.confidence} confidence` : ""}. Not affiliated with OpenAI.`}>
           <span className="usage-forecast-summary" title={announcement ?? undefined}>
             {announcement
@@ -1065,7 +1070,11 @@ function AgentDot({
             Exhausted
           </em>
         )}
-        {agent.id === "gpt" && forecast && forecast.chance_24h != null && (
+        {resetsAvailableLabel(agent.usage) ? (
+          <span className="forecast-pill resets-available-pill" title="Usage resets granted to this account that haven't been used yet, as reported by its own CLI">
+            {resetsAvailableLabel(agent.usage)}
+          </span>
+        ) : agent.id === "gpt" && forecast && forecast.chance_24h != null && (
           <span
             className="forecast-pill"
             title={`codex-reset.com forecast: ${forecast.chance_24h}% chance in 24h, ${forecast.chance_48h ?? "?"}% in 48h (${forecast.confidence ?? "low"} confidence)`}
@@ -1100,7 +1109,9 @@ function AgentDot({
             {agent.reset_known && agent.benched_until
               ? <>Out of usage · back {resetTime(agent.benched_until)}</>
               : <>Out of usage</>}
-            {agent.id === "gpt" && forecast && forecast.chance_24h != null && (
+            {resetsAvailableLabel(agent.usage) ? (
+              <span className="forecast-chance resets-available">{" "}· {resetsAvailableLabel(agent.usage)}</span>
+            ) : agent.id === "gpt" && forecast && forecast.chance_24h != null && (
               <span className="forecast-chance" title={`codex-reset.com forecast: ${forecast.chance_24h}% chance in 24h, ${forecast.chance_48h ?? "?"}% in 48h`}>
                 {" "}· {forecast.chance_24h}% reset chance
               </span>

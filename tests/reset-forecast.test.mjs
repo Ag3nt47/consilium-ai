@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resetAnnouncement } from "../src/reset-forecast.mjs";
+import { resetAnnouncement, resetsAvailableLabel } from "../src/reset-forecast.mjs";
 
 const signal = {
   alert_event_id: "signal:2127647342405054646:likely",
@@ -31,4 +31,12 @@ test("legacy text is normalized and long Unicode announcements are bounded", () 
 
 test("deeply encoded data cannot bypass the decode bound", () => {
   assert.equal(resetAnnouncement(JSON.stringify(JSON.stringify(JSON.stringify(signal)))), null);
+});
+
+test("unused resets replace the reset chance, and none brings the chance back", () => {
+  assert.equal(resetsAvailableLabel({ resets_available: 1 }), "1 Reset Available");
+  assert.equal(resetsAvailableLabel({ resets_available: 3 }), "3 Resets Available");
+  for (const usage of [null, undefined, {}, { resets_available: 0 }, { resets_available: null }, { resets_available: -1 }, { resets_available: 1.5 }]) {
+    assert.equal(resetsAvailableLabel(usage), null, JSON.stringify(usage));
+  }
 });
