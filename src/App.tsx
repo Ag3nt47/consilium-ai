@@ -56,7 +56,8 @@ import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemble
 import { updateControl } from "./update-control.mjs";
 import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
 import { installHoverTips } from "./tooltip";
-import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX } from "./feature-request.mjs";
+import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX, wrappedFocusIndex } from "./feature-request.mjs";
+import { composerRoundCount, composerTargetIds } from "./composer-routing.mjs";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
 import { LinkIndicator, LinkSettings } from "./link";
@@ -1534,13 +1535,6 @@ export default function App() {
     setPersonaState(id);
     savePersona(id);
   };
-  // A previously selected persona must not keep changing messages after its controls are hidden.
-  useEffect(() => {
-    if (!prefs.showComposerTools && persona) {
-      setPersonaState("");
-      savePersona("");
-    }
-  }, [prefs.showComposerTools, persona]);
   const agentNames = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, a.name])), [agents]);
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
@@ -1639,16 +1633,28 @@ export default function App() {
       setFeatureRequestError(String(error instanceof Error ? error.message : error));
       return;
     }
+    const recipients = composerTargetIds(
+      members.map((member) => member.id),
+      [],
+      false,
+      members.filter(isExhausted).map((member) => member.id),
+    );
+    if (!recipients.length) {
+      setFeatureRequestError("Every council member is out of usage. Try again after one becomes available.");
+      return;
+    }
     setFeatureRequestBusy(true);
     setFeatureRequestError("");
+    ownSendRef.current = true;
     try {
-      await api.send(current, prompt, members.map((member) => member.id), 1);
+      await api.send(current, prompt, recipients, 1);
       setShowFeatureRequest(false);
       setFeatureName("");
       setFeatureDescription("");
       setToast("Feature request sent to the council");
       setTimeout(() => setToast(null), 3500);
     } catch (error) {
+      ownSendRef.current = false;
       setFeatureRequestError(`Couldn't send the feature request: ${error}`);
     } finally {
       setFeatureRequestBusy(false);
@@ -2513,6 +2519,15 @@ export default function App() {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exhaustedKey]);
+  // Compact mode has no visible targeting or Discuss state. In that mode every available member
+  // gets one answer, regardless of choices left over from an older session or command-palette use.
+  const composerTargets = () => composerTargetIds(
+    members.map((member) => member.id),
+    targets,
+    prefs.showComposerTools,
+    members.filter(isExhausted).map((member) => member.id),
+  );
+  const composerRounds = () => composerRoundCount(prefs.showComposerTools, discuss, rounds);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
 
   // Sending while the AIs are answering doesn't interrupt them: they read it and carry on. Stop interrupts.
@@ -2520,7 +2535,7 @@ export default function App() {
     const text = draftBox.current?.get() ?? "";
     if (budgetCheck.current || (!budgetChecked && budgetWarning) || (!text.trim() && !pending.length)) return;
     const limit = prefs.dailyTokenWarning;
-    if (!budgetChecked && current && discuss && !busy && Number.isSafeInteger(limit) && limit > 0) {
+    if (!budgetChecked && current && prefs.showComposerTools && discuss && !busy && Number.isSafeInteger(limit) && limit > 0) {
       budgetCheck.current = true;
       let message = "";
       try {
@@ -2563,9 +2578,9 @@ export default function App() {
     // If the app's engine doesn't answer, say so instead of leaving the box empty and silent.
     const slow = window.setTimeout(() => setError("Your message is taking unusually long to send. It will appear here once Consilium accepts it."), 15000);
     try {
-      const to = targets.filter((t) => members.some((m) => m.id === t));
+      const to = composerTargets();
       ownSendRef.current = true;
-      await api.send(id, withPersona(text, persona), to, discuss ? rounds : 1, false, files);
+      await api.send(id, withPersona(text, prefs.showComposerTools ? persona : ""), to, composerRounds(), false, files);
       setError((e) => (e?.startsWith("Your message is taking") ? null : e));
     } catch (e) {
       ownSendRef.current = false;
@@ -2579,10 +2594,10 @@ export default function App() {
 
   async function launchModule(prompt: string, attachments: Attachment[]) {
     if (!current) throw new Error("open a conversation first");
-    const to = targets.filter((target) => members.some((member) => member.id === target));
+    const to = composerTargets();
     ownSendRef.current = true;
     try {
-      await api.send(current, prompt, to, discuss ? rounds : 1, false, attachments);
+      await api.send(current, prompt, to, composerRounds(), false, attachments);
     } catch (error) {
       ownSendRef.current = false;
       throw error;
@@ -2761,9 +2776,9 @@ export default function App() {
   sendTextRef.current = (text: string) => {
     if (!current) return;
     setHeard("");
-    const to = targets.filter((t) => members.some((m) => m.id === t));
+    const to = composerTargets();
     ownSendRef.current = true;
-    api.send(current, text, to, discuss ? rounds : 1).catch((e) => setError(String(e)));
+    api.send(current, text, to, composerRounds()).catch((e) => setError(String(e)));
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
@@ -2860,9 +2875,9 @@ export default function App() {
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
       if (always) setCouncil(await api.saveApproval(request));
-      const selected = targets.filter((t) => members.some((m) => m.id === t));
+      const selected = composerTargets();
       const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, decisionText(request, approved), to, discuss ? rounds : 1);
+      await api.send(current, decisionText(request, approved), to, composerRounds());
     } catch (e) {
       setError(String(e));
     } finally {
@@ -2881,9 +2896,9 @@ export default function App() {
     setError(null);
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
-      const selected = targets.filter((t) => members.some((m) => m.id === t));
+      const selected = composerTargets();
       const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, responseText(request, response), to, discuss ? rounds : 1);
+      await api.send(current, responseText(request, response), to, composerRounds());
     } catch (e) {
       setError(String(e));
       throw e;
@@ -4244,7 +4259,7 @@ export default function App() {
               </>
             )}
             <span className="spacer" />
-            {prefs.showComposerTools && (
+            {(prefs.showComposerTools || totalUnanswered > 0) && (
               <button
                 type="button"
                 className="btn small respond-request"
@@ -4342,16 +4357,18 @@ export default function App() {
                 Auto-run / auto-approve off · turn on
               </button>
             )}
+            {(prefs.showComposerTools || voice) && (
+              <button
+                className={`btn small voice-toggle ${voice ? "on" : ""}`}
+                onClick={() => switchVoice(!voice)}
+                disabled={!current}
+                title={voice ? "Back to reading and typing; the AIs write normally again" : "Speak to the council and hear the AIs' replies read aloud; the AIs switch to short spoken answers"}
+              >
+                {voice ? "Switch to Text Chat" : "Switch to Voice Chat"}
+              </button>
+            )}
             {prefs.showComposerTools && (
               <>
-                <button
-                  className={`btn small voice-toggle ${voice ? "on" : ""}`}
-                  onClick={() => switchVoice(!voice)}
-                  disabled={!current}
-                  title={voice ? "Back to reading and typing; the AIs write normally again" : "Speak to the council and hear the AIs' replies read aloud; the AIs switch to short spoken answers"}
-                >
-                  {voice ? "Switch to Text Chat" : "Switch to Voice Chat"}
-                </button>
                 <label className={`chip ${discuss ? "on" : ""}`} title="Let the AIs respond to each other for several rounds">
                   <input type="checkbox" checked={discuss} onChange={(e) => toggleDiscuss(e.target.checked)} />
                   Discuss
@@ -4537,7 +4554,25 @@ export default function App() {
             aria-labelledby="feature-request-title"
             onClick={(event) => event.stopPropagation()}
             onKeyDown={(event) => {
-              if (event.key === "Escape") closeFeatureRequest();
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                closeFeatureRequest();
+                return;
+              }
+              if (event.key !== "Tab") return;
+              const focusable = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+                'input:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
+              )).filter((element) => !element.hasAttribute("hidden"));
+              const next = wrappedFocusIndex(
+                focusable.indexOf(document.activeElement as HTMLElement),
+                focusable.length,
+                event.shiftKey,
+              );
+              if (next >= 0) {
+                event.preventDefault();
+                focusable[next].focus();
+              }
             }}
             onSubmit={(event) => {
               event.preventDefault();
@@ -4546,7 +4581,7 @@ export default function App() {
           >
             <h2 id="feature-request-title">Add Button/Feature</h2>
             <p className="muted small">
-              Describe what should appear and how it should behave. Add sends the request to every AI currently in the council.
+              Describe what should appear and how it should behave. Add sends the request to every council member with usage available.
             </p>
             <label className="feature-request-field">
               <span>Name</span>
