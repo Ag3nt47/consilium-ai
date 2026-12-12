@@ -12,9 +12,13 @@ use std::time::{Duration, Instant};
 /// Once a transcript passes this budget, older turns become a compact digest and the newest
 /// portion remains verbatim. Keeping both inside one budget prevents long sessions from crowding
 /// out the current task while preserving decisions and requests from earlier turns.
-pub const MAX_TRANSCRIPT_CHARS: usize = 120_000;
-const MAX_TRANSCRIPT_SUMMARY_CHARS: usize = 16_000;
+pub const MAX_TRANSCRIPT_CHARS: usize = 80_000;
+const MAX_TRANSCRIPT_SUMMARY_CHARS: usize = 12_000;
 const MAX_SUMMARY_ENTRY_CHARS: usize = 420;
+/// A single pasted log or verbose council answer should not consume the entire cloud context.
+/// The latest human request gets twice the ordinary allowance so specifications remain intact.
+const MAX_CLOUD_MESSAGE_CHARS: usize = 24_000;
+const MAX_CLOUD_LATEST_HUMAN_CHARS: usize = 48_000;
 /// Local models (Ollama, llama.cpp) run with 4k–32k-token windows, so they get a far smaller
 /// transcript, and any one long message (a command's output, a log, an attached file) is offloaded
 /// to a file with only its start, end and error lines kept (see `offload`). The newest message
@@ -40,18 +44,30 @@ type TranscriptPart<'a> = (&'a Event, String);
 struct Limits<'a> {
     total: usize,
     summary: usize,
-    /// Per-message cap and where offloaded text goes; None leaves messages whole.
-    per_message: Option<(usize, Option<&'a Path>)>,
+    /// Ordinary and latest-human per-message caps, plus where local-model text is offloaded.
+    /// With no path, the complete event remains in chat and only its prompt copy is compacted.
+    per_message: Option<(usize, usize, Option<&'a Path>, bool)>,
+    preview_old_commands: bool,
 }
 
-const CLOUD_LIMITS: Limits<'static> = Limits { total: MAX_TRANSCRIPT_CHARS, summary: MAX_TRANSCRIPT_SUMMARY_CHARS, per_message: None };
+const CLOUD_LIMITS: Limits<'static> = Limits {
+    total: MAX_TRANSCRIPT_CHARS,
+    summary: MAX_TRANSCRIPT_SUMMARY_CHARS,
+    per_message: Some((MAX_CLOUD_MESSAGE_CHARS, MAX_CLOUD_LATEST_HUMAN_CHARS, None, true)),
+    preview_old_commands: true,
+};
 
 fn local_limits(data: Option<&Path>, window: Option<usize>, system_chars: usize) -> Limits<'_> {
     let total = window.map_or(LOCAL_TRANSCRIPT_CHARS, |tokens| {
         let input = (tokens - tokens / 4).saturating_mul(crate::apiagent::CHARS_PER_TOKEN);
         input.saturating_sub(system_chars).clamp(512, LOCAL_TRANSCRIPT_CHARS)
     });
-    Limits { total, summary: LOCAL_SUMMARY_CHARS.min(total / 3), per_message: Some((LOCAL_MESSAGE_CHARS, data)) }
+    Limits {
+        total,
+        summary: LOCAL_SUMMARY_CHARS.min(total / 3),
+        per_message: Some((LOCAL_MESSAGE_CHARS, LOCAL_LATEST_HUMAN_CHARS, data, false)),
+        preview_old_commands: false,
+    }
 }
 
 struct GitOutput {
@@ -732,10 +748,21 @@ its output comes back to you. Otherwise answer in text, and say what you would c
         s.push_str("\n\n");
         s.push_str(&capability);
         s.push_str("\n\n");
-        s.push_str(&crate::toolbox::capability(std::env::consts::OS, &crate::toolbox::inventory()));
+        s.push_str(&crate::toolbox::capability(std::env::consts::OS));
     }
-    s.push_str(
-        "\n\nCommand boxes: when you want the human to run a command, put it alone in a fenced block tagged with its \
+    // API agents are normalized to Chat access before this function; any workspace-bearing
+    // non-Chat profile is therefore a CLI with native file/shell tools.
+    let has_native_tools = ctx.workspace.is_some() && ctx.access != Access::Chat;
+    if has_native_tools {
+        s.push_str(
+            "\n\nCommand boxes are only for an administrator command or when your own tools failed. Put one exact \
+command alone in a fenced native-shell block; it runs once and returns output as a human message. A box for another \
+OS has no Run button. Sketches, script templates with unfilled parameters, and notes belong in ```text blocks. \
+Put slow commands (compiles, downloads) in their own separate blocks so one timeout cannot hide earlier output.",
+        );
+    } else {
+        s.push_str(
+            "\n\nCommand boxes: when you want the human to run a command, put it alone in a fenced block tagged with its \
 shell (```bash or ```zsh on macOS and Linux, ```powershell or ```cmd on Windows). Write it for the computer you are \
 running on (see above): a box for another system shows no Run button, and the human never sees a PowerShell box \
 on a Mac. On a linked computer's conversation, a command for that computer goes to an AI there (by handle), not into a \
@@ -746,7 +773,8 @@ shows its own password prompt. Use other tags (```text, ```rust …) for anythin
 Sketches, script templates with unfilled parameters, and notes belong in ```text blocks so auto-run doesn't \
 execute broken commands. Put slow commands (compiles, downloads) in their own separate blocks so a timeout never \
 masks the output of a preceding step (such as a delete).",
-    );
+        );
+    }
     s.push_str(
         "\n\nGenerative materials: when the human asks for an infographic, diagram, dashboard, card, report, or custom \
 UI in chat, you may emit one closed `material` fence containing exactly one JSON object: \
@@ -901,7 +929,7 @@ fn command_prompt_preview(event: &Event) -> Option<String> {
 /// entries separately for condensation and keeps a generous recent window in full where possible.
 fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<TranscriptPart<'a>>, Vec<TranscriptPart<'a>>) {
     let latest_human = events.iter().rposition(|e| e.kind == "message" && e.sender == "human");
-    let recent_command_boundary = if limits.per_message.is_none() {
+    let recent_command_boundary = if limits.preview_old_commands {
         events.iter().enumerate().rev()
             .filter(|(_, event)| successful_command_output(event).is_some())
             .nth(KEEP_FULL_COMMAND_RESULTS - 1)
@@ -909,37 +937,80 @@ fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<
     } else {
         None
     };
-    let mut parts: Vec<TranscriptPart<'a>> = events
+    // Status notes can be produced again after reconnects and restarts. Their newest copy is the
+    // useful one; replaying exact older copies spends tokens without adding state.
+    let mut duplicate_system = vec![false; events.len()];
+    let mut seen_system = std::collections::HashSet::new();
+    for (index, event) in events.iter().enumerate().rev() {
+        if event.kind == "system"
+            && event.sender == crate::council::CONSILIUM
+            && !seen_system.insert(event.text.as_str())
+        {
+            duplicate_system[index] = true;
+        }
+    }
+    let relevant: Vec<(usize, &'a Event)> = events
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.kind == "message" || (e.kind == "system" && e.sender == crate::council::CONSILIUM))
-        .map(|(i, e)| {
-            let who = if e.sender == me && e.via.is_none() { format!("{} (you)", label(me)) } else { named(e) };
-            let preview = recent_command_boundary.filter(|&boundary| i < boundary)
-                .filter(|_| Some(i) != latest_human)
-                .and_then(|_| command_prompt_preview(e));
-            let body = preview.unwrap_or_else(|| format!("{}{}", e.text, crate::attach::for_transcript(&e.attachments, me)));
-            let body = match limits.per_message {
-                Some((max, data)) => {
-                    let max = if Some(i) == latest_human { max.max(LOCAL_LATEST_HUMAN_CHARS) } else { max };
-                    crate::offload::offload(data, &body, max)
-                }
-                None => body,
-            };
-            (e, format!("[{who}] {body}"))
+        .filter(|(index, e)| {
+            !duplicate_system[*index]
+                && (e.kind == "message" || (e.kind == "system" && e.sender == crate::council::CONSILIUM))
         })
         .collect();
-    let mut total: usize = parts.iter().map(|(_, p)| p.len() + 2).sum();
-    if total <= limits.total {
-        return (Vec::new(), parts);
+    let render = |i: usize, e: &'a Event| -> TranscriptPart<'a> {
+        let who = if e.sender == me && e.via.is_none() { format!("{} (you)", label(me)) } else { named(e) };
+        let preview = recent_command_boundary.filter(|&boundary| i < boundary)
+            .filter(|_| Some(i) != latest_human)
+            .and_then(|_| command_prompt_preview(e));
+        let body = preview.unwrap_or_else(|| format!("{}{}", e.text, crate::attach::for_transcript(&e.attachments, me)));
+        let body = match limits.per_message {
+            Some((ordinary, latest, data, retained_in_chat)) => {
+                let max = if Some(i) == latest_human { latest } else { ordinary };
+                if retained_in_chat {
+                    crate::offload::compact_in_chat(&body, max)
+                } else {
+                    crate::offload::offload(data, &body, max)
+                }
+            }
+            None => body,
+        };
+        (e, format!("[{who}] {body}"))
+    };
+    // Render newest-first and stop as soon as overflow is proven. A multi-day conversation may
+    // have thousands of old messages; its digest needs their events, not formatted body copies.
+    let mut recent_rev: Vec<TranscriptPart<'a>> = Vec::new();
+    let mut total = 0usize;
+    let mut cutoff = None;
+    for position in (0..relevant.len()).rev() {
+        let (index, event) = relevant[position];
+        let part = render(index, event);
+        total += part.1.chars().count() + 2;
+        recent_rev.push(part);
+        if total > limits.total {
+            cutoff = Some(position);
+            break;
+        }
+    }
+    recent_rev.reverse();
+    let Some(cutoff) = cutoff else {
+        return (Vec::new(), recent_rev);
+    };
+    let mut older: Vec<TranscriptPart<'a>> = relevant[..cutoff]
+        .iter()
+        .map(|(_, event)| (*event, String::new()))
+        .collect();
+    if recent_rev.is_empty() {
+        return (older, recent_rev);
     }
     let recent = limits.total - limits.summary;
-    let mut older = Vec::new();
-    while parts.len() > 1 && total > recent {
-        total -= parts[0].1.len() + 2;
-        older.push(parts.remove(0));
+    let mut split = 0;
+    while split + 1 < recent_rev.len() && total > recent {
+        total -= recent_rev[split].1.chars().count() + 2;
+        split += 1;
     }
-    (older, parts)
+    // One drain keeps the ordering linear instead of repeatedly removing the first element.
+    older.extend(recent_rev.drain(..split));
+    (older, recent_rev)
 }
 
 fn clipped(text: &str, max: usize) -> String {
@@ -991,39 +1062,49 @@ fn transcript_digest(older: &[(&Event, String)], budget: usize) -> String {
     if older.is_empty() {
         return String::new();
     }
-    let mut candidates: Vec<(usize, u8, String)> = older
-        .iter()
-        .enumerate()
-        .map(|(index, (event, _))| {
-            let compact = event.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let lower = compact.to_ascii_lowercase();
-            let decisive = lower.contains("request:")
-                || lower.starts_with("approved:")
-                || lower.starts_with("denied:")
-                || lower.contains("remember:");
-            let outcome = [" decided ", " complete", " committed", " pushed", " blocked", " failed", " fixed", " next step"]
-                .iter()
-                .any(|needle| lower.contains(needle));
-            let handoff = if decisive || event.sender == "human" { None } else { compact_handoff(&event.text) };
-            let score = u8::from(decisive) * 100
-                + u8::from(event.sender == "human") * 30
-                + u8::from(handoff.is_some()) * 20
-                + u8::from(outcome) * 10;
-            let attachments = if event.attachments.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " [attached: {}]",
-                    event.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
-                )
-            };
-            (
-                index,
-                score,
-                format!("- [{}] {}{}", named(event), clipped(handoff.as_deref().unwrap_or(&compact), MAX_SUMMARY_ENTRY_CHARS), attachments),
+    let mut candidates: Vec<(usize, u8, String)> = Vec::new();
+    let mut seen: std::collections::HashMap<(String, u64), Vec<&str>> = std::collections::HashMap::new();
+    // Work newest-first so an exact repeated update keeps the copy closest to the current task.
+    for (index, (event, _)) in older.iter().enumerate().rev() {
+        let mut fingerprint = DefaultHasher::new();
+        for word in event.text.split_whitespace() {
+            fingerprint.write(word.as_bytes());
+            fingerprint.write_u8(0);
+        }
+        let key = (event.sender.clone(), fingerprint.finish());
+        let copies = seen.entry(key).or_default();
+        if copies.iter().any(|text| text.split_whitespace().eq(event.text.split_whitespace())) {
+            continue;
+        }
+        copies.push(&event.text);
+        let compact = event.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lower = compact.to_ascii_lowercase();
+        let decisive = lower.contains("request:")
+            || lower.starts_with("approved:")
+            || lower.starts_with("denied:")
+            || lower.contains("remember:");
+        let outcome = [" decided ", " complete", " committed", " pushed", " blocked", " failed", " fixed", " next step"]
+            .iter()
+            .any(|needle| lower.contains(needle));
+        let handoff = if decisive || event.sender == "human" { None } else { compact_handoff(&event.text) };
+        let score = u8::from(decisive) * 100
+            + u8::from(event.sender == "human") * 30
+            + u8::from(handoff.is_some()) * 20
+            + u8::from(outcome) * 10;
+        let attachments = if event.attachments.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " [attached: {}]",
+                event.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
             )
-        })
-        .collect();
+        };
+        candidates.push((
+            index,
+            score,
+            format!("- [{}] {}{}", named(event), clipped(handoff.as_deref().unwrap_or(&compact), MAX_SUMMARY_ENTRY_CHARS), attachments),
+        ));
+    }
     // Prefer decisions, requests, human intent and concrete outcomes; within a tier, prefer the
     // most recent entry. Restore chronological order before rendering.
     candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
@@ -1031,7 +1112,7 @@ fn transcript_digest(older: &[(&Event, String)], budget: usize) -> String {
     let mut used = header_reserve;
     let mut selected = Vec::new();
     for (index, _, line) in candidates {
-        let cost = line.len() + 1;
+        let cost = line.chars().count() + 1;
         if used + cost <= budget {
             used += cost;
             selected.push((index, line));
@@ -1515,11 +1596,18 @@ mod tests {
         let mut old = ev("human", &big);
         old.id = "old".into();
         old.text = format!("Approved: keep the safe design {big}");
-        let mut middle = ev("gpt", &big);
-        middle.id = "middle".into();
+        let mut middle: Vec<Event> = (0..4)
+            .map(|index| {
+                let mut event = ev("gpt", &big);
+                event.id = format!("middle-{index}");
+                event
+            })
+            .collect();
         let mut latest = ev("human", "latest");
         latest.id = "latest".into();
-        let events = [old, middle, latest];
+        let mut events = vec![old];
+        events.append(&mut middle);
+        events.push(latest);
         let t = transcript(&events, "gpt");
         assert!(t.contains("latest"));
         assert!(t.contains("EARLIER CONVERSATION DIGEST"));
@@ -1605,10 +1693,43 @@ mod tests {
         let saved = crate::offload::dir(&data);
         assert!(t.contains(&saved.display().to_string()));
         assert_eq!(std::fs::read_dir(&saved).unwrap().count(), 1);
-        // Cloud AIs still see every message whole.
+        // Cloud AIs keep the important edges and error lines without replaying the whole log.
         let cloud = transcript(&events, "claude");
-        assert!(cloud.contains(&output));
+        assert!(cloud.contains("full text remains in the chat"));
+        assert!(cloud.contains("error: linker failed"));
+        assert!(!cloud.contains(&output));
+        assert!(cloud.len() <= MAX_TRANSCRIPT_CHARS + 1_000);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn cloud_prompts_bound_individual_messages_and_give_the_latest_human_more_room() {
+        let agent = format!("AGENT START {} AGENT END", "a".repeat(MAX_CLOUD_MESSAGE_CHARS * 2));
+        let task = format!("TASK START {} TASK END", "h".repeat(MAX_CLOUD_MESSAGE_CHARS + 2_000));
+        let t = transcript(&[ev("gpt", &agent), ev("human", &task)], "claude");
+        assert!(t.contains("AGENT START") && t.contains("AGENT END"));
+        assert!(t.contains("full text remains in the chat"));
+        assert!(t.contains(&task), "the latest human request fits its larger allowance");
+        assert!(t.len() <= MAX_TRANSCRIPT_CHARS + 1_000);
+    }
+
+    #[test]
+    fn repeated_consilium_status_notes_are_sent_once() {
+        let mut note = ev("consilium", "The task board was updated.");
+        note.kind = "system".into();
+        let t = transcript(&[note.clone(), ev("human", "continue"), note], "gpt");
+        assert_eq!(t.matches("The task board was updated.").count(), 1);
+        assert!(t.contains("[Human] continue"));
+    }
+
+    #[test]
+    fn older_digest_deduplicates_exact_repeated_updates() {
+        let repeated = "Status: complete\nTests: cargo test passed";
+        let events = [ev("gpt", repeated), ev("gpt", repeated), ev("human", "keep going")];
+        let older: Vec<_> = events.iter().map(|event| (event, String::new())).collect();
+        let digest = transcript_digest(&older, 2_000);
+        assert_eq!(digest.matches("cargo test passed").count(), 1);
+        assert!(digest.contains("keep going"));
     }
 
     #[test]
@@ -1798,6 +1919,23 @@ mod tests {
         assert!(!system("gpt", 1, 1, &Context { members: &m, workspace: None, access: Access::Edit, memory: None, project_notes: None }).contains("full capacity"));
         let read = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Read, memory: None, project_notes: None });
         assert!(read.contains("cannot change files"));
+    }
+
+    #[test]
+    fn api_prompt_profile_omits_native_tool_inventory_and_install_protocol() {
+        let m = members(&["deepseek"]);
+        let api_access = agents::prompt_access(agents::Kind::DeepSeekApi, Access::Unrestricted);
+        let api = system("deepseek", 1, 1, &Context {
+            members: &m,
+            workspace: Some("/project"),
+            access: api_access,
+            memory: None,
+            project_notes: None,
+        });
+        assert!(api.contains("no tools of your own"));
+        assert!(!api.contains("Native terminal capability"));
+        assert!(!api.contains("Package managers and tools"));
+        assert!(!api.contains("INSTALL_COMMAND_JSON"));
     }
 
     #[test]

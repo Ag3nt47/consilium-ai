@@ -2175,6 +2175,13 @@ pub fn effective_access(agent_id: &str, access: Access, has_workspace: bool) -> 
     }
 }
 
+/// What the system prompt should claim. HTTP/API agents have no native file or shell tools even
+/// when their command boxes are allowed to mutate the project, so describing Full-capacity CLI
+/// tools to them is both contradictory and a large recurring prompt cost.
+pub fn prompt_access(kind: Kind, access: Access) -> Access {
+    if is_api(kind) { Access::Chat } else { access }
+}
+
 #[cfg(test)]
 fn activity_from_line(kind: Kind, line: &str) -> Option<ActivitySignal> {
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
@@ -3799,6 +3806,14 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
         assert!(effective_access("claude", Access::Chat, true) == Access::Chat);
         assert!(effective_access("gemini", Access::Edit, true) == Access::Edit);
         assert!(has(&args(Kind::Antigravity, Access::Read), &["--mode", "plan"]));
+    }
+
+    #[test]
+    fn api_agents_get_chat_instructions_while_cli_permissions_stay_unchanged() {
+        assert_eq!(prompt_access(Kind::CustomApi, Access::Unrestricted), Access::Chat);
+        assert_eq!(prompt_access(Kind::DeepSeekApi, Access::Edit), Access::Chat);
+        assert_eq!(prompt_access(Kind::Codex, Access::Unrestricted), Access::Unrestricted);
+        assert_eq!(prompt_access(Kind::ClaudeCode, Access::Edit), Access::Edit);
     }
 
     #[test]

@@ -117,6 +117,15 @@ pub fn offload(data: Option<&Path>, text: &str, max: usize) -> String {
     compact(text, max, saved.as_deref())
 }
 
+/// Compacts only the copy sent to a cloud model. The authoritative text remains in the chat, so
+/// don't describe it as lost merely because no separate offload file was needed.
+pub fn compact_in_chat(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    compact(text, max, None).replace("the full text couldn't be saved", "the full text remains in the chat")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +180,14 @@ mod tests {
         let out = offload(None, &text, 500);
         assert!(out.chars().count() < 800);
         assert!(out.contains("couldn't be saved"));
+    }
+
+    #[test]
+    fn cloud_prompt_compaction_points_back_to_the_chat() {
+        let text = "log line\n".repeat(1_000);
+        let out = compact_in_chat(&text, 500);
+        assert!(out.chars().count() < 800);
+        assert!(out.contains("full text remains in the chat"));
+        assert!(!out.contains("couldn't be saved"));
     }
 }

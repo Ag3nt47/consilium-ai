@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Keep cloud prompts bounded: compact oversized individual messages, reduce the rolling transcript
+  ceiling, deduplicate repeated status and digest entries, and preserve extra room for the newest
+  human request.
+- Build long-chat transcript windows in linear time, avoid describing unavailable native tools to
+  API-backed AIs, shorten repeated task-board and command-box instructions, and scan the host tool
+  path once per prompt instead of twice. Prompt preparation now reads council settings once per
+  answer instead of reparsing the same file for each setting.
+
 ## 0.3.74
 
 - Keep conversation and task reads off the native window thread, and avoid rereading the full

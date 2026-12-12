@@ -258,8 +258,15 @@ fn inventory_in(dirs_: &[PathBuf]) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// Prompt text for CLI-backed AIs with shell access.
-pub fn capability(os: &str, installed: &[(String, PathBuf)]) -> String {
+/// Prompt text for CLI-backed AIs with shell access. Tool and catalog detection share one search
+/// path snapshot so every answer does one filesystem pass instead of two.
+pub fn capability(os: &str) -> String {
+    let dirs_ = search_dirs();
+    capability_in(os, &dirs_)
+}
+
+fn capability_in(os: &str, dirs_: &[PathBuf]) -> String {
+    let installed = inventory_in(dirs_);
     let have = if installed.is_empty() {
         "none of the usual ones were found".to_string()
     } else {
@@ -289,7 +296,7 @@ scripts. Consilium blocks an unapproved install and lets the approved command ru
 human's `Approved:`. After installing, verify the tool runs and record it with a REMEMBER: line (name, source, \
 path). If an install needs administrator rights, use the elevated-command request instead.\n\
 Package managers and tools on this {os} host: {have}.{missing}{catalog}",
-        catalog = catalog_note(&search_dirs(), crate::data_dir().as_deref())
+        catalog = catalog_note(dirs_, crate::data_dir().as_deref())
     )
 }
 
@@ -703,9 +710,15 @@ mod tests {
 
     #[test]
     fn capability_names_the_request_form_and_the_host_tools() {
-        let text = capability("macos", &[("brew".into(), PathBuf::from("/opt/homebrew/bin/brew"))]);
+        let directory = std::env::temp_dir().join(format!("consilium-toolbox-capability-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let brew = directory.join("brew");
+        std::fs::write(&brew, b"").unwrap();
+        let text = capability_in("macos", std::slice::from_ref(&directory));
+        std::fs::remove_file(&brew).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
         assert!(text.contains(INSTALL_COMMAND_MARKER));
-        assert!(text.contains("brew (/opt/homebrew/bin/brew)"));
+        assert!(text.contains(&format!("brew ({})", brew.display())));
         assert!(text.contains("Not installed:") && text.contains("pipx"));
         assert!(text.contains("without asking"));
         assert!(text.contains("AnonRouter (https://anonrouter.ai"));
