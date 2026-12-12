@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.75
+
 - Keep cloud prompts bounded: compact oversized individual messages, reduce the rolling transcript
   ceiling, deduplicate repeated status and digest entries, and preserve extra room for the newest
   human request.
@@ -16,6 +18,20 @@
   the implementation request to the current council under its normal permissions and review flow.
 - Skip the empty Git diff process for clean and untracked-only projects, initialize the shared
   skill-library path once, and stop opening every runbook merely to count it for flagship prompts.
+- Move per-turn details (plan usage, task board, check ages, git state, linked-computer resources)
+  to a live-status block at the end of the prompt, so the instructions and transcript stay
+  byte-identical between turns and providers can reuse their prompt cache.
+- Show the app version beside the Consilium name and use the current Consilium icon in the sidebar.
+- Hovering the update button opens Choose GitHub project, Request Consilium Update and Update All.
+  The project chooser cascades folder by folder, focuses the council on a clicked project, and
+  supports multi-selection by checkbox, Space or Command-click, with full keyboard navigation.
+- Apply screen-only updates automatically once the window is idle, holding off while a dialog,
+  draft field, attachment, recording or scrolled-back reading would be interrupted; the open
+  conversation and unsent message are restored afterwards. A setting brings back the button.
+- Add Previous/Next to the Bing daily wallpaper setting, with a side card previewing the chosen day.
+  The last eight downloaded wallpapers are kept, and an unavailable day fails visibly.
+- Add a minimal Wi-Fi link-quality bar under PC Pressure (red below 25%, green above 75%), read with
+  built-in tools on macOS, Windows and Linux, with cached slow fallbacks and an 8-second timeout.
 
 ## 0.3.74
 
