@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Move crypto-miner coverage out of the restart message and into a Settings security center. Zero
+  Breach, crypto/bot-network evidence and a deeper file/evidence pass start together, each with
+  whole-scan and current-task progress plus a plain-language explanation. Scans stay unprivileged
+  and read-only; council-assisted blocking or removal still requires one exact human-approved
+  action, and the old automatic browser-extension removal is disabled.
+
 ## 0.3.75
 
 - Keep cloud prompts bounded: compact oversized individual messages, reduce the rolling transcript

@@ -71,6 +71,7 @@ mod miner_scan_registry;
 mod startup_check;
 mod safety;
 mod searchpath;
+mod security_center;
 mod security_scan;
 mod store;
 mod tasks;
@@ -145,6 +146,7 @@ fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
 struct AppState {
     engine: Arc<Engine>,
     security: Arc<security_scan::Scanner>,
+    security_center: Arc<security_center::SecurityCenter>,
     transcription: Arc<transcription::Transcriber>,
     /// What the window was last told about each running turn (see `live_turn`).
     live: Arc<live_turns::LiveTurns>,
@@ -1650,6 +1652,21 @@ fn security_scan_run(state: State<AppState>) -> Result<security_scan::ScanStatus
     state.security.request_run()
 }
 
+/// Status of the explicit, read-only multi-scanner window in Settings.
+#[tauri::command]
+fn security_center_status(state: State<AppState>) -> security_center::SecurityCenterStatus {
+    state.security_center.status()
+}
+
+/// Starts all three scanners together. They never elevate or remediate; a later exact action goes
+/// back through the council's ordinary request and administrator-approval boundary.
+#[tauri::command]
+fn security_center_start(
+    state: State<AppState>,
+) -> Result<security_center::SecurityCenterStatus, String> {
+    state.security_center.start(state.security.clone())
+}
+
 /// Fetches the Bing wallpaper from `index` days ago (0 or omitted = today) and caches it locally,
 /// returning a base64 data URL. Offline, today's request falls back to the newest cached image;
 /// older days have no reliable offline match, so they report nothing instead of a wrong picture.
@@ -2031,6 +2048,7 @@ pub fn run() {
             });
             let engine = Arc::new(Engine::open(&data, ui, spawn)?);
             let security = security_scan::Scanner::open(&data);
+            let security_center = security_center::SecurityCenter::open();
             let transcription = Arc::new(transcription::Transcriber::open(&data));
             announce_update(&engine, &data);
             // End AI turns orphaned by a force-quit or freeze, then resume them. Off the setup
@@ -2066,7 +2084,7 @@ pub fn run() {
                     }
                 });
             }
-            app.manage(AppState { engine, security, transcription, live });
+            app.manage(AppState { engine, security, security_center, transcription, live });
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
             let handler: link::Handler = Arc::new(move |p: &peer_protocol::PeerPacket| {
@@ -2207,6 +2225,8 @@ pub fn run() {
             security_scan_status,
             security_scan_save,
             security_scan_run,
+            security_center_status,
+            security_center_start,
             messaging_status,
             signal_relay_status,
             messaging_config,

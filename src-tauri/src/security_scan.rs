@@ -28,7 +28,7 @@ const RETRY_DELAY_MS: u64 = 15 * 60 * 1_000;
 const ZERO_BREACH_SHA256: &str = "0b6df5f02c6b13256b735bfb55c1ef0a31ff0c762550910be9f66b4f5090dafb";
 
 fn default_auto_remove() -> bool {
-    true
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,7 +45,7 @@ impl Default for ScanSettings {
         Self {
             enabled: true,
             interval_hours: DEFAULT_INTERVAL_HOURS,
-            auto_remove_malicious_extensions: true,
+            auto_remove_malicious_extensions: false,
         }
     }
 }
@@ -98,7 +98,11 @@ impl Scanner {
         let root = data.join("security");
         let settings_path = root.join("scanner.json");
         let record_path = root.join("last-scan.json");
-        let settings = read_json(&settings_path).unwrap_or_default();
+        let mut settings: ScanSettings = read_json(&settings_path).unwrap_or_default();
+        // Remediation now goes through Security Center and the ordinary per-command approval
+        // boundary. Older builds could silently remove a browser extension after a scan; never
+        // carry that setting forward into the safer workflow.
+        settings.auto_remove_malicious_extensions = false;
         let record = read_json(&record_path).unwrap_or_default();
         Arc::new(Self {
             root,
@@ -114,6 +118,20 @@ impl Scanner {
     /// data folder prevents PATH substitution and gives every operating system one layout.
     fn tool_path(&self) -> PathBuf {
         self.root.join("zero-breach/zero-breach-toolkit.py")
+    }
+
+    /// The reviewed scanner and the private folder used by an explicit Security Center run.
+    /// This does not start anything; the caller still creates unique report names and keeps the
+    /// operation read-only.
+    pub(crate) fn manual_scan_paths(&self) -> Result<(PathBuf, PathBuf), String> {
+        let tool = self.tool_path();
+        if !tool.is_file() {
+            return Err(format!("Zero Breach isn't installed at {}", tool.display()));
+        }
+        verify_tool(&tool)?;
+        let reports = self.root.join("reports");
+        private_dir(&reports)?;
+        Ok((tool, reports))
     }
 
     pub fn status(&self) -> ScanStatus {
@@ -152,6 +170,9 @@ impl Scanner {
         next.interval_hours = next
             .interval_hours
             .clamp(MIN_INTERVAL_HOURS, MAX_INTERVAL_HOURS);
+        // Kept in the serialized shape for backwards compatibility. Security Center requires a
+        // separate, exact approval before any block or removal, so automatic remediation is off.
+        next.auto_remove_malicious_extensions = false;
         write_private_json(&self.settings_path, &next)?;
         *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = next;
         Ok(self.status())
@@ -328,7 +349,7 @@ impl Scanner {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     let code = status.code();
-                    let mut summary = match code {
+                    let summary = match code {
                         Some(0) => "No known indicators or evidence gaps were reported by this scan.".to_string(),
                         Some(2) => "Zero Breach reported one or more actionable matches. Review the private report.".to_string(),
                         Some(3) => "No actionable match was reported, but some evidence could not be checked.".to_string(),
@@ -337,30 +358,6 @@ impl Scanner {
                     };
                     set_private_file(&json);
                     set_private_file(&text);
-                    let auto_remove = self
-                        .settings
-                        .lock()
-                        .map(|s| s.auto_remove_malicious_extensions)
-                        .unwrap_or(true);
-                    if auto_remove && json.is_file() {
-                        if let Ok(outcome) = auto_remove_malicious_extensions(&json) {
-                            if !outcome.removed_ids.is_empty() {
-                                summary = format!(
-                                    "{} Automatically removed {} malicious browser extension(s): {}. Open chrome://extensions and confirm it's gone; reset your search engine if it was changed.",
-                                    summary,
-                                    outcome.removed_ids.len(),
-                                    outcome.removed_ids.join(", ")
-                                );
-                            }
-                            if !outcome.skipped_browsers.is_empty() {
-                                summary = format!(
-                                    "{} Removal of malicious extension(s) in {} deferred until the browser is closed.",
-                                    summary,
-                                    outcome.skipped_browsers.join(", ")
-                                );
-                            }
-                        }
-                    }
                     self.finish(code, summary, Some(text));
                     return;
                 }
@@ -422,7 +419,7 @@ fn scan_load(p: &crate::pressure::SystemPressure) -> u8 {
     }
 }
 
-fn command_for(tool: &Path) -> Command {
+pub(crate) fn command_for(tool: &Path) -> Command {
     if tool
         .extension()
         .and_then(|s| s.to_str())
@@ -462,7 +459,7 @@ fn find_program(name: &str) -> Option<PathBuf> {
     })
 }
 
-fn verify_tool(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_tool(path: &Path) -> Result<(), String> {
     let bytes =
         fs::read(path).map_err(|e| format!("Couldn't read the Zero Breach scanner: {e}"))?;
     let digest = Sha256::digest(bytes);
@@ -497,7 +494,7 @@ fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String
     Ok(())
 }
 
-fn private_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -507,7 +504,7 @@ fn private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn set_private_file(_path: &Path) {
+pub(crate) fn set_private_file(_path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -538,6 +535,7 @@ pub fn parse_malicious_extension_ids(report_json: &str) -> Vec<String> {
     ids.into_iter().collect()
 }
 
+#[allow(dead_code)]
 pub fn chromium_user_data_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     #[cfg(target_os = "macos")]
@@ -676,6 +674,7 @@ pub fn is_browser_running(browser: &str, active_processes: &[String]) -> bool {
     })
 }
 
+#[allow(dead_code)]
 pub fn running_processes() -> Result<Vec<String>, String> {
     running_processes_with(sysinfo::System::new())
 }
@@ -724,6 +723,7 @@ pub fn remove_browser_extensions_safe(
     outcome
 }
 
+#[allow(dead_code)]
 pub fn auto_remove_malicious_extensions_with_processes(
     report_path: &Path,
     active_processes: &[String],
@@ -737,6 +737,7 @@ pub fn auto_remove_malicious_extensions_with_processes(
     Ok(remove_browser_extensions_safe(&roots, &ids, active_processes))
 }
 
+#[allow(dead_code)]
 pub fn auto_remove_malicious_extensions(report_path: &Path) -> Result<RemovalOutcome, String> {
     let procs = running_processes()?;
     auto_remove_malicious_extensions_with_processes(report_path, &procs)
@@ -779,6 +780,7 @@ mod tests {
         let status = scanner.status();
         assert!(!status.enabled);
         assert_eq!(status.interval_hours, MIN_INTERVAL_HOURS);
+        assert!(!status.auto_remove_malicious_extensions);
         let again = Scanner::open(&root);
         assert_eq!(again.status().interval_hours, MIN_INTERVAL_HOURS);
         #[cfg(unix)]
@@ -877,18 +879,18 @@ mod tests {
     }
 
     #[test]
-    fn settings_round_trip_with_auto_remove_toggle() {
+    fn legacy_auto_remove_setting_is_forced_off() {
         let root =
             std::env::temp_dir().join(format!("consilium-sec-test-{}", uuid::Uuid::new_v4()));
         let scanner = Scanner::open(&root);
         let status = scanner.status();
-        assert!(status.auto_remove_malicious_extensions);
+        assert!(!status.auto_remove_malicious_extensions);
 
         scanner
             .save_settings(ScanSettings {
                 enabled: true,
                 interval_hours: 48,
-                auto_remove_malicious_extensions: false,
+                auto_remove_malicious_extensions: true,
             })
             .unwrap();
 

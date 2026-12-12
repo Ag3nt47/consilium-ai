@@ -467,6 +467,27 @@ export interface SecurityScanStatus {
   paused_reason: string;
 }
 
+export interface SecurityScannerStatus {
+  id: string;
+  name: string;
+  state: "idle" | "running" | "clean" | "attention" | "unavailable" | "error";
+  overall_percent: number;
+  task_percent: number;
+  current_task: string;
+  summary: string;
+  explanation: string;
+  findings: string[];
+  report_path: string | null;
+  progress_estimated: boolean;
+}
+
+export interface SecurityCenterStatus {
+  running: boolean;
+  started_ms: number;
+  finished_ms: number;
+  scanners: SecurityScannerStatus[];
+}
+
 export interface TokenUsage {
   input_tokens: number;
   output_tokens: number;
@@ -911,6 +932,8 @@ const appApi = {
     auto_remove_malicious_extensions?: boolean;
   }) => invoke<SecurityScanStatus>("security_scan_save", { settings }),
   securityScanRun: () => invoke<SecurityScanStatus>("security_scan_run"),
+  securityCenterStatus: () => invoke<SecurityCenterStatus>("security_center_status"),
+  securityCenterStart: () => invoke<SecurityCenterStatus>("security_center_start"),
   messagingStatus: () => invoke<ConnectorStatus[]>("messaging_status"),
   signalRelayStatus: () => invoke<SignalRelayStatus>("signal_relay_status"),
   /** Messaging settings, phone number masked. */

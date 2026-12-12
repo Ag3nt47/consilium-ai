@@ -767,31 +767,48 @@ fn summarize(mut findings: Vec<Finding>, unread: &[&str]) -> Vec<Line> {
     lines
 }
 
-/// Runs the whole scan. Blocking; call it off the async runtime.
-pub fn lines() -> Vec<Line> {
-    lines_until(Instant::now() + SCAN_TIMEOUT)
+#[cfg(test)]
+fn lines_until(deadline: Instant) -> Vec<Line> {
+    lines_until_with_progress(deadline, &mut |_, _, _| {})
 }
 
-fn lines_until(deadline: Instant) -> Vec<Line> {
+/// Runs the bounded read-only scan and reports which evidence source is active. The OS readers do
+/// not expose byte-level progress, so current-task progress moves from 0 to 100 at each boundary;
+/// Security Center labels its in-between movement as an estimate.
+pub fn lines_with_progress(mut progress: impl FnMut(&str, u8, u8)) -> Vec<Line> {
+    lines_until_with_progress(Instant::now() + SCAN_TIMEOUT, &mut progress)
+}
+
+fn lines_until_with_progress(
+    deadline: Instant,
+    progress: &mut impl FnMut(&str, u8, u8),
+) -> Vec<Line> {
     let mut findings = Vec::new();
     let mut unread = Vec::new();
 
+    progress("Running processes", 0, 0);
     let (processes, processes_complete) = process_findings(deadline);
     findings.extend(processes);
     if !processes_complete {
         unread.push("running processes");
     }
+    progress("Running processes", 25, 100);
 
+    progress("Active network connections", 25, 0);
     let (connections, connections_complete) = connection_findings(deadline);
     findings.extend(connections);
     if !connections_complete {
         unread.push("network connections");
     }
+    progress("Active network connections", 50, 100);
 
+    progress("Startup and persistence entries", 50, 0);
     let (startup, startup_unread) = startup_findings(deadline);
     findings.extend(startup);
     unread.extend(startup_unread);
+    progress("Startup and persistence entries", 75, 100);
 
+    progress("Common drop folders", 75, 0);
     let (files, files_complete) = file_findings(deadline);
     findings.extend(files);
     if !files_complete {
@@ -800,6 +817,7 @@ fn lines_until(deadline: Instant) -> Vec<Line> {
     if Instant::now() >= deadline {
         unread.push("scan time budget reached");
     }
+    progress("Common drop folders", 100, 100);
     summarize(findings, &unread)
 }
 
