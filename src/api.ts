@@ -1,4 +1,5 @@
 // Typed wrappers around the Rust commands, plus the two live event streams.
+import type { CiStatus } from "./projects";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -808,6 +809,8 @@ const appApi = {
   /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
   githubProjects: (root: string) => invoke<GithubProject[]>("github_projects", { root }),
+  /** GitHub checks for the chooser's project rows (their status dots). */
+  ciStatusOf: (workspace: string, paths: string[]) => invoke<CiStatus[]>("ci_status_of", { workspace, paths }),
   /** Restarts Consilium on this computer, targeted linked computers, or all computers. */
   restartApp: (targets: string[]) => invoke<void>("restart_app", { targets }),
   /** Moves the link onto each route in turn, verifies it, and posts the results in the chat. */

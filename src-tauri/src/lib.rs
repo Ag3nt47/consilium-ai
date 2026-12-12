@@ -1527,6 +1527,15 @@ async fn project_tree(workspace: Option<String>, path: Option<String>) -> Result
         .map_err(|e| e.to_string())?
 }
 
+/// GitHub checks for the projects the update menu's chooser is showing, for their status dots.
+#[tauri::command]
+async fn ci_status_of(workspace: Option<String>, paths: Vec<String>) -> Vec<ci::CiStatus> {
+    let Some(folder) = workspace.filter(|w| !w.is_empty()) else { return Vec::new() };
+    tauri::async_runtime::spawn_blocking(move || ci::for_paths(std::path::Path::new(&folder), &paths))
+        .await
+        .unwrap_or_default()
+}
+
 /// Every GitHub project under `root`, for the update button's "Update All".
 #[tauri::command]
 async fn github_projects(root: String) -> Result<Vec<project_tree::GithubProject>, String> {
@@ -2219,6 +2228,7 @@ pub fn run() {
             project_tree,
             github_projects,
             ci_status,
+            ci_status_of,
             ingest_repo,
             run_command,
             update_available,
