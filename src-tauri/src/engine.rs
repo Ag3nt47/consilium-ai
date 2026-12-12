@@ -1524,6 +1524,8 @@ checking what it would remove (list the folder first), so everything else still 
             };
             let transcript = if local {
                 prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &system)
+            } else if local_process && ws_path.is_some() {
+                prompt::cli_transcript(&events, agent.id, &data)
             } else {
                 prompt::transcript(&events, agent.id)
             };

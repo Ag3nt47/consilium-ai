@@ -74,7 +74,7 @@ fn shorten(line: &str, max: usize) -> String {
 }
 
 enum FullText<'a> {
-    Saved(&'a Path),
+    Saved(&'a Path, &'static str),
     InChat,
     Missing,
 }
@@ -113,7 +113,10 @@ fn compact_counted(text: &str, max: usize, chars: usize, full: FullText<'_>) -> 
     let left_out = chars - head_len - tail_len;
     let mut note = format!("\n… [{left_out} of {chars} characters ({lines} lines) left out");
     match full {
-        FullText::Saved(path) => note.push_str(&format!("; the full text is in {} — read the part you need with a command box", path.display())),
+        FullText::Saved(path, read_with) => note.push_str(&format!(
+            "; the full text is in {} — read the part you need {read_with}",
+            path.display()
+        )),
         FullText::InChat => note.push_str("; the full text remains in the chat"),
         FullText::Missing => note.push_str("; the full text couldn't be saved"),
     }
@@ -133,7 +136,24 @@ pub fn offload(data: Option<&Path>, text: &str, max: usize) -> String {
         return text.to_string();
     }
     let saved = data.and_then(|d| store(d, text));
-    let full = saved.as_deref().map_or(FullText::Missing, FullText::Saved);
+    let full = saved
+        .as_deref()
+        .map_or(FullText::Missing, |path| FullText::Saved(path, "with a command box"));
+    compact_counted(text, max, chars, full)
+}
+
+/// Offloads a long cloud-CLI message to a stable file that the CLI can inspect with its native
+/// file or shell tools. Unlike [`compact_in_chat`], the omitted middle is actually recoverable
+/// from the prompt the CLI receives.
+pub fn offload_for_tools(data: &Path, text: &str, max: usize) -> String {
+    let chars = text.chars().count();
+    if chars <= max {
+        return text.to_string();
+    }
+    let saved = store(data, text);
+    let full = saved
+        .as_deref()
+        .map_or(FullText::Missing, |path| FullText::Saved(path, "with your file or shell tools"));
     compact_counted(text, max, chars, full)
 }
 
@@ -206,5 +226,17 @@ mod tests {
         assert!(out.chars().count() < 800);
         assert!(out.contains("full text remains in the chat"));
         assert!(!out.contains("couldn't be saved"));
+    }
+
+    #[test]
+    fn cloud_cli_compaction_saves_recoverable_text_for_native_tools() {
+        let d = temp();
+        let text = "log line\n".repeat(1_000);
+        let out = offload_for_tools(&d, &text, 500);
+        let saved = store(&d, &text).unwrap();
+        assert!(out.contains(&saved.display().to_string()));
+        assert!(out.contains("with your file or shell tools"));
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), text);
+        let _ = std::fs::remove_dir_all(d);
     }
 }

@@ -40,20 +40,27 @@ const MAX_PATCH_DIAGNOSTICS: usize = 4;
 
 type TranscriptPart<'a> = (&'a Event, String);
 
+#[derive(Clone, Copy)]
+enum LongMessage<'a> {
+    InChat,
+    Local(Option<&'a Path>),
+    NativeTools(&'a Path),
+}
+
 /// How much of the conversation one AI's prompt may carry.
+#[derive(Clone, Copy)]
 struct Limits<'a> {
     total: usize,
     summary: usize,
-    /// Ordinary and latest-human per-message caps, plus where local-model text is offloaded.
-    /// With no path, the complete event remains in chat and only its prompt copy is compacted.
-    per_message: Option<(usize, usize, Option<&'a Path>, bool)>,
+    /// Ordinary and latest-human per-message caps, plus where long text is retained.
+    per_message: Option<(usize, usize, LongMessage<'a>)>,
     preview_old_commands: bool,
 }
 
 const CLOUD_LIMITS: Limits<'static> = Limits {
     total: MAX_TRANSCRIPT_CHARS,
     summary: MAX_TRANSCRIPT_SUMMARY_CHARS,
-    per_message: Some((MAX_CLOUD_MESSAGE_CHARS, MAX_CLOUD_LATEST_HUMAN_CHARS, None, true)),
+    per_message: Some((MAX_CLOUD_MESSAGE_CHARS, MAX_CLOUD_LATEST_HUMAN_CHARS, LongMessage::InChat)),
     preview_old_commands: true,
 };
 
@@ -65,7 +72,7 @@ fn local_limits(data: Option<&Path>, window: Option<usize>, system_chars: usize)
     Limits {
         total,
         summary: LOCAL_SUMMARY_CHARS.min(total / 3),
-        per_message: Some((LOCAL_MESSAGE_CHARS, LOCAL_LATEST_HUMAN_CHARS, data, false)),
+        per_message: Some((LOCAL_MESSAGE_CHARS, LOCAL_LATEST_HUMAN_CHARS, LongMessage::Local(data))),
         preview_old_commands: false,
     }
 }
@@ -750,14 +757,14 @@ its output comes back to you. Otherwise answer in text, and say what you would c
         s.push_str("\n\n");
         s.push_str(&crate::toolbox::capability(std::env::consts::OS));
     }
-    // API agents are normalized to Chat access before this function; any workspace-bearing
-    // non-Chat profile is therefore a CLI with native file/shell tools.
-    let has_native_tools = ctx.workspace.is_some() && ctx.access != Access::Chat;
+    let has_native_tools = ctx.workspace.is_some() && matches!(ctx.access, Access::Own | Access::Unrestricted);
     if has_native_tools {
         s.push_str(
             "\n\nCommand boxes are only for an administrator command or when your own tools failed. Put one exact \
 command alone in a fenced native-shell block; it runs once and returns output as a human message. A box for another \
-OS has no Run button. Sketches, script templates with unfilled parameters, and notes belong in ```text blocks. \
+OS has no Run button. On a linked computer's conversation, a command for that computer goes to an AI there (by \
+handle), not into a box here. Use `sudo` lines (macOS/Linux) or `Start-Process -Verb RunAs` (Windows) when admin \
+rights are needed: the computer shows its own password prompt. Sketches, script templates with unfilled parameters, and notes belong in ```text blocks. \
 Put slow commands (compiles, downloads) in their own separate blocks so one timeout cannot hide earlier output.",
         );
     } else {
@@ -964,12 +971,12 @@ fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<
             .and_then(|_| command_prompt_preview(e));
         let body = preview.unwrap_or_else(|| format!("{}{}", e.text, crate::attach::for_transcript(&e.attachments, me)));
         let body = match limits.per_message {
-            Some((ordinary, latest, data, retained_in_chat)) => {
+            Some((ordinary, latest, long_message)) => {
                 let max = if Some(i) == latest_human { latest } else { ordinary };
-                if retained_in_chat {
-                    crate::offload::compact_in_chat(&body, max)
-                } else {
-                    crate::offload::offload(data, &body, max)
+                match long_message {
+                    LongMessage::InChat => crate::offload::compact_in_chat(&body, max),
+                    LongMessage::Local(data) => crate::offload::offload(data, &body, max),
+                    LongMessage::NativeTools(data) => crate::offload::offload_for_tools(data, &body, max),
                 }
             }
             None => body,
@@ -1142,6 +1149,20 @@ pub fn visible_message_ids(events: &[Event], me: &str) -> Vec<String> {
 /// their exact wording.
 pub fn transcript(events: &[Event], me: &str) -> String {
     transcript_within(events, me, &CLOUD_LIMITS, None)
+}
+
+/// The bounded cloud transcript for a CLI with native tools. Long individual messages are saved
+/// under `data` so their omitted middles remain available to the agent from the prompt itself.
+pub fn cli_transcript(events: &[Event], me: &str, data: &Path) -> String {
+    let limits = Limits {
+        per_message: Some((
+            MAX_CLOUD_MESSAGE_CHARS,
+            MAX_CLOUD_LATEST_HUMAN_CHARS,
+            LongMessage::NativeTools(data),
+        )),
+        ..CLOUD_LIMITS
+    };
+    transcript_within(events, me, &limits, None)
 }
 
 /// The transcript for a local model: a small budget, with long messages offloaded to files in
@@ -1533,6 +1554,23 @@ mod tests {
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
         assert!(s.contains("use your CLI's native task plan"));
         assert!(s.contains("never invent a percentage or post repeated progress messages"));
+        assert!(s.contains("On a linked computer's conversation"));
+        assert!(s.contains("Use `sudo` lines") && s.contains("Start-Process -Verb RunAs"));
+    }
+
+    #[test]
+    fn read_access_keeps_command_box_guidance_for_agents_without_native_shell_tools() {
+        let members = vec!["gpt".to_string()];
+        let ctx = Context {
+            members: &members,
+            workspace: Some("/tmp/workspace"),
+            access: Access::Read,
+            memory: None,
+            project_notes: None,
+        };
+        let s = system("gpt", 1, 1, &ctx);
+        assert!(s.contains("when you want the human to run a command"));
+        assert!(!s.contains("Command boxes are only for an administrator command or when your own tools failed"));
     }
 
     fn ev(sender: &str, text: &str) -> Event {
@@ -1711,6 +1749,20 @@ mod tests {
         assert!(t.contains("full text remains in the chat"));
         assert!(t.contains(&task), "the latest human request fits its larger allowance");
         assert!(t.len() <= MAX_TRANSCRIPT_CHARS + 1_000);
+    }
+
+    #[test]
+    fn cloud_cli_prompts_save_the_full_text_of_cut_messages() {
+        let data = std::env::temp_dir().join(format!("consilium-cloud-cli-transcript-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let message = format!("START {} END", "x".repeat(MAX_CLOUD_MESSAGE_CHARS * 2));
+        let t = cli_transcript(&[ev("gpt", &message)], "claude", &data);
+        assert!(t.contains("with your file or shell tools"));
+        assert!(!t.contains("full text remains in the chat"));
+        let saved: Vec<_> = std::fs::read_dir(crate::offload::dir(&data)).unwrap().collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(std::fs::read_to_string(saved[0].as_ref().unwrap().path()).unwrap(), message);
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]
