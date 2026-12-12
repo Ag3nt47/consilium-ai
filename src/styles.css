@@ -49,7 +49,7 @@
   --accent-text: #1a0b2e;
   --accent-soft: #ff2a8526;
   --c-human: #00f5d4;
-  --c-gpt: #00f5d4;
+  --c-gpt: #8b5cf6;
   --c-claude: #ffd166;
   --danger: #ff4d6d;
   --request: #ffd166;
@@ -5529,9 +5529,15 @@ button.attachment {
   border-left-color: var(--sender);
 }
 
-[data-theme="retro84"] :is(.brand-name, .topbar h1, .section-label, .agent-name, .who) {
+[data-theme="retro84"] :is(.brand-name, .topbar h1, .section-label, .who) {
   text-transform: uppercase;
   letter-spacing: 0.075em;
+  text-shadow: 0 0 7px currentColor;
+}
+
+[data-theme="retro84"] .agent-name {
+  text-transform: uppercase;
+  letter-spacing: 0;
   text-shadow: 0 0 7px currentColor;
 }
 

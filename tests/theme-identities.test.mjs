@@ -28,11 +28,13 @@ test("Netrunner uses chamfered HUD panels, micro tags and segmented telemetry", 
 test("Retro 84 uses synthwave framing and semantic arcade colors", () => {
   assert.match(css, /--bg:\s*#1a0b2e;/i);
   assert.match(css, /--accent:\s*#ff2a85;/i);
+  assert.match(css, /--c-human:\s*#00f5d4;[\s\S]*--c-gpt:\s*#8b5cf6;/i);
   assert.match(css, /--task-done:\s*#00f5d4;/i);
   assert.match(css, /--task-blocked:\s*#ffd166;/i);
   assert.match(css, /\[data-theme="retro84"\] \.main::before[\s\S]*perspective\(420px\) rotateX\(58deg\)/);
   assert.match(css, /\[data-theme="retro84"\] \.command-box[\s\S]*border-color:\s*#00f5d4;/);
   assert.match(css, /\[data-theme="retro84"\] \.persona-chips \.chip[\s\S]*color:\s*#ffd166;/);
+  assert.match(css, /\[data-theme="retro84"\] \.agent-name[\s\S]*letter-spacing:\s*0;/);
 });
 
 test("theme identities remain local and reduced-motion aware", () => {
