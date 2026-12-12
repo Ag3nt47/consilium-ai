@@ -43,3 +43,19 @@ export function makeCiDots(fetcher, now = () => Date.now()) {
     return out;
   };
 }
+
+/**
+ * One batched lookup per workspace root, so switching to a conversation in another workspace
+ * asks the backend with that workspace's root rather than the first one ever used.
+ */
+export function makeWorkspaceCiDots(fetcher, now = () => Date.now()) {
+  const byRoot = new Map();
+  return function lookup(workspace, paths) {
+    let one = byRoot.get(workspace);
+    if (!one) {
+      one = makeCiDots((want) => fetcher(workspace, want), now);
+      byRoot.set(workspace, one);
+    }
+    return one(paths);
+  };
+}

@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, IN_APP, type ProjectEntry } from "./api";
-import { ciDotTitle, makeCiDots } from "./project-ci.mjs";
+import { ciDotTitle, makeWorkspaceCiDots } from "./project-ci.mjs";
 import type { CiStatus } from "./projects";
 
 const OPEN_DELAY = 90;
@@ -30,11 +30,7 @@ function listFolder(workspace: string, path?: string): Promise<ProjectEntry[]> {
 }
 
 /** GitHub checks for published projects, one batch per folder level, kept two minutes. */
-let ciDots: ((paths: string[]) => Promise<Map<string, CiStatus>>) | null = null;
-function ciFor(workspace: string, paths: string[]) {
-  ciDots ??= makeCiDots((want) => api.ciStatusOf(workspace, want));
-  return ciDots(paths);
-}
+const ciFor = makeWorkspaceCiDots((workspace, want) => api.ciStatusOf(workspace, want));
 
 function baseName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;

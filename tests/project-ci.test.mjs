@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ciDotTitle, makeCiDots, CI_DOT_TTL } from "../src/project-ci.mjs";
+import { ciDotTitle, makeCiDots, makeWorkspaceCiDots, CI_DOT_TTL } from "../src/project-ci.mjs";
 
 const st = (path, state, extra = {}) => ({
   project: path, path, branch: "main", commit: "abc1234", state, failed: [], runs: 1, url: null, detail: null, checked_at: 0, ...extra,
@@ -50,4 +50,16 @@ test("published rows in the chooser carry a CI dot", () => {
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
   assert.match(css, /\.folder-ci\.ci-pass \{ background: #22c55e/);
   assert.match(css, /\.folder-ci\.ci-fail \{ background: #ef4444/);
+});
+
+test("each workspace asks the backend with its own root", async () => {
+  const asked = [];
+  const lookup = makeWorkspaceCiDots(async (root, paths) => {
+    asked.push([root, paths]);
+    return paths.map((p) => st(p, "pass"));
+  });
+  assert.equal((await lookup("/one", ["/one/a"])).get("/one/a").state, "pass");
+  assert.equal((await lookup("/two", ["/two/b"])).get("/two/b").state, "pass");
+  await lookup("/one", ["/one/a"]);
+  assert.deepEqual(asked, [["/one", ["/one/a"]], ["/two", ["/two/b"]]]);
 });
