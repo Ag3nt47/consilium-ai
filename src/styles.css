@@ -384,6 +384,20 @@ code {
   text-shadow: var(--glow);
 }
 
+.brand-version {
+  display: inline-block;
+  margin-left: 7px;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: 999px;
+  color: var(--muted);
+  font: 500 10.5px/1.35 var(--mono);
+  letter-spacing: 0.2px;
+  text-shadow: none;
+  vertical-align: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
 .brand-tagline {
   color: var(--muted);
   font-size: 11.5px;

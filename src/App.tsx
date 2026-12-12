@@ -3428,7 +3428,10 @@ export default function App() {
         <div className="brand">
           <img src="/icon.png" alt="" className="brand-icon" />
           <div>
-            <div className="brand-name">Consilium</div>
+            <div className="brand-name">
+              Consilium
+              <span className="brand-version" title={`Consilium version ${__APP_VERSION__}`}>v{__APP_VERSION__}</span>
+            </div>
             <div className="brand-tagline">A council of minds</div>
           </div>
           {updatePhase && !ONE_UPDATE_CONTROL && <UpdateEmblem phase={updatePhase} version={downloadingVersion} className="brand-update" />}
