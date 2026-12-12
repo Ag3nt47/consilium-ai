@@ -53,7 +53,7 @@ import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visuali
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
-import { readyToApply, saveResume, takeResume } from "./auto-ui-apply.mjs";
+import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
 import { installHoverTips } from "./tooltip";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
@@ -139,8 +139,9 @@ function loadPrefs(): Prefs {
   }
 }
 
-// Where the human was before a screen update reloaded the page by itself (read once, at load).
-const RESUME = IN_APP ? takeResume(sessionStorage) : null;
+// Where the human was before a screen update reloaded the page (read once, at load). It stays
+// saved until this screen confirms it started, so a rolled-back swap still restores it.
+const RESUME = IN_APP ? peekResume(sessionStorage) : null;
 
 function savePrefs(p: Prefs) {
   try {
@@ -1651,6 +1652,7 @@ export default function App() {
     api.uiLoaded()
       .then((version) => {
         if (!RESUME) return;
+        clearResume(sessionStorage);
         setToast(`Screen updated${version ?? RESUME.version ? ` to ${version ?? RESUME.version}` : ""}, no restart needed`);
         setTimeout(() => setToast(null), 4000);
       })
@@ -1690,14 +1692,26 @@ export default function App() {
   }, [downloadingUpdate]);
 
   // Screen-only update: swap the page in place; the AIs' work carries on untouched.
-  const applyUi = async () => {
+  // The resume point is saved before the swap, so the new screen can reopen the same
+  // conversation and draft; it's removed again if the swap fails.
+  const autoApplySkipped = useRef<string | null>(null);
+  const applyUi = async (automatic = false) => {
+    const draft = draftBox.current?.get() ?? "";
+    const version = stagedUi?.version ?? null;
+    const saved = saveResume(sessionStorage, { conversation: currentRef.current, draft, version });
+    const go = mayReload({ saved, draft, automatic });
+    if (go === "no") {
+      // Don't retry every second: wait for the human to apply this version by hand.
+      autoApplySkipped.current = version ?? "";
+      return;
+    }
+    if (go === "ask" && !confirm("Your unsent message couldn't be saved and will be lost when the screen reloads. Update anyway?")) return;
     setUpdating(true);
     try {
       await api.uiUpdateApply();
-      // Reopen the same conversation and draft on the new screen.
-      saveResume(sessionStorage, { conversation: currentRef.current, draft: draftBox.current?.get() ?? "", version: stagedUi?.version ?? null });
       window.location.reload();
     } catch (e) {
+      clearResume(sessionStorage);
       setUpdating(false);
       alert(`Screen update failed: ${e}`);
     }
@@ -1718,10 +1732,12 @@ export default function App() {
       dialogOpen: Boolean(document.querySelector('[aria-modal="true"]')),
       editingOther: Boolean(editable && !active!.hasAttribute("data-draft")),
       reading: !followRef.current,
+      attachments: pending.length,
+      capturing: voiceRef.current || Boolean(heard) || speakingAgent !== null,
       idleMs: Date.now() - lastActivity.current,
     });
-    if (!ready) return;
-    void applyUi();
+    if (!ready || autoApplySkipped.current === (stagedUi?.version ?? "")) return;
+    void applyUi(true);
   };
   useEffect(() => {
     if (!IN_APP || !prefs.autoApplyUi || !stagedUi || staged) return;
@@ -4186,7 +4202,7 @@ export default function App() {
                 <button
                   className="btn small update-now"
                   disabled={updating}
-                  onClick={applyUi}
+                  onClick={() => void applyUi()}
                   title="Load the new screen in place, with no restart. The AIs keep working; if the new screen doesn't start, the previous one comes back by itself."
                 >
                   {updating ? "Applying…" : "Apply Now · instant"}

@@ -9,6 +9,8 @@ export function readyToApply(state: {
   dialogOpen: boolean;
   editingOther: boolean;
   reading: boolean;
+  attachments: number;
+  capturing: boolean;
   idleMs: number;
 }): boolean;
 export function saveResume(
@@ -16,4 +18,6 @@ export function saveResume(
   point: { conversation: string | null; draft: string; version: string | null },
   now?: number,
 ): boolean;
-export function takeResume(storage: Pick<Storage, "getItem" | "removeItem">, now?: number): ResumePoint | null;
+export function peekResume(storage: Pick<Storage, "getItem">, now?: number): ResumePoint | null;
+export function clearResume(storage: Pick<Storage, "removeItem">): void;
+export function mayReload(state: { saved: boolean; draft: string; automatic: boolean }): "yes" | "no" | "ask";
