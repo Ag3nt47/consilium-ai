@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const COMMANDS: &[&str] =
-    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker"];
+    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--security-center-worker"];
 
 /// Whether the program was started as the terminal command rather than to open the window.
 pub fn wants_cli(args: &[String]) -> bool {
@@ -382,6 +382,9 @@ impl Ui for Term {
 
 /// Runs the terminal command; returns the process's exit code.
 pub fn main(args: Vec<String>) -> i32 {
+    if args.first().is_some_and(|a| a == "--security-center-worker") {
+        return crate::security_center::worker_main(&args[1..]);
+    }
     // Private inherited-pipe worker: never attach or allocate a console.
     if args.first().is_some_and(|a| a == "--bluetooth-pairing-worker") {
         return if args.len() == 1 { crate::bluetooth::pairing::worker_main() } else { 2 };

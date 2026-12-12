@@ -4,9 +4,10 @@
 
 - Move crypto-miner coverage out of the restart message and into a Settings security center. Zero
   Breach, crypto/bot-network evidence and a deeper file/evidence pass start together, each with
-  whole-scan and current-task progress plus a plain-language explanation. Scans stay unprivileged
-  and read-only; council-assisted blocking or removal still requires one exact human-approved
-  action, and the old automatic browser-extension removal is disabled.
+  whole-scan and current-task progress plus a plain-language explanation. One native administrator
+  prompt starts a short-lived elevated worker; scanner-selected high-confidence file hits are
+  quarantined automatically, never chosen by AI text. The quarantine manager supports multi-select,
+  restore with conflict protection, and separately confirmed permanent deletion.
 
 ## 0.3.75
 

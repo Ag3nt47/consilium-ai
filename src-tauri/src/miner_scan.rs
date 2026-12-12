@@ -69,6 +69,15 @@ struct Finding {
     text: String,
 }
 
+/// A high-confidence automatic-remediation target. Pool ports, startup text, files that merely
+/// share a miner-like name, and marker-only command lines remain evidence for human review.
+#[derive(Debug, Clone)]
+pub struct RemediationCandidate {
+    pub path: PathBuf,
+    pub reason: String,
+    pub pid: Option<u32>,
+}
+
 fn stem(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
     match base.strip_suffix(".exe") {
@@ -153,6 +162,43 @@ fn process_findings(deadline: Instant) -> (Vec<Finding>, bool) {
         }
     }
     (found, complete && Instant::now() < deadline)
+}
+
+/// Re-runs only the strict selector after the evidence scan: a currently running executable whose
+/// own file name exactly matches a known miner program. The caller still rejects protected paths,
+/// links and signed system software before applying reversible quarantine.
+pub fn remediation_candidates() -> Vec<RemediationCandidate> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut out = Vec::new();
+    if let Ok(mut system) = System::new() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        );
+        for (pid, process) in system.processes() {
+            let Some(executable) = process.exe() else {
+                continue;
+            };
+            if executable
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_miner_name)
+            {
+                out.push(RemediationCandidate {
+                    path: executable.to_path_buf(),
+                    reason: format!(
+                        "Running executable has an exact known miner program name (PID {})",
+                        pid.as_u32()
+                    ),
+                    pid: Some(pid.as_u32()),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.dedup_by(|a, b| a.path == b.path);
+    out
 }
 
 /// Whether this process supplied enough metadata to apply every process rule.
@@ -773,8 +819,7 @@ fn lines_until(deadline: Instant) -> Vec<Line> {
 }
 
 /// Runs the bounded read-only scan and reports which evidence source is active. The OS readers do
-/// not expose byte-level progress, so current-task progress moves from 0 to 100 at each boundary;
-/// Security Center labels its in-between movement as an estimate.
+/// not expose byte-level progress, so current-task progress moves at each evidence boundary.
 pub fn lines_with_progress(mut progress: impl FnMut(&str, u8, u8)) -> Vec<Line> {
     lines_until_with_progress(Instant::now() + SCAN_TIMEOUT, &mut progress)
 }

@@ -488,6 +488,21 @@ export interface SecurityCenterStatus {
   scanners: SecurityScannerStatus[];
 }
 
+export interface QuarantineEntry {
+  id: string;
+  original_path: string;
+  detected_by: string;
+  reason: string;
+  quarantined_ms: number;
+  size: number;
+  status: string;
+}
+
+export interface QuarantineStatus {
+  entries: QuarantineEntry[];
+  total_size: number;
+}
+
 export interface TokenUsage {
   input_tokens: number;
   output_tokens: number;
@@ -934,6 +949,11 @@ const appApi = {
   securityScanRun: () => invoke<SecurityScanStatus>("security_scan_run"),
   securityCenterStatus: () => invoke<SecurityCenterStatus>("security_center_status"),
   securityCenterStart: () => invoke<SecurityCenterStatus>("security_center_start"),
+  securityQuarantineStatus: () => invoke<QuarantineStatus>("security_quarantine_status"),
+  securityQuarantineRestore: (ids: string[], overwrite = false) =>
+    invoke<QuarantineStatus>("security_quarantine_restore", { ids, overwrite }),
+  securityQuarantineDelete: (ids: string[]) =>
+    invoke<QuarantineStatus>("security_quarantine_delete", { ids }),
   messagingStatus: () => invoke<ConnectorStatus[]>("messaging_status"),
   signalRelayStatus: () => invoke<SignalRelayStatus>("signal_relay_status"),
   /** Messaging settings, phone number masked. */

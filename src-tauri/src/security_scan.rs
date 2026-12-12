@@ -99,9 +99,9 @@ impl Scanner {
         let settings_path = root.join("scanner.json");
         let record_path = root.join("last-scan.json");
         let mut settings: ScanSettings = read_json(&settings_path).unwrap_or_default();
-        // Remediation now goes through Security Center and the ordinary per-command approval
-        // boundary. Older builds could silently remove a browser extension after a scan; never
-        // carry that setting forward into the safer workflow.
+        // Remediation now goes through Security Center's explicit native authorization and
+        // reversible quarantine boundary. Older builds could silently remove a browser extension
+        // after a scan; never carry that setting forward into the safer workflow.
         settings.auto_remove_malicious_extensions = false;
         let record = read_json(&record_path).unwrap_or_default();
         Arc::new(Self {
@@ -170,8 +170,9 @@ impl Scanner {
         next.interval_hours = next
             .interval_hours
             .clamp(MIN_INTERVAL_HOURS, MAX_INTERVAL_HOURS);
-        // Kept in the serialized shape for backwards compatibility. Security Center requires a
-        // separate, exact approval before any block or removal, so automatic remediation is off.
+        // Kept in the serialized shape for backwards compatibility. Security Center applies only
+        // high-confidence scanner rules after one visible native authorization, so this older
+        // extension-deletion path remains off.
         next.auto_remove_malicious_extensions = false;
         write_private_json(&self.settings_path, &next)?;
         *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = next;
@@ -535,7 +536,6 @@ pub fn parse_malicious_extension_ids(report_json: &str) -> Vec<String> {
     ids.into_iter().collect()
 }
 
-#[allow(dead_code)]
 pub fn chromium_user_data_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     #[cfg(target_os = "macos")]

@@ -1652,19 +1652,43 @@ fn security_scan_run(state: State<AppState>) -> Result<security_scan::ScanStatus
     state.security.request_run()
 }
 
-/// Status of the explicit, read-only multi-scanner window in Settings.
+/// Status of the explicit, temporary-elevation multi-scanner window in Settings.
 #[tauri::command]
 fn security_center_status(state: State<AppState>) -> security_center::SecurityCenterStatus {
     state.security_center.status()
 }
 
-/// Starts all three scanners together. They never elevate or remediate; a later exact action goes
-/// back through the council's ordinary request and administrator-approval boundary.
+/// Starts all three scanners together after one visible native administrator prompt. The worker
+/// exits after applying scanner-selected, reversible quarantine actions.
 #[tauri::command]
 fn security_center_start(
     state: State<AppState>,
 ) -> Result<security_center::SecurityCenterStatus, String> {
     state.security_center.start(state.security.clone())
+}
+
+#[tauri::command]
+fn security_quarantine_status(state: State<AppState>) -> security_center::QuarantineStatus {
+    state.security_center.quarantine()
+}
+
+#[tauri::command]
+async fn security_quarantine_restore(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    overwrite: bool,
+) -> Result<security_center::QuarantineStatus, String> {
+    let center = state.security_center.clone();
+    ui_request::blocking(move || center.restore_quarantine(ids, overwrite)).await
+}
+
+#[tauri::command]
+async fn security_quarantine_delete(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<security_center::QuarantineStatus, String> {
+    let center = state.security_center.clone();
+    ui_request::blocking(move || center.delete_quarantine(ids)).await
 }
 
 /// Fetches the Bing wallpaper from `index` days ago (0 or omitted = today) and caches it locally,
@@ -2048,7 +2072,7 @@ pub fn run() {
             });
             let engine = Arc::new(Engine::open(&data, ui, spawn)?);
             let security = security_scan::Scanner::open(&data);
-            let security_center = security_center::SecurityCenter::open();
+            let security_center = security_center::SecurityCenter::open(&data);
             let transcription = Arc::new(transcription::Transcriber::open(&data));
             announce_update(&engine, &data);
             // End AI turns orphaned by a force-quit or freeze, then resume them. Off the setup
@@ -2227,6 +2251,9 @@ pub fn run() {
             security_scan_run,
             security_center_status,
             security_center_start,
+            security_quarantine_status,
+            security_quarantine_restore,
+            security_quarantine_delete,
             messaging_status,
             signal_relay_status,
             messaging_config,

@@ -319,11 +319,16 @@ impl SecurityCenter {
             .to_path_buf();
         if !delete && !overwrite {
             let wanted: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
-            if let Some(entry) = read_manifest(&self.root).entries.into_iter().find(|entry| {
-                entry.status == "quarantined"
-                    && wanted.contains(entry.id.as_str())
-                    && Path::new(&entry.original_path).exists()
-            }) {
+            if let Some(entry) =
+                read_public_manifest(&self.root)
+                    .entries
+                    .into_iter()
+                    .find(|entry| {
+                        entry.status == "quarantined"
+                            && wanted.contains(entry.id.as_str())
+                            && Path::new(&entry.original_path).exists()
+                    })
+            {
                 return Err(format!("RESTORE_CONFLICT:{}", entry.original_path));
             }
         }
@@ -379,15 +384,16 @@ impl SecurityCenter {
             }
         }
 
-        let quick_center = self.clone();
         let quick_scanner = zero_breach.clone();
-        std::thread::spawn(move || run_zero_breach(quick_center, quick_scanner, false));
+        spawn_guarded(self.clone(), ZERO_ID, move |center| {
+            run_zero_breach(center, quick_scanner, false)
+        });
 
-        let network_center = self.clone();
-        std::thread::spawn(move || run_network_scan(network_center));
+        spawn_guarded(self.clone(), NETWORK_ID, run_network_scan);
 
-        let deep_center = self.clone();
-        std::thread::spawn(move || run_zero_breach(deep_center, zero_breach, true));
+        spawn_guarded(self.clone(), DEEP_ID, move |center| {
+            run_zero_breach(center, zero_breach, true)
+        });
         self.persist();
         Ok(self.status())
     }
@@ -463,10 +469,19 @@ impl SecurityCenter {
         for scanner in &mut runtime.scanners {
             if let Some(items) = notes.get(scanner.id) {
                 if !items.is_empty() {
-                    scanner.summary.push_str(&format!(
-                        " Automatically quarantined {} item(s); each remains restorable.",
-                        items.len()
-                    ));
+                    let applied = items
+                        .iter()
+                        .filter(|item| item.starts_with("Quarantined "))
+                        .count();
+                    if applied > 0 {
+                        scanner.summary.push_str(&format!(
+                            " Automatically quarantined {applied} item(s); each remains restorable."
+                        ));
+                    } else {
+                        scanner
+                            .summary
+                            .push_str(" Automatic protection skipped the candidate item(s); review the details.");
+                    }
                     scanner.explanation.push_str(
                         " Remediation was chosen only by the scanner's high-confidence rules, not by AI text.",
                     );
@@ -548,6 +563,29 @@ fn powershell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+#[cfg(windows)]
+fn windows_command_quote(value: &str) -> String {
+    let mut quoted = String::from("\"");
+    let mut slashes = 0_usize;
+    for character in value.chars() {
+        if character == '\\' {
+            slashes += 1;
+            continue;
+        }
+        if character == '"' {
+            quoted.push_str(&"\\".repeat(slashes * 2 + 1));
+            quoted.push('"');
+        } else {
+            quoted.push_str(&"\\".repeat(slashes));
+            quoted.push(character);
+        }
+        slashes = 0;
+    }
+    quoted.push_str(&"\\".repeat(slashes * 2));
+    quoted.push('"');
+    quoted
+}
+
 fn launch_elevated(launch: &WorkerLaunch) -> Result<Child, String> {
     #[cfg(target_os = "macos")]
     {
@@ -574,12 +612,13 @@ fn launch_elevated(launch: &WorkerLaunch) -> Result<Child, String> {
         let args = launch
             .args
             .iter()
-            .map(|arg| powershell_quote(arg))
+            .map(|arg| windows_command_quote(arg))
             .collect::<Vec<_>>()
-            .join(",");
+            .join(" ");
         let script = format!(
-            "Start-Process -FilePath {} -ArgumentList @({args}) -Verb RunAs -Wait",
-            powershell_quote(&launch.executable.display().to_string())
+            "Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait",
+            powershell_quote(&launch.executable.display().to_string()),
+            powershell_quote(&args),
         );
         return Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -635,6 +674,19 @@ fn write_private_owned(path: &Path, bytes: &[u8], owner: Option<(u32, u32)>) -> 
         }
     }
     std::fs::rename(&temp, path).map_err(|error| error.to_string())
+}
+
+fn give_file_to_user(path: &Path, owner: Option<(u32, u32)>) {
+    #[cfg(unix)]
+    if let Some((uid, gid)) = owner {
+        if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+            unsafe {
+                libc::chown(cpath.as_ptr(), uid, gid);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, owner);
 }
 
 fn mark_worker_failure(path: &Path) {
@@ -758,7 +810,7 @@ struct QuarantineEntry {
     gid: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineItem {
     pub id: String,
     pub original_path: String,
@@ -787,6 +839,12 @@ impl From<&QuarantineEntry> for QuarantineItem {
 struct QuarantineManifest {
     version: u8,
     entries: Vec<QuarantineEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PublicQuarantineManifest {
+    version: u8,
+    entries: Vec<QuarantineItem>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -838,11 +896,11 @@ fn remediate(
     let mut seen = BTreeSet::new();
     candidates.retain(|candidate| seen.insert(candidate.path.clone()));
 
-    let mut manifest = read_manifest(center_root);
+    let mut manifest = read_private_manifest(center_root);
     let mut notes: HashMap<&'static str, Vec<String>> = HashMap::new();
     for candidate in candidates {
         if let Some(pid) = candidate.pid {
-            stop_process(pid);
+            stop_matching_process(pid, &candidate.path);
         }
         match quarantine_one(data, center_root, &candidate, owner) {
             Ok(entry) => {
@@ -860,7 +918,7 @@ fn remediate(
             )),
         }
     }
-    write_manifest(center_root, &manifest, owner)?;
+    write_manifests(center_root, &manifest, owner)?;
     Ok(notes)
 }
 
@@ -1061,7 +1119,23 @@ fn tree_size(path: &Path) -> u64 {
     total
 }
 
-fn stop_process(pid: u32) {
+fn stop_matching_process(pid: u32, expected_executable: &Path) {
+    use sysinfo::{Pid, System};
+    let Ok(system) = System::new_all() else {
+        return;
+    };
+    let Some(process) = system.process(Pid::from_u32(pid)) else {
+        return;
+    };
+    let Some(actual) = process.exe() else {
+        return;
+    };
+    let actual = std::fs::canonicalize(actual).unwrap_or_else(|_| actual.to_path_buf());
+    let expected = std::fs::canonicalize(expected_executable)
+        .unwrap_or_else(|_| expected_executable.to_path_buf());
+    if actual != expected {
+        return;
+    }
     #[cfg(unix)]
     unsafe {
         libc::kill(pid as i32, libc::SIGTERM);
@@ -1083,12 +1157,16 @@ fn stop_process(pid: u32) {
     }
 }
 
-fn manifest_path(center_root: &Path) -> PathBuf {
+fn public_manifest_path(center_root: &Path) -> PathBuf {
     center_root.join("quarantine.json")
 }
 
-fn read_manifest(center_root: &Path) -> QuarantineManifest {
-    std::fs::read(manifest_path(center_root))
+fn private_manifest_path(center_root: &Path) -> PathBuf {
+    center_root.join("quarantine-vault").join("manifest.json")
+}
+
+fn read_private_manifest(center_root: &Path) -> QuarantineManifest {
+    std::fs::read(private_manifest_path(center_root))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(QuarantineManifest {
@@ -1097,22 +1175,39 @@ fn read_manifest(center_root: &Path) -> QuarantineManifest {
         })
 }
 
-fn write_manifest(
+fn read_public_manifest(center_root: &Path) -> PublicQuarantineManifest {
+    std::fs::read(public_manifest_path(center_root))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(PublicQuarantineManifest {
+            version: 1,
+            entries: Vec::new(),
+        })
+}
+
+fn write_manifests(
     center_root: &Path,
     manifest: &QuarantineManifest,
     owner: Option<(u32, u32)>,
 ) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
-    write_private_owned(&manifest_path(center_root), &bytes, owner)
+    // The authoritative record contains root-only vault paths and ownership metadata. Never hand
+    // it to the GUI user: a modified record must not turn Restore into an arbitrary root write.
+    let private = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
+    write_private_owned(&private_manifest_path(center_root), &private, None)?;
+    let public = PublicQuarantineManifest {
+        version: manifest.version,
+        entries: manifest.entries.iter().map(QuarantineItem::from).collect(),
+    };
+    let public = serde_json::to_vec_pretty(&public).map_err(|error| error.to_string())?;
+    write_private_owned(&public_manifest_path(center_root), &public, owner)
 }
 
 pub fn quarantine_status(data: &Path) -> QuarantineStatus {
     let center = data.join("security").join("center");
-    let entries: Vec<_> = read_manifest(&center)
+    let entries: Vec<_> = read_public_manifest(&center)
         .entries
-        .iter()
+        .into_iter()
         .filter(|entry| entry.status == "quarantined")
-        .map(QuarantineItem::from)
         .collect();
     let total_size = entries.iter().map(|entry| entry.size).sum();
     QuarantineStatus {
@@ -1169,13 +1264,14 @@ fn apply_quarantine_operation(
     owner: Option<(u32, u32)>,
 ) -> Result<(), String> {
     let wanted: BTreeSet<&str> = operation.ids.iter().map(String::as_str).collect();
-    let mut manifest = read_manifest(center);
+    let mut manifest = read_private_manifest(center);
     let data = center
         .parent()
         .and_then(Path::parent)
         .ok_or("Invalid Security Center folder.")?;
-    let mut conflict_backups = Vec::new();
-    for entry in &mut manifest.entries {
+    let initial_entries = manifest.entries.len();
+    for index in 0..initial_entries {
+        let entry = manifest.entries[index].clone();
         if entry.status != "quarantined" || !wanted.contains(entry.id.as_str()) {
             continue;
         }
@@ -1197,7 +1293,8 @@ fn apply_quarantine_operation(
                 std::fs::remove_file(&vault)
             }
             .map_err(|error| error.to_string())?;
-            entry.status = "deleted".into();
+            manifest.entries[index].status = "deleted".into();
+            write_manifests(center, &manifest, owner)?;
             continue;
         }
         let original = PathBuf::from(&entry.original_path);
@@ -1208,7 +1305,7 @@ fn apply_quarantine_operation(
             if !operation.overwrite {
                 return Err(format!("RESTORE_CONFLICT:{}", entry.id));
             }
-            conflict_backups.push(quarantine_one(
+            let backup = quarantine_one(
                 data,
                 center,
                 &Candidate {
@@ -1220,7 +1317,11 @@ fn apply_quarantine_operation(
                     pid: None,
                 },
                 owner,
-            )?);
+            )?;
+            // Persist this reversible backup before attempting the restore. If the subsequent move
+            // fails, neither item becomes an unlisted orphan in the root-owned vault.
+            manifest.entries.push(backup);
+            write_manifests(center, &manifest, owner)?;
         }
         let parent = original
             .parent()
@@ -1228,13 +1329,20 @@ fn apply_quarantine_operation(
         if !parent.is_dir() {
             return Err("The original parent folder no longer exists.".into());
         }
+        let canonical_parent = std::fs::canonicalize(parent).map_err(|error| error.to_string())?;
+        if canonical_parent != parent || protected_path(&canonical_parent) {
+            return Err("The original parent folder now resolves somewhere unsafe.".into());
+        }
         std::fs::rename(&vault, &original).map_err(|error| error.to_string())?;
         #[cfg(unix)]
-        restore_unix_metadata(&original, entry.mode, entry.uid, entry.gid)?;
-        entry.status = "restored".into();
+        let metadata_result = restore_unix_metadata(&original, entry.mode, entry.uid, entry.gid);
+        #[cfg(not(unix))]
+        let metadata_result: Result<(), String> = Ok(());
+        manifest.entries[index].status = "restored".into();
+        write_manifests(center, &manifest, owner)?;
+        metadata_result?;
     }
-    manifest.entries.extend(conflict_backups);
-    write_manifest(center, &manifest, owner)
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1256,6 +1364,28 @@ struct Outcome {
     explanation: String,
     findings: Vec<String>,
     report_path: Option<String>,
+}
+
+fn spawn_guarded(
+    center: Arc<SecurityCenter>,
+    id: &'static str,
+    scan: impl FnOnce(Arc<SecurityCenter>) + Send + 'static,
+) {
+    let failure_center = center.clone();
+    std::thread::spawn(move || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan(center))).is_err() {
+            failure_center.finish(
+                id,
+                Outcome {
+                    state: "error",
+                    summary: "The scanner stopped unexpectedly before it could finish.".into(),
+                    explanation: "This incomplete result is not clean. Review the private logs, then retry the scan before taking any additional action.".into(),
+                    findings: Vec::new(),
+                    report_path: None,
+                },
+            );
+        }
+    });
 }
 
 fn run_network_scan(center: Arc<SecurityCenter>) {
@@ -1440,6 +1570,10 @@ fn run_zero_breach(center: Arc<SecurityCenter>, scanner: Arc<security_scan::Scan
     };
     security_scan::set_private_file(&json);
     security_scan::set_private_file(&text);
+    security_scan::set_private_file(&log_path);
+    give_file_to_user(&json, center.owner);
+    give_file_to_user(&text, center.owner);
+    give_file_to_user(&log_path, center.owner);
     center.progress(id, "Explaining the local result", 95, 5, 20, 2_000);
     center.finish(id, explain_zero_breach(&json, &text, status.code(), deep));
 }
@@ -1667,7 +1801,7 @@ mod tests {
             None,
         )
         .unwrap();
-        write_manifest(
+        write_manifests(
             &center,
             &QuarantineManifest {
                 version: 1,
@@ -1706,9 +1840,9 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut manifest = read_manifest(&center);
+        let mut manifest = read_private_manifest(&center);
         manifest.entries.push(entry.clone());
-        write_manifest(&center, &manifest, None).unwrap();
+        write_manifests(&center, &manifest, None).unwrap();
         apply_quarantine_operation(
             &center,
             &QuarantineOperation {
@@ -1720,7 +1854,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            read_manifest(&center)
+            read_private_manifest(&center)
                 .entries
                 .iter()
                 .find(|item| item.id == entry.id)
@@ -1728,6 +1862,59 @@ mod tests {
                 .status,
             "deleted"
         );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn public_quarantine_record_cannot_redirect_an_elevated_restore() {
+        let base =
+            std::env::temp_dir().join(format!("security-center-record-{}", uuid::Uuid::new_v4()));
+        let data = base.join("data");
+        let center = data.join("security/center");
+        let source = base.join("downloads");
+        std::fs::create_dir_all(&center).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        let original = source.join("xmrig");
+        std::fs::write(&original, b"payload").unwrap();
+        let entry = quarantine_one(
+            &data,
+            &center,
+            &Candidate {
+                path: original.clone(),
+                scanner: NETWORK_ID,
+                reason: "test rule".into(),
+                pid: None,
+            },
+            None,
+        )
+        .unwrap();
+        write_manifests(
+            &center,
+            &QuarantineManifest {
+                version: 1,
+                entries: vec![entry.clone()],
+            },
+            None,
+        )
+        .unwrap();
+
+        let redirected = base.join("must-not-be-written");
+        let mut public = read_public_manifest(&center);
+        public.entries[0].original_path = redirected.display().to_string();
+        let bytes = serde_json::to_vec(&public).unwrap();
+        write_private_owned(&public_manifest_path(&center), &bytes, None).unwrap();
+        apply_quarantine_operation(
+            &center,
+            &QuarantineOperation {
+                ids: vec![entry.id],
+                overwrite: false,
+            },
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&original).unwrap(), b"payload");
+        assert!(!redirected.exists());
         let _ = std::fs::remove_dir_all(base);
     }
 }

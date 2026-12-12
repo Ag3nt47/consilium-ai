@@ -1,10 +1,17 @@
 import { useEffect, useState } from "react";
 import { dateAndTime } from "./fmt";
-import { api, type SecurityCenterStatus, type SecurityScannerStatus, type SecurityScanStatus } from "./api";
+import { api, type QuarantineStatus, type SecurityCenterStatus, type SecurityScannerStatus, type SecurityScanStatus } from "./api";
 import { securityReviewPrompt } from "./security-review.mjs";
 
 function when(ms: number): string {
   return ms ? dateAndTime(ms) : "Never";
+}
+
+function bytes(value: number): string {
+  if (value >= 1024 * 1024 * 1024) return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  if (value >= 1024) return `${Math.ceil(value / 1024)} KB`;
+  return `${value} B`;
 }
 
 const STATE_LABEL: Record<SecurityScannerStatus["state"], string> = {
@@ -66,7 +73,7 @@ function ScannerCard({ scanner, reviewing, onReview }: {
       {scanner.report_path && <div className="muted small security-report">Private report: {scanner.report_path}</div>}
       {finished && (
         <button type="button" className="btn ghost small-btn" disabled={reviewing} onClick={() => onReview(scanner)}>
-          {reviewing ? "Sending to council…" : scanner.findings.length ? "Review / Block / Remove…" : "Ask council to explain…"}
+          {reviewing ? "Sending to council…" : "Ask council to explain…"}
         </button>
       )}
     </article>
@@ -78,6 +85,12 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
   const [note, setNote] = useState("");
   const [starting, setStarting] = useState(false);
   const [reviewing, setReviewing] = useState<string | null>(null);
+  const [quarantine, setQuarantine] = useState<QuarantineStatus>({ entries: [], total_size: 0 });
+  const [quarantineOpen, setQuarantineOpen] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [quarantineBusy, setQuarantineBusy] = useState(false);
+
+  const reloadQuarantine = () => api.securityQuarantineStatus().then(setQuarantine).catch((error) => setNote(String(error)));
 
   useEffect(() => {
     let disposed = false;
@@ -87,6 +100,7 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
         const next = await api.securityCenterStatus();
         if (disposed) return;
         setStatus(next);
+        if (!next.running) void reloadQuarantine();
         timer = window.setTimeout(poll, next.running ? 600 : 5_000);
       } catch (error) {
         if (!disposed) {
@@ -96,6 +110,7 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
       }
     };
     void poll();
+    void reloadQuarantine();
     return () => {
       disposed = true;
       window.clearTimeout(timer);
@@ -125,7 +140,51 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
       await onReview(securityReviewPrompt(scanner));
     } catch (error) {
       setNote(String(error));
+    } finally {
       setReviewing(null);
+    }
+  };
+
+  const restore = async (overwrite = false) => {
+    const ids = [...selected];
+    if (!ids.length) return;
+    setQuarantineBusy(true);
+    setNote("");
+    try {
+      const next = await api.securityQuarantineRestore(ids, overwrite);
+      setQuarantine(next);
+      setSelected(new Set());
+    } catch (error) {
+      const message = String(error);
+      if (!overwrite && message.includes("RESTORE_CONFLICT:")) {
+        const path = message.split("RESTORE_CONFLICT:", 2)[1] ?? "the original location";
+        if (window.confirm(`Something now exists at ${path}. Quarantine that item as a reversible backup, then restore the selected item?`)) {
+          setQuarantineBusy(false);
+          await restore(true);
+          return;
+        }
+      } else {
+        setNote(message);
+      }
+    } finally {
+      setQuarantineBusy(false);
+    }
+  };
+
+  const permanentlyDelete = async () => {
+    const chosen = quarantine.entries.filter((entry) => selected.has(entry.id));
+    if (!chosen.length) return;
+    const size = chosen.reduce((sum, entry) => sum + entry.size, 0);
+    if (!window.confirm(`Permanently delete ${chosen.length} quarantined item${chosen.length === 1 ? "" : "s"} (${bytes(size)})? This cannot be undone.`)) return;
+    setQuarantineBusy(true);
+    setNote("");
+    try {
+      setQuarantine(await api.securityQuarantineDelete(chosen.map((entry) => entry.id)));
+      setSelected(new Set());
+    } catch (error) {
+      setNote(String(error));
+    } finally {
+      setQuarantineBusy(false);
     }
   };
 
@@ -136,8 +195,8 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
           <div>
             <h2 id="security-center-title">Check PC Security</h2>
             <p className="muted small">
-              All three local scanners start together without administrator access. Results are evidence, not a guarantee.
-              Nothing is blocked or removed until the council verifies a hit and you approve one exact action.
+              Starting asks once for temporary administrator access, then all three scanners run together.
+              Their own high-confidence rules quarantine actionable hits automatically; AI explanations never choose what is changed.
             </p>
           </div>
           <button type="button" className="btn ghost" onClick={close}>Close</button>
@@ -146,6 +205,9 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
           <button type="button" className="btn primary" disabled={starting || status?.running} onClick={() => void start()}>
             {status?.running ? "Scanning…" : starting ? "Starting…" : "Run all scanners"}
           </button>
+          <button type="button" className="btn ghost" onClick={() => { setQuarantineOpen((open) => !open); void reloadQuarantine(); }}>
+            Quarantine{quarantine.entries.length ? ` (${quarantine.entries.length})` : ""}
+          </button>
           {status?.started_ms ? (
             <span className="muted small">
               Started {when(status.started_ms)}{status.finished_ms ? ` · finished ${when(status.finished_ms)}` : " · running simultaneously"}
@@ -153,13 +215,59 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
           ) : <span className="muted small">No security-center scan has run in this app session.</span>}
         </div>
         {note && <p className="error small" role="alert">{note}</p>}
+        {quarantineOpen && (
+          <section className="security-quarantine" aria-label="Quarantined security items">
+            <header>
+              <div><h3>Quarantine</h3><span className="muted small">{quarantine.entries.length} item{quarantine.entries.length === 1 ? "" : "s"} · {bytes(quarantine.total_size)}</span></div>
+              <label className="security-select-all">
+                <input
+                  type="checkbox"
+                  checked={quarantine.entries.length > 0 && selected.size === quarantine.entries.length}
+                  onChange={(event) => setSelected(event.target.checked ? new Set(quarantine.entries.map((entry) => entry.id)) : new Set())}
+                />
+                Select all
+              </label>
+            </header>
+            {quarantine.entries.length ? (
+              <div className="security-quarantine-list">
+                {quarantine.entries.map((entry) => (
+                  <label key={entry.id} className="security-quarantine-item">
+                    <input
+                      type="checkbox"
+                      checked={selected.has(entry.id)}
+                      onChange={(event) => setSelected((current) => {
+                        const next = new Set(current);
+                        if (event.target.checked) next.add(entry.id); else next.delete(entry.id);
+                        return next;
+                      })}
+                    />
+                    <span>
+                      <b>{entry.original_path.split(/[\\/]/).pop() || entry.original_path}</b>
+                      <small>{entry.original_path}</small>
+                      <small>{entry.detected_by} · {when(entry.quarantined_ms)} · {bytes(entry.size)}</small>
+                      <small>{entry.reason}</small>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            ) : <p className="muted small">No items are quarantined.</p>}
+            <div className="row">
+              <button type="button" className="btn ghost" disabled={!selected.size || quarantineBusy || status?.running} onClick={() => void restore()}>
+                Restore selected
+              </button>
+              <button type="button" className="btn danger" disabled={!selected.size || quarantineBusy || status?.running} onClick={() => void permanentlyDelete()}>
+                Delete selected permanently
+              </button>
+            </div>
+          </section>
+        )}
         <div className="security-scanner-grid">
           {(status?.scanners ?? []).map((scanner) => (
             <ScannerCard key={scanner.id} scanner={scanner} reviewing={reviewing === scanner.id} onReview={(item) => void review(item)} />
           ))}
         </div>
         <p className="muted small security-boundary-note">
-          Progress inside a blocking OS read is estimated and capped until that task really finishes. Reports stay on this computer unless you choose an AI review. Administrator access is requested only for a specific Block or Remove command, with its affected paths and rollback shown first.
+          Progress inside a blocking OS read is estimated and capped until that task really finishes. Reports stay on this computer unless you choose an AI review. Temporary administrator access ends with the scan. Restore and permanent deletion open a fresh native authorization prompt; quarantined items stay reversible until you explicitly delete them.
         </p>
       </section>
     </div>
@@ -216,7 +324,7 @@ export function SecurityScanSettings({ onReview }: { onReview?: (prompt: string)
       </button>
       <p className="muted small">
         Opens Zero Breach, crypto/bot-network checks and a deeper file/evidence scan together, with separate progress and explanations.
-        Scans are read-only; remediation always returns to the council and normal approval flow.
+        One native administrator prompt covers the simultaneous scan and automatic reversible quarantine; no standing access is kept.
       </p>
       <label className="toggle">
         <input type="checkbox" checked={status.enabled} disabled={busy} onChange={(event) => void save(event.target.checked)} />

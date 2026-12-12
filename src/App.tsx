@@ -2673,9 +2673,9 @@ export default function App() {
     }
   }
 
-  /** Sends one scanner's bounded, untrusted evidence to every current council member. The prompt
-   * requires verification and routes any exact remediation back through the existing approval
-   * boundary; Security Center itself never executes a block or removal. */
+  /** Sends one scanner's bounded, untrusted evidence to every current council member. Scanner
+   * rules—not AI prose—have already selected any automatic quarantine action; the council only
+   * explains the evidence and safest next step. */
   async function requestSecurityReview(prompt: string) {
     if (!current || !members.length) {
       throw new Error("Open a conversation with at least one council member first.");

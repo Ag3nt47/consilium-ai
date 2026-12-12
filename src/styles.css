@@ -5853,8 +5853,9 @@ button.attachment {
     animation: none;
   }
 }
-/* Settings → Check PC Security. Three read-only scanners run together; each card keeps whole-scan
-   progress, current-task progress and the explanation visibly separate. */
+/* Settings → Check PC Security. Three evidence scanners run together; each card keeps whole-scan
+   progress, current-task progress and the explanation visibly separate. High-confidence changes
+   use the separate reversible quarantine manager. */
 .security-center-open { margin-bottom: 6px; }
 .security-center-backdrop { z-index: 120; padding: 20px; }
 .security-center-modal {
@@ -5904,6 +5905,19 @@ button.attachment {
 .security-explainability p { margin: 6px 0 0; font-size: 11px; line-height: 1.5; }
 .security-report { margin: 9px 0; overflow-wrap: anywhere; }
 .security-boundary-note { margin: 14px 0 0; }
+.security-quarantine { margin: 12px 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in srgb, var(--panel) 92%, transparent); }
+.security-quarantine > header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
+.security-quarantine h3 { margin: 0 0 2px; font-size: 14px; }
+.security-select-all { display: flex; gap: 6px; align-items: center; font-size: 11px; }
+.security-quarantine-list { max-height: 245px; overflow: auto; border-block: 1px solid var(--border); margin-bottom: 10px; }
+.security-quarantine-item { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 9px; padding: 9px 4px; border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+.security-quarantine-item:last-child { border-bottom: 0; }
+.security-quarantine-item > input { margin-top: 3px; }
+.security-quarantine-item span { min-width: 0; display: grid; gap: 2px; }
+.security-quarantine-item b, .security-quarantine-item small { overflow-wrap: anywhere; }
+.security-quarantine-item b { font-size: 12px; }
+.security-quarantine-item small { color: var(--muted); font-size: 10px; }
+.btn.danger { color: #fecaca; border-color: color-mix(in srgb, #ef4444 62%, var(--border)); background: color-mix(in srgb, #ef4444 13%, transparent); }
 
 [data-theme="glass"] .security-scanner-card {
   border-color: rgba(255,255,255,.16); border-radius: 16px;
@@ -5912,6 +5926,7 @@ button.attachment {
   backdrop-filter: blur(18px) saturate(130%);
 }
 [data-theme="glass"] .security-progress-track > span { box-shadow: 0 0 9px #7dd3fc; }
+[data-theme="glass"] .security-quarantine { border-color: rgba(255,255,255,.16); background: rgba(15,23,42,.42); backdrop-filter: blur(16px) saturate(125%); }
 [data-theme="netrunner"] .security-scanner-card {
   border-radius: 0; border-color: rgba(0,240,255,.35); background: rgba(9,11,14,.94);
   clip-path: polygon(0 0, calc(100% - 11px) 0, 100% 11px, 100% 100%, 11px 100%, 0 calc(100% - 11px));
@@ -5920,6 +5935,7 @@ button.attachment {
 [data-theme="netrunner"] .security-explainability b { text-transform: uppercase; letter-spacing: .08em; }
 [data-theme="netrunner"] .security-progress-track { border-radius: 0; background: repeating-linear-gradient(90deg, #1f2a33 0 8px, transparent 8px 11px); }
 [data-theme="netrunner"] .security-progress-track > span { border-radius: 0; background: repeating-linear-gradient(90deg, #00f0ff 0 8px, transparent 8px 11px); transition-timing-function: steps(8, end); }
+[data-theme="netrunner"] .security-quarantine { border-radius: 0; border-color: rgba(0,240,255,.35); background: #090b0e; }
 [data-theme="retro84"] .security-scanner-card {
   border-color: rgba(255,42,133,.62); border-radius: 7px;
   background: linear-gradient(145deg, rgba(26,11,46,.96), rgba(59,13,84,.9));
@@ -5927,6 +5943,7 @@ button.attachment {
 }
 [data-theme="retro84"] .security-progress-track > span { background: linear-gradient(90deg, #ff2a85, #ffd166, #00f5d4); box-shadow: 0 0 8px rgba(255,42,133,.7); }
 [data-theme="retro84"] .security-explainability { border-color: #00f5d4; background: rgba(0,245,212,.06); }
+[data-theme="retro84"] .security-quarantine { border-color: rgba(255,42,133,.62); background: linear-gradient(145deg, rgba(26,11,46,.96), rgba(59,13,84,.9)); box-shadow: 0 0 10px rgba(255,42,133,.2); }
 
 @media (max-width: 900px) { .security-scanner-grid { grid-template-columns: 1fr; } .security-summary, .security-explainability { min-height: 0; } }
 @media (max-width: 600px) { .security-center-backdrop { padding: 8px; } .security-center-modal { width: calc(100vw - 16px); max-height: calc(100vh - 16px); } .security-center-header { flex-direction: column; } }
