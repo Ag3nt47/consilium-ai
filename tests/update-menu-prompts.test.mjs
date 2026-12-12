@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { folderContains, focusPrompt, updateAllPrompt } from "../src/update-menu-prompts.mjs";
+import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "../src/update-menu-prompts.mjs";
 
 test("folderContains accepts the folder and its descendants only", () => {
   assert.equal(folderContains("/u/Projects", "/u/Projects"), true);
@@ -22,4 +22,15 @@ test("update-all prompt lists the concrete inventory", () => {
   assert.match(text, /each of these 2 GitHub projects in \/p/);
   assert.match(text, /^- o\/a \(\/p\/a\)$/m);
   assert.match(text, /^- o\/b \(\/p\/b\)$/m);
+});
+
+test("focus scope is the project, the shared parent, or the root", () => {
+  const root = "/Users/me/Projects";
+  assert.equal(focusScope([{ path: "/Users/me/Projects/app", label: "app" }], root), "/Users/me/Projects/app");
+  assert.equal(
+    focusScope([{ path: "/Users/me/Projects/web/a", label: "a" }, { path: "/Users/me/Projects/web/b", label: "b" }], root),
+    "/Users/me/Projects/web",
+  );
+  assert.equal(focusScope([{ path: "/Users/me/Projects/a", label: "a" }, { path: "/Users/me/Projects/b", label: "b" }], root), root);
+  assert.equal(focusScope([{ path: "/a/x", label: "x" }, { path: "/b/y", label: "y" }], root), root);
 });

@@ -160,7 +160,7 @@ pub struct GithubProject {
 
 /// Folder levels below the root searched for projects (root's children are level 1).
 const INVENTORY_DEPTH: usize = 2;
-/// Directory entries examined in total, and projects returned, at most.
+/// Directory entries examined in total, and projects listed, at most (more is an error).
 const INVENTORY_ENTRIES: usize = 4000;
 const INVENTORY_PROJECTS: usize = 200;
 const INVENTORY_TIME: std::time::Duration = std::time::Duration::from_secs(3);
@@ -194,6 +194,11 @@ pub fn github_projects(root: &Path) -> Result<Vec<GithubProject>, String> {
             if git.is_dir() {
                 if let Some(slug) = github_of(&git) {
                     if !found.iter().any(|f| f.github.eq_ignore_ascii_case(&slug)) {
+                        if found.len() == INVENTORY_PROJECTS {
+                            return Err(format!(
+                                "The project folder has more than {INVENTORY_PROJECTS} GitHub projects; choose a narrower default folder."
+                            ));
+                        }
                         found.push(GithubProject { path: p.to_string_lossy().into_owned(), github: slug });
                     }
                 }
@@ -203,7 +208,6 @@ pub fn github_projects(root: &Path) -> Result<Vec<GithubProject>, String> {
         }
     }
     found.sort_by_key(|a| a.github.to_lowercase());
-    found.truncate(INVENTORY_PROJECTS);
     Ok(found)
 }
 
@@ -248,6 +252,28 @@ mod tests {
         let deeper = list(&root, Some(root.join("notes").to_str().unwrap())).unwrap();
         assert_eq!(deeper[0].name, "deeper");
         assert!(list(&root, Some(std::env::temp_dir().to_str().unwrap())).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inventory_refuses_rather_than_dropping_projects_past_the_cap() {
+        let root = std::env::temp_dir().join(format!("consilium-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let make = |n: usize| {
+            for i in 0..n {
+                let dir = root.join(format!("p{i:03}"));
+                if dir.exists() {
+                    continue;
+                }
+                std::fs::create_dir_all(dir.join(".git")).unwrap();
+                let cfg = format!("[remote \"origin\"]\n\turl = https://github.com/o/p{i}.git\n");
+                std::fs::write(dir.join(".git/config"), cfg).unwrap();
+            }
+        };
+        make(INVENTORY_PROJECTS);
+        assert_eq!(github_projects(&root).unwrap().len(), INVENTORY_PROJECTS);
+        make(INVENTORY_PROJECTS + 1);
+        assert!(github_projects(&root).unwrap_err().contains("narrower"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

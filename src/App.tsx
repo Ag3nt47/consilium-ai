@@ -52,7 +52,7 @@ import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
 import { UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
-import { folderContains, focusPrompt, updateAllPrompt } from "./update-menu-prompts.mjs";
+import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
@@ -2596,7 +2596,18 @@ export default function App() {
   // Each resolves only once the council has the message; failures reject so the menu shows them.
   async function focusProjects(picks: ProjectPick[]) {
     if (!current || !members.length) throw new Error("Open a conversation with council members first.");
-    await api.send(current, focusPrompt(picks), members.map((member) => member.id), 1);
+    const root = council?.default_workspace ?? meta?.workspace ?? null;
+    if (!root) throw new Error("Choose a default project folder in Settings first.");
+    let target = current;
+    if (!picks.every((pick) => folderContains(meta?.workspace, pick.path))) {
+      // This conversation can't reach a chosen project: focus in a new one scoped to the picks.
+      const fresh = await api.create();
+      await api.setWorkspace(fresh.id, focusScope(picks, root));
+      await refreshList();
+      setCurrent(fresh.id);
+      target = fresh.id;
+    }
+    await api.send(target, focusPrompt(picks), members.map((member) => member.id), 1);
     setToast(picks.length === 1 ? `Council focused on ${picks[0].label}` : `Council focused on ${picks.length} projects`);
     setTimeout(() => setToast(null), 3000);
   }
@@ -3891,7 +3902,7 @@ export default function App() {
                   + Add project folder
                 </button>
               )}
-              <ProjectVersions workspace={meta?.workspace ?? council?.default_workspace ?? null} />
+              <ProjectVersions workspace={council?.default_workspace ?? meta?.workspace ?? null} />
               <CiBadge workspace={meta?.workspace ?? council?.default_workspace ?? null} />
             </div>
           </div>

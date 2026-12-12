@@ -9,6 +9,20 @@ export function folderContains(parent, child) {
   return b === a || b.startsWith(`${a}/`);
 }
 
+/**
+ * Folder a focus request must run in: the project itself for one pick, otherwise the deepest
+ * folder holding every pick (never above `root`, which is used when they share nothing deeper).
+ */
+export function focusScope(picks, root) {
+  const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (picks.length === 1) return picks[0].path;
+  const parts = picks.map((p) => norm(p.path).split("/"));
+  const common = [];
+  for (let i = 0; parts.every((x) => i < x.length && x[i] === parts[0][i]); i++) common.push(parts[0][i]);
+  const shared = common.join("/");
+  return shared && folderContains(root, shared) ? shared : root;
+}
+
 /** "Project focus" message for one or several chosen projects. */
 export function focusPrompt(picks) {
   const list = picks.map((p) => `${p.label} (${p.path})`).join("; ");
