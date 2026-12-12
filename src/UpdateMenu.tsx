@@ -94,8 +94,13 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
 
   const label = (e: ProjectEntry) => e.github ?? e.name;
   const pickOf = (e: ProjectEntry) => ({ path: e.path, label: label(e) });
-  const choose = (e: ProjectEntry, add: boolean) => {
-    if (add || selected.size > 0) toggle(pickOf(e));
+  // Only checkouts are projects. A plain folder is a container: activating it opens it.
+  const expand = (e: ProjectEntry, byKey: boolean) => {
+    if (e.has_children) setOpen({ entry: e, byKey });
+  };
+  const choose = (e: ProjectEntry, add: boolean, byKey: boolean) => {
+    if (!e.repo) expand(e, byKey);
+    else if (add) toggle(pickOf(e));
     else focus([pickOf(e)]);
   };
   const closeChild = () => {
@@ -110,16 +115,16 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
         moveFocus(list.current, ev.key);
         break;
       case "ArrowLeft":
-        if (e.has_children) setOpen({ entry: e, byKey: true });
+        expand(e, true);
         break;
       case "ArrowRight": case "Escape":
         back();
         break;
       case "Enter":
-        choose(e, false);
+        choose(e, false, true);
         break;
       case " ":
-        toggle(pickOf(e));
+        choose(e, true, true);
         break;
       default:
         return;
@@ -136,13 +141,13 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
         {error && <li className="folder-note error" role="alert">{error}</li>}
         {entries?.length === 0 && <li className="folder-note" role="none">No folders here</li>}
         {entries?.map((e, i) => {
-          const picked = selected.has(e.path);
+          const picked = e.repo && selected.has(e.path);
           const expanded = open?.entry.path === e.path;
           return (
             <li key={e.path} role="none">
               <div
-                role="menuitemcheckbox"
-                aria-checked={picked}
+                role={e.repo ? "menuitemcheckbox" : "menuitem"}
+                aria-checked={e.repo ? picked : undefined}
                 aria-haspopup={e.has_children ? "menu" : undefined}
                 aria-expanded={e.has_children ? expanded : undefined}
                 tabIndex={i === 0 ? 0 : -1}
@@ -152,16 +157,20 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
                 onMouseEnter={() => hover(e)}
                 onKeyDown={(ev) => onKey(ev, e)}
                 onClick={(ev) => {
-                  // A click on the tick box, or Cmd/Ctrl/Shift-click, adds to the selection;
-                  // a plain click focuses the council on this one.
+                  // On a project, a click on the tick box or Cmd/Ctrl/Shift-click adds to the
+                  // selection and a plain click focuses the council on it. A folder just opens.
                   const onBox = (ev.target as HTMLElement).closest(".folder-check");
                   const onChevron = (ev.target as HTMLElement).closest(".folder-chevron");
                   if (onChevron && e.has_children) setOpen(expanded ? null : { entry: e, byKey: false });
-                  else choose(e, Boolean(onBox) || ev.metaKey || ev.ctrlKey || ev.shiftKey);
+                  else choose(e, Boolean(onBox) || ev.metaKey || ev.ctrlKey || ev.shiftKey, false);
                 }}
-                title={`${e.path}${e.github ? `\nGitHub: ${e.github}` : ""}\nClick or Enter to focus the council here; tick, Space or ⌘/Ctrl-click to choose several.`}
+                title={e.repo
+                  ? `${e.path}${e.github ? `\nGitHub: ${e.github}` : ""}\nClick or Enter to focus the council here; tick, Space or ⌘/Ctrl-click to choose several.`
+                  : `${e.path}\nClick, Enter or hover to open this folder.`}
               >
-                <span className={`folder-check${picked ? " on" : ""}`} aria-hidden>{picked ? "✓" : ""}</span>
+                {e.repo
+                  ? <span className={`folder-check${picked ? " on" : ""}`} aria-hidden>{picked ? "✓" : ""}</span>
+                  : <span className="folder-check none" aria-hidden />}
                 <span className={`folder-icon${e.repo ? " repo" : ""}`} aria-hidden>{e.repo ? "◆" : "▣"}</span>
                 <span className="folder-name">{e.name}</span>
                 {worktrees && <span className="folder-tag">worktree</span>}
