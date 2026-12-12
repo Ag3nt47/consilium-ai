@@ -82,6 +82,7 @@ pub struct RemediationCandidate {
 /// One established outbound connection owned by an exact known miner process.  Common pool ports
 /// alone remain low-confidence evidence and are never returned here.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub struct NetworkBlockCandidate {
     pub address: IpAddr,
     pub port: u16,

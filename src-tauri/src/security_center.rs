@@ -23,6 +23,42 @@ const DEEP_ID: &str = "deep-malware";
 const ZERO_STEPS: u8 = 8;
 const APP_ID: &str = "io.github.ag3nt47.consilium";
 
+#[cfg(windows)]
+fn windows_known_folder_path(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    let mut raw = std::ptr::null_mut();
+    let result = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw) };
+    if result < 0 || raw.is_null() {
+        return None;
+    }
+    let mut len = 0;
+    while unsafe { *raw.add(len) } != 0 {
+        len += 1;
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(unsafe {
+        std::slice::from_raw_parts(raw, len)
+    }));
+    unsafe { CoTaskMemFree(raw.cast()) };
+    Some(path)
+}
+
+#[cfg(windows)]
+fn windows_system_directory() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = vec![0_u16; 32_768];
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        PathBuf::from(r"C:\Windows\System32")
+    } else {
+        PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]))
+    }
+}
+
 fn system_center_root() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -32,8 +68,8 @@ fn system_center_root() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        return std::env::var_os("ProgramData")
-            .map(PathBuf::from)
+        use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
+        return windows_known_folder_path(&FOLDERID_ProgramData)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
             .join("Consilium")
             .join("SecurityCenter");
@@ -405,6 +441,7 @@ impl SecurityCenter {
         self: &Arc<Self>,
         zero_breach: PathBuf,
         reports: PathBuf,
+        home: PathBuf,
     ) -> Result<SecurityCenterStatus, String> {
         {
             let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
@@ -431,14 +468,15 @@ impl SecurityCenter {
 
         let quick_tool = zero_breach.clone();
         let quick_reports = reports.clone();
+        let quick_home = home.clone();
         spawn_guarded(self.clone(), ZERO_ID, move |center| {
-            run_zero_breach(center, quick_tool, quick_reports, false)
+            run_zero_breach(center, quick_tool, quick_reports, quick_home, false)
         });
 
         spawn_guarded(self.clone(), NETWORK_ID, run_network_scan);
 
         spawn_guarded(self.clone(), DEEP_ID, move |center| {
-            run_zero_breach(center, zero_breach, reports, true)
+            run_zero_breach(center, zero_breach, reports, home, true)
         });
         self.persist();
         Ok(self.status())
@@ -747,7 +785,9 @@ fn launch_elevated(launch: &WorkerLaunch) -> Result<Child, String> {
             powershell_quote(&launch.executable.display().to_string()),
             powershell_quote(&args),
         );
-        return Command::new("powershell.exe")
+        return Command::new(
+            windows_system_directory().join("WindowsPowerShell/v1.0/powershell.exe"),
+        )
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .creation_flags(0x0800_0000)
             .stdin(Stdio::null())
@@ -966,8 +1006,153 @@ fn validate_user_data(data: &str, uid: u32, home: &Path) -> Result<PathBuf, Stri
 
 fn prepare_system_root(root: &Path) -> Result<(), String> {
     let parent = root.parent().ok_or("invalid system security folder")?;
+    #[cfg(windows)]
+    secure_create_dir(parent, 0o711, false)?;
+    #[cfg(not(windows))]
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     secure_create_dir(root, 0o711, false)
+}
+
+/// Applies a protected Windows DACL while holding an unshared handle to the exact object.  The
+/// handle blocks rename/substitution during the ACL change, and `OPEN_REPARSE_POINT` plus the
+/// handle metadata check refuses junctions and symlinks.  Only SYSTEM and Administrators can
+/// write; public status files get read access and traversal directories get execute access.
+#[cfg(windows)]
+fn windows_harden_path(path: &Path, mode: u32, directory: bool) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    };
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if directory {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "couldn't lock the Windows security path (error {})",
+            unsafe { GetLastError() }
+        ));
+    }
+    let result = (|| {
+        let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut information) } == 0 {
+            return Err(format!(
+                "couldn't inspect the locked Windows security path (error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("refused a Windows reparse point in the security store".into());
+        }
+
+        let admin_aces = if directory {
+            "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        } else {
+            "(A;;FA;;;SY)(A;;FA;;;BA)"
+        };
+        let public_ace = if mode & 0o004 != 0 {
+            if directory {
+                "(A;;GRGX;;;AU)"
+            } else {
+                "(A;;GR;;;AU)"
+            }
+        } else if directory && mode & 0o001 != 0 {
+            "(A;;GX;;;AU)"
+        } else {
+            ""
+        };
+        let sddl = format!("O:BAG:BAD:P{admin_aces}{public_ace}");
+        let mut sddl_wide: Vec<u16> = sddl.encode_utf16().collect();
+        sddl_wide.push(0);
+        let mut descriptor = std::ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(format!(
+                "couldn't build the protected Windows ACL (error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        let applied = (|| {
+            let mut owner = std::ptr::null_mut();
+            let mut group = std::ptr::null_mut();
+            let mut dacl = std::ptr::null_mut();
+            let mut defaulted = 0;
+            let mut present = 0;
+            if unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) } == 0
+                || unsafe { GetSecurityDescriptorGroup(descriptor, &mut group, &mut defaulted) }
+                    == 0
+                || unsafe {
+                    GetSecurityDescriptorDacl(
+                        descriptor,
+                        &mut present,
+                        &mut dacl,
+                        &mut defaulted,
+                    )
+                } == 0
+                || present == 0
+                || dacl.is_null()
+            {
+                return Err("couldn't read the protected Windows ACL template".into());
+            }
+            let result = unsafe {
+                SetSecurityInfo(
+                    handle,
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION
+                        | GROUP_SECURITY_INFORMATION
+                        | DACL_SECURITY_INFORMATION
+                        | PROTECTED_DACL_SECURITY_INFORMATION,
+                    owner,
+                    group,
+                    dacl,
+                    std::ptr::null(),
+                )
+            };
+            if result != 0 {
+                return Err(format!("couldn't protect the Windows security path (error {result})"));
+            }
+            Ok(())
+        })();
+        unsafe { LocalFree(descriptor) };
+        applied
+    })();
+    unsafe { CloseHandle(handle) };
+    result
 }
 
 fn secure_create_dir(path: &Path, mode: u32, exclusive: bool) -> Result<(), String> {
@@ -1007,6 +1192,8 @@ fn secure_create_dir(path: &Path, mode: u32, exclusive: bool) -> Result<(), Stri
     }
     #[cfg(not(unix))]
     let _ = mode;
+    #[cfg(windows)]
+    windows_harden_path(path, mode, true)?;
     let canonical = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     if canonical != path {
@@ -1047,7 +1234,42 @@ fn write_root_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     #[cfg(not(unix))]
     let _ = mode;
     drop(file);
-    std::fs::rename(&temp, path).map_err(|error| error.to_string())
+    #[cfg(not(windows))]
+    std::fs::rename(&temp, path).map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let wide = |value: &Path| {
+            value
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>()
+        };
+        let from = wide(&temp);
+        let to = wide(path);
+        if unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!(
+                "couldn't replace the protected Windows state file (error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+    }
+    #[cfg(windows)]
+    windows_harden_path(path, mode, false)?;
+    Ok(())
 }
 
 /// Private CLI worker. It is harmless without OS elevation: it has no way to acquire privileges
@@ -1106,7 +1328,7 @@ fn worker_run(args: &[String]) -> Result<(), String> {
     #[cfg(windows)]
     std::env::set_var("USERPROFILE", &home);
     let center = SecurityCenter::worker(data.clone(), center_root.clone(), run.join("status.json"));
-    center.start_local(staged_tool, reports)?;
+    center.start_local(staged_tool, reports, home.clone())?;
     while center.memory_status().running {
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -1298,6 +1520,23 @@ fn apply_network_blocks(
         return Ok(Vec::new());
     }
     let mut manifest = read_network_manifest(center_root);
+    let pf_is_enabled = pf_enabled();
+    let anchor_is_loaded = pf_is_enabled && pf_anchor_loaded();
+    if manifest
+        .pf_token
+        .as_deref()
+        .is_some_and(|token| !pf_token_live(token))
+    {
+        manifest.pf_token = None;
+    }
+    if !anchor_is_loaded {
+        // PF rules and enable references do not survive a restart.  Stale public entries must not
+        // claim protection is active, and a newly observed endpoint must be eligible for a fresh
+        // reversible block in this pass.
+        for entry in &mut manifest.blocks {
+            entry.active = false;
+        }
+    }
     let mut added = Vec::new();
     for candidate in candidates {
         let address = candidate.address.to_string();
@@ -1327,7 +1566,7 @@ fn apply_network_blocks(
     if added.is_empty() {
         return Ok(Vec::new());
     }
-    if manifest.pf_token.is_none() && !pf_enabled() {
+    if manifest.pf_token.is_none() && !pf_is_enabled {
         manifest.pf_token = Some(pf_enable()?);
         // Persist the reference token immediately.  If the worker is interrupted before loading
         // the anchor, the next administrator operation can still release the PF reference.
@@ -1401,6 +1640,25 @@ fn pf_enabled() -> bool {
                 .any(|line| line.trim().starts_with("Status: Enabled"))
         })
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn pf_anchor_loaded() -> bool {
+    pf_command(
+        &["-a", "com.apple/consilium-security", "-s", "rules"],
+        None,
+    )
+    .map(|rules| !rules.trim().is_empty())
+    .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn pf_token_live(token: &str) -> bool {
+    !token.is_empty()
+        && token.chars().all(|character| character.is_ascii_hexdigit())
+        && pf_command(&["-s", "References"], None)
+            .map(|references| references.split_whitespace().any(|field| field == token))
+            .unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]
@@ -1641,6 +1899,45 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
     use std::os::fd::AsRawFd;
     let source_parent_fd = open_dir(source_parent)?;
     let destination_parent_fd = open_dir(destination_parent)?;
+    let opened_dir_path = |fd: i32| -> Result<PathBuf, String> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut buffer = vec![0_u8; libc::PATH_MAX as usize];
+            if unsafe { libc::fcntl(fd, libc::F_GETPATH, buffer.as_mut_ptr()) } < 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let len = buffer
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(buffer.len());
+            Ok(PathBuf::from(std::ffi::OsString::from_vec(
+                buffer[..len].to_vec(),
+            )))
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                .map_err(|error| error.to_string())
+        }
+    };
+    let checked_source_parent = std::fs::canonicalize(opened_dir_path(
+        source_parent_fd.as_raw_fd(),
+    )?)
+    .map_err(|error| error.to_string())?;
+    let checked_destination_parent = std::fs::canonicalize(opened_dir_path(
+        destination_parent_fd.as_raw_fd(),
+    )?)
+    .map_err(|error| error.to_string())?;
+    if checked_source_parent != source_parent
+        || checked_destination_parent != destination_parent
+        || (protected_path(&checked_source_parent)
+            && !checked_source_parent.starts_with(system_center_root()))
+        || (protected_path(&checked_destination_parent)
+            && !checked_destination_parent.starts_with(system_center_root()))
+    {
+        return Err("a move parent changed or resolved into a protected path".into());
+    }
     let source_fd = unsafe {
         libc::openat(
             source_parent_fd.as_raw_fd(),
@@ -1743,14 +2040,27 @@ fn protected_path(path: &Path) -> bool {
             .to_string_lossy()
             .replace('/', "\\")
             .to_ascii_lowercase();
-        let roots = [
-            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
-            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()),
-            std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into()),
-            std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()),
-        ];
+        use windows_sys::Win32::UI::Shell::{
+            FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
+        };
+        let mut roots = vec![windows_system_directory()
+            .parent()
+            .unwrap_or_else(|| Path::new(r"C:\Windows"))
+            .to_path_buf()];
+        roots.extend(
+            [
+                windows_known_folder_path(&FOLDERID_ProgramFiles),
+                windows_known_folder_path(&FOLDERID_ProgramFilesX86),
+                windows_known_folder_path(&FOLDERID_ProgramData),
+            ]
+            .into_iter()
+            .flatten(),
+        );
         return roots.iter().any(|root| {
-            let root = root.replace('/', "\\").to_ascii_lowercase();
+            let root = root
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
             folded == root || folded.starts_with(&(root + "\\"))
         });
     }
@@ -2010,9 +2320,15 @@ fn undo_network_blocks(center: &Path, ids: &[String]) -> Result<(), String> {
         return Err("none of the selected network blocks is active".into());
     }
     if after == 0 {
-        pf_command(&["-a", "com.apple/consilium-security", "-F", "rules"], None)?;
+        if pf_enabled() && pf_anchor_loaded() {
+            pf_command(&["-a", "com.apple/consilium-security", "-F", "rules"], None)?;
+        }
         if let Some(token) = manifest.pf_token.take() {
-            pf_disable(&token)?;
+            // A reference is process/boot scoped. A stale token after restart is already released
+            // and must not prevent removing the obsolete manifest entry.
+            if pf_token_live(&token) {
+                let _ = pf_disable(&token);
+            }
         }
     } else {
         load_pf_rules(&manifest)?;
@@ -2257,7 +2573,13 @@ fn run_network_scan(center: Arc<SecurityCenter>) {
     );
 }
 
-fn run_zero_breach(center: Arc<SecurityCenter>, tool: PathBuf, reports: PathBuf, deep: bool) {
+fn run_zero_breach(
+    center: Arc<SecurityCenter>,
+    tool: PathBuf,
+    reports: PathBuf,
+    home: PathBuf,
+    deep: bool,
+) {
     let id = if deep { DEEP_ID } else { ZERO_ID };
     center.progress(id, "Verifying pinned scanner", 0, 5, 0, 2_000);
     let started = crate::store::now_ms();
@@ -2280,7 +2602,25 @@ fn run_zero_breach(center: Arc<SecurityCenter>, tool: PathBuf, reports: PathBuf,
             return;
         }
     };
-    let mut command = security_scan::command_for(&tool);
+    let mut command = match security_scan::privileged_command_for(&tool, &home) {
+        Ok(command) => command,
+        Err(error) => {
+            center.finish(
+                id,
+                Outcome {
+                    state: "unavailable",
+                    summary: clean_text(&error, 500),
+                    explanation: "The elevated worker refused an interpreter that was not fixed and operating-system controlled. The other scanners continue independently."
+                        .into(),
+                    findings: Vec::new(),
+                    report_path: None,
+                    candidates: Vec::new(),
+                    network_candidates: Vec::new(),
+                },
+            );
+            return;
+        }
+    };
     if deep {
         command.args(["--scan-type", "full"]);
     } else {

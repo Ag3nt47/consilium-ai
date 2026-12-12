@@ -444,6 +444,276 @@ pub(crate) fn command_for(tool: &Path) -> Command {
     }
 }
 
+#[cfg(windows)]
+fn windows_known_folder_path(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    let mut raw = std::ptr::null_mut();
+    if unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw) } < 0
+        || raw.is_null()
+    {
+        return None;
+    }
+    let mut len = 0;
+    while unsafe { *raw.add(len) } != 0 {
+        len += 1;
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(unsafe {
+        std::slice::from_raw_parts(raw, len)
+    }));
+    unsafe { CoTaskMemFree(raw.cast()) };
+    Some(path)
+}
+
+#[cfg(windows)]
+fn windows_system_directory() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = vec![0_u16; 32_768];
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        PathBuf::from(r"C:\Windows\System32")
+    } else {
+        PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]))
+    }
+}
+
+/// True only when the exact Windows file/directory is not a reparse point, is owned by SYSTEM or
+/// Administrators, and grants no write-like ACE to another identity.  This is deliberately more
+/// restrictive than ordinary Program Files policy because this executable will run elevated.
+#[cfg(windows)]
+fn windows_admin_controlled(path: &Path, directory: bool) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, LocalFree, GENERIC_ALL, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        GetAce, GetAclInformation, IsWellKnownSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
+        ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+        FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+        OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    };
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if directory {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let trusted = (|| {
+        let mut file: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut file) } == 0
+            || file.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return false;
+        }
+        let mut owner = std::ptr::null_mut();
+        let mut dacl = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        if unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        } != 0
+            || descriptor.is_null()
+            || owner.is_null()
+            || dacl.is_null()
+        {
+            if !descriptor.is_null() {
+                unsafe { LocalFree(descriptor) };
+            }
+            return false;
+        }
+        let result = (|| {
+            if unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } == 0
+                && unsafe { IsWellKnownSid(owner, WinLocalSystemSid) } == 0
+            {
+                return false;
+            }
+            let mut size: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            } == 0
+            {
+                return false;
+            }
+            let dangerous = GENERIC_ALL
+                | GENERIC_WRITE
+                | DELETE
+                | WRITE_DAC
+                | WRITE_OWNER
+                | FILE_WRITE_DATA
+                | FILE_APPEND_DATA
+                | FILE_WRITE_EA
+                | FILE_WRITE_ATTRIBUTES
+                | FILE_DELETE_CHILD;
+            for index in 0..size.AceCount {
+                let mut raw = std::ptr::null_mut();
+                if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
+                    return false;
+                }
+                let header = unsafe { &*(raw as *const ACE_HEADER) };
+                // ACCESS_ALLOWED, ACCESS_ALLOWED_OBJECT, and their callback variants.
+                if ![0_u8, 5, 9, 11].contains(&header.AceType) {
+                    continue;
+                }
+                let mask = unsafe { *(raw.cast::<u8>().add(4).cast::<u32>()) };
+                if mask & dangerous == 0 {
+                    continue;
+                }
+                if header.AceType != 0 {
+                    return false;
+                }
+                let allowed = unsafe { &*(raw as *const ACCESS_ALLOWED_ACE) };
+                let sid = (&allowed.SidStart as *const u32).cast_mut().cast();
+                if unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) } == 0
+                    && unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } == 0
+                {
+                    return false;
+                }
+            }
+            true
+        })();
+        unsafe { LocalFree(descriptor) };
+        result
+    })();
+    unsafe { CloseHandle(handle) };
+    trusted
+}
+
+#[cfg(windows)]
+fn trusted_windows_python() -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86};
+
+    let mut candidates = Vec::new();
+    for root in [
+        windows_known_folder_path(&FOLDERID_ProgramFiles),
+        windows_known_folder_path(&FOLDERID_ProgramFilesX86),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.starts_with("python") {
+                continue;
+            }
+            let directory = entry.path();
+            let executable = directory.join("python.exe");
+            if executable.is_file()
+                && windows_admin_controlled(&directory, true)
+                && windows_admin_controlled(&executable, false)
+            {
+                candidates.push(executable);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.pop()
+}
+
+/// Builds the command used by the short-lived administrator worker.  Privileged execution must
+/// never resolve an interpreter from the requesting user's PATH: same-user malware can replace a
+/// per-user Python while the authorization prompt is open.  Unix installations use the fixed,
+/// operating-system-managed interpreter and a minimal environment. Windows accepts only a
+/// system-wide Program Files interpreter whose owner and ACL are administrator-controlled.
+pub(crate) fn privileged_command_for(tool: &Path, home: &Path) -> Result<Command, String> {
+    if !tool
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("py"))
+    {
+        return Err("the privileged scanner must be the reviewed Python source file".into());
+    }
+
+    #[cfg(windows)]
+    {
+        let python = trusted_windows_python().ok_or(
+            "Zero Breach's elevated pass needs an administrator-managed Program Files Python on Windows; user PATH interpreters are refused.",
+        )?;
+        let system = windows_system_directory();
+        let windows = system.parent().unwrap_or_else(|| Path::new(r"C:\Windows"));
+        let mut command = Command::new(python);
+        command
+            .env_clear()
+            .env("PATH", &system)
+            .env("SystemRoot", windows)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .current_dir(tool.parent().ok_or("the staged scanner has no parent folder")?)
+            .args(["-I", "-B", "-X", "utf8"])
+            .arg(tool);
+        return Ok(hide_console(command));
+    }
+
+    #[cfg(unix)]
+    {
+        let python = Path::new("/usr/bin/python3");
+        let metadata = std::fs::symlink_metadata(python)
+            .map_err(|error| format!("The protected Python interpreter is unavailable: {error}"))?;
+        if !metadata.is_file() && !metadata.file_type().is_symlink() {
+            return Err("The protected Python interpreter is not a file.".into());
+        }
+        let resolved = std::fs::canonicalize(python)
+            .map_err(|error| format!("The protected Python interpreter is invalid: {error}"))?;
+        if !resolved.starts_with("/usr") || resolved.starts_with("/usr/local") {
+            return Err(
+                "The protected Python interpreter resolves outside the operating-system Python tree."
+                    .into(),
+            );
+        }
+        let mut command = Command::new(python);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", home)
+            .args(["-I", "-B", "-X", "utf8"])
+            .arg(tool);
+        Ok(hide_console(command))
+    }
+}
+
 /// The scan runs in the background while the computer is idle; on Windows a console program
 /// started from a GUI app gets its own visible window unless told not to.
 #[cfg_attr(not(windows), allow(unused_mut))]
@@ -765,6 +1035,34 @@ mod tests {
             .collect();
         assert_eq!(&args[..4], &["-I", "-B", "-X", "utf8"]);
         assert_eq!(args.last().map(String::as_str), Some("scanner.py"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn privileged_python_is_fixed_and_does_not_inherit_the_user_path() {
+        let command = super::privileged_command_for(
+            std::path::Path::new("scanner.py"),
+            std::path::Path::new("/Users/security-test"),
+        )
+        .unwrap();
+        assert_eq!(command.get_program(), "/usr/bin/python3");
+        let environment: std::collections::BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            environment.get("PATH").and_then(|value| value.as_deref()),
+            Some("/usr/bin:/bin:/usr/sbin:/sbin")
+        );
+        assert_eq!(
+            environment.get("HOME").and_then(|value| value.as_deref()),
+            Some("/Users/security-test")
+        );
     }
 
     #[test]
