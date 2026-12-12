@@ -53,6 +53,7 @@ import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visuali
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
+import { readyToApply, saveResume, takeResume } from "./auto-ui-apply.mjs";
 import { installHoverTips } from "./tooltip";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
@@ -116,7 +117,7 @@ const backdropModes = { rain: "Matrix code rain", static: "Static glass", stealt
 const defaultBackdrop: BackdropPrefs = { enabled: false, mode: "rain", filter: "all", opacity: 22, speed: 100, fps: 30 };
 const nextBackdrop = (mode: BackdropMode): BackdropMode => mode === "rain" ? "static" : mode === "static" ? "stealth" : "rain";
 
-type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs };
+type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; autoApplyUi: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs };
 const PREFS_KEY = "consilium.prefs";
 /** macOS shows one update button in the main window: no banner, no separate Request / Apply /
  *  Update Now buttons and no sidebar emblem. Updates there come from GitHub's releases. */
@@ -125,7 +126,7 @@ const REQUEST_FLOOR_KEY = "consilium.request-floor.v2";
 
 function loadPrefs(): Prefs {
   // New installs start in Netrunner; anyone who has already picked a theme keeps it.
-  const defaults: Prefs = { theme: "netrunner", effects: true, autoUpdate: true, bingWallpaper: true, dailyTokenWarning: 0, backdrop: defaultBackdrop };
+  const defaults: Prefs = { theme: "netrunner", effects: true, autoUpdate: true, autoApplyUi: true, bingWallpaper: true, dailyTokenWarning: 0, backdrop: defaultBackdrop };
   // Demo mode (README screenshots) uses Netrunner unless ?theme= says otherwise.
   if (!IN_APP) return { ...defaults, theme: knownTheme(demoTheme) ? demoTheme! : "netrunner", autoUpdate: false };
   try {
@@ -137,6 +138,9 @@ function loadPrefs(): Prefs {
     return defaults;
   }
 }
+
+// Where the human was before a screen update reloaded the page by itself (read once, at load).
+const RESUME = IN_APP ? takeResume(sessionStorage) : null;
 
 function savePrefs(p: Prefs) {
   try {
@@ -1415,6 +1419,7 @@ const DraftBox = memo(
               onPasteFiles(files);
             }
           }}
+          data-draft=""
           placeholder="Message the council…  (Enter to send, Shift+Enter for a new line; drop or paste files to attach)"
           onChange={(e) => update(e.target.value)}
           onKeyDown={(e) => {
@@ -1488,7 +1493,7 @@ export default function App() {
   const [turn, setTurn] = useState<TurnState | null>(null);
   const [activities, setActivities] = useState<Record<string, AgentActivity>>({});
   const draftBox = useRef<DraftHandle>(null);
-  const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? "" : demoDraft).trim());
+  const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? RESUME?.draft ?? "" : demoDraft).trim());
   const setDraft = useCallback((text: string) => draftBox.current?.set(text), []);
   // The reply arrow on a message: addresses its sender (an AI on this computer) and quotes it in
   // the prompt box, keeping whatever was already typed below the quote.
@@ -1643,7 +1648,13 @@ export default function App() {
 
   // Confirms this page started, so an instantly applied screen update isn't rolled back.
   useEffect(() => {
-    api.uiLoaded().catch(() => undefined);
+    api.uiLoaded()
+      .then((version) => {
+        if (!RESUME) return;
+        setToast(`Screen updated${version ?? RESUME.version ? ` to ${version ?? RESUME.version}` : ""}, no restart needed`);
+        setTimeout(() => setToast(null), 4000);
+      })
+      .catch(() => undefined);
   }, []);
 
   // A staged build is a file check, so checking it is cheap. Check every few
@@ -1683,12 +1694,46 @@ export default function App() {
     setUpdating(true);
     try {
       await api.uiUpdateApply();
+      // Reopen the same conversation and draft on the new screen.
+      saveResume(sessionStorage, { conversation: currentRef.current, draft: draftBox.current?.get() ?? "", version: stagedUi?.version ?? null });
       window.location.reload();
     } catch (e) {
       setUpdating(false);
       alert(`Screen update failed: ${e}`);
     }
   };
+
+  // Screen-only updates apply by themselves (Settings → Updates) once the human has paused for a
+  // moment, with no dialog open and nothing half-typed outside the draft. The open conversation
+  // and the draft come back after the reload.
+  const lastActivity = useRef(Date.now());
+  const autoApply = useRef<() => void>(() => undefined);
+  autoApply.current = () => {
+    const active = document.activeElement as HTMLElement | null;
+    const editable = active && (active.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName));
+    const ready = readyToApply({
+      enabled: prefs.autoApplyUi,
+      staged: Boolean(stagedUi) && !staged,
+      updating,
+      dialogOpen: Boolean(document.querySelector('[aria-modal="true"]')),
+      editingOther: Boolean(editable && !active!.hasAttribute("data-draft")),
+      reading: !followRef.current,
+      idleMs: Date.now() - lastActivity.current,
+    });
+    if (!ready) return;
+    void applyUi();
+  };
+  useEffect(() => {
+    if (!IN_APP || !prefs.autoApplyUi || !stagedUi || staged) return;
+    const touch = () => { lastActivity.current = Date.now(); };
+    const events = ["keydown", "pointerdown", "pointermove", "wheel"] as const;
+    events.forEach((e) => window.addEventListener(e, touch, { passive: true }));
+    const t = window.setInterval(() => autoApply.current(), 1000);
+    return () => {
+      window.clearInterval(t);
+      events.forEach((e) => window.removeEventListener(e, touch));
+    };
+  }, [prefs.autoApplyUi, stagedUi, staged]);
 
   const updateNow = async () => {
     setUpdating(true);
@@ -1935,7 +1980,8 @@ export default function App() {
     refreshAgents();
     refreshList().then(async (list) => {
       void azureSpeechRegion();
-      const first = list[0] ?? (await api.create());
+      // After a screen update, reopen the conversation the human had open.
+      const first = list.find((c) => c.id === RESUME?.conversation) ?? list[0] ?? (await api.create());
       if (!list.length) await refreshList();
       setCurrent(first.id);
     }).catch((e) => setError(`Couldn't load your conversations: ${e}. Sending a message will try again.`));
@@ -4136,7 +4182,7 @@ export default function App() {
               >
                 {requestingUpdate ? "Requesting…" : "Request App Update"}
               </button>
-              {stagedUi && !staged && (
+              {stagedUi && !staged && !prefs.autoApplyUi && (
                 <button
                   className="btn small update-now"
                   disabled={updating}
@@ -4281,7 +4327,7 @@ export default function App() {
           <div className="composer-row">
             <DraftBox
               ref={draftBox}
-              initial={IN_APP ? "" : demoDraft}
+              initial={IN_APP ? RESUME?.draft ?? "" : demoDraft}
               onEmptyChange={setDraftEmpty}
               onSend={() => sendRef.current()}
               onPasteFiles={(files) => attachPastedRef.current(files)}
@@ -4592,6 +4638,14 @@ export default function App() {
                 onChange={(e) => setPrefs({ ...prefs, autoUpdate: e.target.checked })}
               />
               Check GitHub for a new version every 30 minutes
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={prefs.autoApplyUi}
+                onChange={(e) => setPrefs({ ...prefs, autoApplyUi: e.target.checked })}
+              />
+              Apply screen-only updates by themselves, with no restart (waits until you pause; your chat and draft stay)
             </label>
             <label className="toggle">
               <input
