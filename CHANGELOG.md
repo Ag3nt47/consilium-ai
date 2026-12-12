@@ -14,6 +14,8 @@
   controls available through an Appearance setting.
 - Add a focused Button/Feature request dialog that validates the name and description, then sends
   the implementation request to the current council under its normal permissions and review flow.
+- Skip the empty Git diff process for clean and untracked-only projects, initialize the shared
+  skill-library path once, and stop opening every runbook merely to count it for flagship prompts.
 
 ## 0.3.74
 

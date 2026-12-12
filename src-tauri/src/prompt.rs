@@ -83,6 +83,29 @@ struct GitOutput {
     truncated: bool,
 }
 
+fn empty_git_output() -> GitOutput {
+    GitOutput {
+        shown: String::new(),
+        digest: DefaultHasher::new().finish(),
+        truncated: false,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static GIT_CAPTURE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_git_capture_count() {
+    GIT_CAPTURE_COUNT.set(0);
+}
+
+#[cfg(test)]
+fn git_capture_count() -> usize {
+    GIT_CAPTURE_COUNT.get()
+}
+
 fn git_output(workspace: &Path, args: &[&str], keep: usize) -> Option<GitOutput> {
     let (status, output) = git_capture(workspace, args, keep)?;
     status.success().then_some(output)
@@ -104,6 +127,8 @@ fn git_capture_until(
     if Instant::now() >= deadline {
         return None;
     }
+    #[cfg(test)]
+    GIT_CAPTURE_COUNT.set(GIT_CAPTURE_COUNT.get() + 1);
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(workspace)
@@ -329,7 +354,7 @@ fn workspace_prompt(workspace: &Path, status: &GitOutput, detailed: bool) -> Opt
         status_end -= 1;
     }
     let status_excerpt = &status.shown[..status_end];
-    let read_diff = || {
+    let read_tracked_diff = || {
         git_output(
             workspace,
             &[
@@ -346,13 +371,27 @@ fn workspace_prompt(workspace: &Path, status: &GitOutput, detailed: bool) -> Opt
             )
         })
     };
-    let mut changed = status.shown.lines().skip(1).peekable();
-    let (diff, tracked, untracked) = if detailed && changed.peek().is_some() {
-        let has_untracked = changed.clone().any(|line| line.starts_with("?? "));
-        let has_tracked = changed.any(|line| !line.starts_with("?? "));
+    let changed = || status.shown.lines().skip(1).filter(|line| !line.trim().is_empty());
+    let has_untracked = changed().any(|line| line.starts_with("?? "));
+    let has_tracked = changed().any(|line| !line.starts_with("?? "));
+    // `git status` already proves a clean or untracked-only repository has no tracked patch.
+    // Preserve a diff read when status was truncated because a tracked line may be outside the
+    // retained prefix.
+    let read_diff = || {
+        if has_tracked || status.truncated {
+            read_tracked_diff()
+        } else {
+            Some(empty_git_output())
+        }
+    };
+    let (diff, tracked, untracked) = if detailed
+        && (has_tracked || has_untracked || status.truncated)
+    {
         std::thread::scope(|scope| {
-            let tracked = has_tracked.then(|| scope.spawn(|| patch_preflight(workspace)));
-            let untracked = has_untracked.then(|| scope.spawn(|| untracked_preflight(workspace)));
+            let tracked = (has_tracked || status.truncated)
+                .then(|| scope.spawn(|| patch_preflight(workspace)));
+            let untracked = (has_untracked || status.truncated)
+                .then(|| scope.spawn(|| untracked_preflight(workspace)));
             (
                 read_diff(),
                 tracked.and_then(|check| check.join().ok().flatten()),
@@ -1930,6 +1969,60 @@ mod tests {
         std::fs::remove_dir_all(&repo).unwrap();
         let plain = std::env::temp_dir();
         assert!(workspace_snapshot(&plain, true).is_none());
+    }
+
+    #[test]
+    fn clean_and_untracked_only_snapshots_skip_the_empty_tracked_diff() {
+        let repo = std::env::temp_dir().join(format!(
+            "consilium-clean-snapshot-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Consilium Test"]);
+        git(&["config", "user.email", "test@invalid.example"]); // consilium-allow-secret-scan (non-routable test identity)
+        std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "-qm", "base", "--no-gpg-sign"]);
+
+        reset_git_capture_count();
+        let clean = workspace_snapshot(&repo, false).unwrap().prompt.unwrap();
+        assert_eq!(
+            git_capture_count(),
+            1,
+            "clean snapshot should run only git status"
+        );
+        assert!(clean.contains("Git status:") && !clean.contains("Current diff excerpt"));
+
+        std::fs::write(repo.join("new.txt"), "untracked\n").unwrap();
+        reset_git_capture_count();
+        let untracked = workspace_snapshot(&repo, false).unwrap().prompt.unwrap();
+        assert_eq!(
+            git_capture_count(),
+            1,
+            "untracked-only snapshot has no tracked diff to read"
+        );
+        assert!(untracked.contains("new.txt") && !untracked.contains("Current diff excerpt"));
+
+        std::fs::write(repo.join("tracked.txt"), "changed\n").unwrap();
+        reset_git_capture_count();
+        let changed = workspace_snapshot(&repo, false).unwrap().prompt.unwrap();
+        assert_eq!(
+            git_capture_count(),
+            2,
+            "tracked edits still require status plus diff"
+        );
+        assert!(changed.contains("Current diff excerpt") && changed.contains("changed"));
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]
