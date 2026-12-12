@@ -6,6 +6,7 @@ mod agents;
 mod apiagent;
 mod attach;
 mod autocontinue;
+mod completion_audit;
 mod azure_speech;
 mod bench;
 mod bluetooth;
