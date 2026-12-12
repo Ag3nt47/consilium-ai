@@ -1364,6 +1364,9 @@ impl council::Host for RealHost {
             project_notes: notes.as_deref(),
         };
         let mut system = prompt::system(agent.id, answer, rounds, &ctx);
+        // Values that change between turns go after the transcript (see prompt::with_live_status),
+        // so the system prompt and transcript prefix stay cacheable from one turn to the next.
+        let mut live = prompt::linked_computers_note(&ctx);
         // Local models and other chat-API AIs have no tools: they code through command boxes.
         if agents::is_api(agents::effective_kind(agent)) {
             if let Some(w) = workspace.as_deref() {
@@ -1390,17 +1393,17 @@ impl council::Host for RealHost {
             .then(|| crate::usage::for_prompt(&crate::usage::load(&self.data), &members, agent.id, store::now_ms()))
             .flatten()
         {
-            system.push_str(&usage);
+            live.push_str(&usage);
         }
         // The one network-wide task board, included in every conversation's prompt.
-        system.push_str(&crate::tasks::for_prompt(
+        live.push_str(&crate::tasks::for_prompt(
             &crate::tasks::load(self.store.dir(), conv),
             agent.id,
             local,
         ));
         // The projects' GitHub checks, as last read by the background watcher.
         if let Some(w) = workspace.as_deref().filter(|_| !local) {
-            system.push_str(&crate::ci::for_prompt(std::path::Path::new(w)));
+            live.push_str(&crate::ci::for_prompt(std::path::Path::new(w)));
         }
         let handoff = self.store.handoff_path(conv);
         let mut elevated_commands = prompt::elevated_command_grants(&events, agent.id);
@@ -1514,8 +1517,8 @@ checking what it would remove (list the folder first), so everything else still 
                     let (peer_summary, state) = snapshot.map_or((None, None), |snapshot| (Some(snapshot.peer_summary), snapshot.prompt));
                     crate::link::set_git_summary(peer_summary);
                     if let Some(state) = state {
-                        system.push_str("\n\n");
-                        system.push_str(&state);
+                        live.push_str("\n\n");
+                        live.push_str(&state);
                     }
                 }
             } else if let Some(path) = ws_path.clone() {
@@ -1529,7 +1532,9 @@ checking what it would remove (list the folder first), so everything else still 
                 None => None,
             };
             let transcript = if local {
-                prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &system)
+                // The live status shares the local context window, so budget for it too.
+                let budgeted = format!("{system}{live}");
+                prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &budgeted)
             } else if can_recover_cloud_message(local_process, access, ws_path.as_deref()) {
                 // Keep recoverable cloud-CLI text scoped to this conversation. Claude and Gemini
                 // need an explicit folder grant outside the project; Codex can already read it.
@@ -1544,6 +1549,7 @@ checking what it would remove (list the folder first), so everything else still 
             } else {
                 prompt::transcript(&events, agent.id)
             };
+            let transcript = prompt::with_live_status(transcript, &live);
             let reply = agents::run_with_files_observed(
                 agent,
                 access,

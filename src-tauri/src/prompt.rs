@@ -810,18 +810,6 @@ Leave the primary checkout clean for reading, and remove completed worktrees.\n\
 - Resource-aware builds: direct heavy builds to the computer or drive with sufficient disk space (e.g. on Windows \
 use D: for Cargo targets when C: is tight; offload releases to the Mac).",
         );
-        let mut reports = crate::peer_sync::peer_resources();
-        let peer_res: Vec<_> = crate::link_handle()
-            .into_iter()
-            .flat_map(|link| link.connected_peer_ids())
-            .filter_map(|id| reports.remove(&id))
-            .collect();
-        if !peer_res.is_empty() {
-            s.push_str("\n\nLINKED COMPUTERS (resource status over peer link):\n");
-            for res in peer_res {
-                s.push_str(&format!("- {}\n", res.format_summary()));
-            }
-        }
     }
     if let Some(notes) = ctx.project_notes {
         s.push_str(&format!(
@@ -878,6 +866,49 @@ do not smooth over a substantive objection just to reach consensus.",
     }
     s
 }
+
+/// Resource reports from linked computers. Free memory and disk change between turns, so this
+/// belongs in the live status after the transcript, not in the cacheable system prompt.
+pub fn linked_computers_note(ctx: &Context) -> String {
+    if ctx.workspace.is_none() || !matches!(ctx.access, Access::Edit | Access::Own | Access::Unrestricted) {
+        return String::new();
+    }
+    let mut reports = crate::peer_sync::peer_resources();
+    let peer_res: Vec<_> = crate::link_handle()
+        .into_iter()
+        .flat_map(|link| link.connected_peer_ids())
+        .filter_map(|id| reports.remove(&id))
+        .collect();
+    if peer_res.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("\n\nLINKED COMPUTERS (resource status over peer link):\n");
+    for res in peer_res {
+        s.push_str(&format!("- {}\n", res.format_summary()));
+    }
+    s
+}
+
+/// Puts per-turn status (plan usage, task board, CI, git state, linked-computer resources) after
+/// the conversation, just before the closing instruction. Providers cache prompts by prefix: with
+/// these values in the system prompt, a "checked 61 s ago" change invalidated the cached
+/// transcript on every turn. Here the system prompt and earlier transcript stay byte-stable.
+pub fn with_live_status(transcript: String, status: &str) -> String {
+    if status.trim().is_empty() {
+        return transcript;
+    }
+    let block = format!("\n\nLIVE STATUS (refreshed every turn; newer than anything above):{status}");
+    match transcript.rfind(END_MARKER) {
+        Some(at) => {
+            let mut out = transcript;
+            out.insert_str(at, &block);
+            out
+        }
+        None => transcript + &block,
+    }
+}
+
+const END_MARKER: &str = "\n\nEND OF CONVERSATION. Write your next message as ";
 
 /// How to bring in an AI that isn't a participant yet; empty when every known AI already is.
 fn add_ai_hint(members: &[String]) -> String {
@@ -1191,7 +1222,7 @@ fn transcript_within(events: &[Event], me: &str, limits: &Limits, handoff: Optio
     out.push_str(&parts.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n"));
     out.push_str(&command_boxes_note(events, me, crate::runcmd::is_running));
     out.push_str(&open_requests_note(events, me));
-    out.push_str(&format!("\n\nEND OF CONVERSATION. Write your next message as {} now.", label(me)));
+    out.push_str(&format!("{END_MARKER}{} now.", label(me)));
     out
 }
 
@@ -1414,6 +1445,31 @@ pub fn mentioned_here(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_status_goes_after_the_conversation_and_before_the_closing_line() {
+        let events = vec![ev("human", "hello")];
+        let base = transcript(&events, "claude");
+        let with = with_live_status(base.clone(), "\n\nGitHub checks: main @abc passing (checked 5 s ago)");
+        // The cacheable prefix is untouched; only the tail changes between turns.
+        let cut = base.rfind(END_MARKER).unwrap();
+        assert_eq!(&with[..cut], &base[..cut]);
+        let status = with.find("LIVE STATUS").unwrap();
+        assert!(status > with.find("hello").unwrap());
+        assert!(with.find("checked 5 s ago").unwrap() < with.rfind("END OF CONVERSATION").unwrap());
+        assert!(with.ends_with("Write your next message as Claude now."));
+        assert_eq!(with_live_status(base.clone(), "  "), base);
+    }
+
+    #[test]
+    fn the_system_prompt_is_stable_across_turns() {
+        let members = vec!["claude".to_string(), "gpt".to_string()];
+        let ctx = Context { members: &members, workspace: Some("/p"), access: Access::Unrestricted, memory: Some("m"), project_notes: None };
+        let first = system("claude", 1, 1, &ctx);
+        assert_eq!(first, system("claude", 1, 1, &ctx));
+        assert!(!first.contains("LINKED COMPUTERS"));
+        assert!(!first.contains("checked"));
+    }
 
     #[test]
     fn git_summary_line_is_short_and_readable() {
