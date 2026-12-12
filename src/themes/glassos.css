@@ -1,0 +1,172 @@
+/* GlassOS: translucent spatial glass. Frosted panes with a specular top-left rim, soft ambient
+   shadows, generous radii, calm muted labels and tabular figures only for telemetry. Pure CSS;
+   loaded after styles.css so it refines the base [data-theme="glass"] tokens. */
+
+[data-theme="glass"] {
+  --bg: #0a0d16;
+  --bg-2: rgba(15, 23, 42, 0.58);
+  --panel: rgba(30, 41, 59, 0.42);
+  --panel-raised: rgba(51, 65, 85, 0.5);
+  --border: rgba(226, 232, 240, 0.1);
+  --muted: #94a3b8;
+  --radius: 16px;
+  --radius-sm: 14px;
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+  --brand-font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --glass-rim: inset 1px 1px 0 rgba(255, 255, 255, 0.16), inset -1px -1px 0 rgba(255, 255, 255, 0.03);
+  --glass-shadow: 0 10px 30px -8px rgba(2, 6, 23, 0.55), 0 2px 6px rgba(2, 6, 23, 0.25);
+  --glass-blur: blur(22px) saturate(1.35);
+  --glass-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Floating panes: frosted fill, specular rim, ambient shadow. */
+[data-theme="glass"] .sidebar,
+[data-theme="glass"] .modal,
+[data-theme="glass"] .topbar,
+[data-theme="glass"] .composer,
+[data-theme="glass"] .msg,
+[data-theme="glass"] .thinking,
+[data-theme="glass"] .agent,
+[data-theme="glass"] .agent-progress,
+[data-theme="glass"] .pc-pressure,
+[data-theme="glass"] .command-box {
+  background-color: var(--panel);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border);
+  box-shadow: var(--glass-rim), var(--glass-shadow);
+}
+
+[data-theme="glass"] .msg,
+[data-theme="glass"] .thinking,
+[data-theme="glass"] .modal,
+[data-theme="glass"] .composer,
+[data-theme="glass"] .agent-progress,
+[data-theme="glass"] .command-box {
+  border-radius: 18px;
+}
+
+[data-theme="glass"] .msg { padding: 14px 18px; }
+[data-theme="glass"] .agent,
+[data-theme="glass"] .pc-pressure { border-radius: 14px; }
+[data-theme="glass"] .pc-pressure { padding: 10px 12px; }
+
+/* Council cards lift gently on hover. */
+[data-theme="glass"] .agent {
+  transition: transform 0.35s var(--glass-ease), box-shadow 0.35s var(--glass-ease),
+    background-color 0.35s var(--glass-ease);
+}
+[data-theme="glass"] .agent:hover {
+  transform: translateY(-2px);
+  background-color: var(--panel-raised);
+  box-shadow: var(--glass-rim), 0 16px 36px -10px rgba(2, 6, 23, 0.6), 0 3px 8px rgba(2, 6, 23, 0.3);
+}
+
+/* Pills: badges, chips and the composer input are fully rounded. */
+[data-theme="glass"] .chip,
+[data-theme="glass"] .brand-version,
+[data-theme="glass"] .task-pill,
+[data-theme="glass"] .forecast-pill,
+[data-theme="glass"] .wallpaper-pill,
+[data-theme="glass"] .access-tag,
+[data-theme="glass"] .agent-exhausted-tag,
+[data-theme="glass"] .composer-row .btn {
+  border-radius: 999px;
+}
+/* The composer is multi-line, so a true pill would distort; use a soft capsule radius. */
+[data-theme="glass"] .composer textarea { border-radius: 22px; padding-inline: 16px; }
+
+/* Liquid-glass sheen on active pills (selected AI chips, Auto-run). */
+[data-theme="glass"] .chip.on,
+[data-theme="glass"] .autorun-toggle.on,
+[data-theme="glass"] .autorun-toggle[aria-pressed="true"] {
+  position: relative;
+  overflow: hidden;
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.02) 55%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 0 0 1px var(--accent-soft);
+}
+[data-theme="glass"] .chip.on::after,
+[data-theme="glass"] .autorun-toggle.on::after,
+[data-theme="glass"] .autorun-toggle[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 30%, rgba(255, 255, 255, 0.22) 50%, transparent 70%);
+  transform: translateX(-120%);
+  transition: transform 0.9s var(--glass-ease);
+  pointer-events: none;
+}
+[data-theme="glass"] .chip.on:hover::after,
+[data-theme="glass"] .autorun-toggle.on:hover::after,
+[data-theme="glass"] .autorun-toggle[aria-pressed="true"]:hover::after {
+  transform: translateX(120%);
+}
+
+/* Calm hierarchy: muted secondary labels, tabular monospace only for telemetry figures. */
+[data-theme="glass"] .usage-label,
+[data-theme="glass"] .pc-pressure-title,
+[data-theme="glass"] .pc-pressure-sub,
+[data-theme="glass"] .agent-kind,
+[data-theme="glass"] .agent-state,
+[data-theme="glass"] .brand-tagline {
+  color: var(--muted);
+}
+[data-theme="glass"] .pc-pressure-title { letter-spacing: 0.06em; font-weight: 600; }
+[data-theme="glass"] .pc-pressure-val,
+[data-theme="glass"] .usage-label > :last-child,
+[data-theme="glass"] .agent-load,
+[data-theme="glass"] .agent-reset,
+[data-theme="glass"] .agent-progress-value,
+[data-theme="glass"] .brand-version {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Translucent progress bars with a soft glowing endpoint instead of a hard edge. */
+[data-theme="glass"] .usage-track,
+[data-theme="glass"] .pc-pressure-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  box-shadow: inset 0 1px 1px rgba(2, 6, 23, 0.35);
+  overflow: visible;
+}
+[data-theme="glass"] .wifi-strength .pc-pressure-track { height: 4px; }
+[data-theme="glass"] .usage-track > span,
+[data-theme="glass"] .pc-pressure-bar {
+  position: relative;
+  border-radius: 999px;
+  opacity: 0.88;
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.28), transparent 70%);
+}
+[data-theme="glass"] .usage-track > span::after,
+[data-theme="glass"] .pc-pressure-bar::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  transform: translate(25%, -50%);
+  background: inherit;
+  filter: blur(3px);
+  opacity: 0.9;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-theme="glass"] .agent,
+  [data-theme="glass"] .chip.on::after,
+  [data-theme="glass"] .autorun-toggle::after { transition: none; }
+  [data-theme="glass"] .agent:hover { transform: none; }
+}
+
+[data-performance="eco"][data-theme="glass"] .agent,
+[data-performance="eco"][data-theme="glass"] .pc-pressure,
+[data-performance="eco"][data-theme="glass"] .command-box,
+[data-performance="eco"][data-theme="glass"] .agent-progress {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
