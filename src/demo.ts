@@ -362,6 +362,7 @@ export const demoApi = {
     return { ...chat, title };
   },
   remove: async () => undefined,
+  removeMessage: async () => undefined,
   removeAll: async () => listedConversations().length,
   exportMarkdown: async () => "",
   saveMaterial: async () => undefined,

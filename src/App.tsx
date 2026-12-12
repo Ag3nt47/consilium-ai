@@ -1543,6 +1543,13 @@ export default function App() {
     box.set([quote, `${mention}${existing}`].filter(Boolean).join("\n"));
     box.focus();
   }, []);
+  // Deleting one of your messages takes two clicks: the first arms the button for a few seconds.
+  const [armedDelete, setArmedDelete] = useState<string | null>(null);
+  useEffect(() => {
+    if (!armedDelete) return;
+    const timer = window.setTimeout(() => setArmedDelete(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [armedDelete]);
   /** Files waiting to go with the next message. */
   const [pending, setPending] = useState<Attachment[]>([]);
   const [dropping, setDropping] = useState(false);
@@ -4241,6 +4248,26 @@ export default function App() {
                   >
                     ↩
                   </button>
+                  {e.sender === "human" && current && (
+                    <button
+                      type="button"
+                      className={`msg-delete${armedDelete === e.id ? " armed" : ""}`}
+                      title={armedDelete === e.id
+                        ? "Click again to delete. The AIs will disregard this message and drop the unfinished tasks it started."
+                        : "Delete this message: the AIs disregard it and drop the unfinished tasks it started"}
+                      aria-label={armedDelete === e.id ? "Confirm deleting this message" : "Delete this message"}
+                      onClick={() => {
+                        if (armedDelete !== e.id) { setArmedDelete(e.id); return; }
+                        setArmedDelete(null);
+                        const conversation = current;
+                        api.removeMessage(conversation, e.id)
+                          .then(() => setEvents((prev) => prev.filter((item) => item.id !== e.id)))
+                          .catch((err) => setError(String(err)));
+                      }}
+                    >
+                      {armedDelete === e.id ? "Delete?" : "🗑"}
+                    </button>
+                  )}
                   {e.usage && e.usage.total_tokens > 0 && (
                     <span
                       className="tokens-tag"

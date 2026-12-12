@@ -1090,6 +1090,51 @@ pub fn apply(
     )))
 }
 
+/// Task numbers a Consilium "Tasks:" note reports as newly added ("added #17 ...").
+pub fn added_in_note(text: &str) -> Vec<u32> {
+    if !text.starts_with("Tasks:") {
+        return vec![];
+    }
+    text.match_indices("added #")
+        .filter_map(|(at, marker)| {
+            let digits: String = text[at + marker.len()..].chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// Removes the unfinished tasks among `ids` because the human withdrew the message that started
+/// them. Finished tasks stay: their work is already done. Unlike `TASK: drop`, this removes work in
+/// progress, so only the human's own message deletion calls it.
+pub fn cancel_for_deleted_message(conversations: &Path, ids: &[u32]) -> Result<Option<String>, String> {
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let _g = lock_board(conversations)?;
+    let mut stored = load_stored(conversations)?;
+    let before = stored.board.clone();
+    let mut removed = Vec::new();
+    stored.board.tasks.retain(|task| {
+        let cancel = ids.contains(&task.id) && task.status != Status::Done;
+        if cancel {
+            removed.push(format!("#{} {}", task.id, task.title));
+        }
+        !cancel
+    });
+    if removed.is_empty() {
+        return Ok(None);
+    }
+    record_local_changes(&mut stored, &before)?;
+    let progress = stored.board.progress();
+    save_stored(conversations, &stored)?;
+    Ok(Some(format!(
+        "Tasks: dropped {} because the human deleted the message that started {}. {}",
+        removed.join("; "),
+        if removed.len() == 1 { "it" } else { "them" },
+        progress
+    )))
+}
+
 /// Stage an unassigned task list as one board update. Repeated imports skip existing titles.
 pub fn stage_plan(
     conversations: &Path,
@@ -1602,6 +1647,28 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn deleting_a_message_drops_only_the_unfinished_tasks_it_started() {
+        assert_eq!(added_in_note("Tasks: Claude added #4 A; took #4 A; added #5 B. Progress"), vec![4, 5]);
+        assert!(added_in_note("Claude added #4 elsewhere").is_empty(), "only Consilium task notes count");
+
+        let d = dir();
+        apply(&d, "c", "human", &[
+            Op::Add { title: "Keep".into(), owner: None, priority: Priority::Normal },
+            Op::Add { title: "Started".into(), owner: Some("gpt".into()), priority: Priority::Normal },
+            Op::Add { title: "Finished".into(), owner: Some("gpt".into()), priority: Priority::Normal },
+        ]).unwrap();
+        apply(&d, "c", "gpt", &[Op::Done { task: "#3".into() }]).unwrap();
+
+        let note = cancel_for_deleted_message(&d, &[2, 3]).unwrap().unwrap();
+        assert!(note.contains("dropped #2 Started"), "{note}");
+        assert!(!note.contains("Finished"), "{note}");
+        let left: Vec<u32> = load(&d, "c").tasks.iter().map(|t| t.id).collect();
+        assert_eq!(left, vec![1, 3]);
+        assert_eq!(cancel_for_deleted_message(&d, &[2]).unwrap(), None);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     fn saved_task(id: u32, title: &str) -> Task {
