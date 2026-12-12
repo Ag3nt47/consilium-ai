@@ -645,9 +645,13 @@ export const demoApi = {
       ? [{ name: "src", path: `${path}/src`, repo: false, github: null, has_children: true, worktrees: [] }]
       : [
           { name: "consilium-ai", path: "/demo/consilium-ai", repo: true, github: "demo/consilium-ai", has_children: true, worktrees: ["/demo/consilium-fix"] },
-          { name: "glass-tv", path: "/demo/glass-tv", repo: true, github: "demo/glass-tv", has_children: true, worktrees: [] },
+          { name: "glass-tv", path: "/demo/glass-tv", repo: true, github: "demo/glass-tv", has_children: false, worktrees: [] },
           { name: "notes", path: "/demo/notes", repo: false, github: null, has_children: true, worktrees: [] },
         ],
+  githubProjects: async () => [
+    { path: "/demo/consilium-ai", github: "demo/consilium-ai" },
+    { path: "/demo/glass-tv", github: "demo/glass-tv" },
+  ],
   restartApp: async () => undefined,
   setAutoInstallUpdates: async () => undefined,
   stageReleaseUpdate: async () => undefined,

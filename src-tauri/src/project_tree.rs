@@ -126,7 +126,9 @@ pub fn list(workspace: &Path, path: Option<&str>) -> Result<Vec<ProjectEntry>, S
             path: p.to_string_lossy().into_owned(),
             repo,
             github,
-            has_children: has_subfolders(&p),
+            // A project is the last level: only its worktrees open beside it, never its
+            // source folders.
+            has_children: !repo && has_subfolders(&p),
             worktrees: Vec::new(),
         });
     }
@@ -147,6 +149,62 @@ pub fn list(workspace: &Path, path: Option<&str>) -> Result<Vec<ProjectEntry>, S
     entries.sort_by(|a, b| b.repo.cmp(&a.repo).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     entries.truncate(MAX_ENTRIES);
     Ok(entries)
+}
+
+/// A GitHub project found for "Update All": its main checkout and `owner/name`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GithubProject {
+    pub path: String,
+    pub github: String,
+}
+
+/// Folder levels below the root searched for projects (root's children are level 1).
+const INVENTORY_DEPTH: usize = 2;
+/// Directory entries examined in total, and projects returned, at most.
+const INVENTORY_ENTRIES: usize = 4000;
+const INVENTORY_PROJECTS: usize = 200;
+const INVENTORY_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Every GitHub-backed main checkout under `root`, at most two levels deep, deduplicated by
+/// `owner/name`. Worktrees and repositories without a GitHub `origin` are skipped. Fails rather
+/// than returning a partial list when the entry or time budget runs out, so "review every
+/// project" is never silently narrowed.
+pub fn github_projects(root: &Path) -> Result<Vec<GithubProject>, String> {
+    let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let started = std::time::Instant::now();
+    let mut seen = 0usize;
+    let mut found: Vec<GithubProject> = Vec::new();
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = [(root, 0)].into();
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        for e in read.flatten() {
+            seen += 1;
+            if seen > INVENTORY_ENTRIES || started.elapsed() > INVENTORY_TIME {
+                return Err("The project folder is too large to list every project; choose a narrower default folder.".into());
+            }
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+            if !visible(&name) {
+                continue;
+            }
+            let p = e.path();
+            let git = p.join(".git");
+            if git.is_dir() {
+                if let Some(slug) = github_of(&git) {
+                    if !found.iter().any(|f| f.github.eq_ignore_ascii_case(&slug)) {
+                        found.push(GithubProject { path: p.to_string_lossy().into_owned(), github: slug });
+                    }
+                }
+            } else if !git.exists() && depth + 1 < INVENTORY_DEPTH {
+                queue.push_back((p, depth + 1));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.github.to_lowercase().cmp(&b.github.to_lowercase()));
+    found.truncate(INVENTORY_PROJECTS);
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -184,10 +242,38 @@ mod tests {
         assert_eq!(got[0].worktrees.len(), 1);
         assert!(got[0].worktrees[0].ends_with("app-fix"));
         assert!(got[1].has_children && !got[1].repo);
+        // The project opens only its worktree, not `src/`.
+        assert!(got[0].has_children);
 
         let deeper = list(&root, Some(root.join("notes").to_str().unwrap())).unwrap();
         assert_eq!(deeper[0].name, "deeper");
         assert!(list(&root, Some(std::env::temp_dir().to_str().unwrap())).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inventory_finds_github_main_checkouts_two_levels_deep() {
+        let root = std::env::temp_dir().join(format!("consilium-inv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = |dir: &Path, url: &str| {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::write(dir.join(".git/config"), format!("[remote \"origin\"]\n\turl = {url}\n")).unwrap();
+        };
+        repo(&root.join("app"), "https://github.com/o/app.git");
+        repo(&root.join("group/lib"), "https://github.com/o/lib");
+        repo(&root.join("group/deep/too-far"), "https://github.com/o/far");
+        repo(&root.join("local-only"), "https://gitlab.com/o/x");
+        repo(&root.join("app-copy"), "https://github.com/O/App.git");
+        let wt = root.join("app-fix");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /elsewhere\n").unwrap();
+
+        let got = github_projects(&root).unwrap();
+        let slugs: Vec<&str> = got.iter().map(|p| p.github.as_str()).collect();
+        assert_eq!(slugs.len(), 2, "{slugs:?}");
+        assert!(slugs.iter().any(|s| s.eq_ignore_ascii_case("o/app")));
+        assert!(slugs.contains(&"o/lib"));
+        assert!(github_projects(&root.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1526,6 +1526,14 @@ async fn project_tree(workspace: Option<String>, path: Option<String>) -> Result
         .map_err(|e| e.to_string())?
 }
 
+/// Every GitHub project under `root`, for the update button's "Update All".
+#[tauri::command]
+async fn github_projects(root: String) -> Result<Vec<project_tree::GithubProject>, String> {
+    tauri::async_runtime::spawn_blocking(move || project_tree::github_projects(std::path::Path::new(&root)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// GitHub checks for the active projects in this folder: passing, failing or still running.
 #[tauri::command]
 async fn ci_status(workspace: Option<String>) -> Vec<ci::CiStatus> {
@@ -2201,6 +2209,7 @@ pub fn run() {
             signal_setup_cancel,
             project_versions,
             project_tree,
+            github_projects,
             ci_status,
             ingest_repo,
             run_command,

@@ -1,0 +1,25 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { folderContains, focusPrompt, updateAllPrompt } from "../src/update-menu-prompts.mjs";
+
+test("folderContains accepts the folder and its descendants only", () => {
+  assert.equal(folderContains("/u/Projects", "/u/Projects"), true);
+  assert.equal(folderContains("/u/Projects/", "/u/Projects/app"), true);
+  assert.equal(folderContains("/u/Projects", "/u/Projects-old/app"), false);
+  assert.equal(folderContains("C:\\Work", "C:/Work/app"), true);
+  assert.equal(folderContains(null, "/u"), false);
+});
+
+test("focus prompt names every chosen project", () => {
+  assert.match(focusPrompt([{ path: "/p/a", label: "o/a" }]), /work only on o\/a \(\/p\/a\)/);
+  const many = focusPrompt([{ path: "/p/a", label: "o/a" }, { path: "/p/b", label: "o/b" }]);
+  assert.match(many, /these 2 projects/);
+  assert.match(many, /o\/b \(\/p\/b\)/);
+});
+
+test("update-all prompt lists the concrete inventory", () => {
+  const text = updateAllPrompt("/p", [{ path: "/p/a", github: "o/a" }, { path: "/p/b", github: "o/b" }]);
+  assert.match(text, /each of these 2 GitHub projects in \/p/);
+  assert.match(text, /^- o\/a \(\/p\/a\)$/m);
+  assert.match(text, /^- o\/b \(\/p\/b\)$/m);
+});

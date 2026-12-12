@@ -2,7 +2,9 @@
 // button itself still checks for updates on click. "Choose GitHub project" opens a cascading
 // folder browser: hovering a folder opens the next level beside it, like a desktop file picker.
 // Clicking a project focuses the council on it; ticking several focuses them together.
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+// Keyboard: arrows move within a level, Left opens the next level, Right or Escape goes back,
+// Enter focuses the council on a project, Space ticks it.
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { api, type ProjectEntry } from "./api";
 
 const OPEN_DELAY = 90;
@@ -28,12 +30,6 @@ function baseName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
-/** The repositories in the workspace's top level, as `owner/name` or folder names. */
-export async function workspaceRepos(workspace: string): Promise<string[]> {
-  const top = await listFolder(workspace);
-  return top.filter((e) => e.repo).map((e) => e.github ?? e.name);
-}
-
 export interface Pick {
   path: string;
   label: string;
@@ -42,110 +38,153 @@ export interface Pick {
 interface FolderProps {
   workspace: string;
   path?: string;
-  /** Worktrees shown at the top of this level (a repository's own folder). */
+  /** For a project: its worktrees, which are all this level shows. */
   worktrees?: string[];
   depth: number;
   selected: Map<string, Pick>;
   toggle: (pick: Pick) => void;
   focus: (picks: Pick[]) => void;
+  /** Leave this level (Right arrow or Escape): the parent closes it and takes focus back. */
+  back: () => void;
+  /** Opened from the keyboard: put focus on the first row once it loads. */
+  autoFocus: boolean;
 }
 
-function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focus }: FolderProps) {
+/** Moves focus among the rows of one level (roving focus). */
+function moveFocus(list: HTMLElement | null, key: string) {
+  const rows = Array.from(list?.querySelectorAll<HTMLElement>(":scope > li > .folder-row") ?? []);
+  if (!rows.length) return;
+  const at = rows.indexOf(document.activeElement as HTMLElement);
+  const next = key === "Home" ? 0 : key === "End" ? rows.length - 1
+    : key === "ArrowDown" ? (at + 1) % rows.length : (at - 1 + rows.length) % rows.length;
+  rows[next].focus();
+}
+
+function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focus, back, autoFocus }: FolderProps) {
   const [entries, setEntries] = useState<ProjectEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [open, setOpen] = useState<ProjectEntry | null>(null);
+  const [open, setOpen] = useState<{ entry: ProjectEntry; byKey: boolean } | null>(null);
   const timer = useRef<number | undefined>(undefined);
+  const list = useRef<HTMLUListElement>(null);
 
   useEffect(() => {
     let live = true;
-    listFolder(workspace, path)
-      .then((found) => {
-        if (!live) return;
-        const extra: ProjectEntry[] = (worktrees ?? []).map((wt) => ({
-          name: baseName(wt), path: wt, repo: true, github: null, has_children: true, worktrees: [],
-        }));
-        setEntries([...extra, ...found]);
-      })
-      .catch((e) => live && setError(String(e)));
+    if (worktrees) {
+      // A project's level lists only its worktrees, never its source folders.
+      setEntries(worktrees.map((wt) => ({ name: baseName(wt), path: wt, repo: true, github: null, has_children: false, worktrees: [] })));
+    } else {
+      listFolder(workspace, path)
+        .then((found) => live && setEntries(found))
+        .catch((e) => live && setError(String(e)));
+    }
     return () => {
       live = false;
       window.clearTimeout(timer.current);
     };
   }, [workspace, path, worktrees]);
 
+  useEffect(() => {
+    if (autoFocus && entries?.length) list.current?.querySelector<HTMLElement>(".folder-row")?.focus();
+  }, [autoFocus, entries]);
+
   const hover = (entry: ProjectEntry) => {
     window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setOpen(entry.has_children ? entry : null), EXPAND_DELAY);
+    timer.current = window.setTimeout(() => setOpen(entry.has_children ? { entry, byKey: false } : null), EXPAND_DELAY);
   };
 
   const label = (e: ProjectEntry) => e.github ?? e.name;
-  const isWorktree = (e: ProjectEntry) => worktrees?.includes(e.path) ?? false;
+  const pickOf = (e: ProjectEntry) => ({ path: e.path, label: label(e) });
+  const choose = (e: ProjectEntry, add: boolean) => {
+    if (add || selected.size > 0) toggle(pickOf(e));
+    else focus([pickOf(e)]);
+  };
+  const closeChild = () => {
+    const path = open?.entry.path;
+    setOpen(null);
+    list.current?.querySelector<HTMLElement>(`.folder-row[data-path="${CSS.escape(path ?? "")}"]`)?.focus();
+  };
+
+  const onKey = (ev: ReactKeyboardEvent, e: ProjectEntry) => {
+    switch (ev.key) {
+      case "ArrowDown": case "ArrowUp": case "Home": case "End":
+        moveFocus(list.current, ev.key);
+        break;
+      case "ArrowLeft":
+        if (e.has_children) setOpen({ entry: e, byKey: true });
+        break;
+      case "ArrowRight": case "Escape":
+        back();
+        break;
+      case "Enter":
+        choose(e, false);
+        break;
+      case " ":
+        toggle(pickOf(e));
+        break;
+      default:
+        return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+  };
 
   return (
     <div className="folder-panel" style={{ ["--depth" as string]: depth }} onMouseLeave={() => window.clearTimeout(timer.current)}>
-      <div className="folder-panel-head">{path ? baseName(path) : "Projects"}</div>
-      <ul className="folder-list" role="menu">
-        {!entries && !error && <li className="folder-note">Loading…</li>}
-        {error && <li className="folder-note error">{error}</li>}
-        {entries?.length === 0 && <li className="folder-note">No folders here</li>}
+      <div className="folder-panel-head" id={`folder-head-${depth}`}>{path ? baseName(path) : "Projects"}</div>
+      <ul className="folder-list" role="menu" aria-labelledby={`folder-head-${depth}`} ref={list}>
+        {!entries && !error && <li className="folder-note" role="none">Loading…</li>}
+        {error && <li className="folder-note error" role="alert">{error}</li>}
+        {entries?.length === 0 && <li className="folder-note" role="none">No folders here</li>}
         {entries?.map((e, i) => {
           const picked = selected.has(e.path);
+          const expanded = open?.entry.path === e.path;
           return (
-            <li
-              key={e.path}
-              role="menuitem"
-              tabIndex={-1}
-              className={`folder-row${open?.path === e.path ? " open" : ""}${picked ? " picked" : ""}${e.repo ? " repo" : ""}`}
-              style={{ ["--i" as string]: Math.min(i, 12) }}
-              onMouseEnter={() => hover(e)}
-              onClick={(ev) => {
-                const pick = { path: e.path, label: label(e) };
-                // Cmd/Ctrl/Shift-click adds to the selection; a plain click focuses this one.
-                if (ev.metaKey || ev.ctrlKey || ev.shiftKey || selected.size > 0) toggle(pick);
-                else focus([pick]);
-              }}
-              title={`${e.path}${e.github ? `\nGitHub: ${e.github}` : ""}\nClick to focus the council here; tick or ⌘/Ctrl-click to choose several.`}
-            >
-              <input
-                type="checkbox"
-                className="folder-check"
-                checked={picked}
-                aria-label={`Choose ${e.name}`}
-                onClick={(ev) => ev.stopPropagation()}
-                onChange={() => toggle({ path: e.path, label: label(e) })}
-              />
-              <span className={`folder-icon${e.repo ? " repo" : ""}`} aria-hidden>{e.repo ? "◆" : "▣"}</span>
-              <span className="folder-name">{e.name}</span>
-              {isWorktree(e) && <span className="folder-tag">worktree</span>}
-              {e.github && <span className="folder-tag gh">GitHub</span>}
-              {!!e.worktrees.length && <span className="folder-tag">+{e.worktrees.length}</span>}
-              {e.has_children && (
-                <button
-                  type="button"
-                  className="folder-chevron"
-                  aria-label={`Open ${e.name}`}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    setOpen(open?.path === e.path ? null : e);
-                  }}
-                >
-                  ‹
-                </button>
-              )}
+            <li key={e.path} role="none">
+              <div
+                role="menuitemcheckbox"
+                aria-checked={picked}
+                aria-haspopup={e.has_children ? "menu" : undefined}
+                aria-expanded={e.has_children ? expanded : undefined}
+                tabIndex={i === 0 ? 0 : -1}
+                data-path={e.path}
+                className={`folder-row${expanded ? " open" : ""}${picked ? " picked" : ""}${e.repo ? " repo" : ""}`}
+                style={{ ["--i" as string]: Math.min(i, 12) }}
+                onMouseEnter={() => hover(e)}
+                onKeyDown={(ev) => onKey(ev, e)}
+                onClick={(ev) => {
+                  // A click on the tick box, or Cmd/Ctrl/Shift-click, adds to the selection;
+                  // a plain click focuses the council on this one.
+                  const onBox = (ev.target as HTMLElement).closest(".folder-check");
+                  const onChevron = (ev.target as HTMLElement).closest(".folder-chevron");
+                  if (onChevron && e.has_children) setOpen(expanded ? null : { entry: e, byKey: false });
+                  else choose(e, Boolean(onBox) || ev.metaKey || ev.ctrlKey || ev.shiftKey);
+                }}
+                title={`${e.path}${e.github ? `\nGitHub: ${e.github}` : ""}\nClick or Enter to focus the council here; tick, Space or ⌘/Ctrl-click to choose several.`}
+              >
+                <span className={`folder-check${picked ? " on" : ""}`} aria-hidden>{picked ? "✓" : ""}</span>
+                <span className={`folder-icon${e.repo ? " repo" : ""}`} aria-hidden>{e.repo ? "◆" : "▣"}</span>
+                <span className="folder-name">{e.name}</span>
+                {worktrees && <span className="folder-tag">worktree</span>}
+                {e.github && <span className="folder-tag gh">GitHub</span>}
+                {!!e.worktrees.length && <span className="folder-tag">+{e.worktrees.length}</span>}
+                {e.has_children && <span className="folder-chevron" aria-hidden>‹</span>}
+              </div>
             </li>
           );
         })}
       </ul>
       {open && (
-        <div className="folder-cascade" key={open.path}>
+        <div className="folder-cascade" key={open.entry.path}>
           <FolderPanel
             workspace={workspace}
-            path={open.path}
-            worktrees={open.worktrees.length ? open.worktrees : undefined}
+            path={open.entry.path}
+            worktrees={open.entry.repo ? open.entry.worktrees : undefined}
             depth={depth + 1}
             selected={selected}
             toggle={toggle}
             focus={focus}
+            back={closeChild}
+            autoFocus={open.byKey}
           />
         </div>
       )}
@@ -158,24 +197,33 @@ export interface UpdateMenuProps {
   workspace: string | null;
   /** False with no conversation or no council members: nothing could receive the request. */
   canAsk: boolean;
-  onFocusProjects: (picks: Pick[]) => void;
+  /** Resolves once the council has the message; a rejection is shown in the menu. */
+  onFocusProjects: (picks: Pick[]) => Promise<void>;
   onRequestConsiliumUpdate: () => void;
-  onUpdateAll: () => void;
+  onUpdateAll: () => Promise<void>;
 }
 
 export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onRequestConsiliumUpdate, onUpdateAll }: UpdateMenuProps) {
   const [open, setOpen] = useState(false);
-  const [projects, setProjects] = useState(false);
+  const [projects, setProjects] = useState<false | "hover" | "key">(false);
   const [selected, setSelected] = useState<Map<string, Pick>>(new Map());
+  const [busy, setBusy] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
   const openTimer = useRef<number | undefined>(undefined);
   const closeTimer = useRef<number | undefined>(undefined);
   const root = useRef<HTMLDivElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
+  const chooser = useRef<HTMLButtonElement>(null);
+  const busyRef = useRef(false);
 
-  const close = useCallback(() => {
+  const close = useCallback((refocus = false) => {
+    if (busyRef.current) return; // stays open until the request is delivered or fails
     window.clearTimeout(openTimer.current);
     window.clearTimeout(closeTimer.current);
     setOpen(false);
     setProjects(false);
+    setFailure(null);
+    if (refocus) root.current?.querySelector<HTMLElement>(":scope > :first-child button, :scope > button")?.focus();
   }, []);
 
   const enter = () => {
@@ -186,7 +234,7 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
   const leave = () => {
     window.clearTimeout(openTimer.current);
     window.clearTimeout(closeTimer.current);
-    closeTimer.current = window.setTimeout(close, CLOSE_DELAY);
+    closeTimer.current = window.setTimeout(() => close(), CLOSE_DELAY);
   };
 
   useEffect(() => () => {
@@ -194,10 +242,10 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
     window.clearTimeout(closeTimer.current);
   }, []);
 
-  // Escape or a click elsewhere closes it.
+  // Escape (outside the folder browser, which handles its own) or a click elsewhere closes it.
   useEffect(() => {
     if (!open) return;
-    const key = (e: KeyboardEvent) => e.key === "Escape" && close();
+    const key = (e: KeyboardEvent) => e.key === "Escape" && close(root.current?.contains(document.activeElement) ?? false);
     const down = (e: MouseEvent) => !root.current?.contains(e.target as Node) && close();
     window.addEventListener("keydown", key);
     window.addEventListener("mousedown", down);
@@ -216,16 +264,47 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
     });
   }, []);
 
+  /** Runs a council request with the menu held open and busy; closes only once it's delivered. */
+  const run = useCallback(async (label: string, fn: () => Promise<void>, after?: () => void) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(label);
+    setFailure(null);
+    try {
+      await fn();
+      after?.();
+      busyRef.current = false;
+      setBusy(null);
+      close(true);
+    } catch (e) {
+      busyRef.current = false;
+      setBusy(null);
+      setFailure(String(e instanceof Error ? e.message : e));
+    }
+  }, [close]);
+
   const focus = useCallback((picks: Pick[]) => {
     if (!picks.length) return;
-    onFocusProjects(picks);
-    setSelected(new Map());
-    close();
-  }, [onFocusProjects, close]);
+    void run(picks.length === 1 ? `Focusing on ${picks[0].label}…` : `Focusing on ${picks.length} projects…`,
+      () => onFocusProjects(picks), () => setSelected(new Map()));
+  }, [onFocusProjects, run]);
 
-  const act = (fn: () => void) => () => {
-    close();
-    fn();
+  const chooserEnabled = Boolean(workspace && canAsk && !busy);
+  const leaveProjects = () => {
+    setProjects(false);
+    chooser.current?.focus();
+  };
+
+  // Arrow keys move among the three options.
+  const onMenuKey = (e: ReactKeyboardEvent) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    const items = Array.from(pop.current?.querySelectorAll<HTMLElement>(":scope > .update-menu-item:not(:disabled)") ?? []);
+    if (!items.length || !items.includes(document.activeElement as HTMLElement)) return;
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1
+      : e.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
+    items[next].focus();
+    e.preventDefault();
   };
 
   return (
@@ -237,16 +316,25 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
       onFocus={enter}
     >
       {children}
-      <div className="update-menu-pop" role="menu" aria-hidden={!open}>
-        <div
+      <div className="update-menu-pop" role="menu" aria-label="Update options" aria-hidden={!open} aria-busy={Boolean(busy)} ref={pop} onKeyDown={onMenuKey}>
+        <button
+          type="button"
+          ref={chooser}
           className={`update-menu-item has-sub${projects ? " open" : ""}`}
           style={{ ["--i" as string]: 0 }}
           role="menuitem"
+          aria-haspopup="menu"
+          aria-expanded={Boolean(projects)}
           tabIndex={open ? 0 : -1}
-          aria-disabled={!workspace || !canAsk}
-          onMouseEnter={() => workspace && canAsk && setProjects(true)}
-          onClick={() => workspace && canAsk && setProjects((p) => !p)}
-          onKeyDown={(e) => (e.key === "Enter" || e.key === "ArrowLeft") && workspace && canAsk && setProjects(true)}
+          disabled={!chooserEnabled}
+          onMouseEnter={() => chooserEnabled && setProjects((p) => p || "hover")}
+          onClick={() => chooserEnabled && setProjects((p) => (p ? false : "key"))}
+          onKeyDown={(e) => {
+            if (chooserEnabled && e.key === "ArrowLeft") {
+              setProjects("key");
+              e.preventDefault();
+            }
+          }}
           title={workspace ? "Browse the workspace and focus the council on one or more projects" : "Choose a project folder first"}
         >
           <span className="update-menu-glyph" aria-hidden>❖</span>
@@ -255,29 +343,19 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
             <small>{selected.size ? `${selected.size} chosen` : "Focus the council on one or several"}</small>
           </span>
           <span className="update-menu-caret" aria-hidden>‹</span>
-          {open && projects && workspace && (
-            <div className="folder-root" onClick={(e) => e.stopPropagation()}>
-              <FolderPanel workspace={workspace} depth={0} selected={selected} toggle={toggle} focus={focus} />
-              {selected.size > 0 && (
-                <div className="folder-actions">
-                  <button type="button" className="btn small" onClick={() => setSelected(new Map())}>Clear</button>
-                  <button type="button" className="btn small primary" onClick={() => focus([...selected.values()])}>
-                    Focus on {selected.size} project{selected.size === 1 ? "" : "s"}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+        </button>
         <button
           type="button"
           className="update-menu-item"
           style={{ ["--i" as string]: 1 }}
           role="menuitem"
           tabIndex={open ? 0 : -1}
-          disabled={!canAsk}
+          disabled={!canAsk || Boolean(busy)}
           onMouseEnter={() => setProjects(false)}
-          onClick={act(onRequestConsiliumUpdate)}
+          onClick={() => {
+            close();
+            onRequestConsiliumUpdate();
+          }}
           title="Install a staged Consilium update, or ask the council to find, build and stage the next one"
         >
           <span className="update-menu-glyph" aria-hidden>✦</span>
@@ -292,9 +370,9 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
           style={{ ["--i" as string]: 2 }}
           role="menuitem"
           tabIndex={open ? 0 : -1}
-          disabled={!canAsk || !workspace}
+          disabled={!canAsk || Boolean(busy)}
           onMouseEnter={() => setProjects(false)}
-          onClick={act(onUpdateAll)}
+          onClick={() => void run("Listing GitHub projects…", onUpdateAll)}
           title="Ask the council to review every GitHub project for updates, bug fixes, performance work and security patches"
         >
           <span className="update-menu-glyph" aria-hidden>✺</span>
@@ -303,6 +381,24 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
             <small>Review every GitHub project</small>
           </span>
         </button>
+        {(busy || failure) && (
+          <div className={`update-menu-status${failure ? " error" : ""}`} role={failure ? "alert" : "status"}>
+            {busy ?? failure}
+          </div>
+        )}
+        {open && projects && workspace && (
+          <div className="folder-root">
+            <FolderPanel workspace={workspace} depth={0} selected={selected} toggle={toggle} focus={focus} back={leaveProjects} autoFocus={projects === "key"} />
+            {selected.size > 0 && (
+              <div className="folder-actions">
+                <button type="button" className="btn small" onClick={() => setSelected(new Map())}>Clear</button>
+                <button type="button" className="btn small primary" disabled={Boolean(busy)} onClick={() => focus([...selected.values()])}>
+                  Focus on {selected.size} project{selected.size === 1 ? "" : "s"}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
