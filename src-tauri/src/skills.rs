@@ -57,6 +57,13 @@ fn seed_built_ins(dir: &Path) {
     }
 }
 
+fn is_runbook(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
 /// The runbooks in `dir` (`*.md`, by name), each with its summary: the first line of text that
 /// isn't a heading, or the first heading when there is none.
 pub fn index(dir: &Path) -> Vec<Skill> {
@@ -64,7 +71,7 @@ pub fn index(dir: &Path) -> Vec<Skill> {
     let mut out: Vec<Skill> = entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")))
+        .filter(|path| is_runbook(path))
         .filter_map(|path| {
             let name = path.file_stem()?.to_string_lossy().into_owned();
             let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -124,13 +131,13 @@ pub fn for_local(dir: &Path, skills: &[Skill], os: &str) -> String {
 }
 
 /// The prompt section for a flagship AI when local AIs share its council: write runbooks for them.
-pub fn for_flagship(dir: &Path, locals: &[String], count: usize) -> String {
+pub fn for_flagship(dir: &Path, locals: &[String]) -> String {
     format!(
         "\n\nSKILL LIBRARY FOR THE LOCAL AIs\n{} run offline on small local models with short context and no tools of their own. \
          When you solve something they would struggle with (a tricky build step, a parser, a repo's conventions, a fix that keeps \
          coming back), save a runbook for them in {} as `short-name.md`: first line a one-sentence summary, then concrete steps, \
          exact commands and code to copy. Keep each under about 150 lines, one topic per file, and update a runbook rather than \
-         adding a near-copy. The library holds {count} runbook(s) now. Before debugging Consilium itself, read \
+         adding a near-copy. Before debugging Consilium itself, read \
          `consilium-known-issues.md` there: the problems already seen and their fixes.",
         locals.join(", "),
         dir.display()
@@ -179,8 +186,8 @@ mod tests {
         let mac = for_local(&d, &[], "macos");
         assert!(mac.contains("```bash") && mac.contains("cat \"") && mac.contains("empty for now"));
 
-        let flag = for_flagship(&d, &["Qwen Coder".into(), "Llama".into()], 2);
-        assert!(flag.contains("Qwen Coder, Llama") && flag.contains("2 runbook"));
+        let flag = for_flagship(&d, &["Qwen Coder".into(), "Llama".into()]);
+        assert!(flag.contains("Qwen Coder, Llama") && flag.contains("consilium-known-issues.md"));
         let _ = std::fs::remove_dir_all(d);
     }
 

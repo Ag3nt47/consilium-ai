@@ -162,6 +162,8 @@ pub struct Engine {
     pub config: Arc<Config>,
     pub journal: Arc<Journal>,
     pub memory: Arc<Memory>,
+    /// Seeded once when the engine opens; answers only refresh the index they actually need.
+    skill_library: PathBuf,
     pub bench: Arc<Bench>,
     pub(crate) usage_refresh: tokio::sync::Mutex<Option<crate::usage::Snapshot>>,
     pub ui: Arc<dyn Ui>,
@@ -181,12 +183,14 @@ impl Engine {
         crate::apiagent::init(data.join("api-keys.json"));
         crate::customai::init(data.join("custom-ais.json"));
         let agent_slot_limit = crate::pressure::parallel_agent_limit();
+        let skill_library = crate::skills::ensure_library(data);
         Ok(Engine {
             data: data.to_path_buf(),
             store: Arc::new(Store::new(data.join("conversations"))?),
             config: Arc::new(Config::load(data.join("council.json"))),
             journal: Arc::new(Journal::load(data.join("turns.json"))),
             memory: Arc::new(Memory::new(data.join("memory.md"))),
+            skill_library,
             bench: Arc::new(Bench::with_usage(data.to_path_buf())),
             usage_refresh: tokio::sync::Mutex::new(None),
             ui,
@@ -1279,6 +1283,7 @@ struct RealHost {
     store: Arc<Store>,
     config: Arc<Config>,
     memory: Arc<Memory>,
+    skill_library: PathBuf,
     journal: Arc<Journal>,
     ui: Arc<dyn Ui>,
     conversation: String,
@@ -1295,6 +1300,7 @@ impl RealHost {
             store: engine.store.clone(),
             config: engine.config.clone(),
             memory: engine.memory.clone(),
+            skill_library: engine.skill_library.clone(),
             journal: engine.journal.clone(),
             ui: engine.ui.clone(),
             conversation: pending.conversation.clone(),
@@ -1374,9 +1380,12 @@ impl council::Host for RealHost {
             }
         }
         // The skill library: local AIs see its index and pull runbooks; flagship AIs write them.
-        let library = crate::skills::ensure_library(&self.data);
         if agents::is_local(agent) {
-            system.push_str(&crate::skills::for_local(&library, &crate::skills::index(&library), std::env::consts::OS));
+            system.push_str(&crate::skills::for_local(
+                &self.skill_library,
+                &crate::skills::index(&self.skill_library),
+                std::env::consts::OS,
+            ));
         } else {
             let locals: Vec<String> = members
                 .iter()
@@ -1385,7 +1394,10 @@ impl council::Host for RealHost {
                 .map(|a| a.name.to_string())
                 .collect();
             if !locals.is_empty() {
-                system.push_str(&crate::skills::for_flagship(&library, &locals, crate::skills::index(&library).len()));
+                system.push_str(&crate::skills::for_flagship(
+                    &self.skill_library,
+                    &locals,
+                ));
             }
         }
         // Everyone's plan usage and reset times, as last read (not for local models: no plan).
