@@ -493,6 +493,7 @@ export interface QuarantineEntry {
   original_path: string;
   detected_by: string;
   reason: string;
+  action: string;
   quarantined_ms: number;
   size: number;
   status: string;
@@ -501,6 +502,15 @@ export interface QuarantineEntry {
 export interface QuarantineStatus {
   entries: QuarantineEntry[];
   total_size: number;
+  network_blocks: NetworkBlockEntry[];
+}
+
+export interface NetworkBlockEntry {
+  id: string;
+  address: string;
+  port: number;
+  reason: string;
+  created_ms: number;
 }
 
 export interface TokenUsage {
@@ -954,6 +964,8 @@ const appApi = {
     invoke<QuarantineStatus>("security_quarantine_restore", { ids, overwrite }),
   securityQuarantineDelete: (ids: string[]) =>
     invoke<QuarantineStatus>("security_quarantine_delete", { ids }),
+  securityNetworkUnblock: (ids: string[]) =>
+    invoke<QuarantineStatus>("security_network_unblock", { ids }),
   messagingStatus: () => invoke<ConnectorStatus[]>("messaging_status"),
   signalRelayStatus: () => invoke<SignalRelayStatus>("signal_relay_status"),
   /** Messaging settings, phone number masked. */

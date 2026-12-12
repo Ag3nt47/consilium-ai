@@ -5907,6 +5907,7 @@ button.attachment {
 .security-boundary-note { margin: 14px 0 0; }
 .security-quarantine { margin: 12px 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in srgb, var(--panel) 92%, transparent); }
 .security-quarantine > header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
+.security-quarantine > .security-network-header { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
 .security-quarantine h3 { margin: 0 0 2px; font-size: 14px; }
 .security-select-all { display: flex; gap: 6px; align-items: center; font-size: 11px; }
 .security-quarantine-list { max-height: 245px; overflow: auto; border-block: 1px solid var(--border); margin-bottom: 10px; }

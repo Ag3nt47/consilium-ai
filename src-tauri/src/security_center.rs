@@ -20,6 +20,30 @@ const ZERO_ID: &str = "zero-breach";
 const NETWORK_ID: &str = "crypto-bot-network";
 const DEEP_ID: &str = "deep-malware";
 const ZERO_STEPS: u8 = 8;
+const APP_ID: &str = "io.github.ag3nt47.consilium";
+
+fn system_center_root() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        return PathBuf::from("/Library/Application Support")
+            .join(APP_ID)
+            .join("SecurityCenter");
+    }
+    #[cfg(windows)]
+    {
+        return std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("Consilium")
+            .join("SecurityCenter");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        return PathBuf::from("/var/lib").join(APP_ID).join("security-center");
+    }
+    #[allow(unreachable_code)]
+    PathBuf::from("Consilium-SecurityCenter")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScannerStatus {
@@ -162,8 +186,13 @@ pub struct SecurityCenter {
     /// its in-memory state to `persist_path` after every task boundary.
     external_path: Mutex<Option<PathBuf>>,
     persist_path: Option<PathBuf>,
+    data: PathBuf,
+    /// Administrator-owned state.  The GUI may read the public status and manifest files, but it
+    /// never creates this directory and the privileged worker never follows a path beneath the
+    /// user-owned app-data directory for authoritative state.
     root: PathBuf,
-    owner: Option<(u32, u32)>,
+    candidates: Mutex<Vec<Candidate>>,
+    network_candidates: Mutex<Vec<crate::miner_scan::NetworkBlockCandidate>>,
 }
 
 impl SecurityCenter {
@@ -172,18 +201,22 @@ impl SecurityCenter {
             runtime: Mutex::new(Runtime::default()),
             external_path: Mutex::new(None),
             persist_path: None,
-            root: data.join("security").join("center"),
-            owner: None,
+            data: data.to_path_buf(),
+            root: system_center_root(),
+            candidates: Mutex::new(Vec::new()),
+            network_candidates: Mutex::new(Vec::new()),
         })
     }
 
-    fn worker(root: PathBuf, status: PathBuf, owner: Option<(u32, u32)>) -> Arc<Self> {
+    fn worker(data: PathBuf, root: PathBuf, status: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             runtime: Mutex::new(Runtime::default()),
             external_path: Mutex::new(None),
             persist_path: Some(status),
+            data,
             root,
-            owner,
+            candidates: Mutex::new(Vec::new()),
+            network_candidates: Mutex::new(Vec::new()),
         })
     }
 
@@ -227,14 +260,11 @@ impl SecurityCenter {
         if self.status().running {
             return Err("The security checks are already running.".into());
         }
+        // Availability is checked before asking for authorization.  The privileged worker opens,
+        // verifies and stages these bytes again; it never executes this user-writable path.
         let (_tool, _reports) = zero_breach.manual_scan_paths()?;
-        security_scan::private_dir(&self.root)?;
-        let run = self
-            .root
-            .join("runs")
-            .join(uuid::Uuid::new_v4().to_string());
-        security_scan::private_dir(&run)?;
-        let status_path = run.join("status.json");
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let status_path = self.root.join("runs").join(&run_id).join("status.json");
         let started = crate::store::now_ms();
         let mut pending = Runtime {
             running: true,
@@ -248,18 +278,18 @@ impl SecurityCenter {
             scanner.task_started_ms = started;
             scanner.task_estimate_ms = 60_000;
         }
-        write_status(&status_path, &runtime_view(&pending), None)?;
+        *self.runtime.lock().unwrap_or_else(|p| p.into_inner()) = pending;
         *self.external_path.lock().unwrap_or_else(|p| p.into_inner()) = Some(status_path.clone());
 
-        let data = self
-            .root
-            .parent()
-            .and_then(Path::parent)
-            .ok_or("Couldn't resolve the app data folder.")?
-            .to_path_buf();
-        let launch = worker_args(&data, &run)?;
-        let mut child = launch_elevated(&launch)?;
-        let monitor = status_path.clone();
+        let launch = worker_args(&self.data, &run_id)?;
+        let mut child = match launch_elevated(&launch) {
+            Ok(child) => child,
+            Err(error) => {
+                self.mark_worker_failure();
+                return Err(error);
+            }
+        };
+        let monitor = self.clone();
         std::thread::spawn(move || {
             let result = child.wait();
             let failed = match result {
@@ -267,19 +297,14 @@ impl SecurityCenter {
                 Err(_) => true,
             };
             if failed {
-                mark_worker_failure(&monitor);
+                monitor.mark_worker_failure();
             }
         });
         Ok(self.status())
     }
 
     pub fn quarantine(&self) -> QuarantineStatus {
-        let data = self
-            .root
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or(&self.root);
-        quarantine_status(data)
+        quarantine_status(&self.root)
     }
 
     pub fn restore_quarantine(
@@ -292,6 +317,26 @@ impl SecurityCenter {
 
     pub fn delete_quarantine(&self, ids: Vec<String>) -> Result<QuarantineStatus, String> {
         self.run_quarantine_operation(ids, false, true)
+    }
+
+    pub fn unblock_network(&self, ids: Vec<String>) -> Result<QuarantineStatus, String> {
+        if self.status().running {
+            return Err("Wait for the active security scan to finish before changing protection.".into());
+        }
+        if ids.is_empty()
+            || ids.len() > 200
+            || ids.iter().any(|id| uuid::Uuid::parse_str(id).is_err())
+        {
+            return Err("Choose between 1 and 200 valid network blocks.".into());
+        }
+        let launch = operation_worker_args("unblock", &self.data, &ids, false)?;
+        let status = launch_elevated(&launch)?
+            .wait()
+            .map_err(|error| error.to_string())?;
+        if !status.success() {
+            return Err("Undoing the selected network blocks was cancelled or failed.".into());
+        }
+        Ok(quarantine_status(&self.root))
     }
 
     fn run_quarantine_operation(
@@ -311,39 +356,33 @@ impl SecurityCenter {
         {
             return Err("Choose between 1 and 200 valid quarantine items.".into());
         }
-        let data = self
-            .root
-            .parent()
-            .and_then(Path::parent)
-            .ok_or("Couldn't resolve the app data folder.")?
-            .to_path_buf();
         if !delete && !overwrite {
             let wanted: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
-            if let Some(entry) =
-                read_public_manifest(&self.root)
-                    .entries
-                    .into_iter()
-                    .find(|entry| {
-                        entry.status == "quarantined"
-                            && wanted.contains(entry.id.as_str())
-                            && Path::new(&entry.original_path).exists()
-                    })
-            {
-                return Err(format!("RESTORE_CONFLICT:{}", entry.original_path));
+            let conflicts: Vec<_> = read_public_manifest(&self.root)
+                .entries
+                .into_iter()
+                .filter(|entry| {
+                    entry.status == "quarantined"
+                        && wanted.contains(entry.id.as_str())
+                        && Path::new(&entry.original_path).exists()
+                })
+                .map(|entry| entry.original_path)
+                .collect();
+            if !conflicts.is_empty() {
+                return Err(format!("RESTORE_CONFLICTS:{}", conflicts.join("\n")));
             }
         }
-        let operations = self.root.join("operations");
-        security_scan::private_dir(&operations)?;
-        let request = operations.join(format!("{}.json", uuid::Uuid::new_v4()));
-        let body = serde_json::to_vec(&QuarantineOperation { ids, overwrite })
-            .map_err(|error| error.to_string())?;
-        write_private_owned(&request, &body, None)?;
-        let launch =
-            operation_worker_args(if delete { "delete" } else { "restore" }, &data, &request)?;
+        // Only UUIDs and a boolean cross the privilege boundary.  The root-owned manifest is the
+        // sole authority for payload and destination paths.
+        let launch = operation_worker_args(
+            if delete { "delete" } else { "restore" },
+            &self.data,
+            &ids,
+            overwrite,
+        )?;
         let result = launch_elevated(&launch)?
             .wait()
             .map_err(|error| error.to_string());
-        let _ = std::fs::remove_file(&request);
         let status = result?;
         if !status.success() {
             return Err(if delete {
@@ -353,13 +392,14 @@ impl SecurityCenter {
                     .into()
             });
         }
-        Ok(quarantine_status(&data))
+        Ok(quarantine_status(&self.root))
     }
 
     /// Worker-only entry point after the native authorization boundary has been crossed.
     fn start_local(
         self: &Arc<Self>,
-        zero_breach: Arc<security_scan::Scanner>,
+        zero_breach: PathBuf,
+        reports: PathBuf,
     ) -> Result<SecurityCenterStatus, String> {
         {
             let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
@@ -384,15 +424,16 @@ impl SecurityCenter {
             }
         }
 
-        let quick_scanner = zero_breach.clone();
+        let quick_tool = zero_breach.clone();
+        let quick_reports = reports.clone();
         spawn_guarded(self.clone(), ZERO_ID, move |center| {
-            run_zero_breach(center, quick_scanner, false)
+            run_zero_breach(center, quick_tool, quick_reports, false)
         });
 
         spawn_guarded(self.clone(), NETWORK_ID, run_network_scan);
 
         spawn_guarded(self.clone(), DEEP_ID, move |center| {
-            run_zero_breach(center, zero_breach, true)
+            run_zero_breach(center, zero_breach, reports, true)
         });
         self.persist();
         Ok(self.status())
@@ -402,7 +443,7 @@ impl SecurityCenter {
         let Some(path) = self.persist_path.as_ref() else {
             return;
         };
-        let _ = write_status(path, &self.memory_status(), self.owner);
+        let _ = write_status(path, &self.memory_status());
     }
 
     fn progress(
@@ -429,6 +470,18 @@ impl SecurityCenter {
     }
 
     fn finish(&self, id: &str, outcome: Outcome) {
+        if !outcome.candidates.is_empty() {
+            self.candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(outcome.candidates.iter().cloned());
+        }
+        if !outcome.network_candidates.is_empty() {
+            self.network_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(outcome.network_candidates.iter().cloned());
+        }
         let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
         let Some(scanner) = runtime.scanners.iter_mut().find(|scanner| scanner.id == id) else {
             return;
@@ -464,6 +517,27 @@ impl SecurityCenter {
         self.persist();
     }
 
+    fn take_candidates(
+        &self,
+    ) -> (
+        Vec<Candidate>,
+        Vec<crate::miner_scan::NetworkBlockCandidate>,
+    ) {
+        let files = std::mem::take(
+            &mut *self
+                .candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let network = std::mem::take(
+            &mut *self
+                .network_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        (files, network)
+    }
+
     fn remediation_finished(&self, notes: &HashMap<&'static str, Vec<String>>) {
         let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
         for scanner in &mut runtime.scanners {
@@ -471,11 +545,14 @@ impl SecurityCenter {
                 if !items.is_empty() {
                     let applied = items
                         .iter()
-                        .filter(|item| item.starts_with("Quarantined "))
+                        .filter(|item| {
+                            item.starts_with("Quarantined ")
+                                || item.starts_with("Disabled startup item ")
+                        })
                         .count();
                     if applied > 0 {
                         scanner.summary.push_str(&format!(
-                            " Automatically quarantined {applied} item(s); each remains restorable."
+                            " Applied {applied} reversible protection action(s); quarantined files and disabled startup items remain restorable."
                         ));
                     } else {
                         scanner
@@ -496,19 +573,44 @@ impl SecurityCenter {
         drop(runtime);
         self.persist();
     }
-}
 
-fn runtime_view(runtime: &Runtime) -> SecurityCenterStatus {
-    let now = crate::store::now_ms();
-    SecurityCenterStatus {
-        running: runtime.running,
-        started_ms: runtime.started_ms,
-        finished_ms: runtime.finished_ms,
-        scanners: runtime
-            .scanners
-            .iter()
-            .map(|scanner| scanner.view(now))
-            .collect(),
+    fn mark_worker_failure(&self) {
+        // A cancelled authorization prompt may mean the root-owned status file was never created.
+        // Fall back to the in-memory pending state and stop preferring any partial external file.
+        *self.external_path.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        if !runtime.running {
+            return;
+        }
+        let waiting = runtime.scanners.iter().all(|scanner| {
+            scanner.current_task == "Waiting for administrator authorization"
+        });
+        runtime.running = false;
+        runtime.finished_ms = crate::store::now_ms();
+        for scanner in &mut runtime.scanners {
+            scanner.state = "error";
+            scanner.overall_base = 0;
+            scanner.overall_span = 0;
+            scanner.task_percent = 0;
+            scanner.current_task = if waiting {
+                "Administrator authorization was cancelled".into()
+            } else {
+                "Elevated worker stopped before finishing".into()
+            };
+            scanner.summary = if waiting {
+                "The scan did not start and nothing was changed.".into()
+            } else {
+                format!(
+                    "{} The elevated scan or reversible remediation pass did not finish.",
+                    scanner.summary
+                )
+            };
+            scanner.explanation = if waiting {
+                "Consilium never received or stored an administrator password. Start again when you're ready to approve the operating-system prompt.".into()
+            } else {
+                "Review the scanner result and protection list. An incomplete worker outcome is never treated as clean.".into()
+            };
+        }
     }
 }
 
@@ -518,14 +620,30 @@ struct WorkerLaunch {
     args: Vec<String>,
 }
 
-fn worker_args(data: &Path, run: &Path) -> Result<WorkerLaunch, String> {
-    operation_worker_args("scan", data, run)
+fn worker_args(data: &Path, run_id: &str) -> Result<WorkerLaunch, String> {
+    user_launch(
+        "scan",
+        data,
+        std::iter::once(run_id.to_string()).collect(),
+    )
 }
 
 fn operation_worker_args(
     operation: &str,
     data: &Path,
-    target: &Path,
+    ids: &[String],
+    overwrite: bool,
+) -> Result<WorkerLaunch, String> {
+    let mut extra = Vec::with_capacity(ids.len() + 1);
+    extra.push(if overwrite { "overwrite" } else { "no-overwrite" }.into());
+    extra.extend(ids.iter().cloned());
+    user_launch(operation, data, extra)
+}
+
+fn user_launch(
+    operation: &str,
+    data: &Path,
+    extra: Vec<String>,
 ) -> Result<WorkerLaunch, String> {
     let executable = std::env::current_exe()
         .map_err(|error| format!("Couldn't locate the Consilium security worker: {error}"))?;
@@ -534,18 +652,16 @@ fn operation_worker_args(
     #[cfg(not(unix))]
     let (uid, gid) = (0_u32, 0_u32);
     let home = dirs::home_dir().ok_or("Couldn't locate the current user's home folder.")?;
-    Ok(WorkerLaunch {
-        executable,
-        args: vec![
+    let mut args = vec![
             "--security-center-worker".into(),
             operation.into(),
             data.display().to_string(),
-            target.display().to_string(),
             uid.to_string(),
             gid.to_string(),
             home.display().to_string(),
-        ],
-    })
+        ];
+    args.extend(extra);
+    Ok(WorkerLaunch { executable, args })
 }
 
 #[cfg(target_os = "macos")]
@@ -644,91 +760,208 @@ fn launch_elevated(launch: &WorkerLaunch) -> Result<Child, String> {
     Err("Administrator authorization isn't supported on this platform.".into())
 }
 
-fn write_status(
-    path: &Path,
-    status: &SecurityCenterStatus,
-    owner: Option<(u32, u32)>,
-) -> Result<(), String> {
-    let bytes = serde_json::to_vec(status).map_err(|error| error.to_string())?;
-    write_private_owned(path, &bytes, owner)
-}
-
-fn write_private_owned(path: &Path, bytes: &[u8], owner: Option<(u32, u32)>) -> Result<(), String> {
-    let parent = path.parent().ok_or("Private file has no parent folder.")?;
-    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let temp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
+fn ensure_elevated() -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| error.to_string())?;
-        if let Some((uid, gid)) = owner {
-            let cpath = std::ffi::CString::new(temp.as_os_str().as_encoded_bytes())
-                .map_err(|_| "Private path contains a NUL byte.".to_string())?;
-            let result = unsafe { libc::chown(cpath.as_ptr(), uid, gid) };
-            if result != 0 {
-                let _ = std::fs::remove_file(&temp);
-                return Err(std::io::Error::last_os_error().to_string());
-            }
+        if unsafe { libc::geteuid() } != 0 {
+            return Err("administrator authorization was not granted".into());
         }
+        return Ok(());
     }
-    std::fs::rename(&temp, path).map_err(|error| error.to_string())
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err("couldn't verify administrator authorization".into());
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0_u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elevation as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        if ok == 0 || elevation.TokenIsElevated == 0 {
+            return Err("administrator authorization was not granted".into());
+        }
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err("administrator authorization isn't supported on this platform".into())
 }
 
-fn give_file_to_user(path: &Path, owner: Option<(u32, u32)>) {
+#[cfg(unix)]
+fn validate_user_context(
+    uid: &str,
+    gid: &str,
+    home: &str,
+) -> Result<(u32, u32, PathBuf), String> {
+    use std::ffi::CStr;
+    let uid = uid.parse::<u32>().map_err(|_| "invalid user uid")?;
+    let gid = gid.parse::<u32>().map_err(|_| "invalid user gid")?;
+    if uid == 0 {
+        return Err("refused to scan as the root account".into());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(pkexec_uid) = std::env::var_os("PKEXEC_UID") {
+        if pkexec_uid.to_string_lossy() != uid.to_string() {
+            return Err("the authorized desktop user does not match the scan request".into());
+        }
+    }
+    let passwd = unsafe { libc::getpwuid(uid) };
+    if passwd.is_null() {
+        return Err("couldn't resolve the requesting user".into());
+    }
+    let record = unsafe { &*passwd };
+    if record.pw_gid != gid || record.pw_dir.is_null() {
+        return Err("the requesting user identity did not match the operating system".into());
+    }
+    let expected = PathBuf::from(
+        unsafe { CStr::from_ptr(record.pw_dir) }
+            .to_str()
+            .map_err(|_| "the requesting user's home path is invalid")?,
+    );
+    let expected = std::fs::canonicalize(expected)
+        .map_err(|error| format!("Invalid system user home folder: {error}"))?;
+    let supplied = std::fs::canonicalize(home)
+        .map_err(|error| format!("Invalid user home folder: {error}"))?;
+    if supplied != expected {
+        return Err("the supplied home folder does not belong to the requesting user".into());
+    }
+    Ok((uid, gid, expected))
+}
+
+#[cfg(windows)]
+fn validate_user_context(
+    _uid: &str,
+    _gid: &str,
+    home: &str,
+) -> Result<(u32, u32, PathBuf), String> {
+    let home = std::fs::canonicalize(home)
+        .map_err(|error| format!("Invalid user home folder: {error}"))?;
+    if !home.is_absolute() {
+        return Err("invalid user home folder".into());
+    }
+    Ok((0, 0, home))
+}
+
+fn validate_user_data(data: &str, uid: u32, home: &Path) -> Result<PathBuf, String> {
+    let data = std::fs::canonicalize(data)
+        .map_err(|error| format!("Invalid data folder: {error}"))?;
+    if !data.starts_with(home) {
+        return Err("the app-data folder is outside the requesting user's home".into());
+    }
+    let metadata = std::fs::symlink_metadata(&data).map_err(|error| error.to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("the app-data folder is not a real directory".into());
+    }
     #[cfg(unix)]
-    if let Some((uid, gid)) = owner {
-        if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
-            unsafe {
-                libc::chown(cpath.as_ptr(), uid, gid);
-            }
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != uid {
+            return Err("the app-data folder is not owned by the requesting user".into());
         }
     }
     #[cfg(not(unix))]
-    let _ = (path, owner);
+    let _ = uid;
+    Ok(data)
 }
 
-fn mark_worker_failure(path: &Path) {
-    let Ok(bytes) = std::fs::read(path) else {
-        return;
-    };
-    let Ok(mut status) = serde_json::from_slice::<SecurityCenterStatus>(&bytes) else {
-        return;
-    };
-    if !status.running {
-        return;
+fn prepare_system_root(root: &Path) -> Result<(), String> {
+    let parent = root.parent().ok_or("invalid system security folder")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    secure_create_dir(root, 0o711, false)
+}
+
+fn secure_create_dir(path: &Path, mode: u32, exclusive: bool) -> Result<(), String> {
+    let parent = path.parent().ok_or("security folder has no parent")?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    if canonical_parent != parent {
+        return Err("refused a security folder beneath a linked parent".into());
     }
-    let waiting = status
-        .scanners
-        .iter()
-        .all(|scanner| scanner.current_task == "Waiting for administrator authorization");
-    status.running = false;
-    status.finished_ms = crate::store::now_ms();
-    for scanner in &mut status.scanners {
-        scanner.state = "error".into();
-        scanner.overall_percent = 0;
-        scanner.task_percent = 0;
-        scanner.current_task = if waiting {
-            "Administrator authorization was cancelled".into()
-        } else {
-            "Elevated worker stopped before finishing".into()
-        };
-        scanner.summary = if waiting {
-            "The scan did not start and nothing was changed.".into()
-        } else {
-            format!(
-                "{} The elevated scan or reversible remediation pass did not finish.",
-                scanner.summary
-            )
-        };
-        scanner.explanation = if waiting {
-            "Consilium never received or stored an administrator password. Start again when you're ready to approve the operating-system prompt.".into()
-        } else {
-            "Review the private report and quarantine list. An incomplete worker outcome is never treated as clean.".into()
-        };
+    #[cfg(not(unix))]
+    let _ = canonical_parent;
+    if exclusive {
+        std::fs::create_dir(path).map_err(|error| error.to_string())?;
+    } else if !path.exists() {
+        std::fs::create_dir(path).map_err(|error| error.to_string())?;
     }
-    let _ = write_status(path, &status, None);
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("refused a linked or non-directory security folder".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        #[cfg(not(test))]
+        let expected_uid = 0;
+        #[cfg(test)]
+        let expected_uid = unsafe { libc::geteuid() };
+        if metadata.uid() != expected_uid {
+            return Err("the security folder is not administrator-owned".into());
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|error| error.to_string())?;
+        let checked = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        if checked.uid() != expected_uid || checked.mode() & 0o022 != 0 {
+            return Err("the security folder is writable by a non-administrator".into());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let canonical = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    if canonical != path {
+        return Err("refused a security folder that resolves elsewhere".into());
+    }
+    #[cfg(not(unix))]
+    let _ = canonical;
+    Ok(())
+}
+
+fn write_status(
+    path: &Path,
+    status: &SecurityCenterStatus,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(status).map_err(|error| error.to_string())?;
+    write_root_file(path, &bytes, 0o644)
+}
+
+fn write_root_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let parent = path.parent().ok_or("Security file has no parent folder.")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(&temp).map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    drop(file);
+    std::fs::rename(&temp, path).map_err(|error| error.to_string())
 }
 
 /// Private CLI worker. It is harmless without OS elevation: it has no way to acquire privileges
@@ -739,6 +972,7 @@ pub fn worker_main(args: &[String]) -> i32 {
         Some("scan") => worker_run(&args[1..]),
         Some("restore") => quarantine_worker(&args[1..], false),
         Some("delete") => quarantine_worker(&args[1..], true),
+        Some("unblock") => network_unblock_worker(&args[1..]),
         _ => Err("invalid security worker operation".into()),
     };
     match result {
@@ -751,46 +985,56 @@ pub fn worker_main(args: &[String]) -> i32 {
 }
 
 fn worker_run(args: &[String]) -> Result<(), String> {
-    let [data, run, uid, gid, home] = args else {
+    let [data, uid, gid, home, run_id] = args else {
         return Err("invalid worker arguments".into());
     };
-    let data =
-        std::fs::canonicalize(data).map_err(|error| format!("Invalid data folder: {error}"))?;
-    let run = std::fs::canonicalize(run).map_err(|error| format!("Invalid run folder: {error}"))?;
-    let expected = data.join("security").join("center").join("runs");
-    if !run.starts_with(&expected)
-        || run
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| uuid::Uuid::parse_str(name).ok())
-            .is_none()
-    {
-        return Err("refused a security worker folder outside the app's private run area".into());
-    }
-    #[cfg(unix)]
-    if unsafe { libc::geteuid() } != 0 {
-        return Err("administrator authorization was not granted".into());
-    }
-    let owner = Some((
-        uid.parse::<u32>().map_err(|_| "invalid owner uid")?,
-        gid.parse::<u32>().map_err(|_| "invalid owner gid")?,
-    ));
-    let home = std::fs::canonicalize(home)
-        .map_err(|error| format!("Invalid user home folder: {error}"))?;
-    if !home.is_absolute() {
-        return Err("invalid user home folder".into());
-    }
+    ensure_elevated()?;
+    let (uid, _gid, home) = validate_user_context(uid, gid, home)?;
+    let data = validate_user_data(data, uid, &home)?;
+    uuid::Uuid::parse_str(run_id).map_err(|_| "invalid security run identifier")?;
+
+    let center_root = system_center_root();
+    prepare_system_root(&center_root)?;
+    let runs = center_root.join("runs");
+    secure_create_dir(&runs, 0o711, false)?;
+    let run = runs.join(run_id);
+    secure_create_dir(&run, 0o711, true)?;
+    let worker_dir = run.join("worker");
+    secure_create_dir(&worker_dir, 0o700, true)?;
+    let reports = run.join("reports");
+    secure_create_dir(&reports, 0o711, true)?;
+
+    // Read the untrusted install once, verify those exact bytes, and execute only a root-owned
+    // staged copy in Python isolated mode.  Neither imports nor a path swap beside the installed
+    // script can influence the privileged interpreter.
+    let source = data
+        .join("security")
+        .join("zero-breach")
+        .join("zero-breach-toolkit.py");
+    let tool_bytes = security_scan::verified_tool_bytes(&source)?;
+    let staged_tool = worker_dir.join("zero-breach-toolkit.py");
+    write_root_file(&staged_tool, &tool_bytes, 0o700)?;
+
     std::env::set_var("HOME", &home);
-    let scanner = security_scan::Scanner::open(&data);
-    scanner.manual_scan_paths()?;
-    let center_root = data.join("security").join("center");
-    let center = SecurityCenter::worker(center_root.clone(), run.join("status.json"), owner);
-    center.start_local(scanner)?;
+    #[cfg(windows)]
+    std::env::set_var("USERPROFILE", &home);
+    let center = SecurityCenter::worker(
+        data.clone(),
+        center_root.clone(),
+        run.join("status.json"),
+    );
+    center.start_local(staged_tool, reports)?;
     while center.memory_status().running {
         std::thread::sleep(Duration::from_millis(200));
     }
     center.remediation_started();
-    let notes = remediate(&data, &center_root, &center.memory_status(), owner)?;
+    let (file_candidates, network_candidates) = center.take_candidates();
+    let notes = remediate(
+        &data,
+        &center_root,
+        file_candidates,
+        network_candidates,
+    )?;
     center.remediation_finished(&notes);
     Ok(())
 }
@@ -801,6 +1045,8 @@ struct QuarantineEntry {
     original_path: String,
     detected_by: String,
     reason: String,
+    #[serde(default = "default_quarantine_action")]
+    action: String,
     quarantined_ms: u64,
     size: u64,
     status: String,
@@ -816,6 +1062,7 @@ pub struct QuarantineItem {
     pub original_path: String,
     pub detected_by: String,
     pub reason: String,
+    pub action: String,
     pub quarantined_ms: u64,
     pub size: u64,
     pub status: String,
@@ -828,6 +1075,7 @@ impl From<&QuarantineEntry> for QuarantineItem {
             original_path: entry.original_path.clone(),
             detected_by: entry.detected_by.clone(),
             reason: entry.reason.clone(),
+            action: entry.action.clone(),
             quarantined_ms: entry.quarantined_ms,
             size: entry.size,
             status: entry.status.clone(),
@@ -851,6 +1099,55 @@ struct PublicQuarantineManifest {
 pub struct QuarantineStatus {
     pub entries: Vec<QuarantineItem>,
     pub total_size: u64,
+    pub network_blocks: Vec<NetworkBlockItem>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NetworkBlockEntry {
+    id: String,
+    address: String,
+    port: u16,
+    reason: String,
+    created_ms: u64,
+    active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkBlockItem {
+    pub id: String,
+    pub address: String,
+    pub port: u16,
+    pub reason: String,
+    pub created_ms: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl From<&NetworkBlockEntry> for NetworkBlockItem {
+    fn from(entry: &NetworkBlockEntry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            address: entry.address.clone(),
+            port: entry.port,
+            reason: entry.reason.clone(),
+            created_ms: entry.created_ms,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct NetworkProtectionManifest {
+    version: u8,
+    /// macOS PF enable reference.  It is released only after the final Consilium block is undone.
+    pf_token: Option<String>,
+    blocks: Vec<NetworkBlockEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PublicNetworkProtectionManifest {
+    version: u8,
+    blocks: Vec<NetworkBlockItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -859,40 +1156,25 @@ struct Candidate {
     scanner: &'static str,
     reason: String,
     pid: Option<u32>,
+    action: CandidateAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateAction {
+    Quarantine,
+    DisableStartup,
+}
+
+fn default_quarantine_action() -> String {
+    "quarantine".into()
 }
 
 fn remediate(
     data: &Path,
     center_root: &Path,
-    status: &SecurityCenterStatus,
-    owner: Option<(u32, u32)>,
+    mut candidates: Vec<Candidate>,
+    network_candidates: Vec<crate::miner_scan::NetworkBlockCandidate>,
 ) -> Result<HashMap<&'static str, Vec<String>>, String> {
-    let mut candidates = Vec::new();
-    for scanner in &status.scanners {
-        let Some(report) = scanner.report_path.as_deref() else {
-            continue;
-        };
-        if scanner.id == ZERO_ID || scanner.id == DEEP_ID {
-            candidates.extend(zero_breach_candidates(
-                Path::new(report),
-                if scanner.id == ZERO_ID {
-                    ZERO_ID
-                } else {
-                    DEEP_ID
-                },
-            ));
-        }
-    }
-    candidates.extend(
-        crate::miner_scan::remediation_candidates()
-            .into_iter()
-            .map(|item| Candidate {
-                path: item.path,
-                scanner: NETWORK_ID,
-                reason: item.reason,
-                pid: item.pid,
-            }),
-    );
     let mut seen = BTreeSet::new();
     candidates.retain(|candidate| seen.insert(candidate.path.clone()));
 
@@ -902,10 +1184,15 @@ fn remediate(
         if let Some(pid) = candidate.pid {
             stop_matching_process(pid, &candidate.path);
         }
-        match quarantine_one(data, center_root, &candidate, owner) {
+        match quarantine_one(data, center_root, &candidate) {
             Ok(entry) => {
+                let verb = if candidate.action == CandidateAction::DisableStartup {
+                    "Disabled startup item"
+                } else {
+                    "Quarantined"
+                };
                 notes.entry(candidate.scanner).or_default().push(format!(
-                    "Quarantined {} ({})",
+                    "{verb} {} ({})",
                     clean_text(&entry.original_path, 240),
                     clean_text(&entry.reason, 180)
                 ));
@@ -918,8 +1205,155 @@ fn remediate(
             )),
         }
     }
-    write_manifests(center_root, &manifest, owner)?;
+    write_manifests(center_root, &manifest)?;
+    let blocked = apply_network_blocks(center_root, network_candidates)?;
+    notes.entry(NETWORK_ID).or_default().extend(blocked);
     Ok(notes)
+}
+
+#[cfg(target_os = "macos")]
+fn apply_network_blocks(
+    center_root: &Path,
+    candidates: Vec<crate::miner_scan::NetworkBlockCandidate>,
+) -> Result<Vec<String>, String> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut manifest = read_network_manifest(center_root);
+    let mut added = Vec::new();
+    for candidate in candidates {
+        let address = candidate.address.to_string();
+        if manifest.blocks.iter().any(|entry| {
+            entry.active && entry.address == address && entry.port == candidate.port
+        }) {
+            continue;
+        }
+        let entry = NetworkBlockEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            address: address.clone(),
+            port: candidate.port,
+            reason: clean_text(&candidate.reason, 500),
+            created_ms: crate::store::now_ms(),
+            active: true,
+        };
+        added.push(format!(
+            "Blocked outbound mining-pool endpoint {}:{} ({})",
+            address,
+            candidate.port,
+            clean_text(&candidate.reason, 160)
+        ));
+        manifest.blocks.push(entry);
+    }
+    if added.is_empty() {
+        return Ok(Vec::new());
+    }
+    if manifest.pf_token.is_none() && !pf_enabled() {
+        manifest.pf_token = Some(pf_enable()?);
+        // Persist the reference token immediately.  If the worker is interrupted before loading
+        // the anchor, the next administrator operation can still release the PF reference.
+        write_network_manifests(center_root, &manifest)?;
+    }
+    if let Err(error) = load_pf_rules(&manifest) {
+        for entry in manifest.blocks.iter_mut().rev().take(added.len()) {
+            entry.active = false;
+        }
+        if !manifest.blocks.iter().any(|entry| entry.active) {
+            if let Some(token) = manifest.pf_token.take() {
+                let _ = pf_disable(&token);
+            }
+        }
+        write_network_manifests(center_root, &manifest)?;
+        return Ok(vec![format!(
+            "Network block skipped because the macOS PF rule could not be installed: {}",
+            clean_text(&error, 220)
+        )]);
+    }
+    write_network_manifests(center_root, &manifest)?;
+    Ok(added)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_network_blocks(
+    _center_root: &Path,
+    candidates: Vec<crate::miner_scan::NetworkBlockCandidate>,
+) -> Result<Vec<String>, String> {
+    Ok(if candidates.is_empty() {
+        Vec::new()
+    } else {
+        vec!["Network blocking is not yet available on this operating system; the endpoint remains evidence for review.".into()]
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn pf_command(args: &[&str], input: Option<&str>) -> Result<String, String> {
+    let mut command = Command::new("/sbin/pfctl");
+    command
+        .args(args)
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    if let (Some(body), Some(mut stdin)) = (input, child.stdin.take()) {
+        stdin
+            .write_all(body.as_bytes())
+            .map_err(|error| error.to_string())?;
+    }
+    let output = child.wait_with_output().map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(clean_text(&String::from_utf8_lossy(&output.stderr), 500));
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Ok(text)
+}
+
+#[cfg(target_os = "macos")]
+fn pf_enabled() -> bool {
+    pf_command(&["-s", "info"], None)
+        .map(|text| text.lines().any(|line| line.trim().starts_with("Status: Enabled")))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn pf_enable() -> Result<String, String> {
+    let output = pf_command(&["-E"], None)?;
+    output
+        .lines()
+        .find_map(|line| line.split_once("Token :").map(|(_, token)| token.trim().to_string()))
+        .filter(|token| !token.is_empty() && token.chars().all(|ch| ch.is_ascii_hexdigit()))
+        .ok_or_else(|| "macOS enabled PF without returning a reversible reference token".into())
+}
+
+#[cfg(target_os = "macos")]
+fn pf_disable(token: &str) -> Result<(), String> {
+    if token.is_empty() || !token.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err("invalid PF reference token".into());
+    }
+    pf_command(&["-X", token], None).map(|_| ())
+}
+
+#[cfg(target_os = "macos")]
+fn load_pf_rules(manifest: &NetworkProtectionManifest) -> Result<(), String> {
+    let rules = manifest
+        .blocks
+        .iter()
+        .filter(|entry| entry.active)
+        .map(|entry| {
+            let address: std::net::IpAddr = entry
+                .address
+                .parse()
+                .map_err(|_| "invalid address in root-owned network manifest")?;
+            Ok(format!(
+                "block drop out quick proto tcp from any to {} port = {}\n",
+                address, entry.port
+            ))
+        })
+        .collect::<Result<String, String>>()?;
+    pf_command(
+        &["-a", "com.apple/consilium-security", "-f", "-"],
+        Some(&rules),
+    )
+    .map(|_| ())
 }
 
 fn zero_breach_candidates(report: &Path, scanner: &'static str) -> Vec<Candidate> {
@@ -981,6 +1415,7 @@ fn zero_breach_candidates(report: &Path, scanner: &'static str) -> Vec<Candidate
                         .unwrap_or_else(|| "matched".into())
                 ),
                 pid: None,
+                action: CandidateAction::Quarantine,
             });
         }
     }
@@ -999,6 +1434,7 @@ fn zero_breach_candidates(report: &Path, scanner: &'static str) -> Vec<Candidate
                         scanner,
                         reason: format!("Browser extension {id} is on Zero Breach's researcher-confirmed malicious list"),
                         pid: None,
+                        action: CandidateAction::Quarantine,
                     });
                 }
             }
@@ -1011,7 +1447,6 @@ fn quarantine_one(
     data: &Path,
     center_root: &Path,
     candidate: &Candidate,
-    owner: Option<(u32, u32)>,
 ) -> Result<QuarantineEntry, String> {
     let requested = &candidate.path;
     if !requested.is_absolute()
@@ -1020,10 +1455,6 @@ fn quarantine_one(
             .any(|part| matches!(part, Component::ParentDir))
     {
         return Err("target path is not absolute and normalized".into());
-    }
-    let requested_meta = std::fs::symlink_metadata(requested).map_err(|error| error.to_string())?;
-    if requested_meta.file_type().is_symlink() {
-        return Err("target is not a regular file or folder".into());
     }
     let canonical = std::fs::canonicalize(requested).map_err(|error| error.to_string())?;
     let metadata = std::fs::symlink_metadata(&canonical).map_err(|error| error.to_string())?;
@@ -1041,27 +1472,22 @@ fn quarantine_one(
     }
     let id = uuid::Uuid::new_v4().to_string();
     let vault = center_root.join("quarantine-vault").join(&id);
-    std::fs::create_dir_all(&vault).map_err(|error| error.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| error.to_string())?;
-    }
+    secure_create_dir(&center_root.join("quarantine-vault"), 0o700, false)?;
+    secure_create_dir(&vault, 0o700, true)?;
     let payload = vault.join("payload");
-    std::fs::rename(&canonical, &payload)
+    let (mode, uid, gid) = verified_rename(&canonical, &payload)
         .map_err(|error| format!("couldn't move the item into the private vault: {error}"))?;
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    #[cfg(unix)]
-    let (mode, uid, gid) = (metadata.mode(), metadata.uid(), metadata.gid());
-    #[cfg(not(unix))]
-    let (mode, uid, gid) = (0_u32, 0_u32, 0_u32);
     let entry = QuarantineEntry {
         id,
         original_path: canonical.display().to_string(),
         detected_by: candidate.scanner.into(),
         reason: clean_text(&candidate.reason, 500),
+        action: if candidate.action == CandidateAction::DisableStartup {
+            "startup-disabled"
+        } else {
+            "quarantine"
+        }
+        .into(),
         quarantined_ms: crate::store::now_ms(),
         size: tree_size(&payload),
         status: "quarantined".into(),
@@ -1070,15 +1496,170 @@ fn quarantine_one(
         uid,
         gid,
     };
-    // The vault stays root-owned. Only its redacted manifest is handed back to the app user.
-    let _ = owner;
     Ok(entry)
 }
 
+/// Renames one already-resolved item between two real parent directories.  On Unix the source is
+/// opened with `O_NOFOLLOW`, both parents are held by descriptor, the destination must not exist,
+/// and the inode moved is compared with the inode which was opened before `renameat`.  This avoids
+/// following a swapped link and makes a check/rename race fail closed.
+#[cfg(unix)]
+fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32), String> {
+    use std::ffi::CString;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let source_parent = source.parent().ok_or("source has no parent")?;
+    let destination_parent = destination.parent().ok_or("destination has no parent")?;
+    if std::fs::canonicalize(source_parent).map_err(|error| error.to_string())? != source_parent
+        || std::fs::canonicalize(destination_parent).map_err(|error| error.to_string())?
+            != destination_parent
+    {
+        return Err("a move parent resolves through a link".into());
+    }
+    let source_name = CString::new(
+        source
+            .file_name()
+            .ok_or("source has no file name")?
+            .as_bytes(),
+    )
+    .map_err(|_| "source name contains a NUL byte")?;
+    let destination_name = CString::new(
+        destination
+            .file_name()
+            .ok_or("destination has no file name")?
+            .as_bytes(),
+    )
+    .map_err(|_| "destination name contains a NUL byte")?;
+    let open_dir = |path: &Path| -> Result<OwnedFd, String> {
+        let path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| "directory path contains a NUL byte")?;
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            Err(std::io::Error::last_os_error().to_string())
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    };
+    use std::os::fd::AsRawFd;
+    let source_parent_fd = open_dir(source_parent)?;
+    let destination_parent_fd = open_dir(destination_parent)?;
+    let source_fd = unsafe {
+        libc::openat(
+            source_parent_fd.as_raw_fd(),
+            source_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if source_fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let source_fd = unsafe { OwnedFd::from_raw_fd(source_fd) };
+    let mut before: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(source_fd.as_raw_fd(), &mut before) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let mut existing: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            destination_parent_fd.as_raw_fd(),
+            destination_name.as_ptr(),
+            &mut existing,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Err("the destination already exists".into());
+    }
+    if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    if unsafe {
+        libc::renameat(
+            source_parent_fd.as_raw_fd(),
+            source_name.as_ptr(),
+            destination_parent_fd.as_raw_fd(),
+            destination_name.as_ptr(),
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let mut after: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            destination_parent_fd.as_raw_fd(),
+            destination_name.as_ptr(),
+            &mut after,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+        || before.st_dev != after.st_dev
+        || before.st_ino != after.st_ino
+        || (before.st_mode & libc::S_IFMT) != (after.st_mode & libc::S_IFMT)
+    {
+        return Err("the source changed while it was being moved; the payload remains isolated".into());
+    }
+    Ok((u32::from(before.st_mode), before.st_uid, before.st_gid))
+}
+
+#[cfg(windows)]
+fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32), String> {
+    let metadata = std::fs::symlink_metadata(source).map_err(|error| error.to_string())?;
+    if metadata.file_type().is_symlink() || destination.exists() {
+        return Err("refused a linked source or existing destination".into());
+    }
+    let source_parent = std::fs::canonicalize(source.parent().ok_or("source has no parent")?)
+        .map_err(|error| error.to_string())?;
+    let destination_parent =
+        std::fs::canonicalize(destination.parent().ok_or("destination has no parent")?)
+            .map_err(|error| error.to_string())?;
+    if protected_path(&source_parent) || protected_path(&destination_parent) {
+        return Err("refused a protected move parent".into());
+    }
+    std::fs::rename(source, destination).map_err(|error| error.to_string())?;
+    Ok((0, 0, 0))
+}
+
 fn protected_path(path: &Path) -> bool {
-    let blocked = [Path::new("/System"), Path::new("/bin"), Path::new("/sbin")];
-    blocked.iter().any(|root| path.starts_with(root))
-        || (path.starts_with("/usr") && !path.starts_with("/usr/local"))
+    #[cfg(unix)]
+    {
+        let blocked = [
+            Path::new("/System"),
+            Path::new("/bin"),
+            Path::new("/sbin"),
+            Path::new("/private/etc"),
+            Path::new("/private/var"),
+            Path::new("/etc"),
+            Path::new("/var"),
+            Path::new("/Library"),
+            Path::new("/Applications"),
+        ];
+        return blocked.iter().any(|root| path.starts_with(root))
+            || (path.starts_with("/usr") && !path.starts_with("/usr/local"));
+    }
+    #[cfg(windows)]
+    {
+        let folded = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let roots = [
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
+            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()),
+            std::env::var("ProgramFiles(x86)")
+                .unwrap_or_else(|_| r"C:\Program Files (x86)".into()),
+            std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()),
+        ];
+        return roots.iter().any(|root| {
+            let root = root.replace('/', "\\").to_ascii_lowercase();
+            folded == root || folded.starts_with(&(root + "\\"))
+        });
+    }
+    #[allow(unreachable_code)]
+    true
 }
 
 fn apple_signed(path: &Path) -> bool {
@@ -1161,8 +1742,17 @@ fn public_manifest_path(center_root: &Path) -> PathBuf {
     center_root.join("quarantine.json")
 }
 
+fn public_network_manifest_path(center_root: &Path) -> PathBuf {
+    center_root.join("network-blocks.json")
+}
+
 fn private_manifest_path(center_root: &Path) -> PathBuf {
     center_root.join("quarantine-vault").join("manifest.json")
+}
+
+#[cfg(target_os = "macos")]
+fn private_network_manifest_path(center_root: &Path) -> PathBuf {
+    center_root.join("quarantine-vault").join("network-blocks.json")
 }
 
 fn read_private_manifest(center_root: &Path) -> QuarantineManifest {
@@ -1185,26 +1775,67 @@ fn read_public_manifest(center_root: &Path) -> PublicQuarantineManifest {
         })
 }
 
+#[cfg(target_os = "macos")]
+fn read_network_manifest(center_root: &Path) -> NetworkProtectionManifest {
+    std::fs::read(private_network_manifest_path(center_root))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(NetworkProtectionManifest {
+            version: 1,
+            pf_token: None,
+            blocks: Vec::new(),
+        })
+}
+
+fn read_public_network_manifest(center_root: &Path) -> PublicNetworkProtectionManifest {
+    std::fs::read(public_network_manifest_path(center_root))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(PublicNetworkProtectionManifest {
+            version: 1,
+            blocks: Vec::new(),
+        })
+}
+
 fn write_manifests(
     center_root: &Path,
     manifest: &QuarantineManifest,
-    owner: Option<(u32, u32)>,
 ) -> Result<(), String> {
     // The authoritative record contains root-only vault paths and ownership metadata. Never hand
     // it to the GUI user: a modified record must not turn Restore into an arbitrary root write.
     let private = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
-    write_private_owned(&private_manifest_path(center_root), &private, None)?;
+    write_root_file(&private_manifest_path(center_root), &private, 0o600)?;
     let public = PublicQuarantineManifest {
         version: manifest.version,
         entries: manifest.entries.iter().map(QuarantineItem::from).collect(),
     };
     let public = serde_json::to_vec_pretty(&public).map_err(|error| error.to_string())?;
-    write_private_owned(&public_manifest_path(center_root), &public, owner)
+    write_root_file(&public_manifest_path(center_root), &public, 0o644)
 }
 
-pub fn quarantine_status(data: &Path) -> QuarantineStatus {
-    let center = data.join("security").join("center");
-    let entries: Vec<_> = read_public_manifest(&center)
+#[cfg(target_os = "macos")]
+fn write_network_manifests(
+    center_root: &Path,
+    manifest: &NetworkProtectionManifest,
+) -> Result<(), String> {
+    secure_create_dir(&center_root.join("quarantine-vault"), 0o700, false)?;
+    let private = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
+    write_root_file(&private_network_manifest_path(center_root), &private, 0o600)?;
+    let public = PublicNetworkProtectionManifest {
+        version: manifest.version,
+        blocks: manifest
+            .blocks
+            .iter()
+            .filter(|entry| entry.active)
+            .map(NetworkBlockItem::from)
+            .collect(),
+    };
+    let public = serde_json::to_vec_pretty(&public).map_err(|error| error.to_string())?;
+    write_root_file(&public_network_manifest_path(center_root), &public, 0o644)
+}
+
+pub fn quarantine_status(center: &Path) -> QuarantineStatus {
+    let entries: Vec<_> = read_public_manifest(center)
         .entries
         .into_iter()
         .filter(|entry| entry.status == "quarantined")
@@ -1213,42 +1844,94 @@ pub fn quarantine_status(data: &Path) -> QuarantineStatus {
     QuarantineStatus {
         entries,
         total_size,
+        network_blocks: read_public_network_manifest(center).blocks,
     }
 }
 
 fn quarantine_worker(args: &[String], delete: bool) -> Result<(), String> {
-    let [data, request, uid, gid, home] = args else {
+    if args.len() < 5 {
         return Err("invalid quarantine worker arguments".into());
+    }
+    let data_arg = &args[0];
+    let uid_arg = &args[1];
+    let gid_arg = &args[2];
+    let home_arg = &args[3];
+    let overwrite = match args[4].as_str() {
+        "overwrite" => true,
+        "no-overwrite" => false,
+        _ => return Err("invalid quarantine overwrite option".into()),
     };
-    let data = std::fs::canonicalize(data).map_err(|error| error.to_string())?;
-    let request = std::fs::canonicalize(request).map_err(|error| error.to_string())?;
-    let operations = data.join("security").join("center").join("operations");
-    if !request.starts_with(&operations) {
-        return Err("refused a quarantine request outside the private operations folder".into());
+    let ids = args[5..].to_vec();
+    if ids.is_empty()
+        || ids.len() > 200
+        || ids.iter().any(|id| uuid::Uuid::parse_str(id).is_err())
+    {
+        return Err("invalid quarantine item selection".into());
     }
-    #[cfg(unix)]
-    if unsafe { libc::geteuid() } != 0 {
-        return Err("administrator authorization was not granted".into());
-    }
-    let owner = Some((
-        uid.parse().map_err(|_| "invalid owner uid")?,
-        gid.parse().map_err(|_| "invalid owner gid")?,
-    ));
-    let home = std::fs::canonicalize(home)
-        .map_err(|error| format!("Invalid user home folder: {error}"))?;
-    if !home.is_absolute() {
-        return Err("invalid user home folder".into());
-    }
+    ensure_elevated()?;
+    let (uid, _gid, home) = validate_user_context(uid_arg, gid_arg, home_arg)?;
+    let data = validate_user_data(data_arg, uid, &home)?;
     std::env::set_var("HOME", &home);
-    let operation: QuarantineOperation =
-        serde_json::from_slice(&std::fs::read(&request).map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())?;
+    let center = system_center_root();
+    prepare_system_root(&center)?;
     apply_quarantine_operation(
-        &data.join("security").join("center"),
-        &operation,
+        &data,
+        &center,
+        &QuarantineOperation { ids, overwrite },
         delete,
-        owner,
     )
+}
+
+fn network_unblock_worker(args: &[String]) -> Result<(), String> {
+    if args.len() < 6 {
+        return Err("invalid network-unblock worker arguments".into());
+    }
+    let ids = args[5..].to_vec();
+    if ids.is_empty()
+        || ids.len() > 200
+        || ids.iter().any(|id| uuid::Uuid::parse_str(id).is_err())
+    {
+        return Err("invalid network block selection".into());
+    }
+    ensure_elevated()?;
+    let (uid, _gid, home) = validate_user_context(&args[1], &args[2], &args[3])?;
+    let _data = validate_user_data(&args[0], uid, &home)?;
+    let center = system_center_root();
+    prepare_system_root(&center)?;
+    undo_network_blocks(&center, &ids)
+}
+
+#[cfg(target_os = "macos")]
+fn undo_network_blocks(center: &Path, ids: &[String]) -> Result<(), String> {
+    let wanted: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut manifest = read_network_manifest(center);
+    let before = manifest.blocks.iter().filter(|entry| entry.active).count();
+    for entry in &mut manifest.blocks {
+        if entry.active && wanted.contains(entry.id.as_str()) {
+            entry.active = false;
+        }
+    }
+    let after = manifest.blocks.iter().filter(|entry| entry.active).count();
+    if after == before {
+        return Err("none of the selected network blocks is active".into());
+    }
+    if after == 0 {
+        pf_command(
+            &["-a", "com.apple/consilium-security", "-F", "rules"],
+            None,
+        )?;
+        if let Some(token) = manifest.pf_token.take() {
+            pf_disable(&token)?;
+        }
+    } else {
+        load_pf_rules(&manifest)?;
+    }
+    write_network_manifests(center, &manifest)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn undo_network_blocks(_center: &Path, _ids: &[String]) -> Result<(), String> {
+    Err("Network-block undo is not available on this operating system.".into())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1258,17 +1941,13 @@ struct QuarantineOperation {
 }
 
 fn apply_quarantine_operation(
+    data: &Path,
     center: &Path,
     operation: &QuarantineOperation,
     delete: bool,
-    owner: Option<(u32, u32)>,
 ) -> Result<(), String> {
     let wanted: BTreeSet<&str> = operation.ids.iter().map(String::as_str).collect();
     let mut manifest = read_private_manifest(center);
-    let data = center
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("Invalid Security Center folder.")?;
     let initial_entries = manifest.entries.len();
     for index in 0..initial_entries {
         let entry = manifest.entries[index].clone();
@@ -1294,7 +1973,7 @@ fn apply_quarantine_operation(
             }
             .map_err(|error| error.to_string())?;
             manifest.entries[index].status = "deleted".into();
-            write_manifests(center, &manifest, owner)?;
+            write_manifests(center, &manifest)?;
             continue;
         }
         let original = PathBuf::from(&entry.original_path);
@@ -1315,13 +1994,13 @@ fn apply_quarantine_operation(
                         "Item that occupied a restore destination; retained as a reversible backup"
                             .into(),
                     pid: None,
+                    action: CandidateAction::Quarantine,
                 },
-                owner,
             )?;
             // Persist this reversible backup before attempting the restore. If the subsequent move
             // fails, neither item becomes an unlisted orphan in the root-owned vault.
             manifest.entries.push(backup);
-            write_manifests(center, &manifest, owner)?;
+            write_manifests(center, &manifest)?;
         }
         let parent = original
             .parent()
@@ -1333,26 +2012,37 @@ fn apply_quarantine_operation(
         if canonical_parent != parent || protected_path(&canonical_parent) {
             return Err("The original parent folder now resolves somewhere unsafe.".into());
         }
-        std::fs::rename(&vault, &original).map_err(|error| error.to_string())?;
         #[cfg(unix)]
-        let metadata_result = restore_unix_metadata(&original, entry.mode, entry.uid, entry.gid);
+        restore_unix_metadata(&vault, entry.mode, entry.uid, entry.gid)?;
         #[cfg(not(unix))]
-        let metadata_result: Result<(), String> = Ok(());
+        let _ = (entry.mode, entry.uid, entry.gid);
+        verified_rename(&vault, &original).map_err(|error| error.to_string())?;
         manifest.entries[index].status = "restored".into();
-        write_manifests(center, &manifest, owner)?;
-        metadata_result?;
+        write_manifests(center, &manifest)?;
     }
     Ok(())
 }
 
 #[cfg(unix)]
 fn restore_unix_metadata(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))
-        .map_err(|error| error.to_string())?;
+    use std::os::fd::{FromRawFd, OwnedFd};
     let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| "Restore path contains a NUL byte.".to_string())?;
-    if unsafe { libc::chown(cpath.as_ptr(), uid, gid) } != 0 {
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    use std::os::fd::AsRawFd;
+    if unsafe { libc::fchmod(fd.as_raw_fd(), (mode & 0o7777) as libc::mode_t) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    if unsafe { libc::fchown(fd.as_raw_fd(), uid, gid) } != 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
     Ok(())
@@ -1364,6 +2054,10 @@ struct Outcome {
     explanation: String,
     findings: Vec<String>,
     report_path: Option<String>,
+    /// Root-owned, scanner-selected targets captured before any public result is written.  The
+    /// remediation pass consumes this in-memory list and never reconstructs targets from UI text.
+    candidates: Vec<Candidate>,
+    network_candidates: Vec<crate::miner_scan::NetworkBlockCandidate>,
 }
 
 fn spawn_guarded(
@@ -1382,6 +2076,8 @@ fn spawn_guarded(
                     explanation: "This incomplete result is not clean. Review the private logs, then retry the scan before taking any additional action.".into(),
                     findings: Vec::new(),
                     report_path: None,
+                    candidates: Vec::new(),
+                    network_candidates: Vec::new(),
                 },
             );
         }
@@ -1427,6 +2123,28 @@ fn run_network_scan(center: Arc<SecurityCenter>) {
         .map(|line| clean_text(&line.text, 400))
         .collect::<Vec<_>>()
         .join(" ");
+    let mut candidates: Vec<_> = crate::miner_scan::remediation_candidates()
+        .into_iter()
+        .map(|item| Candidate {
+            path: item.path,
+            scanner: NETWORK_ID,
+            reason: item.reason,
+            pid: item.pid,
+            action: CandidateAction::Quarantine,
+        })
+        .collect();
+    candidates.extend(
+        crate::miner_scan::startup_remediation_candidates()
+            .into_iter()
+            .map(|item| Candidate {
+                path: item.path,
+                scanner: NETWORK_ID,
+                reason: item.reason,
+                pid: None,
+                action: CandidateAction::DisableStartup,
+            }),
+    );
+    let network_candidates = crate::miner_scan::network_remediation_candidates();
     center.finish(
         NETWORK_ID,
         Outcome {
@@ -1442,29 +2160,20 @@ fn run_network_scan(center: Arc<SecurityCenter>) {
             ),
             findings,
             report_path: None,
+            candidates,
+            network_candidates,
         },
     );
 }
 
-fn run_zero_breach(center: Arc<SecurityCenter>, scanner: Arc<security_scan::Scanner>, deep: bool) {
+fn run_zero_breach(
+    center: Arc<SecurityCenter>,
+    tool: PathBuf,
+    reports: PathBuf,
+    deep: bool,
+) {
     let id = if deep { DEEP_ID } else { ZERO_ID };
     center.progress(id, "Verifying pinned scanner", 0, 5, 0, 2_000);
-    let (tool, reports) = match scanner.manual_scan_paths() {
-        Ok(paths) => paths,
-        Err(error) => {
-            center.finish(
-                id,
-                Outcome {
-                    state: "unavailable",
-                    summary: clean_text(&error, 500),
-                    explanation: "The reviewed scanner is missing or failed its pinned SHA-256 check, so Consilium refused to run it. Install or repair Zero Breach through Settings → Tools with the ordinary install approval.".into(),
-                    findings: Vec::new(),
-                    report_path: None,
-                },
-            );
-            return;
-        }
-    };
     let started = crate::store::now_ms();
     let kind = if deep { "deep" } else { "quick" };
     let json = reports.join(format!("security-center-{kind}-{started}.json"));
@@ -1571,11 +2280,13 @@ fn run_zero_breach(center: Arc<SecurityCenter>, scanner: Arc<security_scan::Scan
     security_scan::set_private_file(&json);
     security_scan::set_private_file(&text);
     security_scan::set_private_file(&log_path);
-    give_file_to_user(&json, center.owner);
-    give_file_to_user(&text, center.owner);
-    give_file_to_user(&log_path, center.owner);
     center.progress(id, "Explaining the local result", 95, 5, 20, 2_000);
-    center.finish(id, explain_zero_breach(&json, &text, status.code(), deep));
+    // Parse remediation targets while the report is still inside the administrator-owned run
+    // directory.  Only this in-memory list is consumed after all scanners finish.
+    let candidates = zero_breach_candidates(&json, id);
+    let mut outcome = explain_zero_breach(&json, &text, status.code(), deep);
+    outcome.candidates = candidates;
+    center.finish(id, outcome);
 }
 
 fn zero_step_name(name: &str) -> String {
@@ -1624,6 +2335,8 @@ fn explain_zero_breach(json: &Path, text: &Path, code: Option<i32>, deep: bool) 
             explanation: "No result is treated as clean unless its machine-readable report can be parsed. Review the private text report before taking any action.".into(),
             findings: Vec::new(),
             report_path: text.is_file().then(|| text.display().to_string()),
+            candidates: Vec::new(),
+            network_candidates: Vec::new(),
         };
     };
     let verdict = document.get("verdict").and_then(|value| value.as_object());
@@ -1683,6 +2396,8 @@ fn explain_zero_breach(json: &Path, text: &Path, code: Option<i32>, deep: bool) 
         ),
         findings,
         report_path: Some(if text.is_file() { text } else { json }.display().to_string()),
+        candidates: Vec::new(),
+        network_candidates: Vec::new(),
     }
 }
 
@@ -1693,6 +2408,8 @@ fn io_error(action: &str, error: std::io::Error) -> Outcome {
         explanation: "The scanner did not finish, so this result must not be treated as clean. Nothing was blocked or removed.".into(),
         findings: Vec::new(),
         report_path: None,
+        candidates: Vec::new(),
+        network_candidates: Vec::new(),
     }
 }
 
@@ -1778,9 +2495,45 @@ mod tests {
     }
 
     #[test]
+    fn system_and_application_roots_are_never_automatic_targets() {
+        #[cfg(unix)]
+        for path in [
+            "/System/Library/x",
+            "/Library/LaunchDaemons/x.plist",
+            "/Applications/App.app",
+            "/private/etc/hosts",
+            "/private/var/db/x",
+            "/usr/bin/python3",
+        ] {
+            assert!(protected_path(Path::new(path)), "{path}");
+        }
+        #[cfg(unix)]
+        assert!(!protected_path(Path::new("/usr/local/bin/example")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_rename_refuses_a_link_source() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("security-center-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("to")).unwrap();
+        std::fs::write(base.join("real"), b"kept").unwrap();
+        symlink(base.join("real"), base.join("linked")).unwrap();
+        assert!(verified_rename(&base.join("linked"), &base.join("to/payload")).is_err());
+        assert_eq!(std::fs::read(base.join("real")).unwrap(), b"kept");
+        assert!(!base.join("to/payload").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn quarantine_restore_and_permanent_delete_are_manifest_bounded() {
-        let base =
-            std::env::temp_dir().join(format!("security-center-vault-{}", uuid::Uuid::new_v4()));
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("security-center-vault-{}", uuid::Uuid::new_v4()));
         let data = base.join("data");
         let center = data.join("security/center");
         let source = base.join("downloads");
@@ -1797,8 +2550,8 @@ mod tests {
                 scanner: NETWORK_ID,
                 reason: "test rule".into(),
                 pid: None,
+                action: CandidateAction::Quarantine,
             },
-            None,
         )
         .unwrap();
         write_manifests(
@@ -1807,24 +2560,23 @@ mod tests {
                 version: 1,
                 entries: vec![entry.clone()],
             },
-            None,
         )
         .unwrap();
         assert!(!first.exists());
-        assert_eq!(quarantine_status(&data).entries.len(), 1);
+        assert_eq!(quarantine_status(&center).entries.len(), 1);
 
         apply_quarantine_operation(
+            &data,
             &center,
             &QuarantineOperation {
                 ids: vec![entry.id],
                 overwrite: false,
             },
             false,
-            None,
         )
         .unwrap();
         assert_eq!(std::fs::read(&first).unwrap(), b"test payload");
-        assert!(quarantine_status(&data).entries.is_empty());
+        assert!(quarantine_status(&center).entries.is_empty());
 
         let second = source.join("kdevtmpfsi");
         std::fs::write(&second, b"delete me").unwrap();
@@ -1836,21 +2588,21 @@ mod tests {
                 scanner: NETWORK_ID,
                 reason: "test rule".into(),
                 pid: None,
+                action: CandidateAction::Quarantine,
             },
-            None,
         )
         .unwrap();
         let mut manifest = read_private_manifest(&center);
         manifest.entries.push(entry.clone());
-        write_manifests(&center, &manifest, None).unwrap();
+        write_manifests(&center, &manifest).unwrap();
         apply_quarantine_operation(
+            &data,
             &center,
             &QuarantineOperation {
                 ids: vec![entry.id.clone()],
                 overwrite: false,
             },
             true,
-            None,
         )
         .unwrap();
         assert_eq!(
@@ -1867,8 +2619,10 @@ mod tests {
 
     #[test]
     fn public_quarantine_record_cannot_redirect_an_elevated_restore() {
-        let base =
-            std::env::temp_dir().join(format!("security-center-record-{}", uuid::Uuid::new_v4()));
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("security-center-record-{}", uuid::Uuid::new_v4()));
         let data = base.join("data");
         let center = data.join("security/center");
         let source = base.join("downloads");
@@ -1884,8 +2638,8 @@ mod tests {
                 scanner: NETWORK_ID,
                 reason: "test rule".into(),
                 pid: None,
+                action: CandidateAction::Quarantine,
             },
-            None,
         )
         .unwrap();
         write_manifests(
@@ -1894,7 +2648,6 @@ mod tests {
                 version: 1,
                 entries: vec![entry.clone()],
             },
-            None,
         )
         .unwrap();
 
@@ -1902,15 +2655,15 @@ mod tests {
         let mut public = read_public_manifest(&center);
         public.entries[0].original_path = redirected.display().to_string();
         let bytes = serde_json::to_vec(&public).unwrap();
-        write_private_owned(&public_manifest_path(&center), &bytes, None).unwrap();
+        write_root_file(&public_manifest_path(&center), &bytes, 0o600).unwrap();
         apply_quarantine_operation(
+            &data,
             &center,
             &QuarantineOperation {
                 ids: vec![entry.id],
                 overwrite: false,
             },
             false,
-            None,
         )
         .unwrap();
         assert_eq!(std::fs::read(&original).unwrap(), b"payload");

@@ -13,9 +13,12 @@ test("Security Center exposes three simultaneous elevated scanners with two prog
   assert.match(ui, /<Progress label="Whole scan"/);
   assert.match(ui, /<Progress label=\{`Current task/);
   assert.match(ui, />Explainability</);
+  assert.match(ui, /<TypedText text=\{scanner\.explanation\}/);
   assert.match(ui, /Starting asks once for temporary administrator access/);
   assert.match(backend, /launch_elevated/);
   assert.match(backend, /with administrator privileges/);
+  assert.match(backend, /system_center_root/);
+  assert.match(backend, /verified_tool_bytes/);
 });
 
 test("AI explanations cannot choose automatic remediation targets", () => {
@@ -47,4 +50,8 @@ test("quarantine manager keeps automatic remediation reversible", () => {
   assert.match(backend, /RESTORE_CONFLICT/);
   assert.match(backend, /private_manifest_path/);
   assert.match(backend, /public_quarantine_record_cannot_redirect_an_elevated_restore/);
+  assert.match(ui, /Startup disabled/);
+  assert.match(ui, /Undo selected blocks/);
+  assert.match(backend, /com\.apple\/consilium-security/);
+  assert.match(backend, /fchown/);
 });

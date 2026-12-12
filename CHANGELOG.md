@@ -6,8 +6,11 @@
   Breach, crypto/bot-network evidence and a deeper file/evidence pass start together, each with
   whole-scan and current-task progress plus a plain-language explanation. One native administrator
   prompt starts a short-lived elevated worker; scanner-selected high-confidence file hits are
-  quarantined automatically, never chosen by AI text. The quarantine manager supports multi-select,
-  restore with conflict protection, and separately confirmed permanent deletion.
+  quarantined automatically, exact known-miner user startup entries are disabled reversibly, and
+  exact known-miner pool connections are blocked with undo on macOS—never chosen by AI text. The
+  worker stages verified scanner bytes and keeps its vault, reports and authoritative manifests in
+  administrator-owned storage. The quarantine manager supports multi-select, restore with complete
+  conflict protection, reversible network blocks and separately confirmed permanent deletion.
 
 ## 0.3.75
 

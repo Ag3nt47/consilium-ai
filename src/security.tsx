@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { dateAndTime } from "./fmt";
 import { api, type QuarantineStatus, type SecurityCenterStatus, type SecurityScannerStatus, type SecurityScanStatus } from "./api";
 import { securityReviewPrompt } from "./security-review.mjs";
+import { TypedText } from "./typed";
 
 function when(ms: number): string {
   return ms ? dateAndTime(ms) : "Never";
@@ -68,7 +69,7 @@ function ScannerCard({ scanner, reviewing, onReview }: {
       )}
       <div className="security-explainability">
         <b>Explainability</b>
-        <p>{scanner.explanation}</p>
+        <p><TypedText text={scanner.explanation} enabled={scanner.state !== "idle"} /></p>
       </div>
       {scanner.report_path && <div className="muted small security-report">Private report: {scanner.report_path}</div>}
       {finished && (
@@ -85,9 +86,10 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
   const [note, setNote] = useState("");
   const [starting, setStarting] = useState(false);
   const [reviewing, setReviewing] = useState<string | null>(null);
-  const [quarantine, setQuarantine] = useState<QuarantineStatus>({ entries: [], total_size: 0 });
+  const [quarantine, setQuarantine] = useState<QuarantineStatus>({ entries: [], total_size: 0, network_blocks: [] });
   const [quarantineOpen, setQuarantineOpen] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [blockedSelected, setBlockedSelected] = useState<Set<string>>(new Set());
   const [quarantineBusy, setQuarantineBusy] = useState(false);
 
   const reloadQuarantine = () => api.securityQuarantineStatus().then(setQuarantine).catch((error) => setNote(String(error)));
@@ -156,9 +158,13 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
       setSelected(new Set());
     } catch (error) {
       const message = String(error);
-      if (!overwrite && message.includes("RESTORE_CONFLICT:")) {
-        const path = message.split("RESTORE_CONFLICT:", 2)[1] ?? "the original location";
-        if (window.confirm(`Something now exists at ${path}. Quarantine that item as a reversible backup, then restore the selected item?`)) {
+      if (!overwrite && message.includes("RESTORE_CONFLICTS:")) {
+        const paths = (message.split("RESTORE_CONFLICTS:", 2)[1] ?? "the original location")
+          .split("\n")
+          .filter(Boolean);
+        const shown = paths.slice(0, 12).map((path) => `• ${path}`).join("\n");
+        const more = paths.length > 12 ? `\n• and ${paths.length - 12} more` : "";
+        if (window.confirm(`${paths.length} restore destination${paths.length === 1 ? "" : "s"} now contain other items:\n\n${shown}${more}\n\nQuarantine every conflicting item as a reversible backup, then restore the selected items?`)) {
           setQuarantineBusy(false);
           await restore(true);
           return;
@@ -188,6 +194,22 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
     }
   };
 
+  const unblock = async () => {
+    const ids = [...blockedSelected];
+    if (!ids.length) return;
+    if (!window.confirm(`Undo ${ids.length} selected network block${ids.length === 1 ? "" : "s"}? The endpoints will be reachable again.`)) return;
+    setQuarantineBusy(true);
+    setNote("");
+    try {
+      setQuarantine(await api.securityNetworkUnblock(ids));
+      setBlockedSelected(new Set());
+    } catch (error) {
+      setNote(String(error));
+    } finally {
+      setQuarantineBusy(false);
+    }
+  };
+
   return (
     <div className="modal-backdrop security-center-backdrop" onClick={close}>
       <section className="modal security-center-modal" role="dialog" aria-modal="true" aria-labelledby="security-center-title" onClick={(event) => event.stopPropagation()}>
@@ -206,7 +228,7 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
             {status?.running ? "Scanning…" : starting ? "Starting…" : "Run all scanners"}
           </button>
           <button type="button" className="btn ghost" onClick={() => { setQuarantineOpen((open) => !open); void reloadQuarantine(); }}>
-            Quarantine{quarantine.entries.length ? ` (${quarantine.entries.length})` : ""}
+            Protection &amp; quarantine{quarantine.entries.length + quarantine.network_blocks.length ? ` (${quarantine.entries.length + quarantine.network_blocks.length})` : ""}
           </button>
           {status?.started_ms ? (
             <span className="muted small">
@@ -244,7 +266,7 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
                     <span>
                       <b>{entry.original_path.split(/[\\/]/).pop() || entry.original_path}</b>
                       <small>{entry.original_path}</small>
-                      <small>{entry.detected_by} · {when(entry.quarantined_ms)} · {bytes(entry.size)}</small>
+                      <small>{entry.action === "startup-disabled" ? "Startup disabled" : "Quarantined"} · {entry.detected_by} · {when(entry.quarantined_ms)} · {bytes(entry.size)}</small>
                       <small>{entry.reason}</small>
                     </span>
                   </label>
@@ -257,6 +279,43 @@ function SecurityCenter({ close, onReview }: { close: () => void; onReview?: (pr
               </button>
               <button type="button" className="btn danger" disabled={!selected.size || quarantineBusy || status?.running} onClick={() => void permanentlyDelete()}>
                 Delete selected permanently
+              </button>
+            </div>
+            <header className="security-network-header">
+              <div><h3>Network blocks</h3><span className="muted small">Exact known-miner connections blocked by macOS PF</span></div>
+              <label className="security-select-all">
+                <input
+                  type="checkbox"
+                  checked={quarantine.network_blocks.length > 0 && blockedSelected.size === quarantine.network_blocks.length}
+                  onChange={(event) => setBlockedSelected(event.target.checked ? new Set(quarantine.network_blocks.map((entry) => entry.id)) : new Set())}
+                />
+                Select all
+              </label>
+            </header>
+            {quarantine.network_blocks.length ? (
+              <div className="security-quarantine-list">
+                {quarantine.network_blocks.map((entry) => (
+                  <label key={entry.id} className="security-quarantine-item">
+                    <input
+                      type="checkbox"
+                      checked={blockedSelected.has(entry.id)}
+                      onChange={(event) => setBlockedSelected((current) => {
+                        const next = new Set(current);
+                        if (event.target.checked) next.add(entry.id); else next.delete(entry.id);
+                        return next;
+                      })}
+                    />
+                    <span>
+                      <b>{entry.address}:{entry.port}</b>
+                      <small>Blocked {when(entry.created_ms)} · {entry.reason}</small>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            ) : <p className="muted small">No network endpoints are blocked.</p>}
+            <div className="row">
+              <button type="button" className="btn ghost" disabled={!blockedSelected.size || quarantineBusy || status?.running} onClick={() => void unblock()}>
+                Undo selected blocks
               </button>
             </div>
           </section>

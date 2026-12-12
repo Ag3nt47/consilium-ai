@@ -433,7 +433,11 @@ pub(crate) fn command_for(tool: &Path) -> Command {
         }
         .unwrap_or_else(|| PathBuf::from("python3"));
         let mut command = Command::new(python);
-        command.args(["-X", "utf8"]).arg(tool);
+        // Isolated mode ignores PYTHON* environment variables and the user site directory.  The
+        // security-center worker also stages the verified script in a root-owned directory before
+        // invoking it, so a same-named module beside the installed copy cannot be imported with
+        // administrator privileges.  `-B` avoids creating root-owned bytecode in either location.
+        command.args(["-I", "-B", "-X", "utf8"]).arg(tool);
         hide_console(command)
     } else {
         hide_console(Command::new(tool))
@@ -461,12 +465,19 @@ fn find_program(name: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn verify_tool(path: &Path) -> Result<(), String> {
-    let bytes =
-        fs::read(path).map_err(|e| format!("Couldn't read the Zero Breach scanner: {e}"))?;
-    let digest = Sha256::digest(bytes);
+    verified_tool_bytes(path).map(|_| ())
+}
+
+/// Reads and verifies the exact bytes which a privileged caller can then stage in a trusted
+/// directory.  Returning the verified buffer closes the verify-then-copy race that would exist if
+/// the source path were opened a second time after its digest was checked.
+pub(crate) fn verified_tool_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = fs::read(path)
+        .map_err(|e| format!("Couldn't read the Zero Breach scanner: {e}"))?;
+    let digest = Sha256::digest(&bytes);
     let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     if actual == ZERO_BREACH_SHA256 {
-        Ok(())
+        Ok(bytes)
     } else {
         Err(
             "The Zero Breach scanner doesn't match the reviewed v3.0.2 SHA-256; it will not run."
@@ -745,6 +756,17 @@ pub fn auto_remove_malicious_extensions(report_path: &Path) -> Result<RemovalOut
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn python_scanner_uses_isolated_mode_without_bytecode() {
+        let command = super::command_for(std::path::Path::new("scanner.py"));
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&args[..4], &["-I", "-B", "-X", "utf8"]);
+        assert_eq!(args.last().map(String::as_str), Some("scanner.py"));
+    }
+
     #[test]
     fn failed_browser_inventory_is_an_error_instead_of_an_empty_process_list() {
         let denied = sysinfo::Error::Io(std::io::ErrorKind::PermissionDenied.into());

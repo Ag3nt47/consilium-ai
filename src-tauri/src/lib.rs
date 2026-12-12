@@ -1691,6 +1691,15 @@ async fn security_quarantine_delete(
     ui_request::blocking(move || center.delete_quarantine(ids)).await
 }
 
+#[tauri::command]
+async fn security_network_unblock(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<security_center::QuarantineStatus, String> {
+    let center = state.security_center.clone();
+    ui_request::blocking(move || center.unblock_network(ids)).await
+}
+
 /// Fetches the Bing wallpaper from `index` days ago (0 or omitted = today) and caches it locally,
 /// returning a base64 data URL. Offline, today's request falls back to the newest cached image;
 /// older days have no reliable offline match, so they report nothing instead of a wrong picture.
@@ -2254,6 +2263,7 @@ pub fn run() {
             security_quarantine_status,
             security_quarantine_restore,
             security_quarantine_delete,
+            security_network_unblock,
             messaging_status,
             signal_relay_status,
             messaging_config,

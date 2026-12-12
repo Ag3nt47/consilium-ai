@@ -1,10 +1,11 @@
-//! Report-only crypto-miner check for the startup report, on Windows, macOS and Linux.
+//! Crypto-miner evidence readers for the explicit Security Center, on Windows, macOS and Linux.
 //!
 //! It looks in four places: running processes (program names and command lines), established
 //! connections to common mining-pool ports, startup entries (launch agents, systemd units, cron,
 //! Run keys, scheduled tasks, startup folders) and miner programs left in a few writable folders.
-//! It never stops, deletes, moves or quarantines anything: what it finds goes in the report and the
-//! person decides what to do.
+//! The ordinary readers remain report-only. Separate strict selectors return only exact known-miner
+//! process, user-startup and process-correlated pool-connection candidates; Security Center applies
+//! its own administrator-owned, reversible quarantine/firewall boundary to those candidates.
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -76,6 +77,15 @@ pub struct RemediationCandidate {
     pub path: PathBuf,
     pub reason: String,
     pub pid: Option<u32>,
+}
+
+/// One established outbound connection owned by an exact known miner process.  Common pool ports
+/// alone remain low-confidence evidence and are never returned here.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NetworkBlockCandidate {
+    pub address: IpAddr,
+    pub port: u16,
+    pub reason: String,
 }
 
 fn stem(name: &str) -> String {
@@ -199,6 +209,113 @@ pub fn remediation_candidates() -> Vec<RemediationCandidate> {
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out.dedup_by(|a, b| a.path == b.path);
     out
+}
+
+/// Startup files in the requesting user's own persistence folders whose bounded contents contain
+/// an exact miner program name or mining-protocol marker.  System launch daemons are deliberately
+/// excluded from automatic action even during an elevated scan; they remain evidence for review.
+/// Security Center moves these files into its reversible administrator-owned vault.
+pub fn startup_remediation_candidates() -> Vec<RemediationCandidate> {
+    let Some(home) = home().and_then(|path| std::fs::canonicalize(path).ok()) else {
+        return Vec::new();
+    };
+    let deadline = Instant::now() + FOLDER_TIMEOUT;
+    let mut files = Vec::new();
+    for root in startup_locations() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Ok(root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if !root.starts_with(&home) {
+            continue;
+        }
+        let _ = files_under_until(&root, 2, &mut files, deadline);
+    }
+    let mut out = Vec::new();
+    for path in files {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        let (bytes, complete) = read_limited_until(&path, deadline);
+        if !complete {
+            continue;
+        }
+        if let Some(marker) = marker_in(&bytes) {
+            out.push(RemediationCandidate {
+                path,
+                reason: format!(
+                    "User startup entry contains the exact miner indicator {}",
+                    short(marker)
+                ),
+                pid: None,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.dedup_by(|a, b| a.path == b.path);
+    out
+}
+
+/// Correlates macOS `lsof` process records with established remote endpoints.  A firewall block is
+/// proposed only when both sides of the strict rule match: the owning command is an exact known
+/// miner name and the public remote endpoint uses a known mining-pool port.
+#[cfg(target_os = "macos")]
+pub fn network_remediation_candidates() -> Vec<NetworkBlockCandidate> {
+    let Ok(bytes) = run_until(
+        Path::new("/usr/sbin/lsof"),
+        &["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fpcn"],
+        Instant::now() + COMMAND_TIMEOUT,
+    ) else {
+        return Vec::new();
+    };
+    parse_lsof_network_candidates(&String::from_utf8_lossy(&bytes))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_network_candidates(text: &str) -> Vec<NetworkBlockCandidate> {
+    let mut command = String::new();
+    let mut out = BTreeSet::new();
+    for line in text.lines() {
+        match line.chars().next() {
+            Some('p') => command.clear(),
+            Some('c') => command = line[1..].to_string(),
+            Some('n') if is_miner_name(&command) => {
+                let Some(remote) = line[1..].rsplit_once("->").map(|(_, remote)| remote) else {
+                    continue;
+                };
+                let Some((address, port)) = split_address(remote) else {
+                    continue;
+                };
+                if is_public(address) && POOL_PORTS.contains(&port) {
+                    out.insert((address, port, command.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out.into_iter()
+        .map(|(address, port, command)| NetworkBlockCandidate {
+            address,
+            port,
+            reason: format!(
+                "Known miner process {} has an established mining-pool connection",
+                short(&command)
+            ),
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn network_remediation_candidates() -> Vec<NetworkBlockCandidate> {
+    Vec::new()
 }
 
 /// Whether this process supplied enough metadata to apply every process rule.
@@ -869,6 +986,18 @@ fn lines_until_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_blocks_require_both_a_known_miner_owner_and_pool_endpoint() {
+        let candidates = parse_lsof_network_candidates(
+            "p10\ncxmrig\nn127.0.0.1:50000->203.0.113.8:3333\n\
+             p11\ncSafari\nn127.0.0.1:50001->203.0.113.9:3333\n\
+             p12\ncxmrig\nn127.0.0.1:50002->203.0.113.10:443\n",
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].address.to_string(), "203.0.113.8");
+        assert_eq!(candidates[0].port, 3333);
+    }
 
     #[test]
     fn expired_scan_reports_incomplete_coverage() {
