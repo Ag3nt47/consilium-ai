@@ -673,12 +673,11 @@ async fn delete_message(state: State<'_, AppState>, id: String, event: String) -
 }
 
 /// After `gone` is tombstoned here (by the human on this computer or a linked one): stop the turn
-/// answering it if no newer human message has arrived, drop unfinished tasks it started, and tell
+/// answering it (see `Engine::stop_for_deleted`; a newer message it had taken in is restarted), drop unfinished tasks it started, and tell
 /// the AIs to disregard it. Decided from the journal reloaded after the tombstone, by sequence
 /// number, so a message that arrived while deleting is never mistaken for the deleted one.
 fn apply_deletion(engine: &Arc<engine::Engine>, id: &str, gone: &Event) -> Result<(), String> {
-    let (later_human, _) = deletion_scope(&engine.store.load(id)?, gone.seq);
-    let stopped = !later_human && engine.busy(id) && engine.stop(id);
+    let stopped = engine.stop_for_deleted(id, gone.seq);
     // Reload after stopping: task notes written while the turn wound down count too.
     let (_, started) = deletion_scope(&engine.store.load(id)?, gone.seq);
     let dropped = tasks::cancel_for_deleted_message(engine.store.dir(), &started)?;

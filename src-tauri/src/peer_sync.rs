@@ -1142,21 +1142,54 @@ impl Sync {
         if !self.take_control_once(packet)? {
             return Ok(None);
         }
-        let own = |e: &Event| !me.is_empty() && r.source == format!("ev:{me}/{}", e.id);
-        let Some(found) = self.store.load(&local)?.into_iter()
-            .find(|e| e.source_event.as_deref() == Some(r.source.as_str()) || own(e)) else { return Ok(None) };
-        // Only the human's own messages can be deleted; anything else is refused, not retried.
-        let Ok(gone) = self.store.retract(&local, &found.id) else { return Ok(None) };
-        self.reconciliation.changed(&local);
+        let gone = self.apply_retractions(&local, std::slice::from_ref(&r.source))?;
         if r.owner.is_some() {
-            if let (Some(link), Some(p)) = (crate::link_handle().filter(|l| l.enabled() && l.has_peers()), self.retraction_packet(&local, &gone)) {
-                let _ = link.send(PacketKind::Chat, p);
+            if let Some(link) = crate::link_handle().filter(|l| l.enabled() && l.has_peers()) {
+                for e in &gone {
+                    if let Some(p) = self.retraction_packet(&local, e) {
+                        let _ = link.send(PacketKind::Chat, p);
+                    }
+                }
             }
         }
-        if let Some(handler) = RETRACTED.get() {
-            handler(&local, &gone);
-        }
         Ok(None)
+    }
+
+    /// Canonical ids of the newest `max` human messages deleted from `conversation`.
+    pub(crate) fn retracted_sources(&self, conversation: &str, max: usize) -> Vec<String> {
+        let gone = self.store.retracted_events(conversation);
+        let skip = gone.len().saturating_sub(max);
+        gone.iter().skip(skip).filter_map(|e| self.canonical_source(e)).collect()
+    }
+
+    /// Deletes this computer's copies of the messages linked computers know as `sources`, then
+    /// stops/drops/notes for each through the `on_retracted` handler. Copies already deleted,
+    /// unknown ids and anything that isn't one of the human's messages are skipped, so replays
+    /// and repeated reconnects are harmless. Returns what was deleted now.
+    pub(crate) fn apply_retractions(&self, local: &str, sources: &[String]) -> Result<Vec<Event>, String> {
+        if sources.is_empty() {
+            return Ok(vec![]);
+        }
+        let me = self.me.lock().unwrap().clone();
+        let events = self.store.load(local)?;
+        let mut gone = Vec::new();
+        for source in sources.iter().filter(|s| s.starts_with("ev:") && s.len() <= 300) {
+            let own = |e: &Event| !me.is_empty() && *source == format!("ev:{me}/{}", e.id);
+            let Some(found) = events.iter().find(|e| e.source_event.as_deref() == Some(source.as_str()) || own(e)) else { continue };
+            // Only the human's own messages can be deleted; anything else is refused, not retried.
+            if let Ok(event) = self.store.retract(local, &found.id) {
+                gone.push(event);
+            }
+        }
+        if !gone.is_empty() {
+            self.reconciliation.changed(local);
+            if let Some(handler) = RETRACTED.get() {
+                for e in &gone {
+                    handler(local, e);
+                }
+            }
+        }
+        Ok(gone)
     }
 
     /// Shares this computer's host resources with linked peers.

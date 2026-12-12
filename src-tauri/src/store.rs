@@ -579,6 +579,17 @@ impl Store {
             .unwrap_or_default()
     }
 
+    /// The human's deleted messages, as they were written, oldest first. Linked computers are
+    /// told about these again on every reconnect, so a deletion made while one was offline (or
+    /// with the link switched off) still reaches it.
+    pub fn retracted_events(&self, id: &str) -> Vec<Event> {
+        let retracted = self.retracted(id);
+        if retracted.is_empty() || Self::check(id).is_err() {
+            return vec![];
+        }
+        read_events(&self.log_path(id)).into_iter().filter(|event| retracted.contains(&event.id)).collect()
+    }
+
     /// Deletes one of the human's own messages and returns it. Only the human's messages can be
     /// deleted: an AI reply or a Consilium note is part of the shared record.
     pub fn retract(&self, id: &str, event_id: &str) -> Result<Event, String> {
