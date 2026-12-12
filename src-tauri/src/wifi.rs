@@ -1,12 +1,15 @@
 //! Samples the Wi-Fi link for the sidebar strength bar (0-100%, red to green).
 //!
 //! The percentage is link quality from signal strength, the figure Windows itself shows: -50 dBm
-//! or better is 100%, -100 dBm is 0%. Signal strength sets the speed the radio can negotiate, so
-//! it is the most portable "share of full speed" measure; the negotiated link rate is reported
-//! beside it when the OS exposes one. Each platform uses a built-in, read-only tool:
-//! macOS `airport -I` (removed in macOS 14.4) with `system_profiler` as the fallback, Windows
-//! `netsh wlan show interfaces`, and Linux `/proc/net/wireless` (+ `iw` for the rate).
-//! Results are cached for a few seconds because `system_profiler` is slow.
+//! or better is 100%, -100 dBm is 0%. It is a strength reading, not measured throughput; the
+//! negotiated link rate is reported beside it when the OS exposes one. Each platform uses a
+//! built-in, read-only tool: macOS `airport -I` (removed in macOS 14.4) with `system_profiler` as
+//! the fallback, Windows `netsh wlan show interfaces`, and Linux `/proc/net/wireless` (+ `iw` for
+//! the rate).
+//!
+//! Probing is bounded three ways: every spawned tool is killed after [`PROBE_TIMEOUT`], only one
+//! probe runs at a time (concurrent callers wait and reuse its result), and results are cached by
+//! cost: a few seconds for cheap probes, a minute for `system_profiler`, which takes seconds.
 
 use serde::Serialize;
 use std::sync::Mutex;
@@ -16,7 +19,7 @@ use std::time::{Duration, Instant};
 pub struct WifiStatus {
     /// False when Wi-Fi is off, not joined, or the platform tool is unavailable.
     pub connected: bool,
-    /// Link quality from 0 (unusable) to 100 (full speed available).
+    /// Link quality from signal strength, 0 (unusable) to 100 (strong).
     pub percent: u8,
     pub rssi_dbm: Option<i32>,
     /// Negotiated link rate in Mbps, when the OS reports it.
@@ -37,62 +40,137 @@ pub fn quality_from_dbm(dbm: i32) -> u8 {
     (2 * (dbm + 100)).clamp(0, 100) as u8
 }
 
-const CACHE_FOR: Duration = Duration::from_secs(4);
+/// How costly the probe that produced a reading was; decides how long it is reused.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cost {
+    /// `airport`, `netsh`, `/proc` + `iw`: tens of milliseconds.
+    Cheap,
+    /// macOS `system_profiler`: several seconds of CPU, so at most once a minute.
+    Heavy,
+}
+
+fn cache_for(cost: Cost) -> Duration {
+    match cost {
+        Cost::Cheap => Duration::from_secs(4),
+        Cost::Heavy => Duration::from_secs(60),
+    }
+}
+
+/// Hard ceiling for any spawned tool; a hung one is killed and reaped.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+type Cached = Option<(Instant, Duration, WifiStatus)>;
+
+fn fresh(cache: &Mutex<Cached>) -> Option<WifiStatus> {
+    let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    let (at, ttl, status) = guard.as_ref()?;
+    (at.elapsed() < *ttl).then(|| status.clone())
+}
 
 pub fn sample() -> WifiStatus {
-    static CACHE: Mutex<Option<(Instant, WifiStatus)>> = Mutex::new(None);
-    if let Some((at, status)) = CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-        if at.elapsed() < CACHE_FOR {
-            return status.clone();
-        }
+    static CACHE: Mutex<Cached> = Mutex::new(None);
+    static PROBING: Mutex<()> = Mutex::new(());
+    sample_with(&CACHE, &PROBING, probe)
+}
+
+/// Cache lookup plus single-flight probing; split out so tests can count probe calls.
+fn sample_with(
+    cache: &Mutex<Cached>,
+    probing: &Mutex<()>,
+    probe: impl FnOnce() -> (Option<WifiStatus>, Cost),
+) -> WifiStatus {
+    if let Some(status) = fresh(cache) {
+        return status;
     }
-    let status = probe().unwrap_or_else(WifiStatus::off);
-    *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), status.clone()));
+    let _one_at_a_time = probing.lock().unwrap_or_else(|p| p.into_inner());
+    // Another caller may have finished a probe while this one waited.
+    if let Some(status) = fresh(cache) {
+        return status;
+    }
+    let (status, cost) = probe();
+    let status = status.unwrap_or_else(WifiStatus::off);
+    *cache.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some((Instant::now(), cache_for(cost), status.clone()));
     status
 }
 
 #[allow(dead_code)]
 fn run(program: &str, args: &[&str]) -> Option<String> {
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    run_with_timeout(program, args, PROBE_TIMEOUT)
+}
+
+/// Runs a tool with stdout captured, killing and reaping it if it outlives `timeout`.
+#[allow(dead_code)]
+fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let out = cmd.output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let mut child = cmd.spawn().ok()?;
+    // Drain stdout on its own thread so a large report can't fill the pipe and stall the child.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    // On timeout the reader is left to finish by itself: a helper the tool spawned could still
+    // hold the pipe open, and joining would block this worker again.
+    let status = status?;
+    let out = reader.join().ok()?;
+    status.success().then(|| String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(target_os = "macos")]
-fn probe() -> Option<WifiStatus> {
+fn probe() -> (Option<WifiStatus>, Cost) {
     const AIRPORT: &str =
         "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport";
     if std::path::Path::new(AIRPORT).exists() {
         if let Some(status) = run(AIRPORT, &["-I"]).and_then(|t| parse_airport(&t)) {
-            return Some(status);
+            return (Some(status), Cost::Cheap);
         }
     }
-    run("/usr/sbin/system_profiler", &["SPAirPortDataType", "-json", "-detailLevel", "basic"])
-        .and_then(|t| parse_system_profiler(&t))
+    let status = run("/usr/sbin/system_profiler", &["SPAirPortDataType", "-json", "-detailLevel", "basic"])
+        .and_then(|t| parse_system_profiler(&t));
+    (status, Cost::Heavy)
 }
 
 #[cfg(windows)]
-fn probe() -> Option<WifiStatus> {
-    run("netsh", &["wlan", "show", "interfaces"]).and_then(|t| parse_netsh(&t))
+fn probe() -> (Option<WifiStatus>, Cost) {
+    (run("netsh", &["wlan", "show", "interfaces"]).and_then(|t| parse_netsh(&t)), Cost::Cheap)
 }
 
 #[cfg(target_os = "linux")]
-fn probe() -> Option<WifiStatus> {
-    let text = std::fs::read_to_string("/proc/net/wireless").ok()?;
-    let (iface, dbm) = parse_proc_wireless(&text)?;
-    let rate = run("iw", &["dev", &iface, "link"]).and_then(|t| parse_iw_rate(&t));
-    Some(WifiStatus::from_dbm(dbm, rate))
+fn probe() -> (Option<WifiStatus>, Cost) {
+    let status = (|| {
+        let text = std::fs::read_to_string("/proc/net/wireless").ok()?;
+        let (iface, dbm) = parse_proc_wireless(&text)?;
+        let rate = run("iw", &["dev", &iface, "link"]).and_then(|t| parse_iw_rate(&t));
+        Some(WifiStatus::from_dbm(dbm, rate))
+    })();
+    (status, Cost::Cheap)
 }
 
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-fn probe() -> Option<WifiStatus> {
-    None
+fn probe() -> (Option<WifiStatus>, Cost) {
+    (None, Cost::Heavy)
 }
 
 fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -227,5 +305,39 @@ mod tests {
         let text = "Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link level noise |  nwid  crypt\n wlan0: 0000   54.  -56.  -256        0      0\n";
         assert_eq!(parse_proc_wireless(text), Some(("wlan0".into(), -56)));
         assert_eq!(parse_iw_rate("Connected to aa\n\ttx bitrate: 433.3 MBit/s VHT-MCS 9\n"), Some(433.3));
+    }
+
+    #[test]
+    fn heavy_probes_are_cached_far_longer_than_cheap_ones() {
+        assert!(cache_for(Cost::Heavy) >= Duration::from_secs(30));
+        assert!(cache_for(Cost::Cheap) <= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cached_reading_is_reused_without_probing_again() {
+        let cache: Mutex<Cached> = Mutex::new(None);
+        let probing = Mutex::new(());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let probe = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (Some(WifiStatus::from_dbm(-60, None)), Cost::Heavy)
+        };
+        let first = sample_with(&cache, &probing, probe);
+        let second = sample_with(&cache, &probing, probe);
+        assert_eq!(first, second);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // An expired entry is probed again.
+        cache.lock().unwrap().as_mut().unwrap().1 = Duration::ZERO;
+        sample_with(&cache, &probing, probe);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_tool_is_killed_at_the_timeout() {
+        let started = Instant::now();
+        assert_eq!(run_with_timeout("/bin/sleep", &["30"], Duration::from_millis(300)), None);
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert_eq!(run_with_timeout("/bin/echo", &["hi"], Duration::from_secs(5)).as_deref(), Some("hi\n"));
     }
 }

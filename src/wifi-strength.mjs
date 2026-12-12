@@ -14,7 +14,7 @@ export function wifiLabel(percent) {
 /** Tooltip text explaining what the percentage is based on. */
 export function wifiDetail(status) {
   if (!status || !status.connected) return "Wi-Fi is off or not connected";
-  const parts = [`Wi-Fi link quality ${status.percent}% of full speed`];
+  const parts = [`Wi-Fi link quality ${status.percent}% (signal strength)`];
   if (typeof status.rssi_dbm === "number") parts.push(`signal ${status.rssi_dbm} dBm`);
   if (typeof status.link_mbps === "number") parts.push(`link ${Math.round(status.link_mbps)} Mbps`);
   return parts.join(" · ");

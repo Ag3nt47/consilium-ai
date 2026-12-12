@@ -1278,7 +1278,7 @@ const ADAPTIVE_MODE_HELP: Record<SystemPressure["adaptive_mode"], string> = {
   full: "Full: every effect on and the most AIs at once, because this PC has room to spare.",
 };
 
-/** Minimal Wi-Fi strength bar under PC pressure: 0-100% of full link speed, red to green. */
+/** Minimal Wi-Fi strength bar under PC pressure: 0-100% link quality from signal strength, red to green. */
 function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
   if (!wifi) return null;
   const pct = wifi.connected ? Math.min(100, Math.max(0, Math.round(wifi.percent))) : 0;

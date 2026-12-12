@@ -18,6 +18,6 @@ test("detail explains the figure and handles a disconnected adapter", () => {
   assert.equal(wifiDetail({ connected: false, percent: 0 }), "Wi-Fi is off or not connected");
   assert.equal(
     wifiDetail({ connected: true, percent: 92, rssi_dbm: -54, link_mbps: 400 }),
-    "Wi-Fi link quality 92% of full speed · signal -54 dBm · link 400 Mbps",
+    "Wi-Fi link quality 92% (signal strength) · signal -54 dBm · link 400 Mbps",
   );
 });
