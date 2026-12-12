@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- When every task on the board is finished, Consilium writes the whole board and every message the
+  human sent to `completion-check.md` and asks the AI with the most plan usage left to compare
+  them, adding a task for any request that was missed or only partly done. It runs once each time
+  the board reaches 100%, and at most three times between two messages from the human.
+
 ## 0.3.75
 
 - Keep cloud prompts bounded: compact oversized individual messages, reduce the rolling transcript
