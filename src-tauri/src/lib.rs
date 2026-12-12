@@ -271,6 +271,30 @@ mod open_app_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn deleting_scopes_by_sequence_so_a_newer_message_is_never_stopped() {
+        let dir = std::env::temp_dir().join(format!("delete-scope-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        let c = store.create("scope").unwrap().id;
+        let gone = store.append(&c, "human", "message", vec![], "old ask").unwrap();
+        store.append(&c, "consilium", "system", vec![], "Tasks: Claude added #7 Old thing.").unwrap();
+        store.retract(&c, &gone.id).unwrap();
+        // Arrived while the deletion was in flight: the old snapshot would have called the
+        // deleted message the newest one and stopped this turn.
+        store.append(&c, "human", "message", vec![], "new ask").unwrap();
+        store.append(&c, "consilium", "system", vec![], "Tasks: Claude added #8 New thing.").unwrap();
+        let (later, started) = super::deletion_scope(&store.load(&c).unwrap(), gone.seq);
+        assert!(later, "the newer human message is seen after the tombstone");
+        assert_eq!(started, vec![7], "only tasks before the next human message are dropped");
+
+        let only = store.create("only").unwrap().id;
+        let last = store.append(&only, "human", "message", vec![], "solo").unwrap();
+        store.retract(&only, &last.id).unwrap();
+        store.append(&only, "consilium", "system", vec![], "Tasks: Claude added #9 Late note.").unwrap();
+        assert_eq!(super::deletion_scope(&store.load(&only).unwrap(), last.seq), (false, vec![9]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn startup_stress_retries_only_when_a_drop_left_nothing_tested() {
         use crate::link::{RouteSwitch, StressReport};
         let report = |routes: Vec<RouteSwitch>| StressReport { node_id: "n".into(), computer: "PC".into(), routes, restored: None };
@@ -642,27 +666,41 @@ async fn delete_message(state: State<'_, AppState>, id: String, event: String) -
     }
     let engine = state.engine.clone();
     ui_request::blocking(move || {
-        let events = engine.store.load(&id)?;
-        let at = events.iter().position(|e| e.id == event)
-            .ok_or("That message is already deleted or no longer exists.")?;
-        engine.store.retract(&id, &event)?;
-        let human = |e: &Event| e.sender == "human" && e.kind == "message";
-        let newest = events.iter().rposition(human) == Some(at);
-        let stopped = newest && engine.busy(&id) && engine.stop(&id);
-        let started: Vec<u32> = events[at + 1..].iter()
-            .take_while(|e| !human(e))
-            .filter(|e| e.kind == "system")
-            .flat_map(|e| tasks::added_in_note(&e.text))
-            .collect();
-        let dropped = tasks::cancel_for_deleted_message(engine.store.dir(), &started)?;
-        engine.note(&id, &deleted_message_note(stopped))?;
-        if let Some(note) = dropped {
-            engine.ui.task_board_changed();
-            engine.note(&id, &note)?;
-            peer_sync::share_board(&id);
-        }
-        Ok(())
+        let gone = engine.store.retract(&id, &event)?;
+        peer_sync::share_retraction(&id, &gone);
+        apply_deletion(&engine, &id, &gone)
     }).await
+}
+
+/// After `gone` is tombstoned here (by the human on this computer or a linked one): stop the turn
+/// answering it if no newer human message has arrived, drop unfinished tasks it started, and tell
+/// the AIs to disregard it. Decided from the journal reloaded after the tombstone, by sequence
+/// number, so a message that arrived while deleting is never mistaken for the deleted one.
+fn apply_deletion(engine: &Arc<engine::Engine>, id: &str, gone: &Event) -> Result<(), String> {
+    let (later_human, _) = deletion_scope(&engine.store.load(id)?, gone.seq);
+    let stopped = !later_human && engine.busy(id) && engine.stop(id);
+    // Reload after stopping: task notes written while the turn wound down count too.
+    let (_, started) = deletion_scope(&engine.store.load(id)?, gone.seq);
+    let dropped = tasks::cancel_for_deleted_message(engine.store.dir(), &started)?;
+    engine.note(id, &deleted_message_note(stopped))?;
+    if let Some(note) = dropped {
+        engine.ui.task_board_changed();
+        engine.note(id, &note)?;
+        peer_sync::share_board(id);
+    }
+    Ok(())
+}
+
+/// For a message deleted at `seq`: whether a newer human message exists, and the task numbers
+/// added by Consilium notes between it and the next human message.
+fn deletion_scope(events: &[Event], seq: u64) -> (bool, Vec<u32>) {
+    let human = |e: &Event| e.sender == "human" && e.kind == "message";
+    let next = events.iter().filter(|e| e.seq > seq && human(e)).map(|e| e.seq).min();
+    let started = events.iter()
+        .filter(|e| e.seq > seq && next.is_none_or(|n| e.seq < n) && e.kind == "system")
+        .flat_map(|e| tasks::added_in_note(&e.text))
+        .collect();
+    (next.is_some(), started)
 }
 
 fn deleted_message_note(stopped: bool) -> String {
@@ -2148,6 +2186,10 @@ pub fn run() {
                 Err(e) => eprintln!("link: {e}"),
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
+            let deleting = app.state::<AppState>().engine.clone();
+            peer_sync::on_retracted(move |id, gone| {
+                if let Err(error) = apply_deletion(&deleting, id, gone) { eprintln!("linked deletion: {error}"); }
+            });
             let emitter = app.handle().clone();
             peer_sync::set_sync_notifier(Box::new(move || {
                 let handle = emitter.clone();

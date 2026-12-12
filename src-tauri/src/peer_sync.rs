@@ -202,6 +202,18 @@ enum Verdict {
 
 static SYNC: OnceLock<Sync> = OnceLock::new();
 
+/// Packet kind for "the human deleted this message". Older builds ignore it.
+const RETRACT_KIND: &str = "retract";
+
+/// Runs after a linked computer's deletion is applied here (stops the turn, drops its tasks).
+type RetractedHandler = Box<dyn Fn(&str, &Event) + Send + std::marker::Sync>;
+static RETRACTED: OnceLock<RetractedHandler> = OnceLock::new();
+
+/// Sets what happens here after a linked computer deletes one of the human's messages.
+pub fn on_retracted(handler: impl Fn(&str, &Event) + Send + std::marker::Sync + 'static) {
+    let _ = RETRACTED.set(Box::new(handler));
+}
+
 /// The wire form of one shared message.
 #[derive(Serialize, Deserialize)]
 struct Shared {
@@ -1062,6 +1074,91 @@ impl Sync {
         Ok(Some(event))
     }
 
+    /// The id every linked computer knows `e` by: the origin it was copied from, or this
+    /// computer's own id for it.
+    fn canonical_source(&self, e: &Event) -> Option<String> {
+        e.source_event.clone().or_else(|| {
+            let node = self.me.lock().unwrap().clone();
+            (!node.is_empty()).then(|| format!("ev:{node}/{}", e.id))
+        })
+    }
+
+    /// A packet telling linked computers the human deleted `e` from `conversation`. The owner
+    /// travels inside `text`, not in `Shared::owner`: older builds would file an owner-addressed
+    /// packet as a reply, while an unknown kind without an owner is ignored by every version.
+    fn retraction_packet(&self, conversation: &str, e: &Event) -> Option<Value> {
+        let (conv_id, owner) = if let Some((owner, remote_conv)) = self.origin(conversation) {
+            (remote_conv, Some(owner))
+        } else {
+            let m = self.mirrors.lock().unwrap();
+            if !(m.backfilled.contains(conversation) || m.shared_with.contains_key(conversation)) {
+                return None;
+            }
+            (conversation.to_string(), None)
+        };
+        let text = serde_json::json!({ "source": self.canonical_source(e)?, "owner": owner });
+        serde_json::to_value(Shared {
+            conversation: conv_id,
+            title: String::new(),
+            id: uuid::Uuid::new_v4().to_string(),
+            sender: "human".into(),
+            kind: RETRACT_KIND.into(),
+            to: vec![],
+            text: text.to_string(),
+            via: None,
+            owner: None,
+            history: vec![],
+            attachments: vec![],
+            attachments_omitted: 0,
+            attachment_chunk: None,
+        })
+        .ok()
+    }
+
+    /// A linked computer deleted one of the human's messages: delete this computer's copy too, so
+    /// no AI here still reads it. The owner passes it on to its other mirrors.
+    fn take_retraction(&self, packet: &PeerPacket, shared: Shared) -> Result<Option<Event>, String> {
+        #[derive(Deserialize)]
+        struct Retraction {
+            source: String,
+            #[serde(default)]
+            owner: Option<String>,
+        }
+        let Ok(r) = serde_json::from_str::<Retraction>(&shared.text) else { return Ok(None) };
+        if !r.source.starts_with("ev:") || r.source.len() > 300 || !crate::store::valid_id(&shared.conversation) {
+            return Ok(None);
+        }
+        let me = self.me.lock().unwrap().clone();
+        let local = match &r.owner {
+            Some(owner) if owner == &me && self.store.meta(&shared.conversation).is_ok() => shared.conversation.clone(),
+            Some(_) => return Ok(None),
+            None => {
+                let m = self.mirrors.lock().unwrap();
+                let key = format!("{}/{}", packet.node_id, shared.conversation);
+                let Some(local) = m.map.get(&key).filter(|id| self.store.meta(id).is_ok()).cloned() else { return Ok(None) };
+                local
+            }
+        };
+        if !self.take_control_once(packet)? {
+            return Ok(None);
+        }
+        let own = |e: &Event| !me.is_empty() && r.source == format!("ev:{me}/{}", e.id);
+        let Some(found) = self.store.load(&local)?.into_iter()
+            .find(|e| e.source_event.as_deref() == Some(r.source.as_str()) || own(e)) else { return Ok(None) };
+        // Only the human's own messages can be deleted; anything else is refused, not retried.
+        let Ok(gone) = self.store.retract(&local, &found.id) else { return Ok(None) };
+        self.reconciliation.changed(&local);
+        if r.owner.is_some() {
+            if let (Some(link), Some(p)) = (crate::link_handle().filter(|l| l.enabled() && l.has_peers()), self.retraction_packet(&local, &gone)) {
+                let _ = link.send(PacketKind::Chat, p);
+            }
+        }
+        if let Some(handler) = RETRACTED.get() {
+            handler(&local, &gone);
+        }
+        Ok(None)
+    }
+
     /// Shares this computer's host resources with linked peers.
     pub fn share_resources(&self, target_path: Option<&Path>) -> Result<(), String> {
         self.send_resources(target_path, None, None)
@@ -1607,6 +1704,9 @@ impl Sync {
         if shared.kind == "switched" {
             return self.take_switched(packet, shared, computer);
         }
+        if shared.kind == RETRACT_KIND {
+            return self.take_retraction(packet, shared);
+        }
         if shared.owner.is_some() {
             if shared.sender == "human" {
                 return self.take_reply(packet, shared, computer);
@@ -2098,6 +2198,17 @@ pub fn share_board(_conversation: &str) {
         return;
     }
     let _ = s.poll_board_sync(link);
+}
+
+/// Tells linked computers the human deleted `e` from `conversation`, so their copies go too.
+pub fn share_retraction(conversation: &str, e: &Event) {
+    let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) else { return };
+    if !link.enabled() || !link.has_peers() {
+        return;
+    }
+    if let Some(packet) = s.retraction_packet(conversation, e) {
+        let _ = link.send(PacketKind::Chat, packet);
+    }
 }
 
 /// Sends an AI's switched on/off state in `conversation` to linked computers.
@@ -2911,6 +3022,48 @@ mod tests {
         let mirror = b.mirrors.lock().unwrap().map.values().next().cloned().unwrap();
         let texts: Vec<String> = b.store.load(&mirror).unwrap().into_iter().map(|e| e.text).collect();
         assert_eq!(texts, vec!["second", "first", "third"], "each message once, no status notes");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_deleted_human_message_disappears_from_every_linked_copy() {
+        let root = std::env::temp_dir().join(format!("peer-sync-retract-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        *a.me.lock().unwrap() = "node-a".into();
+        *b.me.lock().unwrap() = "node-b".into();
+        let store = a.store.clone();
+        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>| {
+            store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
+        }));
+
+        // Owner → mirror: the human deletes on the owner; the mirror's existing copy goes.
+        let conv = a.store.create("Plans").unwrap();
+        let ask = a.store.append(&conv.id, "human", "message", vec![], "delete me").unwrap();
+        let copy = b.file(&packet("node-a", "m1", a.outgoing(&ask).unwrap()), "Mac").unwrap().unwrap();
+        a.mirrors.lock().unwrap().shared_with.entry(conv.id.clone()).or_default();
+        a.store.retract(&conv.id, &ask.id).unwrap();
+        let down = a.retraction_packet(&conv.id, &ask).expect("a shared conversation sends deletions");
+        assert!(down.get("owner").is_none_or(Value::is_null), "older builds must not file it as a reply");
+        assert!(b.file(&packet("node-a", "r1", down.clone()), "Mac").unwrap().is_none());
+        assert!(b.store.load(&copy.conversation).unwrap().iter().all(|e| e.id != copy.id), "the peer copy is gone");
+        assert!(b.file(&packet("node-a", "r1", down), "Mac").unwrap().is_none(), "a replay is harmless");
+
+        // Mirror → owner: the human deletes a reply typed on the mirror; the owner's copy goes.
+        let (shown, payload) = b.reply(&copy.conversation, "and this", &[]).unwrap();
+        let taken = a.file(&packet("node-b", "m2", payload), "PC").unwrap().unwrap();
+        b.store.retract(&copy.conversation, &shown.id).unwrap();
+        let up = b.retraction_packet(&copy.conversation, &shown).unwrap();
+        assert!(a.file(&packet("node-b", "r2", up), "PC").unwrap().is_none());
+        assert!(a.store.load(&conv.id).unwrap().iter().all(|e| e.id != taken.id), "the owner's copy is gone");
+
+        // An AI's reply can't be deleted this way.
+        let reply = a.store.append(&conv.id, "claude", "message", vec![], "kept").unwrap();
+        let mirrored = b.file(&packet("node-a", "m3", a.outgoing(&reply).unwrap()), "Mac").unwrap().unwrap();
+        let forged = a.retraction_packet(&conv.id, &reply).unwrap();
+        assert!(b.file(&packet("node-a", "r3", forged), "Mac").unwrap().is_none());
+        assert!(b.store.load(&copy.conversation).unwrap().iter().any(|e| e.id == mirrored.id));
         let _ = std::fs::remove_dir_all(&root);
     }
 
