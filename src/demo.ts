@@ -415,6 +415,7 @@ export const demoApi = {
     recommended_parallel_agents: 3,
     agents: { gpt: 6, claude: 11 },
   }),
+  wifiStatus: async () => ({ connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400 }),
   securityScanStatus: async () => ({
     installed: false,
     verified: false,
