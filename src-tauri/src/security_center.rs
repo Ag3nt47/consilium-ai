@@ -8,9 +8,10 @@
 
 use crate::security_scan;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -39,7 +40,9 @@ fn system_center_root() -> PathBuf {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        return PathBuf::from("/var/lib").join(APP_ID).join("security-center");
+        return PathBuf::from("/var/lib")
+            .join(APP_ID)
+            .join("security-center");
     }
     #[allow(unreachable_code)]
     PathBuf::from("Consilium-SecurityCenter")
@@ -321,7 +324,9 @@ impl SecurityCenter {
 
     pub fn unblock_network(&self, ids: Vec<String>) -> Result<QuarantineStatus, String> {
         if self.status().running {
-            return Err("Wait for the active security scan to finish before changing protection.".into());
+            return Err(
+                "Wait for the active security scan to finish before changing protection.".into(),
+            );
         }
         if ids.is_empty()
             || ids.len() > 200
@@ -582,9 +587,10 @@ impl SecurityCenter {
         if !runtime.running {
             return;
         }
-        let waiting = runtime.scanners.iter().all(|scanner| {
-            scanner.current_task == "Waiting for administrator authorization"
-        });
+        let waiting = runtime
+            .scanners
+            .iter()
+            .all(|scanner| scanner.current_task == "Waiting for administrator authorization");
         runtime.running = false;
         runtime.finished_ms = crate::store::now_ms();
         for scanner in &mut runtime.scanners {
@@ -621,11 +627,7 @@ struct WorkerLaunch {
 }
 
 fn worker_args(data: &Path, run_id: &str) -> Result<WorkerLaunch, String> {
-    user_launch(
-        "scan",
-        data,
-        std::iter::once(run_id.to_string()).collect(),
-    )
+    user_launch("scan", data, std::iter::once(run_id.to_string()).collect())
 }
 
 fn operation_worker_args(
@@ -635,16 +637,19 @@ fn operation_worker_args(
     overwrite: bool,
 ) -> Result<WorkerLaunch, String> {
     let mut extra = Vec::with_capacity(ids.len() + 1);
-    extra.push(if overwrite { "overwrite" } else { "no-overwrite" }.into());
+    extra.push(
+        if overwrite {
+            "overwrite"
+        } else {
+            "no-overwrite"
+        }
+        .into(),
+    );
     extra.extend(ids.iter().cloned());
     user_launch(operation, data, extra)
 }
 
-fn user_launch(
-    operation: &str,
-    data: &Path,
-    extra: Vec<String>,
-) -> Result<WorkerLaunch, String> {
+fn user_launch(operation: &str, data: &Path, extra: Vec<String>) -> Result<WorkerLaunch, String> {
     let executable = std::env::current_exe()
         .map_err(|error| format!("Couldn't locate the Consilium security worker: {error}"))?;
     #[cfg(unix)]
@@ -652,14 +657,20 @@ fn user_launch(
     #[cfg(not(unix))]
     let (uid, gid) = (0_u32, 0_u32);
     let home = dirs::home_dir().ok_or("Couldn't locate the current user's home folder.")?;
+    // Bind the later privileged process to this already-running Consilium process. On macOS the
+    // kernel-provided code-directory hash survives path replacement, so swapping the app binary
+    // while the native authorization dialog is open cannot turn this prompt into arbitrary root
+    // execution. Other platforms at least pin the executable bytes present when the prompt opens.
+    let identity = running_worker_identity()?;
     let mut args = vec![
-            "--security-center-worker".into(),
-            operation.into(),
-            data.display().to_string(),
-            uid.to_string(),
-            gid.to_string(),
-            home.display().to_string(),
-        ];
+        "--security-center-worker".into(),
+        operation.into(),
+        data.display().to_string(),
+        uid.to_string(),
+        gid.to_string(),
+        home.display().to_string(),
+        identity,
+    ];
     args.extend(extra);
     Ok(WorkerLaunch { executable, args })
 }
@@ -800,12 +811,88 @@ fn ensure_elevated() -> Result<(), String> {
     Err("administrator authorization isn't supported on this platform".into())
 }
 
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn running_worker_identity() -> Result<String, String> {
+    // CS_OPS_CDHASH asks the kernel for the code-directory hash of the image which is actually
+    // executing, rather than re-reading the replaceable path returned by current_exe().
+    const CS_OPS_CDHASH: libc::c_uint = 5;
+    const CDHASH_LEN: usize = 20;
+    extern "C" {
+        fn csops(
+            pid: libc::pid_t,
+            ops: libc::c_uint,
+            useraddr: *mut libc::c_void,
+            usersize: libc::size_t,
+        ) -> libc::c_int;
+    }
+    let mut cdhash = [0_u8; CDHASH_LEN];
+    let result = unsafe {
+        csops(
+            libc::getpid(),
+            CS_OPS_CDHASH,
+            cdhash.as_mut_ptr().cast(),
+            cdhash.len(),
+        )
+    };
+    if result == 0 && cdhash.iter().any(|byte| *byte != 0) {
+        return Ok(format!("mac-cdhash:{}", hex_bytes(&cdhash)));
+    }
+    // Cargo's unsigned test/dev executables can return ENOEXEC here. Release builds are signed and
+    // use the kernel identity above; retain a path-swap check for unsigned local development.
+    file_worker_identity()
+}
+
+fn file_worker_identity() -> Result<String, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("Couldn't locate the Consilium security worker: {error}"))?;
+    let mut file = File::open(executable)
+        .map_err(|error| format!("Couldn't fingerprint the Consilium security worker: {error}"))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| {
+            format!("Couldn't fingerprint the Consilium security worker: {error}")
+        })?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(format!("sha256:{}", hex_bytes(&digest.finalize())))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn running_worker_identity() -> Result<String, String> {
+    file_worker_identity()
+}
+
+fn verify_worker_identity(expected: &str) -> Result<(), String> {
+    let actual = running_worker_identity()?;
+    let difference = expected
+        .as_bytes()
+        .iter()
+        .zip(actual.as_bytes())
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
+        });
+    if expected.len() != actual.len() || difference != 0 {
+        return Err("Consilium changed while the administrator prompt was open; refused privileged execution".into());
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-fn validate_user_context(
-    uid: &str,
-    gid: &str,
-    home: &str,
-) -> Result<(u32, u32, PathBuf), String> {
+fn validate_user_context(uid: &str, gid: &str, home: &str) -> Result<(u32, u32, PathBuf), String> {
     use std::ffi::CStr;
     let uid = uid.parse::<u32>().map_err(|_| "invalid user uid")?;
     let gid = gid.parse::<u32>().map_err(|_| "invalid user gid")?;
@@ -856,8 +943,8 @@ fn validate_user_context(
 }
 
 fn validate_user_data(data: &str, uid: u32, home: &Path) -> Result<PathBuf, String> {
-    let data = std::fs::canonicalize(data)
-        .map_err(|error| format!("Invalid data folder: {error}"))?;
+    let data =
+        std::fs::canonicalize(data).map_err(|error| format!("Invalid data folder: {error}"))?;
     if !data.starts_with(home) {
         return Err("the app-data folder is outside the requesting user's home".into());
     }
@@ -930,10 +1017,7 @@ fn secure_create_dir(path: &Path, mode: u32, exclusive: bool) -> Result<(), Stri
     Ok(())
 }
 
-fn write_status(
-    path: &Path,
-    status: &SecurityCenterStatus,
-) -> Result<(), String> {
+fn write_status(path: &Path, status: &SecurityCenterStatus) -> Result<(), String> {
     let bytes = serde_json::to_vec(status).map_err(|error| error.to_string())?;
     write_root_file(path, &bytes, 0o644)
 }
@@ -947,7 +1031,9 @@ fn write_root_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        options
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     let mut file = options.open(&temp).map_err(|error| error.to_string())?;
     file.write_all(bytes).map_err(|error| error.to_string())?;
@@ -985,10 +1071,11 @@ pub fn worker_main(args: &[String]) -> i32 {
 }
 
 fn worker_run(args: &[String]) -> Result<(), String> {
-    let [data, uid, gid, home, run_id] = args else {
+    let [data, uid, gid, home, identity, run_id] = args else {
         return Err("invalid worker arguments".into());
     };
     ensure_elevated()?;
+    verify_worker_identity(identity)?;
     let (uid, _gid, home) = validate_user_context(uid, gid, home)?;
     let data = validate_user_data(data, uid, &home)?;
     uuid::Uuid::parse_str(run_id).map_err(|_| "invalid security run identifier")?;
@@ -1018,23 +1105,14 @@ fn worker_run(args: &[String]) -> Result<(), String> {
     std::env::set_var("HOME", &home);
     #[cfg(windows)]
     std::env::set_var("USERPROFILE", &home);
-    let center = SecurityCenter::worker(
-        data.clone(),
-        center_root.clone(),
-        run.join("status.json"),
-    );
+    let center = SecurityCenter::worker(data.clone(), center_root.clone(), run.join("status.json"));
     center.start_local(staged_tool, reports)?;
     while center.memory_status().running {
         std::thread::sleep(Duration::from_millis(200));
     }
     center.remediation_started();
     let (file_candidates, network_candidates) = center.take_candidates();
-    let notes = remediate(
-        &data,
-        &center_root,
-        file_candidates,
-        network_candidates,
-    )?;
+    let notes = remediate(&data, &center_root, file_candidates, network_candidates)?;
     center.remediation_finished(&notes);
     Ok(())
 }
@@ -1223,9 +1301,11 @@ fn apply_network_blocks(
     let mut added = Vec::new();
     for candidate in candidates {
         let address = candidate.address.to_string();
-        if manifest.blocks.iter().any(|entry| {
-            entry.active && entry.address == address && entry.port == candidate.port
-        }) {
+        if manifest
+            .blocks
+            .iter()
+            .any(|entry| entry.active && entry.address == address && entry.port == candidate.port)
+        {
             continue;
         }
         let entry = NetworkBlockEntry {
@@ -1289,7 +1369,11 @@ fn pf_command(args: &[&str], input: Option<&str>) -> Result<String, String> {
     let mut command = Command::new("/sbin/pfctl");
     command
         .args(args)
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| error.to_string())?;
@@ -1298,7 +1382,9 @@ fn pf_command(args: &[&str], input: Option<&str>) -> Result<String, String> {
             .write_all(body.as_bytes())
             .map_err(|error| error.to_string())?;
     }
-    let output = child.wait_with_output().map_err(|error| error.to_string())?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err(clean_text(&String::from_utf8_lossy(&output.stderr), 500));
     }
@@ -1310,7 +1396,10 @@ fn pf_command(args: &[&str], input: Option<&str>) -> Result<String, String> {
 #[cfg(target_os = "macos")]
 fn pf_enabled() -> bool {
     pf_command(&["-s", "info"], None)
-        .map(|text| text.lines().any(|line| line.trim().starts_with("Status: Enabled")))
+        .map(|text| {
+            text.lines()
+                .any(|line| line.trim().starts_with("Status: Enabled"))
+        })
         .unwrap_or(false)
 }
 
@@ -1319,7 +1408,10 @@ fn pf_enable() -> Result<String, String> {
     let output = pf_command(&["-E"], None)?;
     output
         .lines()
-        .find_map(|line| line.split_once("Token :").map(|(_, token)| token.trim().to_string()))
+        .find_map(|line| {
+            line.split_once("Token :")
+                .map(|(_, token)| token.trim().to_string())
+        })
         .filter(|token| !token.is_empty() && token.chars().all(|ch| ch.is_ascii_hexdigit()))
         .ok_or_else(|| "macOS enabled PF without returning a reversible reference token".into())
 }
@@ -1603,7 +1695,9 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
         || before.st_ino != after.st_ino
         || (before.st_mode & libc::S_IFMT) != (after.st_mode & libc::S_IFMT)
     {
-        return Err("the source changed while it was being moved; the payload remains isolated".into());
+        return Err(
+            "the source changed while it was being moved; the payload remains isolated".into(),
+        );
     }
     Ok((u32::from(before.st_mode), before.st_uid, before.st_gid))
 }
@@ -1645,12 +1739,14 @@ fn protected_path(path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let folded = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let folded = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
         let roots = [
             std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
             std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()),
-            std::env::var("ProgramFiles(x86)")
-                .unwrap_or_else(|_| r"C:\Program Files (x86)".into()),
+            std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into()),
             std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()),
         ];
         return roots.iter().any(|root| {
@@ -1752,7 +1848,9 @@ fn private_manifest_path(center_root: &Path) -> PathBuf {
 
 #[cfg(target_os = "macos")]
 fn private_network_manifest_path(center_root: &Path) -> PathBuf {
-    center_root.join("quarantine-vault").join("network-blocks.json")
+    center_root
+        .join("quarantine-vault")
+        .join("network-blocks.json")
 }
 
 fn read_private_manifest(center_root: &Path) -> QuarantineManifest {
@@ -1797,10 +1895,7 @@ fn read_public_network_manifest(center_root: &Path) -> PublicNetworkProtectionMa
         })
 }
 
-fn write_manifests(
-    center_root: &Path,
-    manifest: &QuarantineManifest,
-) -> Result<(), String> {
+fn write_manifests(center_root: &Path, manifest: &QuarantineManifest) -> Result<(), String> {
     // The authoritative record contains root-only vault paths and ownership metadata. Never hand
     // it to the GUI user: a modified record must not turn Restore into an arbitrary root write.
     let private = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
@@ -1849,26 +1944,26 @@ pub fn quarantine_status(center: &Path) -> QuarantineStatus {
 }
 
 fn quarantine_worker(args: &[String], delete: bool) -> Result<(), String> {
-    if args.len() < 5 {
+    if args.len() < 7 {
         return Err("invalid quarantine worker arguments".into());
     }
     let data_arg = &args[0];
     let uid_arg = &args[1];
     let gid_arg = &args[2];
     let home_arg = &args[3];
-    let overwrite = match args[4].as_str() {
+    let identity = &args[4];
+    let overwrite = match args[5].as_str() {
         "overwrite" => true,
         "no-overwrite" => false,
         _ => return Err("invalid quarantine overwrite option".into()),
     };
-    let ids = args[5..].to_vec();
-    if ids.is_empty()
-        || ids.len() > 200
-        || ids.iter().any(|id| uuid::Uuid::parse_str(id).is_err())
+    let ids = args[6..].to_vec();
+    if ids.is_empty() || ids.len() > 200 || ids.iter().any(|id| uuid::Uuid::parse_str(id).is_err())
     {
         return Err("invalid quarantine item selection".into());
     }
     ensure_elevated()?;
+    verify_worker_identity(identity)?;
     let (uid, _gid, home) = validate_user_context(uid_arg, gid_arg, home_arg)?;
     let data = validate_user_data(data_arg, uid, &home)?;
     std::env::set_var("HOME", &home);
@@ -1883,17 +1978,16 @@ fn quarantine_worker(args: &[String], delete: bool) -> Result<(), String> {
 }
 
 fn network_unblock_worker(args: &[String]) -> Result<(), String> {
-    if args.len() < 6 {
+    if args.len() < 7 {
         return Err("invalid network-unblock worker arguments".into());
     }
-    let ids = args[5..].to_vec();
-    if ids.is_empty()
-        || ids.len() > 200
-        || ids.iter().any(|id| uuid::Uuid::parse_str(id).is_err())
+    let ids = args[6..].to_vec();
+    if ids.is_empty() || ids.len() > 200 || ids.iter().any(|id| uuid::Uuid::parse_str(id).is_err())
     {
         return Err("invalid network block selection".into());
     }
     ensure_elevated()?;
+    verify_worker_identity(&args[4])?;
     let (uid, _gid, home) = validate_user_context(&args[1], &args[2], &args[3])?;
     let _data = validate_user_data(&args[0], uid, &home)?;
     let center = system_center_root();
@@ -1916,10 +2010,7 @@ fn undo_network_blocks(center: &Path, ids: &[String]) -> Result<(), String> {
         return Err("none of the selected network blocks is active".into());
     }
     if after == 0 {
-        pf_command(
-            &["-a", "com.apple/consilium-security", "-F", "rules"],
-            None,
-        )?;
+        pf_command(&["-a", "com.apple/consilium-security", "-F", "rules"], None)?;
         if let Some(token) = manifest.pf_token.take() {
             pf_disable(&token)?;
         }
@@ -2166,12 +2257,7 @@ fn run_network_scan(center: Arc<SecurityCenter>) {
     );
 }
 
-fn run_zero_breach(
-    center: Arc<SecurityCenter>,
-    tool: PathBuf,
-    reports: PathBuf,
-    deep: bool,
-) {
+fn run_zero_breach(center: Arc<SecurityCenter>, tool: PathBuf, reports: PathBuf, deep: bool) {
     let id = if deep { DEEP_ID } else { ZERO_ID };
     center.progress(id, "Verifying pinned scanner", 0, 5, 0, 2_000);
     let started = crate::store::now_ms();
@@ -2460,6 +2546,13 @@ mod tests {
             .explanation
             .contains("not a conventional antivirus"));
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn privileged_worker_identity_is_bound_to_this_process() {
+        let identity = running_worker_identity().unwrap();
+        verify_worker_identity(&identity).unwrap();
+        assert!(verify_worker_identity("substituted-worker").is_err());
     }
 
     #[test]
