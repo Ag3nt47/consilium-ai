@@ -1151,8 +1151,9 @@ pub fn transcript(events: &[Event], me: &str) -> String {
     transcript_within(events, me, &CLOUD_LIMITS, None)
 }
 
-/// The bounded cloud transcript for a CLI with native tools. Long individual messages are saved
-/// under `data` so their omitted middles remain available to the agent from the prompt itself.
+/// The bounded cloud transcript for a non-Chat CLI with native tools. Long individual messages
+/// are saved under this conversation's files directory so their omitted middles remain available
+/// to the agent from the prompt itself without exposing another conversation's offloads.
 pub fn cli_transcript(events: &[Event], me: &str, data: &Path) -> String {
     let limits = Limits {
         per_message: Some((

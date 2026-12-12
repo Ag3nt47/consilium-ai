@@ -21,7 +21,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1325,6 +1325,11 @@ async fn refresh_git_summary(path: PathBuf) {
     }
 }
 
+/// Whether this turn can follow a prompt path to recover a clipped cloud message.
+fn can_recover_cloud_message(local_process: bool, access: Access, workspace: Option<&Path>) -> bool {
+    local_process && access != Access::Chat && workspace.is_some()
+}
+
 impl council::Host for RealHost {
     fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
         let conv = self.conversation.as_str();
@@ -1425,7 +1430,8 @@ checking what it would remove (list the folder first), so everything else still 
                 }
             }
         }
-        let files = crate::attach::files_for(&events, &self.store.files_dir(conv));
+        let conversation_files = self.store.files_dir(conv);
+        let mut files = crate::attach::files_for(&events, &conversation_files);
         let mut ws_path = workspace.map(PathBuf::from);
         // Full capacity with isolated copies on: the AI works in its own worktree of each repo.
         // A copy that can't be prepared fails safe: the AI is held to Edit access in the real
@@ -1524,8 +1530,17 @@ checking what it would remove (list the folder first), so everything else still 
             };
             let transcript = if local {
                 prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &system)
-            } else if local_process && ws_path.is_some() {
-                prompt::cli_transcript(&events, agent.id, &data)
+            } else if can_recover_cloud_message(local_process, access, ws_path.as_deref()) {
+                // Keep recoverable cloud-CLI text scoped to this conversation. Claude and Gemini
+                // need an explicit folder grant outside the project; Codex can already read it.
+                let transcript = prompt::cli_transcript(&events, agent.id, &conversation_files);
+                let offload_dir = crate::offload::dir(&conversation_files);
+                if offload_dir.is_dir()
+                    && files.dir.as_ref().is_none_or(|attachments| !offload_dir.starts_with(attachments))
+                {
+                    files.extra_dirs.push(offload_dir);
+                }
+                transcript
             } else {
                 prompt::transcript(&events, agent.id)
             };
@@ -1756,6 +1771,15 @@ mod tests {
         let t = today();
         assert_eq!(t.len(), 10);
         assert!(t.starts_with("20") && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-');
+    }
+
+    #[test]
+    fn chat_access_never_gets_a_recoverable_file_instruction() {
+        let workspace = Path::new("workspace");
+        assert!(can_recover_cloud_message(true, Access::Read, Some(workspace)));
+        assert!(!can_recover_cloud_message(true, Access::Chat, Some(workspace)));
+        assert!(!can_recover_cloud_message(false, Access::Read, Some(workspace)));
+        assert!(!can_recover_cloud_message(true, Access::Read, None));
     }
 
     struct Quiet;

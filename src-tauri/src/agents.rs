@@ -951,9 +951,10 @@ pub fn plan(kind: Kind, access: Access, workdir: &Path, reply_file: &Path, syste
     plan_with_files(kind, access, workdir, reply_file, system, prompt, &crate::attach::Files::default())
 }
 
-/// `plan`, letting the AI open the conversation's attached files: Codex gets the pictures on its
-/// command line; Claude Code, Antigravity and the Gemini CLI may read the files folder. (Claude
-/// Code, otherwise without tools in "chat", gets its Read tool for that folder alone.)
+/// `plan`, letting the AI open the conversation's attached files and any non-Chat supplemental
+/// read folders: Codex gets the pictures on its command line; Claude Code, Antigravity and the
+/// Gemini CLI may read the folders. (Claude Code, otherwise without tools in "chat", gets its
+/// Read tool for the attachment folder alone.)
 pub fn plan_with_files(
     kind: Kind,
     access: Access,
@@ -965,6 +966,8 @@ pub fn plan_with_files(
 ) -> Plan {
     let mut args: Vec<OsString> = Vec::new();
     let dir = files.dir.as_ref();
+    // Chat access may read explicit attachments, but must not gain supplemental file access.
+    let extra_dirs = if access == Access::Chat { &[][..] } else { files.extra_dirs.as_slice() };
     let mut push = |a: &str| args.push(a.into());
     let input = match kind {
         Kind::Codex => {
@@ -1027,8 +1030,9 @@ pub fn plan_with_files(
                 Access::Own => {} // the person's own Claude Code settings and allow-lists decide
                 Access::Unrestricted => push("--dangerously-skip-permissions"),
             }
-            if let Some(d) = dir {
-                push("--add-dir");
+            drop(push);
+            for d in dir.into_iter().chain(extra_dirs) {
+                args.push("--add-dir".into());
                 args.push(d.into());
             }
             // System instructions grow with council memory and can exceed Windows' 32 K
@@ -1058,8 +1062,9 @@ pub fn plan_with_files(
                     push("yolo");
                 }
             }
-            if let Some(d) = dir {
-                push("--include-directories");
+            drop(push);
+            for d in dir.into_iter().chain(extra_dirs) {
+                args.push("--include-directories".into());
                 args.push(d.into());
             }
             format!("{system}\n\n{prompt}")
@@ -1092,8 +1097,9 @@ pub fn plan_with_files(
                 push("--settings");
                 push(&serde_json::json!({ "permissions": { "allow": rules } }).to_string());
             }
-            if let Some(d) = dir {
-                push("--add-dir");
+            drop(push);
+            for d in dir.into_iter().chain(extra_dirs) {
+                args.push("--add-dir".into());
                 args.push(d.into());
             }
             let mut push = |a: &str| args.push(a.into());
@@ -1417,7 +1423,7 @@ pub async fn prewarm_antigravity(agent: &Agent, access: Access, workspace: &Path
         return;
     }
     let Some(path) = find(Kind::Antigravity) else { return };
-    let files = crate::attach::Files { dir: None, images: Vec::new() };
+    let files = crate::attach::Files { dir: None, extra_dirs: Vec::new(), images: Vec::new() };
     let plan = with_model(plan_with_files(Kind::Antigravity, access, workspace, &workspace.join("reply.txt"), "", "", &files), Kind::Antigravity, model);
     prepare_spare(&path, workspace, &plan.args);
 }
@@ -3814,6 +3820,34 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
         assert_eq!(prompt_access(Kind::DeepSeekApi, Access::Edit), Access::Chat);
         assert_eq!(prompt_access(Kind::Codex, Access::Unrestricted), Access::Unrestricted);
         assert_eq!(prompt_access(Kind::ClaudeCode, Access::Edit), Access::Edit);
+    }
+
+    #[test]
+    fn non_chat_clis_can_read_recoverable_text_but_chat_cannot() {
+        let files = crate::attach::Files {
+            dir: Some(PathBuf::from("attachments")),
+            extra_dirs: vec![PathBuf::from("recoverable")],
+            images: Vec::new(),
+        };
+        let planned = |kind, access| {
+            plan_with_files(kind, access, Path::new("workspace"), Path::new("reply"), "SYS", "P", &files)
+                .args
+                .iter()
+                .map(|arg| arg.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+        };
+        for (kind, flag) in [
+            (Kind::ClaudeCode, "--add-dir"),
+            (Kind::GeminiCli, "--include-directories"),
+            (Kind::Antigravity, "--add-dir"),
+        ] {
+            let read = planned(kind, Access::Read);
+            assert!(has(&read, &[flag, "attachments"]));
+            assert!(has(&read, &[flag, "recoverable"]));
+            let chat = planned(kind, Access::Chat);
+            assert!(has(&chat, &[flag, "attachments"]));
+            assert!(!has(&chat, &[flag, "recoverable"]));
+        }
     }
 
     #[test]
