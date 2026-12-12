@@ -43,6 +43,7 @@ pub mod resources;
 mod peer_sync;
 mod peer_model;
 mod pressure;
+mod wifi;
 #[cfg(windows)]
 mod profile_instance;
 mod process_audio;
@@ -1605,6 +1606,12 @@ fn system_pressure() -> pressure::SystemPressure {
     pressure::sample()
 }
 
+/// Samples Wi-Fi link quality (0-100%, red to green) for the bar under PC pressure.
+#[tauri::command]
+async fn wifi_status() -> Result<wifi::WifiStatus, String> {
+    tokio::task::spawn_blocking(wifi::sample).await.map_err(|e| e.to_string())
+}
+
 /// Read-only spyware scan scheduling. The external scanner is installed only after a separate,
 /// exact human approval; these commands merely configure and observe the adapter.
 #[tauri::command]
@@ -2178,6 +2185,7 @@ pub fn run() {
             get_local_models,
             set_local_model_host,
             system_pressure,
+            wifi_status,
             security_scan_status,
             security_scan_save,
             security_scan_run,

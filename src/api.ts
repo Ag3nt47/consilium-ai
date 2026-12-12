@@ -407,6 +407,14 @@ export interface SystemPressure {
   agents?: Record<string, number>;
 }
 
+/** Wi-Fi link quality for the sidebar bar; percent is 0-100 (red below 25, green above 75). */
+export interface WifiStatus {
+  connected: boolean;
+  percent: number;
+  rssi_dbm?: number | null;
+  link_mbps?: number | null;
+}
+
 /** Authenticated capacity report from one linked computer. */
 export type PeerResourceReport = {
   computer?: string;
@@ -872,6 +880,8 @@ const appApi = {
     invoke<void>("set_local_model_host", { id, host }),
   /** Samples host PC CPU and memory pressure (0-100%). */
   systemPressure: () => invoke<SystemPressure>("system_pressure"),
+  /** Samples Wi-Fi link quality (0-100%). */
+  wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
   peerResources: () => invoke<Record<string, PeerResourceReport>>("get_peer_resources"),
   securityScanStatus: () => invoke<SecurityScanStatus>("security_scan_status"),

@@ -2595,6 +2595,17 @@ button.attachment {
   font-weight: 500;
 }
 
+/* Minimal Wi-Fi strength bar directly under PC pressure (red < 25%, green > 75%). */
+.wifi-strength {
+  margin: 0 0 6px 0;
+  padding: 6px 10px 4px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+}
+.wifi-strength .pc-pressure-header { margin-bottom: 3px; }
+.wifi-strength .pc-pressure-track { height: 3px; }
+
 /* Detailed PC pressure summary, opened by clicking the sidebar meter. */
 .pc-detail h2 { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .pc-detail-label { font-size: 13px; font-weight: 500; }

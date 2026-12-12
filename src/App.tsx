@@ -8,6 +8,7 @@ import { mergeConversationEvent } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement, resetsAvailableLabel } from "./reset-forecast.mjs";
 import { BING_MAX_INDEX, formatBingDate, stepWallpaperIndex, wallpaperDayLabel } from "./wallpaper-nav.mjs";
+import { wifiColor, wifiDetail, wifiLabel } from "./wifi-strength.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
@@ -39,6 +40,7 @@ import {
   type ResetForecast,
   type ClaudeResetHistory,
   type SystemPressure,
+  type WifiStatus,
   type StagedUpdate,
   type TokenUsageReport,
   type TurnState,
@@ -1276,6 +1278,29 @@ const ADAPTIVE_MODE_HELP: Record<SystemPressure["adaptive_mode"], string> = {
   full: "Full: every effect on and the most AIs at once, because this PC has room to spare.",
 };
 
+/** Minimal Wi-Fi strength bar under PC pressure: 0-100% of full link speed, red to green. */
+function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
+  if (!wifi) return null;
+  const pct = wifi.connected ? Math.min(100, Math.max(0, Math.round(wifi.percent))) : 0;
+  const color = wifiColor(pct);
+  return (
+    <div className="wifi-strength" role="meter" aria-label="Wi-Fi strength" aria-valuemin={0} aria-valuemax={100}
+      aria-valuenow={pct} aria-valuetext={wifi.connected ? `${pct}%, ${wifiLabel(pct)}` : "Off"} title={wifiDetail(wifi)}>
+      <div className="pc-pressure-header">
+        <span className="pc-pressure-title">Wi-Fi</span>
+        {wifi.connected
+          ? <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
+          : <span className="pc-pressure-val muted">Off</span>}
+      </div>
+      <div className="pc-pressure-track">
+        {wifi.connected && (
+          <div className="pc-pressure-bar" style={{ width: `${pct}%`, backgroundColor: color, boxShadow: `0 0 6px ${color}` }} />
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** PC pressure in the sidebar. Click it (or press Enter) for the detailed summary. */
 function ResourcePressureGauge({ pressure, names }: { pressure: SystemPressure | null; names: Record<string, string> }) {
   const [open, setOpen] = useState(false);
@@ -1596,6 +1621,7 @@ export default function App() {
   const [forecast, setForecast] = useState<ResetForecast | null>(null);
   const [claudeResets, setClaudeResets] = useState<ClaudeResetHistory | null>(null);
   const [pressure, setPressure] = useState<SystemPressure | null>(null);
+  const [wifi, setWifi] = useState<WifiStatus | null>(null);
   const [staged, setStaged] = useState<StagedUpdate | null>(null);
   const [downloadStatus, setDownloadStatus] = useState<UpdateDownloadStatus>({ active: false, version: "" });
   const [updating, setUpdating] = useState(false);
@@ -1798,6 +1824,25 @@ export default function App() {
     };
     poll();
     const interval = setInterval(poll, adaptiveMode === "eco" ? 5000 : adaptiveMode === "full" ? 2000 : 3000);
+    return () => {
+      mounted = false;
+      clearInterval(interval);
+    };
+  }, [adaptiveMode]);
+
+  useEffect(() => {
+    let mounted = true;
+    const poll = async () => {
+      if (document.hidden) return;
+      try {
+        const w = await api.wifiStatus();
+        if (mounted) setWifi(w);
+      } catch {
+        // Older backends have no Wi-Fi probe; leave the bar hidden.
+      }
+    };
+    poll();
+    const interval = setInterval(poll, adaptiveMode === "eco" ? 10000 : 5000);
     return () => {
       mounted = false;
       clearInterval(interval);
@@ -3784,6 +3829,7 @@ export default function App() {
         </div>
         <div className="sidebar-foot">
         <ResourcePressureGauge pressure={pressure} names={agentNames} />
+        <WifiStrengthBar wifi={wifi} />
         {prefs.backdrop.enabled && (
           <button type="button" className="btn ghost small-btn" title="Cycle the performance backdrop (Ctrl+Shift+M)"
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>
