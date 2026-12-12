@@ -8,7 +8,8 @@
 - Build long-chat transcript windows in linear time, avoid describing unavailable native tools to
   API-backed AIs, shorten repeated task-board and command-box instructions, and scan the host tool
   path once per prompt instead of twice. Prompt preparation now reads council settings once per
-  answer instead of reparsing the same file for each setting.
+  answer instead of reparsing the same file for each setting; large log compaction no longer makes
+  a full-size character-vector copy.
 
 ## 0.3.74
 
