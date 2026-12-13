@@ -34,6 +34,10 @@ pub struct CustomAi {
     /// any other value is the stable node id of an authenticated PeerLink computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// For a local model: the program that starts its server (an absolute path to a script the
+    /// person owns). Used by its Turn On button; see `localpower`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
 }
 
 /// A local OpenAI-compatible model endpoint that this computer can serve for an authenticated
@@ -187,6 +191,9 @@ fn validate(c: &CustomAi) -> Result<(), String> {
     if c.model.len() > 120 || c.model.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return Err("The model name can't contain spaces.".into());
     }
+    if c.launcher.as_deref().is_some_and(|l| l.len() > 400 || !std::path::Path::new(l).is_absolute()) {
+        return Err("A local model's launcher must be the full path to its start script.".into());
+    }
     if c.host.as_deref().is_some_and(|host| !valid_host(host)) {
         return Err("Choose this computer or a paired computer for the model host.".into());
     }
@@ -209,6 +216,11 @@ fn runner(base_url: &str) -> String {
         Some(1234) => "lm-studio",
         _ => "openai-compatible",
     }.into()
+}
+
+/// The saved settings of one added AI.
+pub fn entry(id: &str) -> Option<CustomAi> {
+    load().into_iter().find(|model| model.id == id)
 }
 
 /// The selected whole-model host. Missing values retain the historical local-only behavior.
@@ -266,6 +278,7 @@ pub fn add(name: &str, base_url: &str, model: &str, local: bool) -> Result<Strin
         model: model.trim().to_string(),
         local,
         host: None,
+        launcher: None,
     };
     validate(&c)?;
     if crate::agents::builtin(&c.id).is_some() || by_id(&c.id).is_some() {
@@ -324,6 +337,7 @@ mod tests {
             model: String::new(),
             local: false,
             host: None,
+            launcher: None,
         };
         assert!(validate(&ok("Mistral")).is_ok());
         assert!(validate(&ok("All")).is_err());

@@ -820,6 +820,51 @@ code {
   color: var(--danger);
 }
 
+/* A local offline model that is switched off: the same red outline, and its own Turn On switch. */
+.agent-local-off-tag {
+  white-space: nowrap;
+}
+
+.local-power-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  background: transparent;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.local-power-btn.is-off {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+.local-power-btn.is-off:hover:not(:disabled) {
+  background: var(--danger);
+  color: #fff;
+}
+.local-power-btn.is-on {
+  color: #2e9d4f;
+}
+.local-power-btn.is-on:hover:not(:disabled) {
+  background: color-mix(in srgb, #2e9d4f 18%, transparent);
+}
+.local-power-btn:disabled {
+  opacity: 0.7;
+  cursor: progress;
+}
+.local-power-btn.compact {
+  margin-left: auto;
+}
+.local-power-icon {
+  font-size: 11px;
+}
+
 .forecast-pill {
   display: inline-block;
   margin-left: 6px;

@@ -55,6 +55,7 @@ import {
   type ReconnectSyncStatus,
   type OfflineUpdateStatus,
 } from "./api";
+import { LocalPowerButton, isLocalOffline } from "./localpower";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
@@ -886,6 +887,7 @@ function agentState(a: AgentInfo): "ready" | "signin" | "missing" | "benched" {
 /** Out of usage: benched by Consilium, or its whole-plan allowance reads 0%. A model at 0%
  *  whose plan still has room isn't exhausted, since the AI can switch model. */
 function isExhausted(a: AgentInfo): boolean {
+  if (isLocalOffline(a)) return false;
   if (agentState(a) === "benched") return true;
   const u = a.usage;
   if (!u) return false;
@@ -1173,11 +1175,19 @@ function AgentDot({
   isFrozen,
   load,
   controls,
+  onPowerChanged,
+  onError,
+  conversation,
   onControlsClose,
 }: {
   agent: AgentInfo;
   onSetup: (a: AgentInfo) => void;
   onRetry: (a: AgentInfo) => void;
+  /** Refresh after a local model is turned on or off. */
+  onPowerChanged?: () => void;
+  /** The open conversation, for local-model status notes. */
+  conversation?: string | null;
+  onError?: (message: string) => void;
   check?: CheckResult | "running";
   forecast?: ResetForecast | null;
   claudeResets?: ClaudeResetHistory | null;
@@ -1191,6 +1201,7 @@ function AgentDot({
   onControlsClose?: () => void;
 }) {
   const state = agentState(agent);
+  const localOffline = isLocalOffline(agent);
   const dotClass = isFrozen
     ? "dot-frozen"
     : isWorking
@@ -1203,7 +1214,7 @@ function AgentDot({
     : { ready: "Ready", signin: "Not signed in", missing: "Not installed", benched: "Out of usage" }[state];
   return (
     <div
-      className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
+      className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
       title={
         isFrozen
@@ -1219,6 +1230,11 @@ function AgentDot({
         {isExhausted(agent) && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
             Exhausted
+          </em>
+        )}
+        {localOffline && (
+          <em className="agent-exhausted-tag agent-local-off-tag" title="This local model is switched off. It uses no memory or CPU and isn't asked until you turn it on.">
+            Local Model Offline
           </em>
         )}
         {resetsAvailableLabel(agent.usage) ? (
@@ -1248,7 +1264,11 @@ function AgentDot({
       >
         {load !== undefined ? `▣ ${load}%` : ""}
       </span>
-      {isFrozen ? (
+      {agent.local_power && !isWorking && !isFrozen ? (
+        <span className="agent-state local-power-state">
+          <LocalPowerButton agent={agent} conversation={conversation} onChanged={onPowerChanged ?? (() => {})} onError={onError ?? (() => {})} />
+        </span>
+      ) : isFrozen ? (
         <span className="agent-state" style={{ color: "var(--danger)" }} title="No output for a while; it may be stuck. Stop and resend if it doesn't recover.">Stalled</span>
       ) : isWorking ? (
         <span className="agent-state" style={{ color: "var(--accent)" }}>Working…</span>
@@ -4027,6 +4047,9 @@ export default function App() {
                   agent={a}
                   onSetup={setupAgent}
                   onRetry={retryAgent}
+                  onPowerChanged={refreshAgents}
+                  conversation={current}
+                  onError={(e) => setError(e)}
                   check={checks[a.id]}
                   forecast={forecast}
                   claudeResets={claudeResets}
@@ -5488,6 +5511,9 @@ export default function App() {
                       {a.company} · {a.tool}
                       {a.version ? ` · ${a.version}` : ""}
                     </span>
+                    {a.local_power && (
+                      <LocalPowerButton agent={a} compact conversation={current} onChanged={refreshAgents} onError={(e) => setError(e)} />
+                    )}
                     {a.custom && (
                       <button
                         title="Delete this AI you added, and its saved key"
