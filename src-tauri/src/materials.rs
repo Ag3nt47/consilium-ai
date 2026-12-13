@@ -103,6 +103,11 @@ pub(crate) fn external_url(raw: &str) -> Result<String, String> {
         || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal")
+        // reqwest preserves brackets around IPv6 literals in `host_str()`, so
+        // parsing that string as `IpAddr` alone does not recognize them.
+        // A colon cannot occur in a DNS host name; reject it before accepting
+        // the URL as a public host name.
+        || host.contains(':')
         || host.parse::<std::net::IpAddr>().is_ok()
     {
         return Err("Generated website links must use a public host name.".into());
@@ -149,6 +154,9 @@ mod tests {
             "https://localhost/admin",
             "https://127.0.0.1/admin",
             "https://[::1]/admin",
+            "https://[fd00::1]/admin",
+            "https://[fe80::1]/admin",
+            "https://[2606:4700:4700::1111]/admin",
             "https://router.local/admin",
             "not a url",
         ] {
