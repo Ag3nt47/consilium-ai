@@ -4,7 +4,7 @@ import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
-import { mergeConversationEvent } from "./conversation-events.mjs";
+import { mergeConversationEvent, orderConversationEvents } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement, resetsAvailableLabel } from "./reset-forecast.mjs";
 import { BING_MAX_INDEX, formatBingDate, stepWallpaperIndex, wallpaperDayLabel } from "./wallpaper-nav.mjs";
@@ -25,6 +25,7 @@ import {
   onActivity,
   onEvent,
   onReconnectFocus,
+  onReconnectSync,
   onTurn,
   onQuickSummon,
   senderName,
@@ -49,6 +50,7 @@ import {
   type UsageWindow,
   type ModelChoice,
   type LinkStatus,
+  type ReconnectSyncStatus,
 } from "./api";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { azureSpeechRegion } from "./azure-speech";
@@ -1623,6 +1625,7 @@ export default function App() {
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [updateNote, setUpdateNote] = useState<string>("");
   const [toast, setToast] = useState<string | null>(null);
+  const [reconnectSync, setReconnectSync] = useState<Record<string, ReconnectSyncStatus>>({});
   const [agentsRefreshing, setAgentsRefreshing] = useState(false);
   const [decidingRequests, setDecidingRequests] = useState<Set<string>>(() => new Set());
   const [requestFloor, setRequestFloor] = useState<number | null>(null);
@@ -2178,6 +2181,30 @@ export default function App() {
         setToast("Reconnected and opened the newest synced chat.");
       }
     });
+    const un5 = onReconnectSync((status) => {
+      if (disposed) return;
+      setReconnectSync((previous) => ({ ...previous, [status.node]: status }));
+      if (status.phase === "syncing") {
+        setToast(`${status.peer} reconnected.`);
+        window.setTimeout(() => setToast(null), 3500);
+        if (document.visibilityState !== "visible" && "Notification" in window && Notification.permission === "granted") {
+          new Notification("Device reconnected", { body: `${status.peer} is syncing chats and tasks.` });
+        }
+      } else {
+        setToast(status.detail);
+        window.setTimeout(() => setToast(null), status.phase === "failed" ? 6500 : 4000);
+      }
+      if (status.phase === "complete") {
+        window.setTimeout(() => {
+          setReconnectSync((previous) => {
+            if (previous[status.node]?.phase !== "complete") return previous;
+            const next = { ...previous };
+            delete next[status.node];
+            return next;
+          });
+        }, 5000);
+      }
+    });
     // Updates sent before these listeners were ready are gone, so ask once more what is running.
     void Promise.all([un2, un3]).then(() => {
       if (!disposed && currentRef.current) restoreTurn(currentRef.current);
@@ -2198,6 +2225,7 @@ export default function App() {
       un2.then((f) => f());
       un3.then((f) => f());
       un4.then((f) => f());
+      un5.then((f) => f());
       window.removeEventListener("focus", onFocus);
     };
   }, [refreshAgents, refreshList, restoreTurn]);
@@ -2247,7 +2275,7 @@ export default function App() {
     setRequestFloor(null);
     api.load(current)
       .then((loaded) => {
-        setEvents(loaded);
+        setEvents(orderConversationEvents(loaded));
         setWindowStart(initialStart(loaded.length));
         setRequestFloor(initializeRequestFloor(current, loaded));
       })
@@ -4034,6 +4062,17 @@ export default function App() {
           </div>
           <div className="topbar-actions">
             <div className="topbar-status">
+              {Object.values(reconnectSync).map((status) => (
+                <span
+                  key={status.node}
+                  className={`reconnect-sync reconnect-sync-${status.phase}`}
+                  title={status.detail}
+                  role="status"
+                >
+                  <span className="reconnect-sync-icon" aria-hidden="true">{status.phase === "failed" ? "!" : "↻"}</span>
+                  <span>{status.peer}: {status.phase === "syncing" ? "Syncing…" : status.phase === "complete" ? "Sync complete" : "Sync failed"}</span>
+                </span>
+              ))}
               <ReleaseBuildBadge onFinished={() => void checkForUpdate(true, updateHooks).then(setUpdate).catch(() => undefined)} />
               <MessagingIndicator />
               <LinkIndicator onConnectedCount={prefs.backdrop.enabled && prefs.backdrop.mode === "rain" ? setMeshPeers : undefined} onStatus={setLinkStatus} />

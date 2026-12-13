@@ -2118,6 +2118,13 @@ pub fn run() {
                     let _ = handle.emit("consilium://reconnect-focus", focus);
                 });
             }));
+            let emitter = app.handle().clone();
+            peer_sync::set_reconnect_notifier(Box::new(move |status| {
+                let handle = emitter.clone();
+                let _ = emitter.run_on_main_thread(move || {
+                    let _ = handle.emit("consilium://reconnect-sync", status);
+                });
+            }));
             // Frees disk held by installed or superseded builds and interrupted downloads,
             // before any new download can start.
             let swept = update::sweep_stale(&data);

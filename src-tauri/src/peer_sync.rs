@@ -46,7 +46,8 @@ use crate::store::{Event, Store};
 #[path = "chat_reconcile.rs"]
 mod reconcile;
 pub use reconcile::{
-    conversation_sync_status, set_focus_notifier, set_sync_notifier, ConversationSyncStatus,
+    conversation_sync_status, set_focus_notifier, set_reconnect_notifier, set_sync_notifier,
+    ConversationSyncStatus,
 };
 
 /// How many recently shared event ids are remembered, so an event shown twice is sent once.
@@ -179,8 +180,12 @@ pub struct Sync {
     board_sessions: Mutex<HashMap<String, u64>>,
     board_transfers: Mutex<HashMap<String, BoardTransfer>>,
     board_cache: Mutex<Option<((std::time::SystemTime, u64), BoardPackets)>>,
+    /// Most recent board-send failure. It is visible in reconnect status and the startup check
+    /// instead of being discarded by a best-effort polling caller.
+    board_error: Mutex<Option<String>>,
     /// Tells every app window that a linked computer changed the universal board.
     board_change: OnceLock<BoardChange>,
+    sync_note: OnceLock<SyncNote>,
     reply_filing: Mutex<()>,
 }
 
@@ -279,6 +284,7 @@ type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str, &str, Vec<crate::attach::
 /// (conversation, the event, whether they may start a turn of their own). See `Engine::from_linked`.
 type Wake = Box<dyn Fn(&str, &Event, &dyn Fn() -> bool) + Send + std::marker::Sync>;
 type BoardChange = Box<dyn Fn() + Send + std::marker::Sync>;
+type SyncNote = Box<dyn Fn(&str, &str) + Send + std::marker::Sync>;
 
 impl Sync {
     pub fn new(store: Arc<Store>, link_dir: &Path) -> Self {
@@ -310,7 +316,9 @@ impl Sync {
             board_sessions: Mutex::new(HashMap::new()),
             board_transfers: Mutex::new(HashMap::new()),
             board_cache: Mutex::new(None),
+            board_error: Mutex::new(None),
             board_change: OnceLock::new(),
+            sync_note: OnceLock::new(),
             reply_filing: Mutex::new(()),
         }
     }
@@ -891,16 +899,31 @@ impl Sync {
             .filter_map(|node| link.session_generation(&node).map(|generation| (node, generation))).collect();
         self.refresh_board_sessions(&sessions);
         let connected: Vec<_> = sessions.into_iter().map(|(node, _)| node).collect();
-        self.queue_board_sync_ready(&connected, |node| link.peer_queue_idle(node), |node, packet| {
+        let result = self.queue_board_sync_ready(&connected, |node| link.peer_queue_idle(node), |node, packet| {
             link.send_connected_to(node, PacketKind::Chat, packet).map(|_| ())
-        })
+        });
+        match &result {
+            Ok(()) => *self.board_error.lock().unwrap() = None,
+            Err(error) => {
+                eprintln!("peer task-board sync: {error}");
+                *self.board_error.lock().unwrap() = Some(error.clone());
+            }
+        }
+        result
+    }
+
+    fn board_synced_with(&self, link: &crate::link::Link, node: &str) -> Result<bool, String> {
+        let fingerprint = self.board_packets()?.fingerprint;
+        Ok(link.peer_queue_idle(node)
+            && self.board_transfers.lock().unwrap().get(node).is_none()
+            && self.board_sent.lock().unwrap().get(node) == Some(&fingerprint))
     }
 
     /// Merges an authenticated linked computer's replica. Local owner names are translated from
     /// the sending computer's view before last-writer-wins revisions are compared.
     fn take_board(
         &self,
-        _packet: &PeerPacket,
+        packet: &PeerPacket,
         shared: Shared,
         computer: &str,
     ) -> Result<Option<Event>, String> {
@@ -920,7 +943,13 @@ impl Sync {
             &crate::prompt::here_slug(),
             &crate::prompt::slug(computer),
         );
-        if crate::tasks::merge_snapshot(self.store.dir(), &snapshot)? {
+        let delta = crate::tasks::merge_snapshot_with_delta(self.store.dir(), &snapshot)?;
+        if delta.changed {
+            if let Some(session) = crate::link_handle()
+                .and_then(|link| link.session_generation(&packet.node_id))
+            {
+                reconcile::record_task_changes(self, &packet.node_id, session, delta);
+            }
             if let Some(notify) = self.board_change.get() {
                 notify();
             }
@@ -1940,6 +1969,12 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
         // A linked computer may have finished the last task: run the completion check here.
         board_engine.board_changed(None);
     }));
+    let note_engine = engine.clone();
+    let _ = s.sync_note.set(Box::new(move |conversation, note| {
+        if let Err(error) = note_engine.note(conversation, note) {
+            eprintln!("reconnect summary note: {error}");
+        }
+    }));
     // Sends conversations a linked computer doesn't have yet, now and whenever one is paired.
     let engine = engine.clone();
     let spawner = engine.clone();
@@ -1978,6 +2013,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         .collect();
                     connected.sort();
                     let _ = s.poll_board_sync(link);
+                    reconcile::poll_reconnect_status(s, link);
                     let models = crate::customai::local_model_capabilities();
                     if model_capabilities_need_advertisement(
                         &connected,
@@ -2009,7 +2045,10 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     spawner.spawn_task(Box::pin(async move {
         loop {
             if let (Some(sync), Some(link)) = (SYNC.get(), crate::link_handle()) {
-                if link.enabled() && link.has_peers() { let _ = sync.poll_board_sync(link); }
+                if link.enabled() && link.has_peers() {
+                    let _ = sync.poll_board_sync(link);
+                    reconcile::poll_reconnect_status(sync, link);
+                }
             }
             tokio::time::sleep(BOARD_POLL_EVERY).await;
         }
@@ -2035,6 +2074,12 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
 /// computer that owns the conversation already relays it.
 pub fn is_mirror(conversation: &str) -> bool {
     SYNC.get().is_some_and(|s| s.is_mirror(conversation))
+}
+
+/// Latest task-board synchronization failure, if any. Startup checks and the reconnect badge use
+/// this instead of letting a malformed local record or transport error fail silently forever.
+pub fn board_sync_error() -> Option<String> {
+    SYNC.get()?.board_error.lock().unwrap().clone()
 }
 
 /// Canonical conversation identity for transient peer progress, from the in-memory mirror map.

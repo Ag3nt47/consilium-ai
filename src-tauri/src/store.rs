@@ -669,7 +669,7 @@ impl Store {
         via: Option<&str>,
         source_event: Option<&str>,
     ) -> Result<Event, String> {
-        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, source_event.map(String::from))
+        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, source_event.map(String::from), None)
     }
 
     pub fn append_with_usage(
@@ -681,7 +681,7 @@ impl Store {
         text: &str,
         usage: Option<TokenUsage>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None)
+        self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None, None)
     }
 
     /// A message copied from a linked computer. Its REQUEST lines get no buttons here: the
@@ -697,7 +697,7 @@ impl Store {
         via: Option<String>,
         source_event: Option<String>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, None, vec![], vec![], via, true, source_event)
+        self.append_full(id, sender, kind, to, text, None, vec![], vec![], via, true, source_event, None)
     }
 
     /// A message copied from a linked computer together with files that were copied into this
@@ -715,24 +715,55 @@ impl Store {
         via: Option<String>,
         source_event: Option<String>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, None, attachments, vec![], via, true, source_event)
+        self.append_full(id, sender, kind, to, text, None, attachments, vec![], via, true, source_event, None)
+    }
+
+    /// Historical messages keep the owning computer's bounded wall-clock time so divergent
+    /// offline transcripts can be presented in time order after reconnecting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_imported_with_attachments_at(
+        &self,
+        id: &str,
+        sender: &str,
+        kind: &str,
+        to: Vec<String>,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        via: Option<String>,
+        source_event: Option<String>,
+        timestamp: u64,
+    ) -> Result<Event, String> {
+        self.append_full(
+            id,
+            sender,
+            kind,
+            to,
+            text,
+            None,
+            attachments,
+            vec![],
+            via,
+            true,
+            source_event,
+            Some(timestamp),
+        )
     }
 
     /// A provider error scoped to the human message in the request's transcript.
     pub fn append_request_error(&self, id: &str, sender: &str, text: &str, context: Vec<String>) -> Result<Event, String> {
-        self.append_full(id, sender, "error", vec![], text, None, vec![], context, None, false, None)
+        self.append_full(id, sender, "error", vec![], text, None, vec![], context, None, false, None, None)
     }
 
     /// Records the messages that were handed to an AI in one compact, hidden receipt event.
     pub fn append_seen(&self, id: &str, sender: &str, seen: Vec<String>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None)
+        self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None, None)
     }
 
     /// Records the provider usage for a deliberately hidden reply such as `WAIT:`. Reusing the
     /// hidden receipt kind keeps it out of the UI and AI transcript while usage reports still sum
     /// it. An empty `seen` list distinguishes it from a read receipt.
     pub fn append_hidden_usage(&self, id: &str, sender: &str, usage: Option<TokenUsage>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None)
+        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -749,6 +780,7 @@ impl Store {
         via: Option<String>,
         foreign: bool,
         source_event: Option<String>,
+        timestamp: Option<u64>,
     ) -> Result<Event, String> {
         Self::check(id)?;
         // Everything in a conversation is sent to every AI's provider, so secrets are masked first.
@@ -773,7 +805,7 @@ impl Store {
         let event = Event {
             id: uuid::Uuid::new_v4().to_string(),
             seq: last + 1,
-            ts: now_ms(),
+            ts: timestamp.unwrap_or_else(now_ms),
             conversation: id.to_string(),
             sender: sender.to_string(),
             kind: kind.to_string(),
@@ -795,7 +827,7 @@ impl Store {
         f.sync_data().map_err(|e| e.to_string())?;
         drop(f);
         if let Ok(mut meta) = self.meta(id) {
-            meta.updated = event.ts;
+            meta.updated = meta.updated.max(event.ts);
             if meta.title == "New conversation" && sender == "human" {
                 meta.title = clean_title(text);
             }
