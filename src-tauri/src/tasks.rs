@@ -648,13 +648,14 @@ fn validate_snapshot(snapshot: &ReplicaSnapshot) -> Result<(), String> {
     }
     let mut keys = HashSet::new();
     for record in &snapshot.tasks {
+        let title = legacy_truncated_title(&record.task.title);
         if !valid_record_key(&record.key)
             || !valid_replica_id(&record.revision.replica)
             || record.revision.counter == 0
             || record.revision.counter == u64::MAX
             || record.preferred_id == 0
             || record.task.id == 0
-            || clean(&record.task.title).as_deref() != Some(record.task.title.as_str())
+            || clean(title).as_deref() != Some(title)
             || record
                 .task
                 .owner
@@ -746,9 +747,10 @@ pub fn merge_snapshot_with_delta(
             .is_none_or(|current| incoming.revision > current.revision);
         if newer {
             stored.tombstones.remove(&incoming.key);
-            stored
-                .records
-                .insert(incoming.key.clone(), incoming.clone());
+            let mut record = incoming.clone();
+            let title_len = legacy_truncated_title(&record.task.title).len();
+            record.task.title.truncate(title_len);
+            stored.records.insert(record.key.clone(), record);
         }
     }
     for incoming in &snapshot.tombstones {
@@ -1002,8 +1004,8 @@ fn save_stored(conversations: &Path, stored: &StoredBoard) -> Result<(), String>
 }
 
 /// Repairs legacy or partially-written local records before they are offered to another
-/// computer. Incoming snapshots remain strict and fail closed; this path only handles state that
-/// this installation already owns. One bad record must never suppress the rest of the board.
+/// computer. This path repairs state that this installation already owns. One bad local record
+/// must never suppress the rest of the board.
 fn repair_local_replica(stored: &mut StoredBoard) -> Result<bool, String> {
     let before_replica = stored.replica.clone();
     let before_counter = stored.counter;
@@ -1063,17 +1065,15 @@ fn repair_local_replica(stored: &mut StoredBoard) -> Result<bool, String> {
     let mut records = BTreeMap::new();
     let mut used = HashSet::new();
     for (stored_key, mut record) in std::mem::take(&mut stored.records) {
-        let mut changed = false;
         let title = clean(&record.task.title).unwrap_or_else(|| "Recovered task".into());
+        // Both peers can repair the old truncation deterministically. Keep its revision so this
+        // formatting change cannot take precedence over an edit made on another computer.
+        let mut changed = title != legacy_truncated_title(&record.task.title);
+        record.task.title = title;
         let owner = record.task.owner.as_deref().and_then(clean);
         let note = record.task.note.as_deref().and_then(clean);
         let by = clean(&record.task.by).unwrap_or_else(|| "consilium".into());
-        if record.task.title != title
-            || record.task.owner != owner
-            || record.task.note != note
-            || record.task.by != by
-        {
-            record.task.title = title;
+        if record.task.owner != owner || record.task.note != note || record.task.by != by {
             record.task.owner = owner;
             record.task.note = note;
             record.task.by = by;
@@ -1659,9 +1659,23 @@ impl Board {
 }
 
 fn clean(text: &str) -> Option<String> {
-    let t = crate::redact::scrub(text.trim().trim_matches('`'));
-    let t: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!t.is_empty()).then(|| t.chars().take(MAX_TITLE).collect())
+    let trim = |c: char| c.is_whitespace() || c == '`';
+    let text = crate::redact::scrub(text.trim_matches(trim));
+    let mut normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((end, _)) = normalized.char_indices().nth(MAX_TITLE) {
+        normalized.truncate(end);
+    }
+    normalized.truncate(normalized.trim_end_matches(trim).len());
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+/// Older peers could truncate a title immediately after a word separator. The caller still
+/// validates the prefix, so other malformed titles stay outside the replica protocol.
+fn legacy_truncated_title(title: &str) -> &str {
+    match title.strip_suffix(' ') {
+        Some(prefix) if title.chars().count() == MAX_TITLE => prefix,
+        _ => title,
+    }
 }
 
 fn name(id: &str) -> String {
@@ -2456,6 +2470,16 @@ mod tests {
     }
 
     #[test]
+    fn task_title_cleaning_is_idempotent_at_the_character_limit() {
+        let prefix = "界".repeat(MAX_TITLE - 1);
+        for suffix in [" next word", "`next word", "\t\nnext word"] {
+            let title = clean(&format!("{prefix}{suffix}")).unwrap();
+            assert_eq!(title, prefix);
+            assert_eq!(clean(&title).as_ref(), Some(&title));
+        }
+    }
+
+    #[test]
     fn a_second_agent_cannot_take_an_owned_task_without_a_handoff() {
         let mut board = Board::default();
         let take = Op::Take { task: "Review map".into() };
@@ -2625,6 +2649,59 @@ mod tests {
             .any(|record| record.task.title == "Repair this task"
                 && record.task.note.as_deref() == Some("extra detail")));
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn legacy_truncated_title_keeps_its_identity_and_revision_across_restart_and_sync() {
+        let (local, peer) = (dir(), dir());
+        let title = "界".repeat(MAX_TITLE - 1);
+        apply(
+            &local,
+            "chat",
+            "human",
+            &[Op::Add {
+                title: format!("{title} next word"),
+                owner: None,
+                priority: Priority::Normal,
+            }],
+        )
+        .unwrap();
+        let original = snapshot(&local).unwrap();
+        assert_eq!(original.tasks[0].task.title, title);
+        let mut legacy = original.clone();
+        legacy.tasks[0].task.title.push(' ');
+
+        let board_path = path(&local, "");
+        let mut stored: StoredBoard =
+            serde_json::from_slice(&std::fs::read(&board_path).unwrap()).unwrap();
+        stored
+            .records
+            .insert(legacy.tasks[0].key.clone(), legacy.tasks[0].clone());
+        save_stored(&local, &stored).unwrap();
+        assert_eq!(snapshot(&local).unwrap(), original);
+        let persisted: StoredBoard =
+            serde_json::from_slice(&std::fs::read(&board_path).unwrap()).unwrap();
+        assert_eq!(persisted.records[&original.tasks[0].key], original.tasks[0]);
+        assert_eq!(persisted.counter, stored.counter);
+
+        assert!(merge_snapshot(&peer, &legacy).unwrap());
+        assert_eq!(snapshot(&peer).unwrap(), original);
+        assert!(!merge_snapshot(&peer, &legacy).unwrap(), "replayed legacy snapshot changes nothing");
+        assert!(!merge_snapshot(&local, &snapshot(&peer).unwrap()).unwrap());
+
+        // A stale legacy snapshot cannot supersede a real edit or deletion.
+        apply(&peer, "chat", "human", &[Op::Done { task: "#1".into() }]).unwrap();
+        assert!(!merge_snapshot(&peer, &legacy).unwrap());
+        apply(&peer, "chat", "human", &[Op::Drop { task: "#1".into() }]).unwrap();
+        assert!(!merge_snapshot(&peer, &legacy).unwrap());
+        assert!(snapshot(&peer).unwrap().tasks.is_empty());
+
+        legacy.tasks[0].task.title = "Invalid short title ".into();
+        assert!(merge_snapshot(&local, &legacy).is_err(), "other malformed titles remain invalid");
+        assert_eq!(snapshot(&local).unwrap(), original);
+        for directory in [local, peer] {
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     #[test]
