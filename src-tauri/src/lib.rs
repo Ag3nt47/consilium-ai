@@ -271,6 +271,50 @@ mod open_app_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn deleting_scopes_by_sequence_so_a_newer_message_is_never_stopped() {
+        let dir = std::env::temp_dir().join(format!("delete-scope-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        let c = store.create("scope").unwrap().id;
+        let gone = store.append(&c, "human", "message", vec![], "old ask").unwrap();
+        store.append(&c, "consilium", "system", vec![], "Tasks: Claude added #7 Old thing.").unwrap();
+        store.retract(&c, &gone.id).unwrap();
+        // Arrived while the deletion was in flight: the old snapshot would have called the
+        // deleted message the newest one and stopped this turn.
+        store.append(&c, "human", "message", vec![], "new ask").unwrap();
+        store.append(&c, "consilium", "system", vec![], "Tasks: Claude added #8 New thing.").unwrap();
+        let (later, started) = super::deletion_scope(&store.load(&c).unwrap(), &gone);
+        assert!(later, "the newer human message is seen after the tombstone");
+        assert_eq!(started, vec![7], "only tasks before the next human message are dropped");
+
+        let only = store.create("only").unwrap().id;
+        let last = store.append(&only, "human", "message", vec![], "solo").unwrap();
+        store.retract(&only, &last.id).unwrap();
+        store.append(&only, "consilium", "system", vec![], "Tasks: Claude added #9 Late note.").unwrap();
+        assert_eq!(super::deletion_scope(&store.load(&only).unwrap(), &last), (false, vec![9]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_from_the_deleted_messages_answer_is_dropped_even_after_a_newer_message() {
+        let dir = std::env::temp_dir().join(format!("delete-provenance-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        let c = store.create("provenance").unwrap().id;
+        let old = store.append(&c, "human", "message", vec![], "old ask").unwrap();
+        let new = store.append(&c, "human", "message", vec![], "new ask").unwrap();
+        // The answer to the old ask finishes after the new ask was sent; then the newer turn.
+        store.append_note_about(&c, "consilium", "Tasks: Claude added #7 Old thing.", vec![old.id.clone()]).unwrap();
+        store.append_note_about(&c, "consilium", "Tasks: Claude added #8 New thing.", vec![new.id.clone()]).unwrap();
+        store.retract(&c, &old.id).unwrap();
+        let (later, started) = super::deletion_scope(&store.load(&c).unwrap(), &old);
+        assert!(later);
+        assert_eq!(started, vec![7], "the old answer's task goes; the newer request's task stays");
+        // Deleting the newer ask drops only its own task.
+        store.retract(&c, &new.id).unwrap();
+        assert_eq!(super::deletion_scope(&store.load(&c).unwrap(), &new), (false, vec![8]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn startup_stress_retries_only_when_a_drop_left_nothing_tested() {
         use crate::link::{RouteSwitch, StressReport};
         let report = |routes: Vec<RouteSwitch>| StressReport { node_id: "n".into(), computer: "PC".into(), routes, restored: None };
@@ -630,6 +674,86 @@ fn delete_conversation(state: State<AppState>, id: String) -> Result<(), String>
         return Err("stop the conversation before deleting it".into());
     }
     state.engine.store.delete(&id)
+}
+
+/// Deletes one of the human's messages: it leaves the window and every AI's transcript, the turn
+/// answering it stops if it is the newest, unfinished tasks it started are dropped, and a note
+/// tells the AIs to disregard it without repeating what it said.
+#[tauri::command]
+async fn delete_message(state: State<'_, AppState>, id: String, event: String) -> Result<(), String> {
+    if !store::valid_id(&id) {
+        return Err("Unknown conversation.".into());
+    }
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        let gone = engine.store.retract(&id, &event)?;
+        peer_sync::share_retraction(&id, &gone);
+        apply_deletion(&engine, &id, &gone)
+    }).await
+}
+
+/// After `gone` is tombstoned here (by the human on this computer or a linked one): stop the turn
+/// answering it (see `Engine::stop_for_deleted`; a newer message it had taken in is restarted), drop unfinished tasks it started, and tell
+/// the AIs to disregard it. Decided from the journal reloaded after the tombstone, by sequence
+/// number, so a message that arrived while deleting is never mistaken for the deleted one.
+fn apply_deletion(engine: &Arc<engine::Engine>, id: &str, gone: &Event) -> Result<(), String> {
+    let finishing = engine.clone();
+    let conv = id.to_string();
+    let seq = gone.seq;
+    let deleted = gone.clone();
+    engine.stop_for_deleted(id, seq, Box::new(move |stopped| {
+        if let Err(error) = finish_deletion(&finishing, &conv, &deleted, stopped) {
+            eprintln!("delete message: {error}");
+        }
+    }));
+    Ok(())
+}
+
+/// Runs once the turn answering the deleted message (if any) has stopped.
+fn finish_deletion(engine: &Arc<engine::Engine>, id: &str, gone: &Event, stopped: bool) -> Result<(), String> {
+    // Reload after stopping: task notes written while the turn wound down count too.
+    let (_, started) = deletion_scope(&engine.store.load(id)?, gone);
+    let dropped = tasks::cancel_for_deleted_message(engine.store.dir(), &started)?;
+    engine.note(id, &deleted_message_note(stopped))?;
+    if let Some(note) = dropped {
+        engine.ui.task_board_changed();
+        engine.note(id, &note)?;
+        peer_sync::share_board(id);
+    }
+    Ok(())
+}
+
+/// For the deleted message `gone`: whether a newer human message exists, and the task numbers
+/// its turns added. A task note that records which message its turn answered (see
+/// `Store::append_note_about`) counts exactly when that is `gone`, wherever it sits in the
+/// journal: an answer to `gone` that finished after a newer message still counts, and an answer
+/// to the newer message never does. Notes without that record (older ones, or copies from a
+/// linked computer) count when they fall between `gone` and the next human message.
+fn deletion_scope(events: &[Event], gone: &Event) -> (bool, Vec<u32>) {
+    let seq = gone.seq;
+    let human = |e: &Event| e.sender == "human" && e.kind == "message";
+    let next = events.iter().filter(|e| e.seq > seq && human(e)).map(|e| e.seq).min();
+    // A copy of a message from a linked computer is known there by its original id.
+    let is_gone = |about: &String| {
+        *about == gone.id || gone.source_event.as_deref().is_some_and(|source| source.ends_with(&format!("/{about}")))
+    };
+    let started = events.iter()
+        .filter(|e| e.seq > seq && e.kind == "system")
+        .filter(|e| if e.seen.is_empty() { next.is_none_or(|n| e.seq < n) } else { e.seen.iter().any(is_gone) })
+        .flat_map(|e| tasks::added_in_note(&e.text))
+        .collect();
+    (next.is_some(), started)
+}
+
+fn deleted_message_note(stopped: bool) -> String {
+    let mut note = String::from(
+        "The human deleted one of their messages. Disregard it completely: don't act on it, answer \
+         it, or continue any work it asked for. Replies that only answered it no longer apply.",
+    );
+    if stopped {
+        note.push_str(" The turn answering it was stopped.");
+    }
+    note
 }
 
 #[tauri::command]
@@ -2104,6 +2228,10 @@ pub fn run() {
                 Err(e) => eprintln!("link: {e}"),
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
+            let deleting = app.state::<AppState>().engine.clone();
+            peer_sync::on_retracted(move |id, gone| {
+                if let Err(error) = apply_deletion(&deleting, id, gone) { eprintln!("linked deletion: {error}"); }
+            });
             let emitter = app.handle().clone();
             peer_sync::set_sync_notifier(Box::new(move || {
                 let handle = emitter.clone();
@@ -2213,6 +2341,7 @@ pub fn run() {
             token_usage_report,
             rename_conversation,
             delete_conversation,
+            delete_message,
             delete_all_conversations,
             export_markdown,
             materials::save_material,
