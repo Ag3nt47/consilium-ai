@@ -86,6 +86,7 @@ import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
 import { AgentProgress } from "./AgentProgress";
+import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
@@ -1443,22 +1444,57 @@ function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
   );
 }
 
-/** PC pressure in the sidebar. Click it (or press Enter) for the detailed summary. */
-function ResourcePressureGauge({ pressure, names }: { pressure: SystemPressure | null; names: Record<string, string> }) {
+/** Wi-Fi section of the System Status dialog: connection, link quality, signal and link rate. */
+function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
+  if (!wifi) return <p className="muted small">Wi-Fi status isn't available on this computer.</p>;
+  if (!wifi.connected) return <p className="muted small">Wi-Fi is off or not connected (a wired connection may still be in use).</p>;
+  const pct = Math.min(100, Math.max(0, Math.round(wifi.percent)));
+  const color = wifiColor(pct);
+  return (
+    <>
+      <div className="pc-detail-meter">
+        <div className="pc-detail-meter-head">
+          <span>Link quality</span>
+          <span style={{ color }}>{pct}% · {wifiLabel(pct)}</span>
+        </div>
+        <div className="pc-pressure-track">
+          <div className="pc-pressure-bar" style={{ width: `${pct}%`, backgroundColor: color }} />
+        </div>
+      </div>
+      <dl className="pc-detail-grid">
+        <dt>Status</dt><dd style={{ color }}>Connected</dd>
+        <dt>Signal</dt><dd>{typeof wifi.rssi_dbm === "number" ? `${wifi.rssi_dbm} dBm` : "not reported"}</dd>
+        <dt>Link rate</dt><dd>{typeof wifi.link_mbps === "number" ? `${Math.round(wifi.link_mbps)} Mbps` : "not reported"}</dd>
+      </dl>
+      <p className="muted small">Link quality comes from signal strength: above about -50 dBm is excellent, below about -80 dBm is poor.</p>
+    </>
+  );
+}
+
+/**
+ * The sidebar's System Status box. The whole box is one button: hovering highlights all of it,
+ * and clicking (or Enter) opens one live summary with PC pressure and Wi-Fi.
+ */
+function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
   const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => {
+    setOpen(false);
+    trigger.current?.focus();
+  }, []);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
-  if (!pressure) return null;
-  const pct = Math.min(100, Math.max(0, pressure.percent));
+  }, [open, close]);
+  if (!pressure && !wifi) return null;
+  const pct = pressure ? Math.min(100, Math.max(0, pressure.percent)) : 0;
   const color = pressureColor(pct);
-  const total = pressure.total_memory_mb;
-  const available = pressure.available_memory_mb ?? total * (1 - pressure.memory_percent / 100);
+  const total = pressure?.total_memory_mb ?? 0;
+  const available = pressure ? pressure.available_memory_mb ?? total * (1 - pressure.memory_percent / 100) : 0;
   const used = Math.max(0, total - available);
-  const shares = Object.entries(pressure.agents ?? {}).sort((a, b) => b[1] - a[1]);
+  const shares = Object.entries(pressure?.agents ?? {}).sort((a, b) => b[1] - a[1]);
   const shareSum = shares.reduce((sum, [, v]) => sum + v, 0);
   const meter = (label: string, value: number, detail: string) => {
     const v = Math.min(100, Math.max(0, value));
@@ -1478,70 +1514,81 @@ function ResourcePressureGauge({ pressure, names }: { pressure: SystemPressure |
   return (
     <>
       <button
+        ref={trigger}
         type="button"
-        className="pc-pressure"
+        className="system-status"
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-labelledby="system-status-title"
         onClick={() => setOpen(true)}
-        title="Show the detailed PC pressure summary"
+        title="Show PC pressure and Wi-Fi details"
       >
-        <div className="pc-pressure-header">
-          <span className="pc-pressure-title">PC Pressure</span>
-          <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
-        </div>
-        <div className="pc-pressure-track">
-          <div
-            className="pc-pressure-bar"
-            style={{
-              width: `${pct}%`,
-              backgroundColor: color,
-              boxShadow: `0 0 8px ${color}`,
-            }}
-          />
-        </div>
-        <div className="pc-pressure-sub muted small">
-          <span>CPU {pressure.cpu_percent}%</span>
-          <span>RAM {pressure.memory_percent}%</span>
-          <span className="pc-pressure-status" style={{ color }}>{pressure.label}</span>
-        </div>
-        <div className="pc-pressure-sub muted small">
-          <span>Auto {pressure.adaptive_mode}</span>
-          <span>max {pressure.recommended_parallel_agents} AI{pressure.recommended_parallel_agents === 1 ? "" : "s"}</span>
-        </div>
+        <div id="system-status-title" className="system-status-title">System Status</div>
+        {pressure && (
+          <div className="pc-pressure">
+            <div className="pc-pressure-header">
+              <span className="pc-pressure-title">PC Pressure</span>
+              <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
+            </div>
+            <div className="pc-pressure-track">
+              <div className="pc-pressure-bar" style={{ width: `${pct}%`, backgroundColor: color, boxShadow: `0 0 8px ${color}` }} />
+            </div>
+            <div className="pc-pressure-sub muted small">
+              <span>CPU {pressure.cpu_percent}%</span>
+              <span>RAM {pressure.memory_percent}%</span>
+              <span className="pc-pressure-status" style={{ color }}>{pressure.label}</span>
+            </div>
+            <div className="pc-pressure-sub muted small">
+              <span>Auto {pressure.adaptive_mode}</span>
+              <span>max {pressure.recommended_parallel_agents} AI{pressure.recommended_parallel_agents === 1 ? "" : "s"}</span>
+            </div>
+          </div>
+        )}
+        <WifiStrengthBar wifi={wifi} />
       </button>
       {open && createPortal(
-        <div className="modal-backdrop" onClick={() => setOpen(false)}>
+        <div className="modal-backdrop" onClick={close}>
           <div className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby="pc-detail-title"
             onClick={(e) => e.stopPropagation()}>
-            <h2 id="pc-detail-title">
-              PC pressure <span style={{ color }}>{pct}%</span>{" "}
-              <span className="pc-detail-label" style={{ color }}>{pressure.label}</span>
-            </h2>
-            <p className="muted small">Live: updates while this window is open. The overall figure combines CPU and memory load.</p>
-            {meter("CPU", pressure.cpu_percent, `${pressure.cores} logical core${pressure.cores === 1 ? "" : "s"}`)}
-            {meter("Memory", pressure.memory_percent, `${gib(used)} used of ${gib(total)} · ${gib(available)} free`)}
-            <div className="section-label">How Consilium is adapting</div>
-            <dl className="pc-detail-grid">
-              <dt>Hardware profile</dt><dd>{pressure.hardware_profile}</dd>
-              <dt>Adaptive mode</dt><dd>{ADAPTIVE_MODE_HELP[pressure.adaptive_mode] ?? pressure.adaptive_mode}</dd>
-              <dt>AIs at once</dt><dd>at most {pressure.recommended_parallel_agents}</dd>
-            </dl>
-            <div className="section-label">Share of this PC by AI</div>
-            {shares.length ? (
-              <dl className="pc-detail-grid">
-                {shares.map(([id, v]) => (
-                  <Fragment key={id}>
-                    <dt>{names[id] ?? id}</dt>
-                    <dd style={{ color: pressureColor(v) }}>{v}%</dd>
-                  </Fragment>
-                ))}
-                <dt>All AIs together</dt><dd>{Math.round(shareSum)}%</dd>
-              </dl>
+            <h2 id="pc-detail-title">System Status</h2>
+            <p className="muted small">Live: updates while this window is open.</p>
+            {pressure ? (
+              <>
+                <div className="section-label">
+                  PC pressure <span style={{ color }}>{pct}%</span>{" "}
+                  <span className="pc-detail-label" style={{ color }}>{pressure.label}</span>
+                </div>
+                <p className="muted small">The overall figure combines CPU and memory load.</p>
+                {meter("CPU", pressure.cpu_percent, `${pressure.cores} logical core${pressure.cores === 1 ? "" : "s"}`)}
+                {meter("Memory", pressure.memory_percent, `${gib(used)} used of ${gib(total)} · ${gib(available)} free`)}
+                <div className="section-label">How Consilium is adapting</div>
+                <dl className="pc-detail-grid">
+                  <dt>Hardware profile</dt><dd>{pressure.hardware_profile}</dd>
+                  <dt>Adaptive mode</dt><dd>{ADAPTIVE_MODE_HELP[pressure.adaptive_mode] ?? pressure.adaptive_mode}</dd>
+                  <dt>AIs at once</dt><dd>at most {pressure.recommended_parallel_agents}</dd>
+                </dl>
+                <div className="section-label">Share of this PC by AI</div>
+                {shares.length ? (
+                  <dl className="pc-detail-grid">
+                    {shares.map(([id, v]) => (
+                      <Fragment key={id}>
+                        <dt>{names[id] ?? id}</dt>
+                        <dd style={{ color: pressureColor(v) }}>{v}%</dd>
+                      </Fragment>
+                    ))}
+                    <dt>All AIs together</dt><dd>{Math.round(shareSum)}%</dd>
+                  </dl>
+                ) : (
+                  <p className="muted small">No AI process is running right now.</p>
+                )}
+              </>
             ) : (
-              <p className="muted small">No AI process is running right now.</p>
+              <p className="muted small">PC pressure isn't available yet.</p>
             )}
+            <div className="section-label">Wi-Fi</div>
+            <WifiDetail wifi={wifi} />
             <div className="confirm-actions">
-              <button className="btn" onClick={() => setOpen(false)} autoFocus>Close</button>
+              <button className="btn" onClick={close} autoFocus>Close</button>
             </div>
           </div>
         </div>,
@@ -2633,6 +2680,21 @@ export default function App() {
     .filter((line): line is string => Boolean(line)),
     ...peerProgress.map(({ id, computer, activity }) => `${senderName(id, agents)} (${computer}): ${activity?.label || "Working"}${activity?.detail ? ` · ${activity.detail}` : ""}`),
   ];
+  // Color-coded chips, one per working AI: the dot and tint show what kind of work it is doing.
+  const activityChips = [
+    ...thinkingIds.map((id) => {
+      const activity = activities[id];
+      const live = activity && activity.conversation === current ? activity : null;
+      return { key: id, name: senderName(id, agents), kind: live?.kind ?? "thinking", label: live?.label ?? "Thinking" };
+    }),
+    ...peerProgress.map(({ id, computer, activity }) => ({
+      key: `${id}@${computer}`,
+      name: `${senderName(id, agents)} (${computer})`,
+      kind: activity?.kind ?? "working",
+      label: activity?.label || "Working",
+    })),
+  ].map((chip) => ({ ...chip, group: activityColorGroup(chip.kind, chip.label) }));
+  const leadActivityColor = activityChips[0]?.group.color;
   const thinking = nativeActivity.length
     ? nativeActivity.join("  •  ")
     : thinkingNames.length
@@ -4178,13 +4240,7 @@ export default function App() {
           </div>
         </div>
         <div className="sidebar-foot">
-        {(pressure || wifi) && (
-          <section className="system-status" aria-labelledby="system-status-title">
-            <div id="system-status-title" className="system-status-title">System Status</div>
-            <ResourcePressureGauge pressure={pressure} names={agentNames} />
-            <WifiStrengthBar wifi={wifi} />
-          </section>
-        )}
+        <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} />
         {prefs.backdrop.enabled && (
           <button type="button" className="btn ghost small-btn" title="Cycle the performance backdrop (Ctrl+Shift+M)"
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>
@@ -4558,10 +4614,23 @@ export default function App() {
 
         <div ref={thinkingSlotRef} className={`thinking-slot${hasReportedProgress ? " has-workers" : ""}`}>
           {hasProgress && (
-            <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}>
+            <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}
+              style={leadActivityColor ? ({ "--activity": leadActivityColor } as CSSProperties) : undefined}>
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
-                <div className="thinking-title">Explainability</div>
+                <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
+                {activityChips.length > 0 && (
+                  <div className="activity-chips">
+                    {activityChips.map((chip) => (
+                      <span key={chip.key} className={`activity-chip activity-${chip.group.id}`}
+                        style={{ "--activity": chip.group.color } as CSSProperties}
+                        title={`${chip.name}: ${chip.group.label}`}>
+                        <span className="activity-dot" aria-hidden="true" />
+                        {chip.name} · {chip.label}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {/* Every theme types the Explainability line out at Netrunner's pace (reduced motion turns it off). */}
                 <TypedText text={thinking ?? "Working"} enabled />
                 {turn && turn.rounds > 1 ? ` · round ${turn.round} of ${turn.rounds}` : ""}
