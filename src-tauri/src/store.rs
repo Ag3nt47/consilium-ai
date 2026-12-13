@@ -171,28 +171,43 @@ fn source_order_key(event: &Event) -> &str {
 /// appended to the local crash-safe log, so their local sequence numbers describe arrival order;
 /// `ts` and the stable source identity describe the conversation order shared by both computers.
 pub fn order_chronologically(events: &mut [Event]) {
-    // A zero `ts` (a clock before 1970 in `now_ms`, or an explicit "ts":0 in a journal) takes the
-    // time of the event logged just before it and sorts right after it. Comparing `ts` for some
-    // pairs and `seq` for others is not a total order: 300, 0, 100 would form a cycle.
+    use std::cmp::Ordering;
+    let by_time = |a: &Event, b: &Event| {
+        a.ts.cmp(&b.ts)
+            .then_with(|| source_order_key(a).cmp(source_order_key(b)))
+            .then_with(|| a.seq.cmp(&b.seq))
+    };
+    if events.iter().all(|e| e.ts > 0) {
+        events.sort_by(by_time);
+        return;
+    }
+    // A zero `ts` (a clock before 1970 in `now_ms`, or an explicit "ts":0 in a journal) is anchored
+    // to the nearest earlier timestamped event in log order and sorts directly after it, ahead of
+    // any other event with the same time. Zeros with no such event sort first, in log order.
+    // Comparing `ts` for some pairs and `seq` for others is not a total order (300, 0, 100 cycles).
     let mut by_seq: Vec<usize> = (0..events.len()).collect();
     by_seq.sort_by_key(|&i| events[i].seq);
-    let mut keys = vec![(0u64, 0u64); events.len()];
-    let (mut last, mut carried) = (0u64, 0u64);
+    let mut anchor = vec![(None::<usize>, 0u64); events.len()];
+    let (mut last, mut run) = (None::<usize>, 0u64);
     for i in by_seq {
         if events[i].ts > 0 {
-            last = events[i].ts;
-            carried = 0;
+            last = Some(i);
+            run = 0;
         } else {
-            carried += 1;
+            run += 1;
         }
-        keys[i] = (last, carried);
+        anchor[i] = (last, run);
     }
     let mut order: Vec<usize> = (0..events.len()).collect();
     order.sort_by(|&a, &b| {
-        keys[a]
-            .cmp(&keys[b])
-            .then_with(|| source_order_key(&events[a]).cmp(source_order_key(&events[b])))
-            .then_with(|| events[a].seq.cmp(&events[b].seq))
+        let ((anchor_a, run_a), (anchor_b, run_b)) = (anchor[a], anchor[b]);
+        let lead = match (anchor_a, anchor_b) {
+            (Some(x), Some(y)) => by_time(&events[x], &events[y]),
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        lead.then(run_a.cmp(&run_b)).then_with(|| events[a].seq.cmp(&events[b].seq))
     });
     let sorted: Vec<Event> = order.iter().map(|&i| events[i].clone()).collect();
     events.clone_from_slice(&sorted);
@@ -1790,8 +1805,12 @@ mod tests {
         let mut events = vec![event(1, 300), event(2, 0), event(3, 100)];
         order_chronologically(&mut events);
         assert_eq!(seqs(&events), vec![3, 1, 2], "a zero ts follows the event logged before it");
+        let mut events = vec![event(1, 300), event(2, 0), event(3, 300)];
+        order_chronologically(&mut events);
+        assert_eq!(seqs(&events), vec![1, 2, 3], "a zero ts sits right after its predecessor, before equal times");
         let mut events = vec![event(1, 0), event(2, 0), event(3, 50), event(4, 0), event(5, 20)];
         order_chronologically(&mut events);
         assert_eq!(seqs(&events), vec![1, 2, 5, 3, 4], "leading zeros stay first, in log order");
     }
 }
+
