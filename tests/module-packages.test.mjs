@@ -180,7 +180,10 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
       ["duplicate action id", { ...baseManifest, actions: [baseManifest.actions[0], { ...baseManifest.actions[0] }] }, /invalid or duplicated/],
       ["oversized prompt", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "a".repeat(MAX_PROMPT_BYTES + 1) }] }, /16384 bytes/],
       ["control char in name", { ...baseManifest, name: "Demo\nTool" }, /control character/],
+      ["escaped unpaired surrogate in name", { ...baseManifest, name: "\uD800" }, /unpaired Unicode surrogate/],
+      ["escaped unpaired surrogate in prompt", { ...baseManifest, actions: [{ ...baseManifest.actions[0], prompt: "\uD800" }] }, /needs a prompt/],
       ["invalid extension", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "Go.", files: { extensions: ["bad ext"] } }] }, /invalid file extension/],
+      ["non-ASCII extension that lowercases to ASCII", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "Go.", files: { extensions: ["K"] } }] }, /invalid file extension/],
       ["too many extensions", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "Go.", files: { extensions: Array.from({ length: 17 }, (_, i) => `e${i}`) } }] }, /more than 16/],
       ["unknown files field", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "Go.", files: { glob: "*" } }] }, /Unknown field `glob`/],
     ];
@@ -253,6 +256,32 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
       /exceeds 131072 bytes/,
     );
 
+    const plainManifest = JSON.stringify({ ...baseManifest, name: "Demo 🚀 Tool" });
+    const exactManifest = plainManifest + " ".repeat(MAX_MANIFEST_BYTES - Buffer.byteLength(plainManifest));
+    const signBoundary = () => execFileSync(
+      process.execPath,
+      ["scripts/module-package.mjs", "sign", "--manifest", manifestPath, "--private-key", keyOut.privatePath,
+        "--publisher", "acme", "--key", "main-1", "--out", pkgPath],
+      { encoding: "utf8", stdio: "pipe" },
+    );
+    writeFileSync(manifestPath, exactManifest);
+    signBoundary();
+    const boundaryPackage = JSON.parse(readFileSync(pkgPath, "utf8"));
+    assert.equal(verifyModulePackage(boundaryPackage, pubJson.public_key).manifest.name, "Demo 🚀 Tool");
+    writeFileSync(manifestPath, exactManifest + " ");
+    assert.throws(signBoundary, /exceeds 65536 bytes/);
+
+    const exactPackage = JSON.stringify(signed).padEnd(MAX_PACKAGE_BYTES, " ");
+    const verifyBoundary = () => execFileSync(
+      process.execPath,
+      ["scripts/module-package.mjs", "verify", "--package", pkgPath, "--public-key", pubJson.public_key],
+      { encoding: "utf8", stdio: "pipe" },
+    );
+    writeFileSync(pkgPath, exactPackage);
+    assert.equal(JSON.parse(verifyBoundary()).manifest.id, "demo-tool");
+    writeFileSync(pkgPath, exactPackage + " ");
+    assert.throws(verifyBoundary, /exceeds 131072 bytes/);
+
     const oversizedPkgPath = join(dir, "oversized.consilium-module.json");
     writeFileSync(
       oversizedPkgPath,
@@ -267,6 +296,18 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
           { encoding: "utf8", stdio: "pipe" },
         ),
       /exceeds 131072 bytes/,
+    );
+
+    const invalidUtf8Path = join(dir, "invalid-utf8.consilium-module.json");
+    writeFileSync(invalidUtf8Path, Buffer.concat([Buffer.from('{"module":"'), Buffer.from([0xff]), Buffer.from('"}')]));
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          ["scripts/module-package.mjs", "verify", "--package", invalidUtf8Path, "--public-key", pubJson.public_key],
+          { encoding: "utf8", stdio: "pipe" },
+        ),
+      /not valid for encoding utf-8/i,
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

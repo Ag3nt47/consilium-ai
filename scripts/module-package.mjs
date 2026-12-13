@@ -7,7 +7,7 @@
 //   node scripts/module-package.mjs verify --package <pkg.consilium-module.json> --public-key <base64-or-hex>
 
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as edSign, verify as edVerify } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -115,11 +115,44 @@ function hasDisallowedControl(value, multiline) {
   return false;
 }
 
+// JavaScript trim also strips a BOM, while Rust's str::trim uses Unicode White_Space.
+function rustTrim(value) {
+  return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
+function readBoundedUtf8(path, limit, label) {
+  const metadata = lstatSync(path);
+  if (!metadata.isFile()) throw new Error(`${label} must be an ordinary regular file.`);
+  if (metadata.size > limit) throw new Error(`${label} exceeds ${limit} bytes.`);
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const file = openSync(path, flags);
+  try {
+    const opened = fstatSync(file);
+    if (!opened.isFile() || opened.dev !== metadata.dev || opened.ino !== metadata.ino) {
+      throw new Error(`${label} changed while opening it.`);
+    }
+    const bytes = Buffer.alloc(limit + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = readSync(file, bytes, length, bytes.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+    if (length > limit) throw new Error(`${label} exceeds ${limit} bytes.`);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length));
+  } finally {
+    closeSync(file);
+  }
+}
+
 function validateText(value, label, maxChars, multiline) {
   if (typeof value !== "string") {
     throw new Error(`${label} must be a string.`);
   }
-  const trimmed = value.trim();
+  if (/[\uD800-\uDFFF]/u.test(value)) {
+    throw new Error(label + " contains an unpaired Unicode surrogate.");
+  }
+  const trimmed = rustTrim(value);
   if (!trimmed) {
     throw new Error(`${label} is empty.`);
   }
@@ -136,11 +169,10 @@ function validateExtension(value) {
   if (typeof value !== "string") {
     throw new Error("file extension must be a string.");
   }
-  const cleaned = value.trim().replace(/^\.+/, "").toLowerCase();
-  if (!cleaned || Buffer.byteLength(cleaned, "utf8") > 16 || !/^[a-z0-9]+$/.test(cleaned)) {
+  const cleaned = rustTrim(value).replace(/^\.+/, "");
+  if (!/^[A-Za-z0-9]{1,16}$/.test(cleaned)) {
     throw new Error(`invalid file extension \`${cleaned}\`.`);
   }
-  return cleaned;
 }
 
 export function validateManifest(manifestJson) {
@@ -162,7 +194,7 @@ export function validateManifest(manifestJson) {
   if (typeof parsed.version !== "string") {
     throw new Error("version must be a string.");
   }
-  const cleanVersion = parsed.version.trim();
+  const cleanVersion = rustTrim(parsed.version);
   if (!cleanVersion || [...cleanVersion].length > 32 || hasDisallowedControl(cleanVersion, false) || !isValidSemver(cleanVersion)) {
     throw new Error(`manifest version must be valid SemVer (e.g. 1.0.0) up to 32 chars: ${parsed.version}`);
   }
@@ -195,15 +227,15 @@ export function validateManifest(manifestJson) {
       if (typeof action.description !== "string") {
         throw new Error("action description must be a string.");
       }
-      if (action.description.trim()) {
+      if (rustTrim(action.description)) {
         validateText(action.description, "action description", 300, true);
       }
     }
     if (typeof action.prompt !== "string") {
       throw new Error(`action \`${action.id}\` prompt must be a string.`);
     }
-    const prompt = action.prompt.trim();
-    if (!prompt || Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES || hasDisallowedControl(prompt, true)) {
+    const prompt = rustTrim(action.prompt);
+    if (!prompt || /[\uD800-\uDFFF]/u.test(prompt) || Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES || hasDisallowedControl(prompt, true)) {
       throw new Error(`action \`${action.id}\` needs a prompt up to ${MAX_PROMPT_BYTES} bytes.`);
     }
     if (action.files !== undefined && action.files !== null) {
@@ -364,11 +396,7 @@ function main() {
     const privatePath = resolve(flags["private-key"]);
     const publisherId = flags.publisher;
     const keyId = flags.key;
-    const manifestBytes = readFileSync(manifestPath);
-    if (manifestBytes.length > MAX_MANIFEST_BYTES) {
-      throw new Error("module.json exceeds 64 KiB.");
-    }
-    const manifestJson = manifestBytes.toString("utf8");
+    const manifestJson = readBoundedUtf8(manifestPath, MAX_MANIFEST_BYTES, "module.json");
     const privateKeyPem = readFileSync(privatePath, "utf8");
     const pkg = signModulePackage({ manifestJson, privateKeyPem, publisherId, keyId });
     const outPath = resolve(flags.out ?? `${JSON.parse(manifestJson).id}.consilium-module.json`);
@@ -380,11 +408,7 @@ function main() {
   if (command === "verify") {
     const pkgPath = resolve(flags.package);
     const pubKey = flags["public-key"];
-    const pkgBytes = readFileSync(pkgPath);
-    if (pkgBytes.length > MAX_PACKAGE_BYTES) {
-      throw new Error(`Module package exceeds ${MAX_PACKAGE_BYTES} bytes.`);
-    }
-    const pkg = JSON.parse(pkgBytes.toString("utf8"));
+    const pkg = JSON.parse(readBoundedUtf8(pkgPath, MAX_PACKAGE_BYTES, "Module package"));
     const verified = verifyModulePackage(pkg, pubKey);
     console.log(JSON.stringify(verified, null, 2));
     return;
