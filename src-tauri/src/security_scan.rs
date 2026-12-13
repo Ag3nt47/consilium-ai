@@ -490,11 +490,13 @@ pub(crate) fn windows_admin_controlled(path: &Path, directory: bool) -> bool {
     use windows_sys::Win32::Foundation::{
         CloseHandle, LocalFree, GENERIC_ALL, GENERIC_WRITE, INVALID_HANDLE_VALUE,
     };
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    };
     use windows_sys::Win32::Security::{
-        GetAce, GetAclInformation, IsWellKnownSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
-        ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        EqualSid, GetAce, GetAclInformation, IsWellKnownSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
+        ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+        OWNER_SECURITY_INFORMATION, PSID, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
@@ -557,10 +559,21 @@ pub(crate) fn windows_admin_controlled(path: &Path, directory: bool) -> bool {
             }
             return false;
         }
+        let trusted_installer_text: Vec<u16> =
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464\0"
+                .encode_utf16()
+                .collect();
+        let mut trusted_installer: PSID = std::ptr::null_mut();
+        let has_trusted_installer = unsafe {
+            ConvertStringSidToSidW(trusted_installer_text.as_ptr(), &mut trusted_installer)
+        } != 0;
+        let trusted_identity = |sid: PSID| {
+            (unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) }) != 0
+                || (unsafe { IsWellKnownSid(sid, WinLocalSystemSid) }) != 0
+                || (has_trusted_installer && (unsafe { EqualSid(sid, trusted_installer) }) != 0)
+        };
         let result = (|| {
-            if unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } == 0
-                && unsafe { IsWellKnownSid(owner, WinLocalSystemSid) } == 0
-            {
+            if !trusted_identity(owner) {
                 return false;
             }
             let mut size: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -591,6 +604,12 @@ pub(crate) fn windows_admin_controlled(path: &Path, directory: bool) -> bool {
                     return false;
                 }
                 let header = unsafe { &*(raw as *const ACE_HEADER) };
+                // An inherit-only CREATOR OWNER rule does not grant its placeholder SID access to
+                // this object. Treating it as a live writer rejects normal protected Program
+                // Files installations without improving the privilege boundary.
+                if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+                    continue;
+                }
                 // ACCESS_ALLOWED, ACCESS_ALLOWED_OBJECT, and their callback variants.
                 if ![0_u8, 5, 9, 11].contains(&header.AceType) {
                     continue;
@@ -604,14 +623,15 @@ pub(crate) fn windows_admin_controlled(path: &Path, directory: bool) -> bool {
                 }
                 let allowed = unsafe { &*(raw as *const ACCESS_ALLOWED_ACE) };
                 let sid = (&allowed.SidStart as *const u32).cast_mut().cast();
-                if unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) } == 0
-                    && unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } == 0
-                {
+                if !trusted_identity(sid) {
                     return false;
                 }
             }
             true
         })();
+        if has_trusted_installer {
+            unsafe { LocalFree(trusted_installer) };
+        }
         unsafe { LocalFree(descriptor) };
         result
     })();

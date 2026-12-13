@@ -2175,6 +2175,47 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
 }
 
 #[cfg(windows)]
+fn windows_opened_path(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buffer = vec![0_u16; 32_768];
+    loop {
+        let len = unsafe {
+            GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0)
+        } as usize;
+        if len == 0 {
+            return Err(format!(
+                "couldn't resolve an opened Windows path (error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        if len < buffer.len() {
+            return Ok(PathBuf::from(std::ffi::OsString::from_wide(
+                &buffer[..len],
+            )));
+        }
+        buffer.resize(len.saturating_add(1), 0);
+    }
+}
+
+#[cfg(windows)]
+fn windows_paths_equal(left: &Path, right: &Path) -> bool {
+    fn folded(path: &Path) -> String {
+        let path = path.to_string_lossy().replace('/', "\\");
+        let path = path
+            .strip_prefix(r"\\?\UNC\")
+            .map(|tail| format!(r"\\{tail}"))
+            .unwrap_or_else(|| path.strip_prefix(r"\\?\").unwrap_or(&path).to_string());
+        path.trim_end_matches('\\').to_ascii_lowercase()
+    }
+    folded(left) == folded(right)
+}
+
+#[cfg(windows)]
 fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
@@ -2188,8 +2229,11 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
     if destination.exists() {
         return Err("refused an existing destination".into());
     }
-    let source_parent = std::fs::canonicalize(source.parent().ok_or("source has no parent")?)
-        .map_err(|error| error.to_string())?;
+    let checked_source = std::fs::canonicalize(source).map_err(|error| error.to_string())?;
+    let source_parent = checked_source
+        .parent()
+        .ok_or("source has no parent")?
+        .to_path_buf();
     let destination_parent =
         std::fs::canonicalize(destination.parent().ok_or("destination has no parent")?)
             .map_err(|error| error.to_string())?;
@@ -2294,6 +2338,30 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
             || destination_information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
         {
             return Err("refused a linked or invalid Windows quarantine destination".into());
+        }
+
+        // OPEN_REPARSE_POINT protects only the final component. An unprivileged process can still
+        // replace an ancestor with a junction between the path checks above and CreateFileW. Ask
+        // the kernel which objects these two handles actually name and require those paths to be
+        // the exact canonical paths that passed the protection and ACL checks.
+        let opened_source = windows_opened_path(handle)?;
+        let opened_destination_parent = windows_opened_path(destination_handle)?;
+        if !windows_paths_equal(&opened_source, &checked_source)
+            || !windows_paths_equal(&opened_destination_parent, &destination_parent)
+        {
+            return Err("a Windows move path changed while it was being opened".into());
+        }
+        let opened_source_parent = opened_source
+            .parent()
+            .ok_or("the opened Windows source has no parent")?;
+        if unsafe_parent(opened_source_parent)
+            || unsafe_parent(&opened_destination_parent)
+            || (opened_source_parent.starts_with(&center)
+                && !security_scan::windows_admin_controlled(opened_source_parent, true))
+            || (opened_destination_parent.starts_with(&center)
+                && !security_scan::windows_admin_controlled(&opened_destination_parent, true))
+        {
+            return Err("an opened Windows move path is no longer trusted".into());
         }
 
         let destination_wide: Vec<u16> = destination_name.encode_wide().collect();
@@ -3527,6 +3595,23 @@ mod tests {
         .unwrap();
         assert!(read_private_manifest(&root).is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_handle_paths_compare_across_verbatim_prefixes() {
+        assert!(windows_paths_equal(
+            Path::new(r"\\?\C:\Users\example\Downloads"),
+            Path::new(r"c:\users\example\downloads\")
+        ));
+        assert!(windows_paths_equal(
+            Path::new(r"\\?\UNC\server\share\folder"),
+            Path::new(r"\\server\share\folder")
+        ));
+        assert!(!windows_paths_equal(
+            Path::new(r"C:\Users\example\Downloads"),
+            Path::new(r"C:\Windows\System32")
+        ));
     }
 
     #[cfg(windows)]
