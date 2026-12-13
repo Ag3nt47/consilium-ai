@@ -613,10 +613,13 @@ pub const HUMAN_ONLY_REQUEST_MARKER: &str = "[HUMAN_ONLY]";
 /// human-only decision that must always be answered by a real human message rather than Auto-run.
 pub fn requires_human_approval(request: &str) -> bool {
     let lower = request.to_ascii_lowercase();
-    request
-        .trim_start()
+    let trimmed = request.trim_start();
+    trimmed
         .get(..HUMAN_ONLY_REQUEST_MARKER.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(HUMAN_ONLY_REQUEST_MARKER))
+        && trimmed
+            .get(HUMAN_ONLY_REQUEST_MARKER.len()..)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
         || lower.contains(&ELEVATED_COMMAND_MARKER.to_ascii_lowercase())
         || lower.contains(&crate::toolbox::INSTALL_COMMAND_MARKER.to_ascii_lowercase())
 }
@@ -2284,6 +2287,7 @@ mod tests {
         assert!(requires_human_approval("[HUMAN_ONLY] Is VirtualBox already installed?"));
         assert!(requires_human_approval("  [human_only] Publish without the Security Center?"));
         assert!(!requires_human_approval("May I push to main?"));
+        assert!(!requires_human_approval("[HUMAN_ONLY]quoted text is not a marker token"));
         assert!(!requires_human_approval("Does this prose mention [HUMAN_ONLY] later?"));
     }
 

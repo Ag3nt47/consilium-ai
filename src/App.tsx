@@ -399,7 +399,7 @@ function withdraws(withdrawal: string, request: string): boolean {
 }
 
 function requiresHumanApproval(request: string): boolean {
-  return /^\s*\[HUMAN_ONLY\]/i.test(request)
+  return /^\s*\[HUMAN_ONLY\](?:\s|$)/i.test(request)
     || /(?:INSTALL_COMMAND_JSON|ELEVATED_COMMAND_JSON):/i.test(request);
 }
 
@@ -3193,10 +3193,11 @@ export default function App() {
       for (const [line, text] of e.text.split("\n").entries()) {
         const key = requestKey(e.id, line);
         // In an auto-run chat Consilium approves ordinary requests itself when the turn ends
-        // (autocontinue.rs), so they don't wait for the human. Install and administrator
-        // requests still need the human's own click, so they stay.
-        if (autoApproves && !/(INSTALL|ELEVATED)_COMMAND_JSON:/.test(text)) continue;
-        if (req.has(key)) found.push([line, { kind: "request", key, event: e, text: /^\s*REQUEST:\s*(.*)$/i.exec(text)?.[1] ?? text }]);
+        // (autocontinue.rs), so they don't wait for the human. Explicit human-only, install,
+        // and administrator requests still need the human's own click, so they stay.
+        const request = /^\s*REQUEST:\s*(.*)$/i.exec(text)?.[1] ?? text;
+        if (autoApproves && !requiresHumanApproval(request)) continue;
+        if (req.has(key)) found.push([line, { kind: "request", key, event: e, text: request }]);
       }
       fencedBlocks(e.text).forEach((fence, index) => {
         const key = `${e.id}#${index}`;
