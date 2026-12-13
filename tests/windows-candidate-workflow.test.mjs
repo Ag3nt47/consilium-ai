@@ -25,6 +25,13 @@ test("candidate installer requires an exact commit with successful CI", () => {
   assert.match(workflow, /persist-credentials: false/);
 });
 
+test("candidate installer cannot write to the shared Rust build cache", () => {
+  assert.match(
+    workflow,
+    /uses: Swatinem\/rust-cache@v2\s+with:\s+workspaces: src-tauri\s+key:.*\s+#[^\n]*\n\s+#[^\n]*\n\s+save-if: false/,
+  );
+});
+
 test("candidate installer is hashed, smoke-tested, and uploaded without publication", () => {
   assert.match(workflow, /Get-FileHash .* -Algorithm SHA256/);
   assert.match(workflow, /SHA256SUMS\.txt/);

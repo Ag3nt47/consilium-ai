@@ -72,6 +72,9 @@ jobs:
         with:
           workspaces: src-tauri
           key: ${{ hashFiles('.cargo/config.toml') }}
+          # Candidate commits may be unmerged. They may read existing caches for speed, but must
+          # never write build state that a later release job could restore.
+          save-if: false
       - run: node scripts/check-secrets.mjs
       - run: npm ci
       - name: Recheck cross-OS parity
