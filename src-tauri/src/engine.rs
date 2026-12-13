@@ -910,7 +910,12 @@ impl Engine {
                 }
             }
         }
-        match crate::autocontinue::decide_with(&decision_events, &board, auto_run, pending) {
+        let decision = if auto_run {
+            crate::autocontinue::decide_with_fresh_requests(&decision_events, &board, pending)
+        } else {
+            crate::autocontinue::decide_with(&decision_events, &board, false, pending)
+        };
+        match decision {
             crate::autocontinue::Decision::Continue(note) => {
                 if !targets.is_empty() {
                     let note = format!("{note}\n{}", wake.tally());
