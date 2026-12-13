@@ -11,6 +11,33 @@ const RECEIPT_LIFETIME: Duration = Duration::from_secs(90);
 /// Deletions carried in one probe or request (the newest ones when there are more).
 const MAX_RETRACTED: usize = 256;
 static NOTIFIER: OnceLock<Box<dyn Fn() + Send + std::marker::Sync>> = OnceLock::new();
+static HISTORY_NOTIFIER: OnceLock<Box<dyn Fn(Vec<Event>) + Send + std::marker::Sync>> = OnceLock::new();
+
+pub fn set_history_notifier(notify: Box<dyn Fn(Vec<Event>) + Send + std::marker::Sync>) {
+    let _ = HISTORY_NOTIFIER.set(notify);
+}
+
+pub(super) fn publish_history(events: Vec<Event>) {
+    if let Some(notify) = HISTORY_NOTIFIER.get() { notify(events); }
+}
+
+// Publish committed appends even when a later page check or network response fails.
+// This guard is created before receiving locks, so those locks drop before notification.
+pub(super) struct HistoryBatch<F: FnMut(Vec<Event>)> {
+    events: Vec<Event>,
+    notify: F,
+}
+
+impl<F: FnMut(Vec<Event>)> HistoryBatch<F> {
+    pub(super) fn new(notify: F) -> Self { Self { events: vec![], notify } }
+    pub(super) fn push(&mut self, event: Event) { self.events.push(event); }
+}
+
+impl<F: FnMut(Vec<Event>)> Drop for HistoryBatch<F> {
+    fn drop(&mut self) {
+        if !self.events.is_empty() { (self.notify)(std::mem::take(&mut self.events)); }
+    }
+}
 static FOCUS_NOTIFIER: OnceLock<Box<dyn Fn(ReconnectFocus) + Send + std::marker::Sync>> = OnceLock::new();
 static RECONNECT_NOTIFIER: OnceLock<Box<dyn Fn(ReconnectSyncStatus) + Send + std::marker::Sync>> = OnceLock::new();
 
@@ -780,20 +807,27 @@ fn repair_page_files(sync: &Sync, node: &str, local: &str, event: &Event, item: 
         sync.discard_attachments(node, &item.attachments);
         return Ok(None);
     }
-    if item.attachments.is_empty() {
-        return Err("the owner omitted files already present on this chat message".into());
-    }
-    let attachments = take_page_files(sync, node, local, &item.attachments)?;
-    sync.store.repair_attachments(local, &event.id, attachments).map(Some)
+    let repaired = sync.store.repair_attachments(local, &event.id, |current| {
+        if local_files_match(sync, local, current, &item.attachments) { return Ok(None); }
+        if item.attachments.is_empty() {
+            return Err("the owner omitted files already present on this chat message".into());
+        }
+        take_page_files(sync, node, local, &item.attachments).map(Some)
+    })?;
+    sync.discard_attachments(node, &item.attachments);
+    Ok(repaired)
 }
 
 fn take_page_files(sync: &Sync, node: &str, local: &str, files: &[SharedAttachment]) -> Result<Vec<crate::attach::Attachment>, String> {
     sync.take_attachments(node, local, files).inspect_err(|_| sync.discard_attachments(node, files))
 }
 
-fn repair_replayed_files(sync: &Sync, node: &str, local: &str, frame: &Frame) -> Result<Option<Event>, String> {
+fn repair_replayed_files(
+    sync: &Sync, node: &str, local: &str, frame: &Frame,
+    history: &mut HistoryBatch<impl FnMut(Vec<Event>)>,
+) -> Result<Option<Event>, String> {
     if !frame.events.iter().any(|item| !item.attachments.is_empty() || item.attachments_omitted > 0) { return Ok(None); }
-    let events = sync.store.load(local)?;
+    let events = sync.store.load_including_retracted(local)?;
     let legacy = sync.mirrors.lock().unwrap().chat_legacy_matches.clone();
     let me = sync.me.lock().unwrap().clone();
     let mut last = None;
@@ -807,7 +841,10 @@ fn repair_replayed_files(sync: &Sync, node: &str, local: &str, frame: &Frame) ->
         if fingerprint(&event.sender, &event.text) != fingerprint(&item.sender, &item.text) {
             return Err("chat source identity changed its message".into());
         }
-        if let Some(repaired) = repair_page_files(sync, node, local, event, item)? { last = Some(repaired); }
+        if let Some(repaired) = repair_page_files(sync, node, local, event, item)? {
+            history.push(repaired.clone());
+            last = Some(repaired);
+        }
     }
     Ok(last)
 }
@@ -920,8 +957,17 @@ fn local_pending_clear(sync: &Sync, local: &str) -> bool {
 /// New controls bypass the live-message flood quota, but have strict page/byte bounds and no AI wake.
 pub(super) fn receive(
     sync: &Sync, packet: &PeerPacket, computer: &str, session: u64,
-    mut send: impl FnMut(Value) -> Result<(), String>,
+    send: impl FnMut(Value) -> Result<(), String>,
 ) -> Result<Option<Event>, String> {
+    receive_with_history(sync, packet, computer, session, send, publish_history)
+}
+
+fn receive_with_history(
+    sync: &Sync, packet: &PeerPacket, computer: &str, session: u64,
+    mut send: impl FnMut(Value) -> Result<(), String>,
+    history: impl FnMut(Vec<Event>),
+) -> Result<Option<Event>, String> {
+    let mut history = HistoryBatch::new(history);
     if serde_json::to_vec(&packet.payload).map_err(|error| error.to_string())?.len() > PAGE_BYTES + 16 * 1024 {
         return Err("oversized chat reconciliation frame".into());
     }
@@ -1017,7 +1063,7 @@ pub(super) fn receive(
                 // A durable response can be replayed after its page was applied. Re-send the
                 // current checkpoint rather than treating a harmless duplicate as a broken stream.
                 if frame.after < cursor.through && frame.through <= cursor.through {
-                    last = repair_replayed_files(sync, node, &local, &frame)?;
+                    last = repair_replayed_files(sync, node, &local, &frame, &mut history)?;
                     let complete = cursor.through == frame.target;
                     let mut response = Frame::new(if complete { "chat_sync_ack" } else { "chat_sync_request" },
                         sync.store.meta(&local)?, frame.request.clone(), frame.target);
@@ -1044,7 +1090,7 @@ pub(super) fn receive(
                 for item in &frame.events { validate_page_files(item)?; }
                 // Empty checkpoint pages are the steady state: no log scan is needed. Nonempty
                 // pages compare immutable identities, never raw local-message text equality.
-                let existing = if frame.events.is_empty() { vec![] } else { sync.store.load(&local)? };
+                let existing = if frame.events.is_empty() { vec![] } else { sync.store.load_including_retracted(&local)? };
                 let old_matches = sync.mirrors.lock().unwrap().chat_legacy_matches.clone();
                 let me = sync.me.lock().unwrap().clone();
                 let mut sources: HashMap<String, (String, Event)> = HashMap::new();
@@ -1071,6 +1117,7 @@ pub(super) fn receive(
                     let saved = if let Some((previous, saved)) = previous {
                         if previous != &digest { return Err("chat source identity changed its message".into()); }
                         if let Some(repaired) = repair_page_files(sync, node, &local, saved, item)? {
+                            history.push(repaired.clone());
                             last = Some(repaired.clone());
                             repaired
                         } else { saved.clone() }
@@ -1079,20 +1126,32 @@ pub(super) fn receive(
                         if let Some(saved) = legacy.get_mut(&(digest.clone(), via.clone())).and_then(Vec::pop) {
                             matches.push((saved.id.clone(), source.clone()));
                             if let Some(repaired) = repair_page_files(sync, node, &local, &saved, item)? {
+                                history.push(repaired.clone());
                                 last = Some(repaired.clone());
                                 repaired
                             } else { saved }
                         } else {
-                            let attachments = take_page_files(sync, node, &local, &item.attachments)?;
-                            let timestamp = if item.ts > 0 {
-                                item.ts
-                            } else {
-                                crate::store::now_ms()
-                            };
-                            let saved = sync.store.append_imported_with_attachments_at(&local, &item.sender, "message", item.to.clone(), &item.text,
-                                attachments, via, Some(source.clone()), timestamp)?;
-                            last = Some(saved.clone());
-                            saved
+                            match sync.store.import_once_at(&local, &item.sender, "message", item.to.clone(),
+                                &item.text, via, &source, Some(&me), (item.ts > 0).then_some(item.ts), || take_page_files(sync, node, &local, &item.attachments))?
+                            {
+                                crate::store::ImportResult::Inserted(saved) => {
+                                    history.push(saved.clone());
+                                    last = Some(saved.clone());
+                                    saved
+                                }
+                                crate::store::ImportResult::Existing(saved) => {
+                                    if let Some(repaired) = repair_page_files(sync, node, &local, &saved, item)? {
+                                        history.push(repaired.clone());
+                                        last = Some(repaired.clone());
+                                        repaired
+                                    } else { saved }
+                                }
+                                crate::store::ImportResult::Deleted => {
+                                    sync.discard_attachments(node, &item.attachments);
+                                    seen_sources.push(source);
+                                    continue;
+                                }
+                            }
                         }
                     };
                     sources.insert(source.clone(), (digest, saved));
@@ -1233,7 +1292,15 @@ mod tests {
         repair_with(owner, mirror, conversation, |_| true).unwrap()
     }
 
-    fn repair_with(owner: &Sync, mirror: &Sync, conversation: &str, mut deliver: impl FnMut(&mut Value) -> bool) -> Result<Vec<Value>, String> {
+    fn repair_with(owner: &Sync, mirror: &Sync, conversation: &str, deliver: impl FnMut(&mut Value) -> bool) -> Result<Vec<Value>, String> {
+        repair_with_history(owner, mirror, conversation, deliver, |_| {})
+    }
+
+    fn repair_with_history(
+        owner: &Sync, mirror: &Sync, conversation: &str,
+        mut deliver: impl FnMut(&mut Value) -> bool,
+        mut history: impl FnMut(Vec<Event>),
+    ) -> Result<Vec<Value>, String> {
         let mut probe = Frame::new("chat_sync_probe", owner.store.meta(conversation).unwrap(),
             uuid::Uuid::new_v4().to_string(), owner.store.last_seq(conversation));
         probe.retracted = owner.retracted_sources(conversation, "mirror-node", MAX_RETRACTED);
@@ -1251,14 +1318,138 @@ mod tests {
                 receiver.file(&packet(sender, value), name)?;
                 continue;
             }
-            receive(receiver, &packet(sender, value), name, 1, |response| {
+            receive_with_history(receiver, &packet(sender, value), name, 1, |response| {
                 assert!(receiver.mirrors.try_lock().is_ok(), "network dispatch must not hold mirrors");
                 sent.push(response.clone());
                 pending.push_back((!to_mirror, response));
                 Ok(())
-            })?;
+            }, &mut history)?;
         }
         Ok(sent)
+    }
+
+    #[test]
+    fn deletion_wins_over_a_page_already_in_flight() {
+        let (root, owner, mirror, conversation) = setup();
+        let original = owner.store.append(
+            &conversation, "human", "message", vec![],
+            "Delete while recovery is in flight",
+        ).unwrap();
+        let source = format!("ev:owner-node/{}", original.id);
+        let live = mirror.file(
+            &packet("owner-node", owner.outgoing(&original).unwrap()), "Mac",
+        ).unwrap().unwrap();
+        let local = live.conversation.clone();
+        let log = mirror.store.dir().join(format!("{local}.jsonl"));
+        let before = std::fs::read(&log).unwrap();
+        let mut deleted = false;
+        let mut published = Vec::new();
+
+        let result = repair_with_history(
+            &owner, &mirror, &conversation,
+            |frame| {
+                if frame["kind"] == "chat_sync_page" && !deleted {
+                    // The owner assembled this page before the local deletion.
+                    mirror.store.retract(&local, &live.id).unwrap();
+                    deleted = true;
+                }
+                true
+            },
+            |events| published.extend(events),
+        );
+
+        let remaining = mirror.store.load(&local).unwrap();
+        let after = std::fs::read(&log).unwrap();
+        let tombstones = mirror.store.retracted(&local);
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert!(deleted, "the delayed page must be exercised");
+        assert!(result.is_ok(), "recovery must still finish: {result:?}");
+        assert!(
+            remaining.iter().all(|event|
+                event.source_event.as_deref() != Some(source.as_str())),
+            "a delayed page must not recreate a deleted source: {remaining:?}",
+        );
+        assert_eq!(before, after, "recovery must not append another copy");
+        assert!(tombstones.contains(&live.id));
+        assert!(published.is_empty(), "deleted history must not reach the window");
+    }
+
+    #[test]
+    fn deletion_wins_over_a_replayed_attachment_page() {
+        let (root, owner, mirror, conversation) = setup();
+        attached(&owner, &conversation, "deleted.txt", b"Deleted attachment");
+        let sent = repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap()
+            .map.values().next().unwrap().clone();
+        let event = mirror.store.load(&local).unwrap().remove(0);
+        mirror.store.retract(&local, &event.id).unwrap();
+        std::fs::remove_file(&event.attachments[0].path).unwrap();
+        let log = mirror.store.dir().join(format!("{local}.jsonl"));
+        let before = std::fs::read(&log).unwrap();
+
+        // Re-deliver the files too: deleted messages must not repair them.
+        for chunk in sent.iter().filter(|frame| frame["kind"] == "attachment_chunk") {
+            mirror.file(&packet("owner-node", chunk.clone()), "Mac").unwrap();
+        }
+        let page = sent.iter()
+            .find(|frame| frame["kind"] == "chat_sync_page")
+            .expect("an attachment page must have been delivered").clone();
+        let mut replies = Vec::new();
+        let mut published = Vec::new();
+        let result = receive_with_history(
+            &mirror, &packet("owner-node", page), "Mac", 1,
+            |response| {
+                replies.push(response);
+                Ok(())
+            },
+            |events| published.extend(events),
+        );
+
+        let remaining = mirror.store.load(&local).unwrap();
+        let after = std::fs::read(&log).unwrap();
+        let file_restored = std::path::Path::new(&event.attachments[0].path).exists();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert!(
+            result.is_ok(),
+            "a deleted item on a duplicate page must be skipped: {result:?}",
+        );
+        assert!(
+            replies.iter().any(|response| response["kind"] == "chat_sync_ack"),
+            "the harmless replay must receive its checkpoint ACK",
+        );
+        assert!(remaining.is_empty(), "deleted history must stay deleted");
+        assert_eq!(before, after, "replay must leave the journal unchanged");
+        assert!(!file_restored, "deleted attachments must not be restored");
+        assert!(published.is_empty(), "deleted history must not reach the window");
+    }
+
+    #[test]
+    fn repaired_history_publishes_every_committed_message_in_bounded_batches() {
+        let (root, owner, mirror, conversation) = setup();
+        for number in 0..65 {
+            owner.store.append(&conversation, "human", "message", vec![], &format!("message {number}")).unwrap();
+        }
+        let mut observed = Vec::new();
+        let mut sizes = Vec::new();
+        repair_with_history(&owner, &mirror, &conversation, |_| true, |events| {
+            assert!(mirror.reconciliation.receiving.try_lock().is_ok(), "UI delivery must not hold the receive lock");
+            sizes.push(events.len());
+            for event in &events {
+                assert!(mirror.store.load(&event.conversation).unwrap().iter().any(|saved| saved.id == event.id),
+                    "UI events must already exist in the journal");
+            }
+            observed.extend(events);
+        }).unwrap();
+        assert_eq!(sizes, vec![32, 32, 1]);
+        assert_eq!(observed.len(), 65);
+        assert_eq!(observed.iter().map(|event| event.text.clone()).collect::<Vec<_>>(),
+            (0..65).map(|number| format!("message {number}")).collect::<Vec<_>>());
+        let mut replayed = Vec::new();
+        repair_with_history(&owner, &mirror, &conversation, |_| true, |events| replayed.extend(events)).unwrap();
+        assert!(replayed.is_empty(), "checkpoint replay must not republish unchanged messages");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1309,6 +1500,31 @@ mod tests {
         }
         assert_eq!(got["peer-a"].len(), total, "the first peer gets both pages");
         assert_eq!(got["peer-b"].len(), total, "the second peer gets both pages, not only page 2");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn committed_history_is_published_when_its_response_cannot_be_sent() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Committed before disconnect").unwrap();
+        let probe = Frame::new("chat_sync_probe", owner.store.meta(&conversation).unwrap(),
+            "disconnect-after-write".into(), owner.store.last_seq(&conversation));
+        let mut request = None;
+        receive(&mirror, &packet("owner-node", probe.value().unwrap()), "Mac", 1, |value| {
+            request = Some(serde_json::from_value(value).unwrap()); Ok(())
+        }).unwrap();
+        let (page, _) = owner_page(&owner, request.unwrap()).unwrap();
+        let mut observed = Vec::new();
+        let failed = receive_with_history(&mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1,
+            |_| Err("transport disconnected".into()), |events| observed.extend(events));
+        assert!(failed.is_err());
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].text, "Committed before disconnect");
+        assert_eq!(mirror.store.load(&observed[0].conversation).unwrap(), observed);
+        let mut replayed = Vec::new();
+        receive_with_history(&mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1,
+            |_| Ok(()), |events| replayed.extend(events)).unwrap();
+        assert!(replayed.is_empty(), "a retried ACK cannot duplicate committed UI events");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1859,6 +2075,74 @@ mod tests {
     }
 
     #[test]
+    fn replayed_file_repairs_publish_before_a_later_manifest_error() {
+        for declared_omission in [false, true] {
+            let (root, owner, mirror, conversation) = setup();
+            attached(&owner, &conversation, "first.txt", b"Repair before the later error");
+            attached(&owner, &conversation, "second.txt", b"Retain the second file");
+            let sent = repair(&owner, &mirror, &conversation);
+            let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+            let before = mirror.store.load(&local).unwrap();
+            let log = mirror.store.dir().join(format!("{local}.jsonl"));
+            let journal = std::fs::read(&log).unwrap();
+
+            // Force the first replayed item to repair its already-known file.
+            std::fs::remove_file(&before[0].attachments[0].path).unwrap();
+            for chunk in sent.iter().filter(|frame| frame["kind"] == "attachment_chunk") {
+                mirror.file(&packet("owner-node", chunk.clone()), "Mac").unwrap();
+            }
+
+            // One attached item passes the frame limit. The following item
+            // either declares omitted files or incorrectly claims none exist.
+            let mut pages = sent.iter()
+                .filter(|frame| frame["kind"] == "chat_sync_page").cloned();
+            let mut page: Frame = serde_json::from_value(pages.next().unwrap()).unwrap();
+            let mut tail: Frame = serde_json::from_value(pages.next().unwrap()).unwrap();
+            assert!(pages.next().is_none());
+            page.through = tail.through;
+            page.complete = tail.complete;
+            let mut omitted = tail.events.pop().unwrap();
+            omitted.attachments.clear();
+            omitted.attachments_omitted = if declared_omission { 1 } else { 0 };
+            page.events.push(omitted);
+
+            let mut observed = Vec::new();
+            let mut batches = 0;
+            let error = receive_with_history(
+                &mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1,
+                |_| Ok(()),
+                |events| {
+                    assert!(mirror.reconciliation.receiving.try_lock().is_ok(),
+                        "publication must release the receiving lock");
+                    assert!(mirror.mirrors.try_lock().is_ok(),
+                        "publication must release the mirrors lock");
+                    batches += 1;
+                    observed.extend(events);
+                },
+            ).unwrap_err();
+
+            let expected = if declared_omission {
+                "attachment manifest is incomplete"
+            } else {
+                "owner omitted files"
+            };
+            assert!(error.contains(expected), "{error}");
+            let saved = mirror.store.load(&local).unwrap();
+            assert_eq!(saved.len(), 2);
+            assert_eq!(batches, 1);
+            assert_eq!(observed, vec![saved[0].clone()],
+                "the earlier committed repair must publish despite the later error");
+            assert_eq!(saved[0].id, before[0].id);
+            assert_eq!(saved[1], before[1]);
+            assert_eq!(std::fs::read(&saved[0].attachments[0].path).unwrap(),
+                b"Repair before the later error");
+            assert_eq!(std::fs::read(&log).unwrap(), journal,
+                "attachment repair must preserve the append-only journal");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn historical_files_arrive_in_bounded_pages_and_replay_without_duplicate_messages_or_files() {
         let (root, owner, mirror, conversation) = setup();
         attached(&owner, &conversation, "first.txt", b"First historical bytes");
@@ -2030,7 +2314,7 @@ mod tests {
         let (root, owner, mirror, conversation) = setup();
         let event = owner.store.append(&conversation, "human", "message", vec![], "Repaired owner file").unwrap();
         let file = crate::attach::save(&owner.store.files_dir(&conversation), "sidecar.txt", b"Sidecar bytes").unwrap();
-        owner.store.repair_attachments(&conversation, &event.id, vec![file]).unwrap();
+        owner.store.repair_attachments(&conversation, &event.id, |_| Ok(Some(vec![file]))).unwrap().unwrap();
         repair(&owner, &mirror, &conversation);
         let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
         assert_eq!(std::fs::read(&mirror.store.load(&local).unwrap()[0].attachments[0].path).unwrap(), b"Sidecar bytes");
