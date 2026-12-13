@@ -89,6 +89,14 @@ jobs:
           CANDIDATE_SHA: ${{ needs.verify.outputs.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $candidate = $env:CANDIDATE_SHA
+          if ($candidate -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'Candidate SHA must be a full lowercase commit hash.'
+          }
+          $checkedOut = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $checkedOut -cne $candidate) {
+            throw 'Candidate SHA differs from the checked-out commit.'
+          }
           New-Item -ItemType Directory -Path candidate -Force | Out-Null
           $installer = Get-ChildItem -Path src-tauri/target -Recurse -Filter '*-setup.exe' |
             Where-Object { $_.FullName -match '[\\/]bundle[\\/]' } |
@@ -99,9 +107,9 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash *Consilium-Windows-Setup.exe" |
             Set-Content -LiteralPath candidate/SHA256SUMS.txt -Encoding ascii
-          $CANDIDATE_SHA |
+          $candidate |
             Set-Content -LiteralPath candidate/CANDIDATE_COMMIT.txt -Encoding ascii
-          "candidate $CANDIDATE_SHA"
+          "candidate $candidate"
           "sha256   $hash"
       - name: Verify installed candidate behavior
         shell: pwsh
