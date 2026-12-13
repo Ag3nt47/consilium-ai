@@ -736,6 +736,20 @@ tokens and remain visible in Settings -> Saved approvals. "
     s
 }
 
+const OFFLINE_UPDATE_GUIDANCE: &str = "\n\nOffline Consilium updates: when the human asks you to update Consilium while GitHub or the linked \
+computers are unavailable, work on an isolated branch and commit a clean tree. From that Consilium worktree, run \
+`npm run update:offline -- --title \"<short description>\"`. It runs the local gates, builds and stages the exact \
+commit, and durably queues it. The existing automatic-install/Update Now setting installs it locally. After \
+reconnection, Consilium pushes that immutable commit to an `ai/offline/...` branch and opens a PR targeting `main`; \
+GitHub CI and independent review still gate the merge. Never push directly to `main`, never queue a dirty tree, and \
+report the commit plus `npm run update:offline:status` output. If you have no native project tools, put that exact \
+command in one ordinary command box after the committed branch is ready; its normal human approval or Auto-run rule \
+still applies. This does not grant you hidden filesystem or GitHub authority.";
+
+fn may_prepare_offline_update(local: bool, ctx: &Context) -> bool {
+    local && ctx.workspace.is_some()
+}
+
 pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context) -> String {
     let others: Vec<String> = ctx
         .members
@@ -867,6 +881,9 @@ Leave the primary checkout clean for reading, and remove completed worktrees.\n\
 - Resource-aware builds: direct heavy builds to the computer or drive with sufficient disk space (e.g. on Windows \
 use D: for Cargo targets when C: is tight; offload releases to the Mac).",
         );
+    }
+    if may_prepare_offline_update(agents::is_local_id(me), ctx) {
+        s.push_str(OFFLINE_UPDATE_GUIDANCE);
     }
     if let Some(notes) = ctx.project_notes {
         s.push_str(&format!(
@@ -1643,6 +1660,26 @@ mod tests {
         assert!(s.contains("never invent a percentage or post repeated progress messages"));
         assert!(s.contains("On a linked computer's conversation"));
         assert!(s.contains("Use `sudo` lines") && s.contains("Start-Process -Verb RunAs"));
+    }
+
+    #[test]
+    fn local_models_receive_the_offline_update_handoff_without_weakening_main() {
+        let members = vec!["local".to_string()];
+        let ctx = Context {
+            members: &members,
+            workspace: Some("/tmp/consilium"),
+            access: Access::Unrestricted,
+            memory: None,
+            project_notes: None,
+        };
+        assert!(may_prepare_offline_update(true, &ctx));
+        assert!(!may_prepare_offline_update(false, &ctx));
+        let chat = Context { access: Access::Chat, ..ctx };
+        assert!(may_prepare_offline_update(true, &chat), "chat-only local models use a normal command box");
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("npm run update:offline"));
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("Never push directly to `main`"));
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("GitHub CI and independent review still gate the merge"));
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("does not grant you hidden filesystem or GitHub authority"));
     }
 
     #[test]
