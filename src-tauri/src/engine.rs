@@ -2796,6 +2796,7 @@ mod tests {
     async fn enabling_auto_run_after_pause_approves_ordinary_requests_but_keeps_installs_pending() {
         let (app, term, dir) = pair(1);
         let conv = app.store.create("auto-run catch-up approvals").unwrap().id;
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
         app.store.append(&conv, "claude", "message", vec![], "REQUEST: continue this work?").unwrap();
         app.store
             .append(
