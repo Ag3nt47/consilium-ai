@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -18,6 +19,7 @@ const MAX_LEDGER_BYTES: u64 = 1024 * 1024;
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 const RETRY_AFTER_MS: u64 = 5 * 60_000;
 const COMMAND_LIMIT: Duration = Duration::from_secs(120);
+static CONVERSATION_LOADED: AtomicBool = AtomicBool::new(false);
 const REPO: &str = "Ag3nt47/consilium-ai";
 const TRUSTED_REMOTES: [&str; 4] = [
     "https://github.com/Ag3nt47/consilium-ai",
@@ -54,6 +56,9 @@ struct Candidate {
     last_attempt_ms: Option<u64>,
     #[serde(default)]
     pr_url: Option<String>,
+    /// Recorded by the running offline build, not by the staging script.
+    #[serde(default)]
+    installed_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -260,6 +265,45 @@ fn lock(data: &Path) -> Option<QueueLock> {
     Some(QueueLock(path))
 }
 
+fn record_installed_build(ledger: &mut Ledger, running: &crate::build_id::Build, at: u64) -> bool {
+    if !running.reproducible() || running.commit.len() < 7 {
+        return false;
+    }
+    let mut changed = false;
+    for candidate in &mut ledger.candidates {
+        if candidate.installed_at_ms.is_none()
+            && candidate.state != "published"
+            && valid(candidate)
+            && candidate.version == running.version
+            && candidate.build_number == running.number
+            && candidate
+                .commit
+                .get(..running.commit.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&running.commit))
+        {
+            candidate.installed_at_ms = Some(at);
+            candidate.detail =
+                "The exact offline build started; waiting to reconnect to GitHub.".into();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// A successful UI conversation load confirms that the running candidate reached the app.
+pub fn note_conversation_loaded(data: &Path) {
+    if CONVERSATION_LOADED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(_lock) = lock(data) else { return };
+    let Ok(mut ledger) = read_ledger(data) else {
+        return;
+    };
+    if record_installed_build(&mut ledger, &crate::build_id::Build::this(), now_ms()) {
+        let _ = write_ledger(data, &ledger);
+    }
+}
+
 pub fn status(data: &Path) -> Status {
     let ledger = match read_ledger(data) {
         Ok(ledger) => ledger,
@@ -279,11 +323,16 @@ pub fn status(data: &Path) -> Status {
             "failed" => status.failed += 1,
             _ => status.failed += 1,
         }
+        let detail = if candidate.state == "pending" && candidate.installed_at_ms.is_none() {
+            "Built and staged locally; waiting for this build to start.".into()
+        } else {
+            candidate.detail
+        };
         status.items.push(Item {
             commit: short(&candidate.commit),
             branch: candidate.publish_branch,
             state: candidate.state,
-            detail: candidate.detail,
+            detail,
             pr_url: candidate.pr_url,
         });
     }
@@ -460,66 +509,101 @@ fn tell(engine: &Arc<crate::engine::Engine>, text: &str) {
     }
 }
 
+fn retry_due(candidate: &Candidate, now: u64) -> bool {
+    candidate.installed_at_ms.is_some()
+        && matches!(
+            candidate.state.as_str(),
+            "pending" | "publishing" | "failed"
+        )
+        && candidate
+            .last_attempt_ms
+            .is_none_or(|at| now.saturating_sub(at) >= RETRY_AFTER_MS)
+}
+
+fn begin_publish(data: &Path) -> Option<Candidate> {
+    if !CONVERSATION_LOADED.load(Ordering::Acquire) {
+        return None;
+    }
+    let _lock = lock(data)?;
+    let mut ledger = read_ledger(data).ok()?;
+    let now = now_ms();
+    let mut changed = record_installed_build(&mut ledger, &crate::build_id::Build::this(), now);
+    let mut attempt = None;
+    for candidate in &mut ledger.candidates {
+        if !retry_due(candidate, now) {
+            continue;
+        }
+        changed = true;
+        candidate.last_attempt_ms = Some(now);
+        if !valid(candidate) {
+            candidate.state = "failed".into();
+            candidate.detail = "Candidate metadata failed validation; it was not pushed.".into();
+            continue;
+        }
+        candidate.state = "publishing".into();
+        candidate.detail = "Checking GitHub and publishing the immutable candidate branch.".into();
+        attempt = Some(candidate.clone());
+        // Only one candidate per pass since they share connectivity and authentication.
+        break;
+    }
+    if changed {
+        write_ledger(data, &ledger).ok()?;
+    }
+    attempt
+}
+
+fn finish_publish(
+    data: &Path,
+    attempt: &Candidate,
+    result: Result<String, PublishError>,
+) -> Option<String> {
+    let _lock = lock(data)?;
+    let mut ledger = read_ledger(data).ok()?;
+    let candidate = ledger.candidates.iter_mut().find(|candidate| {
+        candidate.commit == attempt.commit
+            && candidate.publish_branch == attempt.publish_branch
+            && candidate.state == "publishing"
+            && candidate.last_attempt_ms == attempt.last_attempt_ms
+    })?;
+    let url = match result {
+        Ok(url) => {
+            candidate.state = "published".into();
+            candidate.detail =
+                "Pushed after reconnection; awaiting GitHub CI and council review before main."
+                    .into();
+            candidate.pr_url = Some(url.clone());
+            Some(url)
+        }
+        Err(PublishError::Waiting(error)) => {
+            candidate.state = "pending".into();
+            candidate.detail = format!(
+                "Built and installed locally; GitHub is unavailable, so publication remains queued: {}",
+                bounded(&error)
+            );
+            None
+        }
+        Err(PublishError::Failed(error)) => {
+            candidate.state = "failed".into();
+            candidate.detail = format!("Publish is queued for retry: {}", bounded(&error));
+            None
+        }
+    };
+    write_ledger(data, &ledger).ok()?;
+    url
+}
+
 async fn process(engine: &Arc<crate::engine::Engine>, data: &Path) {
-    let Some(_lock) = lock(data) else { return };
-    let Ok(mut ledger) = read_ledger(data) else {
+    let Some(attempt) = begin_publish(data) else {
         return;
     };
-    for index in 0..ledger.candidates.len() {
-        let retry = matches!(
-            ledger.candidates[index].state.as_str(),
-            "pending" | "publishing" | "failed"
-        ) && ledger.candidates[index]
-            .last_attempt_ms
-            .is_none_or(|at| now_ms().saturating_sub(at) >= RETRY_AFTER_MS);
-        if !retry {
-            continue;
-        }
-        if !valid(&ledger.candidates[index]) {
-            ledger.candidates[index].state = "failed".into();
-            ledger.candidates[index].detail =
-                "Candidate metadata failed validation; it was not pushed.".into();
-            ledger.candidates[index].last_attempt_ms = Some(now_ms());
-            let _ = write_ledger(data, &ledger);
-            continue;
-        }
-        ledger.candidates[index].state = "publishing".into();
-        ledger.candidates[index].detail =
-            "GitHub is reachable; publishing the immutable candidate branch.".into();
-        ledger.candidates[index].last_attempt_ms = Some(now_ms());
-        if write_ledger(data, &ledger).is_err() {
-            return;
-        }
-        let result = publish(&ledger.candidates[index]).await;
-        match result {
-            Ok(url) => {
-                ledger.candidates[index].state = "published".into();
-                ledger.candidates[index].detail =
-                    "Pushed after reconnection; awaiting GitHub CI and council review before main."
-                        .into();
-                ledger.candidates[index].pr_url = Some(url.clone());
-                tell(engine, &format!(
-                    "Offline update {} reconnected and opened {url}. Its exact commit was pushed to `{}`; GitHub CI and independent review still gate `main`.",
-                    short(&ledger.candidates[index].commit), ledger.candidates[index].publish_branch
-                ));
-            }
-            Err(PublishError::Waiting(error)) => {
-                ledger.candidates[index].state = "pending".into();
-                ledger.candidates[index].detail = format!(
-                    "Built and installed locally; GitHub is unavailable, so publication remains queued: {}",
-                    bounded(&error)
-                );
-            }
-            Err(PublishError::Failed(error)) => {
-                ledger.candidates[index].state = "failed".into();
-                ledger.candidates[index].detail =
-                    format!("Publish is queued for retry: {}", bounded(&error));
-            }
-        }
-        let _ = write_ledger(data, &ledger);
-        // Connectivity and GitHub authentication are shared by every candidate. Try one per pass
-        // so an offline computer never queues dozens of two-minute probes back-to-back.
-        break;
+    // Keep the crash-recoverable ledger unlocked across network calls. If GitHub creates
+    // the PR before the process exits, the next attempt finds it by the same branch.
+    let result = publish(&attempt).await;
+    if let Some(url) = finish_publish(data, &attempt, result) {
+        tell(engine, &format!(
+            "Offline update {} reconnected with PR {url}. Its exact commit was pushed to `{}`; GitHub CI and independent review still gate `main`.",
+            short(&attempt.commit), attempt.publish_branch
+        ));
     }
 }
 
@@ -567,6 +651,7 @@ mod tests {
             detail: "waiting".into(),
             last_attempt_ms: None,
             pr_url: None,
+            installed_at_ms: None,
         }
     }
 
@@ -627,6 +712,37 @@ mod tests {
             Some("https://github.com/Ag3nt47/consilium-ai/pull/1")
         );
         first.state = "failed".into();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exact_running_build_unlocks_publish_across_a_restart() {
+        let root = std::env::temp_dir().join(format!(
+            "consilium-offline-update-install-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut ledger = Ledger {
+            version: LEDGER_VERSION,
+            candidates: vec![candidate()],
+        };
+        let mut running = crate::build_id::Build {
+            version: "0.3.77".into(),
+            number: 900,
+            commit: "bbbbbbbbbbbb".into(),
+        };
+        assert!(!retry_due(&ledger.candidates[0], 5));
+        assert!(!record_installed_build(&mut ledger, &running, 5));
+        running.commit = "aaaaaaaaaaaa+dirty".into();
+        assert!(!record_installed_build(&mut ledger, &running, 5));
+        running.commit = "aaaaaaaaaaaa".into();
+        assert!(record_installed_build(&mut ledger, &running, 5));
+        write_ledger(&root, &ledger).unwrap();
+
+        let mut loaded = read_ledger(&root).unwrap();
+        running.number -= 1;
+        assert!(!record_installed_build(&mut loaded, &running, 10));
+        assert_eq!(loaded.candidates[0].installed_at_ms, Some(5));
+        assert!(retry_due(&loaded.candidates[0], 10));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

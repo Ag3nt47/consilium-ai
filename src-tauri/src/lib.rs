@@ -692,7 +692,12 @@ fn new_conversation(state: State<AppState>) -> Result<ConversationMeta, String> 
 #[tauri::command]
 async fn load_conversation(state: State<'_, AppState>, id: String) -> Result<Vec<Event>, String> {
     let engine = state.engine.clone();
-    ui_request::blocking(move || load_reconciled_conversation(&engine, &id)).await
+    ui_request::blocking(move || {
+        let events = load_reconciled_conversation(&engine, &id)?;
+        offline_update::note_conversation_loaded(&engine.data);
+        Ok(events)
+    })
+    .await
 }
 
 #[tauri::command]
