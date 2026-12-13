@@ -1,6 +1,6 @@
-name: Windows candidate installer
+name: Exact app acceptance candidate
 
-# Builds one immutable Windows installer for acceptance tests which must happen before a PR can
+# Builds an immutable macOS app or Windows installer for acceptance before a PR can
 # merge. The dispatch accepts only an exact commit with a successful CI run. It never creates or
 # edits a GitHub release, and every job has read-only repository permissions.
 on:
@@ -10,13 +10,18 @@ on:
         description: Full 40-character commit SHA whose CI run passed
         required: true
         type: string
+      platform:
+        description: Candidate operating system
+        type: choice
+        options: [windows, macos]
+        default: windows
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: windows-candidate-${{ inputs.candidate_sha }}
+  group: exact-candidate-${{ inputs.candidate_sha }}-${{ inputs.platform }}
   cancel-in-progress: false
 
 jobs:
@@ -54,6 +59,7 @@ jobs:
 
   build:
     needs: verify
+    if: inputs.platform == 'windows'
     runs-on: windows-latest
     permissions:
       contents: read
@@ -126,6 +132,57 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: Consilium-Windows-candidate-${{ needs.verify.outputs.sha }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 14
+
+
+  build-macos:
+    needs: verify
+    if: inputs.platform == 'macos'
+    runs-on: macos-15-intel
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ hashFiles('.cargo/config.toml') }}
+          # Candidate commits may be unmerged. They may read existing caches for speed, but must
+          # never write build state that a later release job could restore.
+          save-if: false
+      - run: node scripts/check-secrets.mjs
+      - run: npm ci
+      - name: Recheck cross-OS parity
+        run: node scripts/update-match.mjs
+      - name: Build Intel macOS acceptance app
+        run: npm run app:build:mac
+      - name: Collect and hash the candidate
+        env:
+          CANDIDATE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          app="$(find src-tauri/target -type d -path '*/bundle/macos/Consilium.app' -print -quit)"
+          test -n "$app"
+          test -x "$app/Contents/MacOS/consilium"
+          mkdir -p candidate
+          ditto -c -k --keepParent "$app" candidate/Consilium-macOS-Intel.zip
+          printf '%s\n' "$CANDIDATE_SHA" > candidate/CANDIDATE_COMMIT.txt
+          (cd candidate && shasum -a 256 Consilium-macOS-Intel.zip > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Consilium-macOS-Intel-candidate-${{ needs.verify.outputs.sha }}
           path: candidate/
           if-no-files-found: error
           retention-days: 14
