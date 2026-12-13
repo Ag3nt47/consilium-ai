@@ -225,6 +225,14 @@ pub struct PlanReceipt {
     pub skipped: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoardDelta {
+    pub added: usize,
+    pub completed: usize,
+    pub dropped: usize,
+    pub changed: bool,
+}
+
 /// A change to the board, from a `TASK:` line or the app.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -707,7 +715,15 @@ fn trim_replica(stored: &mut StoredBoard) -> Result<(), String> {
 
 /// Merges a linked computer's full state. Task and deletion revisions are compared separately,
 /// so snapshots can be replayed in any order and both computers converge after offline edits.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn merge_snapshot(conversations: &Path, snapshot: &ReplicaSnapshot) -> Result<bool, String> {
+    Ok(merge_snapshot_with_delta(conversations, snapshot)?.changed)
+}
+
+pub fn merge_snapshot_with_delta(
+    conversations: &Path,
+    snapshot: &ReplicaSnapshot,
+) -> Result<BoardDelta, String> {
     validate_snapshot(snapshot)?;
     let _guard = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
@@ -758,10 +774,36 @@ pub fn merge_snapshot(conversations: &Path, snapshot: &ReplicaSnapshot) -> Resul
     trim_replica(&mut stored)?;
     rebuild_board(&mut stored);
     if stored == before {
-        return Ok(false);
+        return Ok(BoardDelta::default());
     }
+    let added = stored
+        .records
+        .keys()
+        .filter(|key| !before.records.contains_key(*key))
+        .count();
+    let completed = stored
+        .records
+        .iter()
+        .filter(|(key, record)| {
+            record.task.status == Status::Done
+                && before
+                    .records
+                    .get(*key)
+                    .is_some_and(|old| old.task.status != Status::Done)
+        })
+        .count();
+    let dropped = before
+        .records
+        .keys()
+        .filter(|key| !stored.records.contains_key(*key) && stored.tombstones.contains_key(*key))
+        .count();
     save_stored(conversations, &stored)?;
-    Ok(true)
+    Ok(BoardDelta {
+        added,
+        completed,
+        dropped,
+        changed: true,
+    })
 }
 
 /// "claude-lukes-mbp" -> ("claude", "lukes-mbp"), for a known AI on another computer.
@@ -959,6 +1001,155 @@ fn save_stored(conversations: &Path, stored: &StoredBoard) -> Result<(), String>
     crate::store::write_atomic(&path(conversations, ""), &text).map_err(|e| e.to_string())
 }
 
+/// Repairs legacy or partially-written local records before they are offered to another
+/// computer. Incoming snapshots remain strict and fail closed; this path only handles state that
+/// this installation already owns. One bad record must never suppress the rest of the board.
+fn repair_local_replica(stored: &mut StoredBoard) -> Result<bool, String> {
+    let before_replica = stored.replica.clone();
+    let before_counter = stored.counter;
+    let before_records = stored.records.clone();
+    let before_tombstones = stored.tombstones.clone();
+    if !valid_replica_id(&stored.replica) {
+        stored.replica = new_replica();
+    }
+    let mut next_id = stored
+        .next_floor
+        .max(stored.preferred_floor)
+        .max(
+            stored
+                .records
+                .values()
+                // `task.id` is the materialized collision-free display number. Advancing the
+                // preferred floor from it on every load would move an offline collision again
+                // after each restart. Only stable preferred ids reserve repair allocations.
+                .map(|record| record.preferred_id)
+                .chain(
+                    stored
+                        .tombstones
+                        .values()
+                        .map(|tombstone| tombstone.preferred_id),
+                )
+                .max()
+                .unwrap_or(0),
+        );
+    // A recovered revision must be newer than every readable local revision.
+    let highest_valid_counter = stored
+        .records
+        .values()
+        .map(|record| record.revision.counter)
+        .chain(
+            stored
+                .tombstones
+                .values()
+                .map(|tombstone| tombstone.revision.counter),
+        )
+        .filter(|counter| *counter < u64::MAX)
+        .max()
+        .unwrap_or(0);
+    stored.counter = if stored.counter == u64::MAX {
+        highest_valid_counter
+    } else {
+        stored.counter.max(highest_valid_counter)
+    };
+
+    let mut allocated_id = false;
+    let mut allocate_id = |next: &mut u32| -> Result<u32, String> {
+        *next = next
+            .checked_add(1)
+            .ok_or("The task board ran out of task numbers while repairing local state")?;
+        allocated_id = true;
+        Ok(*next)
+    };
+    let mut records = BTreeMap::new();
+    let mut used = HashSet::new();
+    for (stored_key, mut record) in std::mem::take(&mut stored.records) {
+        let mut changed = false;
+        let title = clean(&record.task.title).unwrap_or_else(|| "Recovered task".into());
+        let owner = record.task.owner.as_deref().and_then(clean);
+        let note = record.task.note.as_deref().and_then(clean);
+        let by = clean(&record.task.by).unwrap_or_else(|| "consilium".into());
+        if record.task.title != title
+            || record.task.owner != owner
+            || record.task.note != note
+            || record.task.by != by
+        {
+            record.task.title = title;
+            record.task.owner = owner;
+            record.task.note = note;
+            record.task.by = by;
+            changed = true;
+        }
+        if record.preferred_id == 0 {
+            record.preferred_id = if record.task.id > 0 {
+                record.task.id
+            } else {
+                allocate_id(&mut next_id)?
+            };
+            changed = true;
+        }
+        let identity_ok = stored_key == record.key
+            && valid_record_key(&record.key)
+            && used.insert(record.key.clone());
+        let revision_ok = valid_replica_id(&record.revision.replica)
+            && record.revision.counter > 0
+            && record.revision.counter < u64::MAX;
+        if !identity_ok {
+            let revision = tick(stored)?;
+            let key = new_key(stored, &revision);
+            used.insert(key.clone());
+            record.key = key;
+            record.revision = revision;
+        } else if changed || !revision_ok {
+            record.revision = tick(stored)?;
+        }
+        // Rebuild assigns the display id from the stable preferred id.
+        record.task.id = record.preferred_id;
+        records.insert(record.key.clone(), record);
+    }
+
+    let mut tombstones = BTreeMap::new();
+    for (stored_key, mut tombstone) in std::mem::take(&mut stored.tombstones) {
+        // An invalid deletion key cannot identify what it deleted. Discard only that corrupt
+        // tombstone; valid tasks and deletions continue to synchronize.
+        if stored_key != tombstone.key || !valid_record_key(&tombstone.key) {
+            continue;
+        }
+        if tombstone.preferred_id == 0 {
+            tombstone.preferred_id = allocate_id(&mut next_id)?;
+        }
+        if !valid_replica_id(&tombstone.revision.replica)
+            || tombstone.revision.counter == 0
+            || tombstone.revision.counter == u64::MAX
+        {
+            tombstone.revision = tick(stored)?;
+        }
+        tombstones.insert(tombstone.key.clone(), tombstone);
+    }
+    // A key cannot be both live and deleted in a transmitted snapshot. Keep its newest state.
+    for key in records
+        .keys()
+        .filter(|key| tombstones.contains_key(*key))
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        if tombstones[&key].revision >= records[&key].revision {
+            records.remove(&key);
+        } else {
+            tombstones.remove(&key);
+        }
+    }
+    stored.records = records;
+    stored.tombstones = tombstones;
+    if allocated_id {
+        stored.next_floor = stored.next_floor.max(next_id);
+        stored.preferred_floor = stored.preferred_floor.max(next_id);
+    }
+    Ok(stored.replica != before_replica
+        || stored.counter != before_counter
+        || stored.records != before_records
+        || stored.tombstones != before_tombstones)
+}
+
 fn load_stored(conversations: &Path) -> Result<StoredBoard, String> {
     let board_path = path(conversations, "");
     let mut stored = match std::fs::read_to_string(&board_path) {
@@ -987,6 +1178,7 @@ fn load_stored(conversations: &Path) -> Result<StoredBoard, String> {
         changed = true;
     }
     changed |= initialize_records(&mut stored)?;
+    changed |= repair_local_replica(&mut stored)?;
     let record_count = stored.records.len();
     trim_replica(&mut stored)?;
     changed |= record_count != stored.records.len();
@@ -2382,6 +2574,57 @@ mod tests {
         assert_eq!(load(&conversations, "after-restart"), board);
         assert!(snapshot_chunks(&snapshot(&conversations).unwrap()).unwrap().len() >= 2);
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn one_dirty_local_record_is_repaired_without_suppressing_the_board() {
+        let directory = dir();
+        apply(
+            &directory,
+            "chat",
+            "human",
+            &[
+                Op::Add {
+                    title: "Keep this task".into(),
+                    owner: None,
+                    priority: Priority::Normal,
+                },
+                Op::Add {
+                    title: "Repair this task".into(),
+                    owner: None,
+                    priority: Priority::Normal,
+                },
+            ],
+        )
+        .unwrap();
+        let board_path = path(&directory, "");
+        let mut stored: StoredBoard =
+            serde_json::from_slice(&std::fs::read(&board_path).unwrap()).unwrap();
+        stored.replica = "not a valid replica id".into();
+        stored.counter = u64::MAX;
+        let (_, dirty) = stored.records.iter_mut().next_back().unwrap();
+        dirty.task.title = "  `Repair   this task`  ".into();
+        dirty.task.note = Some("  extra    detail  ".into());
+        dirty.revision.counter = u64::MAX;
+        std::fs::write(&board_path, serde_json::to_vec_pretty(&stored).unwrap()).unwrap();
+
+        let snapshot = snapshot(&directory).unwrap();
+        assert_eq!(snapshot.tasks.len(), 2);
+        assert!(snapshot_chunks(&snapshot).is_ok());
+        let repaired: StoredBoard =
+            serde_json::from_slice(&std::fs::read(&board_path).unwrap()).unwrap();
+        assert!(valid_replica_id(&repaired.replica));
+        assert!(repaired.counter < u64::MAX);
+        assert!(repaired
+            .records
+            .values()
+            .all(|record| record.revision.counter > 0 && record.revision.counter < u64::MAX));
+        assert!(repaired
+            .records
+            .values()
+            .any(|record| record.task.title == "Repair this task"
+                && record.task.note.as_deref() == Some("extra detail")));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

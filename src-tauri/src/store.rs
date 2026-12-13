@@ -158,6 +158,31 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+fn source_order_key(event: &Event) -> &str {
+    event
+        .source_event
+        .as_deref()
+        .and_then(|source| source.rsplit('/').next())
+        .filter(|source| !source.is_empty())
+        .unwrap_or(event.id.as_str())
+}
+
+/// Orders an in-memory transcript by the messages' original journal times. Reconnect imports are
+/// appended to the local crash-safe log, so their local sequence numbers describe arrival order;
+/// `ts` and the stable source identity describe the conversation order shared by both computers.
+pub fn order_chronologically(events: &mut [Event]) {
+    events.sort_by(|left, right| {
+        let time = match (left.ts, right.ts) {
+            (a, b) if a > 0 && b > 0 => a.cmp(&b),
+            _ => left.seq.cmp(&right.seq),
+        };
+        if time != std::cmp::Ordering::Equal {
+            return time;
+        }
+        source_order_key(left).cmp(source_order_key(right))
+    });
+}
+
 /// Conversation ids are UUIDs we generate; anything else is refused so an id can never name a path.
 pub fn valid_id(id: &str) -> bool {
     id.len() == 36
@@ -716,14 +741,27 @@ impl Store {
         via: Option<&str>,
         source_event: Option<&str>,
     ) -> Result<Event, String> {
-        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, source_event.map(String::from))
+        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, source_event.map(String::from), None)
     }
 
     /// A Consilium note written for the turn answering the human messages `about` (their event
     /// ids), so later actions on those messages (deleting one) can find what the turn did even
     /// when newer messages arrived before the note.
     pub fn append_note_about(&self, id: &str, sender: &str, text: &str, about: Vec<String>) -> Result<Event, String> {
-        self.append_full(id, sender, "system", vec![], text, None, vec![], about, None, false, None)
+        self.append_full(
+            id,
+            sender,
+            "system",
+            vec![],
+            text,
+            None,
+            vec![],
+            about,
+            None,
+            false,
+            None,
+            None,
+        )
     }
 
     pub fn append_with_usage(
@@ -735,7 +773,7 @@ impl Store {
         text: &str,
         usage: Option<TokenUsage>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None)
+        self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None, None)
     }
 
     /// A message copied from a linked computer. Its REQUEST lines get no buttons here: the
@@ -751,7 +789,7 @@ impl Store {
         via: Option<String>,
         source_event: Option<String>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, None, vec![], vec![], via, true, source_event)
+        self.append_full(id, sender, kind, to, text, None, vec![], vec![], via, true, source_event, None)
     }
 
     /// A message copied from a linked computer together with files that were copied into this
@@ -769,24 +807,55 @@ impl Store {
         via: Option<String>,
         source_event: Option<String>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, None, attachments, vec![], via, true, source_event)
+        self.append_full(id, sender, kind, to, text, None, attachments, vec![], via, true, source_event, None)
+    }
+
+    /// Historical messages keep the owning computer's bounded wall-clock time so divergent
+    /// offline transcripts can be presented in time order after reconnecting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_imported_with_attachments_at(
+        &self,
+        id: &str,
+        sender: &str,
+        kind: &str,
+        to: Vec<String>,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        via: Option<String>,
+        source_event: Option<String>,
+        timestamp: u64,
+    ) -> Result<Event, String> {
+        self.append_full(
+            id,
+            sender,
+            kind,
+            to,
+            text,
+            None,
+            attachments,
+            vec![],
+            via,
+            true,
+            source_event,
+            Some(timestamp),
+        )
     }
 
     /// A provider error scoped to the human message in the request's transcript.
     pub fn append_request_error(&self, id: &str, sender: &str, text: &str, context: Vec<String>) -> Result<Event, String> {
-        self.append_full(id, sender, "error", vec![], text, None, vec![], context, None, false, None)
+        self.append_full(id, sender, "error", vec![], text, None, vec![], context, None, false, None, None)
     }
 
     /// Records the messages that were handed to an AI in one compact, hidden receipt event.
     pub fn append_seen(&self, id: &str, sender: &str, seen: Vec<String>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None)
+        self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None, None)
     }
 
     /// Records the provider usage for a deliberately hidden reply such as `WAIT:`. Reusing the
     /// hidden receipt kind keeps it out of the UI and AI transcript while usage reports still sum
     /// it. An empty `seen` list distinguishes it from a read receipt.
     pub fn append_hidden_usage(&self, id: &str, sender: &str, usage: Option<TokenUsage>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None)
+        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -803,6 +872,7 @@ impl Store {
         via: Option<String>,
         foreign: bool,
         source_event: Option<String>,
+        timestamp: Option<u64>,
     ) -> Result<Event, String> {
         Self::check(id)?;
         // Everything in a conversation is sent to every AI's provider, so secrets are masked first.
@@ -827,7 +897,7 @@ impl Store {
         let event = Event {
             id: uuid::Uuid::new_v4().to_string(),
             seq: last + 1,
-            ts: now_ms(),
+            ts: timestamp.unwrap_or_else(now_ms),
             conversation: id.to_string(),
             sender: sender.to_string(),
             kind: kind.to_string(),
@@ -849,7 +919,7 @@ impl Store {
         f.sync_data().map_err(|e| e.to_string())?;
         drop(f);
         if let Ok(mut meta) = self.meta(id) {
-            meta.updated = event.ts;
+            meta.updated = meta.updated.max(event.ts);
             if meta.title == "New conversation" && sender == "human" {
                 meta.title = clean_title(text);
             }
@@ -948,6 +1018,52 @@ fn last_seq_within(path: &Path, first_window: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_transcripts_use_original_time_instead_of_arrival_sequence() {
+        let (store, dir) = temp_store();
+        let conversation = store.create("Offline edits").unwrap().id;
+        store.append_imported_with_attachments_at(
+            &conversation,
+            "human",
+            "message",
+            vec![],
+            "arrived first",
+            vec![],
+            Some("PC".into()),
+            Some("ev:pc/c".into()),
+            300,
+        ).unwrap();
+        store.append_imported_with_attachments_at(
+            &conversation,
+            "human",
+            "message",
+            vec![],
+            "arrived second",
+            vec![],
+            Some("PC".into()),
+            Some("ev:pc/a".into()),
+            100,
+        ).unwrap();
+        store.append_imported_with_attachments_at(
+            &conversation,
+            "claude",
+            "message",
+            vec![],
+            "arrived third",
+            vec![],
+            Some("PC".into()),
+            Some("ev:pc/b".into()),
+            200,
+        ).unwrap();
+        let mut events = store.load(&conversation).unwrap();
+        order_chronologically(&mut events);
+        assert_eq!(
+            events.iter().map(|event| event.text.as_str()).collect::<Vec<_>>(),
+            vec!["arrived second", "arrived third", "arrived first"],
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_deleted_human_message_leaves_every_load_but_not_the_log() {

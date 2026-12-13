@@ -11,9 +11,21 @@ const RECEIPT_LIFETIME: Duration = Duration::from_secs(90);
 /// Deletions carried in one probe or request (the newest ones when there are more).
 const MAX_RETRACTED: usize = 256;
 static NOTIFIER: OnceLock<Box<dyn Fn() + Send + std::marker::Sync>> = OnceLock::new();
+static FOCUS_NOTIFIER: OnceLock<Box<dyn Fn(ReconnectFocus) + Send + std::marker::Sync>> = OnceLock::new();
+static RECONNECT_NOTIFIER: OnceLock<Box<dyn Fn(ReconnectSyncStatus) + Send + std::marker::Sync>> = OnceLock::new();
 
 pub fn set_sync_notifier(notify: Box<dyn Fn() + Send + std::marker::Sync>) {
     let _ = NOTIFIER.set(notify);
+}
+
+pub fn set_focus_notifier(notify: Box<dyn Fn(ReconnectFocus) + Send + std::marker::Sync>) {
+    let _ = FOCUS_NOTIFIER.set(notify);
+}
+
+pub fn set_reconnect_notifier(
+    notify: Box<dyn Fn(ReconnectSyncStatus) + Send + std::marker::Sync>,
+) {
+    let _ = RECONNECT_NOTIFIER.set(notify);
 }
 
 fn changed() {
@@ -57,10 +69,16 @@ pub(super) struct Reconciliation {
     epochs: Mutex<HashMap<String, u64>>,
     /// Page writes serialize without holding the mirrors/status mutex during disk reads.
     pub(super) receiving: Mutex<()>,
-    rotation: Mutex<usize>,
+    /// Each peer starts a new transport session at the newest chat, independently of other peers.
+    rotations: Mutex<HashMap<String, (u64, usize)>>,
+    /// The newest verified owner chat learned from each peer in its current transport session.
+    focus_heads: Mutex<HashMap<String, FocusHead>>,
     offsets: Mutex<HashMap<(String, u64), u64>>,
     /// A restart scans a mirror once; later probes read only newly appended complete lines.
     local_scans: Mutex<HashMap<String, LocalScan>>,
+    /// One visible reconnect lifecycle per authenticated transport generation.
+    reconnect_sessions: Mutex<HashMap<String, ReconnectSession>>,
+    task_changes: Mutex<HashMap<String, TaskChanges>>,
 }
 
 impl Reconciliation {
@@ -93,6 +111,89 @@ pub struct ConversationSyncStatus {
     pub shared: bool,
     pub connected: bool,
     pub synced: bool,
+}
+
+/// The chat every window should open after a linked-computer reconnect has reconciled its newest
+/// conversation. `updated` is the owning computer's journal time, not the time this copy arrived.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ReconnectFocus {
+    pub conversation: String,
+    pub updated: u64,
+}
+
+/// Visible lifecycle for a linked computer returning after an outage or app restart.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ReconnectSyncStatus {
+    pub node: String,
+    pub peer: String,
+    /// `syncing`, `complete`, or `failed`.
+    pub phase: String,
+    pub detail: String,
+}
+
+struct ReconnectSession {
+    generation: u64,
+    peer: String,
+    phase: String,
+    started: Instant,
+}
+
+/// A completed reconnect lifecycle is final for its authenticated transport generation. Routine
+/// chat traffic after convergence must not turn the badge back into a timeout failure.
+fn reconnect_terminal(
+    status: &ReconnectSession,
+    board_error: Option<&str>,
+    synced: bool,
+    elapsed: Duration,
+) -> Option<(&'static str, String)> {
+    if status.phase == "complete" {
+        return None;
+    }
+    if let Some(error) = board_error {
+        Some(("failed", format!("Task sync failed: {error}. Consilium will retry.")))
+    } else if synced {
+        Some(("complete", String::new()))
+    } else if elapsed >= Duration::from_secs(180) {
+        Some(("failed", "Sync is taking longer than expected. Consilium is still retrying.".into()))
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct TaskChanges {
+    generation: u64,
+    added: usize,
+    completed: usize,
+    dropped: usize,
+}
+
+pub(super) fn record_task_changes(
+    sync: &Sync,
+    node: &str,
+    generation: u64,
+    delta: crate::tasks::BoardDelta,
+) {
+    let mut changes = sync.reconciliation.task_changes.lock().unwrap();
+    let entry = changes.entry(node.to_string()).or_default();
+    if entry.generation != generation {
+        *entry = TaskChanges {
+            generation,
+            ..TaskChanges::default()
+        };
+    }
+    entry.added = entry.added.saturating_add(delta.added);
+    entry.completed = entry.completed.saturating_add(delta.completed);
+    entry.dropped = entry.dropped.saturating_add(delta.dropped);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FocusHead {
+    session: u64,
+    conversation: String,
+    canonical: String,
+    updated: u64,
+    notified: bool,
 }
 
 /// UI polling reads small metadata plus in-memory receipts, never whole conversation logs.
@@ -144,6 +245,9 @@ pub fn conversation_sync_status() -> HashMap<String, ConversationSyncStatus> {
 struct Item {
     seq: u64,
     id: String,
+    /// Original journal time. Older peers omit it and are filed at arrival time.
+    #[serde(default)]
+    ts: u64,
     sender: String,
     #[serde(default)]
     to: Vec<String>,
@@ -179,6 +283,9 @@ struct Frame {
     events: Vec<Item>,
     #[serde(default)]
     attachment_version: u32,
+    /// Owning computer's last journal activity time. Older builds omit it and do not auto-focus.
+    #[serde(default)]
+    updated: u64,
     /// Canonical ids (`ev:<node>/<id>`) of the human messages the sender has deleted. Carried by
     /// the owner's probe and the mirror's request, which hold no messages, so a deletion missed
     /// while a computer was offline or the link was off is applied on the next reconnect.
@@ -188,9 +295,10 @@ struct Frame {
 
 impl Frame {
     fn new(kind: &str, meta: crate::store::ConversationMeta, request: String, target: u64) -> Self {
+        let updated = meta.updated;
         Self { kind: kind.into(), conversation: meta.id, request, title: meta.title,
             title_version: meta.title_version, after: 0, through: 0, target, complete: false, events: vec![],
-            attachment_version: ATTACHMENT_VERSION, retracted: vec![] }
+            attachment_version: ATTACHMENT_VERSION, updated, retracted: vec![] }
     }
 
     fn value(&self) -> Result<Value, String> {
@@ -199,6 +307,268 @@ impl Frame {
             return Err("chat reconciliation frame exceeds its byte limit".into());
         }
         Ok(value)
+    }
+}
+
+/// `poll` sends each peer's newest owner chat first in a new transport session. Remember that head
+/// when its probe arrives, rather than whichever (possibly shorter) chat happens to finish first.
+fn expect_reconnect_focus(
+    sync: &Sync,
+    node: &str,
+    session: u64,
+    local: &str,
+    remote: &str,
+    updated: u64,
+) {
+    if updated == 0 || updated > crate::store::now_ms().saturating_add(24 * 60 * 60 * 1000) {
+        return;
+    }
+    let mut heads = sync.reconciliation.focus_heads.lock().unwrap();
+    if heads.get(node).is_some_and(|head| head.session == session) { return; }
+    heads.insert(node.to_string(), FocusHead {
+        session,
+        conversation: local.to_string(),
+        canonical: format!("{node}/{remote}"),
+        updated,
+        notified: false,
+    });
+}
+
+/// Once the expected head is fully verified, compare all current peer heads with this computer's
+/// owned chats. Every reconnected window then chooses the same canonical newest conversation, and
+/// the session-scoped receipt prevents background reconciliation from repeatedly stealing focus.
+fn reconnect_focus(
+    sync: &Sync,
+    node: &str,
+    session: u64,
+    local: &str,
+    remote: &str,
+    updated: u64,
+) -> Option<ReconnectFocus> {
+    let mut heads = sync.reconciliation.focus_heads.lock().unwrap();
+    let canonical = format!("{node}/{remote}");
+    let head = heads.get_mut(node)?;
+    if head.session != session || head.conversation != local || head.canonical != canonical
+        || head.updated != updated || head.notified
+    { return None; }
+    head.notified = true;
+
+    let me = sync.me.lock().unwrap().clone();
+    let mut winner = sync.store.list().into_iter()
+        .filter(|meta| !sync.is_mirror(&meta.id))
+        .map(|meta| (meta.updated, format!("{me}/{}", meta.id), meta.id))
+        .max();
+    for head in heads.values() {
+        let candidate = (head.updated, head.canonical.clone(), head.conversation.clone());
+        if winner.as_ref().is_none_or(|current| candidate > *current) {
+            winner = Some(candidate);
+        }
+    }
+    let (updated, _, conversation) = winner?;
+    Some(ReconnectFocus { conversation, updated })
+}
+
+fn notify_reconnect_focus(
+    sync: &Sync,
+    node: &str,
+    session: u64,
+    local: &str,
+    remote: &str,
+    updated: u64,
+) {
+    let Some(focus) = reconnect_focus(sync, node, session, local, remote, updated) else { return };
+    if let Some(notify) = FOCUS_NOTIFIER.get() { notify(focus); }
+}
+
+fn peer_conversations(sync: &Sync, node: &str) -> Vec<String> {
+    let mut conversations: Vec<String> = sync
+        .store
+        .list()
+        .into_iter()
+        .filter(|meta| !sync.is_mirror(&meta.id))
+        .map(|meta| meta.id)
+        .collect();
+    let mirrors = sync.mirrors.lock().unwrap();
+    conversations.extend(
+        mirrors
+            .map
+            .iter()
+            .filter(|(origin, _)| {
+                origin
+                    .split_once('/')
+                    .is_some_and(|(owner, _)| owner == node)
+            })
+            .map(|(_, local)| local.clone()),
+    );
+    conversations.sort();
+    conversations.dedup();
+    conversations
+}
+
+fn peer_chats_synced(sync: &Sync, link: &crate::link::Link, node: &str, session: u64) -> bool {
+    if !link.peer_queue_idle(node) {
+        return false;
+    }
+    let conversations = peer_conversations(sync, node);
+    let epochs: HashMap<_, _> = conversations
+        .iter()
+        .map(|local| (local.clone(), sync.reconciliation.epoch(local)))
+        .collect();
+    let (unsent, pending, uncertain) = {
+        let mirrors = sync.mirrors.lock().unwrap();
+        (
+            mirrors.chat_unsent.clone(),
+            mirrors.chat_pending.clone(),
+            mirrors.chat_uncertain.clone(),
+        )
+    };
+    let pending_replies = sync.sent.lock().unwrap().clone();
+    let progress = sync.reconciliation.progress.lock().unwrap();
+    conversations.iter().all(|local| {
+        unsent
+            .get(local)
+            .is_none_or(HashSet::is_empty)
+            && pending
+                .get(local)
+                .is_none_or(HashSet::is_empty)
+            && uncertain
+                .get(local)
+                .is_none_or(HashSet::is_empty)
+            && !pending_replies
+                .iter()
+                .any(|(conversation, _)| conversation == local)
+            && progress.get(&(local.clone(), node.to_string())).is_some_and(|receipt| {
+                receipt.verified
+                    && receipt.session == session
+                    && epochs.get(local) == Some(&receipt.epoch)
+            })
+    })
+}
+
+/// Publishes exactly one reconnect notice, a persistent syncing state, and one terminal state for
+/// each authenticated transport generation. Completion requires both every known chat and the
+/// current universal task-board fingerprint to have drained through the peer's durable queue.
+pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
+    let peers: Vec<_> = link
+        .status()
+        .peers
+        .into_iter()
+        .filter(|peer| peer.connected)
+        .filter_map(|peer| {
+            link.session_generation(&peer.node_id)
+                .map(|generation| (peer.node_id, peer.name, generation))
+        })
+        .collect();
+    let connected: HashSet<_> = peers.iter().map(|(node, _, _)| node.clone()).collect();
+    let mut notices = Vec::new();
+    let mut notes = Vec::new();
+    let mut sessions = sync.reconciliation.reconnect_sessions.lock().unwrap();
+    sessions.retain(|node, _| connected.contains(node));
+    for (node, peer, generation) in peers {
+        let fresh = sessions
+            .get(&node)
+            .is_none_or(|status| status.generation != generation);
+        if fresh {
+            sessions.insert(
+                node.clone(),
+                ReconnectSession {
+                    generation,
+                    peer: peer.clone(),
+                    phase: "syncing".into(),
+                    started: Instant::now(),
+                },
+            );
+            notices.push(ReconnectSyncStatus {
+                node: node.clone(),
+                peer: peer.clone(),
+                phase: "syncing".into(),
+                detail: "Device reconnected. Syncing chats and tasks…".into(),
+            });
+        }
+        let Some(status) = sessions.get_mut(&node) else {
+            continue;
+        };
+        let board_error = sync.board_error.lock().unwrap().clone()
+            .or_else(|| sync.board_receive_errors.lock().unwrap().get(&node).cloned())
+            .or_else(|| sync.board_peer_errors.lock().unwrap().get(&node).cloned());
+        let synced = sync.board_synced_with(link, &node).unwrap_or(false)
+            && peer_chats_synced(sync, link, &node, generation);
+        let terminal = reconnect_terminal(status, board_error.as_deref(), synced, status.started.elapsed())
+            .map(|(phase, detail)| {
+                if phase != "complete" { return (phase, detail); }
+                let chats = peer_conversations(sync, &node).len();
+                let tasks = crate::tasks::load(sync.store.dir(), "").tasks.len();
+                ("complete", format!("Sync complete: {chats} chats and {tasks} tasks are current."))
+            });
+        if let Some((phase, detail)) = terminal {
+            if status.phase != phase {
+                status.phase = phase.into();
+                if phase == "complete" {
+                    let changes = sync
+                        .reconciliation
+                        .task_changes
+                        .lock()
+                        .unwrap()
+                        .remove(&node)
+                        .filter(|changes| changes.generation == generation);
+                    if let Some(changes) = changes.filter(|changes| {
+                        changes.added + changes.completed + changes.dropped > 0
+                    }) {
+                        // Put the summary directly under the peer's newest reconciled chat. The
+                        // older copy has just received its missed messages there; choosing the
+                        // newest arbitrary local owner chat could put the note in an unrelated
+                        // conversation.
+                        let conversation = {
+                            sync.reconciliation
+                                .focus_heads
+                                .lock()
+                                .unwrap()
+                                .get(&node)
+                                .filter(|head| head.session == generation)
+                                .map(|head| head.conversation.clone())
+                        }
+                        .or_else(|| {
+                            peer_conversations(sync, &node)
+                                .into_iter()
+                                .filter_map(|conversation| {
+                                    sync.store
+                                        .meta(&conversation)
+                                        .ok()
+                                        .map(|meta| (meta.updated, conversation))
+                                })
+                                .max()
+                                .map(|(_, conversation)| conversation)
+                        });
+                        if let Some(conversation) = conversation {
+                            notes.push((
+                                conversation,
+                                format!(
+                                    "Reconnect sync from {}: {} task(s) added, {} completed, and {} dropped. Missed messages were merged in time order.",
+                                    status.peer, changes.added, changes.completed, changes.dropped
+                                ),
+                            ));
+                        }
+                    }
+                }
+                notices.push(ReconnectSyncStatus {
+                    node: node.clone(),
+                    peer: status.peer.clone(),
+                    phase: phase.into(),
+                    detail,
+                });
+            }
+        }
+    }
+    drop(sessions);
+    if let Some(note) = sync.sync_note.get() {
+        for (conversation, text) in notes {
+            note(&conversation, &text);
+        }
+    }
+    if let Some(notify) = RECONNECT_NOTIFIER.get() {
+        for notice in notices {
+            notify(notice);
+        }
     }
 }
 
@@ -217,26 +587,40 @@ fn progress(sync: &Sync, local: &str, peer: &str, frame: &Frame, session: u64, v
 /// Periodic inventory is small, rotates through every conversation and repairs existing shares.
 /// Legacy peers ignore these unknown Chat kinds and never earn a green synchronization receipt.
 pub(super) fn poll(sync: &Sync, link: &crate::link::Link) {
-    if link.connected_peer_ids().is_empty() { return; }
+    let sessions: Vec<_> = link.status().peers.into_iter()
+        .filter(|peer| peer.connected)
+        .filter_map(|peer| link.session_generation(&peer.node_id).map(|session| (peer.node_id, session, peer.queued)))
+        .collect();
+    if sessions.is_empty() {
+        sync.reconciliation.rotations.lock().unwrap().clear();
+        sync.reconciliation.focus_heads.lock().unwrap().clear();
+        return;
+    }
     retry_failed(sync, link);
     // Keep an in-flight file page's nonce while its chunks drain, including on a slow link.
     // Snapshot once for the whole inventory: checking after each head would admit only one chat.
-    let connected: Vec<_> = link.status().peers.into_iter()
-        .filter(|peer| peer.connected && peer.queued == 0).map(|peer| peer.node_id).collect();
+    let connected: Vec<_> = sessions.iter().filter(|(_, _, queued)| *queued == 0)
+        .map(|(node, session, _)| (node.clone(), *session)).collect();
     if connected.is_empty() { return; }
     let conversations: Vec<_> = sync.store.list().into_iter().filter(|meta| !sync.is_mirror(&meta.id)).collect();
     if conversations.is_empty() { return; }
-    let start = {
-        let mut rotation = sync.reconciliation.rotation.lock().unwrap();
-        let start = *rotation % conversations.len();
-        *rotation = (start + CATCH_UP) % conversations.len();
-        start
-    };
-    for meta in conversations.iter().cycle().skip(start).take(CATCH_UP.min(conversations.len())) {
+    let connected_nodes: HashSet<_> = sessions.iter().map(|(node, _, _)| node.as_str()).collect();
+    sync.reconciliation.rotations.lock().unwrap().retain(|node, _| connected_nodes.contains(node.as_str()));
+    sync.reconciliation.focus_heads.lock().unwrap().retain(|node, head| {
+        sessions.iter().any(|(connected, session, _)| connected == node && *session == head.session)
+    });
+    for (node, session) in connected {
+        let start = {
+            let mut rotations = sync.reconciliation.rotations.lock().unwrap();
+            let entry = rotations.entry(node.clone()).or_insert((session, 0));
+            if entry.0 != session { *entry = (session, 0); }
+            let start = entry.1 % conversations.len();
+            entry.1 = (start + CATCH_UP) % conversations.len();
+            start
+        };
         // Only owners initiate checkpoints. Competing mirror polls would replace each other's
         // nonces indefinitely; offline mirror title edits return in the owner's request/ACK loop.
-        for node in connected.iter().cloned() {
-            let Some(session) = link.session_generation(&node) else { continue };
+        for meta in conversations.iter().cycle().skip(start).take(CATCH_UP.min(conversations.len())) {
             let target = sync.store.last_seq(&meta.id);
             let mut frame = Frame::new("chat_sync_probe", meta.clone(), uuid::Uuid::new_v4().to_string(), target);
             frame.retracted = sync.retracted_sources(&meta.id, &node, MAX_RETRACTED);
@@ -244,7 +628,7 @@ pub(super) fn poll(sync: &Sync, link: &crate::link::Link) {
             progress(sync, &meta.id, &node, &frame, session, false, sync.reconciliation.epoch(&meta.id));
             if link.send_connected_to(&node, PacketKind::Chat, payload).is_ok() {
                 let mut mirrors = sync.mirrors.lock().unwrap();
-                mirrors.shared_with.entry(meta.id.clone()).or_default().insert(node);
+                mirrors.shared_with.entry(meta.id.clone()).or_default().insert(node.clone());
                 let _ = sync.save(&mirrors);
             }
         }
@@ -275,7 +659,7 @@ fn retry_failed(sync: &Sync, link: &crate::link::Link) {
                 sender: event.sender.clone(), kind: "message".into(), to: event.to.clone(), text: event.text.clone(),
                 via: None, owner: Some(node.clone()), history: vec![],
                 attachments: prepared.into_iter().map(|attachment| attachment.file).collect(),
-                attachments_omitted: omitted, attachment_chunk: None,
+                attachments_omitted: omitted, attachment_chunk: None, board_sync: None,
             });
             let Ok(payload) = payload else { continue };
             if !chunks.into_iter().all(|chunk| link.send_connected_to(&node, PacketKind::Chat, chunk).is_ok())
@@ -338,7 +722,7 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<(Frame, Vec<Value>), St
         let manifests = prepared.iter().map(|attachment| attachment.file.clone()).collect();
         let attachment_chunks = sync.attachment_packets(&event, &prepared);
         let source = event.source_event.clone().unwrap_or_else(|| format!("ev:{}/{}", sync.me.lock().unwrap(), event.id));
-        let item = Item { seq: event.seq, id: event.id, sender: event.sender, to: event.to,
+        let item = Item { seq: event.seq, id: event.id, ts: event.ts, sender: event.sender, to: event.to,
             text: event.text, via: event.via, source_event: Some(source),
             attachments: manifests, attachments_omitted: omitted };
         let item_bytes = serde_json::to_vec(&item).map_err(|error| error.to_string())?.len();
@@ -582,6 +966,9 @@ pub(super) fn receive(
         "chat_sync_probe" | "chat_sync_page" => {
             let _receiving = sync.reconciliation.receiving.lock().unwrap();
             let Some(local) = local_mirror(sync, node, &frame)? else { return Ok(None) };
+            if frame.kind == "chat_sync_probe" {
+                expect_reconnect_focus(sync, node, session, &local, &frame.conversation, frame.updated);
+            }
             let key = format!("{node}/{}", frame.conversation);
             if frame.kind == "chat_sync_probe" || frame.complete {
                 if let Err(error) = recover_local_pending(sync, &local, &key) {
@@ -650,6 +1037,7 @@ pub(super) fn receive(
                     || frame.complete != (frame.through == frame.target)
                     || frame.events.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
                     || frame.events.iter().any(|item| item.seq <= frame.after || item.seq > frame.through
+                        || item.ts > crate::store::now_ms().saturating_add(24 * 60 * 60 * 1000)
                         || !known_sender(&item.sender) || item.id.len() > 128
                         || item.source_event.as_ref().is_some_and(|source| !source.starts_with("ev:") || source.len() > 300))
                 { return Err("out-of-order chat reconciliation page".into()); }
@@ -696,8 +1084,13 @@ pub(super) fn receive(
                             } else { saved }
                         } else {
                             let attachments = take_page_files(sync, node, &local, &item.attachments)?;
-                            let saved = sync.store.append_imported_with_attachments(&local, &item.sender, "message", item.to.clone(), &item.text,
-                                attachments, via, Some(source.clone()))?;
+                            let timestamp = if item.ts > 0 {
+                                item.ts
+                            } else {
+                                crate::store::now_ms()
+                            };
+                            let saved = sync.store.append_imported_with_attachments_at(&local, &item.sender, "message", item.to.clone(), &item.text,
+                                attachments, via, Some(source.clone()), timestamp)?;
                             last = Some(saved.clone());
                             saved
                         }
@@ -729,9 +1122,13 @@ pub(super) fn receive(
                 let verified = frame.complete && epoch == sync.reconciliation.epoch(&local)
                     && !regressed && local_pending_clear(sync, &local) && response.title == frame.title && response.title_version == frame.title_version;
                 if frame.complete { response.complete = verified; }
+                let focus = verified.then(|| (frame.conversation.clone(), frame.updated));
                 drop(_receiving);
                 send(response.value()?)?;
                 progress(sync, &local, node, &response, session, verified, epoch);
+                if let Some((remote, updated)) = focus {
+                    notify_reconnect_focus(sync, node, session, &local, &remote, updated);
+                }
             }
         }
         _ => return Ok(None),
@@ -755,6 +1152,75 @@ mod tests {
         *owner.me.lock().unwrap() = "owner-node".into();
         *mirror.me.lock().unwrap() = "mirror-node".into();
         (root, owner, mirror, conversation)
+    }
+
+    #[test]
+    fn completed_reconnect_does_not_regress_when_later_chat_traffic_is_pending() {
+        let completed = ReconnectSession {
+            generation: 7,
+            peer: "PC".into(),
+            phase: "complete".into(),
+            started: Instant::now(),
+        };
+        assert_eq!(
+            reconnect_terminal(
+                &completed,
+                Some("a later background packet is still queued"),
+                false,
+                Duration::from_secs(181),
+            ),
+            None,
+        );
+
+        let failed = ReconnectSession {
+            generation: 7,
+            peer: "PC".into(),
+            phase: "failed".into(),
+            started: Instant::now(),
+        };
+        assert_eq!(
+            reconnect_terminal(&failed, None, true, Duration::from_secs(181)),
+            Some(("complete", String::new())),
+            "a failed attempt may still recover once both peers confirm convergence",
+        );
+    }
+
+    #[test]
+    fn reconnect_focus_waits_for_the_expected_newest_chat_and_fires_once_per_session() {
+        let root = std::env::temp_dir().join(format!("chat-reconnect-focus-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::new(root.join("conversations")).unwrap());
+        let sync = Sync::new(store.clone(), &root);
+        *sync.me.lock().unwrap() = "local-node".into();
+        let local = store.create("Local work").unwrap();
+        let mirror = store.create("Remote work").unwrap();
+        sync.mirrors.lock().unwrap().map.insert("remote-node/remote-chat".into(), mirror.id.clone());
+        sync.remember_mirror("remote-node", "remote-chat", &mirror.id);
+
+        let remote_updated = local.updated + 1;
+        expect_reconnect_focus(&sync, "remote-node", 7, &mirror.id, "remote-chat", remote_updated);
+        assert_eq!(
+            reconnect_focus(&sync, "remote-node", 7, &mirror.id, "another-chat", remote_updated),
+            None,
+            "a shorter chat that finishes first cannot take the reconnect focus",
+        );
+        assert_eq!(
+            reconnect_focus(&sync, "remote-node", 7, &mirror.id, "remote-chat", remote_updated),
+            Some(ReconnectFocus { conversation: mirror.id.clone(), updated: remote_updated }),
+        );
+        assert_eq!(
+            reconnect_focus(&sync, "remote-node", 7, &mirror.id, "remote-chat", remote_updated),
+            None,
+            "routine reconciliation cannot steal focus again in the same session",
+        );
+
+        let older_remote = local.updated.saturating_sub(1).max(1);
+        expect_reconnect_focus(&sync, "remote-node", 8, &mirror.id, "remote-chat", older_remote);
+        assert_eq!(
+            reconnect_focus(&sync, "remote-node", 8, &mirror.id, "remote-chat", older_remote),
+            Some(ReconnectFocus { conversation: local.id, updated: local.updated }),
+            "the newest locally owned chat wins when the peer head is older",
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn packet(node: &str, payload: Value) -> PeerPacket {
@@ -892,7 +1358,14 @@ mod tests {
         let sent = repair(&owner, &mirror, &conversation);
         assert!(sent.iter().filter(|frame| frame["kind"] == "chat_sync_page").count() > 1);
         let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
-        assert_eq!(mirror.store.load(&local).unwrap().len(), HISTORY_LIMIT + 17);
+        let owner_history = owner.store.load(&conversation).unwrap();
+        let mirror_history = mirror.store.load(&local).unwrap();
+        assert_eq!(mirror_history.len(), HISTORY_LIMIT + 17);
+        assert_eq!(
+            mirror_history.iter().map(|event| event.ts).collect::<Vec<_>>(),
+            owner_history.iter().map(|event| event.ts).collect::<Vec<_>>(),
+            "historical messages retain the owner's time for chronological transcript merging",
+        );
         assert_eq!(mirror.store.meta(&local).unwrap().title, "Shared plans");
         assert!(owner.reconciliation.progress.lock().unwrap().get(&(conversation.clone(), "mirror-node".into())).unwrap().verified);
         assert!(mirror.reconciliation.progress.lock().unwrap().get(&(local.clone(), "owner-node".into())).unwrap().verified);

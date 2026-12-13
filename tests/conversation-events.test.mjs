@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mergeConversationEvent } from "../src/conversation-events.mjs";
+import { mergeConversationEvent, orderConversationEvents } from "../src/conversation-events.mjs";
 
 const message = { id: "message", conversation: "chat", seq: 1, sender: "human", kind: "message",
   text: "A shared document", source_event: "ev:origin/message", requests: [], attachments: [] };
@@ -29,4 +29,18 @@ test("new messages still append once and repeated history stays in its original 
   assert.deepEqual(mergeConversationEvent([message], next), [message, next]);
   const original = [message, next];
   assert.equal(mergeConversationEvent(original, message), original);
+});
+
+test("offline messages are inserted by their original time with a stable source tie-break", () => {
+  const earlier = { ...message, id: "local-a", source_event: "ev:pc/origin-a", seq: 4, ts: 100 };
+  const later = { ...message, id: "local-b", source_event: "ev:mac/origin-b", seq: 1, ts: 300 };
+  const middle = { ...message, id: "local-c", source_event: "ev:pc/origin-c", seq: 5, ts: 200 };
+  assert.deepEqual(
+    mergeConversationEvent([earlier, later], middle).map((event) => event.id),
+    ["local-a", "local-c", "local-b"],
+  );
+  assert.deepEqual(
+    orderConversationEvents([{ ...later, ts: 100 }, earlier]).map((event) => event.id),
+    ["local-a", "local-b"],
+  );
 });
