@@ -1013,7 +1013,7 @@ function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forec
   const model = usage?.model;
   const plan = usage?.overall?.windows ?? (model ? [] : usage?.windows ?? []);
   return (
-    <div className="usage-meter" title="How much of this AI's plan allowance is left, and when each limit resets">
+    <div className="usage-meter">
       <UsagePeriod agent={agent} label="Current session" windows={plan.filter((window) => usagePeriod(window) === "session")} />
       <UsagePeriod agent={agent} label="Overall weekly" windows={plan.filter((window) => usagePeriod(window) === "weekly")} />
       {plan.filter((window) => usagePeriod(window) === "other").map((window, index) => (
