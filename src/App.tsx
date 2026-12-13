@@ -132,9 +132,6 @@ const nextBackdrop = (mode: BackdropMode): BackdropMode => mode === "rain" ? "st
 
 type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; autoApplyUi: boolean; showComposerTools: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs };
 const PREFS_KEY = "consilium.prefs";
-/** macOS shows one update button in the main window: no banner, no separate Request / Apply /
- *  Update Now buttons and no sidebar emblem. Updates there come from GitHub's releases. */
-const ONE_UPDATE_CONTROL = OS === "mac";
 const REQUEST_FLOOR_KEY = "consilium.request-floor.v2";
 
 function loadPrefs(): Prefs {
@@ -3413,7 +3410,7 @@ export default function App() {
     return note;
   }
 
-  // The one update button (macOS): what it shows now, and what a click does.
+  // The unified update button across all OSes: what it shows now, and what a click does.
   const oneUpdate = updateControl({
     updating,
     staged: staged?.version ?? null,
@@ -3757,7 +3754,6 @@ export default function App() {
             </div>
             <div className="brand-tagline">A council of minds</div>
           </div>
-          {updatePhase && !ONE_UPDATE_CONTROL && <UpdateEmblem phase={updatePhase} version={downloadingVersion} className="brand-update" />}
           {downloadingUpdate && (
             <span className="visually-hidden" role="status">
               {updateEmblemLabel("downloading", downloadingVersion)}
@@ -4062,17 +4058,6 @@ export default function App() {
         className={`main ${wallpaper && prefs.bingWallpaper && !prefs.backdrop.enabled ? "has-wallpaper" : ""}`}
         style={wallpaper && prefs.bingWallpaper ? ({ "--bing-wallpaper": `url(${wallpaper.data_url})` } as React.CSSProperties) : undefined}
       >
-        {update && !ONE_UPDATE_CONTROL && (
-          <div className="banner">
-            Consilium {update.latest} {update.unreleased ? "is on GitHub, with no installer yet" : "is available"} (you have {update.current}).
-            <button title="Open the new version on GitHub" className="link" onClick={() => openUrl(update.url)}>
-              {update.unreleased ? "View on GitHub" : "View release"}
-            </button>
-            <button title="Hide this notice until the next check" className="link" onClick={() => setUpdate(null)}>
-              Later
-            </button>
-          </div>
-        )}
         <header className="topbar">
           <div className="title-block">
             {meta
@@ -4498,56 +4483,16 @@ export default function App() {
               onRequestConsiliumUpdate={() => void requestUpdate()}
               onUpdateAll={updateAllProjects}
             >
-            {ONE_UPDATE_CONTROL ? (
-              <button
-                type="button"
-                className={`btn small update-control update-control-${oneUpdate.tone}`}
-                disabled={!oneUpdate.action || requestingUpdate}
-                onClick={() => void useOneUpdate()}
-                title={oneUpdate.title}
-              >
-                <UpdateEmblem phase={oneUpdate.emblem} version={downloadingVersion} />
-                <span>{oneUpdate.label}</span>
-              </button>
-            ) : (
-              <>
-              <button
-                type="button"
-                className="btn small request-update"
-                disabled={updating || requestingUpdate || (!staged && !stagedUi && (!current || !members.length))}
-                onClick={requestUpdate}
-                title={
-                  staged
-                    ? `Install ${staged.version} now (pauses the AIs and restarts; their work resumes after)`
-                    : stagedUi
-                      ? "Load the staged screen update in place, with no restart"
-                      : "Nothing is staged: ask the AIs to find, build and stage the next update"
-                }
-              >
-                {requestingUpdate ? "Requesting…" : "Request App Update"}
-              </button>
-              {stagedUi && !staged && !prefs.autoApplyUi && (
-                <button
-                  className="btn small update-now"
-                  disabled={updating}
-                  onClick={() => void applyUi()}
-                  title="Load the new screen in place, with no restart. The AIs keep working; if the new screen doesn't start, the previous one comes back by itself."
-                >
-                  {updating ? "Applying…" : "Apply Now · instant"}
-                </button>
-              )}
-              {staged && (
-                <button
-                  className="btn small update-now"
-                  disabled={updating}
-                  onClick={updateNow}
-                  title={`Pause the AIs, install ${staged.version} (now ${staged.current}) and restart. Their work resumes after the restart.`}
-                >
-                  {updating ? "Updating…" : `Update Now · ${staged.version}`}
-                </button>
-              )}
-              </>
-            )}
+            <button
+              type="button"
+              className={`btn small update-control update-control-${oneUpdate.tone}`}
+              disabled={!oneUpdate.action || requestingUpdate}
+              onClick={() => void useOneUpdate()}
+              title={oneUpdate.title}
+            >
+              <UpdateEmblem phase={oneUpdate.emblem} version={downloadingVersion} />
+              <span>{oneUpdate.label}</span>
+            </button>
             </UpdateMenu>
             {current && chatAutoRun && (
               <button
@@ -5187,14 +5132,14 @@ export default function App() {
               </span>
             </div>
             {downloadError && <p className="error small" role="status">{downloadError}</p>}
-            {!ONE_UPDATE_CONTROL && <div className="row wrap">
+            <div className="row wrap">
               <button className="btn ghost" disabled={requestingInstallers} onClick={() => void buildInstallers()}>
                 {requestingInstallers ? "Requesting installer builds…" : "Build draft installers"}
               </button>
               <button className="link" onClick={() => openUrl("https://github.com/Ag3nt47/consilium-ai/actions/workflows/release.yml")}>
                 Installer builds
               </button>
-            </div>}
+            </div>
             {installerRequest && (
               <p className="muted small" role="status">
                 {installerRequest.message}{" "}
