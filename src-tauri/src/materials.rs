@@ -188,8 +188,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exports_reject_a_real_symbolic_link_without_changing_its_target() {
-        use std::os::unix::fs::symlink;
+        verify_symbolic_link_rejection(|target, link| std::os::unix::fs::symlink(target, link));
+    }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires permission to create a Windows file symbolic link"]
+    fn windows_exports_reject_a_real_symbolic_link_without_changing_its_target() {
+        verify_symbolic_link_rejection(|target, link| std::os::windows::fs::symlink_file(target, link));
+    }
+
+    #[cfg(any(unix, windows))]
+    fn verify_symbolic_link_rejection(
+        symlink: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) {
         let directory =
             std::env::temp_dir().join(format!("consilium-material-link-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
