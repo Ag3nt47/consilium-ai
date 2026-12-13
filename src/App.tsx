@@ -1070,6 +1070,96 @@ function resetTime(ts: number): string {
   return d.toDateString() === new Date().toDateString() ? time : `${day(d)} ${time}`;
 }
 
+/** One compact folder button expands the three controls that used to crowd each council card. */
+function CouncilControlTree({ agent, children, onClose }: { agent: AgentInfo; children: React.ReactNode; onClose: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => {
+    setOpen(false);
+    onClose();
+  }, [onClose]);
+
+  const place = useCallback(() => {
+    const rect = trigger.current?.getBoundingClientRect();
+    if (!rect) return;
+    const width = Math.min(244, window.innerWidth - 24);
+    const height = panel.current?.getBoundingClientRect().height ?? 170;
+    const left = rect.right + 8 + width <= window.innerWidth - 10
+      ? rect.right + 8
+      : Math.max(10, rect.left - width - 8);
+    const top = Math.max(10, Math.min(rect.top - 4, window.innerHeight - height - 10));
+    setPosition({ left, top });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [open, place]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (target instanceof Element && target.closest(".picker-popover")) return;
+      if (!trigger.current?.contains(target) && !panel.current?.contains(target)) close();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        close();
+        trigger.current?.focus();
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open, close]);
+
+  return (
+    <div className="council-box-controls">
+      <button
+        ref={trigger}
+        type="button"
+        className="council-control-trigger"
+        aria-label={`Open actions for ${agent.name}`}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        title={`Open ${agent.name} controls`}
+        onClick={() => {
+          if (open) close();
+          else setOpen(true);
+        }}
+      >
+        <span className="council-control-folder" aria-hidden="true">▣</span>
+        <span className="council-control-chevron" aria-hidden="true">‹</span>
+      </button>
+      {open && position && createPortal(
+        <div
+          ref={panel}
+          className="council-control-panel folder-panel"
+          style={{ position: "fixed", left: position.left, top: position.top, zIndex: 70 }}
+        >
+          <div className="folder-panel-head">{agent.name} controls</div>
+          <div className="council-control-list" role="menu" aria-label={`${agent.name} controls`}>
+            {children}
+          </div>
+        </div>,
+        document.body,
+      )}
+    </div>
+  );
+}
+
 function AgentDot({
   agent,
   onSetup,
@@ -1081,6 +1171,7 @@ function AgentDot({
   isFrozen,
   load,
   controls,
+  onControlsClose,
 }: {
   agent: AgentInfo;
   onSetup: (a: AgentInfo) => void;
@@ -1094,6 +1185,8 @@ function AgentDot({
   load?: number;
   /** Stop/start, model and access buttons, drawn inside the card's right edge. */
   controls?: React.ReactNode;
+  /** Clears any nested picker state when the card's control tree closes. */
+  onControlsClose?: () => void;
 }) {
   const state = agentState(agent);
   const dotClass = isFrozen
@@ -1197,7 +1290,7 @@ function AgentDot({
         {agent.model && <span className="model-tag" style={{ color: "#3b82f6" }}> · {agent.model}</span>}
         {agent.access !== "chat" && <span className="access-tag"> · {ACCESS_LEVELS.find((l) => l.id === agent.access)?.name}</span>}
       </span>
-      {controls && <div className="council-box-controls">{controls}</div>}
+      {controls && <CouncilControlTree agent={agent} onClose={onControlsClose ?? (() => undefined)}>{controls}</CouncilControlTree>}
     </div>
   );
 }
@@ -3877,39 +3970,59 @@ export default function App() {
                   isWorking={isWorking}
                   isFrozen={isFrozen}
                   load={agentLoad}
+                  onControlsClose={() => {
+                    setOpenModelPicker(null);
+                    setOpenAccessPicker(null);
+                    setPickerAnchorRect(null);
+                  }}
                   controls={<>
                   <button
                     type="button"
-                    className="link"
+                    role="menuitem"
+                    className="council-control-action power"
                     disabled={!current}
                     onClick={() => void toggleOn(a.id)}
                     title={off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat: it won't be asked here, even when @mentioned or by auto-continue`}
                     aria-label={off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat`}
-                    style={{ color: off ? "#2e9d4f" : "#d64545", fontSize: 11, lineHeight: 1, padding: "1px 4px", flex: "none" }}
+                    style={{ color: off ? "#2e9d4f" : "#d64545" }}
                   >
-                    {off ? "\u25B6" : "\u25A0"}
+                    <span className="council-control-icon" aria-hidden="true">{off ? "\u25B6" : "\u25A0"}</span>
+                    <span className="council-control-text">
+                      <b>{off ? "Start in this chat" : "Stop in this chat"}</b>
+                      <small>{off ? "Include this AI again" : "Pause without removing it"}</small>
+                    </span>
                   </button>
 
                   <button
                     type="button"
-                    className="link model-picker-btn"
+                    role="menuitem"
+                    className="council-control-action model-picker-btn"
                     onClick={(e) => toggleModelPicker(a.id, e.currentTarget)}
                     title={`Model: ${a.model || "Default"} (click to choose model)`}
                     aria-label={`Model picker for ${a.name}`}
-                    style={{ color: "#3b82f6", fontSize: 10, lineHeight: 1, padding: "1px 4px", flex: "none" }}
                   >
-                    {"\u25C6"}
+                    <span className="council-control-icon model" aria-hidden="true">{"\u25C6"}</span>
+                    <span className="council-control-text">
+                      <b>Model</b>
+                      <small>{a.model || "Default model"}</small>
+                    </span>
+                    <span className="council-control-caret" aria-hidden="true">‹</span>
                   </button>
 
                   <button
                     type="button"
-                    className="link access-picker-btn"
+                    role="menuitem"
+                    className="council-control-action access-picker-btn"
                     onClick={(e) => toggleAccessPicker(a.id, e.currentTarget)}
                     title={`Access: ${ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access} (click to choose access level)`}
                     aria-label={`Access picker for ${a.name}`}
-                    style={{ color: "#22c55e", fontSize: 10, lineHeight: 1, padding: "1px 4px", flex: "none" }}
                   >
-                    {"\u25CF"}
+                    <span className="council-control-icon access" aria-hidden="true">{"\u25CF"}</span>
+                    <span className="council-control-text">
+                      <b>Access</b>
+                      <small>{ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access}</small>
+                    </span>
+                    <span className="council-control-caret" aria-hidden="true">‹</span>
                   </button>
 
                   {openModelPicker === a.id && pickerAnchorRect &&
