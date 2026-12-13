@@ -290,6 +290,7 @@ mod tests {
             windows: windows.clone(),
             model: None,
             overall: Some(UsageMeter { label: "ChatGPT".into(), remaining_percent: overall_left, windows, shared: false }),
+            resets_available: None,
         };
         let mut s = crate::usage::Snapshot::default();
         s.agents.insert("gpt".into(), status);

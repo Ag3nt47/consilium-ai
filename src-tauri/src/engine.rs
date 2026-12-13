@@ -21,7 +21,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -83,6 +83,8 @@ pub trait Ui: Send + Sync + 'static {
     fn event(&self, e: &Event);
     fn turn(&self, t: TurnState);
     fn activity(&self, activity: &AgentActivity);
+    /// The one network-wide task board changed, regardless of which conversation caused it.
+    fn task_board_changed(&self) {}
 }
 
 pub type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -109,6 +111,17 @@ struct Running {
     /// The newest event checked for messages sent from the other process. Locked while such a
     /// message is joined into the turn, so `watch` and the turn's end never both take it, or miss it.
     cursor: Arc<Mutex<u64>>,
+    /// The newest event when the turn began; the human message it answers is at or before it.
+    start: u64,
+    /// The turn's round allowance, reused if a newer message is restarted after a deletion.
+    rounds: u32,
+}
+
+/// Whether a turn that began when `start` was the newest event is answering the human message
+/// at `seq` (already removed from `events`): it is the turn's newest human message at the start
+/// (no other human message between it and `start`), or it arrived while the turn was running.
+fn turn_answers(events: &[Event], start: u64, seq: u64) -> bool {
+    seq > start || !events.iter().any(|e| e.seq > seq && e.seq <= start && e.sender == "human" && e.kind == "message")
 }
 
 /// One machine-wide local-AI slot. OS file locks are shared by the desktop app and terminal
@@ -160,6 +173,8 @@ pub struct Engine {
     pub config: Arc<Config>,
     pub journal: Arc<Journal>,
     pub memory: Arc<Memory>,
+    /// Seeded once when the engine opens; answers only refresh the index they actually need.
+    skill_library: PathBuf,
     pub bench: Arc<Bench>,
     pub(crate) usage_refresh: tokio::sync::Mutex<Option<crate::usage::Snapshot>>,
     pub ui: Arc<dyn Ui>,
@@ -179,12 +194,21 @@ impl Engine {
         crate::apiagent::init(data.join("api-keys.json"));
         crate::customai::init(data.join("custom-ais.json"));
         let agent_slot_limit = crate::pressure::parallel_agent_limit();
+        let skill_library = crate::skills::ensure_library(data);
+        let config = Arc::new(Config::load(data.join("council.json")));
+        let local: Vec<String> = crate::customai::list()
+            .into_iter()
+            .filter(|a| crate::localpower::controlled(a.id))
+            .map(|a| a.id.to_string())
+            .collect();
+        let _ = config.join_local_models(&local);
         Ok(Engine {
             data: data.to_path_buf(),
             store: Arc::new(Store::new(data.join("conversations"))?),
-            config: Arc::new(Config::load(data.join("council.json"))),
+            config,
             journal: Arc::new(Journal::load(data.join("turns.json"))),
             memory: Arc::new(Memory::new(data.join("memory.md"))),
+            skill_library,
             bench: Arc::new(Bench::with_usage(data.to_path_buf())),
             usage_refresh: tokio::sync::Mutex::new(None),
             ui,
@@ -238,6 +262,21 @@ impl Engine {
         rounds: u32,
         via: Option<&str>,
     ) -> Result<Event, String> {
+        self.send_via_source(id, text, attachments, targets, rounds, via, None)
+    }
+
+    /// Preserves a linked human message's identity before any UI observer or council can see it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_via_source(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        targets: Vec<String>,
+        rounds: u32,
+        via: Option<&str>,
+        source_event: Option<&str>,
+    ) -> Result<Event, String> {
         if crate::peer_sync::is_mirror(id) {
             // Another computer owns this conversation: it records the message and answers.
             if !attachments.is_empty() {
@@ -287,7 +326,7 @@ impl Engine {
         // message in the log before it has been marked as local.
         let event = {
             let mut mine = self.mine.lock().unwrap();
-            let event = self.store.append_with_attachments_via(id, targets.clone(), text, attachments, via)?;
+            let event = self.store.append_with_attachments_via_source(id, targets.clone(), text, attachments, via, source_event)?;
             mine.insert(event.id.clone());
             event
         };
@@ -455,7 +494,23 @@ impl Engine {
                 let candidates = self.automatic_members(id, &members);
                 let board = crate::tasks::load(self.store.dir(), id);
                 let local = crate::autocontinue::local_board(&board, &candidates, &prompt::here_slug());
-                let wake = crate::autocontinue::wake(&[], &local, &candidates, false, |agent| {
+                let eligible = crate::autocontinue::wake(&[], &local, &candidates, false, |agent| {
+                    self.store.is_waiting(id, agent)
+                });
+                let capacity = crate::task_balance::capacities(
+                    &crate::usage::load(&self.data), &eligible.woken, store::now_ms());
+                let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity);
+                let dispatch = match crate::task_balance::dispatch_snapshot(
+                    &self.data, self.store.dir(), &ready, &capacity) {
+                    Ok(dispatch) => dispatch,
+                    Err(_) => {
+                        self.recheck_auto_continue(id);
+                        return;
+                    }
+                };
+                let dispatch = crate::autocontinue::local_board(
+                    &dispatch, &candidates, &prompt::here_slug());
+                let wake = crate::autocontinue::wake(&[], &dispatch, &candidates, false, |agent| {
                     self.store.is_waiting(id, agent)
                 });
                 select_tier_targets(&wake.woken, agents::is_local_id, |_| true)
@@ -483,7 +538,7 @@ impl Engine {
             let mut pending = Pending::new(id, targets, LINKED_ROUNDS);
             // Earlier work can finish after this message arrives. It belongs to the old turn;
             // only answers produced after this fresh start consume the new linked budget.
-            let cursor = self.store.load(id).unwrap_or_default().last().map_or(event.seq, |e| e.seq.max(event.seq));
+            let cursor = self.store.last_seq(id).max(event.seq);
             pending.after = Some(cursor);
             self.begin(&mut running, pending, lock, cursor);
             return;
@@ -541,33 +596,33 @@ impl Engine {
                     !crate::switched::is_off(self.store.dir(), conversation, agent)
                 })
         });
-        select_tier_targets(
-            &ready,
-            |owner| crate::tasks::owner_agent(owner).is_some_and(crate::agents::is_local_id),
-            |_| true,
-        )
+        ready
     }
 
-    /// Reassigns unfinished tasks whose owners are benched. Mirrors ask the computer that owns
-    /// the shared board to perform the same authenticated change, so ownership never forks.
-    fn reassign_exhausted_tasks(self: &Arc<Self>, conversation: &str, exhausted: &[String]) -> Result<Option<Event>, String> {
+    /// Reassigns unfinished tasks whose owners are benched. The universal board is writable on
+    /// every computer, so a mirrored conversation uses the same local mutation and replication.
+    fn reassign_exhausted_tasks(
+        self: &Arc<Self>,
+        conversation: &str,
+        exhausted: &[String],
+    ) -> Result<Option<Event>, String> {
         let pending = crate::tasks::has_pending_reassignment(self.store.dir(), conversation);
         if exhausted.is_empty() && !pending {
             return Ok(None);
         }
-        if crate::peer_sync::is_mirror(conversation) {
-            crate::peer_sync::request_task_reassignment(conversation, exhausted)?;
-            return Ok(None);
-        }
         let ready = self.ready_task_owners(conversation);
-        let Some(note) = crate::tasks::reassign_unavailable(
+        let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &ready, store::now_ms());
+        let ready = crate::task_balance::new_work_owners(&ready, &capacity);
+        let Some(note) = crate::tasks::reassign_with_capacity(
             self.store.dir(),
             conversation,
             exhausted,
             &ready,
+            &capacity,
         )? else {
             return Ok(None);
         };
+        self.ui.task_board_changed();
         let event = self
             .store
             .load(conversation)?
@@ -583,17 +638,6 @@ impl Engine {
         crate::peer_sync::share_board(conversation);
         crate::tasks::acknowledge_reassignment(self.store.dir(), conversation, &note)?;
         Ok(Some(event))
-    }
-
-    /// Applies an authenticated linked computer's exhaustion report on the authoritative board,
-    /// then immediately dispatches the newly assigned local work. Remote assignees wake when the
-    /// resulting board snapshot reaches their computer.
-    pub(crate) fn receive_task_reassignment(self: &Arc<Self>, conversation: &str, exhausted: &[String]) -> Result<Option<Event>, String> {
-        let event = self.reassign_exhausted_tasks(conversation, exhausted)?;
-        if event.is_some() {
-            self.auto_continue(conversation);
-        }
-        Ok(event)
     }
 
     /// Tiered candidate selection: flagship paid models take work first; local offline models act
@@ -631,6 +675,8 @@ impl Engine {
             started: store::now_ms(),
             lock,
             cursor: Arc::new(Mutex::new(cursor)),
+            start: cursor,
+            rounds: pending.rounds,
         };
         running.insert(pending.conversation.clone(), live.clone());
         self.journal.begin(pending.clone());
@@ -685,10 +731,8 @@ impl Engine {
 
     /// After a turn ends, waits a little (so the human can step in), then starts another round if
     /// the task board still has open work. See `autocontinue`.
-    fn schedule_auto_continue(self: &Arc<Self>, conv: &str) {
-        if !self.config.get().auto_continue {
-            return;
-        }
+    /// With Auto-continue off, the same call only runs the completion check.
+    pub(crate) fn schedule_auto_continue(self: &Arc<Self>, conv: &str) {
         let engine = self.clone();
         let conv = conv.to_string();
         let wait = crate::autocontinue::delay_secs(crate::auto_run::is_on(self.store.dir(), &conv));
@@ -720,8 +764,79 @@ impl Engine {
         }));
     }
 
+    /// The board just reached 100%: before stopping, have one AI compare every request in the
+    /// chat with the board, so nothing the human asked for is silently dropped. The whole shared
+    /// board is judged (localized, nothing filtered out): a task still open under an AI that is
+    /// switched off, out of usage or on another computer means it isn't 100% yet. Returns whether
+    /// a check was started.
+    fn completion_audit(self: &Arc<Self>, conv: &str, members: &[String]) -> bool {
+        // One check at a time: a turn ending and a board change (human edit or linked computer)
+        // can arrive together. Each reloads the chat under the lock, so the second sees the
+        // first's check note and its board fingerprint, and stops.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let events = self.store.load(conv).unwrap_or_default();
+        let events = crate::autocontinue::local_events(&events, members);
+        let mut whole = crate::tasks::load(self.store.dir(), conv);
+        crate::tasks::localize(&mut whole, &prompt::here_slug(), None);
+        if !crate::completion_audit::due(&events, &whole, crate::peer_sync::is_mirror(conv)) {
+            return false;
+        }
+        let usage = crate::usage::load(&self.data);
+        let Some(auditor) =
+            crate::completion_audit::pick(members, |id| usage.agents.get(id).map(|u| u.remaining_percent))
+        else {
+            return false;
+        };
+        match crate::completion_audit::write(&self.store.files_dir(conv), &events, &whole) {
+            Ok(path) => {
+                let name = agents::by_id(&auditor).map_or(auditor.as_str(), |a| a.name);
+                let note = crate::completion_audit::note(&whole, name, &path);
+                self.note_for_targets(conv, &note, vec![auditor]).is_ok()
+            }
+            Err(e) => {
+                eprintln!("completion check: could not write the request list: {e}");
+                false
+            }
+        }
+    }
+
+    /// The shared board changed outside an AI turn: the human edited it, or a linked computer's
+    /// copy was merged. Either can be what brings it to 100%, so run the completion check now,
+    /// whether or not Auto-continue is on. `conv` is the chat the change came from; a merge from a
+    /// linked computer has none, so the most recently active chat this computer owns is checked.
+    /// While a turn runs, its end runs the check instead. Repeats are harmless: `due` skips a
+    /// board fingerprint that already has a check note.
+    pub fn board_changed(self: &Arc<Self>, conv: Option<&str>) {
+        let conv = match conv {
+            Some(conv) => conv.to_string(),
+            None => match self.store.list().into_iter().map(|m| m.id).find(|id| !crate::peer_sync::is_mirror(id)) {
+                Some(conv) => conv,
+                None => return,
+            },
+        };
+        let engine = self.clone();
+        (self.spawn)(Box::pin(async move {
+            engine.audit_outside_turn(&conv);
+        }));
+    }
+
+    fn audit_outside_turn(self: &Arc<Self>, conv: &str) -> bool {
+        if self.busy(conv) {
+            return false;
+        }
+        let members = self.automatic_members(conv, &self.config.get().members);
+        self.completion_audit(conv, &members)
+    }
+
     fn auto_continue(self: &Arc<Self>, conv: &str) {
-        if !self.config.get().auto_continue || self.busy(conv) {
+        if self.busy(conv) {
+            return;
+        }
+        if !self.config.get().auto_continue {
+            // The completion check doesn't depend on Auto-continue: it runs whenever the board
+            // reaches 100%, even when no further automatic rounds will follow.
+            self.audit_outside_turn(conv);
             return;
         }
         let all_members = self.config.get().members;
@@ -750,7 +865,24 @@ impl Engine {
         let members = self.automatic_members(conv, &all_members);
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
-        let wake = crate::autocontinue::wake(&events, &local, &members, auto_run, |agent| {
+        if self.completion_audit(conv, &members) {
+            return;
+        }
+        let eligible = crate::autocontinue::wake(&events, &local, &members, auto_run, |agent| {
+            self.store.is_waiting(conv, agent)
+        });
+        let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
+        let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity);
+        let dispatch = match crate::task_balance::dispatch_snapshot(
+            &self.data, self.store.dir(), &ready, &capacity) {
+            Ok(dispatch) => dispatch,
+            Err(_) => {
+                self.recheck_auto_continue(conv);
+                return;
+            }
+        };
+        let dispatch = crate::autocontinue::local_board(&dispatch, &members, &prompt::here_slug());
+        let wake = crate::autocontinue::wake(&events, &dispatch, &members, auto_run, |agent| {
             self.store.is_waiting(conv, agent)
         });
         // Apply standby-model tiering after ownership: an unrelated flagship AI must not
@@ -765,6 +897,16 @@ impl Engine {
             && crate::autocontinue::pending_boxes(&events, crate::store::now_ms(), |id, i| {
                 crate::runcmd::was_started(&started, conv, id, i) && !crate::runcmd::is_running(id, i)
             });
+        // Model quota can be empty while the overall plan is not benched.
+        // Keep checking this queue so a reset or refreshed reading can resume it.
+        if targets.is_empty() && !eligible.woken.is_empty() {
+            if capacity.values().any(|remaining| *remaining == 0) {
+                crate::usage::refresh_if_stale(self);
+            }
+            // Reserved work stays queued without consuming automatic idle rounds.
+            self.recheck_auto_continue(conv);
+            return;
+        }
         if !reassigned && targets.is_empty() {
             if let Some(reset_at) = exhausted.iter().map(|(_, until)| *until).min() {
                 if owned.tasks.iter().any(|task| {
@@ -775,7 +917,12 @@ impl Engine {
                 }
             }
         }
-        match crate::autocontinue::decide_with(&decision_events, &board, auto_run, pending) {
+        let decision = if auto_run {
+            crate::autocontinue::decide_with_fresh_requests(&decision_events, &board, pending)
+        } else {
+            crate::autocontinue::decide_with(&decision_events, &board, false, pending)
+        };
+        match decision {
             crate::autocontinue::Decision::Continue(note) => {
                 if !targets.is_empty() {
                     let note = format!("{note}\n{}", wake.tally());
@@ -833,6 +980,82 @@ impl Engine {
             r.remove(conversation);
             drop(r);
             self.ui.turn(TurnState::idle(conversation));
+        }
+    }
+
+    /// The human deleted their message at `seq` (already tombstoned, so it is gone from the
+    /// journal). Stops the running turn if it is answering that message: the turn began with it
+    /// as its newest human message, or took it in while running. A newer message the stopped turn
+    /// had also taken in, and no AI has answered since, gets a turn of its own afterwards, so
+    /// deleting an old ask never swallows a newer one. A turn running in the other process is
+    /// stopped only when no newer human message exists. Returns whether a turn is being stopped.
+    ///
+    /// `after(stopped)` runs once the stop has finished (at once when nothing here is stopped),
+    /// before any restart: dropping the deleted message's tasks there means a reply that was
+    /// already finishing when the stop came is in the journal first, so its TASK lines are
+    /// dropped with the rest instead of surviving.
+    pub fn stop_for_deleted(
+        self: &Arc<Self>,
+        conv: &str,
+        seq: u64,
+        after: Box<dyn FnOnce(bool) + Send>,
+    ) -> bool {
+        let events = self.store.load(conv).unwrap_or_default();
+        let human = |e: &Event| e.sender == "human" && e.kind == "message";
+        let entry = self.running.lock().unwrap().get(conv).cloned();
+        let Some(live) = entry else {
+            let later = events.iter().any(|e| e.seq > seq && human(e));
+            let stopped = !later && self.store.turn_locked(conv) && self.stop(conv);
+            after(stopped);
+            return stopped;
+        };
+        if !turn_answers(&events, live.start, seq) {
+            drop(live);
+            after(false);
+            return false;
+        }
+        // Don't keep the stopped turn's lock alive in the task below; the restart needs it.
+        let rounds = live.rounds;
+        drop(live);
+        let engine = self.clone();
+        let conv = conv.to_string();
+        (self.spawn)(Box::pin(async move {
+            engine.stop_and_wait(&conv).await;
+            after(true);
+            engine.restart_after_deletion(&conv, seq, rounds);
+        }));
+        true
+    }
+
+    /// After a deletion stopped a turn: start one for newer human messages nobody has answered.
+    fn restart_after_deletion(self: &Arc<Self>, conv: &str, seq: u64, rounds: u32) {
+        let events = self.store.load(conv).unwrap_or_default();
+        // A real reply, not the empty placeholder or "Stopped …" note the stopped turn left.
+        let replied_after = |n: u64| {
+            events.iter().any(|e| {
+                e.seq > n
+                    && e.kind == "message"
+                    && !e.text.trim().is_empty()
+                    && e.sender != "human"
+                    && e.sender != council::CONSILIUM
+            })
+        };
+        let newer: Vec<Event> = events
+            .iter()
+            .filter(|e| e.seq > seq && e.sender == "human" && e.kind == "message" && !replied_after(e.seq))
+            .cloned()
+            .collect();
+        let targets = self.targets_of(&newer, conv);
+        if targets.is_empty() {
+            return;
+        }
+        let last = events.last().map_or(seq, |e| e.seq);
+        let mut running = self.running.lock().unwrap();
+        if running.contains_key(conv) {
+            return;
+        }
+        if let Some(lock) = self.store.try_turn_lock(conv) {
+            self.begin(&mut running, Pending::new(conv, targets, rounds), Arc::new(lock), last);
         }
     }
 
@@ -989,7 +1212,7 @@ before posting your reply, your earlier work may already be partly on disk: chec
 `git diff` in the folders you were working in, continue from there instead of starting over, and \
 don't repeat changes that are already made.",
             );
-            let cursor = self.store.load(&p.conversation).unwrap_or_default().last().map_or(0, |e| e.seq);
+            let cursor = self.store.last_seq(&p.conversation);
             let mut running = self.running.lock().unwrap();
             if running.contains_key(&p.conversation) {
                 continue;
@@ -1184,7 +1407,7 @@ don't repeat changes that are already made.",
         let mut elsewhere: HashSet<String> = HashSet::new();
         if mirror {
             for m in self.store.list() {
-                let last = self.store.load(&m.id).unwrap_or_default().last().map_or(0, |e| e.seq);
+                let last = self.store.last_seq(&m.id);
                 seen.insert(m.id.clone(), (self.store.log_len(&m.id), last));
             }
         }
@@ -1267,11 +1490,14 @@ don't repeat changes that are already made.",
 }
 
 /// How a turn reaches the real AIs and the UI.
+#[derive(Clone)]
 struct RealHost {
     data: PathBuf,
+    bench: Arc<Bench>,
     store: Arc<Store>,
     config: Arc<Config>,
     memory: Arc<Memory>,
+    skill_library: PathBuf,
     journal: Arc<Journal>,
     ui: Arc<dyn Ui>,
     conversation: String,
@@ -1285,9 +1511,11 @@ impl RealHost {
     fn new(engine: &Engine, pending: &Pending) -> Self {
         RealHost {
             data: engine.data.clone(),
+            bench: engine.bench.clone(),
             store: engine.store.clone(),
             config: engine.config.clone(),
             memory: engine.memory.clone(),
+            skill_library: engine.skill_library.clone(),
             journal: engine.journal.clone(),
             ui: engine.ui.clone(),
             conversation: pending.conversation.clone(),
@@ -1295,6 +1523,83 @@ impl RealHost {
             rounds: pending.rounds,
             agent_slot_dir: engine.agent_slot_dir.clone(),
             agent_slot_limit: engine.agent_slot_limit,
+        }
+    }
+
+
+    /// Admission reloads the universal board while holding the shared workload gate.
+    fn reserve_work(&self, agent: &'static Agent, events: &[Event])
+        -> std::io::Result<(Option<crate::task_reservations::Lease>, String)> {
+        let mut note = String::new();
+        let mut numbers = HashMap::new();
+        let lease = crate::task_reservations::reserve(&self.data.join("task-reservations"), |active| {
+            let (board, keys) = crate::tasks::load_dispatch_snapshot(self.store.dir())
+                .map_err(std::io::Error::other)?;
+            let now = store::now_ms();
+            let blocked = council::policy_blocks(events);
+            let candidates = self.config.get().members.into_iter().filter(|id| {
+                !blocked.contains(id) && self.bench.until(id, now).is_none()
+                    && !crate::switched::is_off(self.store.dir(), &self.conversation, id)
+                    && agents::by_id(id).is_some_and(agents::installed)
+            }).collect::<Vec<_>>();
+            let local = crate::autocontinue::local_board(&board, &candidates, &prompt::here_slug());
+            let local_events = crate::autocontinue::local_events(events, &candidates);
+            let eligible = crate::autocontinue::wake(&local_events, &local, &candidates,
+                crate::auto_run::is_on(self.store.dir(), &self.conversation),
+                |id| self.store.is_waiting(&self.conversation, id));
+            let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
+            let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity);
+            let mut claims = crate::task_balance::request_claims(
+                &board, &ready, &capacity, &keys, active, agent.id);
+            if claims.is_empty() {
+                // Already-started requests retain their provider path if placement changed.
+                claims.push(crate::task_reservations::Claim {
+                    task: None, provider: agent.id.to_string(), effort: 1,
+                });
+            }
+            let hidden: HashSet<u32> = keys.iter().filter(|(_, key)| {
+                active.iter().any(|claim| claim.task.as_ref() == Some(*key))
+            }).map(|(id, _)| *id).collect();
+            note.push_str(&crate::tasks::for_prompt_excluding(
+                &board, agent.id, agents::is_local(agent), &hidden));
+            if !agents::is_local(agent) {
+                note.push_str(&crate::task_balance::for_prompt_with_active(
+                    &board, &ready, &capacity, &keys, active));
+            }
+            let busy = board.tasks.iter().filter(|task| hidden.contains(&task.id))
+                .map(|task| format!("#{}", task.id)).collect::<Vec<_>>();
+            if !busy.is_empty() {
+                note.push_str(&format!("\nTasks running in other requests: {}. Leave that work to its running request.",
+                    busy.join(", ")));
+            }
+            numbers = keys.into_iter().map(|(id, key)| (key, id)).collect();
+            Ok(claims)
+        })?;
+        if let Some(lease) = &lease {
+            let granted = lease.claims().iter()
+                .filter_map(|claim| claim.task.as_ref().and_then(|key| numbers.get(key)))
+                .map(|id| format!("#{id}")).collect::<Vec<_>>();
+            if !granted.is_empty() {
+                note.push_str(&format!("\nTasks reserved for this request: {}. Existing ownership remains authoritative; claim unowned work with TASK: take.",
+                    granted.join(", ")));
+            }
+        }
+        Ok((lease, note))
+    }
+
+    async fn wait_for_work(&self, agent: &'static Agent, events: &[Event], cancel: &CancellationToken)
+        -> Result<(Option<crate::task_reservations::Lease>, String), String> {
+        loop {
+            if cancel.is_cancelled() { return Err("stopped".into()); }
+            match self.reserve_work(agent, events) {
+                Ok(work) => return Ok(work),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(format!("Could not reserve task workload: {error}")),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = cancel.cancelled() => return Err("stopped".into()),
+            }
         }
     }
 
@@ -1318,32 +1623,51 @@ async fn refresh_git_summary(path: PathBuf) {
     }
 }
 
+/// Whether this turn can follow a prompt path to recover a clipped cloud message.
+fn can_recover_cloud_message(local_process: bool, access: Access, workspace: Option<&Path>) -> bool {
+    local_process && access != Access::Chat && workspace.is_some()
+}
+
 impl council::Host for RealHost {
-    fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+    fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, mut events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+        // Imported offline messages retain their original time but necessarily have later local
+        // sequence numbers. Give every AI the same chronological transcript the window shows.
+        store::order_chronologically(&mut events);
         let conv = self.conversation.as_str();
-        // Read the folder fresh each time, so a change in the UI applies from the next answer.
-        // A conversation without its own folder uses the council's default one, if set.
-        let workspace = self.workspace();
+        // One settings read per answer keeps UI/terminal changes fresh without reparsing
+        // council.json separately for access, model, members, grants and isolation.
+        let settings = self.config.get();
+        let workspace = self.store
+            .meta(&self.conversation)
+            .ok()
+            .and_then(|m| m.workspace)
+            .or_else(|| settings.default_workspace.clone())
+            .filter(|workspace| std::path::Path::new(workspace).is_dir());
+        let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
         let access = agents::effective_access(
             agent.id,
-            if workspace.is_some() { self.config.access(agent.id) } else { Access::Chat },
+            if workspace.is_some() { configured_access } else { Access::Chat },
             workspace.is_some(),
         );
         // The model chosen in this AI's council box (#29), read fresh like the folder.
-        let chosen_model = self.config.model(agent.id);
+        let chosen_model = settings.models.get(agent.id).cloned();
         // Keep project notes and shared memory compact for local models' smaller context windows.
         let local = agents::is_local(agent);
         let notes = workspace.as_deref().and_then(|w| memory::project_notes(std::path::Path::new(w), local));
         let shared = if local { self.memory.for_prompt_within(LOCAL_MEMORY_CHARS) } else { self.memory.for_prompt() };
-        let members = self.config.get().members;
+        let members = settings.members.clone();
+        let prompt_access = agents::prompt_access(agents::effective_kind(agent), access);
         let ctx = prompt::Context {
             members: &members,
             workspace: workspace.as_deref(),
-            access,
+            access: prompt_access,
             memory: shared.as_deref(),
             project_notes: notes.as_deref(),
         };
         let mut system = prompt::system(agent.id, answer, rounds, &ctx);
+        // Values that change between turns go after the transcript (see prompt::with_live_status),
+        // so the system prompt and transcript prefix stay cacheable from one turn to the next.
+        let mut live = prompt::linked_computers_note(&ctx);
         // Local models and other chat-API AIs have no tools: they code through command boxes.
         if agents::is_api(agents::effective_kind(agent)) {
             if let Some(w) = workspace.as_deref() {
@@ -1351,9 +1675,12 @@ impl council::Host for RealHost {
             }
         }
         // The skill library: local AIs see its index and pull runbooks; flagship AIs write them.
-        let library = crate::skills::ensure_library(&self.data);
         if agents::is_local(agent) {
-            system.push_str(&crate::skills::for_local(&library, &crate::skills::index(&library), std::env::consts::OS));
+            system.push_str(&crate::skills::for_local(
+                &self.skill_library,
+                &crate::skills::index(&self.skill_library),
+                std::env::consts::OS,
+            ));
         } else {
             let locals: Vec<String> = members
                 .iter()
@@ -1362,7 +1689,10 @@ impl council::Host for RealHost {
                 .map(|a| a.name.to_string())
                 .collect();
             if !locals.is_empty() {
-                system.push_str(&crate::skills::for_flagship(&library, &locals, crate::skills::index(&library).len()));
+                system.push_str(&crate::skills::for_flagship(
+                    &self.skill_library,
+                    &locals,
+                ));
             }
         }
         // Everyone's plan usage and reset times, as last read (not for local models: no plan).
@@ -1370,17 +1700,12 @@ impl council::Host for RealHost {
             .then(|| crate::usage::for_prompt(&crate::usage::load(&self.data), &members, agent.id, store::now_ms()))
             .flatten()
         {
-            system.push_str(&usage);
+            live.push_str(&usage);
         }
-        // The conversation's shared task board, and how to change it.
-        system.push_str(&crate::tasks::for_prompt(
-            &crate::tasks::load(self.store.dir(), conv),
-            agent.id,
-            local,
-        ));
+        // The latest task board and workload recommendations are appended after admission.
         // The projects' GitHub checks, as last read by the background watcher.
         if let Some(w) = workspace.as_deref().filter(|_| !local) {
-            system.push_str(&crate::ci::for_prompt(std::path::Path::new(w)));
+            live.push_str(&crate::ci::for_prompt(std::path::Path::new(w)));
         }
         let handoff = self.store.handoff_path(conv);
         let mut elevated_commands = prompt::elevated_command_grants(&events, agent.id);
@@ -1389,8 +1714,8 @@ impl council::Host for RealHost {
             elevated_commands.push(format!("{}{command}", prompt::INSTALL_GRANT_PREFIX));
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.
-        let saved_grants = self.config.get().saved_grants;
-        if access == Access::Unrestricted && self.config.get().auto_run_commands {
+        let saved_grants = settings.saved_grants.clone();
+        if access == Access::Unrestricted && settings.auto_run_commands {
             system.push_str(
                 "\n\nAlways run is on: command boxes you post run on this computer by themselves and the output comes back to you, \
 so the human isn't asked to click Run. Prefer running commands yourself; admin and install commands still wait for the human. \
@@ -1410,13 +1735,14 @@ checking what it would remove (list the folder first), so everything else still 
                 }
             }
         }
-        let files = crate::attach::files_for(&events, &self.store.files_dir(conv));
+        let conversation_files = self.store.files_dir(conv);
+        let mut files = crate::attach::files_for(&events, &conversation_files);
         let mut ws_path = workspace.map(PathBuf::from);
         // Full capacity with isolated copies on: the AI works in its own worktree of each repo.
         // A copy that can't be prepared fails safe: the AI is held to Edit access in the real
         // folder rather than running unrestricted where isolation was asked for.
         let mut access = access;
-        if access == Access::Unrestricted && self.config.get().isolate_agents {
+        if access == Access::Unrestricted && settings.isolate_agents {
             if let Some(ws) = ws_path.clone() {
                 match crate::worktree::prepare(&self.data, &ws, agent.id) {
                     Ok(Some(iso)) => {
@@ -1440,17 +1766,15 @@ checking what it would remove (list the folder first), so everything else still 
         let conversation = self.conversation.clone();
         let id = agent.id.to_string();
         let local_process = !agents::is_api(agents::effective_kind(agent));
-        let initial_slot = local_process.then(|| try_agent_slot(&self.agent_slot_dir, self.agent_slot_limit));
         let agent_slot_dir = self.agent_slot_dir.clone();
         let agent_slot_limit = self.agent_slot_limit;
         let started_at = store::now_ms();
-        let waiting_for_capacity = matches!(initial_slot, Some(Ok(None)));
         ui.activity(&AgentActivity {
             conversation: conversation.clone(),
             agent: id.clone(),
             kind: "preparing".into(),
-            label: if waiting_for_capacity { format!("Queuing {}", agent.name) } else { format!("Starting {}", agent.name) },
-            detail: if waiting_for_capacity { "Waiting for PC capacity".into() } else { agent_tool_label(agent).into() },
+            label: format!("Queuing {}", agent.name),
+            detail: "Waiting for task workload".into(),
             progress: None,
             started_at,
             updated_at: started_at,
@@ -1467,12 +1791,30 @@ checking what it would remove (list the folder first), so everything else still 
                 updated_at: store::now_ms(),
             });
         });
+        let workload_host = self.clone();
         let title = self.store.meta(conv).ok().map(|m| m.title).unwrap_or_default();
         let label = if title.trim().is_empty() { agent.name.to_string() } else { format!("{} in {}", agent.name, title.trim()) };
         Box::pin(async move {
             // Linked computers see this answer in progress until it ends, however it ends.
             let _working = crate::link::working(&label);
-            // Waiting is cancellation-aware, so Stop never hangs behind the capacity gate.
+            let (workload, task_note) = workload_host.wait_for_work(agent, &events, &cancel).await?;
+            let workload = workload.ok_or_else(|| "Task workload admission returned no lease".to_string())?;
+            live.push_str(&task_note);
+            // Every request reserves workload before acquiring PC capacity.
+            if cancel.is_cancelled() { return Err("stopped".into()); }
+            let initial_slot = local_process.then(|| try_agent_slot(&agent_slot_dir, agent_slot_limit));
+            let waiting_for_capacity = matches!(initial_slot, Some(Ok(None)));
+            workload_host.ui.activity(&AgentActivity {
+                conversation: workload_host.conversation.clone(),
+                agent: agent.id.to_string(),
+                kind: "preparing".into(),
+                label: if waiting_for_capacity { format!("Queuing {}", agent.name) } else { format!("Starting {}", agent.name) },
+                detail: if waiting_for_capacity { "Waiting for PC capacity".into() } else { agent_tool_label(agent).into() },
+                progress: None,
+                started_at,
+                updated_at: store::now_ms(),
+            });
+            // Cancellation while waiting drops the workload lease.
             let permit = match initial_slot {
                 Some(Ok(Some(slot))) => Some(slot),
                 Some(Ok(None)) => wait_for_agent_slot(agent_slot_dir, agent_slot_limit, &cancel).await?,
@@ -1493,8 +1835,8 @@ checking what it would remove (list the folder first), so everything else still 
                     let (peer_summary, state) = snapshot.map_or((None, None), |snapshot| (Some(snapshot.peer_summary), snapshot.prompt));
                     crate::link::set_git_summary(peer_summary);
                     if let Some(state) = state {
-                        system.push_str("\n\n");
-                        system.push_str(&state);
+                        live.push_str("\n\n");
+                        live.push_str(&state);
                     }
                 }
             } else if let Some(path) = ws_path.clone() {
@@ -1508,10 +1850,24 @@ checking what it would remove (list the folder first), so everything else still 
                 None => None,
             };
             let transcript = if local {
-                prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &system)
+                // The live status shares the local context window, so budget for it too.
+                let budgeted = format!("{system}{live}");
+                prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &budgeted)
+            } else if can_recover_cloud_message(local_process, access, ws_path.as_deref()) {
+                // Keep recoverable cloud-CLI text scoped to this conversation. Claude and Gemini
+                // need an explicit folder grant outside the project; Codex can already read it.
+                let transcript = prompt::cli_transcript(&events, agent.id, &conversation_files);
+                let offload_dir = crate::offload::dir(&conversation_files);
+                if offload_dir.is_dir()
+                    && files.dir.as_ref().is_none_or(|attachments| !offload_dir.starts_with(attachments))
+                {
+                    files.extra_dirs.push(offload_dir);
+                }
+                transcript
             } else {
                 prompt::transcript(&events, agent.id)
             };
+            let transcript = prompt::with_live_status(transcript, &live);
             let reply = agents::run_with_files_observed(
                 agent,
                 access,
@@ -1533,7 +1889,10 @@ checking what it would remove (list the folder first), so everything else still 
             if let Some(model) = reply.as_ref().ok().and_then(|r| r.model.as_deref()) {
                 record_model(&data, agent.id, model);
             }
-            reply
+            reply.map(|reply| council::CompletedReply {
+                reply,
+                workload: Some(workload),
+            })
         })
     }
 
@@ -1587,13 +1946,14 @@ checking what it would remove (list the folder first), so everything else still 
 
     fn tasks(&self, agent: &'static Agent, reply: &str) -> Option<String> {
         let ops = crate::tasks::task_lines(reply);
-        // In a copy whose board the owning computer keeps, the answer goes there and counts there.
-        let mut notes: Vec<String> = if crate::peer_sync::board_owner(&self.conversation).is_some() {
-            vec![]
-        } else {
-            crate::tasks::apply(self.store.dir(), &self.conversation, agent.id, &ops).ok().flatten().into_iter().collect()
-        };
+        let mut notes: Vec<String> =
+            crate::tasks::apply(self.store.dir(), &self.conversation, agent.id, &ops)
+                .ok()
+                .flatten()
+                .into_iter()
+                .collect();
         if !notes.is_empty() {
+            self.ui.task_board_changed();
             crate::peer_sync::share_board(&self.conversation);
         }
         if let Some(title) = crate::tasks::title_line(reply) {
@@ -1674,6 +2034,9 @@ pub async fn self_check(engine: &Engine) -> Vec<CheckResult> {
     let mut tasks = tokio::task::JoinSet::new();
     for id in engine.config.get().members {
         let Some(agent) = agents::by_id(&id) else { continue };
+        if crate::localpower::is_powered_off(&id) {
+            continue; // a switched-off local model is never started by a check
+        }
         let bench = engine.bench.clone();
         tasks.spawn(async move {
             let system = "This is an automatic health check from Consilium, not a conversation. Don't use tools \
@@ -1734,10 +2097,169 @@ mod tests {
     }
 
     #[test]
+    fn depleted_model_queue_schedules_a_recheck_without_starting_a_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("consilium-capacity-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"),
+            r#"{"members":["gpt"],"auto_continue":true}"#).unwrap();
+        let scheduled = Arc::new(AtomicUsize::new(0));
+        let count = scheduled.clone();
+        let engine = Arc::new(Engine::open(&dir, Arc::new(Quiet),
+            Box::new(move |_future| { count.fetch_add(1, Ordering::SeqCst); }))
+            .unwrap().with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+        let conv = engine.store.create("Quota retry").unwrap().id;
+        crate::tasks::apply(engine.store.dir(), &conv, "human",
+            &crate::tasks::task_lines("TASK: add Review queue")).unwrap();
+        let meter = |remaining_percent| crate::agents::UsageMeter {
+            label: "test".into(), remaining_percent, windows: vec![], shared: false,
+        };
+        let snapshot = crate::usage::Snapshot {
+            at: store::now_ms(),
+            agents: HashMap::from([("gpt".into(), crate::agents::UsageStatus {
+                remaining_percent: 70, windows: vec![],
+                overall: Some(meter(70)), model: Some(meter(0)), resets_available: None,
+            })]),
+            ..Default::default()
+        };
+        std::fs::write(dir.join("usage.json"), serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        engine.auto_continue(&conv);
+        assert!(!engine.busy(&conv));
+        assert_eq!(scheduled.load(Ordering::SeqCst), 1);
+        assert!(crate::tasks::load(engine.store.dir(), &conv).tasks[0].owner.is_none());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+
+    #[test]
+    fn direct_requests_share_task_exclusion_without_using_pc_slots() {
+        let dir = std::env::temp_dir().join(format!("consilium-request-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv_a = engine.store.create("A").unwrap().id;
+        let conv_b = engine.store.create("B").unwrap().id;
+        save_board(&engine, &conv_a, "gpt", crate::tasks::Status::Doing);
+        let host_a = RealHost::new(&engine, &Pending::new(&conv_a, vec!["gpt".into()], 1));
+        let host_b = RealHost::new(&engine, &Pending::new(&conv_b, vec!["gpt".into()], 1));
+        let agent = agents::by_id("gpt").unwrap();
+        let (first, _) = host_a.reserve_work(agent, &[]).unwrap();
+        let first = first.unwrap();
+        assert!(first.claims().iter().any(|claim| claim.task.is_some()));
+        let (second, note) = host_b.reserve_work(agent, &[]).unwrap();
+        let second = second.unwrap();
+        assert!(second.claims().iter().all(|claim| claim.task.is_none()));
+        assert!(note.contains("Tasks running in other requests: #1"));
+        assert!(!note.lines().any(|line| line.starts_with("#1 [")));
+        assert!(note.contains(&crate::tasks::load(engine.store.dir(), &conv_b).progress()));
+        assert!(try_agent_slot(&engine.agent_slot_dir, 1).unwrap().is_some());
+        drop((first, second));
+        let (replacement, _) = host_b.reserve_work(agent, &[]).unwrap();
+        assert!(replacement.unwrap().claims().iter().any(|claim| claim.task.is_some()));
+        drop((host_a, host_b, engine));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_request_waiting_for_pc_capacity_releases_its_task() {
+        use std::task::{Context, Waker};
+
+        #[derive(Default)]
+        struct Activities(Mutex<Vec<AgentActivity>>);
+        impl Ui for Activities {
+            fn event(&self, _event: &Event) {}
+            fn turn(&self, _turn: TurnState) {}
+            fn activity(&self, activity: &AgentActivity) {
+                self.0.lock().unwrap().push(activity.clone());
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("consilium-request-pc-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ui = Arc::new(Activities::default());
+        let engine = Engine::open(&dir, ui.clone(), Box::new(|_| {})).unwrap();
+        let conv_a = engine.store.create("Waiting for PC").unwrap().id;
+        let conv_b = engine.store.create("Competing request").unwrap().id;
+        save_board(&engine, &conv_a, "gpt", crate::tasks::Status::Doing);
+        let (_, keys) = crate::tasks::load_dispatch_snapshot(engine.store.dir()).unwrap();
+        let task_key = keys.get(&1).unwrap().clone();
+        let mut host_a = RealHost::new(&engine, &Pending::new(&conv_a, vec!["gpt".into()], 1));
+        host_a.agent_slot_limit = 1;
+        let host_b = RealHost::new(&engine, &Pending::new(&conv_b, vec!["gpt".into()], 1));
+        let occupied = try_agent_slot(&host_a.agent_slot_dir, 1).unwrap().unwrap();
+        let agent = agents::by_id("gpt").unwrap();
+        let cancel = CancellationToken::new();
+        let mut request = council::Host::ask(&host_a, agent, 1, 1, vec![], cancel.clone());
+
+        // Poll the real request into its capacity wait.
+        assert!(request.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        assert!(ui.0.lock().unwrap().iter().any(|activity| activity.detail == "Waiting for PC capacity"));
+
+        let (competing, note) = host_b.reserve_work(agent, &[]).unwrap();
+        let competing = competing.unwrap();
+        assert!(competing.claims().iter().all(|claim| claim.task.is_none()));
+        assert!(note.contains("Tasks running in other requests: #1"));
+        drop(competing);
+
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), request)
+            .await.expect("Stop must finish while the PC slot stays occupied");
+        assert!(matches!(result, Err(ref error) if error == "stopped"));
+        assert!(try_agent_slot(&host_a.agent_slot_dir, 1).unwrap().is_none());
+
+        let (replacement, _) = host_b.reserve_work(agent, &[]).unwrap();
+        let replacement = replacement.unwrap();
+        assert!(replacement.claims().iter().any(|claim| claim.task.as_deref() == Some(task_key.as_str())));
+        drop((replacement, occupied, host_a, host_b, engine));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workload_admission_retries_busy_gate_and_stop_cancels_wait() {
+        let dir = std::env::temp_dir().join(format!("consilium-request-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Retry").unwrap().id;
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec!["gpt".into()], 1));
+        let gate_dir = dir.join("task-reservations");
+        std::fs::create_dir(&gate_dir).unwrap();
+        let gate = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(gate_dir.join("admission.lock")).unwrap();
+        gate.lock().unwrap();
+        let waiting_host = host.clone();
+        let token = CancellationToken::new();
+        let child_token = token.clone();
+        let wait = tokio::spawn(async move {
+            waiting_host.wait_for_work(agents::by_id("gpt").unwrap(), &[], &child_token).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!wait.is_finished());
+        token.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), wait).await.unwrap().unwrap();
+        assert!(matches!(cancelled, Err(ref error) if error == "stopped"));
+        drop(gate);
+        let token = CancellationToken::new();
+        let work = tokio::time::timeout(Duration::from_secs(2),
+            host.wait_for_work(agents::by_id("gpt").unwrap(), &[], &token)).await.unwrap().unwrap();
+        assert!(work.0.is_some());
+        drop((work, host, engine));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn today_is_a_plausible_iso_date() {
         let t = today();
         assert_eq!(t.len(), 10);
         assert!(t.starts_with("20") && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-');
+    }
+
+    #[test]
+    fn chat_access_never_gets_a_recoverable_file_instruction() {
+        let workspace = Path::new("workspace");
+        assert!(can_recover_cloud_message(true, Access::Read, Some(workspace)));
+        assert!(!can_recover_cloud_message(true, Access::Chat, Some(workspace)));
+        assert!(!can_recover_cloud_message(false, Access::Read, Some(workspace)));
+        assert!(!can_recover_cloud_message(true, Access::Read, None));
     }
 
     struct Quiet;
@@ -1745,6 +2267,39 @@ mod tests {
         fn event(&self, _e: &Event) {}
         fn turn(&self, _t: TurnState) {}
         fn activity(&self, _activity: &AgentActivity) {}
+    }
+
+    #[test]
+    fn a_linked_human_source_is_durable_before_the_window_observes_it() {
+        #[derive(Default)]
+        struct SourceCheck {
+            engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
+            events: Mutex<Vec<Event>>,
+        }
+        impl Ui for Arc<SourceCheck> {
+            fn event(&self, event: &Event) {
+                let engine = self.engine.get().and_then(std::sync::Weak::upgrade).unwrap();
+                let persisted = engine.store.load(&event.conversation).unwrap().into_iter()
+                    .find(|saved| saved.id == event.id).unwrap();
+                assert_eq!(persisted.source_event, event.source_event);
+                self.events.lock().unwrap().push(event.clone());
+            }
+            fn turn(&self, _turn: TurnState) {}
+            fn activity(&self, _activity: &AgentActivity) {}
+        }
+        let dir = std::env::temp_dir().join(format!("consilium-relay-source-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":[]}"#).unwrap();
+        let check = Arc::new(SourceCheck::default());
+        let ui: Arc<dyn Ui> = Arc::new(check.clone());
+        let engine = Arc::new(Engine::open(&dir, ui, Box::new(|_task| {})).unwrap());
+        check.engine.set(Arc::downgrade(&engine)).unwrap();
+        let conversation = engine.store.create("Shared plans").unwrap().id;
+        let source = "ev:remote-node/remote-human-message";
+        let event = engine.send_via_source(&conversation, "A linked reply", vec![], vec![], 1, Some("PC"), Some(source)).unwrap();
+        assert_eq!(event.source_event.as_deref(), Some(source));
+        assert_eq!(check.events.lock().unwrap().as_slice(), &[event]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// AIs that answer "<name> heard: <the human's newest message>" after `delay` ms.
@@ -1758,7 +2313,7 @@ mod tests {
             let delay = self.delay;
             Box::pin(async move {
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(delay)) => Ok(AgentReply { text, usage: None, model: None }),
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => Ok(council::CompletedReply::from(AgentReply { text, usage: None, model: None })),
                     _ = cancel.cancelled() => Err("stopped".into()),
                 }
             })
@@ -1950,9 +2505,66 @@ mod tests {
     fn save_board(engine: &Engine, conv: &str, owner: &str, status: crate::tasks::Status) {
         let task = crate::tasks::Task {
             id: 1, title: "owned work".into(), owner: Some(owner.into()), status,
-            priority: crate::tasks::Priority::Normal, note: None, by: owner.into(), updated: 1,
+            priority: crate::tasks::Priority::Normal, effort: crate::tasks::Effort::Normal, note: None, by: owner.into(), updated: 1,
         };
         crate::tasks::replace(engine.store.dir(), conv, &crate::tasks::Board { tasks: vec![task], next: 2 }).unwrap();
+    }
+
+    fn check_notes(engine: &Engine, conv: &str) -> Vec<Event> {
+        engine.store.load(conv).unwrap().into_iter()
+            .filter(|e| e.sender == council::CONSILIUM && e.text.starts_with(crate::completion_audit::PREFIX))
+            .collect()
+    }
+
+    async fn until_check_note(engine: &Arc<Engine>, conv: &str) {
+        let started = std::time::Instant::now();
+        while check_notes(engine, conv).is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10), "no completion check started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_human_finishing_the_last_task_runs_the_check_even_with_auto_continue_off() {
+        let (app, term, dir) = pair(1);
+        app.config.set_auto_continue(false).unwrap();
+        let conv = app.store.create("human completes").unwrap().id;
+        app.store.append_imported(&conv, "human", "message", vec![], "Please build the thing.", None, None).unwrap();
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        app.board_changed(Some(&conv));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(check_notes(&app, &conv).is_empty(), "an open task means no check");
+        // What `tasks_apply` does when the human ticks the last task done.
+        crate::tasks::apply(app.store.dir(), &conv, "human", &crate::tasks::task_lines("TASK: done #1")).unwrap();
+        app.board_changed(Some(&conv));
+        until_check_note(&app, &conv).await;
+        until_idle(&[&app, &term], &conv).await;
+        // The same board arriving again (UI refresh, peer echo) never repeats the check.
+        app.board_changed(Some(&conv));
+        app.board_changed(None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        until_idle(&[&app, &term], &conv).await;
+        assert_eq!(check_notes(&app, &conv).len(), 1);
+        assert_eq!(check_notes(&app, &conv)[0].to.len(), 1, "one AI does the check");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_computer_finishing_the_last_task_checks_the_newest_owned_chat() {
+        let (app, term, dir) = pair(1);
+        let older = app.store.create("older chat").unwrap().id;
+        app.store.append_imported(&older, "human", "message", vec![], "Old request.", None, None).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let newest = app.store.create("newest chat").unwrap().id;
+        app.store.append_imported(&newest, "human", "message", vec![], "Please build the thing.", None, None).unwrap();
+        // The linked computer's merged copy marks the last task done; the merge has no chat.
+        save_board(&app, &newest, "claude-another-computer", crate::tasks::Status::Done);
+        app.board_changed(None);
+        until_check_note(&app, &newest).await;
+        until_idle(&[&app, &term], &newest).await;
+        assert_eq!(check_notes(&app, &newest).len(), 1);
+        assert!(check_notes(&app, &older).is_empty(), "only one chat is checked per change");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2050,6 +2662,7 @@ mod tests {
             owner: Some("claude".into()),
             status: crate::tasks::Status::Blocked,
             priority: crate::tasks::Priority::High,
+            effort: crate::tasks::Effort::Normal,
             note: Some("GitHub checks are running".into()),
             by: "claude".into(),
             updated: 1,
@@ -2195,6 +2808,104 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn enabling_auto_run_after_pause_approves_ordinary_requests_but_keeps_manual_requests_pending() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("auto-run catch-up approvals").unwrap().id;
+        let release = "[HUMAN_ONLY] Publish without the Security Center?";
+        let install = "Install jq? INSTALL_COMMAND_JSON: \"pip3 install jq==1.0\"";
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        app.store.append(&conv, "claude", "message", vec![], "REQUEST: continue this work?").unwrap();
+        app.store
+            .append(
+                &conv,
+                "gpt",
+                "message",
+                vec![],
+                &format!("REQUEST: {install}"),
+            )
+            .unwrap();
+        app.store
+            .append(
+                &conv,
+                "gpt",
+                "message",
+                vec![],
+                &format!("REQUEST: {release}"),
+            )
+            .unwrap();
+        // Auto-continue paused while Auto-run was off.
+        app.auto_continue(&conv);
+        until_idle(&[&app, &term], &conv).await;
+        assert!(
+            app.store
+                .load(&conv)
+                .unwrap()
+                .iter()
+                .any(|e| e.sender == council::CONSILIUM && e.text.starts_with("Auto-continue paused")),
+            "auto-continue should pause before auto-run is enabled"
+        );
+        // A later, unrelated human message does not answer either request. Auto-run must use the
+        // same explicit-decision semantics as the request tray instead of dropping older asks.
+        app.store
+            .append_with_attachments(&conv, vec![], "unrelated human status question", vec![])
+            .unwrap();
+        // Turning Auto-run on catches up pending ordinary requests without approving installs.
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        app.auto_continue(&conv);
+        until_idle(&[&app, &term], &conv).await;
+        let events = app.store.load(&conv).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| {
+                    e.sender == council::CONSILIUM
+                        && e.text.lines().any(|line| line == "Approved: continue this work?")
+                })
+                .count(),
+            1,
+            "ordinary pending request must be auto-approved exactly once"
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.sender == council::CONSILIUM
+                    && e.text.lines().any(|line| line.starts_with("Approved:") && line.contains("Install jq?"))
+            }),
+            "install request must still require manual human approval"
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.sender == council::CONSILIUM
+                    && e.text.lines().any(|line| line.starts_with("Approved:") && line.contains("Security Center?"))
+            }),
+            "explicit human-only request must still require a direct human answer"
+        );
+        assert_eq!(
+            crate::prompt::open_requests(
+                &events,
+                crate::store::now_ms(),
+                crate::prompt::STALE_REQUEST_MS,
+            ),
+            vec![("gpt".into(), install.into()), ("gpt".into(), release.into())],
+            "the ordinary request clears while both manual requests stay pending",
+        );
+
+        app.store
+            .append_with_attachments(&conv, vec![], &format!("Denied: {release}"), vec![])
+            .unwrap();
+        let events = app.store.load(&conv).unwrap();
+        assert_eq!(
+            crate::prompt::open_requests(
+                &events,
+                crate::store::now_ms(),
+                crate::prompt::STALE_REQUEST_MS,
+            ),
+            vec![("gpt".into(), install.into())],
+            "a direct human denial clears the human-only request and nothing else",
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_message_from_the_terminal_joins_the_turn_the_app_is_running() {
         let (app, term, dir) = pair(900);
         let conv = app.store.create("x").unwrap().id;
@@ -2210,6 +2921,92 @@ mod tests {
         assert!(all.contains(&"claude: Claude heard: second".to_string()), "{all:?}");
         assert!(all.contains(&"gpt: ChatGPT heard: second".to_string()), "{all:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_drops_tasks_only_after_the_stopped_turn_has_finished() {
+        let (app, term, dir) = pair(1_500);
+        let conv = app.store.create("x").unwrap().id;
+        let ask = app.send(&conv, "only ask", vec!["gpt".into()], 1).unwrap();
+        assert!(app.running_here(&conv));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        app.store.retract(&conv, &ask.id).unwrap();
+        let seen: Arc<Mutex<Option<(bool, bool)>>> = Arc::default();
+        let record = seen.clone();
+        let watching = app.clone();
+        let watched = conv.clone();
+        assert!(app.stop_for_deleted(&conv, ask.seq, Box::new(move |stopped| {
+            *record.lock().unwrap() = Some((stopped, watching.running_here(&watched)));
+        })));
+        // Scheduling the stop must not run the task drop yet: the turn may still commit a reply.
+        assert!(seen.lock().unwrap().is_none(), "the drop waits for the stop to finish");
+        let started = std::time::Instant::now();
+        while seen.lock().unwrap().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10), "the drop never ran");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(*seen.lock().unwrap(), Some((true, false)), "it ran once the turn was gone");
+        until_idle(&[&app, &term], &conv).await;
+        // With nothing to stop, it runs at once.
+        let ran: Arc<Mutex<Option<bool>>> = Arc::default();
+        let record = ran.clone();
+        assert!(!app.stop_for_deleted(&conv, ask.seq, Box::new(move |stopped| *record.lock().unwrap() = Some(stopped))));
+        assert_eq!(*ran.lock().unwrap(), Some(false));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_the_ask_a_turn_is_answering_stops_it_and_restarts_the_newer_message() {
+        let (app, term, dir) = pair(1_500);
+        let conv = app.store.create("x").unwrap().id;
+        let first = app.send(&conv, "first", vec!["gpt".into()], 1).unwrap();
+        assert!(app.running_here(&conv));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A newer ask is taken into the running turn, then the human deletes the old one.
+        app.send(&conv, "second", vec!["claude".into()], 1).unwrap();
+        app.store.retract(&conv, &first.id).unwrap();
+        assert!(app.stop_for_deleted(&conv, first.seq, Box::new(|_| {})), "the running turn was answering the deleted ask");
+        // The stop and the restart are two steps, so wait for the answer rather than for idle.
+        let started = std::time::Instant::now();
+        while !said(&app, &conv).iter().any(|m| m.contains("heard: second")) && started.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        until_idle(&[&app, &term], &conv).await;
+        let all = said(&app, &conv);
+        assert!(all.iter().all(|m| !m.contains("heard: first")), "{all:?}");
+        assert!(all.contains(&"claude: Claude heard: second".to_string()), "the newer ask still gets answered: {all:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_an_older_ask_leaves_the_turn_answering_a_newer_one() {
+        let (app, term, dir) = pair(300);
+        let conv = app.store.create("x").unwrap().id;
+        let old = app.send(&conv, "old", vec!["gpt".into()], 1).unwrap();
+        until_idle(&[&app, &term], &conv).await;
+        app.send(&conv, "new", vec!["gpt".into()], 1).unwrap();
+        app.store.retract(&conv, &old.id).unwrap();
+        assert!(!app.stop_for_deleted(&conv, old.seq, Box::new(|_| {})));
+        until_idle(&[&app, &term], &conv).await;
+        assert!(said(&app, &conv).contains(&"gpt: ChatGPT heard: new".to_string()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_turn_answers_its_newest_starting_ask_and_anything_taken_in_later() {
+        let ev = |seq: u64, sender: &str| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("e{seq}"), "seq": seq, "ts": seq, "conversation": "c",
+                "sender": sender, "kind": "message", "to": [], "text": "t",
+            }))
+            .unwrap()
+        };
+        // Deleted e3 was the newest human message when the turn began at 4; e6 came later.
+        let events = vec![ev(1, "human"), ev(2, "gpt"), ev(4, "gpt"), ev(6, "human")];
+        assert!(turn_answers(&events, 4, 3), "the turn's own ask, with a newer one queued");
+        assert!(!turn_answers(&events, 7, 3), "a newer ask (e6) started this turn");
+        assert!(turn_answers(&events, 4, 5), "taken in while the turn ran");
+        assert!(!turn_answers(&events, 4, 0), "an older ask: e1 is between it and the start");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1669,7 +1669,7 @@ mod tests {
         }
         let mut usage = crate::usage::Snapshot::default();
         for (id, pct) in [("claude", 34), ("gemini", 1), ("gpt", 56)] {
-            usage.agents.insert(id.into(), crate::agents::UsageStatus { remaining_percent: pct, windows: vec![], model: None, overall: None });
+            usage.agents.insert(id.into(), crate::agents::UsageStatus { remaining_percent: pct, windows: vec![], model: None, overall: None, resets_available: None });
         }
         let members = vec!["claude".to_string(), "gemini".to_string(), "grok".to_string()];
         let text = receipt_text(&board, &usage, &members);

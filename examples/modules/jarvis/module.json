@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "jarvis",
+  "name": "JARVIS",
+  "version": "0.1.0",
+  "description": "Detect an existing JARVIS Local installation and operate it through bounded council workflows. The connector never installs JARVIS or accepts launcher paths from this manifest.",
+  "connector": {
+    "adapter": "jarvis"
+  },
+  "actions": [
+    {
+      "id": "inspect-status",
+      "name": "Inspect status",
+      "description": "Confirm the supported installation entry, running state, version evidence, and update scopes.",
+      "prompt": "Inspect the JARVIS connector status supplied by Consilium. If additional verification is needed, use read-only checks only (such as verifying the local executable, package metadata, or loopback /api/health status). Report whether a supported JARVIS installation is detected and running, the exact installed version when available, the detected entry path, and the supported update scopes. Do not install, launch, stop, repair, update, or alter JARVIS for this action."
+    },
+    {
+      "id": "open",
+      "name": "Open JARVIS",
+      "description": "Open the detected supported installation without changing its configuration or approval rules.",
+      "prompt": "Open only the detected JARVIS installation entry after revalidating that it is an ordinary local file from the supported installation. Do not install or repair JARVIS, guess a path, modify config/default.toml or settings, disable local-only or approval safeguards, request administrator access, or run an update. Report the launched path or the precise reason opening was held."
+    },
+    {
+      "id": "safe-stop",
+      "name": "Safely stop JARVIS",
+      "description": "Close the desktop window or gracefully stop the running local JARVIS process without bypassing shutdown cleanup.",
+      "prompt": "Safely stop only the detected running JARVIS instance through its normal desktop window close or graceful termination signal so LocalServer.stop() and database/audit cleanup run. Revalidate the current instance first. Never force-kill by process name, delete locks or SQLite journals, stop unrelated Python processes, or treat a requested stop as proof that every background task has exited. Report the observed shutdown state."
+    },
+    {
+      "id": "review-updates",
+      "name": "Review updates",
+      "description": "Review JARVIS source, dependency, or packaged desktop build updates without automatically installing or deploying them.",
+      "prompt": "Review available updates for the detected JARVIS installation using read-only checks only (for example installed package metadata, source repository git status, or release artifacts). Report version, dependency, and desktop packaging implications (scripts/build_desktop.ps1 and scripts/install_desktop.ps1 for packaged Windows builds, or editable venv updates for source installs). Do not download, pip-install, rebuild, overwrite installed binaries, change settings, or bypass Consilium install and command approvals."
+    }
+  ]
+}

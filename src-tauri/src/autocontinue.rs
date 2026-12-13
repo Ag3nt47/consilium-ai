@@ -6,8 +6,9 @@
 //! - when an AI here has asked the human something (a `REQUEST:` line) that the human hasn't
 //!   answered and the AI hasn't withdrawn: it pauses with a note saying so, so the chat never just
 //!   goes quiet. Another computer's AIs' requests are answered there and don't hold this one up.
-//!   In an auto-run chat the request is approved on the human's behalf after `DELAY_SECS` (time
-//!   to click Deny first) and work goes on, every time, with no limit;
+//!   In an auto-run chat an ordinary request is approved on the human's behalf after `DELAY_SECS`
+//!   (time to click Deny first) and work goes on, every time, with no limit. Explicit
+//!   `[HUMAN_ONLY]`, install, and elevation requests still wait for the human;
 //! - in a normal chat, after `MAX_ROUNDS` automatic rounds since the human's last message.
 //!   Auto-run has no arbitrary round cap: it carries on while the task board keeps progressing;
 //! - when `IDLE_ROUNDS` automatic rounds in a row changed nothing on the board, which is what
@@ -65,39 +66,129 @@ fn is_auto_note(e: &Event) -> bool {
 const APPROVED: &str = "Approved: ";
 const AUTO_APPROVED: &str = "auto-approved because Auto-run this chat is on";
 
-/// Requests from this computer's AIs since the human's last message that nobody has answered
-/// and their AI hasn't withdrawn, oldest first. Another computer's requests (`via`) are answered
-/// there, so they don't hold rounds back here.
+/// The request named by an explicit human decision. Unrelated human messages do not answer a
+/// request: the request tray keeps its buttons until it sees one of these same three prefixes.
+fn decided_request(text: &str) -> Option<&str> {
+    let first = text.trim().lines().next()?.trim();
+    for prefix in ["Approved:", "Denied:", "Response to request:"] {
+        if first.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {
+            return first.get(prefix.len()..).map(str::trim).filter(|request| !request.is_empty());
+        }
+    }
+    None
+}
+
+/// Replay explicit decisions and withdrawals across the journal before applying expiry.
 fn unanswered_owned(since_human: &[Event]) -> Vec<(String, String)> {
-    let mut asked: Vec<(String, String)> = Vec::new();
+    unanswered_owned_after(since_human, 0)
+}
+
+const APPROVAL_REFS: &str = "Auto-approval request refs: ";
+
+struct PendingRequest<'a> {
+    event: &'a Event,
+    index: usize,
+    text: &'a str,
+}
+
+fn unanswered_owned_after(since_human: &[Event], fresh_after: u64) -> Vec<(String, String)> {
+    open_requests_after(since_human, fresh_after, false)
+}
+
+pub(crate) fn open_requests_after(
+    events: &[Event],
+    fresh_after: u64,
+    include_legacy_text: bool,
+) -> Vec<(String, String)> {
+    pending_owned_after(events, fresh_after, include_legacy_text)
+        .into_iter()
+        .map(|request| (request.event.sender.clone(), request.text.to_owned()))
+        .collect()
+}
+
+fn pending_owned_after(
+    since_human: &[Event],
+    fresh_after: u64,
+    include_legacy_text: bool,
+) -> Vec<PendingRequest<'_>> {
+    let mut asked: Vec<PendingRequest<'_>> = Vec::new();
     for e in since_human {
         if e.sender == CONSILIUM {
-            if is_auto_note(e) {
-                for line in e.text.lines() {
-                    if let Some(r) = line.trim().strip_prefix(APPROVED) {
-                        if !crate::prompt::requires_human_approval(r) {
-                            if let Some(i) = asked.iter().position(|(who, a)| a.trim() == r.trim() && (e.to.is_empty() || e.to.contains(who))) {
-                                asked.remove(i);
-                            }
-                        }
-                    }
+            if !is_auto_note(e) {
+                continue;
+            }
+            if let Some(raw) = e.text.lines().find_map(|line| line.strip_prefix(APPROVAL_REFS)) {
+                let Ok(references) = serde_json::from_str::<Vec<(String, usize)>>(raw) else {
+                    continue;
+                };
+                asked.retain(|request| {
+                    crate::prompt::requires_human_approval(request.text)
+                        || (!e.to.is_empty() && !e.to.contains(&request.event.sender))
+                        || !references.iter().any(|(id, index)| {
+                            id == &request.event.id && *index == request.index
+                        })
+                });
+                continue;
+            }
+            for line in e.text.lines() {
+                let Some(text) = line.trim().strip_prefix(APPROVED) else {
+                    continue;
+                };
+                if crate::prompt::requires_human_approval(text) {
+                    continue;
+                }
+                if let Some(index) = asked.iter().position(|request| {
+                    request.text.trim() == text.trim()
+                        && (e.to.is_empty() || e.to.contains(&request.event.sender))
+                }) {
+                    asked.remove(index);
+                }
+            }
+        } else if e.sender == "human" && e.kind == "message" {
+            if let Some(request) = decided_request(&e.text) {
+                if let Some(i) = asked.iter().position(|pending| pending.text.trim() == request) {
+                    asked.remove(i);
                 }
             }
         } else if e.sender != "human" && e.via.is_none() {
-            for line in e.text.lines() {
-                let line = line.trim();
-                if line.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("WITHDRAW:")) {
-                    asked.retain(|(who, r)| !(who == &e.sender && crate::prompt::withdraws(&line[9..], r)));
-                }
+            if include_legacy_text && !matches!(e.kind.as_str(), "message" | "error") {
+                continue;
             }
-            asked.extend(e.requests.iter().map(|r| (e.sender.clone(), r.clone())));
+            let mut request_index = 0;
+            for line in e.text.lines().map(str::trim) {
+                if let Some(withdrawal) = crate::prompt::strip_prefix_ci(line, "WITHDRAW:") {
+                    asked.retain(|request| {
+                        request.event.sender != e.sender
+                            || !crate::prompt::withdraws(withdrawal, request.text)
+                    });
+                    continue;
+                }
+                let Some(text) = crate::prompt::strip_prefix_ci(line, "REQUEST:")
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                else {
+                    continue;
+                };
+                let index = request_index;
+                request_index += 1;
+                let text = match e.requests.get(index) {
+                    Some(stored) => stored.as_str(),
+                    None if include_legacy_text && e.requests.is_empty() => text,
+                    None => continue,
+                };
+                asked.push(PendingRequest { event: e, index, text });
+            }
+            asked.extend(e.requests.iter().enumerate().skip(request_index).map(|(index, text)| {
+                PendingRequest { event: e, index, text }
+            }));
         }
     }
+    asked.retain(|request| request.event.ts >= fresh_after);
     asked
 }
 
-fn unanswered(since_human: &[Event]) -> Vec<String> {
-    unanswered_owned(since_human).into_iter().map(|(_, r)| r).collect()
+fn unanswered(events: &[Event]) -> Vec<String> {
+    unanswered_owned(events).into_iter().map(|(_, r)| r).collect()
 }
 
 /// Automatic work is local to its owner. A mirror's board also contains the other computers'
@@ -297,19 +388,60 @@ pub fn decide(events: &[Event], board: &Board, auto_run: bool) -> Decision {
 
 /// `decide`, knowing whether a command box is still due to report back (`pending_boxes`).
 pub fn decide_with(events: &[Event], board: &Board, auto_run: bool, boxes_pending: bool) -> Decision {
+    decide_with_request_cutoff(events, board, auto_run, boxes_pending, 0)
+}
+
+pub(crate) fn decide_with_fresh_requests(events: &[Event], board: &Board, boxes_pending: bool) -> Decision {
+    // Match STALE_AFTER_MS in the request tray.
+    const REQUEST_MAX_AGE_MS: u128 = 24 * 60 * 60 * 1000;
+    let fresh_after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .saturating_sub(REQUEST_MAX_AGE_MS) as u64;
+    decide_with_request_cutoff(events, board, true, boxes_pending, fresh_after)
+}
+
+fn decide_with_request_cutoff(
+    events: &[Event],
+    board: &Board,
+    auto_run: bool,
+    boxes_pending: bool,
+    fresh_after: u64,
+) -> Decision {
+    let mut approval_references = Vec::new();
     let mut open: Vec<_> = board.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since_human = &events[since_human_start(events)..];
-    let waiting = unanswered(since_human);
+    let waiting = if auto_run {
+        let pending = pending_owned_after(events, fresh_after, false);
+        approval_references.extend(
+            pending
+                .iter()
+                .filter(|request| !crate::prompt::requires_human_approval(request.text))
+                .map(|request| (request.event.id.clone(), request.index)),
+        );
+        pending
+            .into_iter()
+            .map(|request| request.text.to_owned())
+            .collect()
+    } else {
+        unanswered(since_human)
+    };
     let (_manual, auto_approvable): (Vec<String>, Vec<String>) =
         waiting.iter().cloned().partition(|r| crate::prompt::requires_human_approval(r));
     if open.is_empty() && (auto_approvable.is_empty() || !auto_run) {
         return Decision::Stop;
     }
     // In an auto-run chat ordinary requests are approved, every time, however many rounds have
-    // run; approvals don't count as rounds. Install and elevation requests still wait for the human.
+    // run; approvals don't count as rounds. Human-only, install, and elevation requests still
+    // wait for the human.
     if !auto_approvable.is_empty() && auto_run {
         let approved = auto_approvable.iter().map(|r| format!("{APPROVED}{}", r.trim())).collect::<Vec<_>>().join("\n");
-        return Decision::Continue(format!("{PREFIX}: {AUTO_APPROVED}:\n{approved}\nGo ahead with what you asked."));
+        let references = serde_json::to_string(&approval_references)
+            .expect("approval references are serializable");
+        return Decision::Continue(format!(
+            "{PREFIX}: {AUTO_APPROVED}:\n{approved}\n{APPROVAL_REFS}{references}\nGo ahead with what you asked."
+        ));
     }
     // In an auto-run chat a box that is running, or about to, reports back by itself and starts
     // its AI's next turn; a round now would only have every AI say it's waiting.
@@ -406,6 +538,7 @@ mod tests {
                 owner: Some("claude".into()),
                 status,
                 priority: crate::tasks::Priority::Normal,
+                effort: crate::tasks::Effort::Normal,
                 note: None,
                 by: "claude".into(),
                 updated,
@@ -713,6 +846,17 @@ mod tests {
     }
 
     #[test]
+    fn waiting_boxes_skips_relayed_boxes_after_live_sync_or_reconnect() {
+        let mut relayed = boxed(1, 5);
+        relayed.via = Some("Lukes-MBP".into());
+        relayed.source_event = Some("ev:mac-node/original-event".into());
+        assert!(
+            waiting_boxes(&[relayed], 0, 50, CATCH_UP_MS).is_empty(),
+            "a copied box remains the originating computer's responsibility",
+        );
+    }
+
+    #[test]
     fn waiting_boxes_skips_box_whose_request_was_denied() {
         let mut b = boxed(1, 5);
         b.requests = vec!["Delete old branch?".to_string()];
@@ -854,6 +998,81 @@ mod tests {
     }
 
     #[test]
+    fn withdrawal_in_the_same_reply_preserves_the_later_request_index() {
+        let request = "continue?";
+        let withdrawn = "REQUEST: continue?\nWITHDRAW: continue?";
+        let repeated = "REQUEST: continue?\nWITHDRAW: continue?\nREQUEST: continue?";
+        let mut events = vec![
+            ev(1, 1, "human", "message", "go", vec![]),
+            ev(2, 30, "claude", "message", withdrawn, crate::store::requests_in(withdrawn)),
+        ];
+        assert!(pending_owned_after(&events, 0, false).is_empty());
+        assert!(crate::prompt::open_requests(&events, 30, 10).is_empty());
+        assert!(matches!(
+            decide_with_request_cutoff(&events, &Board::default(), true, false, 20),
+            Decision::Stop
+        ));
+
+        events[1].text = repeated.into();
+        events[1].requests = crate::store::requests_in(repeated);
+        assert_eq!(
+            pending_owned_after(&events, 0, false)
+                .iter()
+                .map(|request| request.index)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            crate::prompt::open_requests(&events, 30, 10),
+            vec![("claude".to_string(), request.to_string())]
+        );
+        let Decision::Continue(receipt) =
+            decide_with_request_cutoff(&events, &Board::default(), true, false, 20)
+        else {
+            panic!("the repeated request should be auto-approved");
+        };
+        let receipt_refs = receipt
+            .lines()
+            .find_map(|line| line.strip_prefix(APPROVAL_REFS))
+            .expect("the receipt should identify the approved request");
+        assert_eq!(
+            serde_json::from_str::<Vec<(String, usize)>>(receipt_refs).unwrap(),
+            vec![(events[1].id.clone(), 1)]
+        );
+    }
+
+    #[test]
+    fn auto_approval_receipt_clears_fresh_duplicate() {
+        let request = "continue?";
+        let mut events = vec![
+            ev(1, 1, "human", "message", "go", vec![]),
+            ev(2, 10, "claude", "message", "REQUEST: continue?", vec![request.into()]),
+            ev(3, 30, "claude", "message", "REQUEST: continue?", vec![request.into()]),
+        ];
+        events[1].id = "expired-request".into();
+        events[2].id = "fresh-request".into();
+        assert_eq!(
+            crate::prompt::open_requests(&events, 30, 10),
+            vec![("claude".to_string(), request.to_string())]
+        );
+
+        let Decision::Continue(receipt) =
+            decide_with_request_cutoff(&events, &Board::default(), true, false, 20)
+        else {
+            panic!("the fresh request should be auto-approved");
+        };
+        let mut receipt_event = ev(4, 31, CONSILIUM, "system", &receipt, vec![]);
+        receipt_event.to.push("claude".into());
+        events.push(receipt_event);
+        assert!(crate::prompt::open_requests(&events, 31, 11).is_empty());
+        assert!(unanswered_owned_after(&events[1..], 20).is_empty());
+        assert_eq!(
+            unanswered_owned(&events[1..]),
+            vec![("claude".to_string(), request.to_string())]
+        );
+    }
+
+    #[test]
     fn auto_run_chats_approve_each_request_once_and_the_human_can_deny_first() {
         let empty = Board::default();
         let mut events = vec![
@@ -878,6 +1097,91 @@ mod tests {
         }
         many.push(ev(99, 99, "claude", "message", "REQUEST: again?", vec!["again?".into()]));
         assert!(matches!(decide(&many, &empty, true), Decision::Continue(t) if t.contains("Approved: again?")));
+    }
+
+    #[test]
+    fn auto_run_catches_up_a_request_before_an_unrelated_human_message() {
+        let empty = Board::default();
+        let mut events = vec![
+            ev(1, 10, "human", "message", "start", vec![]),
+            ev(2, 20, "claude", "message", "REQUEST: publish the fix?", vec!["publish the fix?".into()]),
+            ev(3, 30, "human", "message", "unrelated status question", vec![]),
+        ];
+        let Decision::Continue(note) = decide(&events, &empty, true) else {
+            panic!("the still-pending request should be approved after Auto-run is enabled")
+        };
+        assert!(note.contains("Approved: publish the fix?"), "{note}");
+        events.push(ev(4, 40, CONSILIUM, "system", &note, vec![]));
+        assert_eq!(decide(&events, &empty, true), Decision::Stop, "the request is approved only once");
+    }
+
+    #[test]
+    fn human_only_requests_stay_pending_live_and_during_catch_up() {
+        let members = ids(&["claude"]);
+        let b = board(Status::Doing, 1);
+        let requests = [
+            "[HUMAN_ONLY] Is VirtualBox or VMware already installed?",
+            "[HUMAN_ONLY] Publish v0.3.76 without the Security Center?",
+            "[HUMAN_ONLY] Install VirtualBox, including its system drivers?",
+        ];
+
+        for (i, request) in requests.into_iter().enumerate() {
+            let live = vec![
+                ev(1, 10, "human", "message", "go", vec![]),
+                ev(2, 20, "claude", "message", &format!("REQUEST: {request}"), vec![request.to_string()]),
+            ];
+            assert!(targets(&live, &Board::default(), &members, true).is_empty(), "case {i} must not wake its asker");
+            let Decision::Pause(note) = decide(&live, &b, true) else {
+                panic!("case {i} must pause for the human")
+            };
+            assert!(note.contains(request), "{note}");
+            assert!(!note.contains(APPROVED), "{note}");
+
+            // Catch-up scans the full journal. An unrelated human message must not answer an
+            // older human-only request when Auto-run is enabled later.
+            let mut caught_up = live;
+            caught_up.push(ev(3, 30, "human", "message", "unrelated status update", vec![]));
+            let Decision::Pause(note) = decide(&caught_up, &b, true) else {
+                panic!("case {i} must remain pending during catch-up")
+            };
+            assert!(note.contains(request), "{note}");
+
+            let decision = match i {
+                0 => format!("Approved: {request}"),
+                1 => format!("Denied: {request}"),
+                _ => format!("Response to request: {request}\nUse the isolated VM."),
+            };
+            caught_up.push(ev(4, 40, "human", "message", &decision, vec![]));
+            assert!(unanswered(&caught_up).is_empty(), "case {i} needs an explicit human answer");
+        }
+    }
+
+    #[test]
+    fn human_only_request_does_not_block_an_ordinary_auto_approval() {
+        let b = board(Status::Doing, 1);
+        let release = "[HUMAN_ONLY] Publish v0.3.76 without the Security Center?";
+        let mut events = vec![
+            ev(1, 10, "human", "message", "go", vec![]),
+            ev(2, 20, "gpt", "message", &format!("REQUEST: {release}"), vec![release.into()]),
+            ev(3, 30, "claude", "message", "REQUEST: continue the local tests?", vec!["continue the local tests?".into()]),
+        ];
+        let Decision::Continue(note) = decide(&events, &b, true) else { panic!("ordinary request should auto-approve") };
+        assert!(note.contains("Approved: continue the local tests?"), "{note}");
+        assert!(!note.contains(release), "{note}");
+        events.push(ev(4, 40, CONSILIUM, "system", &note, vec![]));
+        assert!(matches!(decide(&events, &b, true), Decision::Pause(note) if note.contains(release)));
+    }
+
+    #[test]
+    fn only_an_explicit_human_decision_resolves_an_older_request() {
+        let empty = Board::default();
+        let mut events = vec![
+            ev(1, 10, "claude", "message", "REQUEST: publish the fix?", vec!["publish the fix?".into()]),
+            ev(2, 20, "human", "message", "tell me the test status", vec![]),
+        ];
+        assert!(matches!(decide(&events, &empty, true), Decision::Continue(note) if note.contains("Approved: publish the fix?")));
+        events.push(ev(3, 30, "human", "message", "Denied: publish the fix?", vec![]));
+        assert_eq!(decide(&events, &empty, true), Decision::Stop);
     }
 
     #[test]

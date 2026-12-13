@@ -6,6 +6,7 @@ mod agents;
 mod apiagent;
 mod attach;
 mod autocontinue;
+mod completion_audit;
 mod azure_speech;
 mod bench;
 mod bluetooth;
@@ -26,7 +27,9 @@ mod follow;
 mod link;
 mod lan_notes;
 mod live_turns;
+mod localpower;
 mod liveui;
+mod ui_request;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
 mod materials;
@@ -36,16 +39,19 @@ mod module_connectors;
 mod module_packages;
 mod network_displays;
 mod offload;
+mod offline_update;
 pub mod ollama;
 pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;
 mod peer_model;
 mod pressure;
+mod wifi;
 #[cfg(windows)]
 mod profile_instance;
 mod process_audio;
 mod projects;
+mod project_tree;
 pub mod watchdog;
 mod prompt;
 mod reaper;
@@ -62,12 +68,17 @@ mod signal_watchdog;
 #[cfg(windows)]
 mod signal_watchdog_host;
 mod signal_setup;
+mod miner_scan;
+#[cfg(windows)]
+mod miner_scan_registry;
 mod startup_check;
 mod safety;
 mod searchpath;
 mod security_scan;
 mod store;
 mod tasks;
+mod task_balance;
+mod task_reservations;
 mod runbooks;
 mod toolbox;
 mod transcription;
@@ -195,11 +206,15 @@ impl engine::Ui for Window {
         self.1.activity(activity);
         let _ = self.0.emit(ACTIVITY, activity);
     }
+    fn task_board_changed(&self) {
+        let _ = self.0.emit(TASK_BOARD_CHANGED, ());
+    }
 }
 
 const EVENT: &str = "consilium://event";
 const TURN: &str = "consilium://turn";
 const ACTIVITY: &str = "consilium://activity";
+const TASK_BOARD_CHANGED: &str = "consilium://task-board-changed";
 
 /// Every known AI with its install and sign-in state, council membership and access level.
 #[tauri::command]
@@ -258,6 +273,50 @@ mod open_app_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn deleting_scopes_by_sequence_so_a_newer_message_is_never_stopped() {
+        let dir = std::env::temp_dir().join(format!("delete-scope-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        let c = store.create("scope").unwrap().id;
+        let gone = store.append(&c, "human", "message", vec![], "old ask").unwrap();
+        store.append(&c, "consilium", "system", vec![], "Tasks: Claude added #7 Old thing.").unwrap();
+        store.retract(&c, &gone.id).unwrap();
+        // Arrived while the deletion was in flight: the old snapshot would have called the
+        // deleted message the newest one and stopped this turn.
+        store.append(&c, "human", "message", vec![], "new ask").unwrap();
+        store.append(&c, "consilium", "system", vec![], "Tasks: Claude added #8 New thing.").unwrap();
+        let (later, started) = super::deletion_scope(&store.load(&c).unwrap(), &gone);
+        assert!(later, "the newer human message is seen after the tombstone");
+        assert_eq!(started, vec![7], "only tasks before the next human message are dropped");
+
+        let only = store.create("only").unwrap().id;
+        let last = store.append(&only, "human", "message", vec![], "solo").unwrap();
+        store.retract(&only, &last.id).unwrap();
+        store.append(&only, "consilium", "system", vec![], "Tasks: Claude added #9 Late note.").unwrap();
+        assert_eq!(super::deletion_scope(&store.load(&only).unwrap(), &last), (false, vec![9]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_from_the_deleted_messages_answer_is_dropped_even_after_a_newer_message() {
+        let dir = std::env::temp_dir().join(format!("delete-provenance-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        let c = store.create("provenance").unwrap().id;
+        let old = store.append(&c, "human", "message", vec![], "old ask").unwrap();
+        let new = store.append(&c, "human", "message", vec![], "new ask").unwrap();
+        // The answer to the old ask finishes after the new ask was sent; then the newer turn.
+        store.append_note_about(&c, "consilium", "Tasks: Claude added #7 Old thing.", vec![old.id.clone()]).unwrap();
+        store.append_note_about(&c, "consilium", "Tasks: Claude added #8 New thing.", vec![new.id.clone()]).unwrap();
+        store.retract(&c, &old.id).unwrap();
+        let (later, started) = super::deletion_scope(&store.load(&c).unwrap(), &old);
+        assert!(later);
+        assert_eq!(started, vec![7], "the old answer's task goes; the newer request's task stays");
+        // Deleting the newer ask drops only its own task.
+        store.retract(&c, &new.id).unwrap();
+        assert_eq!(super::deletion_scope(&store.load(&c).unwrap(), &new), (false, vec![8]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn startup_stress_retries_only_when_a_drop_left_nothing_tested() {
         use crate::link::{RouteSwitch, StressReport};
         let report = |routes: Vec<RouteSwitch>| StressReport { node_id: "n".into(), computer: "PC".into(), routes, restored: None };
@@ -280,6 +339,36 @@ mod tests {
         assert!(!super::stress_tested_nothing(&[report(vec![]), report(vec![failed])]));
         // Nothing in scope at all: nothing to wait for.
         assert!(!super::stress_tested_nothing(&[]));
+    }
+
+    #[test]
+    fn auto_run_event_eligibility_allows_local_events_and_skips_relayed_via() {
+        let now = 200_000;
+        let mut local = crate::store::Event {
+            id: "1".into(),
+            seq: 1,
+            ts: now - 1_000,
+            conversation: "c".into(),
+            sender: "gemini".into(),
+            kind: "message".into(),
+            to: vec![],
+            text: "```powershell\nGet-Date\n```".into(),
+            requests: vec![],
+            add_ai: vec![],
+            seen: vec![],
+            usage: None,
+            attachments: vec![],
+            via: None,
+            source_event: None,
+        };
+        assert!(super::should_auto_run_event(&local, now));
+        local.via = Some("Lukes-MBP".into());
+        local.source_event = Some("ev:mac-node/original-event".into());
+        assert!(!super::should_auto_run_event(&local, now), "remote relayed events must run on their own computer");
+        local.via = None;
+        local.source_event = None;
+        local.ts = now - 120_001;
+        assert!(!super::should_auto_run_event(&local, now), "old events wait for manual Run or catch-up");
     }
 
     #[test]
@@ -416,7 +505,7 @@ fn set_chat_auto_run(state: State<AppState>, conversation: String, on: bool) -> 
     };
     let _ = state.engine.note(&conversation, text);
     if now {
-        catch_up_auto_run(state.engine.clone(), conversation.clone());
+        catch_up_chat_auto_run(state.engine.clone(), conversation.clone());
     }
     Ok(now)
 }
@@ -580,17 +669,19 @@ fn set_workspace(state: State<AppState>, id: String, folder: Option<String>) -> 
 /// Provider-reported token totals for the open conversation and across all conversations since
 /// local midnight. The front end supplies its local-day boundary because Rust has no UI timezone.
 #[tauri::command]
-fn token_usage_report(
-    state: State<AppState>,
+async fn token_usage_report(
+    state: State<'_, AppState>,
     id: String,
     day_start: u64,
 ) -> Result<store::TokenUsageReport, String> {
-    state.engine.store.token_usage_report(&id, day_start)
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.store.token_usage_report(&id, day_start)).await
 }
 
 #[tauri::command]
-fn list_conversations(state: State<AppState>) -> Vec<ConversationMeta> {
-    state.engine.store.list()
+async fn list_conversations(state: State<'_, AppState>) -> Result<Vec<ConversationMeta>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(engine.store.list())).await
 }
 
 #[tauri::command]
@@ -599,8 +690,9 @@ fn new_conversation(state: State<AppState>) -> Result<ConversationMeta, String> 
 }
 
 #[tauri::command]
-fn load_conversation(state: State<AppState>, id: String) -> Result<Vec<Event>, String> {
-    load_reconciled_conversation(&state.engine, &id)
+async fn load_conversation(state: State<'_, AppState>, id: String) -> Result<Vec<Event>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || load_reconciled_conversation(&engine, &id)).await
 }
 
 #[tauri::command]
@@ -614,6 +706,86 @@ fn delete_conversation(state: State<AppState>, id: String) -> Result<(), String>
         return Err("stop the conversation before deleting it".into());
     }
     state.engine.store.delete(&id)
+}
+
+/// Deletes one of the human's messages: it leaves the window and every AI's transcript, the turn
+/// answering it stops if it is the newest, unfinished tasks it started are dropped, and a note
+/// tells the AIs to disregard it without repeating what it said.
+#[tauri::command]
+async fn delete_message(state: State<'_, AppState>, id: String, event: String) -> Result<(), String> {
+    if !store::valid_id(&id) {
+        return Err("Unknown conversation.".into());
+    }
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        let gone = engine.store.retract(&id, &event)?;
+        peer_sync::share_retraction(&id, &gone);
+        apply_deletion(&engine, &id, &gone)
+    }).await
+}
+
+/// After `gone` is tombstoned here (by the human on this computer or a linked one): stop the turn
+/// answering it (see `Engine::stop_for_deleted`; a newer message it had taken in is restarted), drop unfinished tasks it started, and tell
+/// the AIs to disregard it. Decided from the journal reloaded after the tombstone, by sequence
+/// number, so a message that arrived while deleting is never mistaken for the deleted one.
+fn apply_deletion(engine: &Arc<engine::Engine>, id: &str, gone: &Event) -> Result<(), String> {
+    let finishing = engine.clone();
+    let conv = id.to_string();
+    let seq = gone.seq;
+    let deleted = gone.clone();
+    engine.stop_for_deleted(id, seq, Box::new(move |stopped| {
+        if let Err(error) = finish_deletion(&finishing, &conv, &deleted, stopped) {
+            eprintln!("delete message: {error}");
+        }
+    }));
+    Ok(())
+}
+
+/// Runs once the turn answering the deleted message (if any) has stopped.
+fn finish_deletion(engine: &Arc<engine::Engine>, id: &str, gone: &Event, stopped: bool) -> Result<(), String> {
+    // Reload after stopping: task notes written while the turn wound down count too.
+    let (_, started) = deletion_scope(&engine.store.load(id)?, gone);
+    let dropped = tasks::cancel_for_deleted_message(engine.store.dir(), &started)?;
+    engine.note(id, &deleted_message_note(stopped))?;
+    if let Some(note) = dropped {
+        engine.ui.task_board_changed();
+        engine.note(id, &note)?;
+        peer_sync::share_board(id);
+    }
+    Ok(())
+}
+
+/// For the deleted message `gone`: whether a newer human message exists, and the task numbers
+/// its turns added. A task note that records which message its turn answered (see
+/// `Store::append_note_about`) counts exactly when that is `gone`, wherever it sits in the
+/// journal: an answer to `gone` that finished after a newer message still counts, and an answer
+/// to the newer message never does. Notes without that record (older ones, or copies from a
+/// linked computer) count when they fall between `gone` and the next human message.
+fn deletion_scope(events: &[Event], gone: &Event) -> (bool, Vec<u32>) {
+    let seq = gone.seq;
+    let human = |e: &Event| e.sender == "human" && e.kind == "message";
+    let next = events.iter().filter(|e| e.seq > seq && human(e)).map(|e| e.seq).min();
+    // A copy of a message from a linked computer is known there by its original id.
+    let is_gone = |about: &String| {
+        *about == gone.id || gone.source_event.as_deref().is_some_and(|source| source.ends_with(&format!("/{about}")))
+    };
+    let started = events.iter()
+        .filter(|e| e.seq > seq && e.kind == "system")
+        .filter(|e| if e.seen.is_empty() { next.is_none_or(|n| e.seq < n) } else { e.seen.iter().any(is_gone) })
+        .flat_map(|e| tasks::added_in_note(&e.text))
+        .collect();
+    (next.is_some(), started)
+}
+
+fn deleted_message_note(stopped: bool) -> String {
+    let mut note = String::from(
+        "The human deleted one of their messages. Disregard it completely: don't act on it, answer \
+         it, or continue any work it asked for. Replies that only answered it no longer apply.",
+    );
+    if stopped {
+        note.push_str(" The turn answering it was stopped.");
+    }
+    note
 }
 
 #[tauri::command]
@@ -638,49 +810,53 @@ fn set_voice(state: State<AppState>, id: String, on: bool) -> Result<Event, Stri
     state.engine.note(&id, text)
 }
 
-/// The conversation's shared task board.
+/// The network-wide task board, returned through any existing conversation.
 #[tauri::command]
-fn tasks_get(state: State<AppState>, id: String) -> Result<tasks::Board, String> {
+async fn tasks_get(state: State<'_, AppState>, id: String) -> Result<tasks::Board, String> {
     if !store::valid_id(&id) {
         return Err("Unknown conversation.".into());
     }
-    Ok(tasks::load(state.engine.store.dir(), &id))
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(tasks::load(engine.store.dir(), &id))).await
 }
 
 /// A change the human made to the task board; Consilium notes it in the conversation.
 #[tauri::command]
-fn tasks_apply(state: State<AppState>, id: String, op: tasks::Op) -> Result<tasks::Board, String> {
+async fn tasks_apply(state: State<'_, AppState>, id: String, op: tasks::Op) -> Result<tasks::Board, String> {
     if !store::valid_id(&id) {
         return Err("Unknown conversation.".into());
     }
-    if let Some(owner) = peer_sync::board_owner(&id) {
-        return Err(format!("This board is kept on {owner}, so every computer sees the same tasks. Change it there, or ask an AI here with a TASK line."));
-    }
-    let dir = state.engine.store.dir();
-    if let Some(note) = tasks::apply(dir, &id, "human", &[op])? {
-        state.engine.note(&id, &note)?;
-        peer_sync::share_board(&id);
-    }
-    Ok(tasks::load(dir, &id))
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        let dir = engine.store.dir();
+        if let Some(note) = tasks::apply(dir, &id, "human", &[op])? {
+            engine.ui.task_board_changed();
+            engine.note(&id, &note)?;
+            peer_sync::share_board(&id);
+            engine.board_changed(Some(&id));
+        }
+        Ok(tasks::load(dir, &id))
+    }).await
 }
 
 #[tauri::command]
-fn tasks_stage_plan(
-    state: State<AppState>, id: String, plan: String, priority: tasks::Priority,
+async fn tasks_stage_plan(
+    state: State<'_, AppState>, id: String, plan: String, priority: tasks::Priority,
 ) -> Result<tasks::PlanReceipt, String> {
     if !store::valid_id(&id) {
         return Err("Unknown conversation.".into());
     }
-    if let Some(owner) = peer_sync::board_owner(&id) {
-        return Err(format!("This board is kept on {owner}. Open the conversation there to stage the plan."));
-    }
-    state.engine.store.meta(&id)?;
-    let (receipt, note) = tasks::stage_plan(state.engine.store.dir(), &id, &plan, priority)?;
-    if let Some(note) = note {
-        peer_sync::share_board(&id);
-        let _ = state.engine.note(&id, &note);
-    }
-    Ok(receipt)
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        engine.store.meta(&id)?;
+        let (receipt, note) = tasks::stage_plan(engine.store.dir(), &id, &plan, priority)?;
+        if let Some(note) = note {
+            engine.ui.task_board_changed();
+            peer_sync::share_board(&id);
+            let _ = engine.note(&id, &note);
+        }
+        Ok(receipt)
+    }).await
 }
 
 #[tauri::command]
@@ -753,6 +929,21 @@ fn open_attachment(app: AppHandle, state: State<AppState>, id: String, attachmen
     app.opener().open_path(&attachment.path, None::<&str>).map_err(|e| e.to_string())
 }
 
+/// Returns a bounded inert image/text preview for one of this conversation's saved attachments.
+#[tauri::command]
+fn preview_attachment(state: State<AppState>, id: String, attachment: attach::Attachment) -> Result<attach::AttachmentPreview, String> {
+    attach::preview(&state.engine.store.files_dir(&id), &attachment)
+}
+
+/// Opens an AI-posted website card only after the human clicks it. Generated previews themselves
+/// remain network-isolated; only a normal HTTPS URL without embedded credentials reaches here.
+#[tauri::command]
+fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = materials::external_url(&url)?;
+    app.opener().open_url(url, None::<&str>).map_err(|error| error.to_string())
+}
+
 /// Whether `name` is safe to pass to the system's app launcher: letters, digits, spaces and a few
 /// punctuation marks only, so it can't carry flags, paths, quotes or shell syntax.
 fn valid_app_name(name: &str) -> bool {
@@ -800,7 +991,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: Signal now immediately confirms every received message with shared task progress and each council member's usage left, before an AI answers. Also: failed desktop and Signal attachment batches preserve successful files and report actionable limits; signed modules can be safely installed, updated, removed and connected; install and elevation requests never auto-run; and stale update downloads are cleaned up at startup.";
+const WHATS_NEW: &str = "What's new: a conversation that has run for days no longer freezes the window. The chat draws its newest part (about 120 entries) and shows the rest with Show earlier messages; nothing is deleted and the AIs still see the whole conversation. Sending in a long conversation is faster too. From a source checkout, npm run health reports what has built up, npm run clean:long-run removes finished worktrees (branches kept) and idle build caches, and npm run clean:schedule runs that every two days and posts a summary in the chat.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
@@ -1088,6 +1279,12 @@ fn release_check_requested() -> bool {
     follow::take_release_check()
 }
 
+/// Locally built candidates waiting to be published, or already published after reconnection.
+#[tauri::command]
+fn offline_update_status() -> offline_update::Status {
+    data_dir().map(|data| offline_update::status(&data)).unwrap_or_default()
+}
+
 /// Turns automatic install-and-restart on or off (Settings → Updates).
 #[tauri::command]
 fn set_auto_install_updates(state: State<AppState>, on: bool) -> Result<(), String> {
@@ -1240,6 +1437,42 @@ fn add_custom_ai(name: String, base_url: String, model: String, local: bool, key
     Ok(id)
 }
 
+/// Posts a local model's power change in the open conversation, so the person sees it.
+fn note_local_power(state: &AppState, conversation: Option<&str>, text: &str) {
+    if let Some(c) = conversation.filter(|c| !c.is_empty()) {
+        let _ = state.engine.note(c, text);
+    }
+}
+
+/// Turns a local model on: frees memory if needed, starts its server and waits for it.
+/// Each step is posted as a Consilium note in `conversation`.
+#[tauri::command]
+async fn local_power_on(
+    state: State<'_, AppState>,
+    id: String,
+    force: bool,
+    conversation: Option<String>,
+) -> Result<localpower::PowerReport, String> {
+    let name = localpower::display_name(&id);
+    note_local_power(&state, conversation.as_deref(), &format!("Local model {name}: turning on. Consilium is checking free memory and starting its server."));
+    let result = localpower::turn_on(&id, force).await;
+    note_local_power(&state, conversation.as_deref(), &localpower::status_note(&name, &result));
+    result
+}
+
+/// Turns a local model off and ends the server Consilium started for it.
+#[tauri::command]
+async fn local_power_off(
+    state: State<'_, AppState>,
+    id: String,
+    conversation: Option<String>,
+) -> Result<localpower::PowerReport, String> {
+    let name = localpower::display_name(&id);
+    let result = tauri::async_runtime::spawn_blocking(move || localpower::turn_off(&id)).await.map_err(|e| e.to_string());
+    note_local_power(&state, conversation.as_deref(), &localpower::status_note(&name, &result));
+    result
+}
+
 /// Deletes an AI the person added, with its key. It leaves the council first.
 #[tauri::command]
 fn remove_custom_ai(state: State<'_, AppState>, id: String) -> Result<(), String> {
@@ -1249,6 +1482,7 @@ fn remove_custom_ai(state: State<'_, AppState>, id: String) -> Result<(), String
     if state.engine.config.is_member(&id) {
         state.engine.config.set_member(&id, false)?;
     }
+    localpower::turn_off(&id);
     let _ = apiagent::set_key(&id, "");
     customai::remove(&id)
 }
@@ -1323,16 +1557,22 @@ fn running_commands() -> Vec<String> {
 }
 
 /// "Always run" (Settings): once the human turned it on, command boxes in a reply from a
+/// Whether an incoming event is a fresh local AI message whose command boxes may auto-run here.
+/// Relayed events never qualify. The caller also keeps command execution in chats this computer owns.
+fn should_auto_run_event(e: &Event, now_ms: u64) -> bool {
+    e.kind == "message"
+        && e.sender != "human"
+        && e.sender != "consilium"
+        && e.via.is_none()
+        && e.text.contains("```")
+        && now_ms.saturating_sub(e.ts) <= 120_000
+}
+
 /// Full-capacity AI run without a Run click, one after another, each reporting back as Run does.
 /// Boxes that need admin rights, install software or that Consilium refuses still wait for the
 /// human (`runcmd::auto_runnable`).
 fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
-    if e.kind != "message" || e.sender == "human" || e.sender == "consilium" || !e.text.contains("```") {
-        return;
-    }
-    // Only replies arriving now: an old box shown again (a reload, another process's log) waits
-    // for the human, and a conversation another computer owns runs its commands there.
-    if store::now_ms().saturating_sub(e.ts) > 120_000 || peer_sync::is_mirror(&e.conversation) {
+    if peer_sync::is_mirror(&e.conversation) || !should_auto_run_event(e, store::now_ms()) {
         return;
     }
     let blocks = runcmd::fenced_blocks(&e.text);
@@ -1381,12 +1621,19 @@ fn run_in_turn(engine: Arc<Engine>, e: &Event, runnable: Vec<usize>) {
     });
 }
 
+/// Catches up both waiting local command boxes and pending ordinary `REQUEST:` approvals
+/// when Auto-run is enabled or when Consilium starts with Auto-run already on.
+fn catch_up_chat_auto_run(engine: Arc<Engine>, conversation: String) {
+    catch_up_auto_run(engine.clone(), conversation.clone());
+    engine.schedule_auto_continue(&conversation);
+}
+
 /// When Auto-run is turned on in a chat, runs the AI boxes posted recently that
 /// are still waiting (under `autocontinue::CATCH_UP_MS` old): auto-run only sees a box as it
 /// arrives, so ones posted while it was off would otherwise wait for a click forever. A note names
 /// them first and they start after `autocontinue::DELAY_SECS`, so the human can Deny any of them.
 fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
-    if crate::peer_sync::is_mirror(&conversation) {
+    if peer_sync::is_mirror(&conversation) {
         return;
     }
     reconcile_unknown_outcomes(&engine, &conversation);
@@ -1502,6 +1749,32 @@ async fn project_versions(workspace: Option<String>) -> Vec<projects::ProjectVer
         .unwrap_or_default()
 }
 
+/// One level of folders in the workspace for the update button's project chooser.
+#[tauri::command]
+async fn project_tree(workspace: Option<String>, path: Option<String>) -> Result<Vec<project_tree::ProjectEntry>, String> {
+    let Some(folder) = workspace.filter(|w| !w.is_empty()) else { return Ok(Vec::new()) };
+    tauri::async_runtime::spawn_blocking(move || project_tree::list(std::path::Path::new(&folder), path.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// GitHub checks for the projects the update menu's chooser is showing, for their status dots.
+#[tauri::command]
+async fn ci_status_of(workspace: Option<String>, paths: Vec<String>) -> Vec<ci::CiStatus> {
+    let Some(folder) = workspace.filter(|w| !w.is_empty()) else { return Vec::new() };
+    tauri::async_runtime::spawn_blocking(move || ci::for_paths(std::path::Path::new(&folder), &paths))
+        .await
+        .unwrap_or_default()
+}
+
+/// Every GitHub project under `root`, for the update button's "Update All".
+#[tauri::command]
+async fn github_projects(root: String) -> Result<Vec<project_tree::GithubProject>, String> {
+    tauri::async_runtime::spawn_blocking(move || project_tree::github_projects(std::path::Path::new(&root)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// GitHub checks for the active projects in this folder: passing, failing or still running.
 #[tauri::command]
 async fn ci_status(workspace: Option<String>) -> Vec<ci::CiStatus> {
@@ -1591,6 +1864,12 @@ fn system_pressure() -> pressure::SystemPressure {
     pressure::sample()
 }
 
+/// Samples Wi-Fi link quality (0-100%, red to green) for the bar under PC pressure.
+#[tauri::command]
+async fn wifi_status() -> Result<wifi::WifiStatus, String> {
+    tokio::task::spawn_blocking(wifi::sample).await.map_err(|e| e.to_string())
+}
+
 /// Read-only spyware scan scheduling. The external scanner is installed only after a separate,
 /// exact human approval; these commands merely configure and observe the adapter.
 #[tauri::command]
@@ -1611,19 +1890,22 @@ fn security_scan_run(state: State<AppState>) -> Result<security_scan::ScanStatus
     state.security.request_run()
 }
 
-/// Fetches today's Bing daily wallpaper and caches it locally, returning a base64 data URL.
+/// Fetches the Bing wallpaper from `index` days ago (0 or omitted = today) and caches it locally,
+/// returning a base64 data URL. Offline, today's request falls back to the newest cached image;
+/// older days have no reliable offline match, so they report nothing instead of a wrong picture.
 #[tauri::command]
-async fn get_daily_wallpaper() -> Result<Option<wallpaper::DailyWallpaper>, String> {
+async fn get_daily_wallpaper(index: Option<u8>) -> Result<Option<wallpaper::DailyWallpaper>, String> {
+    let index = index.unwrap_or(0).min(wallpaper::BING_MAX_INDEX);
     let client = reqwest::Client::builder()
         .user_agent("ConsiliumDesktopApp/1.0")
         .build()
         .map_err(|e| format!("failed to create HTTP client: {e}"))?;
 
     let dir = wallpaper::wallpaper_dir();
-    match wallpaper::fetch_and_cache_daily_wallpaper(&client, &dir).await {
+    match wallpaper::fetch_and_cache_wallpaper(&client, &dir, index).await {
         Ok(wp) => Ok(Some(wp)),
         Err(e) => {
-            if let Some(fallback) = wallpaper::get_fallback_wallpaper(&dir) {
+            if let Some(fallback) = (index == 0).then(|| wallpaper::get_fallback_wallpaper(&dir)).flatten() {
                 Ok(Some(fallback))
             } else {
                 eprintln!("wallpaper fetch error: {e}");
@@ -1662,6 +1944,11 @@ fn the_link() -> Result<&'static link::Link, String> {
 #[tauri::command]
 async fn link_status() -> Result<link::LinkStatus, String> {
     Ok(the_link()?.status())
+}
+
+#[tauri::command]
+async fn get_conversation_sync_status() -> HashMap<String, peer_sync::ConversationSyncStatus> {
+    peer_sync::conversation_sync_status()
 }
 
 #[tauri::command]
@@ -2014,7 +2301,7 @@ pub fn run() {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     for c in engine.store.list() {
                         if auto_run::is_on(engine.store.dir(), &c.id) {
-                            catch_up_auto_run(engine.clone(), c.id);
+                            catch_up_chat_auto_run(engine.clone(), c.id);
                         }
                     }
                 });
@@ -2022,10 +2309,22 @@ pub fn run() {
             app.manage(AppState { engine, security, transcription, live });
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
+            let history_emitter = emitter.clone();
+            peer_sync::set_history_notifier(Box::new(move |events| {
+                let window = history_emitter.clone();
+                let _ = history_emitter.run_on_main_thread(move || {
+                    let _ = window.emit("consilium://history", &events);
+                });
+            }));
             let handler: link::Handler = Arc::new(move |p: &peer_protocol::PeerPacket| {
                 // The conversation journal is authoritative. Queue the visual notification
                 // without putting WebView dispatch on the serial peer delivery worker.
-                if let Some(event) = peer_sync::receive(p) {
+                // History batches already publish every recovered event. Keep their
+                // final event out of live-message speech and other live side effects.
+                if let Some(event) = peer_sync::receive(p).filter(|_| {
+                    !matches!(p.payload.get("kind").and_then(|kind| kind.as_str()),
+                        Some("history" | "chat_sync_page"))
+                }) {
                     let window = emitter.clone();
                     let _ = emitter.run_on_main_thread(move || {
                         let _ = window.emit(EVENT, &event);
@@ -2044,6 +2343,37 @@ pub fn run() {
                 Err(e) => eprintln!("link: {e}"),
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
+            let deleting = app.state::<AppState>().engine.clone();
+            let retract_emitter = app.handle().clone();
+            peer_sync::on_retracted(move |id, gone| {
+                // Tell an open window first, so a queued history batch can't show it again.
+                let window = retract_emitter.clone();
+                let deleted = serde_json::json!({ "conversation": id, "id": gone.id });
+                let _ = retract_emitter.run_on_main_thread(move || {
+                    let _ = window.emit("consilium://retracted", &deleted);
+                });                if let Err(error) = apply_deletion(&deleting, id, gone) { eprintln!("linked deletion: {error}"); }
+            });
+            let emitter = app.handle().clone();
+            peer_sync::set_sync_notifier(Box::new(move || {
+                let handle = emitter.clone();
+                let _ = emitter.run_on_main_thread(move || {
+                    let _ = handle.emit("conversation-sync-changed", ());
+                });
+            }));
+            let emitter = app.handle().clone();
+            peer_sync::set_focus_notifier(Box::new(move |focus| {
+                let handle = emitter.clone();
+                let _ = emitter.run_on_main_thread(move || {
+                    let _ = handle.emit("consilium://reconnect-focus", focus);
+                });
+            }));
+            let emitter = app.handle().clone();
+            peer_sync::set_reconnect_notifier(Box::new(move |status| {
+                let handle = emitter.clone();
+                let _ = emitter.run_on_main_thread(move || {
+                    let _ = handle.emit("consilium://reconnect-sync", status);
+                });
+            }));
             // Frees disk held by installed or superseded builds and interrupted downloads,
             // before any new download can start.
             let swept = update::sweep_stale(&data);
@@ -2052,6 +2382,8 @@ pub fn run() {
             }
             // Keeps this computer on the newest build any linked computer runs.
             follow::start(app.state::<AppState>().engine.clone(), data.clone());
+            // Locally tested builds made while offline are pushed as PRs once GitHub is reachable.
+            offline_update::start(app.state::<AppState>().engine.clone(), data.clone());
             // Installs newer builds by itself and restarts, unless turned off in Settings.
             start_auto_install(app.handle().clone(), app.state::<AppState>().engine.clone());
             // Restarts the app if it freezes (a lock that stays taken, a stalled runtime).
@@ -2132,6 +2464,7 @@ pub fn run() {
             token_usage_report,
             rename_conversation,
             delete_conversation,
+            delete_message,
             delete_all_conversations,
             export_markdown,
             materials::save_material,
@@ -2149,6 +2482,7 @@ pub fn run() {
             get_local_models,
             set_local_model_host,
             system_pressure,
+            wifi_status,
             security_scan_status,
             security_scan_save,
             security_scan_run,
@@ -2161,7 +2495,10 @@ pub fn run() {
             signal_setup_state,
             signal_setup_cancel,
             project_versions,
+            project_tree,
+            github_projects,
             ci_status,
+            ci_status_of,
             ingest_repo,
             run_command,
             update_available,
@@ -2191,6 +2528,7 @@ pub fn run() {
             set_auto_install_updates,
             stress_test_link,
             release_check_requested,
+            offline_update_status,
             request_peer_update,
             restart_app,
             agent_branches,
@@ -2219,9 +2557,12 @@ pub fn run() {
             attach_data,
             attach_clipboard_image,
             open_attachment,
+            preview_attachment,
+            open_external_url,
             open_app,
             get_daily_wallpaper,
             link_status,
+            get_conversation_sync_status,
             bluetooth_status,
             bluetooth_set_enabled,
             bluetooth_pairing_begin,
@@ -2252,7 +2593,9 @@ pub fn run() {
             broadcast_host_resources,
             azure_speech::azure_speech_region,
             azure_speech::set_azure_speech,
-            azure_speech::synthesize_azure_speech
+            azure_speech::synthesize_azure_speech,
+            local_power_on,
+            local_power_off
         ])
         .build(context)
         .expect("error while starting Consilium")
@@ -2263,6 +2606,10 @@ pub fn run() {
                     let _ = w.show();
                     let _ = w.set_focus();
                 }
+            }
+            if let tauri::RunEvent::Exit = event {
+                // Local model servers Consilium started end with it, so they hold no memory.
+                localpower::stop_all();
             }
             let _ = (app, event);
         });

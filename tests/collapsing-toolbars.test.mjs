@@ -10,7 +10,7 @@ const decisions = ["request-actions", "command-actions", "confirm-actions", "aut
 
 test("only the topbar tools and the Ask chips collapse", () => {
   const found = [...jsx.matchAll(/className="([^"]*\bcollapsible-[a-z]+\b[^"]*)"/g)].map((m) => m[1]).sort();
-  assert.deepEqual(found, ["composer-controls collapsible-ask", "topbar-tools collapsible-toolbar"]);
+  assert.deepEqual(found, ["composer-controls collapsible-ask composer-feature-bar", "topbar-tools collapsible-toolbar"]);
 });
 
 test("approve, deny, confirm, run and send buttons never collapse", () => {

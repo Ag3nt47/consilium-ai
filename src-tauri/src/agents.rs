@@ -105,6 +105,10 @@ pub struct AgentInfo {
     pub reset_known: bool,
     /// The model chosen in its council box (#29), or None for the CLI's own default.
     pub model: Option<String>,
+    /// For a local model on this computer: "on", "off" or "starting" (see `localpower`).
+    /// None for every other AI.
+    #[serde(default)]
+    pub local_power: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -117,6 +121,10 @@ pub struct UsageStatus {
     pub model: Option<UsageMeter>,
     /// The AI's whole plan, across its models.
     pub overall: Option<UsageMeter>,
+    /// Usage resets granted to the account and not yet used, when the CLI reports them (Codex's
+    /// `rateLimitResetCredits.availableCount`). `None` means the CLI doesn't say.
+    #[serde(default)]
+    pub resets_available: Option<u32>,
 }
 
 /// One meter: the limits of the model in use, or of the AI's whole plan.
@@ -449,7 +457,7 @@ fn usage_from(model_name: Option<String>, model: Option<UsageMeter>, overall: Op
         windows.extend(m.windows.iter().cloned());
     }
     let remaining_percent = windows.iter().map(|w| w.remaining_percent).min()?;
-    Some(UsageStatus { remaining_percent, windows, model, overall })
+    Some(UsageStatus { remaining_percent, windows, model, overall, resets_available: None })
 }
 
 /// "claude-opus-5-5" or "opus" → "Opus 5.5" / "Opus", for model ids that carry no display name.
@@ -521,7 +529,9 @@ fn codex_usage_from(limits: &serde_json::Value, models: &serde_json::Value, conf
         })
     });
     let model = own.and_then(|(_, b)| meter(name.clone().unwrap_or_default(), codex_windows(b)));
-    usage_from(name, model, overall)
+    let mut usage = usage_from(name, model, overall)?;
+    usage.resets_available = r["rateLimitResetCredits"]["availableCount"].as_u64().map(|n| n.min(u64::from(u32::MAX)) as u32);
+    Some(usage)
 }
 
 /// The model set in Codex's config.toml (`model = "..."`, before any [section]), if any.
@@ -824,6 +834,7 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         benched_until: None,
         reset_known: false,
         model: None,
+        local_power: None,
     };
     let Some(path) = find(kind) else { return info };
     info.path = Some(path.display().to_string());
@@ -874,7 +885,15 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         benched_until: None,
         reset_known: false,
         model: None,
+        local_power: None,
     };
+    info.local_power = crate::localpower::state(agent.id).map(str::to_string);
+    if info.local_power.as_deref().is_some_and(|p| p != "on") {
+        // Switched off: no network check, so an off model costs nothing and nothing starts it.
+        info.path = Some(provider.base_url.into());
+        info.hint = "Local Model Offline. Press Turn On to start it.".into();
+        return info;
+    }
     if !crate::apiagent::has_key(agent.id, provider) {
         return info;
     }
@@ -945,9 +964,10 @@ pub fn plan(kind: Kind, access: Access, workdir: &Path, reply_file: &Path, syste
     plan_with_files(kind, access, workdir, reply_file, system, prompt, &crate::attach::Files::default())
 }
 
-/// `plan`, letting the AI open the conversation's attached files: Codex gets the pictures on its
-/// command line; Claude Code, Antigravity and the Gemini CLI may read the files folder. (Claude
-/// Code, otherwise without tools in "chat", gets its Read tool for that folder alone.)
+/// `plan`, letting the AI open the conversation's attached files and any non-Chat supplemental
+/// read folders: Codex gets the pictures on its command line; Claude Code, Antigravity and the
+/// Gemini CLI may read the folders. (Claude Code, otherwise without tools in "chat", gets its
+/// Read tool for the attachment folder alone.)
 pub fn plan_with_files(
     kind: Kind,
     access: Access,
@@ -959,6 +979,8 @@ pub fn plan_with_files(
 ) -> Plan {
     let mut args: Vec<OsString> = Vec::new();
     let dir = files.dir.as_ref();
+    // Chat access may read explicit attachments, but must not gain supplemental file access.
+    let extra_dirs = if access == Access::Chat { &[][..] } else { files.extra_dirs.as_slice() };
     let mut push = |a: &str| args.push(a.into());
     let input = match kind {
         Kind::Codex => {
@@ -1021,8 +1043,9 @@ pub fn plan_with_files(
                 Access::Own => {} // the person's own Claude Code settings and allow-lists decide
                 Access::Unrestricted => push("--dangerously-skip-permissions"),
             }
-            if let Some(d) = dir {
-                push("--add-dir");
+            drop(push);
+            for d in dir.into_iter().chain(extra_dirs) {
+                args.push("--add-dir".into());
                 args.push(d.into());
             }
             // System instructions grow with council memory and can exceed Windows' 32 K
@@ -1052,8 +1075,9 @@ pub fn plan_with_files(
                     push("yolo");
                 }
             }
-            if let Some(d) = dir {
-                push("--include-directories");
+            drop(push);
+            for d in dir.into_iter().chain(extra_dirs) {
+                args.push("--include-directories".into());
                 args.push(d.into());
             }
             format!("{system}\n\n{prompt}")
@@ -1086,8 +1110,9 @@ pub fn plan_with_files(
                 push("--settings");
                 push(&serde_json::json!({ "permissions": { "allow": rules } }).to_string());
             }
-            if let Some(d) = dir {
-                push("--add-dir");
+            drop(push);
+            for d in dir.into_iter().chain(extra_dirs) {
+                args.push("--add-dir".into());
                 args.push(d.into());
             }
             let mut push = |a: &str| args.push(a.into());
@@ -1230,7 +1255,7 @@ pub async fn run_with_files_observed(
     }
     let kind = effective_kind(agent);
     let path = find(kind).ok_or_else(|| format!("{} isn't installed", agent.name))?;
-    let first = run_at_with_usage(
+    run_observed_at(
         &path,
         kind,
         access,
@@ -1239,108 +1264,60 @@ pub async fn run_with_files_observed(
         prompt,
         files,
         cancel,
-        RUN_TIMEOUT,
-        activity.clone(),
-        elevated_commands.clone(),
+        activity,
+        elevated_commands,
         model,
     )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_observed_at(
+    path: &Path,
+    kind: Kind,
+    access: Access,
+    workspace: Option<&Path>,
+    system: &str,
+    prompt: &str,
+    files: &crate::attach::Files,
+    cancel: &CancellationToken,
+    activity: Option<ActivitySink>,
+    elevated_commands: Vec<String>,
+    model: Option<&str>,
+) -> Result<AgentReply, String> {
+    // A provider turn may have caused side effects or consumed a one-use elevation grant before
+    // returning an empty reply, denial, or model error. Never launch a second provider process,
+    // with one exception: Codex failing to connect before its turn produced any item ran nothing,
+    // so one retry after a short pause is side-effect free. Turns carrying elevation grants are
+    // never retried, so a grant can't be presented twice.
+    let retry_allowed = kind == Kind::Codex && elevated_commands.is_empty();
+    let first = run_at_with_usage(
+        path, kind, access, workspace, system, prompt, files, cancel, RUN_TIMEOUT,
+        activity.clone(), elevated_commands, model,
+    )
     .await;
-    // Antigravity can briefly advertise a new default model before Google's generation endpoint
-    // serves it. The CLI then reports a provider 404 even though established Gemini models still
-    // work. When the person did not choose a model, refresh the offered models and retry once with
-    // a concrete fallback. Never override an explicit choice.
-    let mut retry_model = model.map(str::to_string);
-    let first = match first {
-        Err(e)
-            if kind == Kind::Antigravity
-                && model.is_none()
-                && is_missing_antigravity_model(&e)
-                && !cancel.is_cancelled() =>
-        {
-            match probe(&path, &["models"])
-                .await
-                .and_then(|out| antigravity_fallback_model(&out))
-            {
-                Some(fallback) => {
-                    retry_model = Some(fallback);
-                    run_at_with_usage(
-                        &path,
-                        kind,
-                        access,
-                        workspace,
-                        system,
-                        prompt,
-                        files,
-                        cancel,
-                        RUN_TIMEOUT,
-                        activity.clone(),
-                        elevated_commands.clone(),
-                        retry_model.as_deref(),
-                    )
-                    .await
-                }
-                None => Err(e),
-            }
-        }
-        other => other,
-    };
-    // Antigravity ends a turn with no reply at all when the one tool it reached for was refused,
-    // which leaves the council without its answer. Ask once more, saying so, for a text answer
-    // (anything that needs running goes in a command box), instead of failing the turn.
     match first {
-        Err(e) if kind == Kind::Antigravity && is_refused_tool(&e) && !cancel.is_cancelled() => {
-            let retry = format!("{system}\n\n{}", refused_tool_note(&e));
+        Err(error) if retry_allowed && is_codex_pre_turn_connect_error(&error) && !cancel.is_cancelled() => {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("stopped".to_string()),
+                _ = tokio::time::sleep(CODEX_CONNECT_RETRY_DELAY) => {}
+            }
             run_at_with_usage(
-                &path,
-                kind,
-                access,
-                workspace,
-                &retry,
-                prompt,
-                files,
-                cancel,
-                RUN_TIMEOUT,
-                activity,
-                elevated_commands,
-                retry_model.as_deref(),
+                path, kind, access, workspace, system, prompt, files, cancel, RUN_TIMEOUT,
+                activity, Vec::new(), model,
             )
             .await
+            .map_err(|again| format!("{again} (also failed on one automatic retry)"))
         }
         other => other,
     }
 }
 
-fn is_missing_antigravity_model(error: &str) -> bool {
-    error.contains("NOT_FOUND")
-        && error.contains("code 404")
-        && error.contains("Requested entity was not found")
-}
-
-fn antigravity_fallback_model(output: &str) -> Option<String> {
-    let models = parse_agy_models(output);
-    // Flash is the established generally available Gemini family. Do not retry an arbitrary
-    // first model: it may be the same stale auto-selected default that just returned a 404.
-    models
-        .iter()
-        .find(|m| {
-            let id = m.id.to_ascii_lowercase();
-            id.contains("-flash-") || id.ends_with("-flash")
-        })
-        .map(|m| m.id.clone())
-}
-
-fn is_refused_tool(error: &str) -> bool {
-    error.contains("its access doesn't allow")
-}
-
-fn refused_tool_note(error: &str) -> String {
-    let tools = error.split_once('(').and_then(|(_, r)| r.split_once(')')).map_or("a tool", |(t, _)| t);
-    format!(
-        "NOTE FROM CONSILIUM: your last try at this turn used {tools}, which this access level doesn't allow, so it \
-         stopped with no reply. Answer in text this time. Read what you need from the transcript; anything that needs \
-         running (reading a file, a build, a test) goes in a command box, which Consilium runs and reports back."
-    )
-}
+const ANTIGRAVITY_TOOL_DENIED: &str = "Antigravity denied a tool call.";
+const CLAUDE_TOOL_DENIED: &str = "Claude Code denied a tool call.";
+const CLAUDE_EMPTY_REPLY_ERROR: &str = "Claude CLI ended its turn without a reply";
+const GEMINI_CLI_EMPTY_REPLY_ERROR: &str = "Gemini CLI ended its turn without a reply";
+const ANTIGRAVITY_EMPTY_REPLY_PREFIX: &str = "Antigravity ended its turn without a reply";
 
 /// Starts an Antigravity process for `workspace` at `access` so the first Gemini answer after the
 /// app opens skips the startup too (see `take_spare`).
@@ -1349,7 +1326,7 @@ pub async fn prewarm_antigravity(agent: &Agent, access: Access, workspace: &Path
         return;
     }
     let Some(path) = find(Kind::Antigravity) else { return };
-    let files = crate::attach::Files { dir: None, images: Vec::new() };
+    let files = crate::attach::Files { dir: None, extra_dirs: Vec::new(), images: Vec::new() };
     let plan = with_model(plan_with_files(Kind::Antigravity, access, workspace, &workspace.join("reply.txt"), "", "", &files), Kind::Antigravity, model);
     prepare_spare(&path, workspace, &plan.args);
 }
@@ -1557,14 +1534,8 @@ async fn execute(
 
     let mut check_stream = |line: &str, watchdog: &mut RunDeadline| -> Result<bool, String> {
         // Read access only reads files; plan mode isn't documented to block shell tools, so stop here.
-        if access == Access::Read && kind == Kind::Antigravity {
-            if let Some(command) = streamed_command(kind, line) {
-                return Err(format!(
-                    "{} can only read files at this access level, so Consilium stopped its command. Post it as a command box for the human instead: {}",
-                    tool_name(kind),
-                    crate::redact::scrub(&command)
-                ));
-            }
+        if access == Access::Read && kind == Kind::Antigravity && streamed_command(kind, line).is_some() {
+            return Err("Consilium stopped a command because Antigravity has read-only access.".into());
         }
         if matches!(access, Access::Own | Access::Unrestricted) {
             if let Some(raw_command) = streamed_command(kind, line) {
@@ -1748,30 +1719,26 @@ async fn execute(
     let stdout = String::from_utf8_lossy(&out_buf.lock().unwrap()).to_string();
     let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).to_string();
 
+    let succeeded = status.as_ref().is_some_and(std::process::ExitStatus::success);
     let usage = token_usage_from_output(kind, &stdout);
     let model = reply_model(kind, &stdout);
     let reply = match kind {
         Kind::Codex => std::fs::read_to_string(reply_file).unwrap_or_default(),
-        Kind::ClaudeCode => match claude_result(&stdout) {
-            Some(v) => {
-                let text = v["result"].as_str().unwrap_or_default().to_string();
-                if v["is_error"].as_bool() == Some(true) {
-                    return Err(tail(if text.is_empty() { &stderr } else { &text }));
-                }
-                text
-            }
-            None => String::new(),
-        },
+        Kind::ClaudeCode => claude_reply(&stdout, &stderr, succeeded)?,
         Kind::GeminiCli => match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
             Ok(v) => {
                 if let Some(msg) = v["error"]["message"].as_str() {
                     return Err(tail(msg));
                 }
-                v["response"].as_str().unwrap_or_default().to_string()
+                let text = v["response"].as_str().unwrap_or_default().to_string();
+                if text.trim().is_empty() && succeeded {
+                    return Err(GEMINI_CLI_EMPTY_REPLY_ERROR.to_string());
+                }
+                text
             }
             Err(_) => String::new(),
         },
-        Kind::Antigravity => antigravity_reply(&stdout)?,
+        Kind::Antigravity => antigravity_reply(&stdout, succeeded)?,
         Kind::XaiApi | Kind::DeepSeekApi | Kind::CustomApi => String::new(),
     };
     if matches!(kind, Kind::ClaudeCode) && claude_result(&stdout).is_none() {
@@ -1790,21 +1757,34 @@ async fn execute(
         return Err(format!("Claude CLI ended before reporting a final result ({code}){why}"));
     }
     if matches!(kind, Kind::Codex) {
-        if let Some(error) = codex_run_error(
+        if let Some(note) = codex_quiet_turn(
             status.as_ref().is_some_and(std::process::ExitStatus::success),
-            &reply, &stdout, &stderr,
-            status.as_ref().and_then(std::process::ExitStatus::code).unwrap_or(-1),
-        ) {
-            return Err(error);
+            &reply,
+            &stdout,
+            &stderr,
+            &exit_label(status.as_ref()),
+        )? {
+            return Ok(AgentReply {
+                text: note,
+                usage,
+                model,
+            });
         }
     }
     if status.as_ref().is_some_and(|status| !status.success()) || reply.trim().is_empty() {
-        let detail = if stderr.trim().is_empty() { stdout } else { stderr };
-        return Err(format!(
-            "exit {}: {}",
-            status.as_ref().and_then(std::process::ExitStatus::code).unwrap_or(-1),
-            tail(&detail)
-        ));
+        // Antigravity's stdout is its raw event stream and can contain private model reasoning.
+        // A non-zero exit must never turn that stream into a user-visible error merely because
+        // the CLI omitted stderr.
+        let detail = if stderr.trim().is_empty() {
+            if kind == Kind::Antigravity {
+                "Antigravity exited without an error message"
+            } else {
+                &stdout
+            }
+        } else {
+            &stderr
+        };
+        return Err(format!("{}: {}", exit_label(status.as_ref()), tail(detail)));
     }
     Ok(AgentReply {
         text: reply.trim().to_string(),
@@ -1869,23 +1849,73 @@ pub(crate) fn is_codex_policy_block(error: &str) -> bool {
     error.starts_with(CODEX_POLICY_BLOCK)
 }
 
+fn codex_empty_reply(stdout: &str) -> String {
+    let last_step = stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| matches!(v["type"].as_str(), Some("item.started" | "item.completed")))
+        .find_map(|v| codex_activity(&v).map(|a| a.label).filter(|l| !l.is_empty()))
+        .unwrap_or_else(|| "unknown".to_string());
+    format!("[Codex ended its turn without a reply; last step: {last_step}]")
+}
+
+fn codex_quiet_turn(
+    success: bool,
+    reply: &str,
+    stdout: &str,
+    stderr: &str,
+    exit: &str,
+) -> Result<Option<String>, String> {
+    if let Some(error) = codex_run_error(success, reply, stdout, stderr, exit) {
+        return Err(error);
+    }
+    if success && reply.trim().is_empty() {
+        return Ok(Some(codex_empty_reply(stdout)));
+    }
+    Ok(None)
+}
+
 /// Read only provider error records, never assistant text or tool output.
-fn codex_run_error(success: bool, reply: &str, stdout: &str, stderr: &str, code: i32) -> Option<String> {
+fn codex_run_error(success: bool, reply: &str, stdout: &str, stderr: &str, exit: &str) -> Option<String> {
     let mut terminal = None;
     let mut latest_error = None;
+    let mut completed = false;
     for event in stdout.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
         match event["type"].as_str() {
-            Some("turn.started" | "turn.completed") => {
+            Some("turn.started") => {
                 terminal = None;
                 latest_error = None;
+                completed = false;
             }
-            Some("turn.failed") => terminal = Some(event),
+            Some("turn.completed") => {
+                terminal = None;
+                latest_error = None;
+                completed = true;
+            }
+            Some("turn.failed") => {
+                completed = false;
+                terminal = Some(event);
+            }
             Some("error") => latest_error = Some(event),
             _ => {}
         }
     }
-    if terminal.is_none() && success && !reply.trim().is_empty() {
+    if terminal.is_none() && success && (!reply.trim().is_empty() || (completed && latest_error.is_none())) {
         return None;
+    }
+    let detail = stderr.trim();
+    let suffix = if detail.is_empty() { String::new() } else {
+        format!(": {}", clip_middle(detail, ERROR_TAIL_CHARS))
+    };
+    let event_text: String = terminal.iter().chain(latest_error.iter()).map(|e| e.to_string()).collect();
+    if codex_never_started_turn(stdout)
+        && (is_transient_transport_error(detail) || is_transient_transport_error(&event_text))
+    {
+        // Nothing ran: the CLI failed to reach the provider before any turn item. The caller may
+        // retry this once (see `run_observed_at`); the prefix is how it recognises the case.
+        let suffix = if suffix.is_empty() { format!(": {}", clip_middle(event_text.trim(), ERROR_TAIL_CHARS)) } else { suffix };
+        return Some(format!("{CODEX_PRE_TURN_CONNECT_ERROR} ({exit}){suffix}"));
     }
     // A terminal failure outranks subsequent reconnect notices.
     for event in terminal.into_iter().chain(latest_error) {
@@ -1916,11 +1946,72 @@ fn codex_run_error(success: bool, reply: &str, stdout: &str, stderr: &str, code:
             return Some(format!("{prefix}{}", clip_middle(&detail, ERROR_TAIL_CHARS)));
         }
     }
-    let detail = stderr.trim();
-    let suffix = if detail.is_empty() { String::new() } else {
-        format!(": {}", clip_middle(detail, ERROR_TAIL_CHARS))
-    };
-    Some(format!("Codex CLI ended without a successful final result (exit {code}){suffix}"))
+    Some(format!("Codex CLI ended without a successful final result ({exit}){suffix}"))
+}
+
+/// How a provider process ended, for error messages: `exit N`, or the signal that killed it
+/// (a signalled process has no exit code; reporting that as `exit -1` hid the reason).
+fn exit_label(status: Option<&std::process::ExitStatus>) -> String {
+    let Some(status) = status else { return "killed".to_string() };
+    if let Some(code) = status.code() {
+        return format!("exit {code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            let name = match signal {
+                1 => " (SIGHUP)",
+                2 => " (SIGINT)",
+                6 => " (SIGABRT)",
+                9 => " (SIGKILL)",
+                11 => " (SIGSEGV)",
+                13 => " (SIGPIPE)",
+                15 => " (SIGTERM)",
+                _ => "",
+            };
+            return format!("killed by signal {signal}{name}");
+        }
+    }
+    "killed".to_string()
+}
+
+/// Prefix of the error for a Codex run that failed to connect before its turn did anything.
+const CODEX_PRE_TURN_CONNECT_ERROR: &str = "Codex couldn't connect to OpenAI before its turn started";
+
+/// Pause before the single retry of a pre-turn connection failure.
+const CODEX_CONNECT_RETRY_DELAY: Duration =
+    if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(3) };
+
+/// True when Codex's event stream shows no turn item at all: no command, file change, tool call,
+/// message or reasoning started, so the run had no side effects. (`thread.started`, `turn.started`,
+/// `turn.failed` and `error` records may still be present: Codex emits them around the connection.)
+fn codex_never_started_turn(stdout: &str) -> bool {
+    !stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|event| event["type"].as_str().is_some_and(|kind| kind.starts_with("item.") || kind == "turn.completed"))
+}
+
+/// Connection-level failures (TLS, DNS, refused/reset sockets) as Codex logs them on stderr.
+fn is_transient_transport_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "failed to connect to responses websocket",
+        "stage=tls",
+        "tls handshake",
+        "error sending request",
+        "connection reset",
+        "connection refused",
+        "dns error",
+        "failed to lookup address",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_codex_pre_turn_connect_error(error: &str) -> bool {
+    error.starts_with(CODEX_PRE_TURN_CONNECT_ERROR)
 }
 
 /// The newest error Claude Code's stream reported (an `error` line, or an assistant message
@@ -2094,6 +2185,13 @@ pub fn effective_access(agent_id: &str, access: Access, has_workspace: bool) -> 
     } else {
         access
     }
+}
+
+/// What the system prompt should claim. HTTP/API agents have no native file or shell tools even
+/// when their command boxes are allowed to mutate the project, so describing Full-capacity CLI
+/// tools to them is both contradictory and a large recurring prompt cost.
+pub fn prompt_access(kind: Kind, access: Access) -> Access {
+    if is_api(kind) { Access::Chat } else { access }
 }
 
 #[cfg(test)]
@@ -3132,12 +3230,26 @@ fn antigravity_allow_rules(access: Access) -> Option<Vec<&'static str>> {
     }
 }
 
-fn antigravity_reply(stdout: &str) -> Result<String, String> {
+fn antigravity_reply(stdout: &str, succeeded: bool) -> Result<String, String> {
     let mut streamed = String::new();
     let mut result = None;
+    let mut model_error = false;
+    let mut last_step = None;
     for line in stdout.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         if v["event"] == "step_update" {
+            model_error |= v["step_update"]["step_type"] == "error_message";
+            if let Some(activity) = antigravity_activity(&v) {
+                let label = if activity.label == "Working" {
+                    v["step_update"]["step_type"]
+                        .as_str()
+                        .unwrap_or("working")
+                        .replace('_', " ")
+                } else {
+                    activity.label
+                };
+                last_step = Some(safe_activity_detail(&label));
+            }
             if let Some(t) = v["step_update"]["text_delta"].as_str() {
                 streamed.push_str(t);
             }
@@ -3145,24 +3257,55 @@ fn antigravity_reply(stdout: &str) -> Result<String, String> {
             result = Some(v["result"].clone());
         }
     }
-    let Some(r) = result else { return Ok(streamed) };
+    let Some(r) = result else {
+        if streamed.trim().is_empty() {
+            return if succeeded {
+                Err(antigravity_empty_reply(last_step.as_deref(), model_error))
+            } else {
+                Ok(String::new())
+            };
+        }
+        return Ok(streamed);
+    };
+    if r["denied_actions"].as_array().is_some_and(|actions| !actions.is_empty()) {
+        return Err(ANTIGRAVITY_TOOL_DENIED.into());
+    }
     if r["status"] != "SUCCESS" {
         let why = r["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("no response");
         return Err(tail(&format!("{} ({})", why, r["status"].as_str().unwrap_or("ERROR"))));
     }
     let text = r["response"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string).unwrap_or(streamed);
     if text.trim().is_empty() {
-        if let Some(denied) = r["denied_actions"].as_array().filter(|d| !d.is_empty()) {
-            let names: Vec<&str> = denied.iter().filter_map(|d| d["display_name"].as_str()).collect();
-            // A refused tool is not a failed turn (#37): say so in the reply, so the council sees it
-            // and Gemini posts a command box next time, without the "couldn't answer" alarm.
-            return Ok(format!(
-                "[Antigravity refused Gemini's tool call ({}), so this turn has no text. Gemini: post commands in a command box instead of running them yourself.]",
-                names.join(", ")
-            ));
-        }
+        return if succeeded {
+            Err(antigravity_empty_reply(last_step.as_deref(), model_error))
+        } else {
+            Ok(String::new())
+        };
     }
     Ok(text)
+}
+
+fn claude_reply(stdout: &str, stderr: &str, succeeded: bool) -> Result<String, String> {
+    let Some(result) = claude_result(stdout) else {
+        return Ok(String::new());
+    };
+    if result["permission_denials"].as_array().is_some_and(|actions| !actions.is_empty()) {
+        return Err(CLAUDE_TOOL_DENIED.into());
+    }
+    let text = result["result"].as_str().unwrap_or_default().to_string();
+    if result["is_error"].as_bool() == Some(true) {
+        return Err(tail(if text.is_empty() { stderr } else { &text }));
+    }
+    if text.trim().is_empty() && succeeded {
+        return Err(CLAUDE_EMPTY_REPLY_ERROR.to_string());
+    }
+    Ok(text)
+}
+
+fn antigravity_empty_reply(last_step: Option<&str>, model_error: bool) -> String {
+    let cause = if model_error { " after a model error" } else { "" };
+    let step = last_step.filter(|step| !step.is_empty()).unwrap_or("unknown");
+    format!("{ANTIGRAVITY_EMPTY_REPLY_PREFIX}{cause}; last step: {step}")
 }
 
 /// The last few lines of a tool's output, for error messages.
@@ -3222,6 +3365,20 @@ mod plan_tests {
     fn pct(m: &Option<UsageMeter>) -> (String, u8, bool) {
         let m = m.as_ref().expect("a meter");
         (m.label.clone(), m.remaining_percent, m.shared)
+    }
+
+    #[test]
+    fn codex_usage_reports_unused_reset_credits() {
+        let models: serde_json::Value = serde_json::from_str(r#"{"id":3,"result":{"data":[]}}"#).unwrap();
+        let with = |credits: &str| -> serde_json::Value {
+            serde_json::from_str(&format!(r#"{{"id":2,"result":{{"rateLimits":{{"limitId":"codex","primary":{{"usedPercent":40,"windowDurationMins":10080}}}}{credits}}}}}"#)).unwrap()
+        };
+        let two = with(r#","rateLimitResetCredits":{"availableCount":2,"credits":[{},{}]}"#);
+        assert_eq!(codex_usage_from(&two, &models, None).unwrap().resets_available, Some(2));
+        let none = with(r#","rateLimitResetCredits":{"availableCount":0,"credits":[]}"#);
+        assert_eq!(codex_usage_from(&none, &models, None).unwrap().resets_available, Some(0));
+        // Older Codex builds don't report reset credits at all.
+        assert_eq!(codex_usage_from(&with(""), &models, None).unwrap().resets_available, None);
     }
 
     #[test]
@@ -3601,40 +3758,10 @@ mod plan_tests {
     }
 
     #[test]
-    fn a_turn_lost_to_a_refused_tool_is_asked_again_with_the_reason() {
-        let e = "Gemini tried to use a tool its access doesn't allow (Bash, ReadFile) and wrote no reply. Ask again, or raise its access in Settings.";
-        assert!(is_refused_tool(e) && !is_refused_tool("stopped"));
-        let note = refused_tool_note(e);
-        assert!(note.contains("used Bash, ReadFile") && note.contains("command box"), "{note}");
+    fn an_antigravity_spare_is_only_for_the_same_folder_and_arguments() {
         let k = |d: &str| spare_key(Path::new("agy"), Path::new(d), &["--mode".into(), "plan".into()]);
         assert_eq!(k("/a"), k("/a"));
-        assert_ne!(k("/a"), k("/b"), "a spare is only for the same folder and arguments");
-    }
-
-    #[test]
-    fn a_missing_antigravity_default_falls_back_to_a_live_flash_model() {
-        let error = "NOT_FOUND (code 404): Requested entity was not found. (ERROR)";
-        assert!(is_missing_antigravity_model(error));
-        assert!(!is_missing_antigravity_model("authentication failed (code 404)"));
-        let models = "Fetching available models...\n\
-gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
-gemini-3.8-flash\tGemini 3.8 Flash\n\
-claude-sonnet-4-6\tClaude Sonnet 4.6";
-        assert_eq!(
-            antigravity_fallback_model(models).as_deref(),
-            Some("gemini-3.8-flash")
-        );
-        assert_eq!(
-            antigravity_fallback_model(
-                "gemini-3.8-flash-high\tGemini 3.8 Flash (High)"
-            )
-            .as_deref(),
-            Some("gemini-3.8-flash-high")
-        );
-        assert_eq!(
-            antigravity_fallback_model("gemini-4-pro-high\tGemini 4 Pro (High)").as_deref(),
-            None
-        );
+        assert_ne!(k("/a"), k("/b"));
     }
 
     #[test]
@@ -3672,6 +3799,42 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
     }
 
     #[test]
+    fn api_agents_get_chat_instructions_while_cli_permissions_stay_unchanged() {
+        assert_eq!(prompt_access(Kind::CustomApi, Access::Unrestricted), Access::Chat);
+        assert_eq!(prompt_access(Kind::DeepSeekApi, Access::Edit), Access::Chat);
+        assert_eq!(prompt_access(Kind::Codex, Access::Unrestricted), Access::Unrestricted);
+        assert_eq!(prompt_access(Kind::ClaudeCode, Access::Edit), Access::Edit);
+    }
+
+    #[test]
+    fn non_chat_clis_can_read_recoverable_text_but_chat_cannot() {
+        let files = crate::attach::Files {
+            dir: Some(PathBuf::from("attachments")),
+            extra_dirs: vec![PathBuf::from("recoverable")],
+            images: Vec::new(),
+        };
+        let planned = |kind, access| {
+            plan_with_files(kind, access, Path::new("workspace"), Path::new("reply"), "SYS", "P", &files)
+                .args
+                .iter()
+                .map(|arg| arg.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+        };
+        for (kind, flag) in [
+            (Kind::ClaudeCode, "--add-dir"),
+            (Kind::GeminiCli, "--include-directories"),
+            (Kind::Antigravity, "--add-dir"),
+        ] {
+            let read = planned(kind, Access::Read);
+            assert!(has(&read, &[flag, "attachments"]));
+            assert!(has(&read, &[flag, "recoverable"]));
+            let chat = planned(kind, Access::Chat);
+            assert!(has(&chat, &[flag, "attachments"]));
+            assert!(!has(&chat, &[flag, "recoverable"]));
+        }
+    }
+
+    #[test]
     fn antigravity_sends_the_conversation_on_stdin_with_matching_modes() {
         let p = plan(Kind::Antigravity, Access::Chat, Path::new("/ws"), Path::new("/r"), "SYS", "P");
         let a: Vec<String> = p.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
@@ -3696,29 +3859,60 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
         let streamed = r#"{"event":"step_update","step_update":{"text_delta":"Hello "}}
 {"event":"step_update","step_update":{"text_delta":"council"}}
 {"event":"result","result":{"status":"SUCCESS","response":""}}"#;
-        assert_eq!(antigravity_reply(streamed).unwrap(), "Hello council");
+        assert_eq!(antigravity_reply(streamed, true).unwrap(), "Hello council");
         let blocked = r#"{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#;
-        let note = antigravity_reply(blocked).expect("a refused tool is not a failed turn");
-        assert!(note.contains("Bash") && note.contains("command box"), "{note}");
-        let partial = r#"{"event":"step_update","step_update":{"text_delta":"Checking"}}
-{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#;
-        assert_eq!(antigravity_reply(partial).unwrap(), "Checking", "text written before a refusal is kept");
+        assert_eq!(antigravity_reply(blocked, true).unwrap_err(), ANTIGRAVITY_TOOL_DENIED);
+        let partial = r#"{"event":"step_update","step_update":{"text_delta":"Partial command content"}}
+{"event":"result","result":{"status":"ERROR","response":"Unfinished response","error":"NOT_FOUND (code 404): Requested entity was not found","denied_actions":[{"action":"command"}]}}"#;
+        assert_eq!(antigravity_reply(partial, true).unwrap_err(), ANTIGRAVITY_TOOL_DENIED);
+        for is_error in [false, true] {
+            let denied = serde_json::json!({
+                "type": "result",
+                "is_error": is_error,
+                "result": "Partial command content",
+                "permission_denials": [{"tool_name":"Bash"}],
+            }).to_string();
+            assert_eq!(claude_reply(&denied, "", !is_error).unwrap_err(), CLAUDE_TOOL_DENIED);
+        }
         let failed = r#"{"event":"result","result":{"status":"ERROR","response":"","error":"authentication failed or timed out"}}"#;
-        assert_eq!(antigravity_reply(failed).unwrap_err(), "authentication failed or timed out (ERROR)");
+        assert_eq!(antigravity_reply(failed, false).unwrap_err(), "authentication failed or timed out (ERROR)");
         let failed_after_text = r#"{"event":"step_update","step_update":{"text_delta":"Partial"}}
 {"event":"result","result":{"status":"ERROR","response":"","error":"model overloaded"}}"#;
-        assert_eq!(antigravity_reply(failed_after_text).unwrap_err(), "model overloaded (ERROR)", "streamed text never hides a real error");
+        assert_eq!(antigravity_reply(failed_after_text, false).unwrap_err(), "model overloaded (ERROR)", "streamed text never hides a real error");
+
+        let empty_success = r#"{"event":"step_update","step_update":{"step_type":"agent_response"}}
+{"event":"result","result":{"status":"SUCCESS","response":""}}"#;
+        assert_eq!(
+            antigravity_reply(empty_success, true).unwrap_err(),
+            "Antigravity ended its turn without a reply; last step: Writing report"
+        );
+
+        let model_error = r#"{"event":"step_update","step_update":{"step_type":"error_message"}}
+{"event":"step_update","step_update":{"step_type":"tool","tool_name":"run_command","thinking":"private reasoning"}}
+{"event":"result","result":{"status":"SUCCESS","response":""}}"#;
+        let error = antigravity_reply(model_error, true).unwrap_err();
+        assert_eq!(
+            error,
+            "Antigravity ended its turn without a reply after a model error; last step: Using run_command"
+        );
+        assert!(!error.contains("private"));
+
+        let missing_result = r#"{"event":"step_update","step_update":{"step_type":"error_message"}}"#;
+        assert_eq!(
+            antigravity_reply(missing_result, true).unwrap_err(),
+            "Antigravity ended its turn without a reply after a model error; last step: error message"
+        );
     }
 
     #[test]
     fn codex_errors_extract_terminal_details_and_preserve_quota_metadata() {
         let root = r#"{"type":"error","message":"provider unavailable"}"#;
-        assert_eq!(codex_run_error(false, "", root, "unrelated stderr", 1).as_deref(), Some("provider unavailable"));
+        assert_eq!(codex_run_error(false, "", root, "unrelated stderr", "exit 1").as_deref(), Some("provider unavailable"));
         let stream = r#"{"type":"turn.started"}
 {"type":"error","message":"reconnecting"}
 {"type":"turn.failed","error":{"message":"try later|9999999999","code":"rate_limit_exceeded","type":"rate_limit_error"}}
 {"type":"error","message":"reconnect notice after terminal failure"}"#;
-        let error = codex_run_error(false, "partial answer", stream, "warning", 1).unwrap();
+        let error = codex_run_error(false, "partial answer", stream, "warning", "exit 1").unwrap();
         assert!(error.contains("rate_limit_exceeded") && error.ends_with("|9999999999"), "{error}");
         assert!(!is_codex_policy_block(&error));
         assert!(crate::bench::usage_limit(&error, 0).is_some());
@@ -3732,18 +3926,18 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
             serde_json::json!({"type":"turn.failed","error":{"message":message}}),
             serde_json::json!({"type":"turn.failed","error":{"message":"Request rejected","code":"content_policy_violation"}}),
         ] {
-            let error = codex_run_error(false, "", &stream.to_string(), "", 1).unwrap();
+            let error = codex_run_error(false, "", &stream.to_string(), "", "exit 1").unwrap();
             assert!(is_codex_policy_block(&error), "{error}");
         }
         let quota = serde_json::json!({"type":"turn.failed","error":{
             "message":message, "code":"rate_limit_exceeded"
         }});
-        let error = codex_run_error(false, "", &quota.to_string(), "", 1).unwrap();
+        let error = codex_run_error(false, "", &quota.to_string(), "", "exit 1").unwrap();
         assert!(!is_codex_policy_block(&error));
         assert!(crate::bench::usage_limit(&error, 0).is_some());
         for message in ["A policy file could not be read", "Example: This content was flagged for possible cybersecurity risk."] {
             let stream = serde_json::json!({"type":"error","message":message}).to_string();
-            assert!(!is_codex_policy_block(&codex_run_error(false, "", &stream, "", 1).unwrap()));
+            assert!(!is_codex_policy_block(&codex_run_error(false, "", &stream, "", "exit 1").unwrap()));
         }
     }
 
@@ -3751,16 +3945,16 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
     fn codex_success_and_unrelated_records_do_not_become_policy_errors() {
         let noise = r#"{"type":"item.completed","item":{"type":"agent_message","text":"This content was flagged for possible cybersecurity risk."}}
 not json"#;
-        let error = codex_run_error(false, "", noise, "", 1).unwrap();
+        let error = codex_run_error(false, "", noise, "", "exit 1").unwrap();
         assert_eq!(error, "Codex CLI ended without a successful final result (exit 1)");
         let retry = r#"{"type":"error","message":"reconnecting"}"#;
-        assert!(codex_run_error(true, "finished", retry, "", 0).is_none());
+        assert!(codex_run_error(true, "finished", retry, "", "exit 0").is_none());
         let prior = format!("{retry}\n{{\"type\":\"turn.completed\"}}");
-        assert!(!codex_run_error(true, "", &prior, "", 0).unwrap().contains("reconnecting"));
+        assert!(codex_run_error(true, "", &prior, "", "exit 0").is_none());
         let long = serde_json::json!({"type":"turn.failed","error":{
             "code":"rate_limit_exceeded","message":format!("{}|9999999999", "\u{1f7e2}".repeat(1000))
         }}).to_string();
-        let error = codex_run_error(false, "", &long, "", 1).unwrap();
+        let error = codex_run_error(false, "", &long, "", "exit 1").unwrap();
         assert!(error.starts_with("rate_limit_exceeded: ") && error.ends_with("|9999999999"));
         assert!(error.chars().count() <= ERROR_TAIL_CHARS + 3);
     }
@@ -3772,13 +3966,81 @@ not json"#;
             let stream = serde_json::json!({"type":"turn.failed","error":{
                 "code":code, "message":"Request rejected"
             }}).to_string();
-            let error = codex_run_error(true, "partial reply", &stream, "", 0).unwrap();
+            let error = codex_run_error(true, "partial reply", &stream, "", "exit 0").unwrap();
             assert_eq!(is_codex_policy_block(&error), code == "content_policy_violation");
             assert_eq!(crate::bench::usage_limit(&error, 0).is_some(),
                        code != "content_policy_violation", "{error}");
             let recovered = format!("{stream}\n{{\"type\":\"turn.completed\"}}");
-            assert!(codex_run_error(true, "completed reply", &recovered, "", 0).is_none());
+            assert!(codex_run_error(true, "completed reply", &recovered, "", "exit 0").is_none());
         }
+    }
+
+    #[test]
+    fn codex_quiet_exit_zero_turns_return_step_note_without_raw_stdout() {
+        let stream = concat!(
+            r#"{"type":"thread.started"}"#, "\n",
+            r#"{"type":"turn.started"}"#, "\n",
+            r#"{"type":"item.completed","item":{"type":"command_execution","command":"secret-cmd"}}"#, "\n",
+            r#"{"type":"turn.completed"}"#,
+        );
+        let note = codex_quiet_turn(true, "", stream, "", "exit 0").unwrap().unwrap();
+        assert_eq!(note, "[Codex ended its turn without a reply; last step: Running command]");
+        assert!(!note.contains("secret-cmd"));
+
+        let no_items = concat!(
+            r#"{"type":"thread.started"}"#, "\n",
+            r#"{"type":"turn.started"}"#, "\n",
+            r#"{"type":"turn.completed"}"#,
+        );
+        let fallback = codex_quiet_turn(true, "", no_items, "", "exit 0").unwrap().unwrap();
+        assert_eq!(fallback, "[Codex ended its turn without a reply; last step: unknown]");
+    }
+
+    #[test]
+    fn codex_quiet_turn_requires_latest_turn_completion() {
+        for stream in [
+            "",
+            " \n",
+            "not json",
+            r#"{"type":"thread.started"}"#,
+            r#"{"type":"turn.started"}"#,
+            concat!(
+                r#"{"type":"turn.started"}"#, "\n",
+                r#"{"type":"item.completed","item":{"type":"command_execution","command":"secret-cmd"}}"#,
+            ),
+            concat!(
+                r#"{"type":"turn.completed"}"#, "\n",
+                r#"{"type":"turn.started"}"#,
+            ),
+        ] {
+            let error = codex_quiet_turn(true, "", stream, "", "exit 0").unwrap_err();
+            assert!(error.contains("without a successful final result"), "{error}");
+            assert!(!error.contains("secret-cmd"));
+        }
+        let completed = r#"{"type":"turn.completed"}"#;
+        assert!(codex_quiet_turn(true, " \n", completed, "", "exit 0").unwrap().is_some());
+        assert!(codex_quiet_turn(false, "", completed, "", "exit 1").is_err());
+        assert!(codex_quiet_turn(true, "reply", "", "", "exit 0").unwrap().is_none());
+
+        let failed = r#"{"type":"turn.failed","error":{"message":"provider failed"}}"#;
+        let later_failure = [completed, failed].join("\n");
+        assert!(codex_quiet_turn(true, "", &later_failure, "", "exit 0").is_err());
+
+        let started = r#"{"type":"turn.started"}"#;
+        let recovered = [failed, started, completed].join("\n");
+        assert!(codex_quiet_turn(true, "", &recovered, "", "exit 0").unwrap().is_some());
+    }
+
+    #[test]
+    fn codex_trailing_error_with_empty_reply_remains_error() {
+        let trailing_error = concat!(
+            r#"{"type":"item.completed","item":{"type":"command_execution","command":"echo hi"}}"#, "\n",
+            r#"{"type":"turn.completed"}"#, "\n",
+            r#"{"type":"error","message":"stream disconnected"}"#,
+        );
+        let err = codex_quiet_turn(true, "", trailing_error, "", "exit 0").unwrap_err();
+        assert!(err.contains("stream disconnected"), "{err}");
+        assert!(codex_quiet_turn(true, "partial reply", trailing_error, "", "exit 0").unwrap().is_none());
     }
 
     #[test]
@@ -4832,6 +5094,265 @@ exit 1"#,
             go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap_err(),
             "authentication failed or timed out (ERROR)"
         );
+        let p = fake(
+            r#"cat >/dev/null
+echo '{"event":"step_update","step_update":{"step_type":"error_message"}}'
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","thinking":"private model reasoning must not reach the error"}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":""}}'"#,
+        );
+        assert_eq!(
+            go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap_err(),
+            "Antigravity ended its turn without a reply after a model error; last step: Writing report"
+        );
+        let p = fake(
+            r#"cat >/dev/null
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"partial","thinking":"private model reasoning must not reach the error"}}'
+exit 7"#,
+        );
+        assert_eq!(
+            go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap_err(),
+            "exit 7: Antigravity exited without an error message"
+        );
+    }
+
+    #[tokio::test]
+    async fn denials_and_empty_replies_never_start_another_process() {
+        let cases = [
+            (
+                Kind::Antigravity,
+                Access::Chat,
+                r#"{"event":"result","result":{"status":"SUCCESS","response":"Partial command content","denied_actions":[{"action":"command"}]}}"#,
+                ANTIGRAVITY_TOOL_DENIED,
+            ),
+            (
+                Kind::Antigravity,
+                Access::Read,
+                r#"{"event":"step_update","step_update":{"step_type":"tool","tool_name":"run_terminal_command","command":"non-executed test marker"}}"#,
+                "Consilium stopped a command because Antigravity has read-only access.",
+            ),
+            (
+                Kind::ClaudeCode,
+                Access::Chat,
+                r#"{"type":"result","is_error":false,"result":"Partial command content","permission_denials":[{"tool_name":"Bash"}]}"#,
+                CLAUDE_TOOL_DENIED,
+            ),
+            (
+                Kind::Antigravity,
+                Access::Chat,
+                r#"{"event":"result","result":{"status":"SUCCESS","response":""}}"#,
+                "Antigravity ended its turn without a reply; last step: unknown",
+            ),
+            (
+                Kind::ClaudeCode,
+                Access::Chat,
+                r#"{"type":"result","is_error":false,"result":""}"#,
+                CLAUDE_EMPTY_REPLY_ERROR,
+            ),
+            (
+                Kind::GeminiCli,
+                Access::Chat,
+                r#"{"session_id":"test","response":""}"#,
+                GEMINI_CLI_EMPTY_REPLY_ERROR,
+            ),
+        ];
+        for (kind, access, event, expected) in cases {
+            let p = fake(&format!(
+                "count=\"$(dirname \"$0\")/count\"\nprintf 'launch\\n' >> \"$count\"\ncat >/dev/null\nprintf '%s\\n' '{event}'",
+            ));
+            let outcome = run_observed_at(
+                &p,
+                kind,
+                access,
+                p.parent(),
+                "system",
+                "test turn",
+                &crate::attach::Files::default(),
+                &CancellationToken::new(),
+                None,
+                vec!["synthetic grant".into()],
+                None,
+            ).await;
+            assert_eq!(outcome.err().as_deref(), Some(expected));
+            let launches = std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap();
+            assert_eq!(launches.lines().count(), 1);
+        }
+    }
+
+    #[test]
+    fn codex_pre_turn_connection_failures_are_recognised_only_before_any_item() {
+        let tls = "ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Tls";
+        let started = r#"{"type":"thread.started"}
+{"type":"turn.started"}"#;
+        let error = codex_run_error(false, "", started, tls, "killed by signal 15 (SIGTERM)").unwrap();
+        assert!(is_codex_pre_turn_connect_error(&error), "{error}");
+        assert!(error.contains("(killed by signal 15 (SIGTERM))"), "{error}");
+        let in_stream = r#"{"type":"turn.failed","error":{"message":"error sending request for url (https://chatgpt.com/backend-api/codex/responses)"}}"#;
+        assert!(is_codex_pre_turn_connect_error(&codex_run_error(false, "", in_stream, "", "exit 1").unwrap()));
+        // Any turn item means the run may have done something: report it, never retry.
+        let acted = r#"{"type":"turn.started"}
+{"type":"item.started","item":{"type":"command_execution","command":"touch x"}}"#;
+        assert!(!is_codex_pre_turn_connect_error(&codex_run_error(false, "", acted, tls, "exit 1").unwrap()));
+        // Ordinary failures and usage limits are not connection failures.
+        assert!(!is_codex_pre_turn_connect_error(&codex_run_error(false, "", "", "boom", "exit 1").unwrap()));
+        let quota = r#"{"type":"turn.failed","error":{"message":"limit","code":"usage_limit_reached"}}"#;
+        assert!(!is_codex_pre_turn_connect_error(&codex_run_error(false, "", quota, "", "exit 1").unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_label_names_signals_instead_of_exit_minus_one() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(exit_label(Some(&std::process::ExitStatus::from_raw(9))), "killed by signal 9 (SIGKILL)");
+        assert_eq!(exit_label(Some(&std::process::ExitStatus::from_raw(1 << 8))), "exit 1");
+        assert_eq!(exit_label(None), "killed");
+    }
+
+    #[tokio::test]
+    async fn codex_pre_turn_connection_failure_is_retried_once() {
+        let script = r#"count="$(dirname "$0")/count"
+printf 'launch\n' >> "$count"
+cat >/dev/null
+if [ "$(($(wc -l < "$count")))" -le "${FAILS:-1}" ]; then
+    printf '{"type":"thread.started"}\n{"type":"turn.started"}\n'
+    echo 'ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Tls' >&2
+    exit 1
+fi
+while [ "$1" != "-o" ]; do shift; done
+printf 'recovered reply' > "$2"
+printf '{"type":"turn.completed"}\n'"#;
+        let launches = |p: &Path| std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().lines().count();
+        let run = |p: PathBuf, grants: Vec<String>| async move {
+            run_observed_at(&p, Kind::Codex, Access::Chat, p.parent(), "s", "p",
+                &crate::attach::Files::default(), &CancellationToken::new(), None, grants, None).await
+        };
+        // One transient failure: the retry answers.
+        let p = fake(script);
+        assert_eq!(run(p.clone(), Vec::new()).await.unwrap().text, "recovered reply");
+        assert_eq!(launches(&p), 2);
+        // Two failures: only one retry, and the error says so.
+        let p = fake(&script.replace("${FAILS:-1}", "2"));
+        let error = run(p.clone(), Vec::new()).await.err().expect("two failures stay an error");
+        assert!(error.contains("also failed on one automatic retry"), "{error}");
+        assert_eq!(launches(&p), 2);
+        // A turn carrying an elevation grant is never relaunched.
+        let p = fake(script);
+        assert!(run(p.clone(), vec!["synthetic grant".into()]).await.is_err());
+        assert_eq!(launches(&p), 1);
+    }
+
+    #[tokio::test]
+    async fn elevated_model_failure_never_starts_a_fallback_process() {
+        let p = fake(
+            r#"count_file="$(dirname "$0")/count"
+printf 'launch\n' >> "$count_file"
+if [ "$1" = "models" ]; then
+    printf 'gemini-3.8-flash\tGemini 3.8 Flash\n'
+    exit 0
+fi
+cat >/dev/null
+printf '%s\n' '{"event":"result","result":{"status":"ERROR","response":"","error":"NOT_FOUND (code 404): Requested entity was not found"}}'
+exit 1"#,
+        );
+        let outcome = run_observed_at(
+            &p,
+            Kind::Antigravity,
+            Access::Unrestricted,
+            p.parent(),
+            "system",
+            "elevated turn",
+            &crate::attach::Files::default(),
+            &CancellationToken::new(),
+            None,
+            vec!["sudo launchctl kickstart system/test".into()],
+            None,
+        )
+        .await;
+        let error = match outcome {
+            Ok(_) => panic!("expected the elevated model failure to end the turn"),
+            Err(error) => error,
+        };
+        assert!(error.contains("NOT_FOUND (code 404)"), "{error}");
+        let launches = std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap();
+        assert_eq!(launches.lines().count(), 1, "elevated turns must never relaunch");
+    }
+
+    #[tokio::test]
+    async fn cancellation_authentication_and_quota_errors_never_recover() {
+        let cancelled = fake(
+            r#"count_file="$(dirname "$0")/count"
+n=0
+if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
+n=$((n + 1))
+echo "$n" > "$count_file"
+cat >/dev/null
+sleep 30"#,
+        );
+        let cancel = CancellationToken::new();
+        let running_path = cancelled.clone();
+        let running_cancel = cancel.clone();
+        let running = tokio::spawn(async move {
+            run_observed_at(
+                &running_path,
+                Kind::Antigravity,
+                Access::Chat,
+                None,
+                "system",
+                "conversation",
+                &crate::attach::Files::default(),
+                &running_cancel,
+                None,
+                Vec::new(),
+                None,
+            )
+            .await
+        });
+        let count = cancelled.parent().unwrap().join("count");
+        for _ in 0..100 {
+            if count.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(count.is_file(), "the fake provider never started");
+        cancel.cancel();
+        let error = running
+        .await
+        .unwrap()
+        .err()
+        .expect("cancellation ends the first attempt");
+        assert_eq!(error, "stopped");
+        assert_eq!(std::fs::read_to_string(count).unwrap().trim(), "1");
+
+        for provider_error in ["authentication failed", "quota exceeded"] {
+            let p = fake(&format!(
+                r#"count_file="$(dirname "$0")/count"
+n=0
+if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
+n=$((n + 1))
+echo "$n" > "$count_file"
+cat >/dev/null
+echo '{{"event":"result","result":{{"status":"ERROR","response":"","error":"{provider_error}"}}}}'
+exit 1"#
+            ));
+            let error = run_observed_at(
+                &p,
+                Kind::Antigravity,
+                Access::Chat,
+                None,
+                "system",
+                "conversation",
+                &crate::attach::Files::default(),
+                &CancellationToken::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await
+            .err()
+            .expect("provider errors are returned without recovery");
+            assert!(error.contains(provider_error), "{error}");
+            assert_eq!(std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().trim(), "1");
+        }
     }
 
     #[tokio::test]

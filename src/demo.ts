@@ -4,7 +4,9 @@
 //   http://127.0.0.1:1420/?step=4&theme=retro84
 //
 // `step` (0-5) picks a moment in the scripted conversation; `setup=1` shows the first-run setup
-// state; `settings=1` opens Settings. Nothing here touches the network or real conversations.
+// state; `settings=1` opens Settings; `long=5000` puts that many invented earlier messages in
+// front of the script, to check a conversation the size a council reaches after days of work.
+// Nothing here touches the network or real conversations.
 import type { AgentInfo, ChatEvent, Conversation, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 
 const params = new URLSearchParams(location.search);
@@ -17,6 +19,7 @@ export const demoVoice = params.get("voice") === "1";
 export const demoWallpaper = params.get("wallpaper") === "1";
 export const demoAddAi = params.get("addai") === "1";
 const needsSetup = params.get("setup") === "1";
+const demoLong = Math.max(0, Math.min(50_000, Math.floor(Number(params.get("long") ?? 0)) || 0));
 
 const T0 = Date.UTC(2026, 10, 14, 15, 2);
 const CONV = "00000000-0000-4000-8000-000000000001";
@@ -244,9 +247,33 @@ const isBuild = demoScene === "build";
 const demoTitles = new Map<string, string>();
 const buildNow = isBuild ? buildState(demoStep) : null;
 const activeState = buildNow ?? state;
+
+/** `count` invented messages dated before the script, oldest first. */
+function longHistory(count: number): ChatEvent[] {
+  const speakers = ["human", "gpt", "claude", "gemini"];
+  return Array.from({ length: count }, (_, i) => {
+    const sender = speakers[i % speakers.length];
+    const output = i % 7 === 3 ? `\n\n\`\`\`text\n${Array.from({ length: 12 }, (_, line) => `step ${line + 1}: ok`).join("\n")}\n\`\`\`` : "";
+    return {
+      id: `demo-long-${i}`,
+      seq: i - count,
+      ts: T0 - (count - i) * 60e3,
+      conversation: ACTIVE_CONV,
+      sender,
+      kind: "message" as const,
+      to: [],
+      text: `Earlier message ${i + 1} of ${count}: progress on the long-running job.${output}`,
+      requests: [],
+      add_ai: [],
+      seen: [],
+      usage: null,
+    };
+  });
+}
 const activeAgents = isBuild ? buildAgents : agents;
 const activeBoard: TaskBoard = isBuild ? buildBoard(demoStep) : demoBoard;
 const ACTIVE_CONV = isBuild ? BUILD : CONV;
+const loadedEvents = demoLong ? [...longHistory(demoLong), ...activeState.events] : activeState.events;
 
 const demoCouncilForApprovals = { members: isBuild ? ALL : ["gpt", "claude", "gemini"], access: {}, default_workspace: null, default_access: "chat" as const, saved_grants: [] };
 
@@ -317,7 +344,7 @@ export const demoApi = {
   usage: async () => Object.fromEntries(activeAgents.flatMap((a) => (a.usage ? [[a.id, a.usage]] : []))),
   list: async () => listedConversations(),
   create: async () => (isBuild ? buildConversations[0] : conversations[0]),
-  load: async () => activeState.events,
+  load: async () => loadedEvents,
   tokenUsage: async () => ({
     conversation: {
       gpt: { input_tokens: 3520, output_tokens: 690, cache_read_tokens: 0, cache_creation_tokens: 0, thinking_tokens: 0, total_tokens: 4210 },
@@ -335,9 +362,11 @@ export const demoApi = {
     return { ...chat, title };
   },
   remove: async () => undefined,
+  removeMessage: async () => undefined,
   removeAll: async () => listedConversations().length,
   exportMarkdown: async () => "",
   saveMaterial: async () => undefined,
+  openExternalUrl: async () => undefined,
   setVoice: async (_id: string, on: boolean) =>
     ev("consilium", on ? "Voice chat is on." : "Voice chat is off.", 6, "system"),
   send: async () => state.events[0],
@@ -388,6 +417,7 @@ export const demoApi = {
     recommended_parallel_agents: 3,
     agents: { gpt: 6, claude: 11 },
   }),
+  wifiStatus: async () => ({ connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400 }),
   securityScanStatus: async () => ({
     installed: false,
     verified: false,
@@ -436,6 +466,7 @@ export const demoApi = {
   attachFiles: async () => [],
   attachData: async (_id: string, name: string) => ({ name, path: name, kind: "image", size: 1 }),
   openAttachment: async () => undefined,
+  previewAttachment: async () => { throw new Error("Attachment previews are not available in the browser demo"); },
   openApp: async () => undefined,
   runCommand: async () => { throw new Error("Run works in the app, not the demo"); },
   pickFiles: async () => [],
@@ -472,6 +503,7 @@ export const demoApi = {
     if (t && op.op === "reopen") t.status = t.owner ? "doing" : "todo";
     if (t && op.op === "hand" && op.to) Object.assign(t, { owner: op.to, status: "doing" });
     if (t && op.op === "priority") t.priority = op.priority;
+    if (t && op.op === "effort") t.effort = op.effort;
     if (t && op.op === "drop") activeBoard.tasks = activeBoard.tasks.filter((x) => x !== t);
     return { ...activeBoard, tasks: [...activeBoard.tasks] };
   },
@@ -488,15 +520,20 @@ export const demoApi = {
     { id: "gpt", name: "ChatGPT", ok: true, ms: 9400, detail: "OK" },
     { id: "claude", name: "Claude", ok: true, ms: 6100, detail: "OK" },
   ],
-  getDailyWallpaper: async () =>
-    demoWallpaper
-      ? {
-          title: "Pacific Coast Sunset",
-          copyright: "Bing Daily Wallpaper",
-          url: "https://www.bing.com",
-          data_url: "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='1920' height='1080'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0%' stop-color='%230f172a'/><stop offset='50%' stop-color='%231e1b4b'/><stop offset='100%' stop-color='%23020617'/></linearGradient></defs><rect width='100%' height='100%' fill='url(%23g)'/><circle cx='60%' cy='40%' r='300' fill='%23312e81' opacity='0.4'/></svg>",
-        }
-      : null,
+  getDailyWallpaper: async (index = 0) => {
+    if (!demoWallpaper) return null;
+    const titles = ["Pacific Coast Sunset", "Alpine Lake at Dawn", "Desert Dunes", "Northern Lights", "Kyoto in Autumn", "Coral Reef", "Misty Redwoods", "Icelandic Glacier"];
+    const hues = ["%231e1b4b", "%230c4a6e", "%237c2d12", "%23064e3b", "%23831843", "%23134e4a", "%23365314", "%231e3a8a"];
+    const day = new Date(Date.now() - index * 86_400_000);
+    const date = `${day.getFullYear()}${String(day.getMonth() + 1).padStart(2, "0")}${String(day.getDate()).padStart(2, "0")}`;
+    return {
+      title: titles[index % titles.length],
+      copyright: "Bing Daily Wallpaper",
+      date,
+      index,
+      data_url: `data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='1920' height='1080'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0%' stop-color='%230f172a'/><stop offset='50%' stop-color='${hues[index % hues.length]}'/><stop offset='100%' stop-color='%23020617'/></linearGradient></defs><rect width='100%' height='100%' fill='url(%23g)'/><circle cx='60%' cy='40%' r='300' fill='%23312e81' opacity='0.4'/></svg>`,
+    };
+  },
   linkDiscoverLan: async () => [],
   linkStatus: async () => ({
     enabled: true,
@@ -608,6 +645,24 @@ export const demoApi = {
   linuxPackageKind: async () => null,
   releaseCheckRequested: async () => false,
   requestPeerUpdate: async () => 0,
+  projectTree: async (_workspace: string | null, path?: string) =>
+    path
+      ? [{ name: "src", path: `${path}/src`, repo: false, github: null, has_children: true, worktrees: [] }]
+      : [
+          { name: "consilium-ai", path: "/demo/consilium-ai", repo: true, github: "demo/consilium-ai", has_children: true, worktrees: ["/demo/consilium-fix"] },
+          { name: "glass-tv", path: "/demo/glass-tv", repo: true, github: "demo/glass-tv", has_children: false, worktrees: [] },
+          { name: "notes", path: "/demo/notes", repo: false, github: null, has_children: true, worktrees: [] },
+        ],
+  githubProjects: async () => [
+    { path: "/demo/consilium-ai", github: "demo/consilium-ai" },
+    { path: "/demo/glass-tv", github: "demo/glass-tv" },
+  ],
+  ciStatusOf: async (_workspace: string, paths: string[]) =>
+    paths.map((path, i) => ({
+      project: path.split("/").pop() ?? path, path, branch: "main", commit: i ? "4c1d2e9" : "9a2f1b0",
+      state: i ? "fail" : "pass", failed: i ? ["CI › Rust core (windows-latest)"] : [], runs: 2,
+      url: null, detail: null, checked_at: Date.now(),
+    })),
   restartApp: async () => undefined,
   setAutoInstallUpdates: async () => undefined,
   stageReleaseUpdate: async () => undefined,

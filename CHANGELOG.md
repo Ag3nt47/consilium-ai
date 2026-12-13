@@ -2,6 +2,119 @@
 
 ## Unreleased
 
+- Let local offline AIs test, build and stage a clean committed Consilium update without GitHub.
+  Keep its exact commit and validation record across restarts; after reconnection, push it to a
+  dedicated branch and open a PR against `main`, where normal CI and independent review still gate
+  the merge. Show queued, retrying and published offline candidates in Settings.
+- Add a read-only, CI-gated Windows candidate-installer workflow for isolated pre-merge
+  acceptance tests.
+
+## 0.3.76
+
+- When every task on the shared board is finished (including tasks of AIs that are switched off,
+  out of usage or on a linked computer), Consilium writes the whole board and the whole
+  conversation, every message in full with attachments listed and the human's requests marked, to
+  `completion-check.md`, and asks the AI with the most plan usage left to compare them, adding a
+  task for any request that was missed or only partly done. Only the computer that made the
+  board's last change runs it. It runs once each time the board reaches 100%, and at most three
+  times between two messages from the human.
+- Give GlassOS, Netrunner and Retro84 distinct layouts, motion and depth—not only different colors.
+  Release builds now show a theme-specific animated emblem with real build progress.
+- Restore AI chips above the prompt and combine PC pressure and Wi-Fi quality in a System Status
+  panel. Explainability text types at the Netrunner pace in every theme; Netrunner and Retro84
+  project choosers open from a line, while GlassOS keeps its flowing transition.
+- Show a green or red GitHub checks dot beside each published project in the update chooser.
+- Report Codex runs that exit successfully without producing a final answer instead of silently
+  treating them as complete. Empty replies and structured tool denials from command-line providers
+  now end safely after one provider process, so a retry cannot repeat side effects or carry an
+  elevation grant into another process. Keep the Windows Signal watchdog worker alive across app
+  updates.
+- Catch up ordinary pending approval requests when Auto-run is enabled or the app starts, including
+  in mirrored chats, while keeping automatic command execution on the owning computer. Use the
+  unified update control on Windows and Linux as well as macOS.
+- Audit frontend commands and Rust platform gates in CI and release preflight so a feature cannot
+  silently ship on one operating system without a measured counterpart or an explicit exception.
+- Assign automatic work using provider capacity, plan usage and task effort, while preserving
+  stable ownership and reassigning work from exhausted AIs.
+- Let the human delete one of their own messages across linked computers. Associated tasks are
+  dropped, every AI is told to ignore the deleted request, and unrelated later work remains.
+- On reconnect, merge chronological offline messages, deletions and task-board changes in both
+  directions; focus the newest verified chat once, show themed reconnect/sync progress, repair
+  over-limit local task text without changing task identity, prevent busy chat traffic from
+  starving the board, and require the peer to acknowledge the saved merged state.
+- Keep pending requests in the waiting-request tray when Auto-run catches up after a pause, keep
+  its confirmation text pointed at the control above the message box, and give reconnect messages
+  with zero timestamps a stable order.
+- Let AIs mark factual questions, release-scope decisions and system-driver installs as human-only,
+  keeping those requests visible and pending through live Auto-run, restart and catch-up until the
+  human explicitly approves or denies them.
+- The approval-gated PC Security Center is deferred to 0.3.77 pending its elevated acceptance run
+  in an isolated Windows guest with no writable host shares.
+
+## 0.3.75
+
+- Keep cloud prompts bounded: compact oversized individual messages, reduce the rolling transcript
+  ceiling, deduplicate repeated status and digest entries, and preserve extra room for the newest
+  human request.
+- Build long-chat transcript windows in linear time, avoid describing unavailable native tools to
+  API-backed AIs, shorten repeated task-board and command-box instructions, and scan the host tool
+  path once per prompt instead of twice. Prompt preparation now reads council settings once per
+  answer instead of reparsing the same file for each setting; large log compaction no longer makes
+  a full-size character-vector copy.
+- Keep the composer compact by default, with the persona, AI targeting, voice and discussion
+  controls available through an Appearance setting.
+- Add a focused Button/Feature request dialog that validates the name and description, then sends
+  the implementation request to the current council under its normal permissions and review flow.
+- Skip the empty Git diff process for clean and untracked-only projects, initialize the shared
+  skill-library path once, and stop opening every runbook merely to count it for flagship prompts.
+- Move per-turn details (plan usage, task board, check ages, git state, linked-computer resources)
+  to a live-status block at the end of the prompt, so the instructions and transcript stay
+  byte-identical between turns and providers can reuse their prompt cache.
+- Show the app version beside the Consilium name and use the current Consilium icon in the sidebar.
+- Hovering the update button opens Choose GitHub project, Request Consilium Update and Update All.
+  The project chooser cascades folder by folder, focuses the council on a clicked project, and
+  supports multi-selection by checkbox, Space or Command-click, with full keyboard navigation.
+- Apply screen-only updates automatically once the window is idle, holding off while a dialog,
+  draft field, attachment, recording or scrolled-back reading would be interrupted; the open
+  conversation and unsent message are restored afterwards. A setting brings back the button.
+- Add Previous/Next to the Bing daily wallpaper setting, with a side card previewing the chosen day.
+  The last eight downloaded wallpapers are kept, and an unavailable day fails visibly.
+- Add a minimal Wi-Fi link-quality bar under PC Pressure (red below 25%, green above 75%), read with
+  built-in tools on macOS, Windows and Linux, with cached slow fallbacks and an 8-second timeout.
+
+## 0.3.74
+
+- Keep conversation and task reads off the native window thread, and avoid rereading the full
+  chat for each completed command when opening a long-running conversation.
+- Show shared chats in a status capsule: a green check requires a connected peer and a verified
+  synchronization checkpoint; disconnected, pending and unverified copies show a red X.
+- Reconcile shared history in bounded pages after reconnecting, preserve offline contributions,
+  deduplicate imported events and converge edited conversation names across linked computers.
+- Keep mirror identity lookups independent of history copying and disk writes.
+- Keep one task list across conversations, chat deletion and restarts. Linked computers merge
+  offline task edits, and large boards synchronize in bounded batches without discarding
+  unfinished work. Only completed tasks can be removed.
+- Repair missing historical attachments through the verified file-transfer queue. Missing,
+  conflicting or oversized content keeps the chat visibly out of sync.
+
+## 0.3.73
+
+- **Long conversations no longer freeze the window**: the chat draws the newest part of a
+  conversation (about 120 entries) instead of every message, with **Show earlier messages** above
+  it. A council that had worked for days in one 7,599-entry conversation took the window to 1.7 GB
+  of memory and left it unresponsive, and restarting could not help. Nothing is deleted, and the
+  AIs still see the whole conversation.
+- **Sending stays fast in a long conversation**: adding a message, read receipt or note reads only
+  the end of the conversation's log for the next sequence number, instead of parsing the whole log
+  each time.
+- **Long-run cleanup**: `npm run health` reports free disk space, long conversations and finished
+  worktrees. `npm run clean:long-run` removes finished agent worktrees (branches kept), idle
+  worktree build caches, old session-safety snapshots and interrupted saves. Conversations and task
+  boards are never touched.
+- **Cleanup that runs by itself**: `npm run clean:schedule` (macOS, Windows, Linux) runs the
+  long-run cleanup every two days, or sooner when the disk is nearly full, and posts a summary in
+  the newest conversation so every linked computer and AI can see what was removed.
+
 - **Auto-run chats pause when nothing is happening**: auto-continue in an "Auto-run this chat"
   conversation now pauses after 3 rounds in a row that changed nothing on the task board, instead of
   running all 25 rounds with every AI replying "still waiting". A command box reporting back during

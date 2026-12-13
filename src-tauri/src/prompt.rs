@@ -12,9 +12,13 @@ use std::time::{Duration, Instant};
 /// Once a transcript passes this budget, older turns become a compact digest and the newest
 /// portion remains verbatim. Keeping both inside one budget prevents long sessions from crowding
 /// out the current task while preserving decisions and requests from earlier turns.
-pub const MAX_TRANSCRIPT_CHARS: usize = 120_000;
-const MAX_TRANSCRIPT_SUMMARY_CHARS: usize = 16_000;
+pub const MAX_TRANSCRIPT_CHARS: usize = 80_000;
+const MAX_TRANSCRIPT_SUMMARY_CHARS: usize = 12_000;
 const MAX_SUMMARY_ENTRY_CHARS: usize = 420;
+/// A single pasted log or verbose council answer should not consume the entire cloud context.
+/// The latest human request gets twice the ordinary allowance so specifications remain intact.
+const MAX_CLOUD_MESSAGE_CHARS: usize = 24_000;
+const MAX_CLOUD_LATEST_HUMAN_CHARS: usize = 48_000;
 /// Local models (Ollama, llama.cpp) run with 4k–32k-token windows, so they get a far smaller
 /// transcript, and any one long message (a command's output, a log, an attached file) is offloaded
 /// to a file with only its start, end and error lines kept (see `offload`). The newest message
@@ -36,28 +40,70 @@ const MAX_PATCH_DIAGNOSTICS: usize = 4;
 
 type TranscriptPart<'a> = (&'a Event, String);
 
+#[derive(Clone, Copy)]
+enum LongMessage<'a> {
+    InChat,
+    Local(Option<&'a Path>),
+    NativeTools(&'a Path),
+}
+
 /// How much of the conversation one AI's prompt may carry.
+#[derive(Clone, Copy)]
 struct Limits<'a> {
     total: usize,
     summary: usize,
-    /// Per-message cap and where offloaded text goes; None leaves messages whole.
-    per_message: Option<(usize, Option<&'a Path>)>,
+    /// Ordinary and latest-human per-message caps, plus where long text is retained.
+    per_message: Option<(usize, usize, LongMessage<'a>)>,
+    preview_old_commands: bool,
 }
 
-const CLOUD_LIMITS: Limits<'static> = Limits { total: MAX_TRANSCRIPT_CHARS, summary: MAX_TRANSCRIPT_SUMMARY_CHARS, per_message: None };
+const CLOUD_LIMITS: Limits<'static> = Limits {
+    total: MAX_TRANSCRIPT_CHARS,
+    summary: MAX_TRANSCRIPT_SUMMARY_CHARS,
+    per_message: Some((MAX_CLOUD_MESSAGE_CHARS, MAX_CLOUD_LATEST_HUMAN_CHARS, LongMessage::InChat)),
+    preview_old_commands: true,
+};
 
 fn local_limits(data: Option<&Path>, window: Option<usize>, system_chars: usize) -> Limits<'_> {
     let total = window.map_or(LOCAL_TRANSCRIPT_CHARS, |tokens| {
         let input = (tokens - tokens / 4).saturating_mul(crate::apiagent::CHARS_PER_TOKEN);
         input.saturating_sub(system_chars).clamp(512, LOCAL_TRANSCRIPT_CHARS)
     });
-    Limits { total, summary: LOCAL_SUMMARY_CHARS.min(total / 3), per_message: Some((LOCAL_MESSAGE_CHARS, data)) }
+    Limits {
+        total,
+        summary: LOCAL_SUMMARY_CHARS.min(total / 3),
+        per_message: Some((LOCAL_MESSAGE_CHARS, LOCAL_LATEST_HUMAN_CHARS, LongMessage::Local(data))),
+        preview_old_commands: false,
+    }
 }
 
 struct GitOutput {
     shown: String,
     digest: u64,
     truncated: bool,
+}
+
+fn empty_git_output() -> GitOutput {
+    GitOutput {
+        shown: String::new(),
+        digest: DefaultHasher::new().finish(),
+        truncated: false,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static GIT_CAPTURE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_git_capture_count() {
+    GIT_CAPTURE_COUNT.set(0);
+}
+
+#[cfg(test)]
+fn git_capture_count() -> usize {
+    GIT_CAPTURE_COUNT.get()
 }
 
 fn git_output(workspace: &Path, args: &[&str], keep: usize) -> Option<GitOutput> {
@@ -81,6 +127,8 @@ fn git_capture_until(
     if Instant::now() >= deadline {
         return None;
     }
+    #[cfg(test)]
+    GIT_CAPTURE_COUNT.set(GIT_CAPTURE_COUNT.get() + 1);
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(workspace)
@@ -306,7 +354,7 @@ fn workspace_prompt(workspace: &Path, status: &GitOutput, detailed: bool) -> Opt
         status_end -= 1;
     }
     let status_excerpt = &status.shown[..status_end];
-    let read_diff = || {
+    let read_tracked_diff = || {
         git_output(
             workspace,
             &[
@@ -323,13 +371,27 @@ fn workspace_prompt(workspace: &Path, status: &GitOutput, detailed: bool) -> Opt
             )
         })
     };
-    let mut changed = status.shown.lines().skip(1).peekable();
-    let (diff, tracked, untracked) = if detailed && changed.peek().is_some() {
-        let has_untracked = changed.clone().any(|line| line.starts_with("?? "));
-        let has_tracked = changed.any(|line| !line.starts_with("?? "));
+    let changed = || status.shown.lines().skip(1).filter(|line| !line.trim().is_empty());
+    let has_untracked = changed().any(|line| line.starts_with("?? "));
+    let has_tracked = changed().any(|line| !line.starts_with("?? "));
+    // `git status` already proves a clean or untracked-only repository has no tracked patch.
+    // Preserve a diff read when status was truncated because a tracked line may be outside the
+    // retained prefix.
+    let read_diff = || {
+        if has_tracked || status.truncated {
+            read_tracked_diff()
+        } else {
+            Some(empty_git_output())
+        }
+    };
+    let (diff, tracked, untracked) = if detailed
+        && (has_tracked || has_untracked || status.truncated)
+    {
         std::thread::scope(|scope| {
-            let tracked = has_tracked.then(|| scope.spawn(|| patch_preflight(workspace)));
-            let untracked = has_untracked.then(|| scope.spawn(|| untracked_preflight(workspace)));
+            let tracked = (has_tracked || status.truncated)
+                .then(|| scope.spawn(|| patch_preflight(workspace)));
+            let untracked = (has_untracked || status.truncated)
+                .then(|| scope.spawn(|| untracked_preflight(workspace)));
             (
                 read_diff(),
                 tracked.and_then(|check| check.join().ok().flatten()),
@@ -543,11 +605,22 @@ fn elevated_command_in_request(request: &str) -> Option<String> {
 /// cover only a non-elevated install; elevation still needs an `ELEVATED_COMMAND_JSON` approval.
 pub const INSTALL_GRANT_PREFIX: &str = "install\u{0}";
 
-/// Whether a `REQUEST:` asks for a privileged install or administrator approval that must always
-/// be answered by a real human message rather than Auto-run.
+/// Prefix for a `REQUEST:` whose answer must come from the human, even when Auto-run is on.
+/// Keep this in sync with `requiresHumanApproval` in `src/App.tsx`.
+pub const HUMAN_ONLY_REQUEST_MARKER: &str = "[HUMAN_ONLY]";
+
+/// Whether a `REQUEST:` asks for a privileged install, administrator approval, or an explicit
+/// human-only decision that must always be answered by a real human message rather than Auto-run.
 pub fn requires_human_approval(request: &str) -> bool {
     let lower = request.to_ascii_lowercase();
-    lower.contains(&ELEVATED_COMMAND_MARKER.to_ascii_lowercase())
+    let trimmed = request.trim_start();
+    trimmed
+        .get(..HUMAN_ONLY_REQUEST_MARKER.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(HUMAN_ONLY_REQUEST_MARKER))
+        && trimmed
+            .get(HUMAN_ONLY_REQUEST_MARKER.len()..)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+        || lower.contains(&ELEVATED_COMMAND_MARKER.to_ascii_lowercase())
         || lower.contains(&crate::toolbox::INSTALL_COMMAND_MARKER.to_ascii_lowercase())
 }
 
@@ -663,13 +736,33 @@ tokens and remain visible in Settings -> Saved approvals. "
     s
 }
 
+const OFFLINE_UPDATE_GUIDANCE: &str = "\n\nOffline Consilium updates: when the human asks you to update Consilium while GitHub or the linked \
+computers are unavailable, work on an isolated branch and commit a clean tree. From that Consilium worktree, run \
+`npm run update:offline -- --title \"<short description>\"`. It runs the local gates, builds and stages the exact \
+commit, and durably queues it. The existing automatic-install/Update Now setting installs it locally. After \
+reconnection, Consilium pushes that immutable commit to an `ai/offline/...` branch and opens a PR targeting `main`; \
+GitHub CI and independent review still gate the merge. Never push directly to `main`, never queue a dirty tree, and \
+report the commit plus `npm run update:offline:status` output. If you have no native project tools, put that exact \
+command in one ordinary command box after the committed branch is ready; its normal human approval or Auto-run rule \
+still applies. This does not grant you hidden filesystem or GitHub authority.";
+
+fn may_prepare_offline_update(local: bool, ctx: &Context) -> bool {
+    local && ctx.workspace.is_some()
+}
+
 pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context) -> String {
     let others: Vec<String> = ctx
         .members
         .iter()
         .filter(|m| m.as_str() != me)
         .filter_map(|m| agents::all().into_iter().find(|a| a.id == m))
-        .map(|a| format!("{} (@{})", a.name, a.id))
+        .map(|a| {
+            if crate::localpower::is_powered_off(a.id) {
+                format!("{} (@{}, a local model that is switched off and won't answer until the human turns it on)", a.name, a.id)
+            } else {
+                format!("{} (@{})", a.name, a.id)
+            }
+        })
         .collect();
     let others = match others.len() {
         0 => "the Human".to_string(),
@@ -688,7 +781,10 @@ put a [Name] tag on your own message.
 starting with REQUEST: so it is shown to them in red. Ask only what you actually need. The human \
 answers each REQUEST with Approve or Deny buttons, so when you can, phrase it as one question \
 that a yes or no answers; their answer arrives as a message starting \"Approved:\" or \"Denied:\" followed \
-by your request. When a request of yours is no longer needed, withdraw it with a line starting with WITHDRAW: and its text (or WITHDRAW: all), so the human isn't left answering old questions.
+by your request. Auto-run can approve ordinary requests. Prefix the question with `[HUMAN_ONLY]` when only \
+the human can answer it, including facts only they know, a decision that changes release scope, or approval \
+to install system drivers: `REQUEST: [HUMAN_ONLY] <question>`. Such a request stays pending until the human \
+answers it directly. When a request of yours is no longer needed, withdraw it with a line starting with WITHDRAW: and its text (or WITHDRAW: all), so the human isn't left answering old questions.
 - To ask another participant something, @mention them: they see it and answer in the same turn.
 - Participants answer independently and at the same time: nobody waits for a turn, so others may be writing while you are, and messages may arrive while you think. React to whatever is newest.
 - Lines tagged [Consilium] are notes from the app itself (for example an AI that is out of usage and sitting out, or an update). Take them into account; don't reply to Consilium.{add_ai}
@@ -732,10 +828,24 @@ its output comes back to you. Otherwise answer in text, and say what you would c
         s.push_str("\n\n");
         s.push_str(&capability);
         s.push_str("\n\n");
-        s.push_str(&crate::toolbox::capability(std::env::consts::OS, &crate::toolbox::inventory()));
+        s.push_str(&crate::toolbox::capability(std::env::consts::OS));
     }
-    s.push_str(
-        "\n\nCommand boxes: when you want the human to run a command, put it alone in a fenced block tagged with its \
+    s.push_str("\n\nIf sandbox, network, policy, or access rules deny an action, report the reason. \
+Do not retry that action, put it in a command box, or delegate it to someone else.");
+    let has_native_tools = ctx.workspace.is_some() && matches!(ctx.access, Access::Own | Access::Unrestricted);
+    if has_native_tools {
+        s.push_str(
+            "\n\nCommand boxes are only for an administrator command that has not been denied, or when your \
+own tools failed for a reason other than a policy or access denial. Put one exact \
+command alone in a fenced native-shell block; it runs once and returns output as a human message. A box for another \
+OS has no Run button. On a linked computer's conversation, a command for that computer goes to an AI there (by \
+handle), not into a box here. Use `sudo` lines (macOS/Linux) or `Start-Process -Verb RunAs` (Windows) when admin \
+rights are needed: the computer shows its own password prompt. Sketches, script templates with unfilled parameters, and notes belong in ```text blocks. \
+Put slow commands (compiles, downloads) in their own separate blocks so one timeout cannot hide earlier output.",
+        );
+    } else {
+        s.push_str(
+            "\n\nCommand boxes: when you want the human to run a command, put it alone in a fenced block tagged with its \
 shell (```bash or ```zsh on macOS and Linux, ```powershell or ```cmd on Windows). Write it for the computer you are \
 running on (see above): a box for another system shows no Run button, and the human never sees a PowerShell box \
 on a Mac. On a linked computer's conversation, a command for that computer goes to an AI there (by handle), not into a \
@@ -746,20 +856,25 @@ shows its own password prompt. Use other tags (```text, ```rust …) for anythin
 Sketches, script templates with unfilled parameters, and notes belong in ```text blocks so auto-run doesn't \
 execute broken commands. Put slow commands (compiles, downloads) in their own separate blocks so a timeout never \
 masks the output of a preceding step (such as a delete).",
-    );
+        );
+    }
     s.push_str(
         "\n\nGenerative materials: when the human asks for an infographic, diagram, dashboard, card, report, or custom \
 UI in chat, you may emit one closed `material` fence containing exactly one JSON object: \
-{\"version\":1,\"title\":\"...\",\"format\":\"html|svg|markdown|json|text\",\"content\":\"...\",\"height\":420,\"filename\":\"optional.ext\"}. \
+{\"version\":1,\"title\":\"...\",\"format\":\"html|svg|markdown|json|text|link\",\"content\":\"...\",\"height\":420,\"filename\":\"optional.ext\"}. \
 Use a `strata` fence as an alias only when identifying Strata-generated output. HTML and SVG are passive: no scripts, \
 event handlers, forms, frames, remote URLs, or external assets; use inline CSS and embedded data images. Consilium \
-keeps the material in the transcript, previews it only after the human clicks Preview, and exports validated content.",
+keeps the material in the transcript, previews it only after the human clicks Preview or Open window, and exports \
+validated content. Use SVG for pictures, diagrams, and offline maps; Markdown for documents; HTML for example websites \
+and dashboards; and `link` with one HTTPS URL for an external website or live map. A link stays an offline card until \
+the human explicitly clicks Load live to embed it in a sandboxed chat frame, or Open website to use their browser.",
     );
     if matches!(ctx.access, Access::Own | Access::Unrestricted) {
         s.push_str(
             " You can run commands yourself here, on every operating system including Windows: run ordinary \
 commands (PowerShell, cmd, shell, git, npm, builds, tests) with your own tools and don't hand them to the human. Use a \
-command box only for a command that needs administrator rights, or one your own tools failed to run (say why).",
+command box only for an administrator command that has not been denied, or when your own tools failed for a reason \
+other than a policy or access denial.",
         );
     }
     if ctx.workspace.is_some() && matches!(ctx.access, Access::Edit | Access::Own | Access::Unrestricted) {
@@ -775,18 +890,9 @@ Leave the primary checkout clean for reading, and remove completed worktrees.\n\
 - Resource-aware builds: direct heavy builds to the computer or drive with sufficient disk space (e.g. on Windows \
 use D: for Cargo targets when C: is tight; offload releases to the Mac).",
         );
-        let mut reports = crate::peer_sync::peer_resources();
-        let peer_res: Vec<_> = crate::link_handle()
-            .into_iter()
-            .flat_map(|link| link.connected_peer_ids())
-            .filter_map(|id| reports.remove(&id))
-            .collect();
-        if !peer_res.is_empty() {
-            s.push_str("\n\nLINKED COMPUTERS (resource status over peer link):\n");
-            for res in peer_res {
-                s.push_str(&format!("- {}\n", res.format_summary()));
-            }
-        }
+    }
+    if may_prepare_offline_update(agents::is_local_id(me), ctx) {
+        s.push_str(OFFLINE_UPDATE_GUIDANCE);
     }
     if let Some(notes) = ctx.project_notes {
         s.push_str(&format!(
@@ -843,6 +949,49 @@ do not smooth over a substantive objection just to reach consensus.",
     }
     s
 }
+
+/// Resource reports from linked computers. Free memory and disk change between turns, so this
+/// belongs in the live status after the transcript, not in the cacheable system prompt.
+pub fn linked_computers_note(ctx: &Context) -> String {
+    if ctx.workspace.is_none() || !matches!(ctx.access, Access::Edit | Access::Own | Access::Unrestricted) {
+        return String::new();
+    }
+    let mut reports = crate::peer_sync::peer_resources();
+    let peer_res: Vec<_> = crate::link_handle()
+        .into_iter()
+        .flat_map(|link| link.connected_peer_ids())
+        .filter_map(|id| reports.remove(&id))
+        .collect();
+    if peer_res.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("\n\nLINKED COMPUTERS (resource status over peer link):\n");
+    for res in peer_res {
+        s.push_str(&format!("- {}\n", res.format_summary()));
+    }
+    s
+}
+
+/// Puts per-turn status (plan usage, task board, CI, git state, linked-computer resources) after
+/// the conversation, just before the closing instruction. Providers cache prompts by prefix: with
+/// these values in the system prompt, a "checked 61 s ago" change invalidated the cached
+/// transcript on every turn. Here the system prompt and earlier transcript stay byte-stable.
+pub fn with_live_status(transcript: String, status: &str) -> String {
+    if status.trim().is_empty() {
+        return transcript;
+    }
+    let block = format!("\n\nLIVE STATUS (refreshed every turn; newer than anything above):{status}");
+    match transcript.rfind(END_MARKER) {
+        Some(at) => {
+            let mut out = transcript;
+            out.insert_str(at, &block);
+            out
+        }
+        None => transcript + &block,
+    }
+}
+
+const END_MARKER: &str = "\n\nEND OF CONVERSATION. Write your next message as ";
 
 /// How to bring in an AI that isn't a participant yet; empty when every known AI already is.
 fn add_ai_hint(members: &[String]) -> String {
@@ -901,7 +1050,7 @@ fn command_prompt_preview(event: &Event) -> Option<String> {
 /// entries separately for condensation and keeps a generous recent window in full where possible.
 fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<TranscriptPart<'a>>, Vec<TranscriptPart<'a>>) {
     let latest_human = events.iter().rposition(|e| e.kind == "message" && e.sender == "human");
-    let recent_command_boundary = if limits.per_message.is_none() {
+    let recent_command_boundary = if limits.preview_old_commands {
         events.iter().enumerate().rev()
             .filter(|(_, event)| successful_command_output(event).is_some())
             .nth(KEEP_FULL_COMMAND_RESULTS - 1)
@@ -909,37 +1058,80 @@ fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<
     } else {
         None
     };
-    let mut parts: Vec<TranscriptPart<'a>> = events
+    // Status notes can be produced again after reconnects and restarts. Their newest copy is the
+    // useful one; replaying exact older copies spends tokens without adding state.
+    let mut duplicate_system = vec![false; events.len()];
+    let mut seen_system = std::collections::HashSet::new();
+    for (index, event) in events.iter().enumerate().rev() {
+        if event.kind == "system"
+            && event.sender == crate::council::CONSILIUM
+            && !seen_system.insert(event.text.as_str())
+        {
+            duplicate_system[index] = true;
+        }
+    }
+    let relevant: Vec<(usize, &'a Event)> = events
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.kind == "message" || (e.kind == "system" && e.sender == crate::council::CONSILIUM))
-        .map(|(i, e)| {
-            let who = if e.sender == me && e.via.is_none() { format!("{} (you)", label(me)) } else { named(e) };
-            let preview = recent_command_boundary.filter(|&boundary| i < boundary)
-                .filter(|_| Some(i) != latest_human)
-                .and_then(|_| command_prompt_preview(e));
-            let body = preview.unwrap_or_else(|| format!("{}{}", e.text, crate::attach::for_transcript(&e.attachments, me)));
-            let body = match limits.per_message {
-                Some((max, data)) => {
-                    let max = if Some(i) == latest_human { max.max(LOCAL_LATEST_HUMAN_CHARS) } else { max };
-                    crate::offload::offload(data, &body, max)
-                }
-                None => body,
-            };
-            (e, format!("[{who}] {body}"))
+        .filter(|(index, e)| {
+            !duplicate_system[*index]
+                && (e.kind == "message" || (e.kind == "system" && e.sender == crate::council::CONSILIUM))
         })
         .collect();
-    let mut total: usize = parts.iter().map(|(_, p)| p.len() + 2).sum();
-    if total <= limits.total {
-        return (Vec::new(), parts);
+    let render = |i: usize, e: &'a Event| -> TranscriptPart<'a> {
+        let who = if e.sender == me && e.via.is_none() { format!("{} (you)", label(me)) } else { named(e) };
+        let preview = recent_command_boundary.filter(|&boundary| i < boundary)
+            .filter(|_| Some(i) != latest_human)
+            .and_then(|_| command_prompt_preview(e));
+        let body = preview.unwrap_or_else(|| format!("{}{}", e.text, crate::attach::for_transcript(&e.attachments, me)));
+        let body = match limits.per_message {
+            Some((ordinary, latest, long_message)) => {
+                let max = if Some(i) == latest_human { latest } else { ordinary };
+                match long_message {
+                    LongMessage::InChat => crate::offload::compact_in_chat(&body, max),
+                    LongMessage::Local(data) => crate::offload::offload(data, &body, max),
+                    LongMessage::NativeTools(data) => crate::offload::offload_for_tools(data, &body, max),
+                }
+            }
+            None => body,
+        };
+        (e, format!("[{who}] {body}"))
+    };
+    // Render newest-first and stop as soon as overflow is proven. A multi-day conversation may
+    // have thousands of old messages; its digest needs their events, not formatted body copies.
+    let mut recent_rev: Vec<TranscriptPart<'a>> = Vec::new();
+    let mut total = 0usize;
+    let mut cutoff = None;
+    for position in (0..relevant.len()).rev() {
+        let (index, event) = relevant[position];
+        let part = render(index, event);
+        total += part.1.chars().count() + 2;
+        recent_rev.push(part);
+        if total > limits.total {
+            cutoff = Some(position);
+            break;
+        }
+    }
+    recent_rev.reverse();
+    let Some(cutoff) = cutoff else {
+        return (Vec::new(), recent_rev);
+    };
+    let mut older: Vec<TranscriptPart<'a>> = relevant[..cutoff]
+        .iter()
+        .map(|(_, event)| (*event, String::new()))
+        .collect();
+    if recent_rev.is_empty() {
+        return (older, recent_rev);
     }
     let recent = limits.total - limits.summary;
-    let mut older = Vec::new();
-    while parts.len() > 1 && total > recent {
-        total -= parts[0].1.len() + 2;
-        older.push(parts.remove(0));
+    let mut split = 0;
+    while split + 1 < recent_rev.len() && total > recent {
+        total -= recent_rev[split].1.chars().count() + 2;
+        split += 1;
     }
-    (older, parts)
+    // One drain keeps the ordering linear instead of repeatedly removing the first element.
+    older.extend(recent_rev.drain(..split));
+    (older, recent_rev)
 }
 
 fn clipped(text: &str, max: usize) -> String {
@@ -991,39 +1183,49 @@ fn transcript_digest(older: &[(&Event, String)], budget: usize) -> String {
     if older.is_empty() {
         return String::new();
     }
-    let mut candidates: Vec<(usize, u8, String)> = older
-        .iter()
-        .enumerate()
-        .map(|(index, (event, _))| {
-            let compact = event.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let lower = compact.to_ascii_lowercase();
-            let decisive = lower.contains("request:")
-                || lower.starts_with("approved:")
-                || lower.starts_with("denied:")
-                || lower.contains("remember:");
-            let outcome = [" decided ", " complete", " committed", " pushed", " blocked", " failed", " fixed", " next step"]
-                .iter()
-                .any(|needle| lower.contains(needle));
-            let handoff = if decisive || event.sender == "human" { None } else { compact_handoff(&event.text) };
-            let score = u8::from(decisive) * 100
-                + u8::from(event.sender == "human") * 30
-                + u8::from(handoff.is_some()) * 20
-                + u8::from(outcome) * 10;
-            let attachments = if event.attachments.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " [attached: {}]",
-                    event.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
-                )
-            };
-            (
-                index,
-                score,
-                format!("- [{}] {}{}", named(event), clipped(handoff.as_deref().unwrap_or(&compact), MAX_SUMMARY_ENTRY_CHARS), attachments),
+    let mut candidates: Vec<(usize, u8, String)> = Vec::new();
+    let mut seen: std::collections::HashMap<(String, u64), Vec<&str>> = std::collections::HashMap::new();
+    // Work newest-first so an exact repeated update keeps the copy closest to the current task.
+    for (index, (event, _)) in older.iter().enumerate().rev() {
+        let mut fingerprint = DefaultHasher::new();
+        for word in event.text.split_whitespace() {
+            fingerprint.write(word.as_bytes());
+            fingerprint.write_u8(0);
+        }
+        let key = (event.sender.clone(), fingerprint.finish());
+        let copies = seen.entry(key).or_default();
+        if copies.iter().any(|text| text.split_whitespace().eq(event.text.split_whitespace())) {
+            continue;
+        }
+        copies.push(&event.text);
+        let compact = event.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lower = compact.to_ascii_lowercase();
+        let decisive = lower.contains("request:")
+            || lower.starts_with("approved:")
+            || lower.starts_with("denied:")
+            || lower.contains("remember:");
+        let outcome = [" decided ", " complete", " committed", " pushed", " blocked", " failed", " fixed", " next step"]
+            .iter()
+            .any(|needle| lower.contains(needle));
+        let handoff = if decisive || event.sender == "human" { None } else { compact_handoff(&event.text) };
+        let score = u8::from(decisive) * 100
+            + u8::from(event.sender == "human") * 30
+            + u8::from(handoff.is_some()) * 20
+            + u8::from(outcome) * 10;
+        let attachments = if event.attachments.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " [attached: {}]",
+                event.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
             )
-        })
-        .collect();
+        };
+        candidates.push((
+            index,
+            score,
+            format!("- [{}] {}{}", named(event), clipped(handoff.as_deref().unwrap_or(&compact), MAX_SUMMARY_ENTRY_CHARS), attachments),
+        ));
+    }
     // Prefer decisions, requests, human intent and concrete outcomes; within a tier, prefer the
     // most recent entry. Restore chronological order before rendering.
     candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
@@ -1031,7 +1233,7 @@ fn transcript_digest(older: &[(&Event, String)], budget: usize) -> String {
     let mut used = header_reserve;
     let mut selected = Vec::new();
     for (index, _, line) in candidates {
-        let cost = line.len() + 1;
+        let cost = line.chars().count() + 1;
         if used + cost <= budget {
             used += cost;
             selected.push((index, line));
@@ -1063,6 +1265,21 @@ pub fn transcript(events: &[Event], me: &str) -> String {
     transcript_within(events, me, &CLOUD_LIMITS, None)
 }
 
+/// The bounded cloud transcript for a non-Chat CLI with native tools. Long individual messages
+/// are saved under this conversation's files directory so their omitted middles remain available
+/// to the agent from the prompt itself without exposing another conversation's offloads.
+pub fn cli_transcript(events: &[Event], me: &str, data: &Path) -> String {
+    let limits = Limits {
+        per_message: Some((
+            MAX_CLOUD_MESSAGE_CHARS,
+            MAX_CLOUD_LATEST_HUMAN_CHARS,
+            LongMessage::NativeTools(data),
+        )),
+        ..CLOUD_LIMITS
+    };
+    transcript_within(events, me, &limits, None)
+}
+
 /// The transcript for a local model: a small budget, with long messages offloaded to files in
 /// `data`'s offload folder (see `offload`) so one command's output can't fill its context window.
 pub fn local_transcript(events: &[Event], me: &str, data: Option<&Path>, handoff: Option<&Path>, window: Option<usize>, system: &str) -> String {
@@ -1088,7 +1305,7 @@ fn transcript_within(events: &[Event], me: &str, limits: &Limits, handoff: Optio
     out.push_str(&parts.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n"));
     out.push_str(&command_boxes_note(events, me, crate::runcmd::is_running));
     out.push_str(&open_requests_note(events, me));
-    out.push_str(&format!("\n\nEND OF CONVERSATION. Write your next message as {} now.", label(me)));
+    out.push_str(&format!("{END_MARKER}{} now.", label(me)));
     out
 }
 
@@ -1107,37 +1324,10 @@ pub(crate) fn withdraws(withdrawal: &str, request: &str) -> bool {
 /// approved, denied, answered or withdrawn, and not older than `stale_ms` before `now`. Mirrors
 /// the request tray (App.tsx `answeredRequests`), so each AI can withdraw what it no longer needs.
 pub fn open_requests(events: &[Event], now: u64, stale_ms: u64) -> Vec<(String, String)> {
-    let mut waiting: Vec<(String, String, u64)> = Vec::new();
-    for e in events.iter().filter(|e| e.kind == "message" || e.kind == "error") {
-        if e.sender == "human" {
-            let text = e.text.trim();
-            let answered = ["approved:", "denied:", "response to request:"]
-                .iter()
-                .find_map(|p| text.to_lowercase().starts_with(p).then(|| text[p.len()..].lines().next().unwrap_or("").trim().to_string()));
-            if let Some(a) = answered.filter(|_| e.kind == "message") {
-                if let Some(i) = waiting.iter().position(|(_, r, _)| r.trim() == a) {
-                    waiting.remove(i);
-                }
-            }
-            continue;
-        }
-        // Only this computer's own AIs: another computer's requests are answered there.
-        if e.via.is_some() {
-            continue;
-        }
-        for line in e.text.lines() {
-            let line = line.trim();
-            if let Some(w) = strip_prefix_ci(line, "WITHDRAW:") {
-                waiting.retain(|(who, r, _)| !(who == &e.sender && withdraws(w, r)));
-            } else if let Some(r) = strip_prefix_ci(line, "REQUEST:").filter(|r| !r.trim().is_empty()) {
-                waiting.push((e.sender.clone(), r.trim().to_string(), e.ts));
-            }
-        }
-    }
-    waiting.into_iter().filter(|(_, _, ts)| ts + stale_ms >= now).map(|(who, r, _)| (who, r)).collect()
+    crate::autocontinue::open_requests_after(events, now.saturating_sub(stale_ms), true)
 }
 
-fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     crate::store::strip_prefix_ignore_ascii_case(line, prefix).map(str::trim)
 }
 
@@ -1313,6 +1503,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_status_goes_after_the_conversation_and_before_the_closing_line() {
+        let events = vec![ev("human", "hello")];
+        let base = transcript(&events, "claude");
+        let with = with_live_status(base.clone(), "\n\nGitHub checks: main @abc passing (checked 5 s ago)");
+        // The cacheable prefix is untouched; only the tail changes between turns.
+        let cut = base.rfind(END_MARKER).unwrap();
+        assert_eq!(&with[..cut], &base[..cut]);
+        let status = with.find("LIVE STATUS").unwrap();
+        assert!(status > with.find("hello").unwrap());
+        assert!(with.find("checked 5 s ago").unwrap() < with.rfind("END OF CONVERSATION").unwrap());
+        assert!(with.ends_with("Write your next message as Claude now."));
+        assert_eq!(with_live_status(base.clone(), "  "), base);
+    }
+
+    #[test]
+    fn the_system_prompt_is_stable_across_turns() {
+        let members = vec!["claude".to_string(), "gpt".to_string()];
+        let ctx = Context { members: &members, workspace: Some("/p"), access: Access::Unrestricted, memory: Some("m"), project_notes: None };
+        let first = system("claude", 1, 1, &ctx);
+        assert_eq!(first, system("claude", 1, 1, &ctx));
+        assert!(!first.contains("LINKED COMPUTERS"));
+        assert!(!first.contains("checked"));
+    }
+
+    #[test]
     fn git_summary_line_is_short_and_readable() {
         assert_eq!(summarize_git("app", "## main...origin/main [ahead 2]", 3, false), "app · main (ahead 2) · 3 changed");
         assert_eq!(summarize_git("app", "## main...origin/main", 0, false), "app · main · clean");
@@ -1452,6 +1667,43 @@ mod tests {
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
         assert!(s.contains("use your CLI's native task plan"));
         assert!(s.contains("never invent a percentage or post repeated progress messages"));
+        assert!(s.contains("On a linked computer's conversation"));
+        assert!(s.contains("Use `sudo` lines") && s.contains("Start-Process -Verb RunAs"));
+    }
+
+    #[test]
+    fn local_models_receive_the_offline_update_handoff_without_weakening_main() {
+        let members = vec!["local".to_string()];
+        let ctx = Context {
+            members: &members,
+            workspace: Some("/tmp/consilium"),
+            access: Access::Unrestricted,
+            memory: None,
+            project_notes: None,
+        };
+        assert!(may_prepare_offline_update(true, &ctx));
+        assert!(!may_prepare_offline_update(false, &ctx));
+        let chat = Context { access: Access::Chat, ..ctx };
+        assert!(may_prepare_offline_update(true, &chat), "chat-only local models use a normal command box");
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("npm run update:offline"));
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("Never push directly to `main`"));
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("GitHub CI and independent review still gate the merge"));
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("does not grant you hidden filesystem or GitHub authority"));
+    }
+
+    #[test]
+    fn read_access_keeps_command_box_guidance_for_agents_without_native_shell_tools() {
+        let members = vec!["gpt".to_string()];
+        let ctx = Context {
+            members: &members,
+            workspace: Some("/tmp/workspace"),
+            access: Access::Read,
+            memory: None,
+            project_notes: None,
+        };
+        let s = system("gpt", 1, 1, &ctx);
+        assert!(s.contains("when you want the human to run a command"));
+        assert!(!s.contains("Command boxes are only for an administrator command or when your own tools failed"));
     }
 
     fn ev(sender: &str, text: &str) -> Event {
@@ -1515,11 +1767,18 @@ mod tests {
         let mut old = ev("human", &big);
         old.id = "old".into();
         old.text = format!("Approved: keep the safe design {big}");
-        let mut middle = ev("gpt", &big);
-        middle.id = "middle".into();
+        let mut middle: Vec<Event> = (0..4)
+            .map(|index| {
+                let mut event = ev("gpt", &big);
+                event.id = format!("middle-{index}");
+                event
+            })
+            .collect();
         let mut latest = ev("human", "latest");
         latest.id = "latest".into();
-        let events = [old, middle, latest];
+        let mut events = vec![old];
+        events.append(&mut middle);
+        events.push(latest);
         let t = transcript(&events, "gpt");
         assert!(t.contains("latest"));
         assert!(t.contains("EARLIER CONVERSATION DIGEST"));
@@ -1605,10 +1864,57 @@ mod tests {
         let saved = crate::offload::dir(&data);
         assert!(t.contains(&saved.display().to_string()));
         assert_eq!(std::fs::read_dir(&saved).unwrap().count(), 1);
-        // Cloud AIs still see every message whole.
+        // Cloud AIs keep the important edges and error lines without replaying the whole log.
         let cloud = transcript(&events, "claude");
-        assert!(cloud.contains(&output));
+        assert!(cloud.contains("full text remains in the chat"));
+        assert!(cloud.contains("error: linker failed"));
+        assert!(!cloud.contains(&output));
+        assert!(cloud.len() <= MAX_TRANSCRIPT_CHARS + 1_000);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn cloud_prompts_bound_individual_messages_and_give_the_latest_human_more_room() {
+        let agent = format!("AGENT START {} AGENT END", "a".repeat(MAX_CLOUD_MESSAGE_CHARS * 2));
+        let task = format!("TASK START {} TASK END", "h".repeat(MAX_CLOUD_MESSAGE_CHARS + 2_000));
+        let t = transcript(&[ev("gpt", &agent), ev("human", &task)], "claude");
+        assert!(t.contains("AGENT START") && t.contains("AGENT END"));
+        assert!(t.contains("full text remains in the chat"));
+        assert!(t.contains(&task), "the latest human request fits its larger allowance");
+        assert!(t.len() <= MAX_TRANSCRIPT_CHARS + 1_000);
+    }
+
+    #[test]
+    fn cloud_cli_prompts_save_the_full_text_of_cut_messages() {
+        let data = std::env::temp_dir().join(format!("consilium-cloud-cli-transcript-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let message = format!("START {} END", "x".repeat(MAX_CLOUD_MESSAGE_CHARS * 2));
+        let t = cli_transcript(&[ev("gpt", &message)], "claude", &data);
+        assert!(t.contains("with your file or shell tools"));
+        assert!(!t.contains("full text remains in the chat"));
+        let saved: Vec<_> = std::fs::read_dir(crate::offload::dir(&data)).unwrap().collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(std::fs::read_to_string(saved[0].as_ref().unwrap().path()).unwrap(), message);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn repeated_consilium_status_notes_are_sent_once() {
+        let mut note = ev("consilium", "The task board was updated.");
+        note.kind = "system".into();
+        let t = transcript(&[note.clone(), ev("human", "continue"), note], "gpt");
+        assert_eq!(t.matches("The task board was updated.").count(), 1);
+        assert!(t.contains("[Human] continue"));
+    }
+
+    #[test]
+    fn older_digest_deduplicates_exact_repeated_updates() {
+        let repeated = "Status: complete\nTests: cargo test passed";
+        let events = [ev("gpt", repeated), ev("gpt", repeated), ev("human", "keep going")];
+        let older: Vec<_> = events.iter().map(|event| (event, String::new())).collect();
+        let digest = transcript_digest(&older, 2_000);
+        assert_eq!(digest.matches("cargo test passed").count(), 1);
+        assert!(digest.contains("keep going"));
     }
 
     #[test]
@@ -1703,6 +2009,60 @@ mod tests {
     }
 
     #[test]
+    fn clean_and_untracked_only_snapshots_skip_the_empty_tracked_diff() {
+        let repo = std::env::temp_dir().join(format!(
+            "consilium-clean-snapshot-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Consilium Test"]);
+        git(&["config", "user.email", "test@invalid.example"]); // consilium-allow-secret-scan (non-routable test identity)
+        std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "-qm", "base", "--no-gpg-sign"]);
+
+        reset_git_capture_count();
+        let clean = workspace_snapshot(&repo, false).unwrap().prompt.unwrap();
+        assert_eq!(
+            git_capture_count(),
+            1,
+            "clean snapshot should run only git status"
+        );
+        assert!(clean.contains("Git status:") && !clean.contains("Current diff excerpt"));
+
+        std::fs::write(repo.join("new.txt"), "untracked\n").unwrap();
+        reset_git_capture_count();
+        let untracked = workspace_snapshot(&repo, false).unwrap().prompt.unwrap();
+        assert_eq!(
+            git_capture_count(),
+            1,
+            "untracked-only snapshot has no tracked diff to read"
+        );
+        assert!(untracked.contains("new.txt") && !untracked.contains("Current diff excerpt"));
+
+        std::fs::write(repo.join("tracked.txt"), "changed\n").unwrap();
+        reset_git_capture_count();
+        let changed = workspace_snapshot(&repo, false).unwrap().prompt.unwrap();
+        assert_eq!(
+            git_capture_count(),
+            2,
+            "tracked edits still require status plus diff"
+        );
+        assert!(changed.contains("Current diff excerpt") && changed.contains("changed"));
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn consilium_notes_reach_the_ais_but_other_status_notes_dont() {
         let mut note = ev("consilium", "Claude ran out of usage");
         note.kind = "system".into();
@@ -1753,6 +2113,10 @@ mod tests {
         assert!(s.contains("WAIT: ci <commit SHA>") && s.contains("90-minute safety deadline"));
         assert!(s.contains("PR, superseded, and no-check commits") && s.contains("Only `ci` waits are supported"));
         assert!(s.contains("no tools of your own") && s.contains("command box"));
+        assert!(
+            s.contains("If sandbox, network, policy, or access rules deny an action")
+                && s.contains("Do not retry that action, put it in a command box, or delegate it")
+        );
         assert!(!system("gpt", 1, 1, &ctx).contains("round"));
         let m = members(&["gpt", "claude"]);
         let two = system("gpt", 1, 1, &Context { members: &m, workspace: None, access: Access::Chat, memory: None, project_notes: None });
@@ -1798,6 +2162,23 @@ mod tests {
         assert!(!system("gpt", 1, 1, &Context { members: &m, workspace: None, access: Access::Edit, memory: None, project_notes: None }).contains("full capacity"));
         let read = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Read, memory: None, project_notes: None });
         assert!(read.contains("cannot change files"));
+    }
+
+    #[test]
+    fn api_prompt_profile_omits_native_tool_inventory_and_install_protocol() {
+        let m = members(&["deepseek"]);
+        let api_access = agents::prompt_access(agents::Kind::DeepSeekApi, Access::Unrestricted);
+        let api = system("deepseek", 1, 1, &Context {
+            members: &m,
+            workspace: Some("/project"),
+            access: api_access,
+            memory: None,
+            project_notes: None,
+        });
+        assert!(api.contains("no tools of your own"));
+        assert!(!api.contains("Native terminal capability"));
+        assert!(!api.contains("Package managers and tools"));
+        assert!(!api.contains("INSTALL_COMMAND_JSON"));
     }
 
     #[test]
@@ -1922,7 +2303,11 @@ mod tests {
         assert!(requires_human_approval(request));
         assert!(requires_human_approval(both));
         assert!(requires_human_approval(r#"Approve? elevated_command_json: "sudo id""#));
+        assert!(requires_human_approval("[HUMAN_ONLY] Is VirtualBox already installed?"));
+        assert!(requires_human_approval("  [human_only] Publish without the Security Center?"));
         assert!(!requires_human_approval("May I push to main?"));
+        assert!(!requires_human_approval("[HUMAN_ONLY]quoted text is not a marker token"));
+        assert!(!requires_human_approval("Does this prose mention [HUMAN_ONLY] later?"));
     }
 
     #[test]
@@ -1930,6 +2315,7 @@ mod tests {
         let m = members(&["gpt"]);
         let full = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Unrestricted, memory: None, project_notes: None });
         assert!(full.contains("seek out what you need") && full.contains("INSTALL_COMMAND_JSON"));
+        assert!(full.contains("REQUEST: [HUMAN_ONLY] <question>"));
         let edit = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Edit, memory: None, project_notes: None });
         assert!(!edit.contains("INSTALL_COMMAND_JSON"));
     }

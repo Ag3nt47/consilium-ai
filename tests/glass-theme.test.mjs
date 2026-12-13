@@ -12,7 +12,7 @@ function ruleBlock(selectorPrefix) {
   return match[1];
 }
 
-test("visionOS Glass keeps wallpaper and live backdrop containers transparent behind readable cards", () => {
+test("GlassOS keeps the canvas clear behind readable frosted panes", () => {
   const messagesBlock = ruleBlock(
     '[data-theme="glass"] .main.has-wallpaper .messages,\n[data-theme="glass"] .app[data-backdrop]:not([data-backdrop="stealth"]) .messages'
   );
@@ -29,9 +29,9 @@ test("visionOS Glass keeps wallpaper and live backdrop containers transparent be
   const chromeBlock = ruleBlock(
     '[data-theme="glass"] .main.has-wallpaper :is(.topbar, .composer),\n[data-theme="glass"] .app[data-backdrop]:not([data-backdrop="stealth"]) :is(.topbar, .composer)'
   );
-  assert.match(chromeBlock, /background:\s*transparent;/);
-  assert.match(chromeBlock, /backdrop-filter:\s*none;/);
-  assert.match(chromeBlock, /box-shadow:\s*none;/);
+  assert.match(chromeBlock, /rgba\(13, 21, 35, 0\.58\)/);
+  assert.match(chromeBlock, /backdrop-filter:\s*blur\(26px\) saturate\(150%\)/);
+  assert.match(chromeBlock, /inset 0 1px 0 rgba\(255, 255, 255, 0\.22\)/);
 
   const messageCardsBlock = ruleBlock(
     '[data-theme="glass"] .main.has-wallpaper :is(.msg, .thinking),\n[data-theme="glass"] .app[data-backdrop]:not([data-backdrop="stealth"]) :is(.msg, .thinking)'
