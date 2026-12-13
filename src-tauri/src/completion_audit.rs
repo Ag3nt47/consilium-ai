@@ -226,6 +226,7 @@ mod tests {
             owner: Some("claude".into()),
             status,
             priority: Priority::Normal,
+            effort: crate::tasks::Effort::Normal,
             note: None,
             by: "claude".into(),
             updated,

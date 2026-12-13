@@ -476,7 +476,23 @@ impl Engine {
                 let candidates = self.automatic_members(id, &members);
                 let board = crate::tasks::load(self.store.dir(), id);
                 let local = crate::autocontinue::local_board(&board, &candidates, &prompt::here_slug());
-                let wake = crate::autocontinue::wake(&[], &local, &candidates, false, |agent| {
+                let eligible = crate::autocontinue::wake(&[], &local, &candidates, false, |agent| {
+                    self.store.is_waiting(id, agent)
+                });
+                let capacity = crate::task_balance::capacities(
+                    &crate::usage::load(&self.data), &eligible.woken, store::now_ms());
+                let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity);
+                let dispatch = match crate::task_balance::dispatch_snapshot(
+                    &self.data, self.store.dir(), &ready, &capacity) {
+                    Ok(dispatch) => dispatch,
+                    Err(_) => {
+                        self.recheck_auto_continue(id);
+                        return;
+                    }
+                };
+                let dispatch = crate::autocontinue::local_board(
+                    &dispatch, &candidates, &prompt::here_slug());
+                let wake = crate::autocontinue::wake(&[], &dispatch, &candidates, false, |agent| {
                     self.store.is_waiting(id, agent)
                 });
                 select_tier_targets(&wake.woken, agents::is_local_id, |_| true)
@@ -562,11 +578,7 @@ impl Engine {
                     !crate::switched::is_off(self.store.dir(), conversation, agent)
                 })
         });
-        select_tier_targets(
-            &ready,
-            |owner| crate::tasks::owner_agent(owner).is_some_and(crate::agents::is_local_id),
-            |_| true,
-        )
+        ready
     }
 
     /// Reassigns unfinished tasks whose owners are benched. The universal board is writable on
@@ -581,11 +593,14 @@ impl Engine {
             return Ok(None);
         }
         let ready = self.ready_task_owners(conversation);
-        let Some(note) = crate::tasks::reassign_unavailable(
+        let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &ready, store::now_ms());
+        let ready = crate::task_balance::new_work_owners(&ready, &capacity);
+        let Some(note) = crate::tasks::reassign_with_capacity(
             self.store.dir(),
             conversation,
             exhausted,
             &ready,
+            &capacity,
         )? else {
             return Ok(None);
         };
@@ -833,7 +848,21 @@ impl Engine {
         if self.completion_audit(conv, &members) {
             return;
         }
-        let wake = crate::autocontinue::wake(&events, &local, &members, auto_run, |agent| {
+        let eligible = crate::autocontinue::wake(&events, &local, &members, auto_run, |agent| {
+            self.store.is_waiting(conv, agent)
+        });
+        let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
+        let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity);
+        let dispatch = match crate::task_balance::dispatch_snapshot(
+            &self.data, self.store.dir(), &ready, &capacity) {
+            Ok(dispatch) => dispatch,
+            Err(_) => {
+                self.recheck_auto_continue(conv);
+                return;
+            }
+        };
+        let dispatch = crate::autocontinue::local_board(&dispatch, &members, &prompt::here_slug());
+        let wake = crate::autocontinue::wake(&events, &dispatch, &members, auto_run, |agent| {
             self.store.is_waiting(conv, agent)
         });
         // Apply standby-model tiering after ownership: an unrelated flagship AI must not
@@ -848,6 +877,16 @@ impl Engine {
             && crate::autocontinue::pending_boxes(&events, crate::store::now_ms(), |id, i| {
                 crate::runcmd::was_started(&started, conv, id, i) && !crate::runcmd::is_running(id, i)
             });
+        // Model quota can be empty while the overall plan is not benched.
+        // Keep checking this queue so a reset or refreshed reading can resume it.
+        if targets.is_empty() && !eligible.woken.is_empty() {
+            if capacity.values().any(|remaining| *remaining == 0) {
+                crate::usage::refresh_if_stale(self);
+            }
+            // Reserved work stays queued without consuming automatic idle rounds.
+            self.recheck_auto_continue(conv);
+            return;
+        }
         if !reassigned && targets.is_empty() {
             if let Some(reset_at) = exhausted.iter().map(|(_, until)| *until).min() {
                 if owned.tasks.iter().any(|task| {
@@ -1350,8 +1389,10 @@ don't repeat changes that are already made.",
 }
 
 /// How a turn reaches the real AIs and the UI.
+#[derive(Clone)]
 struct RealHost {
     data: PathBuf,
+    bench: Arc<Bench>,
     store: Arc<Store>,
     config: Arc<Config>,
     memory: Arc<Memory>,
@@ -1369,6 +1410,7 @@ impl RealHost {
     fn new(engine: &Engine, pending: &Pending) -> Self {
         RealHost {
             data: engine.data.clone(),
+            bench: engine.bench.clone(),
             store: engine.store.clone(),
             config: engine.config.clone(),
             memory: engine.memory.clone(),
@@ -1380,6 +1422,83 @@ impl RealHost {
             rounds: pending.rounds,
             agent_slot_dir: engine.agent_slot_dir.clone(),
             agent_slot_limit: engine.agent_slot_limit,
+        }
+    }
+
+
+    /// Admission reloads the universal board while holding the shared workload gate.
+    fn reserve_work(&self, agent: &'static Agent, events: &[Event])
+        -> std::io::Result<(Option<crate::task_reservations::Lease>, String)> {
+        let mut note = String::new();
+        let mut numbers = HashMap::new();
+        let lease = crate::task_reservations::reserve(&self.data.join("task-reservations"), |active| {
+            let (board, keys) = crate::tasks::load_dispatch_snapshot(self.store.dir())
+                .map_err(std::io::Error::other)?;
+            let now = store::now_ms();
+            let blocked = council::policy_blocks(events);
+            let candidates = self.config.get().members.into_iter().filter(|id| {
+                !blocked.contains(id) && self.bench.until(id, now).is_none()
+                    && !crate::switched::is_off(self.store.dir(), &self.conversation, id)
+                    && agents::by_id(id).is_some_and(agents::installed)
+            }).collect::<Vec<_>>();
+            let local = crate::autocontinue::local_board(&board, &candidates, &prompt::here_slug());
+            let local_events = crate::autocontinue::local_events(events, &candidates);
+            let eligible = crate::autocontinue::wake(&local_events, &local, &candidates,
+                crate::auto_run::is_on(self.store.dir(), &self.conversation),
+                |id| self.store.is_waiting(&self.conversation, id));
+            let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
+            let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity);
+            let mut claims = crate::task_balance::request_claims(
+                &board, &ready, &capacity, &keys, active, agent.id);
+            if claims.is_empty() {
+                // Already-started requests retain their provider path if placement changed.
+                claims.push(crate::task_reservations::Claim {
+                    task: None, provider: agent.id.to_string(), effort: 1,
+                });
+            }
+            let hidden: HashSet<u32> = keys.iter().filter(|(_, key)| {
+                active.iter().any(|claim| claim.task.as_ref() == Some(*key))
+            }).map(|(id, _)| *id).collect();
+            note.push_str(&crate::tasks::for_prompt_excluding(
+                &board, agent.id, agents::is_local(agent), &hidden));
+            if !agents::is_local(agent) {
+                note.push_str(&crate::task_balance::for_prompt_with_active(
+                    &board, &ready, &capacity, &keys, active));
+            }
+            let busy = board.tasks.iter().filter(|task| hidden.contains(&task.id))
+                .map(|task| format!("#{}", task.id)).collect::<Vec<_>>();
+            if !busy.is_empty() {
+                note.push_str(&format!("\nTasks running in other requests: {}. Leave that work to its running request.",
+                    busy.join(", ")));
+            }
+            numbers = keys.into_iter().map(|(id, key)| (key, id)).collect();
+            Ok(claims)
+        })?;
+        if let Some(lease) = &lease {
+            let granted = lease.claims().iter()
+                .filter_map(|claim| claim.task.as_ref().and_then(|key| numbers.get(key)))
+                .map(|id| format!("#{id}")).collect::<Vec<_>>();
+            if !granted.is_empty() {
+                note.push_str(&format!("\nTasks reserved for this request: {}. Existing ownership remains authoritative; claim unowned work with TASK: take.",
+                    granted.join(", ")));
+            }
+        }
+        Ok((lease, note))
+    }
+
+    async fn wait_for_work(&self, agent: &'static Agent, events: &[Event], cancel: &CancellationToken)
+        -> Result<(Option<crate::task_reservations::Lease>, String), String> {
+        loop {
+            if cancel.is_cancelled() { return Err("stopped".into()); }
+            match self.reserve_work(agent, events) {
+                Ok(work) => return Ok(work),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(format!("Could not reserve task workload: {error}")),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = cancel.cancelled() => return Err("stopped".into()),
+            }
         }
     }
 
@@ -1479,12 +1598,7 @@ impl council::Host for RealHost {
         {
             live.push_str(&usage);
         }
-        // The one network-wide task board, included in every conversation's prompt.
-        live.push_str(&crate::tasks::for_prompt(
-            &crate::tasks::load(self.store.dir(), conv),
-            agent.id,
-            local,
-        ));
+        // The latest task board and workload recommendations are appended after admission.
         // The projects' GitHub checks, as last read by the background watcher.
         if let Some(w) = workspace.as_deref().filter(|_| !local) {
             live.push_str(&crate::ci::for_prompt(std::path::Path::new(w)));
@@ -1548,17 +1662,15 @@ checking what it would remove (list the folder first), so everything else still 
         let conversation = self.conversation.clone();
         let id = agent.id.to_string();
         let local_process = !agents::is_api(agents::effective_kind(agent));
-        let initial_slot = local_process.then(|| try_agent_slot(&self.agent_slot_dir, self.agent_slot_limit));
         let agent_slot_dir = self.agent_slot_dir.clone();
         let agent_slot_limit = self.agent_slot_limit;
         let started_at = store::now_ms();
-        let waiting_for_capacity = matches!(initial_slot, Some(Ok(None)));
         ui.activity(&AgentActivity {
             conversation: conversation.clone(),
             agent: id.clone(),
             kind: "preparing".into(),
-            label: if waiting_for_capacity { format!("Queuing {}", agent.name) } else { format!("Starting {}", agent.name) },
-            detail: if waiting_for_capacity { "Waiting for PC capacity".into() } else { agent_tool_label(agent).into() },
+            label: format!("Queuing {}", agent.name),
+            detail: "Waiting for task workload".into(),
             progress: None,
             started_at,
             updated_at: started_at,
@@ -1575,12 +1687,30 @@ checking what it would remove (list the folder first), so everything else still 
                 updated_at: store::now_ms(),
             });
         });
+        let workload_host = self.clone();
         let title = self.store.meta(conv).ok().map(|m| m.title).unwrap_or_default();
         let label = if title.trim().is_empty() { agent.name.to_string() } else { format!("{} in {}", agent.name, title.trim()) };
         Box::pin(async move {
             // Linked computers see this answer in progress until it ends, however it ends.
             let _working = crate::link::working(&label);
-            // Waiting is cancellation-aware, so Stop never hangs behind the capacity gate.
+            let (workload, task_note) = workload_host.wait_for_work(agent, &events, &cancel).await?;
+            let workload = workload.ok_or_else(|| "Task workload admission returned no lease".to_string())?;
+            live.push_str(&task_note);
+            // Every request reserves workload before acquiring PC capacity.
+            if cancel.is_cancelled() { return Err("stopped".into()); }
+            let initial_slot = local_process.then(|| try_agent_slot(&agent_slot_dir, agent_slot_limit));
+            let waiting_for_capacity = matches!(initial_slot, Some(Ok(None)));
+            workload_host.ui.activity(&AgentActivity {
+                conversation: workload_host.conversation.clone(),
+                agent: agent.id.to_string(),
+                kind: "preparing".into(),
+                label: if waiting_for_capacity { format!("Queuing {}", agent.name) } else { format!("Starting {}", agent.name) },
+                detail: if waiting_for_capacity { "Waiting for PC capacity".into() } else { agent_tool_label(agent).into() },
+                progress: None,
+                started_at,
+                updated_at: store::now_ms(),
+            });
+            // Cancellation while waiting drops the workload lease.
             let permit = match initial_slot {
                 Some(Ok(Some(slot))) => Some(slot),
                 Some(Ok(None)) => wait_for_agent_slot(agent_slot_dir, agent_slot_limit, &cancel).await?,
@@ -1655,7 +1785,10 @@ checking what it would remove (list the folder first), so everything else still 
             if let Some(model) = reply.as_ref().ok().and_then(|r| r.model.as_deref()) {
                 record_model(&data, agent.id, model);
             }
-            reply
+            reply.map(|reply| council::CompletedReply {
+                reply,
+                workload: Some(workload),
+            })
         })
     }
 
@@ -1857,6 +1990,156 @@ mod tests {
     }
 
     #[test]
+    fn depleted_model_queue_schedules_a_recheck_without_starting_a_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("consilium-capacity-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"),
+            r#"{"members":["gpt"],"auto_continue":true}"#).unwrap();
+        let scheduled = Arc::new(AtomicUsize::new(0));
+        let count = scheduled.clone();
+        let engine = Arc::new(Engine::open(&dir, Arc::new(Quiet),
+            Box::new(move |_future| { count.fetch_add(1, Ordering::SeqCst); }))
+            .unwrap().with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+        let conv = engine.store.create("Quota retry").unwrap().id;
+        crate::tasks::apply(engine.store.dir(), &conv, "human",
+            &crate::tasks::task_lines("TASK: add Review queue")).unwrap();
+        let meter = |remaining_percent| crate::agents::UsageMeter {
+            label: "test".into(), remaining_percent, windows: vec![], shared: false,
+        };
+        let snapshot = crate::usage::Snapshot {
+            at: store::now_ms(),
+            agents: HashMap::from([("gpt".into(), crate::agents::UsageStatus {
+                remaining_percent: 70, windows: vec![],
+                overall: Some(meter(70)), model: Some(meter(0)), resets_available: None,
+            })]),
+            ..Default::default()
+        };
+        std::fs::write(dir.join("usage.json"), serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        engine.auto_continue(&conv);
+        assert!(!engine.busy(&conv));
+        assert_eq!(scheduled.load(Ordering::SeqCst), 1);
+        assert!(crate::tasks::load(engine.store.dir(), &conv).tasks[0].owner.is_none());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+
+    #[test]
+    fn direct_requests_share_task_exclusion_without_using_pc_slots() {
+        let dir = std::env::temp_dir().join(format!("consilium-request-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv_a = engine.store.create("A").unwrap().id;
+        let conv_b = engine.store.create("B").unwrap().id;
+        save_board(&engine, &conv_a, "gpt", crate::tasks::Status::Doing);
+        let host_a = RealHost::new(&engine, &Pending::new(&conv_a, vec!["gpt".into()], 1));
+        let host_b = RealHost::new(&engine, &Pending::new(&conv_b, vec!["gpt".into()], 1));
+        let agent = agents::by_id("gpt").unwrap();
+        let (first, _) = host_a.reserve_work(agent, &[]).unwrap();
+        let first = first.unwrap();
+        assert!(first.claims().iter().any(|claim| claim.task.is_some()));
+        let (second, note) = host_b.reserve_work(agent, &[]).unwrap();
+        let second = second.unwrap();
+        assert!(second.claims().iter().all(|claim| claim.task.is_none()));
+        assert!(note.contains("Tasks running in other requests: #1"));
+        assert!(!note.lines().any(|line| line.starts_with("#1 [")));
+        assert!(note.contains(&crate::tasks::load(engine.store.dir(), &conv_b).progress()));
+        assert!(try_agent_slot(&engine.agent_slot_dir, 1).unwrap().is_some());
+        drop((first, second));
+        let (replacement, _) = host_b.reserve_work(agent, &[]).unwrap();
+        assert!(replacement.unwrap().claims().iter().any(|claim| claim.task.is_some()));
+        drop((host_a, host_b, engine));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_request_waiting_for_pc_capacity_releases_its_task() {
+        use std::task::{Context, Waker};
+
+        #[derive(Default)]
+        struct Activities(Mutex<Vec<AgentActivity>>);
+        impl Ui for Activities {
+            fn event(&self, _event: &Event) {}
+            fn turn(&self, _turn: TurnState) {}
+            fn activity(&self, activity: &AgentActivity) {
+                self.0.lock().unwrap().push(activity.clone());
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("consilium-request-pc-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ui = Arc::new(Activities::default());
+        let engine = Engine::open(&dir, ui.clone(), Box::new(|_| {})).unwrap();
+        let conv_a = engine.store.create("Waiting for PC").unwrap().id;
+        let conv_b = engine.store.create("Competing request").unwrap().id;
+        save_board(&engine, &conv_a, "gpt", crate::tasks::Status::Doing);
+        let (_, keys) = crate::tasks::load_dispatch_snapshot(engine.store.dir()).unwrap();
+        let task_key = keys.get(&1).unwrap().clone();
+        let mut host_a = RealHost::new(&engine, &Pending::new(&conv_a, vec!["gpt".into()], 1));
+        host_a.agent_slot_limit = 1;
+        let host_b = RealHost::new(&engine, &Pending::new(&conv_b, vec!["gpt".into()], 1));
+        let occupied = try_agent_slot(&host_a.agent_slot_dir, 1).unwrap().unwrap();
+        let agent = agents::by_id("gpt").unwrap();
+        let cancel = CancellationToken::new();
+        let mut request = council::Host::ask(&host_a, agent, 1, 1, vec![], cancel.clone());
+
+        // Poll the real request into its capacity wait.
+        assert!(request.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        assert!(ui.0.lock().unwrap().iter().any(|activity| activity.detail == "Waiting for PC capacity"));
+
+        let (competing, note) = host_b.reserve_work(agent, &[]).unwrap();
+        let competing = competing.unwrap();
+        assert!(competing.claims().iter().all(|claim| claim.task.is_none()));
+        assert!(note.contains("Tasks running in other requests: #1"));
+        drop(competing);
+
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), request)
+            .await.expect("Stop must finish while the PC slot stays occupied");
+        assert!(matches!(result, Err(ref error) if error == "stopped"));
+        assert!(try_agent_slot(&host_a.agent_slot_dir, 1).unwrap().is_none());
+
+        let (replacement, _) = host_b.reserve_work(agent, &[]).unwrap();
+        let replacement = replacement.unwrap();
+        assert!(replacement.claims().iter().any(|claim| claim.task.as_deref() == Some(task_key.as_str())));
+        drop((replacement, occupied, host_a, host_b, engine));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workload_admission_retries_busy_gate_and_stop_cancels_wait() {
+        let dir = std::env::temp_dir().join(format!("consilium-request-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Retry").unwrap().id;
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec!["gpt".into()], 1));
+        let gate_dir = dir.join("task-reservations");
+        std::fs::create_dir(&gate_dir).unwrap();
+        let gate = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(gate_dir.join("admission.lock")).unwrap();
+        gate.lock().unwrap();
+        let waiting_host = host.clone();
+        let token = CancellationToken::new();
+        let child_token = token.clone();
+        let wait = tokio::spawn(async move {
+            waiting_host.wait_for_work(agents::by_id("gpt").unwrap(), &[], &child_token).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!wait.is_finished());
+        token.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), wait).await.unwrap().unwrap();
+        assert!(matches!(cancelled, Err(ref error) if error == "stopped"));
+        drop(gate);
+        let token = CancellationToken::new();
+        let work = tokio::time::timeout(Duration::from_secs(2),
+            host.wait_for_work(agents::by_id("gpt").unwrap(), &[], &token)).await.unwrap().unwrap();
+        assert!(work.0.is_some());
+        drop((work, host, engine));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn today_is_a_plausible_iso_date() {
         let t = today();
         assert_eq!(t.len(), 10);
@@ -1923,7 +2206,7 @@ mod tests {
             let delay = self.delay;
             Box::pin(async move {
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(delay)) => Ok(AgentReply { text, usage: None, model: None }),
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => Ok(council::CompletedReply::from(AgentReply { text, usage: None, model: None })),
                     _ = cancel.cancelled() => Err("stopped".into()),
                 }
             })
@@ -2115,7 +2398,7 @@ mod tests {
     fn save_board(engine: &Engine, conv: &str, owner: &str, status: crate::tasks::Status) {
         let task = crate::tasks::Task {
             id: 1, title: "owned work".into(), owner: Some(owner.into()), status,
-            priority: crate::tasks::Priority::Normal, note: None, by: owner.into(), updated: 1,
+            priority: crate::tasks::Priority::Normal, effort: crate::tasks::Effort::Normal, note: None, by: owner.into(), updated: 1,
         };
         crate::tasks::replace(engine.store.dir(), conv, &crate::tasks::Board { tasks: vec![task], next: 2 }).unwrap();
     }
@@ -2272,6 +2555,7 @@ mod tests {
             owner: Some("claude".into()),
             status: crate::tasks::Status::Blocked,
             priority: crate::tasks::Priority::High,
+            effort: crate::tasks::Effort::Normal,
             note: Some("GitHub checks are running".into()),
             by: "claude".into(),
             updated: 1,

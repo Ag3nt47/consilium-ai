@@ -500,6 +500,7 @@ export const demoApi = {
     if (t && op.op === "reopen") t.status = t.owner ? "doing" : "todo";
     if (t && op.op === "hand" && op.to) Object.assign(t, { owner: op.to, status: "doing" });
     if (t && op.op === "priority") t.priority = op.priority;
+    if (t && op.op === "effort") t.effort = op.effort;
     if (t && op.op === "drop") activeBoard.tasks = activeBoard.tasks.filter((x) => x !== t);
     return { ...activeBoard, tasks: [...activeBoard.tasks] };
   },
