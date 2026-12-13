@@ -1,5 +1,5 @@
-// The one update button of the macOS window: what it shows and what a click does, from what is
-// known about updates right now. macOS used to show a banner, a Request App Update button, an
+// The unified update button across all OSes: what it shows and what a click does, from what is
+// known about updates right now. Consilium used to show a banner, a Request App Update button, an
 // Apply Now button and an Update Now button next to each other; this is the single place they
 // became. Pure, so the order of the states is tested without a window.
 

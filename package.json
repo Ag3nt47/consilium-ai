@@ -20,6 +20,7 @@
     "health": "node scripts/clean.mjs --report",
     "update:stage": "node scripts/stage-update.mjs",
     "update:ui": "node scripts/stage-ui.mjs",
+    "update:match": "node scripts/update-match.mjs",
     "check:secrets": "node scripts/check-secrets.mjs",
     "sync:check": "node scripts/peer-sync-doctor.mjs",
     "sync:repair": "node scripts/peer-sync-doctor.mjs --repair",
