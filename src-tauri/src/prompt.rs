@@ -742,7 +742,13 @@ pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context) -> String {
         .iter()
         .filter(|m| m.as_str() != me)
         .filter_map(|m| agents::all().into_iter().find(|a| a.id == m))
-        .map(|a| format!("{} (@{})", a.name, a.id))
+        .map(|a| {
+            if crate::localpower::is_powered_off(a.id) {
+                format!("{} (@{}, a local model that is switched off and won't answer until the human turns it on)", a.name, a.id)
+            } else {
+                format!("{} (@{})", a.name, a.id)
+            }
+        })
         .collect();
     let others = match others.len() {
         0 => "the Human".to_string(),

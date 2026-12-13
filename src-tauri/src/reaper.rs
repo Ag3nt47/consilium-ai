@@ -15,7 +15,7 @@ const FILE: &str = "children.pids";
 /// Program names a recorded pid must still have before its group is ended, so a pid the system
 /// has since reused for something else is never touched.
 #[cfg(unix)]
-const AGENT_NAMES: [&str; 6] = ["claude", "codex", "agy", "gemini", "node", "CodexCLI"];
+const AGENT_NAMES: [&str; 8] = ["claude", "codex", "agy", "gemini", "node", "CodexCLI", "llama-server", "ollama"];
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -88,7 +88,7 @@ fn orphaned_agent(pid: u32) -> bool {
 fn windows_agent(image: &str, cmdline: &str) -> bool {
     let image = image.to_ascii_lowercase();
     let stem = image.strip_suffix(".exe").unwrap_or(&image);
-    let direct_agent = ["claude", "codex", "agy", "gemini", "codexcli"]
+    let direct_agent = ["claude", "codex", "agy", "gemini", "codexcli", "llama-server", "ollama"]
         .iter()
         .any(|n| n.eq_ignore_ascii_case(stem));
     if direct_agent {

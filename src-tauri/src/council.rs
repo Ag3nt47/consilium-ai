@@ -1742,6 +1742,7 @@ mod tests {
             model: "test-local".into(),
             local: true,
             host: None,
+            launcher: None,
         });
         let candidates = [agents::by_id("gpt").unwrap(), agents::by_id("claude").unwrap(), local];
         let mut exhausted = HashSet::new();
@@ -1767,6 +1768,7 @@ mod tests {
             model: "test-local".into(),
             local: true,
             host: None,
+            launcher: None,
         });
         let mut host = fake(|id, _, events| match id {
             "claude" | "gpt" => Err("quota exceeded".into()),

@@ -105,6 +105,10 @@ pub struct AgentInfo {
     pub reset_known: bool,
     /// The model chosen in its council box (#29), or None for the CLI's own default.
     pub model: Option<String>,
+    /// For a local model on this computer: "on", "off" or "starting" (see `localpower`).
+    /// None for every other AI.
+    #[serde(default)]
+    pub local_power: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -830,6 +834,7 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         benched_until: None,
         reset_known: false,
         model: None,
+        local_power: None,
     };
     let Some(path) = find(kind) else { return info };
     info.path = Some(path.display().to_string());
@@ -880,7 +885,15 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         benched_until: None,
         reset_known: false,
         model: None,
+        local_power: None,
     };
+    info.local_power = crate::localpower::state(agent.id).map(str::to_string);
+    if info.local_power.as_deref().is_some_and(|p| p != "on") {
+        // Switched off: no network check, so an off model costs nothing and nothing starts it.
+        info.path = Some(provider.base_url.into());
+        info.hint = "Local Model Offline. Press Turn On to start it.".into();
+        return info;
+    }
     if !crate::apiagent::has_key(agent.id, provider) {
         return info;
     }

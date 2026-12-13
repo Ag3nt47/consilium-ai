@@ -195,10 +195,17 @@ impl Engine {
         crate::customai::init(data.join("custom-ais.json"));
         let agent_slot_limit = crate::pressure::parallel_agent_limit();
         let skill_library = crate::skills::ensure_library(data);
+        let config = Arc::new(Config::load(data.join("council.json")));
+        let local: Vec<String> = crate::customai::list()
+            .into_iter()
+            .filter(|a| crate::localpower::controlled(a.id))
+            .map(|a| a.id.to_string())
+            .collect();
+        let _ = config.join_local_models(&local);
         Ok(Engine {
             data: data.to_path_buf(),
             store: Arc::new(Store::new(data.join("conversations"))?),
-            config: Arc::new(Config::load(data.join("council.json"))),
+            config,
             journal: Arc::new(Journal::load(data.join("turns.json"))),
             memory: Arc::new(Memory::new(data.join("memory.md"))),
             skill_library,
@@ -2027,6 +2034,9 @@ pub async fn self_check(engine: &Engine) -> Vec<CheckResult> {
     let mut tasks = tokio::task::JoinSet::new();
     for id in engine.config.get().members {
         let Some(agent) = agents::by_id(&id) else { continue };
+        if crate::localpower::is_powered_off(&id) {
+            continue; // a switched-off local model is never started by a check
+        }
         let bench = engine.bench.clone();
         tasks.spawn(async move {
             let system = "This is an automatic health check from Consilium, not a conversation. Don't use tools \

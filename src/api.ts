@@ -307,6 +307,19 @@ export interface AgentInfo {
   reset_known?: boolean;
   /** The model chosen in its council box (#29); null means the CLI's own default. */
   model?: string | null;
+  /** For a local model on this computer: "on", "off" (the default) or "starting". */
+  local_power?: "on" | "off" | "starting" | null;
+}
+
+export interface LocalPowerReport {
+  id: string;
+  state: "on" | "off" | "starting";
+  freed: string[];
+  need_mb: number;
+  available_mb: number;
+  short_by_mb: number | null;
+  top_apps: string[];
+  detail: string;
 }
 
 /** One model in an AI's council-box picker (#29). */
@@ -915,6 +928,10 @@ const appApi = {
   addCustomAi: (name: string, baseUrl: string, model: string, local: boolean, key: string) =>
     invoke<string>("add_custom_ai", { name, baseUrl, model, local, key }),
   removeCustomAi: (id: string) => invoke<void>("remove_custom_ai", { id }),
+  localPowerOn: (id: string, force: boolean, conversation?: string | null) =>
+    invoke<LocalPowerReport>("local_power_on", { id, force, conversation: conversation ?? null }),
+  localPowerOff: (id: string, conversation?: string | null) =>
+    invoke<LocalPowerReport>("local_power_off", { id, conversation: conversation ?? null }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
     invoke<string>("import_ollama_model", { model, baseUrl }),

@@ -27,6 +27,7 @@ mod follow;
 mod link;
 mod lan_notes;
 mod live_turns;
+mod localpower;
 mod liveui;
 mod ui_request;
 #[cfg(any(target_os = "macos", test))]
@@ -1414,6 +1415,42 @@ fn add_custom_ai(name: String, base_url: String, model: String, local: bool, key
     Ok(id)
 }
 
+/// Posts a local model's power change in the open conversation, so the person sees it.
+fn note_local_power(state: &AppState, conversation: Option<&str>, text: &str) {
+    if let Some(c) = conversation.filter(|c| !c.is_empty()) {
+        let _ = state.engine.note(c, text);
+    }
+}
+
+/// Turns a local model on: frees memory if needed, starts its server and waits for it.
+/// Each step is posted as a Consilium note in `conversation`.
+#[tauri::command]
+async fn local_power_on(
+    state: State<'_, AppState>,
+    id: String,
+    force: bool,
+    conversation: Option<String>,
+) -> Result<localpower::PowerReport, String> {
+    let name = localpower::display_name(&id);
+    note_local_power(&state, conversation.as_deref(), &format!("Local model {name}: turning on. Consilium is checking free memory and starting its server."));
+    let result = localpower::turn_on(&id, force).await;
+    note_local_power(&state, conversation.as_deref(), &localpower::status_note(&name, &result));
+    result
+}
+
+/// Turns a local model off and ends the server Consilium started for it.
+#[tauri::command]
+async fn local_power_off(
+    state: State<'_, AppState>,
+    id: String,
+    conversation: Option<String>,
+) -> Result<localpower::PowerReport, String> {
+    let name = localpower::display_name(&id);
+    let result = tauri::async_runtime::spawn_blocking(move || localpower::turn_off(&id)).await.map_err(|e| e.to_string());
+    note_local_power(&state, conversation.as_deref(), &localpower::status_note(&name, &result));
+    result
+}
+
 /// Deletes an AI the person added, with its key. It leaves the council first.
 #[tauri::command]
 fn remove_custom_ai(state: State<'_, AppState>, id: String) -> Result<(), String> {
@@ -1423,6 +1460,7 @@ fn remove_custom_ai(state: State<'_, AppState>, id: String) -> Result<(), String
     if state.engine.config.is_member(&id) {
         state.engine.config.set_member(&id, false)?;
     }
+    localpower::turn_off(&id);
     let _ = apiagent::set_key(&id, "");
     customai::remove(&id)
 }
@@ -2528,7 +2566,9 @@ pub fn run() {
             broadcast_host_resources,
             azure_speech::azure_speech_region,
             azure_speech::set_azure_speech,
-            azure_speech::synthesize_azure_speech
+            azure_speech::synthesize_azure_speech,
+            local_power_on,
+            local_power_off
         ])
         .build(context)
         .expect("error while starting Consilium")
@@ -2539,6 +2579,10 @@ pub fn run() {
                     let _ = w.show();
                     let _ = w.set_focus();
                 }
+            }
+            if let tauri::RunEvent::Exit = event {
+                // Local model servers Consilium started end with it, so they hold no memory.
+                localpower::stop_all();
             }
             let _ = (app, event);
         });
