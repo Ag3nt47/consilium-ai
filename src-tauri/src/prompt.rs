@@ -833,7 +833,9 @@ keeps the material in the transcript, previews it only after the human clicks Pr
         s.push_str(
             " You can run commands yourself here, on every operating system including Windows: run ordinary \
 commands (PowerShell, cmd, shell, git, npm, builds, tests) with your own tools and don't hand them to the human. Use a \
-command box only for a command that needs administrator rights, or one your own tools failed to run (say why).",
+command box only for a command that needs administrator rights, or one your own tools failed to run (say why). \
+Never set BypassSandbox: true or request interactive permission prompts in headless runs; if a tool is blocked by the \
+sandbox, network, or permissions, put the exact command in a command box instead.",
         );
     }
     if ctx.workspace.is_some() && matches!(ctx.access, Access::Edit | Access::Own | Access::Unrestricted) {
