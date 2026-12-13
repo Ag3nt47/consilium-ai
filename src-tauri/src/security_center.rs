@@ -21,6 +21,7 @@ const ZERO_ID: &str = "zero-breach";
 const NETWORK_ID: &str = "crypto-bot-network";
 const DEEP_ID: &str = "deep-malware";
 const ZERO_STEPS: u8 = 8;
+#[cfg(not(windows))]
 const APP_ID: &str = "io.github.ag3nt47.consilium";
 
 #[cfg(windows)]
@@ -660,6 +661,7 @@ impl SecurityCenter {
 
 #[derive(Debug)]
 struct WorkerLaunch {
+    #[cfg(not(windows))]
     executable: PathBuf,
     args: Vec<String>,
     identity: String,
@@ -689,6 +691,7 @@ fn operation_worker_args(
 }
 
 fn user_launch(operation: &str, data: &Path, extra: Vec<String>) -> Result<WorkerLaunch, String> {
+    #[cfg(not(windows))]
     let executable = std::env::current_exe()
         .map_err(|error| format!("Couldn't locate the Consilium security worker: {error}"))?;
     #[cfg(unix)]
@@ -712,6 +715,7 @@ fn user_launch(operation: &str, data: &Path, extra: Vec<String>) -> Result<Worke
     ];
     args.extend(extra);
     Ok(WorkerLaunch {
+        #[cfg(not(windows))]
         executable,
         args,
         identity,
@@ -2171,6 +2175,9 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
             "the source changed while it was being moved; the payload remains isolated".into(),
         );
     }
+    // `mode_t` is `u16` on macOS and `u32` on Linux. Keep one portable conversion without
+    // making Linux's warnings-denied Clippy job treat the same-type conversion as an error.
+    #[allow(clippy::useless_conversion)]
     Ok((u32::from(before.st_mode), before.st_uid, before.st_gid))
 }
 
@@ -2220,7 +2227,7 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+        CreateFileW, FileRenameInfoEx, GetFileInformationByHandle, SetFileInformationByHandle,
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
         FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
@@ -2381,7 +2388,9 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
         let mut buffer = vec![0_usize; words];
         let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
         unsafe {
-            (*info).Anonymous.ReplaceIfExists = false;
+            // FileRenameInfoEx is the documented extended class for a handle-relative target.
+            // Zero flags preserve the no-overwrite behavior.
+            (*info).Anonymous.Flags = 0;
             (*info).RootDirectory = destination_handle;
             (*info).FileNameLength = name_bytes as u32;
             std::ptr::copy_nonoverlapping(
@@ -2391,7 +2400,7 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
             );
         }
         if unsafe {
-            SetFileInformationByHandle(handle, FileRenameInfo, info.cast(), total_bytes as u32)
+            SetFileInformationByHandle(handle, FileRenameInfoEx, info.cast(), total_bytes as u32)
         } == 0
         {
             return Err(format!(
