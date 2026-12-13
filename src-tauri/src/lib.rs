@@ -1949,6 +1949,12 @@ fn activate_main_window(handle: &AppHandle) {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    if let Err(error) = security_center::pin_worker_executable() {
+        // Pin before any asynchronous work or webview code can run. Security Center refuses
+        // elevation later if this exact already-running executable cannot be preserved.
+        eprintln!("PC Security worker unavailable: {error}");
+    }
     // Admit one GUI per physical folder before any assets or engine code touch it. The
     // default-profile Tauri guard below also interoperates with builds predating this lock.
     #[cfg(windows)]

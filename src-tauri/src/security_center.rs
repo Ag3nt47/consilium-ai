@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -662,6 +662,7 @@ impl SecurityCenter {
 struct WorkerLaunch {
     executable: PathBuf,
     args: Vec<String>,
+    identity: String,
 }
 
 fn worker_args(data: &Path, run_id: &str) -> Result<WorkerLaunch, String> {
@@ -707,13 +708,17 @@ fn user_launch(operation: &str, data: &Path, extra: Vec<String>) -> Result<Worke
         uid.to_string(),
         gid.to_string(),
         home.display().to_string(),
-        identity,
+        identity.clone(),
     ];
     args.extend(extra);
-    Ok(WorkerLaunch { executable, args })
+    Ok(WorkerLaunch {
+        executable,
+        args,
+        identity,
+    })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -728,37 +733,42 @@ fn powershell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-#[cfg(windows)]
-fn windows_command_quote(value: &str) -> String {
-    let mut quoted = String::from("\"");
-    let mut slashes = 0_usize;
-    for character in value.chars() {
-        if character == '\\' {
-            slashes += 1;
-            continue;
-        }
-        if character == '"' {
-            quoted.push_str(&"\\".repeat(slashes * 2 + 1));
-            quoted.push('"');
-        } else {
-            quoted.push_str(&"\\".repeat(slashes));
-            quoted.push(character);
-        }
-        slashes = 0;
-    }
-    quoted.push_str(&"\\".repeat(slashes * 2));
-    quoted.push('"');
-    quoted
-}
-
 fn launch_elevated(launch: &WorkerLaunch) -> Result<Child, String> {
     #[cfg(target_os = "macos")]
     {
-        let command = std::iter::once(launch.executable.display().to_string())
-            .chain(launch.args.iter().cloned())
-            .map(|value| shell_quote(&value))
+        // The per-user app path can be replaced while the password dialog is open. A protected
+        // system shell copies the exact bytes it opens into a root-only directory, verifies them
+        // against the kernel identity of this already-running process, and only then executes
+        // them. A replacement binary never receives administrator privileges and cannot skip the
+        // second identity check inside `worker_main`.
+        let workers = system_center_root().join("workers");
+        let stage = workers.join(uuid::Uuid::new_v4().to_string());
+        let staged = stage.join("consilium");
+        let args = launch
+            .args
+            .iter()
+            .map(|value| shell_quote(value))
             .collect::<Vec<_>>()
             .join(" ");
+        let command = format!(
+            "/bin/mkdir -p {workers} || exit 1; /usr/sbin/chown root:wheel {workers} || exit 1; \
+             /bin/chmod 700 {workers} || exit 1; /bin/mkdir {stage} || exit 1; \
+             cleanup() {{ /bin/rm -rf {stage}; }}; trap cleanup EXIT; \
+             /bin/chmod 700 {stage} || exit 1; exec 3< {source} || exit 1; \
+             /bin/cat <&3 > {staged} || exit 1; /bin/chmod 700 {staged} || exit 1; \
+             case {expected} in mac-cdhash:*) \
+               actual=mac-cdhash:$('/usr/bin/codesign' -dvvv -- {staged} 2>&1 | \
+                 /usr/bin/awk -F= '/^CDHash=/{{print $2; exit}}');; \
+               *) actual=sha256:$('/usr/bin/shasum' -a 256 -- {staged} | \
+                 /usr/bin/awk '{{print $1}}');; esac; \
+             if [ \"$actual\" != {expected} ]; then /bin/rm -rf {stage}; exit 1; fi; \
+             status=0; {staged} {args} || status=$?; /bin/rm -rf {stage}; exit $status",
+            workers = shell_quote(&workers.display().to_string()),
+            stage = shell_quote(&stage.display().to_string()),
+            source = shell_quote(&launch.executable.display().to_string()),
+            staged = shell_quote(&staged.display().to_string()),
+            expected = shell_quote(&launch.identity),
+        );
         let script = format!(
             "do shell script \"{} 2>&1\" with administrator privileges",
             applescript_quote(&command)
@@ -773,34 +783,105 @@ fn launch_elevated(launch: &WorkerLaunch) -> Result<Child, String> {
     }
     #[cfg(windows)]
     {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
         use std::os::windows::process::CommandExt;
-        let args = launch
+
+        // Keep the executable open from process startup, copy those pinned bytes to a one-use
+        // untrusted source, then let fixed system PowerShell copy and verify them inside SYSTEM's
+        // protected profile. The verified destination cannot be swapped before it runs.
+        let source = copy_pinned_windows_worker()?;
+        let system = windows_system_directory();
+        let powershell = system.join("WindowsPowerShell/v1.0/powershell.exe");
+        let windows = system.parent().unwrap_or_else(|| Path::new(r"C:\Windows"));
+        let root = windows.join(
+            "System32/config/systemprofile/AppData/Local/Consilium/SecurityWorkers",
+        );
+        let stage = root.join(uuid::Uuid::new_v4().to_string());
+        let staged = stage.join("consilium-security-worker.exe");
+        let worker_args = launch
             .args
             .iter()
-            .map(|arg| windows_command_quote(arg))
+            .map(|arg| powershell_quote(arg))
             .collect::<Vec<_>>()
-            .join(" ");
-        let script = format!(
-            "Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait",
-            powershell_quote(&launch.executable.display().to_string()),
-            powershell_quote(&args),
+            .join(",");
+        let expected = launch
+            .identity
+            .strip_prefix("sha256:")
+            .ok_or("invalid Windows worker identity")?;
+        let elevated = format!(
+            "$ErrorActionPreference='Stop';$source={source};$root={root};$stage={stage};\
+             $worker={worker};$expected={expected};$code=1;\
+             New-Item -ItemType Directory -Path $root -Force|Out-Null;\
+             New-Item -ItemType Directory -Path $stage|Out-Null;try{{\
+             $sourceStream=[IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read);\
+             try{{$output=[IO.File]::Open($worker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);\
+             try{{$sourceStream.CopyTo($output);$output.Flush($true)}}finally{{$output.Dispose()}}}}finally{{$sourceStream.Dispose()}};\
+             if((Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash.ToLowerInvariant()-ne $expected)\
+             {{throw 'Consilium changed before protected staging'}};$workerArgs=@({worker_args});\
+             & $worker @workerArgs;$code=$LASTEXITCODE}}finally{{\
+             Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue;\
+             [IO.File]::Delete($source)}};exit $code",
+            source = powershell_quote(&source.display().to_string()),
+            root = powershell_quote(&root.display().to_string()),
+            stage = powershell_quote(&stage.display().to_string()),
+            worker = powershell_quote(&staged.display().to_string()),
+            expected = powershell_quote(expected),
         );
-        return Command::new(
-            windows_system_directory().join("WindowsPowerShell/v1.0/powershell.exe"),
-        )
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(0x0800_0000)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("Couldn't open the Windows administrator prompt: {error}"));
+        let encoded = STANDARD.encode(
+            elevated
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let inner_args = format!("-NoProfile -NonInteractive -EncodedCommand {encoded}");
+        let script = format!(
+            "try {{$p=Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru;exit $p.ExitCode}}finally{{[IO.File]::Delete({})}}",
+            powershell_quote(&powershell.display().to_string()),
+            powershell_quote(&inner_args),
+            powershell_quote(&source.display().to_string()),
+        );
+        let child = Command::new(powershell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if child.is_err() {
+            let _ = std::fs::remove_file(&source);
+        }
+        return child
+            .map_err(|error| format!("Couldn't open the Windows administrator prompt: {error}"));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let workers = system_center_root().join("workers");
+        let stage = workers.join(uuid::Uuid::new_v4().to_string());
+        let staged = stage.join("consilium");
+        let args = launch
+            .args
+            .iter()
+            .map(|value| shell_quote(value))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let command = format!(
+            "/bin/mkdir -p {workers} || exit 1; /bin/chown root:root {workers} || exit 1; \
+             /bin/chmod 700 {workers} || exit 1; /bin/mkdir {stage} || exit 1; \
+             cleanup() {{ /bin/rm -rf {stage}; }}; trap cleanup EXIT; \
+             /bin/chmod 700 {stage} || exit 1; exec 3< {source} || exit 1; \
+             /bin/cat <&3 > {staged} || exit 1; /bin/chmod 700 {staged} || exit 1; \
+             actual=sha256:$('/usr/bin/sha256sum' {staged} | /usr/bin/awk '{{print $1}}'); \
+             if [ \"$actual\" != {expected} ]; then /bin/rm -rf {stage}; exit 1; fi; \
+             status=0; {staged} {args} || status=$?; /bin/rm -rf {stage}; exit $status",
+            workers = shell_quote(&workers.display().to_string()),
+            stage = shell_quote(&stage.display().to_string()),
+            source = shell_quote(&launch.executable.display().to_string()),
+            staged = shell_quote(&staged.display().to_string()),
+            expected = shell_quote(&launch.identity),
+        );
         return Command::new("pkexec")
-            .arg(&launch.executable)
-            .args(&launch.args)
+            .args(["/bin/sh", "-c", &command])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -892,15 +973,14 @@ fn running_worker_identity() -> Result<String, String> {
     file_worker_identity()
 }
 
-fn file_worker_identity() -> Result<String, String> {
-    let executable = std::env::current_exe()
-        .map_err(|error| format!("Couldn't locate the Consilium security worker: {error}"))?;
-    let mut file = File::open(executable)
-        .map_err(|error| format!("Couldn't fingerprint the Consilium security worker: {error}"))?;
+fn digest_reader(reader: &mut (impl Read + Seek)) -> Result<String, String> {
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| format!("Couldn't rewind the Consilium security worker: {error}"))?;
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 1024 * 1024];
     loop {
-        let read = file.read(&mut buffer).map_err(|error| {
+        let read = reader.read(&mut buffer).map_err(|error| {
             format!("Couldn't fingerprint the Consilium security worker: {error}")
         })?;
         if read == 0 {
@@ -908,7 +988,91 @@ fn file_worker_identity() -> Result<String, String> {
         }
         digest.update(&buffer[..read]);
     }
-    Ok(format!("sha256:{}", hex_bytes(&digest.finalize())))
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| format!("Couldn't rewind the Consilium security worker: {error}"))?;
+    Ok(hex_bytes(&digest.finalize()))
+}
+
+#[cfg(windows)]
+static PINNED_WINDOWS_WORKER: std::sync::OnceLock<Mutex<File>> = std::sync::OnceLock::new();
+
+/// Pins the executable before webview or asynchronous app code starts. Windows otherwise lets a
+/// same-user process replace a per-user installation path while this process keeps running.
+#[cfg(windows)]
+pub(crate) fn pin_worker_executable() -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    if PINNED_WINDOWS_WORKER.get().is_some() {
+        return Ok(());
+    }
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("Couldn't locate the Consilium security worker: {error}"))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(executable)
+        .map_err(|error| format!("Couldn't pin the Consilium security worker: {error}"))?;
+    PINNED_WINDOWS_WORKER
+        .set(Mutex::new(file))
+        .map_err(|_| "Consilium's security worker was already pinned".to_string())
+}
+
+#[cfg(windows)]
+fn copy_pinned_windows_worker() -> Result<PathBuf, String> {
+    pin_worker_executable()?;
+    let path = std::env::temp_dir().join(format!(
+        "consilium-security-source-{}.exe",
+        uuid::Uuid::new_v4()
+    ));
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| format!("Couldn't stage the pinned security worker: {error}"))?;
+    let mut pinned = PINNED_WINDOWS_WORKER
+        .get()
+        .ok_or("Consilium's security worker is not pinned")?
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pinned
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| format!("Couldn't rewind the pinned security worker: {error}"))?;
+    std::io::copy(&mut *pinned, &mut output)
+        .map_err(|error| format!("Couldn't copy the pinned security worker: {error}"))?;
+    pinned
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| format!("Couldn't rewind the pinned security worker: {error}"))?;
+    output
+        .sync_all()
+        .map_err(|error| format!("Couldn't flush the pinned security worker: {error}"))?;
+    Ok(path)
+}
+
+fn file_worker_identity() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        pin_worker_executable()?;
+        let mut pinned = PINNED_WINDOWS_WORKER
+            .get()
+            .ok_or("Consilium's security worker is not pinned")?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        return Ok(format!("sha256:{}", digest_reader(&mut *pinned)?));
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let executable = Path::new("/proc/self/exe").to_path_buf();
+        #[cfg(target_os = "macos")]
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("Couldn't locate the Consilium security worker: {error}"))?;
+        let mut file = File::open(executable).map_err(|error| {
+            format!("Couldn't fingerprint the Consilium security worker: {error}")
+        })?;
+        Ok(format!("sha256:{}", digest_reader(&mut file)?))
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
