@@ -1155,11 +1155,26 @@ impl Sync {
         Ok(None)
     }
 
-    /// Canonical ids of the newest `max` human messages deleted from `conversation`.
+    /// Canonical ids of up to `max` human messages deleted from `conversation`. With more than
+    /// `max`, each call sends the next page (newest first, then older ones, then round again), so
+    /// every deletion reaches a computer that missed it within a few reconnect probes while each
+    /// packet stays bounded.
     pub(crate) fn retracted_sources(&self, conversation: &str, max: usize) -> Vec<String> {
-        let gone = self.store.retracted_events(conversation);
-        let skip = gone.len().saturating_sub(max);
-        gone.iter().skip(skip).filter_map(|e| self.canonical_source(e)).collect()
+        static PAGES: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+        let sources: Vec<String> =
+            self.store.retracted_events(conversation).iter().rev().filter_map(|e| self.canonical_source(e)).collect();
+        if sources.len() <= max || max == 0 {
+            return sources;
+        }
+        let pages = sources.len().div_ceil(max);
+        let page = {
+            let mut next = PAGES.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+            let slot = next.entry(conversation.to_string()).or_default();
+            let page = *slot % pages;
+            *slot = page + 1;
+            page
+        };
+        sources.into_iter().skip(page * max).take(max).collect()
     }
 
     /// Deletes this computer's copies of the messages linked computers know as `sources`, then

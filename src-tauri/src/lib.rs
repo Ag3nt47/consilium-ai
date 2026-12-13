@@ -677,9 +677,21 @@ async fn delete_message(state: State<'_, AppState>, id: String, event: String) -
 /// the AIs to disregard it. Decided from the journal reloaded after the tombstone, by sequence
 /// number, so a message that arrived while deleting is never mistaken for the deleted one.
 fn apply_deletion(engine: &Arc<engine::Engine>, id: &str, gone: &Event) -> Result<(), String> {
-    let stopped = engine.stop_for_deleted(id, gone.seq);
+    let finishing = engine.clone();
+    let conv = id.to_string();
+    let seq = gone.seq;
+    engine.stop_for_deleted(id, seq, Box::new(move |stopped| {
+        if let Err(error) = finish_deletion(&finishing, &conv, seq, stopped) {
+            eprintln!("delete message: {error}");
+        }
+    }));
+    Ok(())
+}
+
+/// Runs once the turn answering the deleted message (if any) has stopped.
+fn finish_deletion(engine: &Arc<engine::Engine>, id: &str, seq: u64, stopped: bool) -> Result<(), String> {
     // Reload after stopping: task notes written while the turn wound down count too.
-    let (_, started) = deletion_scope(&engine.store.load(id)?, gone.seq);
+    let (_, started) = deletion_scope(&engine.store.load(id)?, seq);
     let dropped = tasks::cancel_for_deleted_message(engine.store.dir(), &started)?;
     engine.note(id, &deleted_message_note(stopped))?;
     if let Some(note) = dropped {

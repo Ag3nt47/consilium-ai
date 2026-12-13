@@ -791,11 +791,16 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     break;
                 };
                 s.host.event(&ev);
-                if let Some(note) = s.host.remember(agent, &reply.text) {
-                    note_as(&s, &id, &note);
-                }
-                if let Some(note) = s.host.tasks(agent, &reply.text) {
-                    note_as(&s, CONSILIUM, &note);
+                // A reply that finished after the turn was stopped (the human pressed Stop or
+                // deleted the message it answers) is kept as text, but its memory and TASK
+                // lines aren't acted on: a stop must win over work committed afterwards.
+                if !s.cancel.is_cancelled() {
+                    if let Some(note) = s.host.remember(agent, &reply.text) {
+                        note_as(&s, &id, &note);
+                    }
+                    if let Some(note) = s.host.tasks(agent, &reply.text) {
+                        note_as(&s, CONSILIUM, &note);
+                    }
                 }
                 let mut start = Vec::new();
                 {

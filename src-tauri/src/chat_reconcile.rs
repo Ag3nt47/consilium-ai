@@ -796,6 +796,35 @@ mod tests {
     }
 
     #[test]
+    fn more_deletions_than_one_packet_holds_all_reach_a_computer_that_was_offline() {
+        let (root, owner, mirror, conversation) = setup();
+        let total = MAX_RETRACTED + 44;
+        let asks: Vec<_> = (0..total)
+            .map(|i| owner.store.append(&conversation, "human", "message", vec![], &format!("ask {i}")).unwrap())
+            .collect();
+        owner.store.append(&conversation, "human", "message", vec![], "keep").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        assert_eq!(mirror.store.load(&local).unwrap().len(), total + 1);
+        // All deleted while the mirror was offline: only reconnect probes can carry them.
+        for ask in &asks {
+            owner.store.retract(&conversation, &ask.id).unwrap();
+        }
+        let texts = |sync: &Sync, conv: &str| sync.store.load(conv).unwrap().into_iter().map(|e| e.text).collect::<Vec<_>>();
+        repair(&owner, &mirror, &conversation);
+        assert_eq!(texts(&mirror, &local).len(), 1 + total - MAX_RETRACTED, "one bounded page per probe, newest first");
+        assert!(texts(&mirror, &local).contains(&"ask 0".to_string()));
+        repair(&owner, &mirror, &conversation);
+        assert_eq!(texts(&mirror, &local), ["keep"], "the next probe carries the older page");
+        // Later probes keep cycling through the pages harmlessly.
+        repair(&owner, &mirror, &conversation);
+        repair(&owner, &mirror, &conversation);
+        assert_eq!(texts(&mirror, &local), ["keep"]);
+        assert_eq!(texts(&owner, &conversation), ["keep"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn deletions_made_while_a_computer_was_offline_apply_on_reconnect() {
         let (root, owner, mirror, conversation) = setup();
         owner.store.append(&conversation, "human", "message", vec![], "keep").unwrap();
