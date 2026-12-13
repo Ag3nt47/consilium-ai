@@ -151,6 +151,20 @@ try {
 }
 "#;
 
+/// Windows PowerShell 5.1's `Start-Process -RedirectStandardError` throws
+/// FileNotFoundException (0x80070002) for verbatim `\\?\` paths, so the launch
+/// script only ever receives plain Win32 paths.
+fn launch_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(plain) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(plain)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Only one launcher per profile can prepare the copy and wait for the worker to acquire its lock.
 pub(crate) fn start(data: &Path, target: &Path) -> Result<(), String> {
     if !crate::signal_watchdog::configured(data) {
@@ -171,12 +185,14 @@ pub(crate) fn start(data: &Path, target: &Path) -> Result<(), String> {
     let script = format!(
         "\u{feff}$worker = {}\n$target = {}\n$dataOverride = {}\n\
          $armPath = {}\n$logPath = {}\n$errorLog = {}\n$attempt = '{}'\n{}",
-        ps_quote(&worker),
-        ps_quote(&target),
-        ps_quote(&data),
-        ps_quote(&arm),
-        ps_quote(&dir.join("signal-launch.log")),
-        ps_quote(&dir.join(format!("signal-coordinator-{attempt}.stderr.log"))),
+        ps_quote(&launch_path(&worker)),
+        ps_quote(&launch_path(&target)),
+        ps_quote(&launch_path(&data)),
+        ps_quote(&launch_path(&arm)),
+        ps_quote(&launch_path(&dir.join("signal-launch.log"))),
+        ps_quote(&launch_path(
+            &dir.join(format!("signal-coordinator-{attempt}.stderr.log"))
+        )),
         attempt,
         LAUNCH_WORKER,
     );
@@ -297,5 +313,40 @@ mod tests {
             assert_eq!(fingerprint(&path).unwrap(), expected);
         }
         fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod launch_path_tests {
+    use super::launch_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn strips_verbatim_drive_prefix() {
+        assert_eq!(
+            launch_path(Path::new(
+                r"\\?\C:\Users\a\watchdog\signal-coordinator-x.stderr.log"
+            )),
+            PathBuf::from(r"C:\Users\a\watchdog\signal-coordinator-x.stderr.log")
+        );
+    }
+
+    #[test]
+    fn converts_verbatim_unc_to_plain_unc() {
+        assert_eq!(
+            launch_path(Path::new(r"\\?\UNC\server\share\watchdog")),
+            PathBuf::from(r"\\server\share\watchdog")
+        );
+    }
+
+    #[test]
+    fn leaves_plain_paths_unchanged() {
+        for plain in [
+            r"C:\Program Files\Consilium\consilium.exe",
+            r"\\server\share\x",
+            "relative\\x",
+        ] {
+            assert_eq!(launch_path(Path::new(plain)), PathBuf::from(plain));
+        }
     }
 }
