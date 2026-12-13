@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.76
+
 - When every task on the shared board is finished (including tasks of AIs that are switched off,
   out of usage or on a linked computer), Consilium writes the whole board and the whole
   conversation, every message in full with attachments listed and the human's requests marked, to
@@ -9,6 +11,38 @@
   task for any request that was missed or only partly done. Only the computer that made the
   board's last change runs it. It runs once each time the board reaches 100%, and at most three
   times between two messages from the human.
+- Give GlassOS, Netrunner and Retro84 distinct layouts, motion and depth—not only different colors.
+  Release builds now show a theme-specific animated emblem with real build progress.
+- Restore AI chips above the prompt and combine PC pressure and Wi-Fi quality in a System Status
+  panel. Explainability text types at the Netrunner pace in every theme; Netrunner and Retro84
+  project choosers open from a line, while GlassOS keeps its flowing transition.
+- Show a green or red GitHub checks dot beside each published project in the update chooser.
+- Report Codex runs that exit successfully without producing a final answer instead of silently
+  treating them as complete. Empty replies and structured tool denials from command-line providers
+  now end safely after one provider process, so a retry cannot repeat side effects or carry an
+  elevation grant into another process. Keep the Windows Signal watchdog worker alive across app
+  updates.
+- Catch up ordinary pending approval requests when Auto-run is enabled or the app starts, including
+  in mirrored chats, while keeping automatic command execution on the owning computer. Use the
+  unified update control on Windows and Linux as well as macOS.
+- Audit frontend commands and Rust platform gates in CI and release preflight so a feature cannot
+  silently ship on one operating system without a measured counterpart or an explicit exception.
+- Assign automatic work using provider capacity, plan usage and task effort, while preserving
+  stable ownership and reassigning work from exhausted AIs.
+- Let the human delete one of their own messages across linked computers. Associated tasks are
+  dropped, every AI is told to ignore the deleted request, and unrelated later work remains.
+- On reconnect, merge chronological offline messages, deletions and task-board changes in both
+  directions; focus the newest verified chat once, show themed reconnect/sync progress, repair
+  over-limit local task text without changing task identity, prevent busy chat traffic from
+  starving the board, and require the peer to acknowledge the saved merged state.
+- Keep pending requests in the waiting-request tray when Auto-run catches up after a pause, keep
+  its confirmation text pointed at the control above the message box, and give reconnect messages
+  with zero timestamps a stable order.
+- Let AIs mark factual questions, release-scope decisions and system-driver installs as human-only,
+  keeping those requests visible and pending through live Auto-run, restart and catch-up until the
+  human explicitly approves or denies them.
+- The approval-gated PC Security Center is deferred to 0.3.77 pending its elevated acceptance run
+  in an isolated Windows guest with no writable host shares.
 
 ## 0.3.75
 
