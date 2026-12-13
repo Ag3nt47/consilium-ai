@@ -19,6 +19,8 @@
     "clean:unschedule": "node scripts/schedule-clean.mjs remove",
     "health": "node scripts/clean.mjs --report",
     "update:stage": "node scripts/stage-update.mjs",
+    "update:offline": "node scripts/offline-update.mjs prepare",
+    "update:offline:status": "node scripts/offline-update.mjs status",
     "update:ui": "node scripts/stage-ui.mjs",
     "update:match": "node scripts/update-match.mjs",
     "check:secrets": "node scripts/check-secrets.mjs",

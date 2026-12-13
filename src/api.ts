@@ -722,6 +722,21 @@ export type FollowStatus = {
   detail: string | null;
 };
 
+export type OfflineUpdateStatus = {
+  pending: number;
+  publishing: number;
+  published: number;
+  failed: number;
+  items: {
+    commit: string;
+    branch: string;
+    state: "pending" | "publishing" | "published" | "failed" | string;
+    detail: string;
+    pr_url: string | null;
+  }[];
+  error: string | null;
+};
+
 /** e.g. "0.3.37 #812 (76debf3a1b2c)", or the version alone when the rest is unknown. */
 export function buildLabel(b: Build): string {
   if (!b.number) return b.version;
@@ -825,6 +840,8 @@ const appApi = {
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),
+  /** Builds made and installed while offline, retained until their exact commits reach a PR. */
+  offlineUpdateStatus: () => invoke<OfflineUpdateStatus>("offline_update_status"),
   requestPeerUpdate: () => invoke<number>("request_peer_update"),
   /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
