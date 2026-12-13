@@ -1164,14 +1164,32 @@ fn secure_create_dir(path: &Path, mode: u32, exclusive: bool) -> Result<(), Stri
     }
     #[cfg(not(unix))]
     let _ = canonical_parent;
-    if exclusive {
+    let created = if exclusive {
         std::fs::create_dir(path).map_err(|error| error.to_string())?;
-    } else if !path.exists() {
-        std::fs::create_dir(path).map_err(|error| error.to_string())?;
-    }
+        true
+    } else {
+        match std::fs::create_dir(path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    #[cfg(unix)]
+    let _ = created;
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err("refused a linked or non-directory security folder".into());
+    }
+    // Never turn an attacker-precreated ProgramData tree into trusted state merely by replacing
+    // the directory ACL. Existing child files retain their own ACLs and an attacker may still hold
+    // writable handles to them. A directory created by this elevated worker is safe to harden;
+    // every pre-existing Windows directory must already be administrator-controlled.
+    #[cfg(windows)]
+    if !created && !security_scan::windows_admin_controlled(path, true) {
+        return Err(
+            "refused a pre-existing Windows security folder not controlled by administrators"
+                .into(),
+        );
     }
     #[cfg(unix)]
     {
@@ -1191,7 +1209,7 @@ fn secure_create_dir(path: &Path, mode: u32, exclusive: bool) -> Result<(), Stri
         }
     }
     #[cfg(not(unix))]
-    let _ = mode;
+    let _ = (mode, created);
     #[cfg(windows)]
     windows_harden_path(path, mode, true)?;
     let canonical = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
@@ -1478,7 +1496,7 @@ fn remediate(
     let mut seen = BTreeSet::new();
     candidates.retain(|candidate| seen.insert(candidate.path.clone()));
 
-    let mut manifest = read_private_manifest(center_root);
+    let mut manifest = read_private_manifest(center_root)?;
     let mut notes: HashMap<&'static str, Vec<String>> = HashMap::new();
     for candidate in candidates {
         if let Some(pid) = candidate.pid {
@@ -2163,14 +2181,24 @@ fn private_network_manifest_path(center_root: &Path) -> PathBuf {
         .join("network-blocks.json")
 }
 
-fn read_private_manifest(center_root: &Path) -> QuarantineManifest {
-    std::fs::read(private_manifest_path(center_root))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or(QuarantineManifest {
+fn read_private_manifest(center_root: &Path) -> Result<QuarantineManifest, String> {
+    let path = private_manifest_path(center_root);
+    if !path.exists() {
+        return Ok(QuarantineManifest {
             version: 1,
             entries: Vec::new(),
-        })
+        });
+    }
+    #[cfg(windows)]
+    if !security_scan::windows_admin_controlled(&path, false) {
+        return Err(
+            "refused a Windows quarantine manifest not controlled by administrators".into(),
+        );
+    }
+    let bytes = std::fs::read(&path)
+        .map_err(|error| format!("couldn't read the private quarantine manifest: {error}"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("the private quarantine manifest is invalid: {error}"))
 }
 
 fn read_public_manifest(center_root: &Path) -> PublicQuarantineManifest {
@@ -2354,7 +2382,7 @@ fn apply_quarantine_operation(
     delete: bool,
 ) -> Result<(), String> {
     let wanted: BTreeSet<&str> = operation.ids.iter().map(String::as_str).collect();
-    let mut manifest = read_private_manifest(center);
+    let mut manifest = read_private_manifest(center)?;
     let initial_entries = manifest.entries.len();
     for index in 0..initial_entries {
         let entry = manifest.entries[index].clone();
@@ -3025,7 +3053,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut manifest = read_private_manifest(&center);
+        let mut manifest = read_private_manifest(&center).unwrap();
         manifest.entries.push(entry.clone());
         write_manifests(&center, &manifest).unwrap();
         apply_quarantine_operation(
@@ -3040,6 +3068,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             read_private_manifest(&center)
+                .unwrap()
                 .entries
                 .iter()
                 .find(|item| item.id == entry.id)
@@ -3102,5 +3131,31 @@ mod tests {
         assert_eq!(std::fs::read(&original).unwrap(), b"payload");
         assert!(!redirected.exists());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn malformed_private_quarantine_record_fails_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "security-private-record-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let vault = root.join("quarantine-vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("manifest.json"), b"not a quarantine manifest").unwrap();
+        assert!(read_private_manifest(&root).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn precreated_user_writable_windows_security_folder_is_refused() {
+        let root = std::env::temp_dir().join(format!(
+            "security-precreated-windows-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        assert!(!security_scan::windows_admin_controlled(&root, true));
+        assert!(secure_create_dir(&root, 0o700, false).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

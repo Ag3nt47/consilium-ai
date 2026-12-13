@@ -485,7 +485,7 @@ fn windows_system_directory() -> PathBuf {
 /// Administrators, and grants no write-like ACE to another identity.  This is deliberately more
 /// restrictive than ordinary Program Files policy because this executable will run elevated.
 #[cfg(windows)]
-fn windows_admin_controlled(path: &Path, directory: bool) -> bool {
+pub(crate) fn windows_admin_controlled(path: &Path, directory: bool) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
         CloseHandle, LocalFree, GENERIC_ALL, GENERIC_WRITE, INVALID_HANDLE_VALUE,
