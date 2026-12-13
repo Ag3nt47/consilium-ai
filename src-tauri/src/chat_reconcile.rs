@@ -475,6 +475,47 @@ fn peer_chats_synced(sync: &Sync, link: &crate::link::Link, node: &str, session:
 /// Publishes exactly one reconnect notice, a persistent syncing state, and one terminal state for
 /// each authenticated transport generation. Completion requires both every known chat and the
 /// current universal task-board fingerprint to have drained through the peer's durable queue.
+/// The task-change note for a completed reconnect and the chat it belongs in: directly under the
+/// peer's newest reconciled chat from this session (the older copy has just received its missed
+/// messages there), else the peer chat updated most recently. None when no task changed.
+fn reconnect_task_note(sync: &Sync, node: &str, generation: u64, peer: &str) -> Option<(String, String)> {
+    let changes = sync
+        .reconciliation
+        .task_changes
+        .lock()
+        .unwrap()
+        .remove(node)
+        .filter(|changes| changes.generation == generation)?;
+    if changes.added + changes.completed + changes.dropped == 0 {
+        return None;
+    }
+    let conversation = {
+        sync.reconciliation
+            .focus_heads
+            .lock()
+            .unwrap()
+            .get(node)
+            .filter(|head| head.session == generation)
+            .map(|head| head.conversation.clone())
+    }
+    .or_else(|| {
+        peer_conversations(sync, node)
+            .into_iter()
+            .filter_map(|conversation| {
+                sync.store.meta(&conversation).ok().map(|meta| (meta.updated, conversation))
+            })
+            .max()
+            .map(|(_, conversation)| conversation)
+    })?;
+    Some((
+        conversation,
+        format!(
+            "Reconnect sync from {}: {} task(s) added, {} completed, and {} dropped. Missed messages were merged in time order.",
+            peer, changes.added, changes.completed, changes.dropped
+        ),
+    ))
+}
+
 pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
     let peers: Vec<_> = link
         .status()
@@ -531,50 +572,8 @@ pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
             if status.phase != phase {
                 status.phase = phase.into();
                 if phase == "complete" {
-                    let changes = sync
-                        .reconciliation
-                        .task_changes
-                        .lock()
-                        .unwrap()
-                        .remove(&node)
-                        .filter(|changes| changes.generation == generation);
-                    if let Some(changes) = changes.filter(|changes| {
-                        changes.added + changes.completed + changes.dropped > 0
-                    }) {
-                        // Put the summary directly under the peer's newest reconciled chat. The
-                        // older copy has just received its missed messages there; choosing the
-                        // newest arbitrary local owner chat could put the note in an unrelated
-                        // conversation.
-                        let conversation = {
-                            sync.reconciliation
-                                .focus_heads
-                                .lock()
-                                .unwrap()
-                                .get(&node)
-                                .filter(|head| head.session == generation)
-                                .map(|head| head.conversation.clone())
-                        }
-                        .or_else(|| {
-                            peer_conversations(sync, &node)
-                                .into_iter()
-                                .filter_map(|conversation| {
-                                    sync.store
-                                        .meta(&conversation)
-                                        .ok()
-                                        .map(|meta| (meta.updated, conversation))
-                                })
-                                .max()
-                                .map(|(_, conversation)| conversation)
-                        });
-                        if let Some(conversation) = conversation {
-                            notes.push((
-                                conversation,
-                                format!(
-                                    "Reconnect sync from {}: {} task(s) added, {} completed, and {} dropped. Missed messages were merged in time order.",
-                                    status.peer, changes.added, changes.completed, changes.dropped
-                                ),
-                            ));
-                        }
+                    if let Some(note) = reconnect_task_note(sync, &node, generation, &status.peer) {
+                        notes.push(note);
                     }
                 }
                 notices.push(ReconnectSyncStatus {
@@ -1278,6 +1277,60 @@ mod tests {
             reconnect_focus(&sync, "remote-node", 8, &mirror.id, "remote-chat", older_remote),
             Some(ReconnectFocus { conversation: local.id, updated: local.updated }),
             "the newest locally owned chat wins when the peer head is older",
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconnect_task_note_follows_the_session_head_then_the_newest_peer_chat_and_skips_empty_changes() {
+        let root = std::env::temp_dir().join(format!("chat-reconnect-note-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::new(root.join("conversations")).unwrap());
+        let sync = Sync::new(store.clone(), &root);
+        *sync.me.lock().unwrap() = "local-node".into();
+        let local = store.create("Local work").unwrap();
+        let mirror = store.create("Remote work").unwrap();
+        sync.mirrors.lock().unwrap().map.insert("remote-node/remote-chat".into(), mirror.id.clone());
+        sync.remember_mirror("remote-node", "remote-chat", &mirror.id);
+        let record = |generation: u64, added: usize, completed: usize, dropped: usize| {
+            sync.reconciliation.task_changes.lock().unwrap().insert(
+                "remote-node".into(),
+                TaskChanges { generation, added, completed, dropped },
+            );
+        };
+
+        let remote_updated = local.updated + 1;
+        expect_reconnect_focus(&sync, "remote-node", 7, &mirror.id, "remote-chat", remote_updated);
+        assert!(reconnect_focus(&sync, "remote-node", 7, &mirror.id, "remote-chat", remote_updated).is_some());
+        record(7, 2, 1, 0);
+        assert_eq!(
+            reconnect_task_note(&sync, "remote-node", 7, "MacBook"),
+            Some((
+                mirror.id.clone(),
+                "Reconnect sync from MacBook: 2 task(s) added, 1 completed, and 0 dropped. Missed messages were merged in time order.".to_string(),
+            )),
+            "the note goes under the peer's newest reconciled chat from this session",
+        );
+        assert_eq!(reconnect_task_note(&sync, "remote-node", 7, "MacBook"), None, "a session's changes are reported once");
+
+        record(7, 0, 0, 0);
+        assert_eq!(reconnect_task_note(&sync, "remote-node", 7, "MacBook"), None, "no note when nothing changed");
+        record(6, 1, 0, 0);
+        assert_eq!(reconnect_task_note(&sync, "remote-node", 7, "MacBook"), None, "changes from an older session are not reported");
+
+        std::thread::sleep(Duration::from_millis(5));
+        store.append(&local.id, "human", "message", vec![], "newer local work").unwrap();
+        record(8, 0, 0, 3);
+        assert_eq!(
+            reconnect_task_note(&sync, "remote-node", 8, "MacBook").map(|(conversation, _)| conversation),
+            Some(local.id.clone()),
+            "a head from an older session falls back to the most recently updated peer chat",
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        store.append(&mirror.id, "human", "message", vec![], "newer remote work").unwrap();
+        record(8, 1, 0, 0);
+        assert_eq!(
+            reconnect_task_note(&sync, "remote-node", 8, "MacBook").map(|(conversation, _)| conversation),
+            Some(mirror.id.clone()),
         );
         std::fs::remove_dir_all(root).unwrap();
     }

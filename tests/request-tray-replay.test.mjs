@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { stripTypeScriptTypes } from "node:module";
+
+const path = new URL("../src/App.tsx", import.meta.url);
+const app = readFileSync(path, "utf8").replace(/\r\n/g, "\n");
+const functions = [
+  "requestKey", "requestWords", "withdraws", "requiresHumanApproval",
+  "answeredRequests", "pendingRequests",
+];
+const source = functions.map((name) => {
+  const declaration = app.match(new RegExp("^function " + name + "\\([\\s\\S]*?^}$", "m"));
+  assert.ok(declaration, "Missing " + name + " in App.tsx");
+  return declaration[0];
+}).join("\n");
+
+const outputText = stripTypeScriptTypes(source);
+const STALE_AFTER_MS = 60_000;
+const now = 120_000;
+const { answeredRequests, pendingRequests } = runInNewContext(
+  `${outputText}\n({ answeredRequests, pendingRequests });`,
+  { STALE_AFTER_MS, Date: { now: () => now } },
+);
+
+function reply(id, seq, text, ts = now) {
+  return { id, seq, text, ts, sender: "claude", kind: "message", to: [], via: null };
+}
+
+function receipt(seq, eventId, index) {
+  return {
+    id: `receipt-${seq}`, seq, ts: now, sender: "consilium", kind: "system",
+    to: ["claude"], via: null,
+    text: [
+      "Auto-continue: auto-approved:",
+      "Approved: continue?",
+      `Auto-approval request refs: ${JSON.stringify([[eventId, index]])}`,
+    ].join("\n"),
+  };
+}
+
+test("a receipt approves the fresh request when an expired request has the same wording", () => {
+  const events = [
+    reply("expired", 1, "REQUEST: continue?", 0),
+    { ...reply("human", 2, "go"), sender: "human" },
+    reply("fresh", 3, "REQUEST: continue?"),
+  ];
+  assert.deepEqual(Array.from(pendingRequests(events, answeredRequests(events), 2)), ["fresh:0"]);
+
+  events.push(receipt(4, "fresh", 0));
+  const answered = answeredRequests(events);
+  assert.equal(answered.has("expired:0"), false);
+  assert.equal(answered.get("fresh:0"), "approved");
+  assert.deepEqual(Array.from(pendingRequests(events, answered, 2)), []);
+});
+
+test("a receipt for the withdrawn index leaves the repeated request pending", () => {
+  const events = [
+    reply("repeated", 2, "REQUEST: continue?\nWITHDRAW: continue?\nREQUEST: continue?"),
+    receipt(3, "repeated", 0),
+  ];
+  const pending = answeredRequests(events);
+  assert.equal(pending.get("repeated:0"), "withdrawn");
+  assert.deepEqual(Array.from(pendingRequests(events, pending, 1)), ["repeated:2"]);
+
+  events.push(receipt(4, "repeated", 1));
+  const answered = answeredRequests(events);
+  assert.equal(answered.get("repeated:0"), "withdrawn");
+  assert.equal(answered.get("repeated:2"), "approved");
+  assert.deepEqual(Array.from(pendingRequests(events, answered, 1)), []);
+});
+
+test("a receipt selects the second request in a CRLF reply", () => {
+  const events = [reply("windows", 2, "REQUEST: first?\r\nREQUEST: continue?\r\n")];
+  assert.deepEqual(
+    Array.from(pendingRequests(events, answeredRequests(events), 1)),
+    ["windows:0", "windows:1"],
+  );
+
+  events.push(receipt(3, "windows", 1));
+  const answered = answeredRequests(events);
+  assert.equal(answered.has("windows:0"), false);
+  assert.equal(answered.get("windows:1"), "approved");
+  assert.deepEqual(Array.from(pendingRequests(events, answered, 1)), ["windows:0"]);
+});
