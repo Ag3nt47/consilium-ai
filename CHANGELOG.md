@@ -35,6 +35,8 @@
   directions; focus the newest verified chat once, show themed reconnect/sync progress, repair
   over-limit local task text without changing task identity, prevent busy chat traffic from
   starving the board, and require the peer to acknowledge the saved merged state.
+- Keep pending requests in the waiting-request tray when Auto-run catches up after a pause, and
+  give reconnect messages with zero timestamps a stable order.
 - The approval-gated PC Security Center is deferred to 0.3.77 pending its elevated acceptance run
   in an isolated Windows guest with no writable host shares.
 
