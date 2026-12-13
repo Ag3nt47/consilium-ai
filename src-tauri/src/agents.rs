@@ -1358,36 +1358,22 @@ fn retry_prompt_for_turn(
     prompt: &str,
     outcome: &Result<AgentReply, String>,
 ) -> Option<String> {
-    let (partial, note) = match outcome {
-        Ok(reply)
-            if matches!(kind, Kind::Antigravity | Kind::ClaudeCode)
-                && is_refused_tool(&reply.text) =>
-        {
-            (refused_tool_partial(&reply.text), refused_tool_note(&reply.text))
-        }
+    match outcome {
         Ok(reply) if kind == Kind::Codex && is_empty_codex_reply(&reply.text) => {
-            (None, RECOVERY_RESUME_PROMPT.to_string())
-        }
-        Err(error) if kind == Kind::Antigravity && is_refused_tool(error) => {
-            (None, refused_tool_note(error))
+            Some(format!("{prompt}\n\n{RECOVERY_RESUME_PROMPT}"))
         }
         Err(error)
             if (kind == Kind::Antigravity && is_empty_antigravity_reply(error))
                 || (kind == Kind::ClaudeCode && error == CLAUDE_EMPTY_REPLY_ERROR)
                 || (kind == Kind::GeminiCli && error == GEMINI_CLI_EMPTY_REPLY_ERROR) =>
         {
-            (None, RECOVERY_RESUME_PROMPT.to_string())
+            Some(format!("{prompt}\n\n{RECOVERY_RESUME_PROMPT}"))
         }
-        _ => return None,
-    };
-    let mut retry = prompt.to_string();
-    if let Some(partial) = partial.filter(|text| !text.trim().is_empty()) {
-        retry.push_str("\n\nPARTIAL ANSWER FROM THE INTERRUPTED ATTEMPT:\n");
-        retry.push_str(partial.trim());
+        // Provider permission denials and Consilium policy/access/safety guards are deliberate,
+        // final outcomes. Retrying them would try to route around a boundary instead of merely
+        // recovering an accidental empty success.
+        _ => None,
     }
-    retry.push_str("\n\n");
-    retry.push_str(&note);
-    Some(retry)
 }
 
 #[cfg(test)]
@@ -1453,76 +1439,12 @@ const ANTIGRAVITY_EMPTY_REPLY_PREFIX: &str = "Antigravity ended its turn without
 const RECOVERY_RESUME_PROMPT: &str =
     "Post your result now. Do not repeat completed work or run more tools.";
 
-fn is_refused_tool(text: &str) -> bool {
-    text.contains(ANTIGRAVITY_REFUSED_TOOL_PREFIX)
-        || text.contains(CLAUDE_REFUSED_TOOL_PREFIX)
-        || text.contains("its access doesn't allow")
-        || text.contains("can only read files at this access level")
-}
-
 fn is_empty_codex_reply(text: &str) -> bool {
     text.starts_with(CODEX_EMPTY_REPLY_PREFIX)
 }
 
 fn is_empty_antigravity_reply(error: &str) -> bool {
     error.starts_with(ANTIGRAVITY_EMPTY_REPLY_PREFIX)
-}
-
-fn refusal_marker(text: &str) -> Option<usize> {
-    [ANTIGRAVITY_REFUSED_TOOL_PREFIX, CLAUDE_REFUSED_TOOL_PREFIX]
-        .into_iter()
-        .filter_map(|prefix| text.find(prefix))
-        .min()
-}
-
-fn refused_tool_partial(text: &str) -> Option<String> {
-    let marker = refusal_marker(text)?;
-    let partial = text[..marker].trim();
-    if partial.is_empty() {
-        return None;
-    }
-    // Partial provider output was never accepted as the turn's reply. Preserve its prose so the
-    // recovery does not repeat completed reasoning, but never put an attempted command box back
-    // into the model prompt where it could be echoed and auto-run as if it were newly requested.
-    let mut cleaned = String::new();
-    let mut fenced = false;
-    for line in partial.lines() {
-        if line.trim_start().starts_with("```") {
-            if !fenced {
-                cleaned.push_str("[command box omitted from recovery context]\n");
-            }
-            fenced = !fenced;
-        } else if !fenced {
-            cleaned.push_str(line);
-            cleaned.push('\n');
-        }
-    }
-    let cleaned = cleaned.trim();
-    (!cleaned.is_empty()).then(|| cleaned.to_string())
-}
-
-fn refused_tools(detail: &str) -> &str {
-    if detail.contains("can only read files at this access level") {
-        return "a shell command";
-    }
-    for prefix in [ANTIGRAVITY_REFUSED_TOOL_PREFIX, CLAUDE_REFUSED_TOOL_PREFIX] {
-        if let Some(rest) = detail.split_once(prefix).map(|(_, rest)| rest) {
-            return rest.split_once(')').map_or("a tool", |(tools, _)| tools.trim());
-        }
-    }
-    detail
-        .split_once('(')
-        .and_then(|(_, rest)| rest.split_once(')'))
-        .map_or("a tool", |(tools, _)| tools.trim())
-}
-
-fn refused_tool_note(detail: &str) -> String {
-    let tools = refused_tools(detail);
-    format!(
-        "NOTE FROM CONSILIUM: your last attempt used {tools}, which was refused. Continue from any partial answer \
-         above, do not repeat completed work, and answer in text without calling {tools}. Put every remaining command \
-         in a command box for Consilium to run and report back."
-    )
 }
 
 /// Starts an Antigravity process for `workspace` at `access` so the first Gemini answer after the
@@ -3936,11 +3858,15 @@ mod plan_tests {
     }
 
     #[test]
-    fn a_turn_lost_to_a_refused_tool_is_asked_again_with_the_reason() {
+    fn an_explicit_access_denial_is_not_recoverable() {
         let e = "Gemini tried to use a tool its access doesn't allow (Bash, ReadFile) and wrote no reply. Ask again, or raise its access in Settings.";
-        assert!(is_refused_tool(e) && !is_refused_tool("stopped"));
-        let note = refused_tool_note(e);
-        assert!(note.contains("used Bash, ReadFile") && note.contains("command box"), "{note}");
+        assert!(retry_prompt_for_turn(Kind::Antigravity, "request", &Err(e.into())).is_none());
+        assert!(retry_prompt_for_turn(
+            Kind::Codex,
+            "request",
+            &Err("Codex policy block: content_policy_violation: Request rejected".into()),
+        )
+        .is_none());
         let k = |d: &str| spare_key(Path::new("agy"), Path::new(d), &["--mode".into(), "plan".into()]);
         assert_eq!(k("/a"), k("/a"));
         assert_ne!(k("/a"), k("/b"), "a spare is only for the same folder and arguments");
@@ -4086,29 +4012,12 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
 {"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#;
         let partial = antigravity_reply(partial).unwrap();
         assert!(partial.starts_with("Checking\n\n"), "{partial}");
-        assert_eq!(refused_tool_partial(&partial).as_deref(), Some("Checking"));
-        let retry = retry_prompt_for_turn(
+        assert!(retry_prompt_for_turn(
             Kind::Antigravity,
             "original conversation",
             &Ok(AgentReply { text: partial, usage: None, model: None }),
         )
-        .unwrap();
-        assert!(retry.contains("original conversation"), "{retry}");
-        assert!(retry.contains("PARTIAL ANSWER FROM THE INTERRUPTED ATTEMPT:\nChecking"), "{retry}");
-        assert!(retry.contains("command box"), "{retry}");
-        let partial_with_box = format!(
-            "Inspected the repository.\n```bash\ngit status\n```\nFound one issue.\n\n{ANTIGRAVITY_REFUSED_TOOL_PREFIX}Bash), so this attempt could not finish.]"
-        );
-        let retry = retry_prompt_for_turn(
-            Kind::Antigravity,
-            "original conversation",
-            &Ok(AgentReply { text: partial_with_box, usage: None, model: None }),
-        )
-        .unwrap();
-        assert!(retry.contains("Inspected the repository."), "{retry}");
-        assert!(retry.contains("Found one issue."), "{retry}");
-        assert!(retry.contains("[command box omitted from recovery context]"), "{retry}");
-        assert!(!retry.contains("git status") && !retry.contains("```"), "{retry}");
+        .is_none(), "a structured permission denial is final");
         let failed = r#"{"event":"result","result":{"status":"ERROR","response":"","error":"authentication failed or timed out"}}"#;
         assert_eq!(antigravity_reply(failed).unwrap_err(), "authentication failed or timed out (ERROR)");
         let failed_after_text = r#"{"event":"step_update","step_update":{"text_delta":"Partial"}}
@@ -5382,7 +5291,7 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"reported","erro
     }
 
     #[tokio::test]
-    async fn structured_tool_denial_recovers_once_with_context_model_and_partial_text() {
+    async fn structured_tool_denial_is_final_with_partial_text() {
         let p = fake(
             r#"count_file="$(dirname "$0")/count"
 n=0
@@ -5413,24 +5322,14 @@ fi"#,
         )
         .await
         .unwrap();
-        assert_eq!(reply.text, "Recovered in text with a command box.");
-        assert_eq!(std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().trim(), "2");
-
-        let second = std::fs::read_to_string(p.parent().unwrap().join("stdin-2")).unwrap();
-        let event: serde_json::Value = serde_json::from_str(second.trim()).unwrap();
-        let second = event["message"]["content"].as_str().unwrap();
-        assert!(second.contains("original conversation"), "{second}");
-        assert!(
-            second.contains("PARTIAL ANSWER FROM THE INTERRUPTED ATTEMPT:\nAlready inspected the repository."),
-            "{second}"
-        );
-        assert!(second.contains("do not repeat completed work") && second.contains("command box"), "{second}");
-        let args = std::fs::read_to_string(p.parent().unwrap().join("args-2")).unwrap();
-        assert!(args.lines().any(|arg| arg == "gemini-test-model"), "{args}");
+        assert!(reply.text.starts_with("Already inspected the repository.\n\n"), "{}", reply.text);
+        assert!(reply.text.contains(ANTIGRAVITY_REFUSED_TOOL_PREFIX), "{}", reply.text);
+        assert_eq!(std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().trim(), "1");
+        assert!(!p.parent().unwrap().join("stdin-2").exists());
     }
 
     #[tokio::test]
-    async fn repeated_tool_denial_stops_after_two_attempts() {
+    async fn tool_denial_stops_after_one_attempt() {
         let p = fake(
             r#"count_file="$(dirname "$0")/count"
 n=0
@@ -5456,11 +5355,11 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actio
         .await
         .unwrap();
         assert!(reply.text.contains(ANTIGRAVITY_REFUSED_TOOL_PREFIX), "{}", reply.text);
-        assert_eq!(std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().trim(), "2");
+        assert_eq!(std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().trim(), "1");
     }
 
     #[tokio::test]
-    async fn claude_denials_and_gemini_empty_successes_use_bounded_recovery() {
+    async fn claude_denials_are_final_but_gemini_empty_successes_recover() {
         let claude = fake(
             r#"count_file="$(dirname "$0")/count"
 n=0
@@ -5489,8 +5388,9 @@ fi"#,
         )
         .await
         .unwrap();
-        assert_eq!(claude_reply.text, "Claude recovered in text.");
-        assert_eq!(std::fs::read_to_string(claude.parent().unwrap().join("count")).unwrap().trim(), "2");
+        assert!(claude_reply.text.starts_with("I inspected the request.\n\n"), "{}", claude_reply.text);
+        assert!(claude_reply.text.contains(CLAUDE_REFUSED_TOOL_PREFIX), "{}", claude_reply.text);
+        assert_eq!(std::fs::read_to_string(claude.parent().unwrap().join("count")).unwrap().trim(), "1");
 
         let gemini = fake(
             r#"count_file="$(dirname "$0")/count"
@@ -5525,7 +5425,7 @@ fi"#,
     }
 
     #[tokio::test]
-    async fn read_access_command_guard_uses_the_same_bounded_recovery() {
+    async fn read_access_command_guard_is_final() {
         let p = fake(
             r#"count_file="$(dirname "$0")/count"
 n=0
@@ -5536,13 +5436,11 @@ cat > "$(dirname "$0")/stdin-$n"
 if [ "$n" -eq 1 ]; then
     echo '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"run_terminal_command","command":"git status"}}'
     sleep 30
-else
-    echo '{"event":"result","result":{"status":"SUCCESS","response":"Use this command box instead.","error":""}}'
 fi"#,
         );
         let ws = std::env::temp_dir().join(format!("consilium-read-recovery-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
-        let reply = run_observed_at(
+        let error = run_observed_at(
             &p,
             Kind::Antigravity,
             Access::Read,
@@ -5556,12 +5454,11 @@ fi"#,
             None,
         )
         .await
-        .unwrap();
+        .expect_err("Consilium access denials must not be retried");
         let _ = std::fs::remove_dir_all(ws);
-        assert_eq!(reply.text, "Use this command box instead.");
-        assert_eq!(std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().trim(), "2");
-        let second = std::fs::read_to_string(p.parent().unwrap().join("stdin-2")).unwrap();
-        assert!(second.contains("a shell command") && second.contains("command box"), "{second}");
+        assert!(error.contains("can only read files at this access level"), "{error}");
+        assert_eq!(std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().trim(), "1");
+        assert!(!p.parent().unwrap().join("stdin-2").exists());
     }
 
     #[tokio::test]
