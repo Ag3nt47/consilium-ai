@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add a read-only, CI-gated Windows candidate-installer workflow for isolated pre-merge
+  acceptance tests.
 - When every task on the shared board is finished (including tasks of AIs that are switched off,
   out of usage or on a linked computer), Consilium writes the whole board and the whole
   conversation, every message in full with attachments listed and the human's requests marked, to

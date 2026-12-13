@@ -1,0 +1,120 @@
+name: Windows candidate installer
+
+# Builds one immutable Windows installer for acceptance tests which must happen before a PR can
+# merge. The dispatch accepts only an exact commit with a successful CI run. It never creates or
+# edits a GitHub release, and every job has read-only repository permissions.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full 40-character commit SHA whose CI run passed
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: windows-candidate-${{ inputs.candidate_sha }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.candidate.outputs.sha }}
+    steps:
+      - name: Require an exact commit with successful CI
+        id: candidate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::candidate_sha must be a full lowercase 40-character commit SHA."
+            exit 1
+          fi
+          resolved="$(gh api "repos/$GITHUB_REPOSITORY/commits/$CANDIDATE_SHA" --jq .sha)"
+          if [ "$resolved" != "$CANDIDATE_SHA" ]; then
+            echo "::error::GitHub resolved a different commit."
+            exit 1
+          fi
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?per_page=100" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$CANDIDATE_SHA\" \
+              and (.event == \"pull_request\" or .event == \"push\" or .event == \"workflow_dispatch\"))] \
+              | max_by(.run_number) \
+              | .status == \"completed\" and .conclusion == \"success\"")"
+          if [ "$passed" != "true" ]; then
+            echo "::error::The latest CI run for $CANDIDATE_SHA must pass before an installer build."
+            exit 1
+          fi
+          echo "sha=$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: verify
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ hashFiles('.cargo/config.toml') }}
+      - run: node scripts/check-secrets.mjs
+      - run: npm ci
+      - name: Recheck cross-OS parity
+        run: node scripts/update-match.mjs
+      - name: Build Windows installer
+        run: npm run app:build
+      - name: Verify the portable Windows Whisper package
+        run: node scripts/check-whisper-cpu.mjs release
+      - name: Collect and hash the candidate
+        shell: pwsh
+        env:
+          CANDIDATE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path candidate -Force | Out-Null
+          $installer = Get-ChildItem -Path src-tauri/target -Recurse -Filter '*-setup.exe' |
+            Where-Object { $_.FullName -match '[\\/]bundle[\\/]' } |
+            Select-Object -First 1
+          if (-not $installer) { throw 'No Windows NSIS installer was built.' }
+          $out = Join-Path $PWD 'candidate/Consilium-Windows-Setup.exe'
+          Copy-Item -LiteralPath $installer.FullName -Destination $out
+          $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash *Consilium-Windows-Setup.exe" |
+            Set-Content -LiteralPath candidate/SHA256SUMS.txt -Encoding ascii
+          $CANDIDATE_SHA |
+            Set-Content -LiteralPath candidate/CANDIDATE_COMMIT.txt -Encoding ascii
+          "candidate $CANDIDATE_SHA"
+          "sha256   $hash"
+      - name: Verify installed candidate behavior
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Resolve-Path -LiteralPath 'candidate/Consilium-Windows-Setup.exe'
+          ./scripts/windows-preview-instance-smoke.ps1 -Installer $installer.Path
+          $installed = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe')
+          $expected = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
+          if ($installed.VersionInfo.ProductVersion -ne $expected) {
+            throw "Expected Consilium $expected, found $($installed.VersionInfo.ProductVersion)."
+          }
+          "Verified installed Windows candidate behavior for Consilium $expected."
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Consilium-Windows-candidate-${{ needs.verify.outputs.sha }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 14
