@@ -403,9 +403,14 @@ function requiresHumanApproval(request: string): boolean {
     || /(?:INSTALL_COMMAND_JSON|ELEVATED_COMMAND_JSON):/i.test(request);
 }
 
+function requestText(line: string): string | null {
+  return /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim() ?? null;
+}
+
 function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   const out = new Map<string, RequestResolution>();
   const waiting = new Map<string, string[]>();
+  const waitingByRef = new Map<string, { key: string; request: string; sender: string }>();
   // Who asked each waiting request (sender and computer), so an AI only withdraws its own.
   const asker = new Map<string, string>();
   for (const e of events) {
@@ -413,7 +418,34 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
     // "Approved: <request>" line each in an auto-continue note (src-tauri/src/autocontinue.rs).
     // Explicit human-only, install, and elevation requests still require a real human approval.
     if (e.sender === "consilium" && e.text.startsWith("Auto-continue")) {
-      for (const line of e.text.split("\n")) {
+      const prefix = "Auto-approval request refs: ";
+      const refsLine = e.text.split(/\r?\n/).find((line) => line.startsWith(prefix));
+      if (refsLine !== undefined) {
+        let refs: unknown;
+        try {
+          refs = JSON.parse(refsLine.slice(prefix.length));
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(refs)) continue;
+        for (const ref of refs) {
+          if (!Array.isArray(ref) || ref.length !== 2) continue;
+          const [eventId, index] = ref;
+          if (typeof eventId !== "string" || !Number.isSafeInteger(index) || index < 0) continue;
+          const entry = waitingByRef.get(requestKey(eventId, index));
+          if (!entry || requiresHumanApproval(entry.request)) continue;
+          if (e.to.length && !e.to.includes(entry.sender)) continue;
+          const keys = waiting.get(entry.request);
+          if (!keys) continue;
+          const position = keys.indexOf(entry.key);
+          if (position < 0) continue;
+          keys.splice(position, 1);
+          if (!keys.length) waiting.delete(entry.request);
+          out.set(entry.key, "approved");
+        }
+        continue;
+      }
+      for (const line of e.text.split(/\r?\n/)) {
         const request = /^Approved:\s*(.+)$/.exec(line.trim())?.[1].trim();
         if (!request || requiresHumanApproval(request)) continue;
         const key = waiting.get(request)?.shift();
@@ -426,7 +458,8 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
     if (e.kind !== "message" && e.kind !== "error") continue;
     if (e.sender !== "human") {
       const me = `${e.sender}|${e.via ?? ""}`;
-      for (const [line, text] of e.text.split("\n").entries()) {
+      let requestIndex = 0;
+      for (const [line, text] of e.text.split(/\r?\n/).entries()) {
         const withdrawal = /^\s*WITHDRAW:\s*(.+)$/i.exec(text)?.[1].trim();
         if (withdrawal) {
           for (const [request, keys] of [...waiting]) {
@@ -441,9 +474,11 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
           }
           continue;
         }
-        const request = /^\s*REQUEST:\s*(.+)$/i.exec(text)?.[1].trim();
+        const request = requestText(text);
         if (!request) continue;
         const key = requestKey(e.id, line);
+        waitingByRef.set(requestKey(e.id, requestIndex), { key, request, sender: e.sender });
+        requestIndex++;
         asker.set(key, me);
         waiting.set(request, [...(waiting.get(request) ?? []), key]);
       }
@@ -467,11 +502,14 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
 /** Requests from the AIs that haven't been approved or denied yet, oldest first. */
 function pendingRequests(events: ChatEvent[], answered: Map<string, RequestResolution>, afterSeq: number | null): string[] {
   if (afterSeq === null) return [];
+  const freshAfter = Date.now() - STALE_AFTER_MS;
   const out: string[] = [];
   for (const e of events) {
-    if (e.seq <= afterSeq || (e.kind !== "message" && e.kind !== "error") || e.sender === "human") continue;
-    for (const [line, text] of e.text.split("\n").entries()) {
-      if (!/^\s*REQUEST:\s*\S/i.test(text)) continue;
+    if ((e.seq <= afterSeq && e.ts < freshAfter) || (e.kind !== "message" && e.kind !== "error") || e.sender === "human") continue;
+    for (const [line, text] of e.text.split(/\r?\n/).entries()) {
+      const request = requestText(text);
+      if (!request) continue;
+      if (e.seq <= afterSeq && !requiresHumanApproval(request)) continue;
       const key = requestKey(e.id, line);
       if (!answered.has(key)) out.push(key);
     }
@@ -3179,6 +3217,7 @@ export default function App() {
 
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
+  const [trayExpiryTick, setTrayExpiryTick] = useState(0);
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);
     const cmd = new Set(unansweredCmds);
@@ -3188,25 +3227,32 @@ export default function App() {
     // the tray, so the tray holds what still matters.
     const freshAfter = Date.now() - STALE_AFTER_MS;
     for (const e of events) {
-      if (e.sender === "human" || (requestFloor !== null && e.seq <= requestFloor) || e.ts < freshAfter) continue;
+      if (e.sender === "human" || e.ts < freshAfter) continue;
       const found: [number, PendingItem][] = [];
-      for (const [line, text] of e.text.split("\n").entries()) {
+      for (const [line, text] of e.text.split(/\r?\n/).entries()) {
         const key = requestKey(e.id, line);
         // In an auto-run chat Consilium approves ordinary requests itself when the turn ends
         // (autocontinue.rs), so they don't wait for the human. Explicit human-only, install,
         // and administrator requests still need the human's own click, so they stay.
-        const request = /^\s*REQUEST:\s*(.*)$/i.exec(text)?.[1] ?? text;
+        const request = requestText(text) ?? text;
         if (autoApproves && !requiresHumanApproval(request)) continue;
         if (req.has(key)) found.push([line, { kind: "request", key, event: e, text: request }]);
       }
       fencedBlocks(e.text).forEach((fence, index) => {
+        if (requestFloor !== null && e.seq <= requestFloor) return;
         const key = `${e.id}#${index}`;
         if (cmd.has(key) && !hiddenFromTray(key, backendRunning, runningCommands)) found.push([fence.start, { kind: "command", key, event: e, index, fence }]);
       });
       found.sort((a, b) => a[0] - b[0]).forEach(([, item]) => out.push(item));
     }
     return out;
-  }, [events, unanswered, unansweredCmds, requestFloor, autoApproves, backendRunning, runningCommands]);
+  }, [events, unanswered, unansweredCmds, requestFloor, autoApproves, backendRunning, runningCommands, trayExpiryTick]);
+  const hasPendingTrayItems = pendingItems.length > 0;
+  useEffect(() => {
+    if (!hasPendingTrayItems) return;
+    const timer = window.setInterval(() => setTrayExpiryTick((tick) => tick + 1), 60_000);
+    return () => window.clearInterval(timer);
+  }, [hasPendingTrayItems]);
   const totalUnanswered = pendingItems.length;
 
   // The tray shows one item at a time. When the shown one is answered, the next one slides in.

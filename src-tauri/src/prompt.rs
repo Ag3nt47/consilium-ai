@@ -1298,37 +1298,10 @@ pub(crate) fn withdraws(withdrawal: &str, request: &str) -> bool {
 /// approved, denied, answered or withdrawn, and not older than `stale_ms` before `now`. Mirrors
 /// the request tray (App.tsx `answeredRequests`), so each AI can withdraw what it no longer needs.
 pub fn open_requests(events: &[Event], now: u64, stale_ms: u64) -> Vec<(String, String)> {
-    let mut waiting: Vec<(String, String, u64)> = Vec::new();
-    for e in events.iter().filter(|e| e.kind == "message" || e.kind == "error") {
-        if e.sender == "human" {
-            let text = e.text.trim();
-            let answered = ["approved:", "denied:", "response to request:"]
-                .iter()
-                .find_map(|p| text.to_lowercase().starts_with(p).then(|| text[p.len()..].lines().next().unwrap_or("").trim().to_string()));
-            if let Some(a) = answered.filter(|_| e.kind == "message") {
-                if let Some(i) = waiting.iter().position(|(_, r, _)| r.trim() == a) {
-                    waiting.remove(i);
-                }
-            }
-            continue;
-        }
-        // Only this computer's own AIs: another computer's requests are answered there.
-        if e.via.is_some() {
-            continue;
-        }
-        for line in e.text.lines() {
-            let line = line.trim();
-            if let Some(w) = strip_prefix_ci(line, "WITHDRAW:") {
-                waiting.retain(|(who, r, _)| !(who == &e.sender && withdraws(w, r)));
-            } else if let Some(r) = strip_prefix_ci(line, "REQUEST:").filter(|r| !r.trim().is_empty()) {
-                waiting.push((e.sender.clone(), r.trim().to_string(), e.ts));
-            }
-        }
-    }
-    waiting.into_iter().filter(|(_, _, ts)| ts + stale_ms >= now).map(|(who, r, _)| (who, r)).collect()
+    crate::autocontinue::open_requests_after(events, now.saturating_sub(stale_ms), true)
 }
 
-fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     crate::store::strip_prefix_ignore_ascii_case(line, prefix).map(str::trim)
 }
 

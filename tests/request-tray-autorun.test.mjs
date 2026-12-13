@@ -29,5 +29,6 @@ test("auto-continue notes never mark human-only, install, or elevation requests 
   assert.match(app, /function requiresHumanApproval\(request: string\): boolean/);
   assert.match(app, /\^\\s\*\\\[HUMAN_ONLY\\\]/);
   assert.match(app, /if \(!request \|\| requiresHumanApproval\(request\)\) continue;/);
+  assert.match(app, /if \(e\.seq <= afterSeq && !requiresHumanApproval\(request\)\) continue;/);
   assert.match(app, /if \(autoApproves && !requiresHumanApproval\(request\)\) continue;/);
 });

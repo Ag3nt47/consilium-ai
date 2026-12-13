@@ -171,16 +171,31 @@ fn source_order_key(event: &Event) -> &str {
 /// appended to the local crash-safe log, so their local sequence numbers describe arrival order;
 /// `ts` and the stable source identity describe the conversation order shared by both computers.
 pub fn order_chronologically(events: &mut [Event]) {
-    events.sort_by(|left, right| {
-        let time = match (left.ts, right.ts) {
-            (a, b) if a > 0 && b > 0 => a.cmp(&b),
-            _ => left.seq.cmp(&right.seq),
-        };
-        if time != std::cmp::Ordering::Equal {
-            return time;
+    // A zero `ts` (a clock before 1970 in `now_ms`, or an explicit "ts":0 in a journal) takes the
+    // time of the event logged just before it and sorts right after it. Comparing `ts` for some
+    // pairs and `seq` for others is not a total order: 300, 0, 100 would form a cycle.
+    let mut by_seq: Vec<usize> = (0..events.len()).collect();
+    by_seq.sort_by_key(|&i| events[i].seq);
+    let mut keys = vec![(0u64, 0u64); events.len()];
+    let (mut last, mut carried) = (0u64, 0u64);
+    for i in by_seq {
+        if events[i].ts > 0 {
+            last = events[i].ts;
+            carried = 0;
+        } else {
+            carried += 1;
         }
-        source_order_key(left).cmp(source_order_key(right))
+        keys[i] = (last, carried);
+    }
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by(|&a, &b| {
+        keys[a]
+            .cmp(&keys[b])
+            .then_with(|| source_order_key(&events[a]).cmp(source_order_key(&events[b])))
+            .then_with(|| events[a].seq.cmp(&events[b].seq))
     });
+    let sorted: Vec<Event> = order.iter().map(|&i| events[i].clone()).collect();
+    events.clone_from_slice(&sorted);
 }
 
 /// Conversation ids are UUIDs we generate; anything else is refused so an id can never name a path.
@@ -1761,5 +1776,22 @@ mod tests {
             requests_in("a\n  request: one\nREQUEST:\nREQUEST: two "),
             vec!["one".to_string(), "two".to_string()]
         );
+    }
+    #[test]
+    fn zero_timestamps_keep_a_total_order_after_their_predecessor() {
+        let event = |seq: u64, ts: u64| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("e{seq}"), "seq": seq, "ts": ts, "conversation": "c",
+                "sender": "human", "kind": "message", "text": format!("{seq}"),
+            }))
+            .unwrap()
+        };
+        let seqs = |events: &[Event]| events.iter().map(|e| e.seq).collect::<Vec<u64>>();
+        let mut events = vec![event(1, 300), event(2, 0), event(3, 100)];
+        order_chronologically(&mut events);
+        assert_eq!(seqs(&events), vec![3, 1, 2], "a zero ts follows the event logged before it");
+        let mut events = vec![event(1, 0), event(2, 0), event(3, 50), event(4, 0), event(5, 20)];
+        order_chronologically(&mut events);
+        assert_eq!(seqs(&events), vec![1, 2, 5, 3, 4], "leading zeros stay first, in log order");
     }
 }
