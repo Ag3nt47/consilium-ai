@@ -703,74 +703,76 @@ mod tests {
         with_power(|p| p.starting.remove(id));
     }
 
+    /// Process-group behaviour; Windows ends whole trees with taskkill /T instead.
     #[cfg(unix)]
-    fn sleeper() -> std::process::Child {
-        use std::os::unix::process::CommandExt;
-        std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap()
-    }
+    mod groups {
+        use super::*;
 
-    #[cfg(unix)]
-    #[test]
-    fn a_shared_server_ends_only_with_its_last_user() {
-        let mut power = Power::default();
-        let key = "loopback:65003".to_string();
-        power.servers.insert(key.clone(), Server { child: Some(sleeper()), _registered: None, users: vec!["a".into(), "b".into()] });
-        power.members.insert("a".into(), key.clone());
-        power.members.insert("b".into(), key.clone());
-        assert!(matches!(release(&mut power, "a"), Released::Shared));
-        assert!(power.members.contains_key("b"), "the other card stays on");
-        match release(&mut power, "b") {
-            Released::Ended(child) => end(child),
-            _ => panic!("the last user must end the server Consilium started"),
+        fn sleeper() -> std::process::Child {
+            use std::os::unix::process::CommandExt;
+            std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap()
         }
-        assert!(power.servers.is_empty() && power.members.is_empty());
-        assert!(matches!(release(&mut power, "b"), Released::NotOn));
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn cards_switch_off_together_when_their_server_exits() {
-        let mut power = Power::default();
-        let mut child = sleeper();
-        let _ = child.kill();
-        let _ = child.wait();
-        // try_wait on an already-reaped child reports its saved status.
-        power.servers.insert("loopback:65004".into(), Server { child: Some(child), _registered: None, users: vec!["a".into(), "b".into()] });
-        power.members.insert("a".into(), "loopback:65004".into());
-        power.members.insert("b".into(), "loopback:65004".into());
-        prune(&mut power);
-        assert!(power.members.is_empty() && power.servers.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn shutdown_waits_for_the_whole_group_not_just_the_launcher() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("consilium-localpower-group-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("stubborn-server");
-        let ready = dir.join("worker-ready");
-        // The launcher exits on SIGTERM; its worker ignores SIGTERM and would outlive it.
-        let body = format!(
-            "#!/bin/sh\nperl -e '$SIG{{TERM}}=\"IGNORE\"; open(F, \">\", \"{}\"); close(F); sleep 60' &\nsleep 60\n",
-            ready.display()
-        );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let child = spawn(&Launcher::Program(script)).unwrap();
-        let pgid = child.id();
-        // Wait until the worker is ignoring SIGTERM (a busy runner can take seconds to start it).
-        for _ in 0..300 {
-            if ready.exists() {
-                break;
+        #[test]
+        fn a_shared_server_ends_only_with_its_last_user() {
+            let mut power = Power::default();
+            let key = "loopback:65003".to_string();
+            power.servers.insert(key.clone(), Server { child: Some(sleeper()), _registered: None, users: vec!["a".into(), "b".into()] });
+            power.members.insert("a".into(), key.clone());
+            power.members.insert("b".into(), key.clone());
+            assert!(matches!(release(&mut power, "a"), Released::Shared));
+            assert!(power.members.contains_key("b"), "the other card stays on");
+            match release(&mut power, "b") {
+                Released::Ended(child) => end(child),
+                _ => panic!("the last user must end the server Consilium started"),
             }
-            std::thread::sleep(Duration::from_millis(100));
+            assert!(power.servers.is_empty() && power.members.is_empty());
+            assert!(matches!(release(&mut power, "b"), Released::NotOn));
         }
-        assert!(ready.exists(), "the worker never started");
-        assert!(group_alive(pgid));
-        end(child);
-        assert!(!group_alive(pgid), "the worker must not survive the launcher");
-        let _ = std::fs::remove_dir_all(&dir);
+
+        #[test]
+        fn cards_switch_off_together_when_their_server_exits() {
+            let mut power = Power::default();
+            let mut child = sleeper();
+            let _ = child.kill();
+            let _ = child.wait();
+            // try_wait on an already-reaped child reports its saved status.
+            power.servers.insert("loopback:65004".into(), Server { child: Some(child), _registered: None, users: vec!["a".into(), "b".into()] });
+            power.members.insert("a".into(), "loopback:65004".into());
+            power.members.insert("b".into(), "loopback:65004".into());
+            prune(&mut power);
+            assert!(power.members.is_empty() && power.servers.is_empty());
+        }
+
+        #[test]
+        fn shutdown_waits_for_the_whole_group_not_just_the_launcher() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("consilium-localpower-group-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("stubborn-server");
+            let ready = dir.join("worker-ready");
+            // The launcher exits on SIGTERM; its worker ignores SIGTERM and would outlive it.
+            let body = format!(
+                "#!/bin/sh\nperl -e '$SIG{{TERM}}=\"IGNORE\"; open(F, \">\", \"{}\"); close(F); sleep 60' &\nsleep 60\n",
+                ready.display()
+            );
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let child = spawn(&Launcher::Program(script)).unwrap();
+            let pgid = child.id();
+            // Wait until the worker is ignoring SIGTERM (a busy runner can take seconds to start it).
+            for _ in 0..300 {
+                if ready.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(ready.exists(), "the worker never started");
+            assert!(group_alive(pgid));
+            end(child);
+            assert!(!group_alive(pgid), "the worker must not survive the launcher");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[cfg(unix)]

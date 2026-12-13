@@ -78,7 +78,7 @@
       "src-tauri/src/peer_protocol.rs": 2,
       "src-tauri/src/process_audio/mod.rs": 18,
       "src-tauri/src/process_audio/native.rs": 3,
-      "src-tauri/src/localpower.rs": 10,
+      "src-tauri/src/localpower.rs": 11,
       "src-tauri/src/projects.rs": 1,
       "src-tauri/src/prompt.rs": 3,
       "src-tauri/src/reaper.rs": 11,
