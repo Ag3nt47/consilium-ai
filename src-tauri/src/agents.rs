@@ -1864,12 +1864,18 @@ async fn execute(
         return Err(format!("Claude CLI ended before reporting a final result ({code}){why}"));
     }
     if matches!(kind, Kind::Codex) {
-        if let Some(error) = codex_run_error(
+        if let Some(note) = codex_quiet_turn(
             status.as_ref().is_some_and(std::process::ExitStatus::success),
-            &reply, &stdout, &stderr,
+            &reply,
+            &stdout,
+            &stderr,
             status.as_ref().and_then(std::process::ExitStatus::code).unwrap_or(-1),
-        ) {
-            return Err(error);
+        )? {
+            return Ok(AgentReply {
+                text: note,
+                usage,
+                model,
+            });
         }
     }
     if status.as_ref().is_some_and(|status| !status.success()) || reply.trim().is_empty() {
@@ -1954,22 +1960,59 @@ pub(crate) fn is_codex_policy_block(error: &str) -> bool {
     error.starts_with(CODEX_POLICY_BLOCK)
 }
 
+fn codex_empty_reply(stdout: &str) -> String {
+    let last_step = stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| matches!(v["type"].as_str(), Some("item.started" | "item.completed")))
+        .find_map(|v| codex_activity(&v).map(|a| a.label).filter(|l| !l.is_empty()))
+        .unwrap_or_else(|| "unknown".to_string());
+    format!("[Codex ended its turn without a reply; last step: {last_step}]")
+}
+
+fn codex_quiet_turn(
+    success: bool,
+    reply: &str,
+    stdout: &str,
+    stderr: &str,
+    code: i32,
+) -> Result<Option<String>, String> {
+    if let Some(error) = codex_run_error(success, reply, stdout, stderr, code) {
+        return Err(error);
+    }
+    if success && reply.trim().is_empty() {
+        return Ok(Some(codex_empty_reply(stdout)));
+    }
+    Ok(None)
+}
+
 /// Read only provider error records, never assistant text or tool output.
 fn codex_run_error(success: bool, reply: &str, stdout: &str, stderr: &str, code: i32) -> Option<String> {
     let mut terminal = None;
     let mut latest_error = None;
+    let mut completed = false;
     for event in stdout.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
         match event["type"].as_str() {
-            Some("turn.started" | "turn.completed") => {
+            Some("turn.started") => {
                 terminal = None;
                 latest_error = None;
+                completed = false;
             }
-            Some("turn.failed") => terminal = Some(event),
+            Some("turn.completed") => {
+                terminal = None;
+                latest_error = None;
+                completed = true;
+            }
+            Some("turn.failed") => {
+                completed = false;
+                terminal = Some(event);
+            }
             Some("error") => latest_error = Some(event),
             _ => {}
         }
     }
-    if terminal.is_none() && success && !reply.trim().is_empty() {
+    if terminal.is_none() && success && (!reply.trim().is_empty() || (completed && latest_error.is_none())) {
         return None;
     }
     // A terminal failure outranks subsequent reconnect notices.
@@ -3958,7 +4001,7 @@ not json"#;
         let retry = r#"{"type":"error","message":"reconnecting"}"#;
         assert!(codex_run_error(true, "finished", retry, "", 0).is_none());
         let prior = format!("{retry}\n{{\"type\":\"turn.completed\"}}");
-        assert!(!codex_run_error(true, "", &prior, "", 0).unwrap().contains("reconnecting"));
+        assert!(codex_run_error(true, "", &prior, "", 0).is_none());
         let long = serde_json::json!({"type":"turn.failed","error":{
             "code":"rate_limit_exceeded","message":format!("{}|9999999999", "\u{1f7e2}".repeat(1000))
         }}).to_string();
@@ -3981,6 +4024,74 @@ not json"#;
             let recovered = format!("{stream}\n{{\"type\":\"turn.completed\"}}");
             assert!(codex_run_error(true, "completed reply", &recovered, "", 0).is_none());
         }
+    }
+
+    #[test]
+    fn codex_quiet_exit_zero_turns_return_step_note_without_raw_stdout() {
+        let stream = concat!(
+            r#"{"type":"thread.started"}"#, "\n",
+            r#"{"type":"turn.started"}"#, "\n",
+            r#"{"type":"item.completed","item":{"type":"command_execution","command":"secret-cmd"}}"#, "\n",
+            r#"{"type":"turn.completed"}"#,
+        );
+        let note = codex_quiet_turn(true, "", stream, "", 0).unwrap().unwrap();
+        assert_eq!(note, "[Codex ended its turn without a reply; last step: Running command]");
+        assert!(!note.contains("secret-cmd"));
+
+        let no_items = concat!(
+            r#"{"type":"thread.started"}"#, "\n",
+            r#"{"type":"turn.started"}"#, "\n",
+            r#"{"type":"turn.completed"}"#,
+        );
+        let fallback = codex_quiet_turn(true, "", no_items, "", 0).unwrap().unwrap();
+        assert_eq!(fallback, "[Codex ended its turn without a reply; last step: unknown]");
+    }
+
+    #[test]
+    fn codex_quiet_turn_requires_latest_turn_completion() {
+        for stream in [
+            "",
+            " \n",
+            "not json",
+            r#"{"type":"thread.started"}"#,
+            r#"{"type":"turn.started"}"#,
+            concat!(
+                r#"{"type":"turn.started"}"#, "\n",
+                r#"{"type":"item.completed","item":{"type":"command_execution","command":"secret-cmd"}}"#,
+            ),
+            concat!(
+                r#"{"type":"turn.completed"}"#, "\n",
+                r#"{"type":"turn.started"}"#,
+            ),
+        ] {
+            let error = codex_quiet_turn(true, "", stream, "", 0).unwrap_err();
+            assert!(error.contains("without a successful final result"), "{error}");
+            assert!(!error.contains("secret-cmd"));
+        }
+        let completed = r#"{"type":"turn.completed"}"#;
+        assert!(codex_quiet_turn(true, " \n", completed, "", 0).unwrap().is_some());
+        assert!(codex_quiet_turn(false, "", completed, "", 1).is_err());
+        assert!(codex_quiet_turn(true, "reply", "", "", 0).unwrap().is_none());
+
+        let failed = r#"{"type":"turn.failed","error":{"message":"provider failed"}}"#;
+        let later_failure = [completed, failed].join("\n");
+        assert!(codex_quiet_turn(true, "", &later_failure, "", 0).is_err());
+
+        let started = r#"{"type":"turn.started"}"#;
+        let recovered = [failed, started, completed].join("\n");
+        assert!(codex_quiet_turn(true, "", &recovered, "", 0).unwrap().is_some());
+    }
+
+    #[test]
+    fn codex_trailing_error_with_empty_reply_remains_error() {
+        let trailing_error = concat!(
+            r#"{"type":"item.completed","item":{"type":"command_execution","command":"echo hi"}}"#, "\n",
+            r#"{"type":"turn.completed"}"#, "\n",
+            r#"{"type":"error","message":"stream disconnected"}"#,
+        );
+        let err = codex_quiet_turn(true, "", trailing_error, "", 0).unwrap_err();
+        assert!(err.contains("stream disconnected"), "{err}");
+        assert!(codex_quiet_turn(true, "partial reply", trailing_error, "", 0).unwrap().is_none());
     }
 
     #[test]

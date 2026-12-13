@@ -711,10 +711,8 @@ impl Engine {
 
     /// After a turn ends, waits a little (so the human can step in), then starts another round if
     /// the task board still has open work. See `autocontinue`.
+    /// With Auto-continue off, the same call only runs the completion check.
     fn schedule_auto_continue(self: &Arc<Self>, conv: &str) {
-        if !self.config.get().auto_continue {
-            return;
-        }
         let engine = self.clone();
         let conv = conv.to_string();
         let wait = crate::autocontinue::delay_secs(crate::auto_run::is_on(self.store.dir(), &conv));
@@ -746,8 +744,79 @@ impl Engine {
         }));
     }
 
+    /// The board just reached 100%: before stopping, have one AI compare every request in the
+    /// chat with the board, so nothing the human asked for is silently dropped. The whole shared
+    /// board is judged (localized, nothing filtered out): a task still open under an AI that is
+    /// switched off, out of usage or on another computer means it isn't 100% yet. Returns whether
+    /// a check was started.
+    fn completion_audit(self: &Arc<Self>, conv: &str, members: &[String]) -> bool {
+        // One check at a time: a turn ending and a board change (human edit or linked computer)
+        // can arrive together. Each reloads the chat under the lock, so the second sees the
+        // first's check note and its board fingerprint, and stops.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let events = self.store.load(conv).unwrap_or_default();
+        let events = crate::autocontinue::local_events(&events, members);
+        let mut whole = crate::tasks::load(self.store.dir(), conv);
+        crate::tasks::localize(&mut whole, &prompt::here_slug(), None);
+        if !crate::completion_audit::due(&events, &whole, crate::peer_sync::is_mirror(conv)) {
+            return false;
+        }
+        let usage = crate::usage::load(&self.data);
+        let Some(auditor) =
+            crate::completion_audit::pick(members, |id| usage.agents.get(id).map(|u| u.remaining_percent))
+        else {
+            return false;
+        };
+        match crate::completion_audit::write(&self.store.files_dir(conv), &events, &whole) {
+            Ok(path) => {
+                let name = agents::by_id(&auditor).map_or(auditor.as_str(), |a| a.name);
+                let note = crate::completion_audit::note(&whole, name, &path);
+                self.note_for_targets(conv, &note, vec![auditor]).is_ok()
+            }
+            Err(e) => {
+                eprintln!("completion check: could not write the request list: {e}");
+                false
+            }
+        }
+    }
+
+    /// The shared board changed outside an AI turn: the human edited it, or a linked computer's
+    /// copy was merged. Either can be what brings it to 100%, so run the completion check now,
+    /// whether or not Auto-continue is on. `conv` is the chat the change came from; a merge from a
+    /// linked computer has none, so the most recently active chat this computer owns is checked.
+    /// While a turn runs, its end runs the check instead. Repeats are harmless: `due` skips a
+    /// board fingerprint that already has a check note.
+    pub fn board_changed(self: &Arc<Self>, conv: Option<&str>) {
+        let conv = match conv {
+            Some(conv) => conv.to_string(),
+            None => match self.store.list().into_iter().map(|m| m.id).find(|id| !crate::peer_sync::is_mirror(id)) {
+                Some(conv) => conv,
+                None => return,
+            },
+        };
+        let engine = self.clone();
+        (self.spawn)(Box::pin(async move {
+            engine.audit_outside_turn(&conv);
+        }));
+    }
+
+    fn audit_outside_turn(self: &Arc<Self>, conv: &str) -> bool {
+        if self.busy(conv) {
+            return false;
+        }
+        let members = self.automatic_members(conv, &self.config.get().members);
+        self.completion_audit(conv, &members)
+    }
+
     fn auto_continue(self: &Arc<Self>, conv: &str) {
-        if !self.config.get().auto_continue || self.busy(conv) {
+        if self.busy(conv) {
+            return;
+        }
+        if !self.config.get().auto_continue {
+            // The completion check doesn't depend on Auto-continue: it runs whenever the board
+            // reaches 100%, even when no further automatic rounds will follow.
+            self.audit_outside_turn(conv);
             return;
         }
         let all_members = self.config.get().members;
@@ -776,6 +845,9 @@ impl Engine {
         let members = self.automatic_members(conv, &all_members);
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
+        if self.completion_audit(conv, &members) {
+            return;
+        }
         let eligible = crate::autocontinue::wake(&events, &local, &members, auto_run, |agent| {
             self.store.is_waiting(conv, agent)
         });
@@ -2329,6 +2401,63 @@ mod tests {
             priority: crate::tasks::Priority::Normal, effort: crate::tasks::Effort::Normal, note: None, by: owner.into(), updated: 1,
         };
         crate::tasks::replace(engine.store.dir(), conv, &crate::tasks::Board { tasks: vec![task], next: 2 }).unwrap();
+    }
+
+    fn check_notes(engine: &Engine, conv: &str) -> Vec<Event> {
+        engine.store.load(conv).unwrap().into_iter()
+            .filter(|e| e.sender == council::CONSILIUM && e.text.starts_with(crate::completion_audit::PREFIX))
+            .collect()
+    }
+
+    async fn until_check_note(engine: &Arc<Engine>, conv: &str) {
+        let started = std::time::Instant::now();
+        while check_notes(engine, conv).is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10), "no completion check started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_human_finishing_the_last_task_runs_the_check_even_with_auto_continue_off() {
+        let (app, term, dir) = pair(1);
+        app.config.set_auto_continue(false).unwrap();
+        let conv = app.store.create("human completes").unwrap().id;
+        app.store.append_imported(&conv, "human", "message", vec![], "Please build the thing.", None, None).unwrap();
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        app.board_changed(Some(&conv));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(check_notes(&app, &conv).is_empty(), "an open task means no check");
+        // What `tasks_apply` does when the human ticks the last task done.
+        crate::tasks::apply(app.store.dir(), &conv, "human", &crate::tasks::task_lines("TASK: done #1")).unwrap();
+        app.board_changed(Some(&conv));
+        until_check_note(&app, &conv).await;
+        until_idle(&[&app, &term], &conv).await;
+        // The same board arriving again (UI refresh, peer echo) never repeats the check.
+        app.board_changed(Some(&conv));
+        app.board_changed(None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        until_idle(&[&app, &term], &conv).await;
+        assert_eq!(check_notes(&app, &conv).len(), 1);
+        assert_eq!(check_notes(&app, &conv)[0].to.len(), 1, "one AI does the check");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_computer_finishing_the_last_task_checks_the_newest_owned_chat() {
+        let (app, term, dir) = pair(1);
+        let older = app.store.create("older chat").unwrap().id;
+        app.store.append_imported(&older, "human", "message", vec![], "Old request.", None, None).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let newest = app.store.create("newest chat").unwrap().id;
+        app.store.append_imported(&newest, "human", "message", vec![], "Please build the thing.", None, None).unwrap();
+        // The linked computer's merged copy marks the last task done; the merge has no chat.
+        save_board(&app, &newest, "claude-another-computer", crate::tasks::Status::Done);
+        app.board_changed(None);
+        until_check_note(&app, &newest).await;
+        until_idle(&[&app, &term], &newest).await;
+        assert_eq!(check_notes(&app, &newest).len(), 1);
+        assert!(check_notes(&app, &older).is_empty(), "only one chat is checked per change");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
