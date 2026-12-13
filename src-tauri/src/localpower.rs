@@ -270,7 +270,7 @@ static ENDING: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::C
 /// included), so this cannot return early while a counted group may still be alive.
 fn wait_for_ends() {
     let n = ENDING.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = ENDING.1.wait_while(n, |n| *n > 0);
+    drop(ENDING.1.wait_while(n, |n| *n > 0).unwrap_or_else(|e| e.into_inner()));
 }
 
 /// Whether `id` is a local model whose power this computer controls.
