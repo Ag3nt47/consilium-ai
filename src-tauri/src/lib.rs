@@ -2247,10 +2247,22 @@ pub fn run() {
             app.manage(AppState { engine, security, transcription, live });
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
+            let history_emitter = emitter.clone();
+            peer_sync::set_history_notifier(Box::new(move |events| {
+                let window = history_emitter.clone();
+                let _ = history_emitter.run_on_main_thread(move || {
+                    let _ = window.emit("consilium://history", &events);
+                });
+            }));
             let handler: link::Handler = Arc::new(move |p: &peer_protocol::PeerPacket| {
                 // The conversation journal is authoritative. Queue the visual notification
                 // without putting WebView dispatch on the serial peer delivery worker.
-                if let Some(event) = peer_sync::receive(p) {
+                // History batches already publish every recovered event. Keep their
+                // final event out of live-message speech and other live side effects.
+                if let Some(event) = peer_sync::receive(p).filter(|_| {
+                    !matches!(p.payload.get("kind").and_then(|kind| kind.as_str()),
+                        Some("history" | "chat_sync_page"))
+                }) {
                     let window = emitter.clone();
                     let _ = emitter.run_on_main_thread(move || {
                         let _ = window.emit(EVENT, &event);
@@ -2270,8 +2282,14 @@ pub fn run() {
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
             let deleting = app.state::<AppState>().engine.clone();
+            let retract_emitter = app.handle().clone();
             peer_sync::on_retracted(move |id, gone| {
-                if let Err(error) = apply_deletion(&deleting, id, gone) { eprintln!("linked deletion: {error}"); }
+                // Tell an open window first, so a queued history batch can't show it again.
+                let window = retract_emitter.clone();
+                let deleted = serde_json::json!({ "conversation": id, "id": gone.id });
+                let _ = retract_emitter.run_on_main_thread(move || {
+                    let _ = window.emit("consilium://retracted", &deleted);
+                });                if let Err(error) = apply_deletion(&deleting, id, gone) { eprintln!("linked deletion: {error}"); }
             });
             let emitter = app.handle().clone();
             peer_sync::set_sync_notifier(Box::new(move || {

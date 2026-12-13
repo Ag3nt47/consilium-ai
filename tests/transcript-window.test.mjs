@@ -64,5 +64,45 @@ test("the chat draws the window and not the whole conversation", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.match(app, /visibleEvents\.map\(\(e\) =>/, "the transcript maps over the drawn window");
   assert.doesNotMatch(app, /\{events\.map\(\(e\) =>/, "the transcript must not draw every event");
-  assert.match(app, /setWindowStart\(initialStart\(loaded\.length\)\)/, "opening a conversation sets the window");
+  assert.ok(/setWindowStart\(initialStart\(events\.length\)\)/.test(app), "opening a conversation uses the merged event count");
+});
+
+
+test("a late snapshot draws a bounded merged window before interaction", async () => {
+  const { mergeConversationEvents } = await import("../src/conversation-events.mjs");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8")
+    .replace(/\r\n/g, "\n");
+  const expression = app.match(/const windowStart = ([\s\S]*?);\s*const visibleEvents/);
+  assert.ok(expression, "the render computes its effective window");
+  const renderStart = new Function(
+    "pendingSnapshotWindow", "current", "events", "storedWindowStart", "initialStart",
+    "return (" + expression[1] + ");");
+
+  const persistence = app.match(/useLayoutEffect\(\(\) => \{\s*(if \(!current \|\| pendingSnapshotWindow !== current\) return;[\s\S]*?)\n  \}, \[current, events\.length, pendingSnapshotWindow\]\);/);
+  assert.ok(persistence, "persist the merged window before paint and interaction");
+  const persist = new Function(
+    "current", "pendingSnapshotWindow", "events", "initialStart",
+    "setWindowStart", "setPendingSnapshotWindow", persistence[1]);
+
+  const event = seq => ({
+    id: String(seq), seq, conversation: "chat", sender: "human",
+    kind: "message", text: "message " + seq, requests: [], attachments: [],
+  });
+  const loaded = Array.from({ length: 7599 }, (_, index) => event(index + 1));
+  const merged = mergeConversationEvents(loaded, [event(7600), event(7601)]);
+  let stored = 0;
+  let pending = "chat";
+
+  const first = renderStart(pending, "chat", merged, stored, initialStart);
+  assert.equal(merged.length - first, TRANSCRIPT_WINDOW);
+  persist("chat", pending, merged, initialStart,
+    value => { stored = value; }, value => { pending = value; });
+  assert.equal(pending, null);
+  assert.equal(stored, first);
+  assert.equal(renderStart(pending, "chat", merged, stored, initialStart), first);
+  assert.equal(renderStart(null, "chat", merged, earlierStart(stored), initialStart),
+    first - TRANSCRIPT_STEP);
+  assert.equal(renderStart(null, "chat", merged, startForIndex(stored, 100), initialStart), 92);
+  assert.equal(renderStart("old-chat", "chat", merged, 480, initialStart), 480);
+  assert.equal(renderStart("chat", "chat", merged.slice(0, 30), 7000, initialStart), 0);
 });

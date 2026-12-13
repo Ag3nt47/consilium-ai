@@ -46,7 +46,7 @@ use crate::store::{Event, Store};
 #[path = "chat_reconcile.rs"]
 mod reconcile;
 pub use reconcile::{
-    conversation_sync_status, set_focus_notifier, set_reconnect_notifier, set_sync_notifier,
+    conversation_sync_status, set_focus_notifier, set_history_notifier, set_reconnect_notifier, set_sync_notifier,
     ConversationSyncStatus,
 };
 
@@ -633,22 +633,22 @@ impl Sync {
             self.discard_attachments(&packet.node_id, &shared.attachments);
             return Ok(None);
         }
-        if completed || recovering {
+        {
             // A relay can fail after its append or the app can quit before the receipt save.
             // The journal proves the human message already exists: never invoke its AI wake again.
-            if let Some(event) = self.store.load(&shared.conversation)?.into_iter()
+            if let Some(event) = self.store.load_including_retracted(&shared.conversation)?.into_iter()
                 .find(|event| event.source_event.as_deref() == Some(source.as_str()))
             {
                 if event.sender != "human" || event.text.trim() != crate::redact::scrub(shared.text.trim()) {
                     return Err("relayed source identity disagrees with its journal message".into());
                 }
-                let repaired = if let Err(error) = self.verify_reply_files(&event, &shared.attachments) {
-                    if shared.attachments.is_empty() { return Err(error); }
-                    let files = self.take_attachments(&packet.node_id, &shared.conversation, &shared.attachments)?;
-                    let repaired = self.store.repair_attachments(&event.conversation, &event.id, files)?;
-                    self.verify_reply_files(&repaired, &shared.attachments)?;
-                    Some(repaired)
-                } else { None };
+                let repaired = self.store.repair_attachments(&event.conversation, &event.id, |current| {
+                    if let Err(error) = self.verify_reply_files(current, &shared.attachments) {
+                        if shared.attachments.is_empty() { return Err(error); }
+                        self.take_attachments(&packet.node_id, &shared.conversation, &shared.attachments).map(Some)
+                    } else { Ok(None) }
+                })?;
+                if let Some(repaired) = &repaired { self.verify_reply_files(repaired, &shared.attachments)?; }
                 let mut mirrors = self.mirrors.lock().unwrap();
                 mirrors.filed.insert(packet.id.clone());
                 mirrors.filed.insert(source.clone());
@@ -660,7 +660,8 @@ impl Sync {
                 return Ok(repaired);
             }
             if completed { return Err("completed linked reply is missing from its journal".into()); }
-        } else if self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept {
+        }
+        if !recovering && self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept {
             return Ok(None);
         }
         {
@@ -2076,6 +2077,7 @@ impl Sync {
         }
         let canonical_source = packet.payload.get("source_event").and_then(Value::as_str)
             .filter(|source| source.starts_with("ev:") && source.len() <= 300).map(str::to_string);
+        let me = self.me.lock().unwrap().clone();
         let mut m = self.mirrors.lock().unwrap();
         if m.filed.contains(&packet.id) {
             if let Some(source) = &canonical_source {
@@ -2171,33 +2173,36 @@ impl Sync {
         m.filed.remove(&format!("{LEGACY_PENDING}{}", packet.id));
         m.filed.insert(pending);
         self.save(&m)?;
-        let attachments = self.take_attachments(&packet.node_id, &local, &shared.attachments)?;
-        let event = self.store.append_imported_with_attachments(
-            &local,
-            &shared.sender,
-            &shared.kind,
-            shared.to,
-            &text,
-            attachments,
-            via,
-            Some(stored_source.clone()),
-        )?;
+        let event = match self.store.import_once(
+            &local, &shared.sender, &shared.kind, shared.to, &text, via, &stored_source, Some(&me),
+            || self.take_attachments(&packet.node_id, &local, &shared.attachments),
+        )? {
+            crate::store::ImportResult::Inserted(event) => Some(event),
+            crate::store::ImportResult::Existing(_) | crate::store::ImportResult::Deleted => {
+                self.discard_attachments(&packet.node_id, &shared.attachments);
+                None
+            }
+        };
         m.filed.insert(stored_source);
         self.settle(&mut m, &packet.id, Some(seen))?;
         drop(m);
-        self.reconciliation.changed(&local);
-        // The AIs here answer the human's message too, and read the other computer's AIs.
-        self.notify(&local, &event);
-        Ok(Some(event))
+        if let Some(event) = &event {
+            self.reconciliation.changed(&local);
+            // Only a newly appended message wakes this computer's AIs.
+            self.notify(&local, event);
+        }
+        Ok(event)
     }
 
     /// Files a conversation's earlier messages in its mirror, skipping any already there (by id,
     /// or by sender and text for ones copied before ids were recorded). Returns the last one filed.
     fn file_history(&self, node: &str, local: &str, earlier: Vec<Earlier>, computer: &str) -> Result<Option<Event>, String> {
+        let me = self.me.lock().unwrap().clone();
+        let mut history = reconcile::HistoryBatch::new(reconcile::publish_history);
         let _receiving = self.reconciliation.receiving.lock().unwrap();
         let mut sources = HashSet::new();
         let mut legacy = HashSet::new();
-        for event in self.store.load(local)? {
+        for event in self.store.load_including_retracted(local)? {
             if let Some(source) = event.source_event {
                 sources.insert(source);
             } else {
@@ -2219,7 +2224,12 @@ impl Sync {
                 continue;
             }
             let via = shown_via(&item.sender, &item.via, computer);
-            last = Some(self.store.append_imported(local, &item.sender, "message", item.to, &text, via, Some(seen.clone()))?);
+            if let crate::store::ImportResult::Inserted(event) = self.store.import_once(
+                local, &item.sender, "message", item.to, &text, via, &seen, Some(&me), || Ok(vec![]),
+            )? {
+                history.push(event.clone());
+                last = Some(event);
+            }
             self.mirrors.lock().unwrap().filed.insert(seen);
         }
         self.save(&self.mirrors.lock().unwrap())?;
@@ -2251,7 +2261,7 @@ impl Sync {
         if !legacy && !mirrors.filed.contains(&format!("{PENDING}{packet_id}")) {
             return Ok(false);
         }
-        let events = self.store.load(conversation)?;
+        let events = self.store.load_including_retracted(conversation)?;
         if events.iter().any(|event| event.source_event.as_deref() == Some(source_event)) {
             return Ok(true);
         }
@@ -3411,6 +3421,60 @@ mod tests {
         let texts: Vec<String> = b.store.load(&mirror).unwrap().into_iter().map(|e| e.text).collect();
         assert_eq!(texts, vec!["second", "first", "third"], "each message once, no status notes");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deletion_wins_over_live_and_legacy_history_replays_without_receipts() {
+        let root = std::env::temp_dir().join(format!("peer-deleted-source-{}", uuid::Uuid::new_v4()));
+        let sync = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        let remote = uuid::Uuid::new_v4().to_string();
+        let payload = serde_json::json!({
+            "conversation": remote, "title": "Plans", "id": "message-1",
+            "sender": "human", "kind": "message", "text": "Delete this",
+            "source_event": "ev:node-other/message-1"
+        });
+        let shown = sync.file(&packet("node-other", "first", payload.clone()), "Other computer").unwrap().unwrap();
+        let local = shown.conversation.clone();
+        sync.store.retract(&local, &shown.id).unwrap();
+        let legacy = sync.store.append_imported(&local, "human", "message", vec![],
+            "Old import", Some("Other computer".into()), None).unwrap();
+        sync.store.retract(&local, &legacy.id).unwrap();
+        let log = sync.store.dir().join(format!("{local}.jsonl"));
+        let before = std::fs::read(&log).unwrap();
+        sync.mirrors.lock().unwrap().filed.clear();
+        assert!(sync.file(&packet("node-other", "new-packet", payload), "Other computer").unwrap().is_none());
+        sync.mirrors.lock().unwrap().filed.clear();
+        assert!(sync.file_history("node-other", &local, vec![
+            Earlier { id: "message-1".into(), sender: "human".into(), to: vec![], text: "Delete this".into(), via: None },
+            Earlier { id: "legacy-1".into(), sender: "human".into(), to: vec![], text: "Old import".into(), via: None },
+        ], "Other computer").unwrap().is_none());
+        assert!(sync.store.load(&local).unwrap().is_empty());
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn deletion_wins_over_a_linked_reply_crash_retry() {
+        let root = std::env::temp_dir().join(format!("peer-deleted-reply-{}", uuid::Uuid::new_v4()));
+        let sync = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        *sync.me.lock().unwrap() = "owner-node".into();
+        let c = sync.store.create("Plans").unwrap().id;
+        let source = "ev:mirror-node/reply-1";
+        let saved = sync.store.append_with_attachments_via_source(&c, vec![], "Delete this reply",
+            vec![], Some("Other computer"), Some(source)).unwrap();
+        sync.store.retract(&c, &saved.id).unwrap();
+        sync.mirrors.lock().unwrap().filed.insert(format!("{PENDING_REPLY}{source}"));
+        let log = sync.store.dir().join(format!("{c}.jsonl"));
+        let before = std::fs::read(&log).unwrap();
+        let payload = serde_json::json!({
+            "conversation": c, "title": "Plans", "owner": "owner-node", "id": "reply-1",
+            "sender": "human", "kind": "message", "text": "Delete this reply"
+        });
+        // No relay is installed: a deleted retry must settle without dispatching another turn.
+        assert!(sync.file(&packet("mirror-node", "retry", payload), "Other computer").unwrap().is_none());
+        assert!(sync.store.load(&c).unwrap().is_empty());
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
