@@ -6,8 +6,9 @@
 //! - when an AI here has asked the human something (a `REQUEST:` line) that the human hasn't
 //!   answered and the AI hasn't withdrawn: it pauses with a note saying so, so the chat never just
 //!   goes quiet. Another computer's AIs' requests are answered there and don't hold this one up.
-//!   In an auto-run chat the request is approved on the human's behalf after `DELAY_SECS` (time
-//!   to click Deny first) and work goes on, every time, with no limit;
+//!   In an auto-run chat an ordinary request is approved on the human's behalf after `DELAY_SECS`
+//!   (time to click Deny first) and work goes on, every time, with no limit. Explicit
+//!   `[HUMAN_ONLY]`, install, and elevation requests still wait for the human;
 //! - in a normal chat, after `MAX_ROUNDS` automatic rounds since the human's last message.
 //!   Auto-run has no arbitrary round cap: it carries on while the task board keeps progressing;
 //! - when `IDLE_ROUNDS` automatic rounds in a row changed nothing on the board, which is what
@@ -325,7 +326,8 @@ pub fn decide_with(events: &[Event], board: &Board, auto_run: bool, boxes_pendin
         return Decision::Stop;
     }
     // In an auto-run chat ordinary requests are approved, every time, however many rounds have
-    // run; approvals don't count as rounds. Install and elevation requests still wait for the human.
+    // run; approvals don't count as rounds. Human-only, install, and elevation requests still
+    // wait for the human.
     if !auto_approvable.is_empty() && auto_run {
         let approved = auto_approvable.iter().map(|r| format!("{APPROVED}{}", r.trim())).collect::<Vec<_>>().join("\n");
         return Decision::Continue(format!("{PREFIX}: {AUTO_APPROVED}:\n{approved}\nGo ahead with what you asked."));
@@ -925,6 +927,58 @@ mod tests {
         assert!(note.contains("Approved: publish the fix?"), "{note}");
         events.push(ev(4, 40, CONSILIUM, "system", &note, vec![]));
         assert_eq!(decide(&events, &empty, true), Decision::Stop, "the request is approved only once");
+    }
+
+    #[test]
+    fn human_only_requests_stay_pending_live_and_during_catch_up() {
+        let members = ids(&["claude"]);
+        let b = board(Status::Doing, 1);
+        let requests = [
+            "[HUMAN_ONLY] Is VirtualBox or VMware already installed?",
+            "[HUMAN_ONLY] Publish v0.3.76 without the Security Center?",
+            "[HUMAN_ONLY] Install VirtualBox, including its system drivers?",
+        ];
+
+        for (i, request) in requests.into_iter().enumerate() {
+            let live = vec![
+                ev(1, 10, "human", "message", "go", vec![]),
+                ev(2, 20, "claude", "message", &format!("REQUEST: {request}"), vec![request.to_string()]),
+            ];
+            assert!(targets(&live, &Board::default(), &members, true).is_empty(), "case {i} must not wake its asker");
+            let Decision::Pause(note) = decide(&live, &b, true) else {
+                panic!("case {i} must pause for the human")
+            };
+            assert!(note.contains(request), "{note}");
+            assert!(!note.contains(APPROVED), "{note}");
+
+            // Catch-up scans the full journal. An unrelated human message must not answer an
+            // older human-only request when Auto-run is enabled later.
+            let mut caught_up = live;
+            caught_up.push(ev(3, 30, "human", "message", "unrelated status update", vec![]));
+            let Decision::Pause(note) = decide(&caught_up, &b, true) else {
+                panic!("case {i} must remain pending during catch-up")
+            };
+            assert!(note.contains(request), "{note}");
+
+            caught_up.push(ev(4, 40, "human", "message", &format!("Approved: {request}"), vec![]));
+            assert!(unanswered(&caught_up).is_empty(), "case {i} needs an explicit human answer");
+        }
+    }
+
+    #[test]
+    fn human_only_request_does_not_block_an_ordinary_auto_approval() {
+        let b = board(Status::Doing, 1);
+        let release = "[HUMAN_ONLY] Publish v0.3.76 without the Security Center?";
+        let mut events = vec![
+            ev(1, 10, "human", "message", "go", vec![]),
+            ev(2, 20, "gpt", "message", &format!("REQUEST: {release}"), vec![release.into()]),
+            ev(3, 30, "claude", "message", "REQUEST: continue the local tests?", vec!["continue the local tests?".into()]),
+        ];
+        let Decision::Continue(note) = decide(&events, &b, true) else { panic!("ordinary request should auto-approve") };
+        assert!(note.contains("Approved: continue the local tests?"), "{note}");
+        assert!(!note.contains(release), "{note}");
+        events.push(ev(4, 40, CONSILIUM, "system", &note, vec![]));
+        assert!(matches!(decide(&events, &b, true), Decision::Pause(note) if note.contains(release)));
     }
 
     #[test]

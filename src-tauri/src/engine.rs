@@ -2793,7 +2793,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn enabling_auto_run_after_pause_approves_ordinary_requests_but_keeps_installs_pending() {
+    async fn enabling_auto_run_after_pause_approves_ordinary_requests_but_keeps_manual_requests_pending() {
         let (app, term, dir) = pair(1);
         let conv = app.store.create("auto-run catch-up approvals").unwrap().id;
         save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
@@ -2805,6 +2805,15 @@ mod tests {
                 "message",
                 vec![],
                 "REQUEST: Install jq? INSTALL_COMMAND_JSON: \"pip3 install jq==1.0\"",
+            )
+            .unwrap();
+        app.store
+            .append(
+                &conv,
+                "gpt",
+                "message",
+                vec![],
+                "REQUEST: [HUMAN_ONLY] Publish without the Security Center?",
             )
             .unwrap();
         // Auto-continue paused while Auto-run was off.
@@ -2835,6 +2844,10 @@ mod tests {
         assert!(
             !events.iter().any(|e| e.text.contains("Approved: Install jq?")),
             "install request must still require manual human approval"
+        );
+        assert!(
+            !events.iter().any(|e| e.text.contains("Approved: [HUMAN_ONLY] Publish without the Security Center?")),
+            "explicit human-only request must still require a direct human answer"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

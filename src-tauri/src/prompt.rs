@@ -605,11 +605,19 @@ fn elevated_command_in_request(request: &str) -> Option<String> {
 /// cover only a non-elevated install; elevation still needs an `ELEVATED_COMMAND_JSON` approval.
 pub const INSTALL_GRANT_PREFIX: &str = "install\u{0}";
 
-/// Whether a `REQUEST:` asks for a privileged install or administrator approval that must always
-/// be answered by a real human message rather than Auto-run.
+/// Prefix for a `REQUEST:` whose answer must come from the human, even when Auto-run is on.
+/// Keep this in sync with `requiresHumanApproval` in `src/App.tsx`.
+pub const HUMAN_ONLY_REQUEST_MARKER: &str = "[HUMAN_ONLY]";
+
+/// Whether a `REQUEST:` asks for a privileged install, administrator approval, or an explicit
+/// human-only decision that must always be answered by a real human message rather than Auto-run.
 pub fn requires_human_approval(request: &str) -> bool {
     let lower = request.to_ascii_lowercase();
-    lower.contains(&ELEVATED_COMMAND_MARKER.to_ascii_lowercase())
+    request
+        .trim_start()
+        .get(..HUMAN_ONLY_REQUEST_MARKER.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(HUMAN_ONLY_REQUEST_MARKER))
+        || lower.contains(&ELEVATED_COMMAND_MARKER.to_ascii_lowercase())
         || lower.contains(&crate::toolbox::INSTALL_COMMAND_MARKER.to_ascii_lowercase())
 }
 
@@ -750,7 +758,10 @@ put a [Name] tag on your own message.
 starting with REQUEST: so it is shown to them in red. Ask only what you actually need. The human \
 answers each REQUEST with Approve or Deny buttons, so when you can, phrase it as one question \
 that a yes or no answers; their answer arrives as a message starting \"Approved:\" or \"Denied:\" followed \
-by your request. When a request of yours is no longer needed, withdraw it with a line starting with WITHDRAW: and its text (or WITHDRAW: all), so the human isn't left answering old questions.
+by your request. Auto-run can approve ordinary requests. Prefix the question with `[HUMAN_ONLY]` when only \
+the human can answer it, including facts only they know, a decision that changes release scope, or approval \
+to install system drivers: `REQUEST: [HUMAN_ONLY] <question>`. Such a request stays pending until the human \
+answers it directly. When a request of yours is no longer needed, withdraw it with a line starting with WITHDRAW: and its text (or WITHDRAW: all), so the human isn't left answering old questions.
 - To ask another participant something, @mention them: they see it and answer in the same turn.
 - Participants answer independently and at the same time: nobody waits for a turn, so others may be writing while you are, and messages may arrive while you think. React to whatever is newest.
 - Lines tagged [Consilium] are notes from the app itself (for example an AI that is out of usage and sitting out, or an update). Take them into account; don't reply to Consilium.{add_ai}
@@ -2270,7 +2281,10 @@ mod tests {
         assert!(requires_human_approval(request));
         assert!(requires_human_approval(both));
         assert!(requires_human_approval(r#"Approve? elevated_command_json: "sudo id""#));
+        assert!(requires_human_approval("[HUMAN_ONLY] Is VirtualBox already installed?"));
+        assert!(requires_human_approval("  [human_only] Publish without the Security Center?"));
         assert!(!requires_human_approval("May I push to main?"));
+        assert!(!requires_human_approval("Does this prose mention [HUMAN_ONLY] later?"));
     }
 
     #[test]
@@ -2278,6 +2292,7 @@ mod tests {
         let m = members(&["gpt"]);
         let full = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Unrestricted, memory: None, project_notes: None });
         assert!(full.contains("seek out what you need") && full.contains("INSTALL_COMMAND_JSON"));
+        assert!(full.contains("REQUEST: [HUMAN_ONLY] <question>"));
         let edit = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Edit, memory: None, project_notes: None });
         assert!(!edit.contains("INSTALL_COMMAND_JSON"));
     }
