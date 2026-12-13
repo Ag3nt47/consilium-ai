@@ -4277,7 +4277,7 @@ export default function App() {
               <p>
                 Anything that reaches this chat can propose a command, such as a pasted log or a web page an AI
                 reads, and it will run without you seeing it first. Only this chat is affected: every new chat
-                starts with auto-run off. Turn it off any time with the red Auto-run button next to Request App Update.
+                starts with auto-run off. Turn it off any time with the red Auto-run button above the message box.
               </p>
               <div className="autorun-buttons">
                 <button type="button" className="btn deny" onClick={() => setAutoRunAsk(null)}>Cancel</button>
