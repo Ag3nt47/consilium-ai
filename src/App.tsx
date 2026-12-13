@@ -2718,6 +2718,19 @@ export default function App() {
     }
   }
 
+  /** Sends one scanner's bounded, untrusted evidence to every current council member. Scanner
+   * rules—not AI prose—have already selected any automatic quarantine action; the council only
+   * explains the evidence and safest next step. */
+  async function requestSecurityReview(prompt: string) {
+    if (!current || !members.length) {
+      throw new Error("Open a conversation with at least one council member first.");
+    }
+    await api.send(current, prompt, members.map((member) => member.id), 1);
+    setShowSettings(false);
+    setToast("Security evidence sent to the council for verification");
+    setTimeout(() => setToast(null), 3000);
+  }
+
   // Request Update: install what's already built, or else ask the council to find, build and stage the next one.
   // Every linked computer is asked to update too, first, since installing here quits the app.
   async function requestUpdate() {
@@ -5083,7 +5096,7 @@ export default function App() {
             <div className="section-label">Multi-Computer Sync (Mac &amp; Windows)</div>
             <LinkSettings />
             <div className="section-label">Security scans</div>
-            <SecurityScanSettings />
+            <SecurityScanSettings onReview={requestSecurityReview} />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-application">
                 <h3 id="settings-application">App and updates</h3>

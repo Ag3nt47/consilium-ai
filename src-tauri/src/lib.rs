@@ -72,6 +72,7 @@ mod miner_scan_registry;
 mod startup_check;
 mod safety;
 mod searchpath;
+mod security_center;
 mod security_scan;
 mod store;
 mod tasks;
@@ -148,6 +149,7 @@ fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
 struct AppState {
     engine: Arc<Engine>,
     security: Arc<security_scan::Scanner>,
+    security_center: Arc<security_center::SecurityCenter>,
     transcription: Arc<transcription::Transcriber>,
     /// What the window was last told about each running turn (see `live_turn`).
     live: Arc<live_turns::LiveTurns>,
@@ -1787,6 +1789,54 @@ fn security_scan_run(state: State<AppState>) -> Result<security_scan::ScanStatus
     state.security.request_run()
 }
 
+/// Status of the explicit, temporary-elevation multi-scanner window in Settings.
+#[tauri::command]
+fn security_center_status(state: State<AppState>) -> security_center::SecurityCenterStatus {
+    state.security_center.status()
+}
+
+/// Starts all three scanners together after one visible native administrator prompt. The worker
+/// exits after applying scanner-selected, reversible quarantine actions.
+#[tauri::command]
+fn security_center_start(
+    state: State<AppState>,
+) -> Result<security_center::SecurityCenterStatus, String> {
+    state.security_center.start(state.security.clone())
+}
+
+#[tauri::command]
+fn security_quarantine_status(state: State<AppState>) -> security_center::QuarantineStatus {
+    state.security_center.quarantine()
+}
+
+#[tauri::command]
+async fn security_quarantine_restore(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    overwrite: bool,
+) -> Result<security_center::QuarantineStatus, String> {
+    let center = state.security_center.clone();
+    ui_request::blocking(move || center.restore_quarantine(ids, overwrite)).await
+}
+
+#[tauri::command]
+async fn security_quarantine_delete(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<security_center::QuarantineStatus, String> {
+    let center = state.security_center.clone();
+    ui_request::blocking(move || center.delete_quarantine(ids)).await
+}
+
+#[tauri::command]
+async fn security_network_unblock(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<security_center::QuarantineStatus, String> {
+    let center = state.security_center.clone();
+    ui_request::blocking(move || center.unblock_network(ids)).await
+}
+
 /// Fetches the Bing wallpaper from `index` days ago (0 or omitted = today) and caches it locally,
 /// returning a base64 data URL. Offline, today's request falls back to the newest cached image;
 /// older days have no reliable offline match, so they report nothing instead of a wrong picture.
@@ -2036,6 +2086,12 @@ fn activate_main_window(handle: &AppHandle) {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    if let Err(error) = security_center::pin_worker_executable() {
+        // Pin before any asynchronous work or webview code can run. Security Center refuses
+        // elevation later if this exact already-running executable cannot be preserved.
+        eprintln!("PC Security worker unavailable: {error}");
+    }
     // Admit one GUI per physical folder before any assets or engine code touch it. The
     // default-profile Tauri guard below also interoperates with builds predating this lock.
     #[cfg(windows)]
@@ -2168,6 +2224,7 @@ pub fn run() {
             });
             let engine = Arc::new(Engine::open(&data, ui, spawn)?);
             let security = security_scan::Scanner::open(&data);
+            let security_center = security_center::SecurityCenter::open(&data);
             let transcription = Arc::new(transcription::Transcriber::open(&data));
             announce_update(&engine, &data);
             // End AI turns orphaned by a force-quit or freeze, then resume them. Off the setup
@@ -2203,7 +2260,7 @@ pub fn run() {
                     }
                 });
             }
-            app.manage(AppState { engine, security, transcription, live });
+            app.manage(AppState { engine, security, security_center, transcription, live });
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
             let handler: link::Handler = Arc::new(move |p: &peer_protocol::PeerPacket| {
@@ -2363,6 +2420,12 @@ pub fn run() {
             security_scan_status,
             security_scan_save,
             security_scan_run,
+            security_center_status,
+            security_center_start,
+            security_quarantine_status,
+            security_quarantine_restore,
+            security_quarantine_delete,
+            security_network_unblock,
             messaging_status,
             signal_relay_status,
             messaging_config,

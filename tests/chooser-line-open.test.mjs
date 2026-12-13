@@ -21,6 +21,8 @@ test("the clip ends with the animation, so it never cuts off the box's glow", ()
 test("each theme has its own timing and reduced motion turns it off", () => {
   assert.match(css, /\[data-theme="netrunner"\] \{ --chooser-line-time: 260ms; --chooser-line-ease: steps\(8, end\); \}/);
   assert.match(css, /\[data-theme="retro84"\] \{ --chooser-line-time: 380ms;/);
-  const reduced = css.slice(css.lastIndexOf("@media (prefers-reduced-motion: reduce)"));
-  assert.ok(reduced.includes(":is(.folder-root, .folder-cascade) > .folder-panel") && reduced.includes("animation: none"));
+  assert.match(
+    css,
+    /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?:is\(\.folder-root, \.folder-cascade\) > \.folder-panel,[\s\S]*?animation: none;[\s\S]*?\}/,
+  );
 });

@@ -5851,7 +5851,6 @@ button.attachment {
   .build-badge-text { display: none; }
   .build-badge { gap: 4px; padding: 0 7px 0 5px; }
 }
-
 .reconnect-sync {
   display: inline-flex;
   align-items: center;
@@ -5902,7 +5901,6 @@ button.attachment {
   .reconnect-sync-syncing .reconnect-sync-icon { animation: none; }
 }
 [data-effects="off"] .reconnect-sync-syncing .reconnect-sync-icon { animation: none; }
-
 /* Netrunner and Retro '84: the project chooser's boxes draw in from a line. The first level's line
    rises up from "Choose GitHub project", then opens leftwards into the box; each deeper level's line
    runs out to the side along the bottom, then opens upwards. A short connector bridges the gap.
@@ -5949,3 +5947,101 @@ button.attachment {
     animation: none;
   }
 }
+/* Settings → Check PC Security. Three evidence scanners run together; each card keeps whole-scan
+   progress, current-task progress and the explanation visibly separate. High-confidence changes
+   use the separate reversible quarantine manager. */
+.security-center-open { margin-bottom: 6px; }
+.security-center-backdrop { z-index: 120; padding: 20px; }
+.security-center-modal {
+  width: min(1180px, calc(100vw - 40px));
+  max-width: 1180px;
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+}
+.security-center-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
+.security-center-header h2 { margin-bottom: 4px; }
+.security-center-header p { max-width: 780px; margin: 0; }
+.security-center-actions { display: flex; align-items: center; gap: 12px; margin: 14px 0; flex-wrap: wrap; }
+.security-scanner-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.security-scanner-card {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--panel) 90%, transparent);
+}
+.security-scanner-card > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.security-scanner-card h3 { margin: 0; font-size: 14px; }
+.security-scanner-state {
+  flex: none; padding: 3px 7px; border: 1px solid var(--border); border-radius: 999px;
+  color: var(--muted); font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em;
+}
+.security-scanner-card.state-running .security-scanner-state { color: #38bdf8; border-color: color-mix(in srgb, #38bdf8 60%, var(--border)); }
+.security-scanner-card.state-clean .security-scanner-state { color: #2eff7b; border-color: color-mix(in srgb, #2eff7b 55%, var(--border)); }
+.security-scanner-card:is(.state-attention, .state-unavailable) .security-scanner-state { color: #ffb000; border-color: color-mix(in srgb, #ffb000 55%, var(--border)); }
+.security-scanner-card.state-error .security-scanner-state { color: #fb7185; border-color: color-mix(in srgb, #fb7185 60%, var(--border)); }
+.security-progress { margin: 9px 0; }
+.security-progress-label { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 4px; color: var(--muted); font-size: 10px; }
+.security-progress-label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.security-progress-label b { flex: none; color: var(--text); font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.security-progress-track { height: 5px; overflow: hidden; border-radius: 999px; background: color-mix(in srgb, var(--border) 70%, transparent); }
+.security-progress-track > span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), #38bdf8); transition: width .35s ease; }
+.security-scanner-card.state-clean .security-progress-track > span { background: linear-gradient(90deg, #16a34a, #2eff7b); }
+.security-scanner-card:is(.state-attention, .state-unavailable) .security-progress-track > span { background: linear-gradient(90deg, #f97316, #ffb000); }
+.security-scanner-card.state-error .security-progress-track > span { background: linear-gradient(90deg, #be123c, #fb7185); }
+.security-summary { min-height: 52px; margin: 12px 0; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.security-findings { margin: 10px 0; font-size: 11px; }
+.security-findings summary { cursor: pointer; color: #ffb000; }
+.security-findings ul { max-height: 145px; overflow: auto; padding-left: 18px; }
+.security-findings li { margin: 5px 0; overflow-wrap: anywhere; }
+.security-explainability { min-height: 128px; padding: 10px; border-left: 2px solid var(--accent); border-radius: 6px; background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.security-explainability b { font-size: 10px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
+.security-explainability p { margin: 6px 0 0; font-size: 11px; line-height: 1.5; }
+.security-report { margin: 9px 0; overflow-wrap: anywhere; }
+.security-boundary-note { margin: 14px 0 0; }
+.security-quarantine { margin: 12px 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in srgb, var(--panel) 92%, transparent); }
+.security-quarantine > header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
+.security-quarantine > .security-network-header { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+.security-quarantine h3 { margin: 0 0 2px; font-size: 14px; }
+.security-select-all { display: flex; gap: 6px; align-items: center; font-size: 11px; }
+.security-quarantine-list { max-height: 245px; overflow: auto; border-block: 1px solid var(--border); margin-bottom: 10px; }
+.security-quarantine-item { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 9px; padding: 9px 4px; border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+.security-quarantine-item:last-child { border-bottom: 0; }
+.security-quarantine-item > input { margin-top: 3px; }
+.security-quarantine-item span { min-width: 0; display: grid; gap: 2px; }
+.security-quarantine-item b, .security-quarantine-item small { overflow-wrap: anywhere; }
+.security-quarantine-item b { font-size: 12px; }
+.security-quarantine-item small { color: var(--muted); font-size: 10px; }
+.btn.danger { color: #fecaca; border-color: color-mix(in srgb, #ef4444 62%, var(--border)); background: color-mix(in srgb, #ef4444 13%, transparent); }
+
+[data-theme="glass"] .security-scanner-card {
+  border-color: rgba(255,255,255,.16); border-radius: 16px;
+  background: linear-gradient(145deg, rgba(255,255,255,.09), rgba(255,255,255,.02)), rgba(15,23,42,.48);
+  box-shadow: inset 1px 1px 0 rgba(255,255,255,.11), 0 12px 26px rgba(2,6,23,.22);
+  backdrop-filter: blur(18px) saturate(130%);
+}
+[data-theme="glass"] .security-progress-track > span { box-shadow: 0 0 9px #7dd3fc; }
+[data-theme="glass"] .security-quarantine { border-color: rgba(255,255,255,.16); background: rgba(15,23,42,.42); backdrop-filter: blur(16px) saturate(125%); }
+[data-theme="netrunner"] .security-scanner-card {
+  border-radius: 0; border-color: rgba(0,240,255,.35); background: rgba(9,11,14,.94);
+  clip-path: polygon(0 0, calc(100% - 11px) 0, 100% 11px, 100% 100%, 11px 100%, 0 calc(100% - 11px));
+}
+[data-theme="netrunner"] .security-scanner-card h3,
+[data-theme="netrunner"] .security-explainability b { text-transform: uppercase; letter-spacing: .08em; }
+[data-theme="netrunner"] .security-progress-track { border-radius: 0; background: repeating-linear-gradient(90deg, #1f2a33 0 8px, transparent 8px 11px); }
+[data-theme="netrunner"] .security-progress-track > span { border-radius: 0; background: repeating-linear-gradient(90deg, #00f0ff 0 8px, transparent 8px 11px); transition-timing-function: steps(8, end); }
+[data-theme="netrunner"] .security-quarantine { border-radius: 0; border-color: rgba(0,240,255,.35); background: #090b0e; }
+[data-theme="retro84"] .security-scanner-card {
+  border-color: rgba(255,42,133,.62); border-radius: 7px;
+  background: linear-gradient(145deg, rgba(26,11,46,.96), rgba(59,13,84,.9));
+  box-shadow: 0 0 12px rgba(255,42,133,.25), inset 0 0 10px rgba(0,245,212,.06);
+}
+[data-theme="retro84"] .security-progress-track > span { background: linear-gradient(90deg, #ff2a85, #ffd166, #00f5d4); box-shadow: 0 0 8px rgba(255,42,133,.7); }
+[data-theme="retro84"] .security-explainability { border-color: #00f5d4; background: rgba(0,245,212,.06); }
+[data-theme="retro84"] .security-quarantine { border-color: rgba(255,42,133,.62); background: linear-gradient(145deg, rgba(26,11,46,.96), rgba(59,13,84,.9)); box-shadow: 0 0 10px rgba(255,42,133,.2); }
+
+@media (max-width: 900px) { .security-scanner-grid { grid-template-columns: 1fr; } .security-summary, .security-explainability { min-height: 0; } }
+@media (max-width: 600px) { .security-center-backdrop { padding: 8px; } .security-center-modal { width: calc(100vw - 16px); max-height: calc(100vh - 16px); } .security-center-header { flex-direction: column; } }
+@media (prefers-reduced-motion: reduce) { .security-progress-track > span { transition: none; } }
+[data-effects="off"] .security-progress-track > span { transition: none; box-shadow: none; }
+[data-performance="eco"][data-theme="glass"] .security-scanner-card { backdrop-filter: none; }

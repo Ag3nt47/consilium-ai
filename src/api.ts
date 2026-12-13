@@ -485,6 +485,52 @@ export interface SecurityScanStatus {
   paused_reason: string;
 }
 
+export interface SecurityScannerStatus {
+  id: string;
+  name: string;
+  state: "idle" | "running" | "clean" | "attention" | "unavailable" | "error";
+  overall_percent: number;
+  task_percent: number;
+  current_task: string;
+  summary: string;
+  explanation: string;
+  findings: string[];
+  report_path: string | null;
+  progress_estimated: boolean;
+}
+
+export interface SecurityCenterStatus {
+  running: boolean;
+  started_ms: number;
+  finished_ms: number;
+  scanners: SecurityScannerStatus[];
+}
+
+export interface QuarantineEntry {
+  id: string;
+  original_path: string;
+  detected_by: string;
+  reason: string;
+  action: string;
+  quarantined_ms: number;
+  size: number;
+  status: string;
+}
+
+export interface QuarantineStatus {
+  entries: QuarantineEntry[];
+  total_size: number;
+  network_blocks: NetworkBlockEntry[];
+}
+
+export interface NetworkBlockEntry {
+  id: string;
+  address: string;
+  port: number;
+  reason: string;
+  created_ms: number;
+}
+
 export interface TokenUsage {
   input_tokens: number;
   output_tokens: number;
@@ -933,6 +979,15 @@ const appApi = {
     auto_remove_malicious_extensions?: boolean;
   }) => invoke<SecurityScanStatus>("security_scan_save", { settings }),
   securityScanRun: () => invoke<SecurityScanStatus>("security_scan_run"),
+  securityCenterStatus: () => invoke<SecurityCenterStatus>("security_center_status"),
+  securityCenterStart: () => invoke<SecurityCenterStatus>("security_center_start"),
+  securityQuarantineStatus: () => invoke<QuarantineStatus>("security_quarantine_status"),
+  securityQuarantineRestore: (ids: string[], overwrite = false) =>
+    invoke<QuarantineStatus>("security_quarantine_restore", { ids, overwrite }),
+  securityQuarantineDelete: (ids: string[]) =>
+    invoke<QuarantineStatus>("security_quarantine_delete", { ids }),
+  securityNetworkUnblock: (ids: string[]) =>
+    invoke<QuarantineStatus>("security_network_unblock", { ids }),
   messagingStatus: () => invoke<ConnectorStatus[]>("messaging_status"),
   signalRelayStatus: () => invoke<SignalRelayStatus>("signal_relay_status"),
   /** Messaging settings, phone number masked. */

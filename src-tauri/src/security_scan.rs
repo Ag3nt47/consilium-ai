@@ -28,7 +28,7 @@ const RETRY_DELAY_MS: u64 = 15 * 60 * 1_000;
 const ZERO_BREACH_SHA256: &str = "0b6df5f02c6b13256b735bfb55c1ef0a31ff0c762550910be9f66b4f5090dafb";
 
 fn default_auto_remove() -> bool {
-    true
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,7 +45,7 @@ impl Default for ScanSettings {
         Self {
             enabled: true,
             interval_hours: DEFAULT_INTERVAL_HOURS,
-            auto_remove_malicious_extensions: true,
+            auto_remove_malicious_extensions: false,
         }
     }
 }
@@ -98,7 +98,11 @@ impl Scanner {
         let root = data.join("security");
         let settings_path = root.join("scanner.json");
         let record_path = root.join("last-scan.json");
-        let settings = read_json(&settings_path).unwrap_or_default();
+        let mut settings: ScanSettings = read_json(&settings_path).unwrap_or_default();
+        // Remediation now goes through Security Center's explicit native authorization and
+        // reversible quarantine boundary. Older builds could silently remove a browser extension
+        // after a scan; never carry that setting forward into the safer workflow.
+        settings.auto_remove_malicious_extensions = false;
         let record = read_json(&record_path).unwrap_or_default();
         Arc::new(Self {
             root,
@@ -114,6 +118,20 @@ impl Scanner {
     /// data folder prevents PATH substitution and gives every operating system one layout.
     fn tool_path(&self) -> PathBuf {
         self.root.join("zero-breach/zero-breach-toolkit.py")
+    }
+
+    /// The reviewed scanner and the private folder used by an explicit Security Center run.
+    /// This does not start anything; the caller still creates unique report names and keeps the
+    /// operation read-only.
+    pub(crate) fn manual_scan_paths(&self) -> Result<(PathBuf, PathBuf), String> {
+        let tool = self.tool_path();
+        if !tool.is_file() {
+            return Err(format!("Zero Breach isn't installed at {}", tool.display()));
+        }
+        verify_tool(&tool)?;
+        let reports = self.root.join("reports");
+        private_dir(&reports)?;
+        Ok((tool, reports))
     }
 
     pub fn status(&self) -> ScanStatus {
@@ -152,6 +170,10 @@ impl Scanner {
         next.interval_hours = next
             .interval_hours
             .clamp(MIN_INTERVAL_HOURS, MAX_INTERVAL_HOURS);
+        // Kept in the serialized shape for backwards compatibility. Security Center applies only
+        // high-confidence scanner rules after one visible native authorization, so this older
+        // extension-deletion path remains off.
+        next.auto_remove_malicious_extensions = false;
         write_private_json(&self.settings_path, &next)?;
         *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = next;
         Ok(self.status())
@@ -328,7 +350,7 @@ impl Scanner {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     let code = status.code();
-                    let mut summary = match code {
+                    let summary = match code {
                         Some(0) => "No known indicators or evidence gaps were reported by this scan.".to_string(),
                         Some(2) => "Zero Breach reported one or more actionable matches. Review the private report.".to_string(),
                         Some(3) => "No actionable match was reported, but some evidence could not be checked.".to_string(),
@@ -337,30 +359,6 @@ impl Scanner {
                     };
                     set_private_file(&json);
                     set_private_file(&text);
-                    let auto_remove = self
-                        .settings
-                        .lock()
-                        .map(|s| s.auto_remove_malicious_extensions)
-                        .unwrap_or(true);
-                    if auto_remove && json.is_file() {
-                        if let Ok(outcome) = auto_remove_malicious_extensions(&json) {
-                            if !outcome.removed_ids.is_empty() {
-                                summary = format!(
-                                    "{} Automatically removed {} malicious browser extension(s): {}. Open chrome://extensions and confirm it's gone; reset your search engine if it was changed.",
-                                    summary,
-                                    outcome.removed_ids.len(),
-                                    outcome.removed_ids.join(", ")
-                                );
-                            }
-                            if !outcome.skipped_browsers.is_empty() {
-                                summary = format!(
-                                    "{} Removal of malicious extension(s) in {} deferred until the browser is closed.",
-                                    summary,
-                                    outcome.skipped_browsers.join(", ")
-                                );
-                            }
-                        }
-                    }
                     self.finish(code, summary, Some(text));
                     return;
                 }
@@ -422,7 +420,7 @@ fn scan_load(p: &crate::pressure::SystemPressure) -> u8 {
     }
 }
 
-fn command_for(tool: &Path) -> Command {
+pub(crate) fn command_for(tool: &Path) -> Command {
     if tool
         .extension()
         .and_then(|s| s.to_str())
@@ -435,10 +433,304 @@ fn command_for(tool: &Path) -> Command {
         }
         .unwrap_or_else(|| PathBuf::from("python3"));
         let mut command = Command::new(python);
-        command.args(["-X", "utf8"]).arg(tool);
+        // Isolated mode ignores PYTHON* environment variables and the user site directory.  The
+        // security-center worker also stages the verified script in a root-owned directory before
+        // invoking it, so a same-named module beside the installed copy cannot be imported with
+        // administrator privileges.  `-B` avoids creating root-owned bytecode in either location.
+        command.args(["-I", "-B", "-X", "utf8"]).arg(tool);
         hide_console(command)
     } else {
         hide_console(Command::new(tool))
+    }
+}
+
+#[cfg(windows)]
+fn windows_known_folder_path(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    let mut raw = std::ptr::null_mut();
+    if unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw) } < 0
+        || raw.is_null()
+    {
+        return None;
+    }
+    let mut len = 0;
+    while unsafe { *raw.add(len) } != 0 {
+        len += 1;
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(unsafe {
+        std::slice::from_raw_parts(raw, len)
+    }));
+    unsafe { CoTaskMemFree(raw.cast()) };
+    Some(path)
+}
+
+#[cfg(windows)]
+fn windows_system_directory() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = vec![0_u16; 32_768];
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        PathBuf::from(r"C:\Windows\System32")
+    } else {
+        PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]))
+    }
+}
+
+/// True only when the exact Windows file/directory is not a reparse point, is owned by SYSTEM or
+/// Administrators, and grants no write-like ACE to another identity.  This is deliberately more
+/// restrictive than ordinary Program Files policy because this executable will run elevated.
+#[cfg(windows)]
+pub(crate) fn windows_admin_controlled(path: &Path, directory: bool) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, LocalFree, GENERIC_ALL, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        EqualSid, GetAce, GetAclInformation, IsWellKnownSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
+        ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+        OWNER_SECURITY_INFORMATION, PSID, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+        FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+        OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    };
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if directory {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let trusted = (|| {
+        let mut file: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut file) } == 0
+            || file.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return false;
+        }
+        let mut owner = std::ptr::null_mut();
+        let mut dacl = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        if unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        } != 0
+            || descriptor.is_null()
+            || owner.is_null()
+            || dacl.is_null()
+        {
+            if !descriptor.is_null() {
+                unsafe { LocalFree(descriptor) };
+            }
+            return false;
+        }
+        let trusted_installer_text: Vec<u16> =
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464\0"
+                .encode_utf16()
+                .collect();
+        let mut trusted_installer: PSID = std::ptr::null_mut();
+        let has_trusted_installer = unsafe {
+            ConvertStringSidToSidW(trusted_installer_text.as_ptr(), &mut trusted_installer)
+        } != 0;
+        let trusted_identity = |sid: PSID| {
+            (unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) }) != 0
+                || (unsafe { IsWellKnownSid(sid, WinLocalSystemSid) }) != 0
+                || (has_trusted_installer && (unsafe { EqualSid(sid, trusted_installer) }) != 0)
+        };
+        let result = (|| {
+            if !trusted_identity(owner) {
+                return false;
+            }
+            let mut size: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            } == 0
+            {
+                return false;
+            }
+            let dangerous = GENERIC_ALL
+                | GENERIC_WRITE
+                | DELETE
+                | WRITE_DAC
+                | WRITE_OWNER
+                | FILE_WRITE_DATA
+                | FILE_APPEND_DATA
+                | FILE_WRITE_EA
+                | FILE_WRITE_ATTRIBUTES
+                | FILE_DELETE_CHILD;
+            for index in 0..size.AceCount {
+                let mut raw = std::ptr::null_mut();
+                if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
+                    return false;
+                }
+                let header = unsafe { &*(raw as *const ACE_HEADER) };
+                // An inherit-only CREATOR OWNER rule does not grant its placeholder SID access to
+                // this object. Treating it as a live writer rejects normal protected Program
+                // Files installations without improving the privilege boundary.
+                if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+                    continue;
+                }
+                // ACCESS_ALLOWED, ACCESS_ALLOWED_OBJECT, and their callback variants.
+                if ![0_u8, 5, 9, 11].contains(&header.AceType) {
+                    continue;
+                }
+                let mask = unsafe { *(raw.cast::<u8>().add(4).cast::<u32>()) };
+                if mask & dangerous == 0 {
+                    continue;
+                }
+                if header.AceType != 0 {
+                    return false;
+                }
+                let allowed = unsafe { &*(raw as *const ACCESS_ALLOWED_ACE) };
+                let sid = (&allowed.SidStart as *const u32).cast_mut().cast();
+                if !trusted_identity(sid) {
+                    return false;
+                }
+            }
+            true
+        })();
+        if has_trusted_installer {
+            unsafe { LocalFree(trusted_installer) };
+        }
+        unsafe { LocalFree(descriptor) };
+        result
+    })();
+    unsafe { CloseHandle(handle) };
+    trusted
+}
+
+#[cfg(windows)]
+fn trusted_windows_python() -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86};
+
+    let mut candidates = Vec::new();
+    for root in [
+        windows_known_folder_path(&FOLDERID_ProgramFiles),
+        windows_known_folder_path(&FOLDERID_ProgramFilesX86),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.starts_with("python") {
+                continue;
+            }
+            let directory = entry.path();
+            let executable = directory.join("python.exe");
+            if executable.is_file()
+                && windows_admin_controlled(&directory, true)
+                && windows_admin_controlled(&executable, false)
+            {
+                candidates.push(executable);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.pop()
+}
+
+/// Builds the command used by the short-lived administrator worker.  Privileged execution must
+/// never resolve an interpreter from the requesting user's PATH: same-user malware can replace a
+/// per-user Python while the authorization prompt is open.  Unix installations use the fixed,
+/// operating-system-managed interpreter and a minimal environment. Windows accepts only a
+/// system-wide Program Files interpreter whose owner and ACL are administrator-controlled.
+pub(crate) fn privileged_command_for(tool: &Path, home: &Path) -> Result<Command, String> {
+    if !tool
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("py"))
+    {
+        return Err("the privileged scanner must be the reviewed Python source file".into());
+    }
+
+    #[cfg(windows)]
+    {
+        let python = trusted_windows_python().ok_or(
+            "Zero Breach's elevated pass needs an administrator-managed Program Files Python on Windows; user PATH interpreters are refused.",
+        )?;
+        let system = windows_system_directory();
+        let windows = system.parent().unwrap_or_else(|| Path::new(r"C:\Windows"));
+        let mut command = Command::new(python);
+        command
+            .env_clear()
+            .env("PATH", &system)
+            .env("SystemRoot", windows)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .current_dir(tool.parent().ok_or("the staged scanner has no parent folder")?)
+            .args(["-I", "-B", "-X", "utf8"])
+            .arg(tool);
+        Ok(hide_console(command))
+    }
+
+    #[cfg(unix)]
+    {
+        let python = Path::new("/usr/bin/python3");
+        let metadata = std::fs::symlink_metadata(python)
+            .map_err(|error| format!("The protected Python interpreter is unavailable: {error}"))?;
+        if !metadata.is_file() && !metadata.file_type().is_symlink() {
+            return Err("The protected Python interpreter is not a file.".into());
+        }
+        let resolved = std::fs::canonicalize(python)
+            .map_err(|error| format!("The protected Python interpreter is invalid: {error}"))?;
+        if !resolved.starts_with("/usr") || resolved.starts_with("/usr/local") {
+            return Err(
+                "The protected Python interpreter resolves outside the operating-system Python tree."
+                    .into(),
+            );
+        }
+        let mut command = Command::new(python);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", home)
+            .args(["-I", "-B", "-X", "utf8"])
+            .arg(tool);
+        Ok(hide_console(command))
     }
 }
 
@@ -462,13 +754,20 @@ fn find_program(name: &str) -> Option<PathBuf> {
     })
 }
 
-fn verify_tool(path: &Path) -> Result<(), String> {
-    let bytes =
-        fs::read(path).map_err(|e| format!("Couldn't read the Zero Breach scanner: {e}"))?;
-    let digest = Sha256::digest(bytes);
+pub(crate) fn verify_tool(path: &Path) -> Result<(), String> {
+    verified_tool_bytes(path).map(|_| ())
+}
+
+/// Reads and verifies the exact bytes which a privileged caller can then stage in a trusted
+/// directory.  Returning the verified buffer closes the verify-then-copy race that would exist if
+/// the source path were opened a second time after its digest was checked.
+pub(crate) fn verified_tool_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = fs::read(path)
+        .map_err(|e| format!("Couldn't read the Zero Breach scanner: {e}"))?;
+    let digest = Sha256::digest(&bytes);
     let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     if actual == ZERO_BREACH_SHA256 {
-        Ok(())
+        Ok(bytes)
     } else {
         Err(
             "The Zero Breach scanner doesn't match the reviewed v3.0.2 SHA-256; it will not run."
@@ -497,7 +796,7 @@ fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String
     Ok(())
 }
 
-fn private_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -507,7 +806,7 @@ fn private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn set_private_file(_path: &Path) {
+pub(crate) fn set_private_file(_path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -676,6 +975,7 @@ pub fn is_browser_running(browser: &str, active_processes: &[String]) -> bool {
     })
 }
 
+#[allow(dead_code)]
 pub fn running_processes() -> Result<Vec<String>, String> {
     running_processes_with(sysinfo::System::new())
 }
@@ -724,6 +1024,7 @@ pub fn remove_browser_extensions_safe(
     outcome
 }
 
+#[allow(dead_code)]
 pub fn auto_remove_malicious_extensions_with_processes(
     report_path: &Path,
     active_processes: &[String],
@@ -737,6 +1038,7 @@ pub fn auto_remove_malicious_extensions_with_processes(
     Ok(remove_browser_extensions_safe(&roots, &ids, active_processes))
 }
 
+#[allow(dead_code)]
 pub fn auto_remove_malicious_extensions(report_path: &Path) -> Result<RemovalOutcome, String> {
     let procs = running_processes()?;
     auto_remove_malicious_extensions_with_processes(report_path, &procs)
@@ -744,6 +1046,45 @@ pub fn auto_remove_malicious_extensions(report_path: &Path) -> Result<RemovalOut
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn python_scanner_uses_isolated_mode_without_bytecode() {
+        let command = super::command_for(std::path::Path::new("scanner.py"));
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&args[..4], &["-I", "-B", "-X", "utf8"]);
+        assert_eq!(args.last().map(String::as_str), Some("scanner.py"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn privileged_python_is_fixed_and_does_not_inherit_the_user_path() {
+        let command = super::privileged_command_for(
+            std::path::Path::new("scanner.py"),
+            std::path::Path::new("/Users/security-test"),
+        )
+        .unwrap();
+        assert_eq!(command.get_program(), "/usr/bin/python3");
+        let environment: std::collections::BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            environment.get("PATH").and_then(|value| value.as_deref()),
+            Some("/usr/bin:/bin:/usr/sbin:/sbin")
+        );
+        assert_eq!(
+            environment.get("HOME").and_then(|value| value.as_deref()),
+            Some("/Users/security-test")
+        );
+    }
+
     #[test]
     fn failed_browser_inventory_is_an_error_instead_of_an_empty_process_list() {
         let denied = sysinfo::Error::Io(std::io::ErrorKind::PermissionDenied.into());
@@ -779,6 +1120,7 @@ mod tests {
         let status = scanner.status();
         assert!(!status.enabled);
         assert_eq!(status.interval_hours, MIN_INTERVAL_HOURS);
+        assert!(!status.auto_remove_malicious_extensions);
         let again = Scanner::open(&root);
         assert_eq!(again.status().interval_hours, MIN_INTERVAL_HOURS);
         #[cfg(unix)]
@@ -877,18 +1219,18 @@ mod tests {
     }
 
     #[test]
-    fn settings_round_trip_with_auto_remove_toggle() {
+    fn legacy_auto_remove_setting_is_forced_off() {
         let root =
             std::env::temp_dir().join(format!("consilium-sec-test-{}", uuid::Uuid::new_v4()));
         let scanner = Scanner::open(&root);
         let status = scanner.status();
-        assert!(status.auto_remove_malicious_extensions);
+        assert!(!status.auto_remove_malicious_extensions);
 
         scanner
             .save_settings(ScanSettings {
                 enabled: true,
                 interval_hours: 48,
-                auto_remove_malicious_extensions: false,
+                auto_remove_malicious_extensions: true,
             })
             .unwrap();
 

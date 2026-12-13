@@ -1,10 +1,11 @@
-//! Report-only crypto-miner check for the startup report, on Windows, macOS and Linux.
+//! Crypto-miner evidence readers for the explicit Security Center, on Windows, macOS and Linux.
 //!
 //! It looks in four places: running processes (program names and command lines), established
 //! connections to common mining-pool ports, startup entries (launch agents, systemd units, cron,
 //! Run keys, scheduled tasks, startup folders) and miner programs left in a few writable folders.
-//! It never stops, deletes, moves or quarantines anything: what it finds goes in the report and the
-//! person decides what to do.
+//! The ordinary readers remain report-only. Separate strict selectors return only exact known-miner
+//! process, user-startup and process-correlated pool-connection candidates; Security Center applies
+//! its own administrator-owned, reversible quarantine/firewall boundary to those candidates.
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -67,6 +68,25 @@ enum Kind {
 struct Finding {
     kind: Kind,
     text: String,
+}
+
+/// A high-confidence automatic-remediation target. Pool ports, startup text, files that merely
+/// share a miner-like name, and marker-only command lines remain evidence for human review.
+#[derive(Debug, Clone)]
+pub struct RemediationCandidate {
+    pub path: PathBuf,
+    pub reason: String,
+    pub pid: Option<u32>,
+}
+
+/// One established outbound connection owned by an exact known miner process.  Common pool ports
+/// alone remain low-confidence evidence and are never returned here.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub struct NetworkBlockCandidate {
+    pub address: IpAddr,
+    pub port: u16,
+    pub reason: String,
 }
 
 fn stem(name: &str) -> String {
@@ -153,6 +173,150 @@ fn process_findings(deadline: Instant) -> (Vec<Finding>, bool) {
         }
     }
     (found, complete && Instant::now() < deadline)
+}
+
+/// Re-runs only the strict selector after the evidence scan: a currently running executable whose
+/// own file name exactly matches a known miner program. The caller still rejects protected paths,
+/// links and signed system software before applying reversible quarantine.
+pub fn remediation_candidates() -> Vec<RemediationCandidate> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut out = Vec::new();
+    if let Ok(mut system) = System::new() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        );
+        for (pid, process) in system.processes() {
+            let Some(executable) = process.exe() else {
+                continue;
+            };
+            if executable
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_miner_name)
+            {
+                out.push(RemediationCandidate {
+                    path: executable.to_path_buf(),
+                    reason: format!(
+                        "Running executable has an exact known miner program name (PID {})",
+                        pid.as_u32()
+                    ),
+                    pid: Some(pid.as_u32()),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.dedup_by(|a, b| a.path == b.path);
+    out
+}
+
+/// Startup files in the requesting user's own persistence folders whose bounded contents contain
+/// an exact miner program name or mining-protocol marker.  System launch daemons are deliberately
+/// excluded from automatic action even during an elevated scan; they remain evidence for review.
+/// Security Center moves these files into its reversible administrator-owned vault.
+pub fn startup_remediation_candidates() -> Vec<RemediationCandidate> {
+    let Some(home) = home().and_then(|path| std::fs::canonicalize(path).ok()) else {
+        return Vec::new();
+    };
+    let deadline = Instant::now() + FOLDER_TIMEOUT;
+    let mut files = Vec::new();
+    for root in startup_locations() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Ok(root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if !root.starts_with(&home) {
+            continue;
+        }
+        let _ = files_under_until(&root, 2, &mut files, deadline);
+    }
+    let mut out = Vec::new();
+    for path in files {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        let (bytes, complete) = read_limited_until(&path, deadline);
+        if !complete {
+            continue;
+        }
+        if let Some(marker) = marker_in(&bytes) {
+            out.push(RemediationCandidate {
+                path,
+                reason: format!(
+                    "User startup entry contains the exact miner indicator {}",
+                    short(marker)
+                ),
+                pid: None,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.dedup_by(|a, b| a.path == b.path);
+    out
+}
+
+/// Correlates macOS `lsof` process records with established remote endpoints.  A firewall block is
+/// proposed only when both sides of the strict rule match: the owning command is an exact known
+/// miner name and the public remote endpoint uses a known mining-pool port.
+#[cfg(target_os = "macos")]
+pub fn network_remediation_candidates() -> Vec<NetworkBlockCandidate> {
+    let Ok(bytes) = run_until(
+        Path::new("/usr/sbin/lsof"),
+        &["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fpcn"],
+        Instant::now() + COMMAND_TIMEOUT,
+    ) else {
+        return Vec::new();
+    };
+    parse_lsof_network_candidates(&String::from_utf8_lossy(&bytes))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_network_candidates(text: &str) -> Vec<NetworkBlockCandidate> {
+    let mut command = String::new();
+    let mut out = BTreeSet::new();
+    for line in text.lines() {
+        match line.chars().next() {
+            Some('p') => command.clear(),
+            Some('c') => command = line[1..].to_string(),
+            Some('n') if is_miner_name(&command) => {
+                let Some(remote) = line[1..].rsplit_once("->").map(|(_, remote)| remote) else {
+                    continue;
+                };
+                let Some((address, port)) = split_address(remote) else {
+                    continue;
+                };
+                if is_public(address) && POOL_PORTS.contains(&port) {
+                    out.insert((address, port, command.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out.into_iter()
+        .map(|(address, port, command)| NetworkBlockCandidate {
+            address,
+            port,
+            reason: format!(
+                "Known miner process {} has an established mining-pool connection",
+                short(&command)
+            ),
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn network_remediation_candidates() -> Vec<NetworkBlockCandidate> {
+    Vec::new()
 }
 
 /// Whether this process supplied enough metadata to apply every process rule.
@@ -767,31 +931,47 @@ fn summarize(mut findings: Vec<Finding>, unread: &[&str]) -> Vec<Line> {
     lines
 }
 
-/// Runs the whole scan. Blocking; call it off the async runtime.
-pub fn lines() -> Vec<Line> {
-    lines_until(Instant::now() + SCAN_TIMEOUT)
+#[cfg(test)]
+fn lines_until(deadline: Instant) -> Vec<Line> {
+    lines_until_with_progress(deadline, &mut |_, _, _| {})
 }
 
-fn lines_until(deadline: Instant) -> Vec<Line> {
+/// Runs the bounded read-only scan and reports which evidence source is active. The OS readers do
+/// not expose byte-level progress, so current-task progress moves at each evidence boundary.
+pub fn lines_with_progress(mut progress: impl FnMut(&str, u8, u8)) -> Vec<Line> {
+    lines_until_with_progress(Instant::now() + SCAN_TIMEOUT, &mut progress)
+}
+
+fn lines_until_with_progress(
+    deadline: Instant,
+    progress: &mut impl FnMut(&str, u8, u8),
+) -> Vec<Line> {
     let mut findings = Vec::new();
     let mut unread = Vec::new();
 
+    progress("Running processes", 0, 0);
     let (processes, processes_complete) = process_findings(deadline);
     findings.extend(processes);
     if !processes_complete {
         unread.push("running processes");
     }
+    progress("Running processes", 25, 100);
 
+    progress("Active network connections", 25, 0);
     let (connections, connections_complete) = connection_findings(deadline);
     findings.extend(connections);
     if !connections_complete {
         unread.push("network connections");
     }
+    progress("Active network connections", 50, 100);
 
+    progress("Startup and persistence entries", 50, 0);
     let (startup, startup_unread) = startup_findings(deadline);
     findings.extend(startup);
     unread.extend(startup_unread);
+    progress("Startup and persistence entries", 75, 100);
 
+    progress("Common drop folders", 75, 0);
     let (files, files_complete) = file_findings(deadline);
     findings.extend(files);
     if !files_complete {
@@ -800,12 +980,25 @@ fn lines_until(deadline: Instant) -> Vec<Line> {
     if Instant::now() >= deadline {
         unread.push("scan time budget reached");
     }
+    progress("Common drop folders", 100, 100);
     summarize(findings, &unread)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_blocks_require_both_a_known_miner_owner_and_pool_endpoint() {
+        let candidates = parse_lsof_network_candidates(
+            "p10\ncxmrig\nn127.0.0.1:50000->203.0.113.8:3333\n\
+             p11\ncSafari\nn127.0.0.1:50001->203.0.113.9:3333\n\
+             p12\ncxmrig\nn127.0.0.1:50002->203.0.113.10:443\n",
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].address.to_string(), "203.0.113.8");
+        assert_eq!(candidates[0].port, 3333);
+    }
 
     #[test]
     fn expired_scan_reports_incomplete_coverage() {
