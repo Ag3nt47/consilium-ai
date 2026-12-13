@@ -5155,6 +5155,17 @@ button.attachment {
   transition: color 0.15s ease, transform 0.2s ease;
 }
 .folder-row.open .folder-chevron { color: var(--accent); transform: translateX(-2px); }
+/* GitHub checks light per published project in the chooser. */
+.folder-ci {
+  width: 8px; height: 8px; flex: 0 0 8px; border-radius: 50%; background: color-mix(in srgb, var(--muted) 55%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--bg, #000) 40%, transparent); transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+.folder-ci.ci-pass { background: #22c55e; box-shadow: 0 0 6px color-mix(in srgb, #22c55e 55%, transparent); }
+.folder-ci.ci-fail { background: #ef4444; box-shadow: 0 0 6px color-mix(in srgb, #ef4444 55%, transparent); cursor: pointer; }
+.folder-ci.ci-running { background: #f59e0b; animation: ci-pulse 1.2s ease-in-out infinite; }
+.folder-ci.ci-loading { animation: ci-pulse 1.6s ease-in-out infinite; }
+.folder-row:hover .folder-ci { transform: scale(1.25); }
+@media (prefers-reduced-motion: reduce) { .folder-ci { animation: none !important; transition: none; } }
 .folder-note { padding: 8px; color: var(--muted); font-size: 12px; }
 .folder-note.error { color: var(--danger, #e66); }
 .folder-cascade { position: absolute; right: calc(100% + 8px); bottom: 0; }

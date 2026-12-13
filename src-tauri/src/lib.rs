@@ -6,6 +6,7 @@ mod agents;
 mod apiagent;
 mod attach;
 mod autocontinue;
+mod completion_audit;
 mod azure_speech;
 mod bench;
 mod bluetooth;
@@ -75,6 +76,8 @@ mod security_center;
 mod security_scan;
 mod store;
 mod tasks;
+mod task_balance;
+mod task_reservations;
 mod runbooks;
 mod toolbox;
 mod transcription;
@@ -676,6 +679,7 @@ async fn tasks_apply(state: State<'_, AppState>, id: String, op: tasks::Op) -> R
             engine.ui.task_board_changed();
             engine.note(&id, &note)?;
             peer_sync::share_board(&id);
+            engine.board_changed(Some(&id));
         }
         Ok(tasks::load(dir, &id))
     }).await
@@ -1529,6 +1533,15 @@ async fn project_tree(workspace: Option<String>, path: Option<String>) -> Result
         .map_err(|e| e.to_string())?
 }
 
+/// GitHub checks for the projects the update menu's chooser is showing, for their status dots.
+#[tauri::command]
+async fn ci_status_of(workspace: Option<String>, paths: Vec<String>) -> Vec<ci::CiStatus> {
+    let Some(folder) = workspace.filter(|w| !w.is_empty()) else { return Vec::new() };
+    tauri::async_runtime::spawn_blocking(move || ci::for_paths(std::path::Path::new(&folder), &paths))
+        .await
+        .unwrap_or_default()
+}
+
 /// Every GitHub project under `root`, for the update button's "Update All".
 #[tauri::command]
 async fn github_projects(root: String) -> Result<Vec<project_tree::GithubProject>, String> {
@@ -2282,6 +2295,7 @@ pub fn run() {
             project_tree,
             github_projects,
             ci_status,
+            ci_status_of,
             ingest_repo,
             run_command,
             update_available,
