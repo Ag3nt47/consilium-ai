@@ -187,62 +187,114 @@ export function TaskBoardPanel({
         <>
           <ul className="task-list">
             {tasks.map((t) => (
-              <li key={t.id} className={`task-item ${t.status}`} title={t.note ? `Blocked: ${t.note}` : undefined}>
-                <input
-                  type="checkbox"
-                  checked={t.status === "done"}
-                  onChange={() => apply(t.status === "done" ? { op: "reopen", task: `#${t.id}` } : { op: "done", task: `#${t.id}` })}
-                  title={t.status === "done" ? "Mark as not done" : "Mark as done"}
-                />
-                <span className="task-text">
-                  <span className="task-title">
-                    #{t.id} {t.title}
-                  </span>
-                  <span className="task-meta">
-                    {t.owner && <span className="task-dot" style={{ backgroundColor: participantColor(t.owner, people) }} />}
-                    {STATUS_LABEL[t.status]}
-                    {t.priority && t.priority !== "normal" ? ` · ${t.priority} priority` : ""}
-                    {t.effort && t.effort !== "normal" ? " \u00b7 " + t.effort + " effort" : ""}
-                    {t.owner ? ` · ${nameOf(t.owner)}` : ""}
-                  </span>
-                </span>
-                <select
-                  className="task-assign"
-                  value=""
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    if (v === "__drop") {
-                      if (t.status !== "done") setError("Complete this task before removing it from the shared board.");
-                      else apply({ op: "drop", task: `#${t.id}` });
-                    }
-                    else if (v.startsWith("__effort_")) {
-                      const effort = EFFORTS.find((entry) => v === "__effort_" + entry);
-                      if (effort) apply({ op: "effort", task: "#" + t.id, effort });
-                    }
-                    else if (v.startsWith("__priority_")) {
-                      const priority = PRIORITIES.find((entry) => v === `__priority_${entry}`);
-                      if (priority) apply({ op: "priority", task: `#${t.id}`, priority });
-                    } else if (v) apply({ op: "hand", task: `#${t.id}`, to: v });
-                  }}
-                  title={t.status === "done" ? "Assign, prioritize, or remove this completed task" : "Assign or prioritize; complete this task before removing it"}
-                  aria-label={`Change task ${t.id}`}
-                >
-                  <option value="">⋯</option>
-                  {people.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      Give to {p.name}
-                    </option>
-                  ))}
-                  {PRIORITIES.filter((priority) => priority !== (t.priority ?? "normal")).map((priority) => (
-                    <option key={priority} value={`__priority_${priority}`}>Set {priority} priority</option>
-                  ))}
-                  {EFFORTS.filter((effort) => effort !== (t.effort ?? "normal")).map((effort) => (
-                    <option key={effort} value={"__effort_" + effort}>Set {effort} effort</option>
-                  ))}
-                  <option value="__drop" disabled={t.status !== "done"}>
-                    {t.status === "done" ? "Remove completed task" : "Complete before removing"}
-                  </option>
-                </select>
+              <li key={t.id} className={`task-item ${t.status}`}>
+                <details className="task-tree-item">
+                  <summary
+                    className="task-tree-summary"
+                    title={t.note ? `Blocked: ${t.note}` : `Open actions for task ${t.id}`}
+                  >
+                    <span className="task-tree-state" aria-hidden="true">
+                      {t.status === "done" ? "✓" : t.status === "doing" ? "●" : t.status === "blocked" ? "!" : "○"}
+                    </span>
+                    <span className="task-text">
+                      <span className="task-title">#{t.id} {t.title}</span>
+                      <span className="task-meta">
+                        {t.owner && <span className="task-dot" style={{ backgroundColor: participantColor(t.owner, people) }} />}
+                        {STATUS_LABEL[t.status]}
+                        {t.priority && t.priority !== "normal" ? ` · ${t.priority} priority` : ""}
+                        {t.effort && t.effort !== "normal" ? ` · ${t.effort} effort` : ""}
+                        {t.owner ? ` · ${nameOf(t.owner)}` : ""}
+                      </span>
+                    </span>
+                    <span className="task-tree-chevron" aria-hidden="true">›</span>
+                  </summary>
+                  <div className="task-tree-children" role="group" aria-label={`Actions for task ${t.id}`}>
+                    <button
+                      type="button"
+                      className="task-tree-action"
+                      onClick={() => void apply(t.status === "done" ? { op: "reopen", task: `#${t.id}` } : { op: "done", task: `#${t.id}` })}
+                    >
+                      <span aria-hidden="true">{t.status === "done" ? "↺" : "✓"}</span>
+                      {t.status === "done" ? "Reopen task" : "Mark done"}
+                    </button>
+                    <details className="task-tree-branch">
+                      <summary>
+                        <span aria-hidden="true">♟</span>
+                        Assign{t.owner ? ` · ${nameOf(t.owner)}` : ""}
+                        <span className="task-tree-chevron" aria-hidden="true">›</span>
+                      </summary>
+                      <div className="task-tree-branch-children" role="group" aria-label={`Assign task ${t.id}`}>
+                        {people.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            className="task-tree-action"
+                            disabled={t.owner === p.id}
+                            onClick={() => void apply({ op: "hand", task: `#${t.id}`, to: p.id })}
+                          >
+                            <span className="task-dot" style={{ backgroundColor: participantColor(p.id, people) }} aria-hidden="true" />
+                            {p.name}{t.owner === p.id ? " · current" : ""}
+                          </button>
+                        ))}
+                      </div>
+                    </details>
+                    <details className="task-tree-branch">
+                      <summary>
+                        <span aria-hidden="true">◆</span>
+                        Priority · {t.priority ?? "normal"}
+                        <span className="task-tree-chevron" aria-hidden="true">›</span>
+                      </summary>
+                      <div className="task-tree-branch-children" role="group" aria-label={`Set priority for task ${t.id}`}>
+                        {PRIORITIES.map((nextPriority) => (
+                          <button
+                            key={nextPriority}
+                            type="button"
+                            className="task-tree-action"
+                            disabled={(t.priority ?? "normal") === nextPriority}
+                            onClick={() => void apply({ op: "priority", task: `#${t.id}`, priority: nextPriority })}
+                          >
+                            <span aria-hidden="true">{(t.priority ?? "normal") === nextPriority ? "✓" : "○"}</span>
+                            {nextPriority[0].toUpperCase() + nextPriority.slice(1)}
+                          </button>
+                        ))}
+                      </div>
+                    </details>
+                    <details className="task-tree-branch">
+                      <summary>
+                        <span aria-hidden="true">◈</span>
+                        Effort · {t.effort ?? "normal"}
+                        <span className="task-tree-chevron" aria-hidden="true">›</span>
+                      </summary>
+                      <div className="task-tree-branch-children" role="group" aria-label={`Set effort for task ${t.id}`}>
+                        {EFFORTS.map((nextEffort) => (
+                          <button
+                            key={nextEffort}
+                            type="button"
+                            className="task-tree-action"
+                            disabled={(t.effort ?? "normal") === nextEffort}
+                            onClick={() => void apply({ op: "effort", task: `#${t.id}`, effort: nextEffort })}
+                          >
+                            <span aria-hidden="true">{(t.effort ?? "normal") === nextEffort ? "✓" : "○"}</span>
+                            {nextEffort[0].toUpperCase() + nextEffort.slice(1)}
+                          </button>
+                        ))}
+                      </div>
+                    </details>
+                    <button
+                      type="button"
+                      className="task-tree-action danger"
+                      disabled={t.status !== "done"}
+                      title={t.status === "done" ? "Remove this completed task" : "Complete this task before removing it"}
+                      onClick={() => {
+                        if (t.status !== "done") setError("Complete this task before removing it from the shared board.");
+                        else void apply({ op: "drop", task: `#${t.id}` });
+                      }}
+                    >
+                      <span aria-hidden="true">×</span>
+                      {t.status === "done" ? "Remove completed task" : "Complete before removing"}
+                    </button>
+                  </div>
+                </details>
               </li>
             ))}
           </ul>

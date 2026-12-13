@@ -11,7 +11,11 @@ test("GlassOS uses spatial glass surfaces, pill controls and tabular telemetry",
   assert.match(css, /\[data-theme="glass"\] :is\(\.sidebar,[\s\S]*backdrop-filter:\s*blur\(24px\) saturate\(145%\)/);
   assert.match(css, /\[data-theme="glass"\] :is\(\.chip,[\s\S]*border-radius:\s*999px;/);
   assert.match(css, /\[data-theme="glass"\] :is\(\.brand-version,[\s\S]*font-variant-numeric:\s*tabular-nums;/);
-  assert.match(css, /\[data-theme="glass"\] \.agent:hover[\s\S]*translateY\(-2px\)/);
+  // Council cards glow on hover but never lift: a translated glass card inside the clipping
+  // council list was torn by WebKit (cut off on the right and below the pointer).
+  assert.match(css, /\[data-theme="glass"\] \.sidebar \.agent:hover[^{]*\{[^}]*box-shadow/);
+  assert.doesNotMatch(css, /\.agent:hover[^{]*\{[^}]*transform:\s*translate/);
+  assert.match(css, /\.sidebar \.agent-list \{ padding: 4px; margin: -4px; \}/);
 });
 
 test("Netrunner uses chamfered HUD panels, micro tags and segmented telemetry", () => {

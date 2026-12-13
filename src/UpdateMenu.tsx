@@ -14,7 +14,8 @@ const OPEN_DELAY = 90;
 const CLOSE_DELAY = 320;
 const EXPAND_DELAY = 140;
 
-/** Folder listings, kept for the session: the tree changes rarely and hovering re-asks often. */
+/** Folder listings, kept while the menu stays open (hovering re-asks often). Opening the menu
+ *  clears them, so a project cloned or created since the last look shows up. */
 const listings = new Map<string, Promise<ProjectEntry[]>>();
 function listFolder(workspace: string, path?: string): Promise<ProjectEntry[]> {
   const key = `${workspace}\u0000${path ?? ""}`;
@@ -281,6 +282,14 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
     window.clearTimeout(openTimer.current);
     openTimer.current = window.setTimeout(() => setOpen(true), OPEN_DELAY);
   };
+
+  // Every time the menu opens, re-read the folders and GitHub checks instead of reusing the
+  // last answers: new clones and fresh check results appear without restarting Consilium.
+  useEffect(() => {
+    if (!open) return;
+    listings.clear();
+    ciFor.clear();
+  }, [open]);
   const leave = () => {
     window.clearTimeout(openTimer.current);
     window.clearTimeout(closeTimer.current);
