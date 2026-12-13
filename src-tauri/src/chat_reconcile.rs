@@ -240,11 +240,20 @@ fn waiting_tasks(board: &crate::tasks::Board, peer: &str) -> (Vec<String>, Vec<S
             continue;
         }
         let Some(owner) = task.owner.as_deref() else { continue };
-        let label = format!("#{} {} ({})", task.id, task.title, owner_name(owner));
+        let label = |name: String| format!("#{} {} ({})", task.id, task.title, name);
         if crate::agents::by_id(owner).is_some() {
-            here.push(label);
-        } else if owner.ends_with(&suffix) && crate::tasks::owner_agent(owner).is_some() {
-            there.push(label);
+            here.push(label(owner_name(owner)));
+        } else if let Some(agent) = owner.strip_suffix(&suffix) {
+            // The peer's own AIs may not be registered here (a Windows-only local model such
+            // as "qwen4"), so name them by their bare id instead of dropping the task.
+            if agent.is_empty() || agent.eq_ignore_ascii_case("human") {
+                continue;
+            }
+            let name = match crate::tasks::owner_agent(owner) {
+                Some(_) => owner_name(owner),
+                None => agent.to_string(),
+            };
+            there.push(label(name));
         }
     }
     (there, here)
@@ -1450,9 +1459,11 @@ mod tests {
                 task(30, "Store Qwen4-35B-A3B", Some("gpt-msi-agent47"), Todo),
                 task(31, "Someone else's", Some("gpt-other-pc"), Todo),
                 task(32, "Unowned", None, Todo),
+                task(33, "Serve Qwen4 locally", Some("qwen4-msi-agent47"), Todo),
+                task(34, "Human's own", Some("human-msi-agent47"), Todo),
                 task(25, "Release", Some("gpt-msi-agent47"), Done),
             ],
-            next: 32,
+            next: 34,
         };
         let changes = TaskChanges {
             generation: 1,
@@ -1470,7 +1481,7 @@ mod tests {
              While apart: 1 task(s) added, 1 completed, and 0 dropped.\n\
              - Added: #30 Store Qwen4-35B-A3B\n\
              - Completed: #25 Release\n\
-             Waiting on MSI-AGENT47: #30 Store Qwen4-35B-A3B (ChatGPT)\n\
+             Waiting on MSI-AGENT47: #30 Store Qwen4-35B-A3B (ChatGPT); #33 Serve Qwen4 locally (qwen4)\n\
              Waiting on this computer: #29 Local-model power (Claude)"
         );
         let waiting_only = reconnect_board_text("MSI-AGENT47", None, &board).unwrap();
