@@ -264,6 +264,16 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
         "--publisher", "acme", "--key", "main-1", "--out", pkgPath],
       { encoding: "utf8", stdio: "pipe" },
     );
+    for (const [invalid, pattern] of [
+      [plainManifest.replace('"schema_version":1', '"schema_version":1.0'), /schema_version must be written as the integer 1/],
+      [plainManifest.replace('"schema_version":1', '"schema_version":1e0'), /schema_version must be written as the integer 1/],
+      [plainManifest.replace('"name":"Demo 🚀 Tool"', '"name":"First","na\\u006de":"Demo 🚀 Tool"'), /Duplicate field "name"/],
+      [plainManifest.replace('"prompt":"Run check."', '"prompt":"First","prompt":"Run check."'), /Duplicate field "prompt"/],
+    ]) {
+      assert.notEqual(invalid, plainManifest);
+      writeFileSync(manifestPath, invalid);
+      assert.throws(signBoundary, pattern);
+    }
     writeFileSync(manifestPath, exactManifest);
     signBoundary();
     const boundaryPackage = JSON.parse(readFileSync(pkgPath, "utf8"));
@@ -277,6 +287,14 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
       ["scripts/module-package.mjs", "verify", "--package", pkgPath, "--public-key", pubJson.public_key],
       { encoding: "utf8", stdio: "pipe" },
     );
+    for (const [invalid, pattern] of [
+      [exactPackage.replace('"package_version":1', '"package_version":1e0'), /package_version must be written as the integer 1/],
+      [exactPackage.replace('"key_id":"main-1"', '"key_id":"other","key_id":"main-1"'), /Duplicate field "key_id"/],
+    ]) {
+      assert.notEqual(invalid, exactPackage);
+      writeFileSync(pkgPath, invalid.trimEnd());
+      assert.throws(verifyBoundary, pattern);
+    }
     writeFileSync(pkgPath, exactPackage);
     assert.equal(JSON.parse(verifyBoundary()).manifest.id, "demo-tool");
     writeFileSync(pkgPath, exactPackage + " ");

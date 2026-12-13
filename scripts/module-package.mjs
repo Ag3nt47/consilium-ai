@@ -175,11 +175,41 @@ function validateExtension(value) {
   }
 }
 
+// JSON.parse accepts duplicate names and normalizes 1.0 and 1e0 to the number 1.
+// The Rust installer rejects both spellings for typed version fields. Scan property
+// tokens after JSON.parse validates the syntax so the signed input stays byte-for-byte.
+function parseModuleJson(source, versionField) {
+  const parsed = JSON.parse(source);
+  const scopes = [];
+  let previous;
+  for (const match of source.matchAll(/"(?:[^"\\]|\\[\s\S])*"|[{}\[\]:]/gu)) {
+    const token = match[0];
+    if (token === "{") {
+      scopes.push(new Set());
+    } else if (token === "[") {
+      scopes.push(null);
+    } else if (token === "}" || token === "]") {
+      scopes.pop();
+    } else if (token === ":") {
+      const name = JSON.parse(previous);
+      const fields = scopes.at(-1);
+      if (fields.has(name)) throw new Error("Duplicate field " + JSON.stringify(name) + ".");
+      fields.add(name);
+      if (scopes.length === 1 && name === versionField && parsed[name] === 1
+        && !/^[ \t\r\n]*1(?=[ \t\r\n]*[,}])/.test(source.slice(match.index + 1))) {
+        throw new Error(name + " must be written as the integer 1.");
+      }
+    }
+    previous = token;
+  }
+  return parsed;
+}
+
 export function validateManifest(manifestJson) {
   if (Buffer.byteLength(manifestJson, "utf8") > MAX_MANIFEST_BYTES) {
     throw new Error("module.json exceeds 64 KiB.");
   }
-  const parsed = JSON.parse(manifestJson);
+  const parsed = parseModuleJson(manifestJson, "schema_version");
   if (!isPlainObject(parsed)) {
     throw new Error("module.json must be a JSON object.");
   }
@@ -408,7 +438,7 @@ function main() {
   if (command === "verify") {
     const pkgPath = resolve(flags.package);
     const pubKey = flags["public-key"];
-    const pkg = JSON.parse(readBoundedUtf8(pkgPath, MAX_PACKAGE_BYTES, "Module package"));
+    const pkg = parseModuleJson(readBoundedUtf8(pkgPath, MAX_PACKAGE_BYTES, "Module package"), "package_version");
     const verified = verifyModulePackage(pkg, pubKey);
     console.log(JSON.stringify(verified, null, 2));
     return;
