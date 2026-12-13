@@ -1063,7 +1063,7 @@ fn file_worker_identity() -> Result<String, String> {
             .ok_or("Consilium's security worker is not pinned")?
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        return Ok(format!("sha256:{}", digest_reader(&mut *pinned)?));
+        Ok(format!("sha256:{}", digest_reader(&mut *pinned)?))
     }
     #[cfg(not(windows))]
     {

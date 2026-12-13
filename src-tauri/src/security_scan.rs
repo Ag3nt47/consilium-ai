@@ -704,7 +704,7 @@ pub(crate) fn privileged_command_for(tool: &Path, home: &Path) -> Result<Command
             .current_dir(tool.parent().ok_or("the staged scanner has no parent folder")?)
             .args(["-I", "-B", "-X", "utf8"])
             .arg(tool);
-        return Ok(hide_console(command));
+        Ok(hide_console(command))
     }
 
     #[cfg(unix)]
