@@ -733,6 +733,17 @@ mod tests {
     }
 
     #[test]
+    fn waiting_boxes_skips_relayed_boxes_after_live_sync_or_reconnect() {
+        let mut relayed = boxed(1, 5);
+        relayed.via = Some("Lukes-MBP".into());
+        relayed.source_event = Some("ev:mac-node/original-event".into());
+        assert!(
+            waiting_boxes(&[relayed], 0, 50, CATCH_UP_MS).is_empty(),
+            "a copied box remains the originating computer's responsibility",
+        );
+    }
+
+    #[test]
     fn waiting_boxes_skips_box_whose_request_was_denied() {
         let mut b = boxed(1, 5);
         b.requests = vec!["Delete old branch?".to_string()];

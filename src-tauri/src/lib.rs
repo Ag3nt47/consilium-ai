@@ -361,8 +361,10 @@ mod tests {
         };
         assert!(super::should_auto_run_event(&local, now));
         local.via = Some("Lukes-MBP".into());
+        local.source_event = Some("ev:mac-node/original-event".into());
         assert!(!super::should_auto_run_event(&local, now), "remote relayed events must run on their own computer");
         local.via = None;
+        local.source_event = None;
         local.ts = now - 120_001;
         assert!(!super::should_auto_run_event(&local, now), "old events wait for manual Run or catch-up");
     }
