@@ -54,7 +54,7 @@
   "backend": {
     "maxChecks": {
       "src-tauri/src/agent_pool.rs": 1,
-      "src-tauri/src/agents.rs": 18,
+      "src-tauri/src/agents.rs": 20,
       "src-tauri/src/apiagent.rs": 2,
       "src-tauri/src/autocontinue.rs": 1,
       "src-tauri/src/azure_speech.rs": 3,
@@ -104,7 +104,7 @@
     },
     "osFiles": {
       "src-tauri/src/agent_pool.rs": "OS process-group isolation.",
-      "src-tauri/src/agents.rs": "Per-OS CLI binary discovery, PATH handling, and shell wrappers.",
+      "src-tauri/src/agents.rs": "Per-OS CLI binary discovery, PATH handling, shell wrappers, and Unix signal names in exit labels (Windows processes always report an exit code).",
       "src-tauri/src/apiagent.rs": "Platform TLS/proxy root handling.",
       "src-tauri/src/autocontinue.rs": "Platform shell fixture selects the native command fence tag during tests.",
       "src-tauri/src/azure_speech.rs": "Windows Azure Speech backend with cross-platform stub.",
