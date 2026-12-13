@@ -178,7 +178,7 @@ pub fn github_projects(root: &Path) -> Result<Vec<GithubProject>, String> {
     let mut found: Vec<GithubProject> = Vec::new();
     // Worktrees seen, used only for projects with no main checkout under `root`.
     let mut via_worktree: Vec<GithubProject> = Vec::new();
-    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = [(root, 0)].into();
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = [(root.clone(), 0)].into();
     while let Some((dir, depth)) = queue.pop_front() {
         let Ok(read) = std::fs::read_dir(&dir) else { continue };
         for e in read.flatten() {
@@ -216,7 +216,42 @@ pub fn github_projects(root: &Path) -> Result<Vec<GithubProject>, String> {
         }
     }
     via_worktree.sort_by(|a, b| a.path.cmp(&b.path));
-    for wt in via_worktree {
+    // Folders that hold the main checkouts of worktrees found here but live outside `root`
+    // (e.g. a suite cloned under Documents, worked on through worktrees in Projects). Their other
+    // GitHub repositories sit beside that main checkout, so list them too, one level deep.
+    let mut homes: Vec<PathBuf> = Vec::new();
+    for wt in &via_worktree {
+        let Some(home) = worktree_main(Path::new(&wt.path))
+            .and_then(|git| git.parent()?.parent().map(Path::to_path_buf))
+            .and_then(|home| std::fs::canonicalize(home).ok())
+        else {
+            continue;
+        };
+        if !home.starts_with(&root) && !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
+    let mut beside: Vec<GithubProject> = Vec::new();
+    for home in homes {
+        let Ok(read) = std::fs::read_dir(&home) else { continue };
+        for e in read.flatten() {
+            seen += 1;
+            if seen > INVENTORY_ENTRIES || started.elapsed() > INVENTORY_TIME {
+                return Err("The project folder is too large to list every project; choose a narrower default folder.".into());
+            }
+            let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+            let p = e.path();
+            if !visible(&name) || !e.file_type().is_ok_and(|t| t.is_dir()) || !p.join(".git").is_dir() {
+                continue;
+            }
+            if let Some(slug) = github_of(&p.join(".git")) {
+                beside.push(GithubProject { path: p.to_string_lossy().into_owned(), github: slug });
+            }
+        }
+    }
+    beside.sort_by(|a, b| a.path.cmp(&b.path));
+    // Worktrees first, so a project worked on here keeps its path inside the workspace.
+    for wt in via_worktree.into_iter().chain(beside) {
         if !found.iter().any(|f| f.github.eq_ignore_ascii_case(&wt.github)) {
             if found.len() == INVENTORY_PROJECTS {
                 return Err(format!(
@@ -350,6 +385,38 @@ mod tests {
         assert!(app_entry.path.ends_with("app"), "{}", app_entry.path);
         let suite_entry = got.iter().find(|p| p.github == "o/Suite").unwrap();
         assert!(suite_entry.path.ends_with("suite-a"), "{}", suite_entry.path);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inventory_lists_repositories_beside_an_outside_main_checkout() {
+        let base = std::env::temp_dir().join(format!("consilium-wt-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Projects");
+        let repo = |dir: &Path, slug: &str| {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::write(dir.join(".git/config"), format!("[remote \"origin\"]\n\turl = https://github.com/{slug}.git\n")).unwrap();
+        };
+        let home = base.join("elsewhere");
+        let suite = home.join("Suite");
+        repo(&suite, "o/Suite");
+        repo(&home.join("Support"), "o/Support");
+        std::fs::create_dir_all(home.join("notes")).unwrap(); // not a repository: skipped
+        std::fs::create_dir_all(suite.join(".git/worktrees/suite-a")).unwrap();
+        std::fs::create_dir_all(root.join("suite-a")).unwrap();
+        std::fs::write(
+            root.join("suite-a/.git"),
+            format!("gitdir: {}\n", suite.join(".git/worktrees/suite-a").display()),
+        )
+        .unwrap();
+        // A folder with no worktree pointing into it is never scanned.
+        repo(&base.join("unrelated/Other"), "o/Other");
+
+        let got = github_projects(&root).unwrap();
+        let slugs: Vec<&str> = got.iter().map(|p| p.github.as_str()).collect();
+        assert_eq!(slugs, vec!["o/Suite", "o/Support"], "{got:?}");
+        assert!(got[0].path.ends_with("suite-a"), "{}", got[0].path);
+        assert!(got[1].path.ends_with("Support"), "{}", got[1].path);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
