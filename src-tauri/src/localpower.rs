@@ -14,7 +14,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -26,19 +27,132 @@ const HEADROOM_MB: u64 = 768;
 /// When the weights' size is unknown, assume a small (3B, 4-bit) model.
 const DEFAULT_NEED_MB: u64 = 3 * 1024;
 
-struct Running {
+/// A model server one or more cards use, keyed by its normalized address (two cards that point
+/// at the same Ollama share one server).
+struct Server {
     /// The server process Consilium started, or None when one was already answering.
     child: Option<std::process::Child>,
     _registered: Option<crate::reaper::Registered>,
+    /// The cards switched on that use this server.
+    users: Vec<String>,
 }
 
-static ON: Mutex<Option<HashMap<String, Running>>> = Mutex::new(None);
-/// Models in the middle of starting, so the card can say so and a second click is ignored.
-static STARTING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[derive(Default)]
+struct Power {
+    /// Card id → the address key of the server it uses.
+    members: HashMap<String, String>,
+    servers: HashMap<String, Server>,
+    /// Cards being started, each with a flag that Turn Off, deletion or quitting sets so the
+    /// start can never publish a server (or keep its process) afterwards.
+    starting: HashMap<String, Arc<AtomicBool>>,
+    /// Set when the app quits: no start may publish a server after that.
+    closing: bool,
+}
 
-fn with_on<R>(f: impl FnOnce(&mut HashMap<String, Running>) -> R) -> R {
-    let mut guard = ON.lock().unwrap_or_else(|e| e.into_inner());
-    f(guard.get_or_insert_with(HashMap::new))
+static POWER: Mutex<Option<Power>> = Mutex::new(None);
+
+fn with_power<R>(f: impl FnOnce(&mut Power) -> R) -> R {
+    let mut guard = POWER.lock().unwrap_or_else(|e| e.into_inner());
+    let power = guard.get_or_insert_with(Power::default);
+    prune(power);
+    f(power)
+}
+
+/// Forgets servers Consilium started that have since exited and switches every card that used
+/// one off together, so no card shows ON over a server that is gone.
+fn prune(power: &mut Power) {
+    let dead: Vec<String> = power
+        .servers
+        .iter_mut()
+        .filter_map(|(key, s)| s.child.as_mut()?.try_wait().ok().flatten().map(|_| key.clone()))
+        .collect();
+    for key in dead {
+        if let Some(server) = power.servers.remove(&key) {
+            for user in &server.users {
+                power.members.remove(user);
+            }
+            // The launcher has exited; anything left in its group goes too.
+            if let Some(child) = &server.child {
+                signal_group(child.id(), false);
+            }
+        }
+    }
+}
+
+/// The key two base URLs share when they reach the same server: host (any loopback spelling is
+/// one host) and port.
+fn endpoint_key(base_url: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else { return base_url.trim().to_ascii_lowercase() };
+    let host = url.host_str().unwrap_or("").trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let loopback = host == "localhost"
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+    let port = url.port_or_known_default().unwrap_or(0);
+    format!("{}:{port}", if loopback { "loopback" } else { host.as_str() })
+}
+
+/// What switching one card off did to its server.
+enum Released {
+    NotOn,
+    /// Consilium started it and nothing else uses it: end this process.
+    Ended(std::process::Child),
+    /// Another card that is on still uses it.
+    Shared,
+    /// The person started it; it is left running.
+    External,
+}
+
+fn release(power: &mut Power, id: &str) -> Released {
+    let Some(key) = power.members.remove(id) else { return Released::NotOn };
+    let Some(server) = power.servers.get_mut(&key) else { return Released::External };
+    server.users.retain(|u| u != id);
+    if !server.users.is_empty() {
+        return Released::Shared;
+    }
+    match power.servers.remove(&key).and_then(|s| s.child) {
+        Some(child) => Released::Ended(child),
+        None => Released::External,
+    }
+}
+
+/// Publishes `id` as on, using the server at `key`. Returns whether it was published (false
+/// when its start was cancelled meanwhile), whether the server is one Consilium started, and a
+/// process that must be ended because it was not kept.
+fn promote(
+    id: &str,
+    key: &str,
+    child: Option<std::process::Child>,
+    registered: Option<crate::reaper::Registered>,
+    cancel: &AtomicBool,
+) -> (bool, bool, Option<std::process::Child>) {
+    with_power(|power| {
+        if cancel.load(Ordering::SeqCst) || power.closing {
+            return (false, false, child);
+        }
+        let server = power
+            .servers
+            .entry(key.to_string())
+            .or_insert_with(|| Server { child: None, _registered: None, users: Vec::new() });
+        let mut leftover = None;
+        if let Some(c) = child {
+            if server.child.is_none() {
+                server.child = Some(c);
+                server._registered = registered;
+            } else {
+                leftover = Some(c);
+            }
+        }
+        if !server.users.iter().any(|u| u == id) {
+            server.users.push(id.to_string());
+        }
+        let owned = server.child.is_some();
+        power.members.insert(id.to_string(), key.to_string());
+        (true, owned, leftover)
+    })
+}
+
+/// Ends a process off the async thread; used where a start is abandoned.
+fn end_in_background(child: std::process::Child) {
+    std::thread::spawn(move || end(child));
 }
 
 /// Whether `id` is a local model whose power this computer controls.
@@ -52,7 +166,7 @@ fn hosted_here(host: Option<&str>) -> bool {
 
 /// Whether `id` is a local model on this computer that is switched on.
 pub fn is_on(id: &str) -> bool {
-    with_on(|on| on.contains_key(id))
+    with_power(|power| power.members.contains_key(id))
 }
 
 /// Whether `id` must sit out because it is a local model that is switched off.
@@ -65,13 +179,15 @@ pub fn state(id: &str) -> Option<&'static str> {
     if !controlled(id) {
         return None;
     }
-    Some(if is_on(id) {
-        "on"
-    } else if STARTING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|s| s == id) {
-        "starting"
-    } else {
-        "off"
-    })
+    Some(with_power(|power| {
+        if power.members.contains_key(id) {
+            "on"
+        } else if power.starting.contains_key(id) {
+            "starting"
+        } else {
+            "off"
+        }
+    }))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -245,60 +361,98 @@ fn spawn(launcher: &Launcher) -> Result<std::process::Child, String> {
     cmd.spawn().map_err(|e| format!("couldn't start the model server: {e}"))
 }
 
-fn end(mut child: std::process::Child) {
-    let pid = child.id();
-    #[cfg(unix)]
+/// Signals every process in the group this module created for a server (SIGTERM, or SIGKILL
+/// when `kill`). A group ID is never reused while any member of the group is alive, so this
+/// reaches only that server's processes even after its launcher has exited.
+#[cfg(unix)]
+fn signal_group(pgid: u32, kill: bool) {
     // SAFETY: a signal to the process group this module created for the server.
     unsafe {
-        libc::killpg(pid as i32, libc::SIGTERM);
+        libc::killpg(pgid as i32, if kill { libc::SIGKILL } else { libc::SIGTERM });
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(0x0800_0000)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
+}
+
+#[cfg(unix)]
+fn group_alive(pgid: u32) -> bool {
+    // SAFETY: signal 0 only checks whether the group still exists.
+    unsafe { libc::killpg(pgid as i32, 0) == 0 }
+}
+
+#[cfg(windows)]
+fn signal_group(pid: u32, _kill: bool) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(0x0800_0000)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(windows)]
+fn group_alive(_pid: u32) -> bool {
+    // taskkill /T /F ends the whole tree before it returns.
+    false
+}
+
+/// Ends a server and everything its launcher started. It waits for the whole process group,
+/// not just the launcher: a launcher script can exit on SIGTERM while its llama-server keeps
+/// running and holding the model's memory.
+fn end(mut child: std::process::Child) {
+    let pid = child.id();
+    signal_group(pid, false);
     // Give it a moment to let go of its memory, then make sure.
-    for _ in 0..20 {
-        if child.try_wait().ok().flatten().is_some() {
+    for _ in 0..30 {
+        // Reap the launcher first: a zombie leader still counts as a group member.
+        let leader_done = child.try_wait().ok().flatten().is_some();
+        if leader_done && !group_alive(pid) {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    #[cfg(unix)]
-    // SAFETY: as above.
-    unsafe {
-        libc::killpg(pid as i32, libc::SIGKILL);
-    }
+    signal_group(pid, true);
     let _ = child.kill();
     let _ = child.wait();
+    for _ in 0..20 {
+        if !group_alive(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
-/// Switches a local model off, ending the server Consilium started for it.
+/// Switches a local model off. A start in progress is cancelled; the server Consilium started
+/// ends once no card that is on still uses it.
 pub fn turn_off(id: &str) -> PowerReport {
-    let running = with_on(|on| on.remove(id));
-    let detail = match running {
-        Some(Running { child: Some(child), .. }) => {
+    let (cancelled, released) = with_power(|power| {
+        let cancelled = power.starting.get(id).map(|flag| flag.store(true, Ordering::SeqCst)).is_some();
+        (cancelled, release(power, id))
+    });
+    let detail = match released {
+        Released::Ended(child) => {
             end(child);
             "Turned off; its server was stopped and its memory released.".to_string()
         }
-        Some(_) => "Turned off. Its server was already running before Consilium turned it on, so it was left running.".to_string(),
-        None => "It was already off.".to_string(),
+        Released::Shared => "Turned off. Another local model that is on uses the same server, so it keeps running until that one is turned off too.".to_string(),
+        Released::External => "Turned off. Its server was already running before Consilium turned it on, so it was left running.".to_string(),
+        Released::NotOn if cancelled => "Turned off while it was starting; the server it was starting is being stopped.".to_string(),
+        Released::NotOn => "It was already off.".to_string(),
     };
     report(id, "off", Vec::new(), 0, available_mb(), None, Vec::new(), detail)
 }
 
-/// Ends every server Consilium started; called when the app quits.
+/// Ends every server Consilium started and cancels starts in progress; called when the app quits.
 pub fn stop_all() {
-    let all: Vec<Running> = with_on(|on| on.drain().map(|(_, r)| r).collect());
-    for r in all {
-        if let Some(child) = r.child {
-            end(child);
+    let children: Vec<std::process::Child> = with_power(|power| {
+        power.closing = true;
+        for flag in power.starting.values() {
+            flag.store(true, Ordering::SeqCst);
         }
+        power.members.clear();
+        power.servers.drain().filter_map(|(_, s)| s.child).collect()
+    });
+    for child in children {
+        end(child);
     }
 }
 
@@ -316,10 +470,15 @@ fn report(
     PowerReport { id: id.into(), state: state.into(), freed, need_mb, available_mb, short_by_mb, top_apps, detail }
 }
 
-struct StartingGuard(String);
+/// Removes this start's entry (and only this start's) when the start ends, however it ends.
+struct StartingGuard(String, Arc<AtomicBool>);
 impl Drop for StartingGuard {
     fn drop(&mut self) {
-        STARTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| s != &self.0);
+        with_power(|power| {
+            if power.starting.get(&self.0).is_some_and(|f| Arc::ptr_eq(f, &self.1)) {
+                power.starting.remove(&self.0);
+            }
+        });
     }
 }
 
@@ -332,22 +491,39 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
     if is_on(id) {
         return Ok(report(id, "on", Vec::new(), 0, available_mb(), None, Vec::new(), "It's already on.".into()));
     }
-    {
-        let mut starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-        if starting.iter().any(|s| s == id) {
-            return Err("It's already starting.".into());
+    let cancel = with_power(|power| {
+        if power.closing {
+            return Err("Consilium is quitting.".to_string());
         }
-        starting.push(id.to_string());
-    }
-    let _guard = StartingGuard(id.to_string());
+        if let Some(flag) = power.starting.get(id) {
+            return Err(if flag.load(Ordering::SeqCst) {
+                "Its earlier start is still being stopped; try again in a moment.".to_string()
+            } else {
+                "It's already starting.".to_string()
+            });
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        power.starting.insert(id.to_string(), flag.clone());
+        Ok(flag)
+    })?;
+    let _guard = StartingGuard(id.to_string(), cancel.clone());
     let entry = crate::customai::entry(id).ok_or("unknown local model")?;
     let base_url = entry.base_url.clone();
+    let key = endpoint_key(&base_url);
+    let cancelled_note = || format!("{} was turned off while it was starting, so it stays off.", entry.name);
 
-    // A server the person started themselves: just use it.
+    // A server already answering at this address: share it.
     if answers(&base_url).await {
-        with_on(|on| on.insert(id.to_string(), Running { child: None, _registered: None }));
-        return Ok(report(id, "on", Vec::new(), 0, available_mb(), None, Vec::new(),
-            "Turned on. Its server was already running, so Consilium will leave it running when turned off.".into()));
+        let (published, owned, _) = promote(id, &key, None, None, &cancel);
+        if !published {
+            return Err(cancelled_note());
+        }
+        let detail = if owned {
+            "Turned on. It shares the server Consilium started for another local model; that server stops when the last model using it is turned off."
+        } else {
+            "Turned on. Its server was already running, so Consilium will leave it running when turned off."
+        };
+        return Ok(report(id, "on", Vec::new(), 0, available_mb(), None, Vec::new(), detail.into()));
     }
 
     let launcher = launcher_for(id).ok_or_else(|| {
@@ -355,22 +531,29 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
     })?;
     let need = need_mb(Some(&launcher));
 
-    // Make room: stop the other local models Consilium started, largest need first.
+    // Make room: stop the other local model servers Consilium started.
     let mut freed = Vec::new();
     let mut avail = available_mb();
     if avail < need {
-        let others: Vec<String> = with_on(|on| on.iter().filter(|(k, r)| *k != id && r.child.is_some()).map(|(k, _)| k.clone()).collect());
-        for other in others {
+        let others: Vec<Vec<String>> = with_power(|power| {
+            power.servers.iter().filter(|(k, s)| **k != key && s.child.is_some()).map(|(_, s)| s.users.clone()).collect()
+        });
+        for users in others {
             if avail >= need {
                 break;
             }
             let before = avail;
-            turn_off(&other);
+            for other in &users {
+                turn_off(other);
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
             avail = available_mb();
-            let name = crate::agents::by_id(&other).map(|a| a.name).unwrap_or(other.as_str());
-            freed.push(format!("Turned off {name} (freed about {:.1} GB)", avail.saturating_sub(before) as f64 / 1024.0));
+            let names: Vec<&str> = users.iter().map(|u| crate::agents::by_id(u).map(|a| a.name).unwrap_or(u.as_str())).collect();
+            freed.push(format!("Turned off {} (freed about {:.1} GB)", names.join(" and "), avail.saturating_sub(before) as f64 / 1024.0));
         }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(cancelled_note());
     }
     if avail < need && !force {
         let short = need - avail;
@@ -380,27 +563,34 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
         )));
     }
 
-    let child = spawn(&launcher)?;
+    let mut child = spawn(&launcher)?;
     let registered = crate::reaper::Registered::new(Some(child.id()));
-    let mut child = Some(child);
     let deadline = std::time::Instant::now() + START_TIMEOUT;
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
+        if cancel.load(Ordering::SeqCst) {
+            end_in_background(child);
+            return Err(cancelled_note());
+        }
         if answers(&base_url).await {
             break;
         }
-        let exited = child.as_mut().and_then(|c| c.try_wait().ok().flatten());
-        if let Some(status) = exited {
+        if let Some(status) = child.try_wait().ok().flatten() {
+            end_in_background(child);
             return Err(format!("{}'s server stopped while starting ({status}). It may not have enough memory.", entry.name));
         }
         if std::time::Instant::now() > deadline {
-            if let Some(c) = child.take() {
-                end(c);
-            }
+            end_in_background(child);
             return Err(format!("{}'s server didn't answer within {} s, so it was stopped again.", entry.name, START_TIMEOUT.as_secs()));
         }
     }
-    with_on(|on| on.insert(id.to_string(), Running { child, _registered: Some(registered) }));
+    let (published, _, leftover) = promote(id, &key, Some(child), Some(registered), &cancel);
+    if let Some(extra) = leftover {
+        end_in_background(extra);
+    }
+    if !published {
+        return Err(cancelled_note());
+    }
     let detail = if avail < need {
         "Turned on anyway with less free memory than it needs; the computer may be slow while it runs.".to_string()
     } else {
@@ -480,6 +670,107 @@ mod tests {
         let short = report("q", "off", vec![], 6000, 2048, Some(3952), vec![], "Needs more.".into());
         assert!(status_note("Q", &Ok(short)).contains("stays OFF: not enough free memory"));
         assert!(status_note("Q", &Err("boom.".into())).contains("couldn't turn on. boom."));
+    }
+
+    #[test]
+    fn every_loopback_spelling_is_one_server() {
+        let k = endpoint_key("http://127.0.0.1:11434/v1");
+        assert_eq!(k, "loopback:11434");
+        assert_eq!(endpoint_key("http://localhost:11434/v1/"), k);
+        assert_eq!(endpoint_key("http://[::1]:11434"), k);
+        assert_ne!(endpoint_key("http://127.0.0.1:8080/v1"), k);
+        assert_eq!(endpoint_key("http://MyBox.lan:11434/v1"), "mybox.lan:11434");
+    }
+
+    #[test]
+    fn a_cancelled_start_never_publishes_and_hands_its_process_back() {
+        let flag = AtomicBool::new(true);
+        let (published, _, leftover) = promote("qwen-test-cancelled", "loopback:65001", None, None, &flag);
+        assert!(!published && leftover.is_none());
+        assert!(!is_on("qwen-test-cancelled"));
+    }
+
+    #[test]
+    fn turning_off_during_a_start_cancels_it() {
+        let id = "qwen-test-starting";
+        let flag = Arc::new(AtomicBool::new(false));
+        with_power(|p| p.starting.insert(id.to_string(), flag.clone()));
+        let r = turn_off(id);
+        assert!(flag.load(Ordering::SeqCst), "the start must see the cancel");
+        assert!(r.detail.contains("while it was starting"));
+        let (published, _, _) = promote(id, "loopback:65002", None, None, &flag);
+        assert!(!published && !is_on(id));
+        with_power(|p| p.starting.remove(id));
+    }
+
+    #[cfg(unix)]
+    fn sleeper() -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_server_ends_only_with_its_last_user() {
+        let mut power = Power::default();
+        let key = "loopback:65003".to_string();
+        power.servers.insert(key.clone(), Server { child: Some(sleeper()), _registered: None, users: vec!["a".into(), "b".into()] });
+        power.members.insert("a".into(), key.clone());
+        power.members.insert("b".into(), key.clone());
+        assert!(matches!(release(&mut power, "a"), Released::Shared));
+        assert!(power.members.contains_key("b"), "the other card stays on");
+        match release(&mut power, "b") {
+            Released::Ended(child) => end(child),
+            _ => panic!("the last user must end the server Consilium started"),
+        }
+        assert!(power.servers.is_empty() && power.members.is_empty());
+        assert!(matches!(release(&mut power, "b"), Released::NotOn));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cards_switch_off_together_when_their_server_exits() {
+        let mut power = Power::default();
+        let mut child = sleeper();
+        let _ = child.kill();
+        let _ = child.wait();
+        // try_wait on an already-reaped child reports its saved status.
+        power.servers.insert("loopback:65004".into(), Server { child: Some(child), _registered: None, users: vec!["a".into(), "b".into()] });
+        power.members.insert("a".into(), "loopback:65004".into());
+        power.members.insert("b".into(), "loopback:65004".into());
+        prune(&mut power);
+        assert!(power.members.is_empty() && power.servers.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_waits_for_the_whole_group_not_just_the_launcher() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("consilium-localpower-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("stubborn-server");
+        let ready = dir.join("worker-ready");
+        // The launcher exits on SIGTERM; its worker ignores SIGTERM and would outlive it.
+        let body = format!(
+            "#!/bin/sh\nperl -e '$SIG{{TERM}}=\"IGNORE\"; open(F, \">\", \"{}\"); close(F); sleep 60' &\nsleep 60\n",
+            ready.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let child = spawn(&Launcher::Program(script)).unwrap();
+        let pgid = child.id();
+        // Wait until the worker is ignoring SIGTERM (a busy runner can take seconds to start it).
+        for _ in 0..300 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(ready.exists(), "the worker never started");
+        assert!(group_alive(pgid));
+        end(child);
+        assert!(!group_alive(pgid), "the worker must not survive the launcher");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
