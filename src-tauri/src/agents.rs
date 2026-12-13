@@ -105,6 +105,10 @@ pub struct AgentInfo {
     pub reset_known: bool,
     /// The model chosen in its council box (#29), or None for the CLI's own default.
     pub model: Option<String>,
+    /// For a local model on this computer: "on", "off" or "starting" (see `localpower`).
+    /// None for every other AI.
+    #[serde(default)]
+    pub local_power: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -830,6 +834,7 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         benched_until: None,
         reset_known: false,
         model: None,
+        local_power: None,
     };
     let Some(path) = find(kind) else { return info };
     info.path = Some(path.display().to_string());
@@ -880,7 +885,15 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         benched_until: None,
         reset_known: false,
         model: None,
+        local_power: None,
     };
+    info.local_power = crate::localpower::state(agent.id).map(str::to_string);
+    if info.local_power.as_deref().is_some_and(|p| p != "on") {
+        // Switched off: no network check, so an off model costs nothing and nothing starts it.
+        info.path = Some(provider.base_url.into());
+        info.hint = "Local Model Offline. Press Turn On to start it.".into();
+        return info;
+    }
     if !crate::apiagent::has_key(agent.id, provider) {
         return info;
     }
@@ -1273,12 +1286,31 @@ async fn run_observed_at(
     model: Option<&str>,
 ) -> Result<AgentReply, String> {
     // A provider turn may have caused side effects or consumed a one-use elevation grant before
-    // returning an empty reply, denial, or model error. Never launch a second provider process.
-    run_at_with_usage(
+    // returning an empty reply, denial, or model error. Never launch a second provider process,
+    // with one exception: Codex failing to connect before its turn produced any item ran nothing,
+    // so one retry after a short pause is side-effect free. Turns carrying elevation grants are
+    // never retried, so a grant can't be presented twice.
+    let retry_allowed = kind == Kind::Codex && elevated_commands.is_empty();
+    let first = run_at_with_usage(
         path, kind, access, workspace, system, prompt, files, cancel, RUN_TIMEOUT,
-        activity, elevated_commands, model,
+        activity.clone(), elevated_commands, model,
     )
-    .await
+    .await;
+    match first {
+        Err(error) if retry_allowed && is_codex_pre_turn_connect_error(&error) && !cancel.is_cancelled() => {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("stopped".to_string()),
+                _ = tokio::time::sleep(CODEX_CONNECT_RETRY_DELAY) => {}
+            }
+            run_at_with_usage(
+                path, kind, access, workspace, system, prompt, files, cancel, RUN_TIMEOUT,
+                activity, Vec::new(), model,
+            )
+            .await
+            .map_err(|again| format!("{again} (also failed on one automatic retry)"))
+        }
+        other => other,
+    }
 }
 
 const ANTIGRAVITY_TOOL_DENIED: &str = "Antigravity denied a tool call.";
@@ -1730,7 +1762,7 @@ async fn execute(
             &reply,
             &stdout,
             &stderr,
-            status.as_ref().and_then(std::process::ExitStatus::code).unwrap_or(-1),
+            &exit_label(status.as_ref()),
         )? {
             return Ok(AgentReply {
                 text: note,
@@ -1752,11 +1784,7 @@ async fn execute(
         } else {
             &stderr
         };
-        return Err(format!(
-            "exit {}: {}",
-            status.as_ref().and_then(std::process::ExitStatus::code).unwrap_or(-1),
-            tail(detail)
-        ));
+        return Err(format!("{}: {}", exit_label(status.as_ref()), tail(detail)));
     }
     Ok(AgentReply {
         text: reply.trim().to_string(),
@@ -1837,9 +1865,9 @@ fn codex_quiet_turn(
     reply: &str,
     stdout: &str,
     stderr: &str,
-    code: i32,
+    exit: &str,
 ) -> Result<Option<String>, String> {
-    if let Some(error) = codex_run_error(success, reply, stdout, stderr, code) {
+    if let Some(error) = codex_run_error(success, reply, stdout, stderr, exit) {
         return Err(error);
     }
     if success && reply.trim().is_empty() {
@@ -1849,7 +1877,7 @@ fn codex_quiet_turn(
 }
 
 /// Read only provider error records, never assistant text or tool output.
-fn codex_run_error(success: bool, reply: &str, stdout: &str, stderr: &str, code: i32) -> Option<String> {
+fn codex_run_error(success: bool, reply: &str, stdout: &str, stderr: &str, exit: &str) -> Option<String> {
     let mut terminal = None;
     let mut latest_error = None;
     let mut completed = false;
@@ -1875,6 +1903,19 @@ fn codex_run_error(success: bool, reply: &str, stdout: &str, stderr: &str, code:
     }
     if terminal.is_none() && success && (!reply.trim().is_empty() || (completed && latest_error.is_none())) {
         return None;
+    }
+    let detail = stderr.trim();
+    let suffix = if detail.is_empty() { String::new() } else {
+        format!(": {}", clip_middle(detail, ERROR_TAIL_CHARS))
+    };
+    let event_text: String = terminal.iter().chain(latest_error.iter()).map(|e| e.to_string()).collect();
+    if codex_never_started_turn(stdout)
+        && (is_transient_transport_error(detail) || is_transient_transport_error(&event_text))
+    {
+        // Nothing ran: the CLI failed to reach the provider before any turn item. The caller may
+        // retry this once (see `run_observed_at`); the prefix is how it recognises the case.
+        let suffix = if suffix.is_empty() { format!(": {}", clip_middle(event_text.trim(), ERROR_TAIL_CHARS)) } else { suffix };
+        return Some(format!("{CODEX_PRE_TURN_CONNECT_ERROR} ({exit}){suffix}"));
     }
     // A terminal failure outranks subsequent reconnect notices.
     for event in terminal.into_iter().chain(latest_error) {
@@ -1905,11 +1946,72 @@ fn codex_run_error(success: bool, reply: &str, stdout: &str, stderr: &str, code:
             return Some(format!("{prefix}{}", clip_middle(&detail, ERROR_TAIL_CHARS)));
         }
     }
-    let detail = stderr.trim();
-    let suffix = if detail.is_empty() { String::new() } else {
-        format!(": {}", clip_middle(detail, ERROR_TAIL_CHARS))
-    };
-    Some(format!("Codex CLI ended without a successful final result (exit {code}){suffix}"))
+    Some(format!("Codex CLI ended without a successful final result ({exit}){suffix}"))
+}
+
+/// How a provider process ended, for error messages: `exit N`, or the signal that killed it
+/// (a signalled process has no exit code; reporting that as `exit -1` hid the reason).
+fn exit_label(status: Option<&std::process::ExitStatus>) -> String {
+    let Some(status) = status else { return "killed".to_string() };
+    if let Some(code) = status.code() {
+        return format!("exit {code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            let name = match signal {
+                1 => " (SIGHUP)",
+                2 => " (SIGINT)",
+                6 => " (SIGABRT)",
+                9 => " (SIGKILL)",
+                11 => " (SIGSEGV)",
+                13 => " (SIGPIPE)",
+                15 => " (SIGTERM)",
+                _ => "",
+            };
+            return format!("killed by signal {signal}{name}");
+        }
+    }
+    "killed".to_string()
+}
+
+/// Prefix of the error for a Codex run that failed to connect before its turn did anything.
+const CODEX_PRE_TURN_CONNECT_ERROR: &str = "Codex couldn't connect to OpenAI before its turn started";
+
+/// Pause before the single retry of a pre-turn connection failure.
+const CODEX_CONNECT_RETRY_DELAY: Duration =
+    if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(3) };
+
+/// True when Codex's event stream shows no turn item at all: no command, file change, tool call,
+/// message or reasoning started, so the run had no side effects. (`thread.started`, `turn.started`,
+/// `turn.failed` and `error` records may still be present: Codex emits them around the connection.)
+fn codex_never_started_turn(stdout: &str) -> bool {
+    !stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|event| event["type"].as_str().is_some_and(|kind| kind.starts_with("item.") || kind == "turn.completed"))
+}
+
+/// Connection-level failures (TLS, DNS, refused/reset sockets) as Codex logs them on stderr.
+fn is_transient_transport_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "failed to connect to responses websocket",
+        "stage=tls",
+        "tls handshake",
+        "error sending request",
+        "connection reset",
+        "connection refused",
+        "dns error",
+        "failed to lookup address",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_codex_pre_turn_connect_error(error: &str) -> bool {
+    error.starts_with(CODEX_PRE_TURN_CONNECT_ERROR)
 }
 
 /// The newest error Claude Code's stream reported (an `error` line, or an assistant message
@@ -3805,12 +3907,12 @@ mod plan_tests {
     #[test]
     fn codex_errors_extract_terminal_details_and_preserve_quota_metadata() {
         let root = r#"{"type":"error","message":"provider unavailable"}"#;
-        assert_eq!(codex_run_error(false, "", root, "unrelated stderr", 1).as_deref(), Some("provider unavailable"));
+        assert_eq!(codex_run_error(false, "", root, "unrelated stderr", "exit 1").as_deref(), Some("provider unavailable"));
         let stream = r#"{"type":"turn.started"}
 {"type":"error","message":"reconnecting"}
 {"type":"turn.failed","error":{"message":"try later|9999999999","code":"rate_limit_exceeded","type":"rate_limit_error"}}
 {"type":"error","message":"reconnect notice after terminal failure"}"#;
-        let error = codex_run_error(false, "partial answer", stream, "warning", 1).unwrap();
+        let error = codex_run_error(false, "partial answer", stream, "warning", "exit 1").unwrap();
         assert!(error.contains("rate_limit_exceeded") && error.ends_with("|9999999999"), "{error}");
         assert!(!is_codex_policy_block(&error));
         assert!(crate::bench::usage_limit(&error, 0).is_some());
@@ -3824,18 +3926,18 @@ mod plan_tests {
             serde_json::json!({"type":"turn.failed","error":{"message":message}}),
             serde_json::json!({"type":"turn.failed","error":{"message":"Request rejected","code":"content_policy_violation"}}),
         ] {
-            let error = codex_run_error(false, "", &stream.to_string(), "", 1).unwrap();
+            let error = codex_run_error(false, "", &stream.to_string(), "", "exit 1").unwrap();
             assert!(is_codex_policy_block(&error), "{error}");
         }
         let quota = serde_json::json!({"type":"turn.failed","error":{
             "message":message, "code":"rate_limit_exceeded"
         }});
-        let error = codex_run_error(false, "", &quota.to_string(), "", 1).unwrap();
+        let error = codex_run_error(false, "", &quota.to_string(), "", "exit 1").unwrap();
         assert!(!is_codex_policy_block(&error));
         assert!(crate::bench::usage_limit(&error, 0).is_some());
         for message in ["A policy file could not be read", "Example: This content was flagged for possible cybersecurity risk."] {
             let stream = serde_json::json!({"type":"error","message":message}).to_string();
-            assert!(!is_codex_policy_block(&codex_run_error(false, "", &stream, "", 1).unwrap()));
+            assert!(!is_codex_policy_block(&codex_run_error(false, "", &stream, "", "exit 1").unwrap()));
         }
     }
 
@@ -3843,16 +3945,16 @@ mod plan_tests {
     fn codex_success_and_unrelated_records_do_not_become_policy_errors() {
         let noise = r#"{"type":"item.completed","item":{"type":"agent_message","text":"This content was flagged for possible cybersecurity risk."}}
 not json"#;
-        let error = codex_run_error(false, "", noise, "", 1).unwrap();
+        let error = codex_run_error(false, "", noise, "", "exit 1").unwrap();
         assert_eq!(error, "Codex CLI ended without a successful final result (exit 1)");
         let retry = r#"{"type":"error","message":"reconnecting"}"#;
-        assert!(codex_run_error(true, "finished", retry, "", 0).is_none());
+        assert!(codex_run_error(true, "finished", retry, "", "exit 0").is_none());
         let prior = format!("{retry}\n{{\"type\":\"turn.completed\"}}");
-        assert!(codex_run_error(true, "", &prior, "", 0).is_none());
+        assert!(codex_run_error(true, "", &prior, "", "exit 0").is_none());
         let long = serde_json::json!({"type":"turn.failed","error":{
             "code":"rate_limit_exceeded","message":format!("{}|9999999999", "\u{1f7e2}".repeat(1000))
         }}).to_string();
-        let error = codex_run_error(false, "", &long, "", 1).unwrap();
+        let error = codex_run_error(false, "", &long, "", "exit 1").unwrap();
         assert!(error.starts_with("rate_limit_exceeded: ") && error.ends_with("|9999999999"));
         assert!(error.chars().count() <= ERROR_TAIL_CHARS + 3);
     }
@@ -3864,12 +3966,12 @@ not json"#;
             let stream = serde_json::json!({"type":"turn.failed","error":{
                 "code":code, "message":"Request rejected"
             }}).to_string();
-            let error = codex_run_error(true, "partial reply", &stream, "", 0).unwrap();
+            let error = codex_run_error(true, "partial reply", &stream, "", "exit 0").unwrap();
             assert_eq!(is_codex_policy_block(&error), code == "content_policy_violation");
             assert_eq!(crate::bench::usage_limit(&error, 0).is_some(),
                        code != "content_policy_violation", "{error}");
             let recovered = format!("{stream}\n{{\"type\":\"turn.completed\"}}");
-            assert!(codex_run_error(true, "completed reply", &recovered, "", 0).is_none());
+            assert!(codex_run_error(true, "completed reply", &recovered, "", "exit 0").is_none());
         }
     }
 
@@ -3881,7 +3983,7 @@ not json"#;
             r#"{"type":"item.completed","item":{"type":"command_execution","command":"secret-cmd"}}"#, "\n",
             r#"{"type":"turn.completed"}"#,
         );
-        let note = codex_quiet_turn(true, "", stream, "", 0).unwrap().unwrap();
+        let note = codex_quiet_turn(true, "", stream, "", "exit 0").unwrap().unwrap();
         assert_eq!(note, "[Codex ended its turn without a reply; last step: Running command]");
         assert!(!note.contains("secret-cmd"));
 
@@ -3890,7 +3992,7 @@ not json"#;
             r#"{"type":"turn.started"}"#, "\n",
             r#"{"type":"turn.completed"}"#,
         );
-        let fallback = codex_quiet_turn(true, "", no_items, "", 0).unwrap().unwrap();
+        let fallback = codex_quiet_turn(true, "", no_items, "", "exit 0").unwrap().unwrap();
         assert_eq!(fallback, "[Codex ended its turn without a reply; last step: unknown]");
     }
 
@@ -3911,22 +4013,22 @@ not json"#;
                 r#"{"type":"turn.started"}"#,
             ),
         ] {
-            let error = codex_quiet_turn(true, "", stream, "", 0).unwrap_err();
+            let error = codex_quiet_turn(true, "", stream, "", "exit 0").unwrap_err();
             assert!(error.contains("without a successful final result"), "{error}");
             assert!(!error.contains("secret-cmd"));
         }
         let completed = r#"{"type":"turn.completed"}"#;
-        assert!(codex_quiet_turn(true, " \n", completed, "", 0).unwrap().is_some());
-        assert!(codex_quiet_turn(false, "", completed, "", 1).is_err());
-        assert!(codex_quiet_turn(true, "reply", "", "", 0).unwrap().is_none());
+        assert!(codex_quiet_turn(true, " \n", completed, "", "exit 0").unwrap().is_some());
+        assert!(codex_quiet_turn(false, "", completed, "", "exit 1").is_err());
+        assert!(codex_quiet_turn(true, "reply", "", "", "exit 0").unwrap().is_none());
 
         let failed = r#"{"type":"turn.failed","error":{"message":"provider failed"}}"#;
         let later_failure = [completed, failed].join("\n");
-        assert!(codex_quiet_turn(true, "", &later_failure, "", 0).is_err());
+        assert!(codex_quiet_turn(true, "", &later_failure, "", "exit 0").is_err());
 
         let started = r#"{"type":"turn.started"}"#;
         let recovered = [failed, started, completed].join("\n");
-        assert!(codex_quiet_turn(true, "", &recovered, "", 0).unwrap().is_some());
+        assert!(codex_quiet_turn(true, "", &recovered, "", "exit 0").unwrap().is_some());
     }
 
     #[test]
@@ -3936,9 +4038,9 @@ not json"#;
             r#"{"type":"turn.completed"}"#, "\n",
             r#"{"type":"error","message":"stream disconnected"}"#,
         );
-        let err = codex_quiet_turn(true, "", trailing_error, "", 0).unwrap_err();
+        let err = codex_quiet_turn(true, "", trailing_error, "", "exit 0").unwrap_err();
         assert!(err.contains("stream disconnected"), "{err}");
-        assert!(codex_quiet_turn(true, "partial reply", trailing_error, "", 0).unwrap().is_none());
+        assert!(codex_quiet_turn(true, "partial reply", trailing_error, "", "exit 0").unwrap().is_none());
     }
 
     #[test]
@@ -5074,6 +5176,68 @@ exit 7"#,
             let launches = std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap();
             assert_eq!(launches.lines().count(), 1);
         }
+    }
+
+    #[test]
+    fn codex_pre_turn_connection_failures_are_recognised_only_before_any_item() {
+        let tls = "ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Tls";
+        let started = r#"{"type":"thread.started"}
+{"type":"turn.started"}"#;
+        let error = codex_run_error(false, "", started, tls, "killed by signal 15 (SIGTERM)").unwrap();
+        assert!(is_codex_pre_turn_connect_error(&error), "{error}");
+        assert!(error.contains("(killed by signal 15 (SIGTERM))"), "{error}");
+        let in_stream = r#"{"type":"turn.failed","error":{"message":"error sending request for url (https://chatgpt.com/backend-api/codex/responses)"}}"#;
+        assert!(is_codex_pre_turn_connect_error(&codex_run_error(false, "", in_stream, "", "exit 1").unwrap()));
+        // Any turn item means the run may have done something: report it, never retry.
+        let acted = r#"{"type":"turn.started"}
+{"type":"item.started","item":{"type":"command_execution","command":"touch x"}}"#;
+        assert!(!is_codex_pre_turn_connect_error(&codex_run_error(false, "", acted, tls, "exit 1").unwrap()));
+        // Ordinary failures and usage limits are not connection failures.
+        assert!(!is_codex_pre_turn_connect_error(&codex_run_error(false, "", "", "boom", "exit 1").unwrap()));
+        let quota = r#"{"type":"turn.failed","error":{"message":"limit","code":"usage_limit_reached"}}"#;
+        assert!(!is_codex_pre_turn_connect_error(&codex_run_error(false, "", quota, "", "exit 1").unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_label_names_signals_instead_of_exit_minus_one() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(exit_label(Some(&std::process::ExitStatus::from_raw(9))), "killed by signal 9 (SIGKILL)");
+        assert_eq!(exit_label(Some(&std::process::ExitStatus::from_raw(1 << 8))), "exit 1");
+        assert_eq!(exit_label(None), "killed");
+    }
+
+    #[tokio::test]
+    async fn codex_pre_turn_connection_failure_is_retried_once() {
+        let script = r#"count="$(dirname "$0")/count"
+printf 'launch\n' >> "$count"
+cat >/dev/null
+if [ "$(($(wc -l < "$count")))" -le "${FAILS:-1}" ]; then
+    printf '{"type":"thread.started"}\n{"type":"turn.started"}\n'
+    echo 'ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Tls' >&2
+    exit 1
+fi
+while [ "$1" != "-o" ]; do shift; done
+printf 'recovered reply' > "$2"
+printf '{"type":"turn.completed"}\n'"#;
+        let launches = |p: &Path| std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().lines().count();
+        let run = |p: PathBuf, grants: Vec<String>| async move {
+            run_observed_at(&p, Kind::Codex, Access::Chat, p.parent(), "s", "p",
+                &crate::attach::Files::default(), &CancellationToken::new(), None, grants, None).await
+        };
+        // One transient failure: the retry answers.
+        let p = fake(script);
+        assert_eq!(run(p.clone(), Vec::new()).await.unwrap().text, "recovered reply");
+        assert_eq!(launches(&p), 2);
+        // Two failures: only one retry, and the error says so.
+        let p = fake(&script.replace("${FAILS:-1}", "2"));
+        let error = run(p.clone(), Vec::new()).await.err().expect("two failures stay an error");
+        assert!(error.contains("also failed on one automatic retry"), "{error}");
+        assert_eq!(launches(&p), 2);
+        // A turn carrying an elevation grant is never relaunched.
+        let p = fake(script);
+        assert!(run(p.clone(), vec!["synthetic grant".into()]).await.is_err());
+        assert_eq!(launches(&p), 1);
     }
 
     #[tokio::test]

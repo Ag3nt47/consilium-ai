@@ -415,6 +415,101 @@ code {
   min-height: 0;
 }
 
+.chat-selection {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.chat-select-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+}
+
+.chat-select-btn.open {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel-raised));
+}
+
+.chat-select-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  line-height: 1.25;
+}
+
+.chat-select-heading {
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+.chat-select-current {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-select-count {
+  flex: none;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--muted);
+  border: 1px solid color-mix(in srgb, var(--muted) 35%, transparent);
+}
+
+.chat-select-chevron {
+  flex: none;
+  color: var(--accent);
+  font-size: 15px;
+  line-height: 1;
+  transition: transform 0.18s ease;
+}
+
+.chat-select-btn.open .chat-select-chevron {
+  transform: translateX(2px);
+}
+
+.chat-select-panel.side-right::before {
+  content: "";
+  position: absolute;
+  right: 100%;
+  top: 0;
+  bottom: 0;
+  width: 12px;
+}
+
+.chat-select-panel.side-below::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  height: 10px;
+}
+
+.chat-select-list.conversations {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(420px, 68vh);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+
+.chat-select-list .conv {
+  width: 100%;
+  flex-shrink: 0;
+}
+
 .delete-all-conversations {
   align-self: flex-start;
   margin: -2px 8px 6px;
@@ -723,6 +818,51 @@ code {
   font-weight: 400;
   font-style: italic;
   color: var(--danger);
+}
+
+/* A local offline model that is switched off: the same red outline, and its own Turn On switch. */
+.agent-local-off-tag {
+  white-space: nowrap;
+}
+
+.local-power-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  background: transparent;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.local-power-btn.is-off {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+.local-power-btn.is-off:hover:not(:disabled) {
+  background: var(--danger);
+  color: #fff;
+}
+.local-power-btn.is-on {
+  color: #2e9d4f;
+}
+.local-power-btn.is-on:hover:not(:disabled) {
+  background: color-mix(in srgb, #2e9d4f 18%, transparent);
+}
+.local-power-btn:disabled {
+  opacity: 0.7;
+  cursor: progress;
+}
+.local-power-btn.compact {
+  margin-left: auto;
+}
+.local-power-icon {
+  font-size: 11px;
 }
 
 .forecast-pill {
@@ -1398,6 +1538,12 @@ pre {
   min-height: 0;
 }
 .thinking-title { color: var(--text); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; margin-bottom: 4px; }
+/* Explainability color codes: one color per kind of work (see src/activity-colors.mjs). */
+.thinking { border-top: 2px solid var(--activity, var(--border)); }
+.thinking .pulse { background: var(--activity, var(--accent)); }
+.activity-chips { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-bottom: 4px; }
+.activity-chip { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px; font-size: 11px; line-height: 16px; color: var(--text); border: 1px solid color-mix(in srgb, var(--activity) 55%, transparent); background: color-mix(in srgb, var(--activity) 14%, transparent); }
+.activity-dot { inline-size: 7px; block-size: 7px; border-radius: 50%; background: var(--activity); box-shadow: 0 0 5px var(--activity); flex: none; }
 .agent-progress { min-width: 0; min-height: 0; max-block-size: 197px; display: flex; flex-direction: column; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 8px 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
 .agent-progress-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .agent-progress-list:focus-visible,
@@ -2409,6 +2555,30 @@ button.attachment {
   margin: 0 0 6px;
 }
 
+.generative-attachments {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  align-items: start;
+}
+
+.chat-attachment-card {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--panel-raised) 88%, transparent);
+}
+
+.chat-attachment-card.attachment-text { grid-column: 1 / -1; }
+.chat-attachment-head { display: flex; align-items: center; gap: 6px; min-height: 36px; padding: 5px 7px; }
+.chat-attachment-icon { color: var(--accent); font: 700 11px/1 var(--mono); }
+.chat-attachment-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-attachment-head small { margin-left: auto; color: var(--muted); white-space: nowrap; }
+.chat-image-preview { display: block; width: 100%; max-height: 420px; padding: 0; overflow: hidden; border: 0; border-bottom: 1px solid var(--border); background: #090d16; cursor: zoom-in; }
+.chat-image-preview img { display: block; width: 100%; max-height: 420px; object-fit: contain; }
+.chat-document-preview { max-height: 360px; margin: 0; padding: 12px; overflow: auto; border-top: 1px solid var(--border); background: color-mix(in srgb, var(--bg) 82%, transparent); color: var(--text); font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-attachment-note { padding: 7px 10px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
+
 .composer.dropping {
   outline: 2px dashed var(--accent, currentColor);
   outline-offset: -4px;
@@ -2643,7 +2813,6 @@ button.attachment {
   font: inherit;
   color: inherit;
   text-align: left;
-  cursor: pointer;
   margin: 10px 0 6px 0;
   padding: 8px 10px;
   border-radius: 8px;
@@ -2712,8 +2881,14 @@ button.attachment {
 /* System Status box: one panel (styled like the old PC pressure box) holding PC pressure and Wi-Fi.
    The rows inside are flat so each theme frames only the outer box. */
 .system-status {
+  display: block;
+  inline-size: 100%;
   margin: 10px 0 6px 0;
   padding: 7px 10px 6px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
@@ -2727,6 +2902,8 @@ button.attachment {
   letter-spacing: 0.8px;
   margin-bottom: 4px;
 }
+.system-status:focus-visible { outline: 1px solid var(--accent); outline-offset: 4px; }
+.system-status:hover { background: rgba(127, 127, 127, 0.08); }
 .sidebar .system-status > :is(.pc-pressure, .wifi-strength) {
   margin: 0;
   padding: 4px 0;
@@ -2742,7 +2919,6 @@ button.attachment {
   border-top: 1px solid var(--border, rgba(127, 127, 127, 0.2));
   padding-top: 5px;
 }
-.sidebar .system-status > .pc-pressure:hover { background: rgba(127, 127, 127, 0.08); }
 
 /* Detailed PC pressure summary, opened by clicking the sidebar meter. */
 .pc-detail h2 { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
@@ -3657,7 +3833,35 @@ button.attachment {
 }
 .material-actions { display: inline-flex; gap: 5px; margin-left: auto; }
 .material-preview { display: block; width: 100%; min-height: 180px; border: 0; background: #0b1020; }
+.material-window-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: grid;
+  place-items: center;
+  padding: clamp(12px, 4vw, 48px);
+  background: rgba(3, 7, 16, 0.72);
+  backdrop-filter: blur(10px);
+}
+.material-window {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  width: min(1080px, 100%);
+  height: min(780px, 100%);
+  min-height: 280px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: 0 28px 90px rgba(0, 0, 0, 0.55);
+}
+.material-window > header { display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 14px; border-bottom: 1px solid var(--border); }
+.material-window > header .btn { margin-left: auto; }
+.material-window-preview { width: 100%; height: 100%; border: 0; background: #0b1020; }
 .material-note { padding: 4px 12px; color: var(--muted); font-size: 11px; }
+.material-link-summary { display: grid; gap: 5px; padding: 10px 12px; color: var(--accent); font: 12px/1.45 var(--mono); overflow-wrap: anywhere; }
+.material-link-summary small { color: var(--muted); font: 11px/1.4 var(--sans); }
+.material-live-frame { min-height: 320px; background: #fff; }
 .material-error { padding: 10px 12px; color: var(--request); font-size: 12px; }
 .material-invalid { border-color: color-mix(in srgb, var(--request) 65%, var(--border)); }
 @media (max-width: 680px) {
@@ -4276,8 +4480,83 @@ button.attachment {
 .task-progress { height: 3px; border-radius: 2px; background: color-mix(in srgb, var(--accent) 18%, transparent); margin: 2px 0 6px; overflow: hidden; }
 .task-progress > div { height: 100%; background: var(--accent); transition: width 0.3s ease; }
 .task-list { list-style: none; margin: 0; padding: 0; max-height: 30vh; overflow-y: auto; }
-.task-item { display: flex; align-items: flex-start; gap: 6px; padding: 3px 0; font-size: 12px; min-width: 0; }
-.task-item input[type="checkbox"] { margin-top: 2px; flex: none; }
+.task-item { display: block; padding: 2px 0; font-size: 12px; min-width: 0; }
+.task-tree-item { min-width: 0; }
+.task-tree-item > summary,
+.task-tree-branch > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.task-tree-item > summary::-webkit-details-marker,
+.task-tree-branch > summary::-webkit-details-marker { display: none; }
+.task-tree-summary {
+  display: grid;
+  grid-template-columns: 15px minmax(0, 1fr) 12px;
+  align-items: start;
+  gap: 5px;
+  min-width: 0;
+  padding: 4px 5px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+}
+.task-tree-summary:hover,
+.task-tree-summary:focus-visible,
+.task-tree-item[open] > .task-tree-summary {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  outline: none;
+}
+.task-tree-state { text-align: center; color: var(--muted); line-height: 1.2; }
+.task-item.doing .task-tree-state { color: var(--task-take); }
+.task-item.done .task-tree-state { color: var(--task-done); }
+.task-item.blocked .task-tree-state { color: var(--task-blocked); font-weight: 700; }
+.task-tree-chevron { justify-self: end; color: var(--muted); transition: transform .15s ease, color .15s ease; }
+.task-tree-item[open] > .task-tree-summary > .task-tree-chevron,
+.task-tree-branch[open] > summary > .task-tree-chevron { color: var(--accent); transform: rotate(90deg); }
+.task-tree-children,
+.task-tree-branch-children {
+  position: relative;
+  display: grid;
+  gap: 2px;
+  margin: 2px 0 3px 12px;
+  padding-left: 12px;
+}
+.task-tree-children::before,
+.task-tree-branch-children::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 6px;
+  left: 3px;
+  border-left: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
+}
+.task-tree-action,
+.task-tree-branch > summary {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) 12px;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.task-tree-action { grid-template-columns: 14px minmax(0, 1fr); cursor: pointer; }
+.task-tree-action:hover:not(:disabled),
+.task-tree-action:focus-visible,
+.task-tree-branch > summary:hover,
+.task-tree-branch > summary:focus-visible {
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  outline: none;
+}
+.task-tree-action:disabled { cursor: default; opacity: .52; }
+.task-tree-action.danger:not(:disabled) { color: var(--danger, #e5534b); }
+.task-tree-action .task-dot { width: 6px; height: 6px; border-radius: 50%; justify-self: center; }
 .task-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .task-title { overflow-wrap: anywhere; }
 .task-item.done .task-title { text-decoration: line-through; opacity: 0.6; }
@@ -4286,8 +4565,6 @@ button.attachment {
 .task-item.done .task-meta { color: var(--task-done); opacity: 0.9; }
 .task-item.blocked .task-meta { color: var(--task-blocked); opacity: 1; }
 .task-meta .task-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
-.task-assign { flex: none; width: 26px; font-size: 11px; padding: 0; background: transparent; color: inherit; border: none; cursor: pointer; opacity: 0.6; }
-.task-assign:hover { opacity: 1; }
 .task-add { display: flex; align-items: center; gap: 4px; margin-top: 4px; }
 .task-add input { flex: 1; min-width: 0; font-size: 12px; padding: 4px 6px; }
 .task-add select { font-size: 12px; padding: 4px; }
@@ -4496,6 +4773,11 @@ button.attachment {
    windows the cards get more compact. From the fifth AI the list scrolls in its own box. */
 .sidebar .agents:not(.many) { flex: 0 0 auto; min-height: 0; }
 .agent-list:not(.scrolls) { flex: none; overflow: hidden; }
+/* The list clips (it scrolls when the council is tall), so give hovered cards room for their
+   outline and glow; the negative margin keeps the cards where they were. */
+.sidebar .agent-list { padding: 4px; margin: -4px; }
+.sidebar .agent-list.scrolls { padding-right: 7px; }
+.sidebar .agent:hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) { box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent), 0 0 4px color-mix(in srgb, var(--accent) 45%, transparent); }
 .conversations { min-height: min(56px, 8vh); }
 @media (max-height: 820px) {
   .sidebar { gap: 8px; padding-top: 10px; padding-bottom: 10px; }
@@ -4906,14 +5188,73 @@ button.attachment {
   position: absolute;
   top: 2px;
   right: 2px;
-  bottom: 2px;
-  width: 18px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: space-evenly;
+  z-index: 32;
 }
-.council-box-controls > .link { padding: 0 3px !important; line-height: 1 !important; }
+.council-control-trigger {
+  display: grid;
+  grid-template-columns: 1fr;
+  place-items: center;
+  width: 18px;
+  min-height: 30px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0;
+}
+.council-control-trigger:hover,
+.council-control-trigger:focus-visible,
+.council-control-trigger[aria-expanded="true"] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  outline: none;
+}
+.council-control-folder { font-size: 10px; }
+.council-control-chevron { font-size: 12px; line-height: 1; transition: transform .15s ease; }
+.council-control-trigger[aria-expanded="true"] .council-control-chevron { transform: translateX(-2px); }
+.folder-panel.council-control-panel {
+  width: min(244px, calc(100vw - 80px));
+  padding: 6px;
+}
+.council-control-list { display: grid; gap: 3px; }
+.council-control-action {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 14px;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.council-control-action:hover:not(:disabled),
+.council-control-action:focus-visible {
+  border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  outline: none;
+}
+.council-control-action:disabled { cursor: default; opacity: .45; }
+.council-control-icon {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+.council-control-icon.model { color: #3b82f6; }
+.council-control-icon.access { color: #22c55e; }
+.council-control-text { display: flex; flex-direction: column; min-width: 0; color: var(--text); line-height: 1.2; }
+.council-control-text b { font-size: 12px; font-weight: 600; }
+.council-control-text small { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.council-control-caret { color: var(--accent); justify-self: end; }
 
 .add-choice { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; text-align: left; padding: 10px 12px; }
 .add-choice small { grid-column: 2; color: var(--muted); font-weight: normal; }
@@ -4921,11 +5262,11 @@ button.attachment {
 /* Hover glow: the box, council member or button under the pointer gets a glowing outline in the theme's accent
    colour. A box that contains a hovered button or chip stays quiet, so only the item under the
    pointer glows. Disabled buttons don't glow. */
-:is(.btn, .chip, .pv-tab, .task-pill, .conv, .msg, .note, .thinking, .request, .agent, .pc-pressure, textarea, select,
+:is(.btn, .chip, .pv-tab, .task-pill, .conv, .msg, .note, .thinking, .request, .agent, .system-status, textarea, select,
     input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])) {
   transition: box-shadow 0.15s ease, border-color 0.15s ease, background 0.15s, transform 0.05s;
 }
-:is(.btn, .chip, .pv-tab, .task-pill, .conv, .pc-pressure, textarea, select,
+:is(.btn, .chip, .pv-tab, .task-pill, .conv, .system-status, textarea, select,
     input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])):hover:not(:disabled),
 :is(.msg, .note, .thinking, .request, .agent):hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) {
   border-color: var(--accent);
@@ -4933,7 +5274,7 @@ button.attachment {
     0 0 14px color-mix(in srgb, var(--accent) 55%, transparent);
 }
 @media (prefers-reduced-motion: reduce) {
-  :is(.btn, .chip, .pv-tab, .task-pill, .conv, .msg, .note, .thinking, .request, .agent, .pc-pressure, textarea, select, input) {
+  :is(.btn, .chip, .pv-tab, .task-pill, .conv, .msg, .note, .thinking, .request, .agent, .system-status, textarea, select, input) {
     transition: none;
   }
 }
@@ -5281,16 +5622,18 @@ button.attachment {
 
 [data-theme="glass"] .agent {
   padding: 10px 12px;
-  transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 220ms ease, box-shadow 220ms ease;
+  transition: border-color 220ms ease, box-shadow 220ms ease;
 }
 
-[data-theme="glass"] .agent:hover:not(:has(:is(button, input, select, a):hover)) {
-  transform: translateY(-2px);
+/* No lift on hover: a translated glass card inside the council's clipping scroller was torn by
+   WebKit (right edge and lower half cut off while the pointer was over it), and its 44px drop
+   shadow was clipped anyway. The glow stays small enough to fit the list's padding. */
+[data-theme="glass"] .sidebar .agent:hover:not(:has(:is(button, input, select, a):hover)) {
   border-color: rgba(255, 255, 255, 0.28);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.25),
-    0 22px 44px rgba(0, 0, 0, 0.34),
-    0 0 28px color-mix(in srgb, var(--accent) 12%, transparent);
+    0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent),
+    0 0 6px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 [data-theme="glass"] :is(.brand-version, .tokens-tag, .usage-label, .usage-forecast, .pc-pressure-val, .pc-pressure-sub, .wifi-strength, .when, .agent-load, .task-chip-count, .ci-badge, .pv-tab) {
@@ -5346,6 +5689,42 @@ button.attachment {
   background: currentColor;
   box-shadow: 0 0 9px currentColor;
   transform: translate(45%, -50%);
+}
+
+/* GlassOS left-sidebar hover glow: system status, chat items, chat selector, task rows, and sidebar buttons. */
+[data-theme="glass"] .sidebar .conversations,
+[data-theme="glass"] .chat-select-list.conversations {
+  padding: 4px;
+  margin: -4px;
+}
+
+[data-theme="glass"] .sidebar :is(.system-status, .conv, .chat-select-btn, .btn, .task-summary, .task-item, .task-current),
+[data-theme="glass"] .chat-select-panel .conv {
+  transition: border-color 200ms ease, box-shadow 200ms ease, background 200ms ease;
+}
+
+[data-theme="glass"] .sidebar :is(.system-status, .conv, .chat-select-btn, .btn, .btn.primary, .btn.on, .task-summary, .task-item, .task-current):hover:not(:disabled),
+[data-theme="glass"] .sidebar .system-status:has(.pc-pressure:hover),
+[data-theme="glass"] .chat-select-panel .conv:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, rgba(255, 255, 255, 0.28));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent),
+    0 0 12px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+[data-theme="glass"] .sidebar .system-status:hover,
+[data-theme="glass"] .sidebar .system-status:has(.pc-pressure:hover) {
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.03) 42%),
+    var(--panel);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-theme="glass"] .sidebar :is(.system-status, .conv, .chat-select-btn, .btn, .task-summary, .task-item, .task-current),
+  [data-theme="glass"] .chat-select-panel .conv {
+    transition: none;
+  }
 }
 
 /* ---------- Netrunner: tactical cyberdeck HUD ---------- */
@@ -5687,10 +6066,6 @@ button.attachment {
   [data-theme="retro84"] :is(.agent, .msg, .btn, .chip) {
     transition: none;
     animation: none;
-  }
-
-  [data-theme="glass"] .agent:hover:not(:has(:is(button, input, select, a):hover)) {
-    transform: none;
   }
 
   [data-theme="netrunner"] .agent-working .dot-working::after {

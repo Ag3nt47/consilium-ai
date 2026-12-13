@@ -366,6 +366,7 @@ export const demoApi = {
   removeAll: async () => listedConversations().length,
   exportMarkdown: async () => "",
   saveMaterial: async () => undefined,
+  openExternalUrl: async () => undefined,
   setVoice: async (_id: string, on: boolean) =>
     ev("consilium", on ? "Voice chat is on." : "Voice chat is off.", 6, "system"),
   send: async () => state.events[0],
@@ -480,6 +481,7 @@ export const demoApi = {
   attachFiles: async () => [],
   attachData: async (_id: string, name: string) => ({ name, path: name, kind: "image", size: 1 }),
   openAttachment: async () => undefined,
+  previewAttachment: async () => { throw new Error("Attachment previews are not available in the browser demo"); },
   openApp: async () => undefined,
   runCommand: async () => { throw new Error("Run works in the app, not the demo"); },
   pickFiles: async () => [],

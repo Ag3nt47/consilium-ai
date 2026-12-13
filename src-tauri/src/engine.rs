@@ -195,10 +195,17 @@ impl Engine {
         crate::customai::init(data.join("custom-ais.json"));
         let agent_slot_limit = crate::pressure::parallel_agent_limit();
         let skill_library = crate::skills::ensure_library(data);
+        let config = Arc::new(Config::load(data.join("council.json")));
+        let local: Vec<String> = crate::customai::list()
+            .into_iter()
+            .filter(|a| crate::localpower::controlled(a.id))
+            .map(|a| a.id.to_string())
+            .collect();
+        let _ = config.join_local_models(&local);
         Ok(Engine {
             data: data.to_path_buf(),
             store: Arc::new(Store::new(data.join("conversations"))?),
-            config: Arc::new(Config::load(data.join("council.json"))),
+            config,
             journal: Arc::new(Journal::load(data.join("turns.json"))),
             memory: Arc::new(Memory::new(data.join("memory.md"))),
             skill_library,
@@ -910,7 +917,12 @@ impl Engine {
                 }
             }
         }
-        match crate::autocontinue::decide_with(&decision_events, &board, auto_run, pending) {
+        let decision = if auto_run {
+            crate::autocontinue::decide_with_fresh_requests(&decision_events, &board, pending)
+        } else {
+            crate::autocontinue::decide_with(&decision_events, &board, false, pending)
+        };
+        match decision {
             crate::autocontinue::Decision::Continue(note) => {
                 if !targets.is_empty() {
                     let note = format!("{note}\n{}", wake.tally());
@@ -2022,6 +2034,9 @@ pub async fn self_check(engine: &Engine) -> Vec<CheckResult> {
     let mut tasks = tokio::task::JoinSet::new();
     for id in engine.config.get().members {
         let Some(agent) = agents::by_id(&id) else { continue };
+        if crate::localpower::is_powered_off(&id) {
+            continue; // a switched-off local model is never started by a check
+        }
         let bench = engine.bench.clone();
         tasks.spawn(async move {
             let system = "This is an automatic health check from Consilium, not a conversation. Don't use tools \
@@ -2793,9 +2808,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn enabling_auto_run_after_pause_approves_ordinary_requests_but_keeps_installs_pending() {
+    async fn enabling_auto_run_after_pause_approves_ordinary_requests_but_keeps_manual_requests_pending() {
         let (app, term, dir) = pair(1);
         let conv = app.store.create("auto-run catch-up approvals").unwrap().id;
+        let release = "[HUMAN_ONLY] Publish without the Security Center?";
+        let install = "Install jq? INSTALL_COMMAND_JSON: \"pip3 install jq==1.0\"";
         save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
         app.store.append(&conv, "claude", "message", vec![], "REQUEST: continue this work?").unwrap();
         app.store
@@ -2804,7 +2821,16 @@ mod tests {
                 "gpt",
                 "message",
                 vec![],
-                "REQUEST: Install jq? INSTALL_COMMAND_JSON: \"pip3 install jq==1.0\"",
+                &format!("REQUEST: {install}"),
+            )
+            .unwrap();
+        app.store
+            .append(
+                &conv,
+                "gpt",
+                "message",
+                vec![],
+                &format!("REQUEST: {release}"),
             )
             .unwrap();
         // Auto-continue paused while Auto-run was off.
@@ -2828,13 +2854,53 @@ mod tests {
         app.auto_continue(&conv);
         until_idle(&[&app, &term], &conv).await;
         let events = app.store.load(&conv).unwrap();
-        assert!(
-            events.iter().any(|e| e.sender == council::CONSILIUM && e.text.contains("Approved: continue this work?")),
-            "ordinary pending request must be auto-approved once auto-run is enabled"
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| {
+                    e.sender == council::CONSILIUM
+                        && e.text.lines().any(|line| line == "Approved: continue this work?")
+                })
+                .count(),
+            1,
+            "ordinary pending request must be auto-approved exactly once"
         );
         assert!(
-            !events.iter().any(|e| e.text.contains("Approved: Install jq?")),
+            !events.iter().any(|e| {
+                e.sender == council::CONSILIUM
+                    && e.text.lines().any(|line| line.starts_with("Approved:") && line.contains("Install jq?"))
+            }),
             "install request must still require manual human approval"
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.sender == council::CONSILIUM
+                    && e.text.lines().any(|line| line.starts_with("Approved:") && line.contains("Security Center?"))
+            }),
+            "explicit human-only request must still require a direct human answer"
+        );
+        assert_eq!(
+            crate::prompt::open_requests(
+                &events,
+                crate::store::now_ms(),
+                crate::prompt::STALE_REQUEST_MS,
+            ),
+            vec![("gpt".into(), install.into()), ("gpt".into(), release.into())],
+            "the ordinary request clears while both manual requests stay pending",
+        );
+
+        app.store
+            .append_with_attachments(&conv, vec![], &format!("Denied: {release}"), vec![])
+            .unwrap();
+        let events = app.store.load(&conv).unwrap();
+        assert_eq!(
+            crate::prompt::open_requests(
+                &events,
+                crate::store::now_ms(),
+                crate::prompt::STALE_REQUEST_MS,
+            ),
+            vec![("gpt".into(), install.into())],
+            "a direct human denial clears the human-only request and nothing else",
         );
         let _ = std::fs::remove_dir_all(dir);
     }

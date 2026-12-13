@@ -103,7 +103,13 @@ pub fn keep_warm(config: std::sync::Arc<crate::config::Config>) {
         let Ok(client) = reqwest::Client::builder().user_agent("Consilium").timeout(Duration::from_secs(300)).build() else { return };
         loop {
             let members = config.get().members;
-            let mut targets: Vec<(String, String)> = members.iter().filter_map(|m| crate::agents::by_id(m)).filter_map(warm_target).collect();
+            let mut targets: Vec<(String, String)> = members
+                .iter()
+                .filter_map(|m| crate::agents::by_id(m))
+                // A local model that is switched off must not be loaded into memory.
+                .filter(|a| !crate::localpower::is_powered_off(a.id))
+                .filter_map(warm_target)
+                .collect();
             targets.dedup();
             for (base, model) in targets {
                 let body = serde_json::json!({ "model": model, "keep_alive": KEEP_ALIVE });
@@ -155,6 +161,7 @@ pub fn to_custom_ai(model: &OllamaTagModel, base_url: Option<&str>) -> Result<cr
         model: model.name.clone(),
         local: true,
         host: None,
+        launcher: None,
     })
 }
 

@@ -53,7 +53,9 @@ import {
   type ModelChoice,
   type LinkStatus,
   type ReconnectSyncStatus,
+  type OfflineUpdateStatus,
 } from "./api";
+import { LocalPowerButton, isLocalOffline } from "./localpower";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
@@ -76,6 +78,7 @@ import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
 import { SecurityScanSettings } from "./security";
 import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
+import { ChatAttachments } from "./ChatAttachments";
 import { isMaterialLanguage } from "./materials.mjs";
 import { CiBadge, ProjectVersions } from "./projects";
 import { TaskBoardPanel } from "./tasks";
@@ -84,6 +87,7 @@ import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
 import { AgentProgress } from "./AgentProgress";
+import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
@@ -399,20 +403,53 @@ function withdraws(withdrawal: string, request: string): boolean {
 }
 
 function requiresHumanApproval(request: string): boolean {
-  return /(?:INSTALL_COMMAND_JSON|ELEVATED_COMMAND_JSON):/i.test(request);
+  return /^\s*\[HUMAN_ONLY\](?:\s|$)/i.test(request)
+    || /(?:INSTALL_COMMAND_JSON|ELEVATED_COMMAND_JSON):/i.test(request);
+}
+
+function requestText(line: string): string | null {
+  return /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim() ?? null;
 }
 
 function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   const out = new Map<string, RequestResolution>();
   const waiting = new Map<string, string[]>();
+  const waitingByRef = new Map<string, { key: string; request: string; sender: string }>();
   // Who asked each waiting request (sender and computer), so an AI only withdraws its own.
   const asker = new Map<string, string>();
   for (const e of events) {
     // In an auto-run chat, Consilium approves waiting requests on the human's behalf, one
     // "Approved: <request>" line each in an auto-continue note (src-tauri/src/autocontinue.rs).
-    // Install and elevation requests still require a real human approval.
+    // Explicit human-only, install, and elevation requests still require a real human approval.
     if (e.sender === "consilium" && e.text.startsWith("Auto-continue")) {
-      for (const line of e.text.split("\n")) {
+      const prefix = "Auto-approval request refs: ";
+      const refsLine = e.text.split(/\r?\n/).find((line) => line.startsWith(prefix));
+      if (refsLine !== undefined) {
+        let refs: unknown;
+        try {
+          refs = JSON.parse(refsLine.slice(prefix.length));
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(refs)) continue;
+        for (const ref of refs) {
+          if (!Array.isArray(ref) || ref.length !== 2) continue;
+          const [eventId, index] = ref;
+          if (typeof eventId !== "string" || !Number.isSafeInteger(index) || index < 0) continue;
+          const entry = waitingByRef.get(requestKey(eventId, index));
+          if (!entry || requiresHumanApproval(entry.request)) continue;
+          if (e.to.length && !e.to.includes(entry.sender)) continue;
+          const keys = waiting.get(entry.request);
+          if (!keys) continue;
+          const position = keys.indexOf(entry.key);
+          if (position < 0) continue;
+          keys.splice(position, 1);
+          if (!keys.length) waiting.delete(entry.request);
+          out.set(entry.key, "approved");
+        }
+        continue;
+      }
+      for (const line of e.text.split(/\r?\n/)) {
         const request = /^Approved:\s*(.+)$/.exec(line.trim())?.[1].trim();
         if (!request || requiresHumanApproval(request)) continue;
         const key = waiting.get(request)?.shift();
@@ -425,7 +462,8 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
     if (e.kind !== "message" && e.kind !== "error") continue;
     if (e.sender !== "human") {
       const me = `${e.sender}|${e.via ?? ""}`;
-      for (const [line, text] of e.text.split("\n").entries()) {
+      let requestIndex = 0;
+      for (const [line, text] of e.text.split(/\r?\n/).entries()) {
         const withdrawal = /^\s*WITHDRAW:\s*(.+)$/i.exec(text)?.[1].trim();
         if (withdrawal) {
           for (const [request, keys] of [...waiting]) {
@@ -440,9 +478,11 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
           }
           continue;
         }
-        const request = /^\s*REQUEST:\s*(.+)$/i.exec(text)?.[1].trim();
+        const request = requestText(text);
         if (!request) continue;
         const key = requestKey(e.id, line);
+        waitingByRef.set(requestKey(e.id, requestIndex), { key, request, sender: e.sender });
+        requestIndex++;
         asker.set(key, me);
         waiting.set(request, [...(waiting.get(request) ?? []), key]);
       }
@@ -466,11 +506,14 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
 /** Requests from the AIs that haven't been approved or denied yet, oldest first. */
 function pendingRequests(events: ChatEvent[], answered: Map<string, RequestResolution>, afterSeq: number | null): string[] {
   if (afterSeq === null) return [];
+  const freshAfter = Date.now() - STALE_AFTER_MS;
   const out: string[] = [];
   for (const e of events) {
-    if (e.seq <= afterSeq || (e.kind !== "message" && e.kind !== "error") || e.sender === "human") continue;
-    for (const [line, text] of e.text.split("\n").entries()) {
-      if (!/^\s*REQUEST:\s*\S/i.test(text)) continue;
+    if ((e.seq <= afterSeq && e.ts < freshAfter) || (e.kind !== "message" && e.kind !== "error") || e.sender === "human") continue;
+    for (const [line, text] of e.text.split(/\r?\n/).entries()) {
+      const request = requestText(text);
+      if (!request) continue;
+      if (e.seq <= afterSeq && !requiresHumanApproval(request)) continue;
       const key = requestKey(e.id, line);
       if (!answered.has(key)) out.push(key);
     }
@@ -844,6 +887,7 @@ function agentState(a: AgentInfo): "ready" | "signin" | "missing" | "benched" {
 /** Out of usage: benched by Consilium, or its whole-plan allowance reads 0%. A model at 0%
  *  whose plan still has room isn't exhausted, since the AI can switch model. */
 function isExhausted(a: AgentInfo): boolean {
+  if (isLocalOffline(a)) return false;
   if (agentState(a) === "benched") return true;
   const u = a.usage;
   if (!u) return false;
@@ -973,7 +1017,7 @@ function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forec
   const model = usage?.model;
   const plan = usage?.overall?.windows ?? (model ? [] : usage?.windows ?? []);
   return (
-    <div className="usage-meter" title="How much of this AI's plan allowance is left, and when each limit resets">
+    <div className="usage-meter">
       <UsagePeriod agent={agent} label="Current session" windows={plan.filter((window) => usagePeriod(window) === "session")} />
       <UsagePeriod agent={agent} label="Overall weekly" windows={plan.filter((window) => usagePeriod(window) === "weekly")} />
       {plan.filter((window) => usagePeriod(window) === "other").map((window, index) => (
@@ -1030,6 +1074,96 @@ function resetTime(ts: number): string {
   return d.toDateString() === new Date().toDateString() ? time : `${day(d)} ${time}`;
 }
 
+/** One compact folder button expands the three controls that used to crowd each council card. */
+function CouncilControlTree({ agent, children, onClose }: { agent: AgentInfo; children: React.ReactNode; onClose: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => {
+    setOpen(false);
+    onClose();
+  }, [onClose]);
+
+  const place = useCallback(() => {
+    const rect = trigger.current?.getBoundingClientRect();
+    if (!rect) return;
+    const width = Math.min(244, window.innerWidth - 24);
+    const height = panel.current?.getBoundingClientRect().height ?? 170;
+    const left = rect.right + 8 + width <= window.innerWidth - 10
+      ? rect.right + 8
+      : Math.max(10, rect.left - width - 8);
+    const top = Math.max(10, Math.min(rect.top - 4, window.innerHeight - height - 10));
+    setPosition({ left, top });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [open, place]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (target instanceof Element && target.closest(".picker-popover")) return;
+      if (!trigger.current?.contains(target) && !panel.current?.contains(target)) close();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        close();
+        trigger.current?.focus();
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open, close]);
+
+  return (
+    <div className="council-box-controls">
+      <button
+        ref={trigger}
+        type="button"
+        className="council-control-trigger"
+        aria-label={`Open actions for ${agent.name}`}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        title={`Open ${agent.name} controls`}
+        onClick={() => {
+          if (open) close();
+          else setOpen(true);
+        }}
+      >
+        <span className="council-control-folder" aria-hidden="true">▣</span>
+        <span className="council-control-chevron" aria-hidden="true">‹</span>
+      </button>
+      {open && position && createPortal(
+        <div
+          ref={panel}
+          className="council-control-panel folder-panel"
+          style={{ position: "fixed", left: position.left, top: position.top, zIndex: 70 }}
+        >
+          <div className="folder-panel-head">{agent.name} controls</div>
+          <div className="council-control-list" role="menu" aria-label={`${agent.name} controls`}>
+            {children}
+          </div>
+        </div>,
+        document.body,
+      )}
+    </div>
+  );
+}
+
 function AgentDot({
   agent,
   onSetup,
@@ -1041,10 +1175,19 @@ function AgentDot({
   isFrozen,
   load,
   controls,
+  onPowerChanged,
+  onError,
+  conversation,
+  onControlsClose,
 }: {
   agent: AgentInfo;
   onSetup: (a: AgentInfo) => void;
   onRetry: (a: AgentInfo) => void;
+  /** Refresh after a local model is turned on or off. */
+  onPowerChanged?: () => void;
+  /** The open conversation, for local-model status notes. */
+  conversation?: string | null;
+  onError?: (message: string) => void;
   check?: CheckResult | "running";
   forecast?: ResetForecast | null;
   claudeResets?: ClaudeResetHistory | null;
@@ -1054,8 +1197,11 @@ function AgentDot({
   load?: number;
   /** Stop/start, model and access buttons, drawn inside the card's right edge. */
   controls?: React.ReactNode;
+  /** Clears any nested picker state when the card's control tree closes. */
+  onControlsClose?: () => void;
 }) {
   const state = agentState(agent);
+  const localOffline = isLocalOffline(agent);
   const dotClass = isFrozen
     ? "dot-frozen"
     : isWorking
@@ -1068,7 +1214,7 @@ function AgentDot({
     : { ready: "Ready", signin: "Not signed in", missing: "Not installed", benched: "Out of usage" }[state];
   return (
     <div
-      className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
+      className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
       title={
         isFrozen
@@ -1084,6 +1230,11 @@ function AgentDot({
         {isExhausted(agent) && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
             Exhausted
+          </em>
+        )}
+        {localOffline && (
+          <em className="agent-exhausted-tag agent-local-off-tag" title="This local model is switched off. It uses no memory or CPU and isn't asked until you turn it on.">
+            Local Model Offline
           </em>
         )}
         {resetsAvailableLabel(agent.usage) ? (
@@ -1113,7 +1264,11 @@ function AgentDot({
       >
         {load !== undefined ? `▣ ${load}%` : ""}
       </span>
-      {isFrozen ? (
+      {agent.local_power && !isWorking && !isFrozen ? (
+        <span className="agent-state local-power-state">
+          <LocalPowerButton agent={agent} conversation={conversation} onChanged={onPowerChanged ?? (() => {})} onError={onError ?? (() => {})} />
+        </span>
+      ) : isFrozen ? (
         <span className="agent-state" style={{ color: "var(--danger)" }} title="No output for a while; it may be stuck. Stop and resend if it doesn't recover.">Stalled</span>
       ) : isWorking ? (
         <span className="agent-state" style={{ color: "var(--accent)" }}>Working…</span>
@@ -1157,7 +1312,7 @@ function AgentDot({
         {agent.model && <span className="model-tag" style={{ color: "#3b82f6" }}> · {agent.model}</span>}
         {agent.access !== "chat" && <span className="access-tag"> · {ACCESS_LEVELS.find((l) => l.id === agent.access)?.name}</span>}
       </span>
-      {controls && <div className="council-box-controls">{controls}</div>}
+      {controls && <CouncilControlTree agent={agent} onClose={onControlsClose ?? (() => undefined)}>{controls}</CouncilControlTree>}
     </div>
   );
 }
@@ -1309,22 +1464,57 @@ function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
   );
 }
 
-/** PC pressure in the sidebar. Click it (or press Enter) for the detailed summary. */
-function ResourcePressureGauge({ pressure, names }: { pressure: SystemPressure | null; names: Record<string, string> }) {
+/** Wi-Fi section of the System Status dialog: connection, link quality, signal and link rate. */
+function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
+  if (!wifi) return <p className="muted small">Wi-Fi status isn't available on this computer.</p>;
+  if (!wifi.connected) return <p className="muted small">Wi-Fi is off or not connected (a wired connection may still be in use).</p>;
+  const pct = Math.min(100, Math.max(0, Math.round(wifi.percent)));
+  const color = wifiColor(pct);
+  return (
+    <>
+      <div className="pc-detail-meter">
+        <div className="pc-detail-meter-head">
+          <span>Link quality</span>
+          <span style={{ color }}>{pct}% · {wifiLabel(pct)}</span>
+        </div>
+        <div className="pc-pressure-track">
+          <div className="pc-pressure-bar" style={{ width: `${pct}%`, backgroundColor: color }} />
+        </div>
+      </div>
+      <dl className="pc-detail-grid">
+        <dt>Status</dt><dd style={{ color }}>Connected</dd>
+        <dt>Signal</dt><dd>{typeof wifi.rssi_dbm === "number" ? `${wifi.rssi_dbm} dBm` : "not reported"}</dd>
+        <dt>Link rate</dt><dd>{typeof wifi.link_mbps === "number" ? `${Math.round(wifi.link_mbps)} Mbps` : "not reported"}</dd>
+      </dl>
+      <p className="muted small">Link quality comes from signal strength: above about -50 dBm is excellent, below about -80 dBm is poor.</p>
+    </>
+  );
+}
+
+/**
+ * The sidebar's System Status box. The whole box is one button: hovering highlights all of it,
+ * and clicking (or Enter) opens one live summary with PC pressure and Wi-Fi.
+ */
+function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
   const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => {
+    setOpen(false);
+    trigger.current?.focus();
+  }, []);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
-  if (!pressure) return null;
-  const pct = Math.min(100, Math.max(0, pressure.percent));
+  }, [open, close]);
+  if (!pressure && !wifi) return null;
+  const pct = pressure ? Math.min(100, Math.max(0, pressure.percent)) : 0;
   const color = pressureColor(pct);
-  const total = pressure.total_memory_mb;
-  const available = pressure.available_memory_mb ?? total * (1 - pressure.memory_percent / 100);
+  const total = pressure?.total_memory_mb ?? 0;
+  const available = pressure ? pressure.available_memory_mb ?? total * (1 - pressure.memory_percent / 100) : 0;
   const used = Math.max(0, total - available);
-  const shares = Object.entries(pressure.agents ?? {}).sort((a, b) => b[1] - a[1]);
+  const shares = Object.entries(pressure?.agents ?? {}).sort((a, b) => b[1] - a[1]);
   const shareSum = shares.reduce((sum, [, v]) => sum + v, 0);
   const meter = (label: string, value: number, detail: string) => {
     const v = Math.min(100, Math.max(0, value));
@@ -1344,70 +1534,81 @@ function ResourcePressureGauge({ pressure, names }: { pressure: SystemPressure |
   return (
     <>
       <button
+        ref={trigger}
         type="button"
-        className="pc-pressure"
+        className="system-status"
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-labelledby="system-status-title"
         onClick={() => setOpen(true)}
-        title="Show the detailed PC pressure summary"
+        title="Show PC pressure and Wi-Fi details"
       >
-        <div className="pc-pressure-header">
-          <span className="pc-pressure-title">PC Pressure</span>
-          <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
-        </div>
-        <div className="pc-pressure-track">
-          <div
-            className="pc-pressure-bar"
-            style={{
-              width: `${pct}%`,
-              backgroundColor: color,
-              boxShadow: `0 0 8px ${color}`,
-            }}
-          />
-        </div>
-        <div className="pc-pressure-sub muted small">
-          <span>CPU {pressure.cpu_percent}%</span>
-          <span>RAM {pressure.memory_percent}%</span>
-          <span className="pc-pressure-status" style={{ color }}>{pressure.label}</span>
-        </div>
-        <div className="pc-pressure-sub muted small">
-          <span>Auto {pressure.adaptive_mode}</span>
-          <span>max {pressure.recommended_parallel_agents} AI{pressure.recommended_parallel_agents === 1 ? "" : "s"}</span>
-        </div>
+        <div id="system-status-title" className="system-status-title">System Status</div>
+        {pressure && (
+          <div className="pc-pressure">
+            <div className="pc-pressure-header">
+              <span className="pc-pressure-title">PC Pressure</span>
+              <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
+            </div>
+            <div className="pc-pressure-track">
+              <div className="pc-pressure-bar" style={{ width: `${pct}%`, backgroundColor: color, boxShadow: `0 0 8px ${color}` }} />
+            </div>
+            <div className="pc-pressure-sub muted small">
+              <span>CPU {pressure.cpu_percent}%</span>
+              <span>RAM {pressure.memory_percent}%</span>
+              <span className="pc-pressure-status" style={{ color }}>{pressure.label}</span>
+            </div>
+            <div className="pc-pressure-sub muted small">
+              <span>Auto {pressure.adaptive_mode}</span>
+              <span>max {pressure.recommended_parallel_agents} AI{pressure.recommended_parallel_agents === 1 ? "" : "s"}</span>
+            </div>
+          </div>
+        )}
+        <WifiStrengthBar wifi={wifi} />
       </button>
       {open && createPortal(
-        <div className="modal-backdrop" onClick={() => setOpen(false)}>
+        <div className="modal-backdrop" onClick={close}>
           <div className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby="pc-detail-title"
             onClick={(e) => e.stopPropagation()}>
-            <h2 id="pc-detail-title">
-              PC pressure <span style={{ color }}>{pct}%</span>{" "}
-              <span className="pc-detail-label" style={{ color }}>{pressure.label}</span>
-            </h2>
-            <p className="muted small">Live: updates while this window is open. The overall figure combines CPU and memory load.</p>
-            {meter("CPU", pressure.cpu_percent, `${pressure.cores} logical core${pressure.cores === 1 ? "" : "s"}`)}
-            {meter("Memory", pressure.memory_percent, `${gib(used)} used of ${gib(total)} · ${gib(available)} free`)}
-            <div className="section-label">How Consilium is adapting</div>
-            <dl className="pc-detail-grid">
-              <dt>Hardware profile</dt><dd>{pressure.hardware_profile}</dd>
-              <dt>Adaptive mode</dt><dd>{ADAPTIVE_MODE_HELP[pressure.adaptive_mode] ?? pressure.adaptive_mode}</dd>
-              <dt>AIs at once</dt><dd>at most {pressure.recommended_parallel_agents}</dd>
-            </dl>
-            <div className="section-label">Share of this PC by AI</div>
-            {shares.length ? (
-              <dl className="pc-detail-grid">
-                {shares.map(([id, v]) => (
-                  <Fragment key={id}>
-                    <dt>{names[id] ?? id}</dt>
-                    <dd style={{ color: pressureColor(v) }}>{v}%</dd>
-                  </Fragment>
-                ))}
-                <dt>All AIs together</dt><dd>{Math.round(shareSum)}%</dd>
-              </dl>
+            <h2 id="pc-detail-title">System Status</h2>
+            <p className="muted small">Live: updates while this window is open.</p>
+            {pressure ? (
+              <>
+                <div className="section-label">
+                  PC pressure <span style={{ color }}>{pct}%</span>{" "}
+                  <span className="pc-detail-label" style={{ color }}>{pressure.label}</span>
+                </div>
+                <p className="muted small">The overall figure combines CPU and memory load.</p>
+                {meter("CPU", pressure.cpu_percent, `${pressure.cores} logical core${pressure.cores === 1 ? "" : "s"}`)}
+                {meter("Memory", pressure.memory_percent, `${gib(used)} used of ${gib(total)} · ${gib(available)} free`)}
+                <div className="section-label">How Consilium is adapting</div>
+                <dl className="pc-detail-grid">
+                  <dt>Hardware profile</dt><dd>{pressure.hardware_profile}</dd>
+                  <dt>Adaptive mode</dt><dd>{ADAPTIVE_MODE_HELP[pressure.adaptive_mode] ?? pressure.adaptive_mode}</dd>
+                  <dt>AIs at once</dt><dd>at most {pressure.recommended_parallel_agents}</dd>
+                </dl>
+                <div className="section-label">Share of this PC by AI</div>
+                {shares.length ? (
+                  <dl className="pc-detail-grid">
+                    {shares.map(([id, v]) => (
+                      <Fragment key={id}>
+                        <dt>{names[id] ?? id}</dt>
+                        <dd style={{ color: pressureColor(v) }}>{v}%</dd>
+                      </Fragment>
+                    ))}
+                    <dt>All AIs together</dt><dd>{Math.round(shareSum)}%</dd>
+                  </dl>
+                ) : (
+                  <p className="muted small">No AI process is running right now.</p>
+                )}
+              </>
             ) : (
-              <p className="muted small">No AI process is running right now.</p>
+              <p className="muted small">PC pressure isn't available yet.</p>
             )}
+            <div className="section-label">Wi-Fi</div>
+            <WifiDetail wifi={wifi} />
             <div className="confirm-actions">
-              <button className="btn" onClick={() => setOpen(false)} autoFocus>Close</button>
+              <button className="btn" onClick={close} autoFocus>Close</button>
             </div>
           </div>
         </div>,
@@ -1658,6 +1859,7 @@ export default function App() {
   const [downloadError, setDownloadError] = useState("");
   const [requestingInstallers, setRequestingInstallers] = useState(false);
   const [installerRequest, setInstallerRequest] = useState<{ message: string; url?: string } | null>(null);
+  const [offlineUpdates, setOfflineUpdates] = useState<OfflineUpdateStatus | null>(null);
 
   function closeFeatureRequest() {
     if (featureRequestBusy) return;
@@ -1771,6 +1973,7 @@ export default function App() {
   const pollStaged = useCallback(() => {
     api.updateAvailable().then(setStaged).catch(() => undefined);
     api.uiUpdateAvailable().then(setStagedUi).catch(() => undefined);
+    if (IN_APP) api.offlineUpdateStatus().then(setOfflineUpdates).catch(() => undefined);
     // A linked computer is installing an update: look for the release now, so this one follows.
     api.releaseCheckRequested()
       .then((now) => (now ? checkForUpdate(true, updateHooks).then(setUpdate) : undefined))
@@ -2497,6 +2700,21 @@ export default function App() {
     .filter((line): line is string => Boolean(line)),
     ...peerProgress.map(({ id, computer, activity }) => `${senderName(id, agents)} (${computer}): ${activity?.label || "Working"}${activity?.detail ? ` · ${activity.detail}` : ""}`),
   ];
+  // Color-coded chips, one per working AI: the dot and tint show what kind of work it is doing.
+  const activityChips = [
+    ...thinkingIds.map((id) => {
+      const activity = activities[id];
+      const live = activity && activity.conversation === current ? activity : null;
+      return { key: id, name: senderName(id, agents), kind: live?.kind ?? "thinking", label: live?.label ?? "Thinking" };
+    }),
+    ...peerProgress.map(({ id, computer, activity }) => ({
+      key: `${id}@${computer}`,
+      name: `${senderName(id, agents)} (${computer})`,
+      kind: activity?.kind ?? "working",
+      label: activity?.label || "Working",
+    })),
+  ].map((chip) => ({ ...chip, group: activityColorGroup(chip.kind, chip.label) }));
+  const leadActivityColor = activityChips[0]?.group.color;
   const thinking = nativeActivity.length
     ? nativeActivity.join("  •  ")
     : thinkingNames.length
@@ -3191,6 +3409,7 @@ export default function App() {
 
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
+  const [trayExpiryTick, setTrayExpiryTick] = useState(0);
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);
     const cmd = new Set(unansweredCmds);
@@ -3200,24 +3419,32 @@ export default function App() {
     // the tray, so the tray holds what still matters.
     const freshAfter = Date.now() - STALE_AFTER_MS;
     for (const e of events) {
-      if (e.sender === "human" || (requestFloor !== null && e.seq <= requestFloor) || e.ts < freshAfter) continue;
+      if (e.sender === "human" || e.ts < freshAfter) continue;
       const found: [number, PendingItem][] = [];
-      for (const [line, text] of e.text.split("\n").entries()) {
+      for (const [line, text] of e.text.split(/\r?\n/).entries()) {
         const key = requestKey(e.id, line);
         // In an auto-run chat Consilium approves ordinary requests itself when the turn ends
-        // (autocontinue.rs), so they don't wait for the human. Install and administrator
-        // requests still need the human's own click, so they stay.
-        if (autoApproves && !/(INSTALL|ELEVATED)_COMMAND_JSON:/.test(text)) continue;
-        if (req.has(key)) found.push([line, { kind: "request", key, event: e, text: /^\s*REQUEST:\s*(.*)$/i.exec(text)?.[1] ?? text }]);
+        // (autocontinue.rs), so they don't wait for the human. Explicit human-only, install,
+        // and administrator requests still need the human's own click, so they stay.
+        const request = requestText(text) ?? text;
+        if (autoApproves && !requiresHumanApproval(request)) continue;
+        if (req.has(key)) found.push([line, { kind: "request", key, event: e, text: request }]);
       }
       fencedBlocks(e.text).forEach((fence, index) => {
+        if (requestFloor !== null && e.seq <= requestFloor) return;
         const key = `${e.id}#${index}`;
         if (cmd.has(key) && !hiddenFromTray(key, backendRunning, runningCommands)) found.push([fence.start, { kind: "command", key, event: e, index, fence }]);
       });
       found.sort((a, b) => a[0] - b[0]).forEach(([, item]) => out.push(item));
     }
     return out;
-  }, [events, unanswered, unansweredCmds, requestFloor, autoApproves, backendRunning, runningCommands]);
+  }, [events, unanswered, unansweredCmds, requestFloor, autoApproves, backendRunning, runningCommands, trayExpiryTick]);
+  const hasPendingTrayItems = pendingItems.length > 0;
+  useEffect(() => {
+    if (!hasPendingTrayItems) return;
+    const timer = window.setInterval(() => setTrayExpiryTick((tick) => tick + 1), 60_000);
+    return () => window.clearInterval(timer);
+  }, [hasPendingTrayItems]);
   const totalUnanswered = pendingItems.length;
 
   // The tray shows one item at a time. When the shown one is answered, the next one slides in.
@@ -3833,45 +4060,68 @@ export default function App() {
                   agent={a}
                   onSetup={setupAgent}
                   onRetry={retryAgent}
+                  onPowerChanged={refreshAgents}
+                  conversation={current}
+                  onError={(e) => setError(e)}
                   check={checks[a.id]}
                   forecast={forecast}
                   claudeResets={claudeResets}
                   isWorking={isWorking}
                   isFrozen={isFrozen}
                   load={agentLoad}
+                  onControlsClose={() => {
+                    setOpenModelPicker(null);
+                    setOpenAccessPicker(null);
+                    setPickerAnchorRect(null);
+                  }}
                   controls={<>
                   <button
                     type="button"
-                    className="link"
+                    role="menuitem"
+                    className="council-control-action power"
                     disabled={!current}
                     onClick={() => void toggleOn(a.id)}
                     title={off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat: it won't be asked here, even when @mentioned or by auto-continue`}
                     aria-label={off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat`}
-                    style={{ color: off ? "#2e9d4f" : "#d64545", fontSize: 11, lineHeight: 1, padding: "1px 4px", flex: "none" }}
+                    style={{ color: off ? "#2e9d4f" : "#d64545" }}
                   >
-                    {off ? "\u25B6" : "\u25A0"}
+                    <span className="council-control-icon" aria-hidden="true">{off ? "\u25B6" : "\u25A0"}</span>
+                    <span className="council-control-text">
+                      <b>{off ? "Start in this chat" : "Stop in this chat"}</b>
+                      <small>{off ? "Include this AI again" : "Pause without removing it"}</small>
+                    </span>
                   </button>
 
                   <button
                     type="button"
-                    className="link model-picker-btn"
+                    role="menuitem"
+                    className="council-control-action model-picker-btn"
                     onClick={(e) => toggleModelPicker(a.id, e.currentTarget)}
                     title={`Model: ${a.model || "Default"} (click to choose model)`}
                     aria-label={`Model picker for ${a.name}`}
-                    style={{ color: "#3b82f6", fontSize: 10, lineHeight: 1, padding: "1px 4px", flex: "none" }}
                   >
-                    {"\u25C6"}
+                    <span className="council-control-icon model" aria-hidden="true">{"\u25C6"}</span>
+                    <span className="council-control-text">
+                      <b>Model</b>
+                      <small>{a.model || "Default model"}</small>
+                    </span>
+                    <span className="council-control-caret" aria-hidden="true">‹</span>
                   </button>
 
                   <button
                     type="button"
-                    className="link access-picker-btn"
+                    role="menuitem"
+                    className="council-control-action access-picker-btn"
                     onClick={(e) => toggleAccessPicker(a.id, e.currentTarget)}
                     title={`Access: ${ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access} (click to choose access level)`}
                     aria-label={`Access picker for ${a.name}`}
-                    style={{ color: "#22c55e", fontSize: 10, lineHeight: 1, padding: "1px 4px", flex: "none" }}
                   >
-                    {"\u25CF"}
+                    <span className="council-control-icon access" aria-hidden="true">{"\u25CF"}</span>
+                    <span className="council-control-text">
+                      <b>Access</b>
+                      <small>{ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access}</small>
+                    </span>
+                    <span className="council-control-caret" aria-hidden="true">‹</span>
                   </button>
 
                   {openModelPicker === a.id && pickerAnchorRect &&
@@ -4026,13 +4276,7 @@ export default function App() {
           </div>
         </div>
         <div className="sidebar-foot">
-        {(pressure || wifi) && (
-          <section className="system-status" aria-labelledby="system-status-title">
-            <div id="system-status-title" className="system-status-title">System Status</div>
-            <ResourcePressureGauge pressure={pressure} names={agentNames} />
-            <WifiStrengthBar wifi={wifi} />
-          </section>
-        )}
+        <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} />
         {prefs.backdrop.enabled && (
           <button type="button" className="btn ghost small-btn" title="Cycle the performance backdrop (Ctrl+Shift+M)"
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>
@@ -4249,7 +4493,7 @@ export default function App() {
               <p>
                 Anything that reaches this chat can propose a command, such as a pasted log or a web page an AI
                 reads, and it will run without you seeing it first. Only this chat is affected: every new chat
-                starts with auto-run off. Turn it off any time with the red Auto-run button next to Request App Update.
+                starts with auto-run off. Turn it off any time with the red Auto-run button above the message box.
               </p>
               <div className="autorun-buttons">
                 <button type="button" className="btn deny" onClick={() => setAutoRunAsk(null)}>Cancel</button>
@@ -4362,13 +4606,7 @@ export default function App() {
                   )}
                 </div>
                 {e.attachments && e.attachments.length > 0 && (
-                  <div className="attachments">
-                    {e.attachments.map((a) => (
-                      <button key={a.path} className="attachment" title={`Open ${a.name}`} onClick={() => current && api.openAttachment(current, a).catch((err) => setError(String(err)))}>
-                        {attachmentIcon(a.kind)} {a.name} <small>{fileSize(a.size)}</small>
-                      </button>
-                    ))}
-                  </div>
+                  current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
                 )}
                 <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} />
                 {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
@@ -4412,10 +4650,23 @@ export default function App() {
 
         <div ref={thinkingSlotRef} className={`thinking-slot${hasReportedProgress ? " has-workers" : ""}`}>
           {hasProgress && (
-            <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}>
+            <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}
+              style={leadActivityColor ? ({ "--activity": leadActivityColor } as CSSProperties) : undefined}>
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
-                <div className="thinking-title">Explainability</div>
+                <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
+                {activityChips.length > 0 && (
+                  <div className="activity-chips">
+                    {activityChips.map((chip) => (
+                      <span key={chip.key} className={`activity-chip activity-${chip.group.id}`}
+                        style={{ "--activity": chip.group.color } as CSSProperties}
+                        title={`${chip.name}: ${chip.group.label}`}>
+                        <span className="activity-dot" aria-hidden="true" />
+                        {chip.name} · {chip.label}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {/* Every theme types the Explainability line out at Netrunner's pace (reduced motion turns it off). */}
                 <TypedText text={thinking ?? "Working"} enabled />
                 {turn && turn.rounds > 1 ? ` · round ${turn.round} of ${turn.rounds}` : ""}
@@ -5167,6 +5418,27 @@ export default function App() {
                 ? "The app installs the update and restarts automatically after running commands finish."
                 : "Click Update Now when the installer is ready."}
             </p>
+            {offlineUpdates && (offlineUpdates.items.length > 0 || offlineUpdates.error) && (
+              <div className="settings-note" role="status">
+                <strong>Offline local-AI updates</strong>
+                {offlineUpdates.error ? (
+                  <p className="error small">{offlineUpdates.error}</p>
+                ) : (
+                  <>
+                    <p className="muted small">
+                      {offlineUpdates.pending + offlineUpdates.publishing + offlineUpdates.failed} waiting or retrying;{" "}
+                      {offlineUpdates.published} pushed as {offlineUpdates.published === 1 ? "a PR" : "PRs"}. Exact commits stay queued across restarts and reconnects.
+                    </p>
+                    {offlineUpdates.items.slice(-3).map((item) => (
+                      <p className="muted small" key={`${item.commit}-${item.branch}`}>
+                        <code>{item.commit}</code> · {item.state} · {item.detail}{" "}
+                        {item.pr_url && <button className="link" onClick={() => openUrl(item.pr_url!)}>Open PR</button>}
+                      </p>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
             <p className="muted small">
               Conversations stay on this computer. CLI agents use their provider's existing sign-in.
               Optional API-agent keys are stored locally.
@@ -5252,6 +5524,9 @@ export default function App() {
                       {a.company} · {a.tool}
                       {a.version ? ` · ${a.version}` : ""}
                     </span>
+                    {a.local_power && (
+                      <LocalPowerButton agent={a} compact conversation={current} onChanged={refreshAgents} onError={(e) => setError(e)} />
+                    )}
                     {a.custom && (
                       <button
                         title="Delete this AI you added, and its saved key"

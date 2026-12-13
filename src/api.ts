@@ -223,6 +223,13 @@ export interface Attachment {
   text_path?: string | null;
 }
 
+export interface AttachmentPreview {
+  kind: "image" | "text";
+  /** Data URL for an image, inert plain text for a document. */
+  content: string;
+  truncated: boolean;
+}
+
 export interface Conversation {
   id: string;
   title: string;
@@ -307,6 +314,19 @@ export interface AgentInfo {
   reset_known?: boolean;
   /** The model chosen in its council box (#29); null means the CLI's own default. */
   model?: string | null;
+  /** For a local model on this computer: "on", "off" (the default) or "starting". */
+  local_power?: "on" | "off" | "starting" | null;
+}
+
+export interface LocalPowerReport {
+  id: string;
+  state: "on" | "off" | "starting";
+  freed: string[];
+  need_mb: number;
+  available_mb: number;
+  short_by_mb: number | null;
+  top_apps: string[];
+  detail: string;
 }
 
 /** One model in an AI's council-box picker (#29). */
@@ -768,6 +788,21 @@ export type FollowStatus = {
   detail: string | null;
 };
 
+export type OfflineUpdateStatus = {
+  pending: number;
+  publishing: number;
+  published: number;
+  failed: number;
+  items: {
+    commit: string;
+    branch: string;
+    state: "pending" | "publishing" | "published" | "failed" | string;
+    detail: string;
+    pr_url: string | null;
+  }[];
+  error: string | null;
+};
+
 /** e.g. "0.3.37 #812 (76debf3a1b2c)", or the version alone when the rest is unknown. */
 export function buildLabel(b: Build): string {
   if (!b.number) return b.version;
@@ -803,6 +838,7 @@ const appApi = {
   removeMessage: (id: string, event: string) => invoke<void>("delete_message", { id, event }),
   exportMarkdown: (id: string) => invoke<string>("export_markdown", { id }),
   saveMaterial: (path: string, content: string) => invoke<void>("save_material", { path, content }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
   send: (id: string, text: string, targets: string[], rounds: number, interrupt = false, attachments: Attachment[] = []) =>
@@ -813,6 +849,7 @@ const appApi = {
   attachData: (id: string, name: string, data: number[]) => invoke<Attachment>("attach_data", { id, name, data }),
   attachClipboardImage: (id: string) => invoke<Attachment>("attach_clipboard_image", { id }),
   openAttachment: (id: string, attachment: Attachment) => invoke<void>("open_attachment", { id, attachment }),
+  previewAttachment: (id: string, attachment: Attachment) => invoke<AttachmentPreview>("preview_attachment", { id, attachment }),
   /** Opens an installed app by name, after the human confirms a spoken "open <app>". */
   openApp: (name: string) => invoke<void>("open_app", { name }),
   /** Runs command box `index` of AI message `eventId` once; its output goes to that AI as your message. */
@@ -871,6 +908,8 @@ const appApi = {
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),
+  /** Builds made and installed while offline, retained until their exact commits reach a PR. */
+  offlineUpdateStatus: () => invoke<OfflineUpdateStatus>("offline_update_status"),
   requestPeerUpdate: () => invoke<number>("request_peer_update"),
   /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
@@ -961,6 +1000,10 @@ const appApi = {
   addCustomAi: (name: string, baseUrl: string, model: string, local: boolean, key: string) =>
     invoke<string>("add_custom_ai", { name, baseUrl, model, local, key }),
   removeCustomAi: (id: string) => invoke<void>("remove_custom_ai", { id }),
+  localPowerOn: (id: string, force: boolean, conversation?: string | null) =>
+    invoke<LocalPowerReport>("local_power_on", { id, force, conversation: conversation ?? null }),
+  localPowerOff: (id: string, conversation?: string | null) =>
+    invoke<LocalPowerReport>("local_power_off", { id, conversation: conversation ?? null }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
     invoke<string>("import_ollama_model", { model, baseUrl }),

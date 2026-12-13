@@ -27,6 +27,7 @@ mod follow;
 mod link;
 mod lan_notes;
 mod live_turns;
+mod localpower;
 mod liveui;
 mod ui_request;
 #[cfg(any(target_os = "macos", test))]
@@ -38,6 +39,7 @@ mod module_connectors;
 mod module_packages;
 mod network_displays;
 mod offload;
+mod offline_update;
 pub mod ollama;
 pub mod peer_protocol;
 pub mod resources;
@@ -929,6 +931,21 @@ fn open_attachment(app: AppHandle, state: State<AppState>, id: String, attachmen
     app.opener().open_path(&attachment.path, None::<&str>).map_err(|e| e.to_string())
 }
 
+/// Returns a bounded inert image/text preview for one of this conversation's saved attachments.
+#[tauri::command]
+fn preview_attachment(state: State<AppState>, id: String, attachment: attach::Attachment) -> Result<attach::AttachmentPreview, String> {
+    attach::preview(&state.engine.store.files_dir(&id), &attachment)
+}
+
+/// Opens an AI-posted website card only after the human clicks it. Generated previews themselves
+/// remain network-isolated; only a normal HTTPS URL without embedded credentials reaches here.
+#[tauri::command]
+fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = materials::external_url(&url)?;
+    app.opener().open_url(url, None::<&str>).map_err(|error| error.to_string())
+}
+
 /// Whether `name` is safe to pass to the system's app launcher: letters, digits, spaces and a few
 /// punctuation marks only, so it can't carry flags, paths, quotes or shell syntax.
 fn valid_app_name(name: &str) -> bool {
@@ -1264,6 +1281,12 @@ fn release_check_requested() -> bool {
     follow::take_release_check()
 }
 
+/// Locally built candidates waiting to be published, or already published after reconnection.
+#[tauri::command]
+fn offline_update_status() -> offline_update::Status {
+    data_dir().map(|data| offline_update::status(&data)).unwrap_or_default()
+}
+
 /// Turns automatic install-and-restart on or off (Settings → Updates).
 #[tauri::command]
 fn set_auto_install_updates(state: State<AppState>, on: bool) -> Result<(), String> {
@@ -1416,6 +1439,42 @@ fn add_custom_ai(name: String, base_url: String, model: String, local: bool, key
     Ok(id)
 }
 
+/// Posts a local model's power change in the open conversation, so the person sees it.
+fn note_local_power(state: &AppState, conversation: Option<&str>, text: &str) {
+    if let Some(c) = conversation.filter(|c| !c.is_empty()) {
+        let _ = state.engine.note(c, text);
+    }
+}
+
+/// Turns a local model on: frees memory if needed, starts its server and waits for it.
+/// Each step is posted as a Consilium note in `conversation`.
+#[tauri::command]
+async fn local_power_on(
+    state: State<'_, AppState>,
+    id: String,
+    force: bool,
+    conversation: Option<String>,
+) -> Result<localpower::PowerReport, String> {
+    let name = localpower::display_name(&id);
+    note_local_power(&state, conversation.as_deref(), &format!("Local model {name}: turning on. Consilium is checking free memory and starting its server."));
+    let result = localpower::turn_on(&id, force).await;
+    note_local_power(&state, conversation.as_deref(), &localpower::status_note(&name, &result));
+    result
+}
+
+/// Turns a local model off and ends the server Consilium started for it.
+#[tauri::command]
+async fn local_power_off(
+    state: State<'_, AppState>,
+    id: String,
+    conversation: Option<String>,
+) -> Result<localpower::PowerReport, String> {
+    let name = localpower::display_name(&id);
+    let result = tauri::async_runtime::spawn_blocking(move || localpower::turn_off(&id)).await.map_err(|e| e.to_string());
+    note_local_power(&state, conversation.as_deref(), &localpower::status_note(&name, &result));
+    result
+}
+
 /// Deletes an AI the person added, with its key. It leaves the council first.
 #[tauri::command]
 fn remove_custom_ai(state: State<'_, AppState>, id: String) -> Result<(), String> {
@@ -1425,6 +1484,7 @@ fn remove_custom_ai(state: State<'_, AppState>, id: String) -> Result<(), String
     if state.engine.config.is_member(&id) {
         state.engine.config.set_member(&id, false)?;
     }
+    localpower::turn_off(&id);
     let _ = apiagent::set_key(&id, "");
     customai::remove(&id)
 }
@@ -2379,6 +2439,8 @@ pub fn run() {
             }
             // Keeps this computer on the newest build any linked computer runs.
             follow::start(app.state::<AppState>().engine.clone(), data.clone());
+            // Locally tested builds made while offline are pushed as PRs once GitHub is reachable.
+            offline_update::start(app.state::<AppState>().engine.clone(), data.clone());
             // Installs newer builds by itself and restarts, unless turned off in Settings.
             start_auto_install(app.handle().clone(), app.state::<AppState>().engine.clone());
             // Restarts the app if it freezes (a lock that stays taken, a stalled runtime).
@@ -2529,6 +2591,7 @@ pub fn run() {
             set_auto_install_updates,
             stress_test_link,
             release_check_requested,
+            offline_update_status,
             request_peer_update,
             restart_app,
             agent_branches,
@@ -2557,6 +2620,8 @@ pub fn run() {
             attach_data,
             attach_clipboard_image,
             open_attachment,
+            preview_attachment,
+            open_external_url,
             open_app,
             get_daily_wallpaper,
             link_status,
@@ -2591,7 +2656,9 @@ pub fn run() {
             broadcast_host_resources,
             azure_speech::azure_speech_region,
             azure_speech::set_azure_speech,
-            azure_speech::synthesize_azure_speech
+            azure_speech::synthesize_azure_speech,
+            local_power_on,
+            local_power_off
         ])
         .build(context)
         .expect("error while starting Consilium")
@@ -2602,6 +2669,10 @@ pub fn run() {
                     let _ = w.show();
                     let _ = w.set_focus();
                 }
+            }
+            if let tauri::RunEvent::Exit = event {
+                // Local model servers Consilium started end with it, so they hold no memory.
+                localpower::stop_all();
             }
             let _ = (app, event);
         });

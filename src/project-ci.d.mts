@@ -8,4 +8,4 @@ export declare function makeCiDots(
 export declare function makeWorkspaceCiDots(
   fetcher: (workspace: string, paths: string[]) => Promise<CiStatus[]>,
   now?: () => number,
-): (workspace: string, paths: string[]) => Promise<Map<string, CiStatus>>;
+): ((workspace: string, paths: string[]) => Promise<Map<string, CiStatus>>) & { clear(): void };

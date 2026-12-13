@@ -1,6 +1,6 @@
 [package]
 name = "consilium"
-version = "0.3.75"
+version = "0.3.76"
 description = "A council of minds: several AIs and a human in one conversation"
 license = "MIT"
 edition = "2021"

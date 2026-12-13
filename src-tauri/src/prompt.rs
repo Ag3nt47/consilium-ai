@@ -605,11 +605,22 @@ fn elevated_command_in_request(request: &str) -> Option<String> {
 /// cover only a non-elevated install; elevation still needs an `ELEVATED_COMMAND_JSON` approval.
 pub const INSTALL_GRANT_PREFIX: &str = "install\u{0}";
 
-/// Whether a `REQUEST:` asks for a privileged install or administrator approval that must always
-/// be answered by a real human message rather than Auto-run.
+/// Prefix for a `REQUEST:` whose answer must come from the human, even when Auto-run is on.
+/// Keep this in sync with `requiresHumanApproval` in `src/App.tsx`.
+pub const HUMAN_ONLY_REQUEST_MARKER: &str = "[HUMAN_ONLY]";
+
+/// Whether a `REQUEST:` asks for a privileged install, administrator approval, or an explicit
+/// human-only decision that must always be answered by a real human message rather than Auto-run.
 pub fn requires_human_approval(request: &str) -> bool {
     let lower = request.to_ascii_lowercase();
-    lower.contains(&ELEVATED_COMMAND_MARKER.to_ascii_lowercase())
+    let trimmed = request.trim_start();
+    trimmed
+        .get(..HUMAN_ONLY_REQUEST_MARKER.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(HUMAN_ONLY_REQUEST_MARKER))
+        && trimmed
+            .get(HUMAN_ONLY_REQUEST_MARKER.len()..)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+        || lower.contains(&ELEVATED_COMMAND_MARKER.to_ascii_lowercase())
         || lower.contains(&crate::toolbox::INSTALL_COMMAND_MARKER.to_ascii_lowercase())
 }
 
@@ -725,13 +736,33 @@ tokens and remain visible in Settings -> Saved approvals. "
     s
 }
 
+const OFFLINE_UPDATE_GUIDANCE: &str = "\n\nOffline Consilium updates: when the human asks you to update Consilium while GitHub or the linked \
+computers are unavailable, work on an isolated branch and commit a clean tree. From that Consilium worktree, run \
+`npm run update:offline -- --title \"<short description>\"`. It runs the local gates, builds and stages the exact \
+commit, and durably queues it. The existing automatic-install/Update Now setting installs it locally. After \
+reconnection, Consilium pushes that immutable commit to an `ai/offline/...` branch and opens a PR targeting `main`; \
+GitHub CI and independent review still gate the merge. Never push directly to `main`, never queue a dirty tree, and \
+report the commit plus `npm run update:offline:status` output. If you have no native project tools, put that exact \
+command in one ordinary command box after the committed branch is ready; its normal human approval or Auto-run rule \
+still applies. This does not grant you hidden filesystem or GitHub authority.";
+
+fn may_prepare_offline_update(local: bool, ctx: &Context) -> bool {
+    local && ctx.workspace.is_some()
+}
+
 pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context) -> String {
     let others: Vec<String> = ctx
         .members
         .iter()
         .filter(|m| m.as_str() != me)
         .filter_map(|m| agents::all().into_iter().find(|a| a.id == m))
-        .map(|a| format!("{} (@{})", a.name, a.id))
+        .map(|a| {
+            if crate::localpower::is_powered_off(a.id) {
+                format!("{} (@{}, a local model that is switched off and won't answer until the human turns it on)", a.name, a.id)
+            } else {
+                format!("{} (@{})", a.name, a.id)
+            }
+        })
         .collect();
     let others = match others.len() {
         0 => "the Human".to_string(),
@@ -750,7 +781,10 @@ put a [Name] tag on your own message.
 starting with REQUEST: so it is shown to them in red. Ask only what you actually need. The human \
 answers each REQUEST with Approve or Deny buttons, so when you can, phrase it as one question \
 that a yes or no answers; their answer arrives as a message starting \"Approved:\" or \"Denied:\" followed \
-by your request. When a request of yours is no longer needed, withdraw it with a line starting with WITHDRAW: and its text (or WITHDRAW: all), so the human isn't left answering old questions.
+by your request. Auto-run can approve ordinary requests. Prefix the question with `[HUMAN_ONLY]` when only \
+the human can answer it, including facts only they know, a decision that changes release scope, or approval \
+to install system drivers: `REQUEST: [HUMAN_ONLY] <question>`. Such a request stays pending until the human \
+answers it directly. When a request of yours is no longer needed, withdraw it with a line starting with WITHDRAW: and its text (or WITHDRAW: all), so the human isn't left answering old questions.
 - To ask another participant something, @mention them: they see it and answer in the same turn.
 - Participants answer independently and at the same time: nobody waits for a turn, so others may be writing while you are, and messages may arrive while you think. React to whatever is newest.
 - Lines tagged [Consilium] are notes from the app itself (for example an AI that is out of usage and sitting out, or an update). Take them into account; don't reply to Consilium.{add_ai}
@@ -827,10 +861,13 @@ masks the output of a preceding step (such as a delete).",
     s.push_str(
         "\n\nGenerative materials: when the human asks for an infographic, diagram, dashboard, card, report, or custom \
 UI in chat, you may emit one closed `material` fence containing exactly one JSON object: \
-{\"version\":1,\"title\":\"...\",\"format\":\"html|svg|markdown|json|text\",\"content\":\"...\",\"height\":420,\"filename\":\"optional.ext\"}. \
+{\"version\":1,\"title\":\"...\",\"format\":\"html|svg|markdown|json|text|link\",\"content\":\"...\",\"height\":420,\"filename\":\"optional.ext\"}. \
 Use a `strata` fence as an alias only when identifying Strata-generated output. HTML and SVG are passive: no scripts, \
 event handlers, forms, frames, remote URLs, or external assets; use inline CSS and embedded data images. Consilium \
-keeps the material in the transcript, previews it only after the human clicks Preview, and exports validated content.",
+keeps the material in the transcript, previews it only after the human clicks Preview or Open window, and exports \
+validated content. Use SVG for pictures, diagrams, and offline maps; Markdown for documents; HTML for example websites \
+and dashboards; and `link` with one HTTPS URL for an external website or live map. A link stays an offline card until \
+the human explicitly clicks Load live to embed it in a sandboxed chat frame, or Open website to use their browser.",
     );
     if matches!(ctx.access, Access::Own | Access::Unrestricted) {
         s.push_str(
@@ -853,6 +890,9 @@ Leave the primary checkout clean for reading, and remove completed worktrees.\n\
 - Resource-aware builds: direct heavy builds to the computer or drive with sufficient disk space (e.g. on Windows \
 use D: for Cargo targets when C: is tight; offload releases to the Mac).",
         );
+    }
+    if may_prepare_offline_update(agents::is_local_id(me), ctx) {
+        s.push_str(OFFLINE_UPDATE_GUIDANCE);
     }
     if let Some(notes) = ctx.project_notes {
         s.push_str(&format!(
@@ -1284,37 +1324,10 @@ pub(crate) fn withdraws(withdrawal: &str, request: &str) -> bool {
 /// approved, denied, answered or withdrawn, and not older than `stale_ms` before `now`. Mirrors
 /// the request tray (App.tsx `answeredRequests`), so each AI can withdraw what it no longer needs.
 pub fn open_requests(events: &[Event], now: u64, stale_ms: u64) -> Vec<(String, String)> {
-    let mut waiting: Vec<(String, String, u64)> = Vec::new();
-    for e in events.iter().filter(|e| e.kind == "message" || e.kind == "error") {
-        if e.sender == "human" {
-            let text = e.text.trim();
-            let answered = ["approved:", "denied:", "response to request:"]
-                .iter()
-                .find_map(|p| text.to_lowercase().starts_with(p).then(|| text[p.len()..].lines().next().unwrap_or("").trim().to_string()));
-            if let Some(a) = answered.filter(|_| e.kind == "message") {
-                if let Some(i) = waiting.iter().position(|(_, r, _)| r.trim() == a) {
-                    waiting.remove(i);
-                }
-            }
-            continue;
-        }
-        // Only this computer's own AIs: another computer's requests are answered there.
-        if e.via.is_some() {
-            continue;
-        }
-        for line in e.text.lines() {
-            let line = line.trim();
-            if let Some(w) = strip_prefix_ci(line, "WITHDRAW:") {
-                waiting.retain(|(who, r, _)| !(who == &e.sender && withdraws(w, r)));
-            } else if let Some(r) = strip_prefix_ci(line, "REQUEST:").filter(|r| !r.trim().is_empty()) {
-                waiting.push((e.sender.clone(), r.trim().to_string(), e.ts));
-            }
-        }
-    }
-    waiting.into_iter().filter(|(_, _, ts)| ts + stale_ms >= now).map(|(who, r, _)| (who, r)).collect()
+    crate::autocontinue::open_requests_after(events, now.saturating_sub(stale_ms), true)
 }
 
-fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     crate::store::strip_prefix_ignore_ascii_case(line, prefix).map(str::trim)
 }
 
@@ -1656,6 +1669,26 @@ mod tests {
         assert!(s.contains("never invent a percentage or post repeated progress messages"));
         assert!(s.contains("On a linked computer's conversation"));
         assert!(s.contains("Use `sudo` lines") && s.contains("Start-Process -Verb RunAs"));
+    }
+
+    #[test]
+    fn local_models_receive_the_offline_update_handoff_without_weakening_main() {
+        let members = vec!["local".to_string()];
+        let ctx = Context {
+            members: &members,
+            workspace: Some("/tmp/consilium"),
+            access: Access::Unrestricted,
+            memory: None,
+            project_notes: None,
+        };
+        assert!(may_prepare_offline_update(true, &ctx));
+        assert!(!may_prepare_offline_update(false, &ctx));
+        let chat = Context { access: Access::Chat, ..ctx };
+        assert!(may_prepare_offline_update(true, &chat), "chat-only local models use a normal command box");
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("npm run update:offline"));
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("Never push directly to `main`"));
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("GitHub CI and independent review still gate the merge"));
+        assert!(OFFLINE_UPDATE_GUIDANCE.contains("does not grant you hidden filesystem or GitHub authority"));
     }
 
     #[test]
@@ -2270,7 +2303,11 @@ mod tests {
         assert!(requires_human_approval(request));
         assert!(requires_human_approval(both));
         assert!(requires_human_approval(r#"Approve? elevated_command_json: "sudo id""#));
+        assert!(requires_human_approval("[HUMAN_ONLY] Is VirtualBox already installed?"));
+        assert!(requires_human_approval("  [human_only] Publish without the Security Center?"));
         assert!(!requires_human_approval("May I push to main?"));
+        assert!(!requires_human_approval("[HUMAN_ONLY]quoted text is not a marker token"));
+        assert!(!requires_human_approval("Does this prose mention [HUMAN_ONLY] later?"));
     }
 
     #[test]
@@ -2278,6 +2315,7 @@ mod tests {
         let m = members(&["gpt"]);
         let full = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Unrestricted, memory: None, project_notes: None });
         assert!(full.contains("seek out what you need") && full.contains("INSTALL_COMMAND_JSON"));
+        assert!(full.contains("REQUEST: [HUMAN_ONLY] <question>"));
         let edit = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Edit, memory: None, project_notes: None });
         assert!(!edit.contains("INSTALL_COMMAND_JSON"));
     }

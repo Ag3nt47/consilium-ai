@@ -9,6 +9,7 @@
 //!   line, Claude Code and Antigravity by letting them read the conversation's files folder.
 //! - Anything else is named with its location, for an AI with access to open it.
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,9 @@ pub const MAX_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_INLINE_CHARS: usize = 40_000;
 /// Most pictures handed to Codex at once (the newest).
 const MAX_IMAGES: usize = 8;
+/// Largest picture rendered inline in chat. Bigger pictures still open in their normal app.
+const MAX_PREVIEW_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_PREVIEW_TEXT_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Attachment {
@@ -32,6 +36,14 @@ pub struct Attachment {
     /// For "text": the text the AIs read (the copy itself, or text read out of a document).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AttachmentPreview {
+    /// "image" contains a data URL; "text" contains inert plain text.
+    pub kind: String,
+    pub content: String,
+    pub truncated: bool,
 }
 
 const IMAGE: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "tif", "tiff"];
@@ -191,6 +203,52 @@ pub fn belongs(dir: &Path, a: &Attachment) -> bool {
     let (Ok(dir), Ok(file)) = (std::fs::canonicalize(dir), std::fs::canonicalize(&a.path)) else { return false };
     let text_ok = a.text_path.as_ref().is_none_or(|t| std::fs::canonicalize(t).is_ok_and(|t| t.starts_with(&dir)));
     file.starts_with(&dir) && text_ok
+}
+
+/// Reads a bounded, display-only preview after proving the file belongs to this conversation.
+/// It never returns HTML and only admits browser-safe raster formats, so generated files cannot
+/// turn an attachment preview into an executable web page.
+pub fn preview(dir: &Path, attachment: &Attachment) -> Result<AttachmentPreview, String> {
+    if !belongs(dir, attachment) {
+        return Err("that isn't one of this conversation's attachments".into());
+    }
+    if attachment.kind == "image" {
+        let (mime, supported) = match extension(&attachment.name).as_str() {
+            "png" => ("image/png", true),
+            "jpg" | "jpeg" => ("image/jpeg", true),
+            "gif" => ("image/gif", true),
+            "webp" => ("image/webp", true),
+            "bmp" => ("image/bmp", true),
+            _ => ("", false),
+        };
+        if !supported {
+            return Err("This picture format opens in its normal app but cannot be shown inside chat.".into());
+        }
+        let metadata = std::fs::metadata(&attachment.path).map_err(|_| "the attached picture is missing")?;
+        if metadata.len() > MAX_PREVIEW_IMAGE_BYTES {
+            return Err("This picture is too large for an inline preview; open it in its normal app instead.".into());
+        }
+        let bytes = std::fs::read(&attachment.path).map_err(|_| "the attached picture could not be read")?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        return Ok(AttachmentPreview { kind: "image".into(), content: format!("data:{mime};base64,{encoded}"), truncated: false });
+    }
+    if attachment.kind == "text" {
+        let path = attachment.text_path.as_deref().unwrap_or(&attachment.path);
+        let mut file = std::fs::File::open(path).map_err(|_| "the attached document text is missing")?;
+        let mut bytes = Vec::new();
+        file.by_ref().take((MAX_PREVIEW_TEXT_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| "the attached document text could not be read")?;
+        let byte_truncated = bytes.len() > MAX_PREVIEW_TEXT_BYTES;
+        bytes.truncate(MAX_PREVIEW_TEXT_BYTES);
+        let source = String::from_utf8_lossy(&bytes);
+        let mut characters = source.chars();
+        let mut content: String = characters.by_ref().take(MAX_INLINE_CHARS).collect();
+        let truncated = byte_truncated || characters.next().is_some();
+        if truncated {
+            content.push_str("\n\n… preview cut here …");
+        }
+        return Ok(AttachmentPreview { kind: "text".into(), content, truncated });
+    }
+    Err("This attachment opens in its normal app but has no safe inline preview.".into())
 }
 
 fn looks_like_text(bytes: &[u8]) -> bool {
@@ -659,5 +717,23 @@ mod tests {
         let g = for_transcript(std::slice::from_ref(&pic), "gemini");
         assert!(g.contains("You can't open pictures") && !g.contains(&pic.path), "{g}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inline_previews_are_bounded_inert_and_conversation_scoped() {
+        let dir = temp();
+        let picture = save(&dir, "panel.png", &[0x89, b'P', b'N', b'G']).unwrap();
+        let image = preview(&dir, &picture).unwrap();
+        assert_eq!(image.kind, "image");
+        assert!(image.content.starts_with("data:image/png;base64,"));
+
+        let document = save(&dir, "brief.md", b"# Brief\nNo executable markup").unwrap();
+        let text = preview(&dir, &document).unwrap();
+        assert_eq!(text.content, "# Brief\nNo executable markup");
+
+        let other = temp();
+        assert!(preview(&other, &picture).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(other);
     }
 }
