@@ -155,6 +155,7 @@ export interface LocalModelConfig {
 export const IN_APP = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export type TaskPriority = "high" | "normal" | "low";
+export type TaskEffort = "light" | "normal" | "heavy";
 
 /** One item on the conversation's shared task checklist. */
 export interface TaskItem {
@@ -163,6 +164,7 @@ export interface TaskItem {
   owner?: string | null;
   status: "todo" | "doing" | "blocked" | "done";
   priority?: TaskPriority;
+  effort?: TaskEffort;
   note?: string | null;
   by: string;
   updated: number;
@@ -183,6 +185,7 @@ export type TaskOp =
   | { op: "hand"; task: string; to: string }
   | { op: "reopen"; task: string }
   | { op: "priority"; task: string; priority: TaskPriority }
+  | { op: "effort"; task: string; effort: TaskEffort }
   | { op: "drop"; task: string };
 
 export type Sender = "human" | "gpt" | "claude" | string;

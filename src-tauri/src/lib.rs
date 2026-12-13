@@ -74,6 +74,8 @@ mod searchpath;
 mod security_scan;
 mod store;
 mod tasks;
+mod task_balance;
+mod task_reservations;
 mod runbooks;
 mod toolbox;
 mod transcription;

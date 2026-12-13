@@ -94,6 +94,16 @@ impl Priority {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort { Light, #[default] Normal, Heavy }
+
+impl Effort {
+    fn is_normal(&self) -> bool { *self == Self::Normal }
+    pub fn weight(self) -> u64 { match self { Self::Light => 1, Self::Normal => 2, Self::Heavy => 3 } }
+    fn label(self) -> &'static str { match self { Self::Light => "light", Self::Normal => "normal", Self::Heavy => "heavy" } }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Task {
     pub id: u32,
@@ -104,6 +114,8 @@ pub struct Task {
     pub status: Status,
     #[serde(default, skip_serializing_if = "Priority::is_normal")]
     pub priority: Priority,
+    #[serde(default, skip_serializing_if = "Effort::is_normal")]
+    pub effort: Effort,
     /// Why it's blocked, if it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -253,6 +265,10 @@ pub enum Op {
         task: String,
         priority: Priority,
     },
+    Effort {
+        task: String,
+        effort: Effort,
+    },
 }
 
 pub fn path(conversations: &Path, _conversation: &str) -> PathBuf {
@@ -312,6 +328,23 @@ pub fn acknowledge_reassignment(
     }
 }
 
+
+/// Read display numbers and stable replica identities in the same board transaction.
+pub fn load_dispatch_snapshot(conversations: &Path) -> Result<(Board, BTreeMap<u32, String>), String> {
+    let _guard = lock_board(conversations)?;
+    let stored = load_stored(conversations)?;
+    let mut keys = BTreeMap::new();
+    for record in stored.records.values() {
+        if keys.insert(record.task.id, format!("{}:{}", stored.id, record.key)).is_some() {
+            return Err("Task identities are ambiguous".into());
+        }
+    }
+    if stored.board.tasks.iter().any(|task| !keys.contains_key(&task.id)) {
+        return Err("A task is missing its stable identity".into());
+    }
+    Ok((stored.board, keys))
+}
+
 pub fn load(conversations: &Path, _conversation: &str) -> Board {
     let Ok(_guard) = lock_board(conversations) else { return Board::default() };
     load_stored(conversations)
@@ -350,11 +383,19 @@ pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Resu
 /// board-owner ids (plain local ids or `<agent>-<computer>` handles) and only ids it has already
 /// authenticated as ready. Work is spread over the least-loaded ready owners, with council order
 /// breaking ties, so repeated calls are deterministic and idempotent.
+#[cfg(test)]
 pub fn reassign_unavailable(
+    conversations: &Path, conversation: &str, unavailable: &[String], ready: &[String],
+) -> Result<Option<String>, String> {
+    reassign_with_capacity(conversations, conversation, unavailable, ready, &std::collections::HashMap::new())
+}
+
+pub fn reassign_with_capacity(
     conversations: &Path,
     conversation: &str,
     unavailable: &[String],
     ready: &[String],
+    capacity: &std::collections::HashMap<String, u8>,
 ) -> Result<Option<String>, String> {
     let unavailable: std::collections::HashSet<&str> = unavailable.iter().map(String::as_str).collect();
     let mut seen = std::collections::HashSet::new();
@@ -411,18 +452,6 @@ pub fn reassign_unavailable(
     let mut stored = load_stored(conversations)?;
     let before = stored.board.clone();
     let board = &mut stored.board;
-    let mut loads: Vec<usize> = ready
-        .iter()
-        .map(|owner| {
-            board
-                .tasks
-                .iter()
-                .filter(|task| {
-                    task.status != Status::Done && task.owner.as_deref() == Some(*owner)
-                })
-                .count()
-        })
-        .collect();
     let mut work: Vec<usize> = board
         .tasks
         .iter()
@@ -435,24 +464,20 @@ pub fn reassign_unavailable(
         .collect();
     work.sort_by_key(|index| {
         let task = &board.tasks[*index];
-        (task.status != Status::Doing, task.priority, task.id)
+        (task.status != Status::Doing, task.priority, std::cmp::Reverse(task.effort.weight()), task.id)
     });
     if work.is_empty() {
         return Ok(None);
     }
 
+    let ready: Vec<String> = ready.into_iter().map(str::to_owned).collect();
+    let assignments = crate::task_balance::plan(board, &work, &ready, capacity);
+    if assignments.is_empty() { return Ok(None); }
     let now = crate::store::now_ms();
     let mut changes = Vec::with_capacity(work.len());
     let mut receipt_changes = Vec::with_capacity(work.len());
-    for (offset, task_index) in work.into_iter().enumerate() {
-        let target_index = loads
-            .iter()
-            .enumerate()
-            .min_by_key(|(index, load)| (**load, *index))
-            .map(|(index, _)| index)
-            .expect("ready owners are nonempty");
-        let target = ready[target_index];
-        loads[target_index] += 1;
+    for (offset, (task_index, target)) in assignments.into_iter().enumerate() {
+        let target = target.as_str();
         let task = &mut board.tasks[task_index];
         let previous = task.owner.replace(target.to_string()).unwrap_or_default();
         if task.status != Status::Blocked {
@@ -1199,6 +1224,7 @@ impl Board {
             owner,
             status,
             priority: Priority::Normal,
+            effort: Effort::Normal,
             note: None,
             by: who.to_string(),
             updated: now,
@@ -1321,6 +1347,15 @@ impl Board {
                 }
                 let t = self.tasks.remove(i);
                 return Some(format!("removed #{} {}", t.id, t.title));
+            }
+            Op::Effort { task, effort } => {
+                let i = self.find(task)?;
+                if !self.can_update(i, who) || self.tasks[i].effort == *effort { return None; }
+                let t = &mut self.tasks[i];
+                t.effort = *effort;
+                t.by = who.to_string();
+                t.updated = now;
+                return Some(format!("set #{} {} to {} effort", t.id, t.title, effort.label()));
             }
             Op::Priority { task, priority } => {
                 let i = self.find(task)?;
@@ -1449,6 +1484,14 @@ pub fn task_lines(text: &str) -> Vec<Op> {
                 owner: None,
                 priority: Priority::Normal,
             },
+            "effort" => {
+                let Some((task, level)) = arg.rsplit_once(char::is_whitespace) else { continue };
+                let effort = match level.to_ascii_lowercase().as_str() {
+                    "light" => Effort::Light, "normal" => Effort::Normal, "heavy" => Effort::Heavy,
+                    _ => continue,
+                };
+                Op::Effort { task: task.trim().into(), effort }
+            }
             "priority" => {
                 let Some((task, level)) = arg.rsplit_once(char::is_whitespace) else { continue };
                 let priority = match level.to_ascii_lowercase().as_str() {
@@ -1500,11 +1543,20 @@ fn split_reason(arg: &str) -> (String, Option<String>) {
 
 /// The board and how to change it, for an AI's instructions.
 pub fn for_prompt(board: &Board, agent: &str, compact: bool) -> String {
+    for_prompt_inner(board, agent, compact, &HashSet::new())
+}
+
+pub fn for_prompt_excluding(board: &Board, agent: &str, compact: bool, hidden: &HashSet<u32>) -> String {
+    if hidden.is_empty() { return for_prompt(board, agent, compact); }
+    for_prompt_inner(board, agent, compact, hidden)
+}
+
+fn for_prompt_inner(board: &Board, agent: &str, compact: bool, hidden: &HashSet<u32>) -> String {
     let mut s = String::from(
         "\n\nTASK BOARD (shared across chats and linked computers; human-editable). \
 For large work, split independent tasks by files and verification. Take high priority first; change only your or unassigned tasks. Claim once, hand off shared edits, and mark done only after commit and checks. Unfinished tasks remain; only done tasks may be removed. \
 One action per line: `TASK: take <title or #n>`, `TASK: done <title or #n>`, `TASK: blocked <#n> - <why>`, \
-`TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: priority <#n> <high|normal|low>`, `TASK: drop <#n>`. \
+`TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: priority <#n> <high|normal|low>`, `TASK: effort <#n> <light|normal|heavy>`, `TASK: drop <#n>`. \
 Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>` (max 60 chars).",
     );
     if board.tasks.is_empty() {
@@ -1514,7 +1566,7 @@ Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>`
     let mut open: Vec<&Task> = board
         .tasks
         .iter()
-        .filter(|t| t.status != Status::Done)
+        .filter(|t| t.status != Status::Done && !hidden.contains(&t.id))
         .collect();
     open.sort_by_key(|task| {
         let blocked = task.status == Status::Blocked;
@@ -1536,7 +1588,7 @@ Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>`
     let mut done: Vec<&Task> = board
         .tasks
         .iter()
-        .filter(|t| t.status == Status::Done)
+        .filter(|t| t.status == Status::Done && !hidden.contains(&t.id))
         .collect();
     done.sort_by_key(|t| std::cmp::Reverse(t.updated));
     for t in open.iter().chain(done.iter().take(DONE_IN_PROMPT)) {
@@ -1574,7 +1626,10 @@ Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>`
             Priority::High => " [high priority]",
             Priority::Low => " [low priority]",
         };
-        s.push_str(&format!("\n#{} [{state}]{priority} {}{note}", t.id, t.title));
+        let effort = if t.effort == Effort::Normal { String::new() } else {
+            format!(" [{} effort]", t.effort.label())
+        };
+        s.push_str(&format!("\n#{} [{state}]{priority}{effort} {}{note}", t.id, t.title));
     }
     if omitted_open > 0 {
         s.push_str(&format!("\n({omitted_open} open tasks omitted. The task board in the app shows every task.)"));
@@ -1611,6 +1666,7 @@ mod tests {
             owner: Some("gpt".into()),
             status: Status::Doing,
             priority: Priority::Normal,
+            effort: Effort::Normal,
             note: None,
             by: "gpt".into(),
             updated: id as u64,
@@ -1890,6 +1946,7 @@ mod tests {
                 owner: Some(if id == 30 { "local" } else { "other" }.to_string()),
                 status: Status::Doing,
                 priority: Priority::Normal,
+                effort: Effort::Normal,
                 note: None,
                 by: "human".into(),
                 updated: 0,
@@ -2005,6 +2062,7 @@ mod tests {
             owner: Some(owner.into()),
             status,
             priority,
+            effort: Effort::Normal,
             note: (status == Status::Blocked).then(|| "external dependency".into()),
             by: owner.into(),
             updated: id as u64,
@@ -2079,6 +2137,7 @@ mod tests {
                 owner: Some("gpt".into()),
                 status: Status::Doing,
                 priority: Priority::Normal,
+                effort: Effort::Normal,
                 note: None,
                 by: "gpt".into(),
                 updated: 1,
@@ -2437,5 +2496,89 @@ mod tests {
             for index in 0..120 { assert!(titles.contains(format!("{producer} item {index}").as_str())); }
         }
         std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_tasks_default_to_normal_and_effort_changes_respect_ownership() {
+        let mut board = Board::default();
+        board.apply("gpt", &Op::Take { task: "Build installers".into() }, 1).unwrap();
+        let json = serde_json::to_string(&board).unwrap();
+        assert!(!json.contains("\"effort\""));
+        let mut board: Board = serde_json::from_str(&json).unwrap();
+        assert_eq!(board.tasks[0].effort, Effort::Normal);
+        let op = task_lines("TASK: effort #1 heavy").pop().unwrap();
+        assert!(board.apply("claude", &op, 2).is_none());
+        assert!(board.apply("gpt", &op, 3).is_some());
+        assert!(board.apply("gpt", &op, 4).is_none());
+        assert_eq!(board.tasks[0].effort, Effort::Heavy);
+        assert!(for_prompt(&board, "gpt", false).contains("[heavy effort]"));
+        assert!(task_lines("TASK: effort #1 enormous").is_empty());
+    }
+
+    #[test]
+    fn effort_survives_replica_merge_and_replay() {
+        let first = std::env::temp_dir().join(format!("consilium-effort-{}", uuid::Uuid::new_v4()));
+        let second = std::env::temp_dir().join(format!("consilium-effort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        apply(&first, "chat", "human", &task_lines("TASK: add Build installers\nTASK: effort #1 heavy")).unwrap();
+        let source = snapshot(&first).unwrap();
+        assert!(merge_snapshot(&second, &source).unwrap());
+        assert_eq!(load(&second, "other").tasks[0].effort, Effort::Heavy);
+        assert!(!merge_snapshot(&second, &source).unwrap());
+        for directory in [first, second] { std::fs::remove_dir_all(directory).unwrap(); }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_identity_tests {
+    use super::*;
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("consilium-dispatch-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    #[test]
+    fn dispatch_keys_survive_replica_number_collisions() {
+        let a = Temp::new();
+        let b = Temp::new();
+        for (directory, title) in [(&a.0, "A"), (&b.0, "B")] {
+            apply(directory, "chat", "human", &task_lines(&format!("TASK: add {title}"))).unwrap();
+        }
+        let (a_before, a_keys) = load_dispatch_snapshot(&a.0).unwrap();
+        let (b_before, b_keys) = load_dispatch_snapshot(&b.0).unwrap();
+        assert_eq!(a_before.tasks[0].id, b_before.tasks[0].id);
+        let stable_a = a_keys[&a_before.tasks[0].id].clone();
+        let stable_b = b_keys[&b_before.tasks[0].id].clone();
+        assert_ne!(stable_a, stable_b);
+        let from_a = snapshot(&a.0).unwrap();
+        let from_b = snapshot(&b.0).unwrap();
+        merge_snapshot(&a.0, &from_b).unwrap();
+        merge_snapshot(&b.0, &from_a).unwrap();
+        let merged_a = load_dispatch_snapshot(&a.0).unwrap();
+        let merged_b = load_dispatch_snapshot(&b.0).unwrap();
+        assert_eq!(merged_a, merged_b);
+        assert_eq!(merged_a.0.tasks.len(), 2);
+        for task in &merged_a.0.tasks {
+            assert_eq!(merged_a.1[&task.id], if task.title == "A" { stable_a.clone() } else { stable_b.clone() });
+        }
+        assert!(merged_a.0.tasks.iter().any(|task| task.id != a_before.tasks[0].id));
+    }
+    #[test]
+    fn invalid_board_is_an_admission_error() {
+        let dir = Temp::new();
+        std::fs::write(path(&dir.0, ""), b"invalid board").unwrap();
+        assert!(load_dispatch_snapshot(&dir.0).is_err());
     }
 }

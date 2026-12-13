@@ -10,6 +10,7 @@ const STATUS_LABEL: Record<TaskItem["status"], string> = {
 };
 const PRIORITY_RANK: Record<TaskPriority, number> = { high: 0, normal: 1, low: 2 };
 const PRIORITIES = ["high", "normal", "low"] as const;
+const EFFORTS = ["light", "normal", "heavy"] as const;
 
 function StageTaskPlan({ conversation, onStaged }: { conversation: string; onStaged: () => void }) {
   const [plan, setPlan] = useState("");
@@ -201,6 +202,7 @@ export function TaskBoardPanel({
                     {t.owner && <span className="task-dot" style={{ backgroundColor: participantColor(t.owner, people) }} />}
                     {STATUS_LABEL[t.status]}
                     {t.priority && t.priority !== "normal" ? ` · ${t.priority} priority` : ""}
+                    {t.effort && t.effort !== "normal" ? " \u00b7 " + t.effort + " effort" : ""}
                     {t.owner ? ` · ${nameOf(t.owner)}` : ""}
                   </span>
                 </span>
@@ -212,6 +214,10 @@ export function TaskBoardPanel({
                     if (v === "__drop") {
                       if (t.status !== "done") setError("Complete this task before removing it from the shared board.");
                       else apply({ op: "drop", task: `#${t.id}` });
+                    }
+                    else if (v.startsWith("__effort_")) {
+                      const effort = EFFORTS.find((entry) => v === "__effort_" + entry);
+                      if (effort) apply({ op: "effort", task: "#" + t.id, effort });
                     }
                     else if (v.startsWith("__priority_")) {
                       const priority = PRIORITIES.find((entry) => v === `__priority_${entry}`);
@@ -229,6 +235,9 @@ export function TaskBoardPanel({
                   ))}
                   {PRIORITIES.filter((priority) => priority !== (t.priority ?? "normal")).map((priority) => (
                     <option key={priority} value={`__priority_${priority}`}>Set {priority} priority</option>
+                  ))}
+                  {EFFORTS.filter((effort) => effort !== (t.effort ?? "normal")).map((effort) => (
+                    <option key={effort} value={"__effort_" + effort}>Set {effort} effort</option>
                   ))}
                   <option value="__drop" disabled={t.status !== "done"}>
                     {t.status === "done" ? "Remove completed task" : "Complete before removing"}
