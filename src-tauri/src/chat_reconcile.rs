@@ -2472,16 +2472,20 @@ mod tests {
         let reopened = Sync::new(mirror.store.clone(), &root.join("mirror"));
         *reopened.me.lock().unwrap() = "mirror-node".into();
         let mut announced = Vec::new();
+        let mut dropped_ack = false;
         let sent = repair_with_history(&owner, &reopened, &conversation, |frame| {
             if frame["kind"] == "chat_sync_probe" { frame["ordering_v1_revision"] = 0.into(); }
             if frame["kind"] == "chat_sync_ack" {
                 assert_eq!(ordered(&reopened), ["B", "A", "Z1", "Z2"]);
                 assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 4);
+                dropped_ack = true;
+                return false; // The owner never sees this ACK, but the mirror already saved the repair.
             }
             true
         }, |events| announced.extend(events)).unwrap();
         let first = sent.iter().find(|frame| frame["kind"] == "chat_sync_request").unwrap();
         assert_eq!(first["after"], 0, "an acknowledged legacy cursor must still replay ordering");
+        assert!(dropped_ack, "the fixture must interrupt after the repair is durable");
         assert_eq!(announced.len(), 4);
         assert_eq!(ids(&reopened), before_ids);
         assert_eq!(std::fs::read(&journal_path).unwrap(), bytes);
@@ -2489,6 +2493,12 @@ mod tests {
         let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
         *restarted.me.lock().unwrap() = "mirror-node".into();
         assert_eq!(ordered(&restarted), ["B", "A", "Z1", "Z2"]);
+        let retry = repair_with(&owner, &restarted, &conversation, |frame| {
+            if frame["kind"] == "chat_sync_probe" { frame["ordering_v1_revision"] = 0.into(); }
+            true
+        }).unwrap();
+        assert!(retry.iter().any(|frame| frame["kind"] == "chat_sync_request" && frame["after"] == 4));
+        assert!(retry.iter().any(|frame| frame["kind"] == "chat_sync_ack" && frame["complete"] == true));
         repair(&owner, &restarted, &conversation); // an older peer cannot clear the ordering checkpoint
         let sent = repair_with(&owner, &restarted, &conversation, |frame| {
             if frame["kind"] == "chat_sync_probe" { frame["ordering_v1_revision"] = 1.into(); }
