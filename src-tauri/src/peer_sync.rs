@@ -132,8 +132,14 @@ struct Mirrors {
 // The unreleased v1 sender could evict unfinished records. Keep its wire traffic separate from
 // lossless v2 chunks while retaining the existing version-1 on-disk replica/migration format.
 const NETWORK_TASKS_KIND: &str = "network_tasks_v2";
+const NETWORK_TASKS_ACK_KIND: &str = "network_tasks_v2_ack";
 const BOARD_PACKET_BYTES: usize = 256 * 1024;
+const MAX_BOARD_CHUNKS: usize = 1024;
 const BOARD_POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+/// Even a continuously busy chat queue must make bounded progress on the task board. One board
+/// page may join that queue after this wait; the next page waits again, so a large board cannot
+/// crowd out live messages.
+const BOARD_STARVATION: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone)]
 struct BoardPackets {
@@ -144,8 +150,53 @@ struct BoardPackets {
 struct BoardTransfer {
     snapshot: BoardPackets,
     session: Option<u64>,
+    cycle: String,
     next: usize,
     admitting: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct BoardSyncMeta {
+    fingerprint: String,
+    cycle: String,
+    index: usize,
+    total: usize,
+}
+
+struct BoardReceive {
+    session: u64,
+    meta: BoardSyncMeta,
+    received: HashSet<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoardCycle {
+    fingerprint: String,
+    cycle: String,
+    session: Option<u64>,
+}
+
+fn board_page_ready(
+    waiting: &mut HashMap<String, (u64, std::time::Instant)>,
+    node: &str,
+    generation: u64,
+    queue_idle: bool,
+    now: std::time::Instant,
+) -> bool {
+    if queue_idle {
+        waiting.remove(node);
+        return true;
+    }
+    let entry = waiting.entry(node.to_string()).or_insert((generation, now));
+    if entry.0 != generation {
+        *entry = (generation, now);
+    }
+    if now.saturating_duration_since(entry.1) >= BOARD_STARVATION {
+        entry.1 = now;
+        true
+    } else {
+        false
+    }
 }
 
 pub struct Sync {
@@ -179,10 +230,20 @@ pub struct Sync {
     /// Transport generation that earned each receipt; reconnects must receive a full cycle.
     board_sessions: Mutex<HashMap<String, u64>>,
     board_transfers: Mutex<HashMap<String, BoardTransfer>>,
+    /// Transfer identity last fully admitted to the durable outbox for each peer.
+    board_cycles: Mutex<HashMap<String, BoardCycle>>,
+    /// Application-level receipts: the peer merged and saved every page in this cycle.
+    board_acked: Mutex<HashMap<String, BoardCycle>>,
+    board_receives: Mutex<HashMap<String, BoardReceive>>,
+    /// Current sessions in which this computer merged a complete incoming cycle from the peer.
+    board_received_sessions: Mutex<HashMap<String, u64>>,
+    board_waiting: Mutex<HashMap<String, (u64, std::time::Instant)>>,
     board_cache: Mutex<Option<((std::time::SystemTime, u64), BoardPackets)>>,
     /// Most recent board-send failure. It is visible in reconnect status and the startup check
     /// instead of being discarded by a best-effort polling caller.
     board_error: Mutex<Option<String>>,
+    /// Most recent authenticated board page that could not be validated or saved.
+    board_receive_error: Mutex<Option<String>>,
     /// Tells every app window that a linked computer changed the universal board.
     board_change: OnceLock<BoardChange>,
     sync_note: OnceLock<SyncNote>,
@@ -251,6 +312,10 @@ struct Shared {
     /// Present only when `kind` is `attachment_chunk`.
     #[serde(default)]
     attachment_chunk: Option<AttachmentChunk>,
+    /// Present only for task-board pages and their application-level receipt. Older builds ignore
+    /// it and continue to merge the page, but cannot claim reconnect completion.
+    #[serde(default)]
+    board_sync: Option<BoardSyncMeta>,
 }
 
 /// One earlier message in a history packet.
@@ -327,8 +392,14 @@ impl Sync {
             board_sent: Mutex::new(HashMap::new()),
             board_sessions: Mutex::new(HashMap::new()),
             board_transfers: Mutex::new(HashMap::new()),
+            board_cycles: Mutex::new(HashMap::new()),
+            board_acked: Mutex::new(HashMap::new()),
+            board_receives: Mutex::new(HashMap::new()),
+            board_received_sessions: Mutex::new(HashMap::new()),
+            board_waiting: Mutex::new(HashMap::new()),
             board_cache: Mutex::new(None),
             board_error: Mutex::new(None),
+            board_receive_error: Mutex::new(None),
             board_change: OnceLock::new(),
             sync_note: OnceLock::new(),
             reply_filing: Mutex::new(()),
@@ -525,6 +596,7 @@ impl Sync {
             attachments: vec![],
             attachments_omitted: 0,
             attachment_chunk: None,
+            board_sync: None,
         })
         .map_err(|e| e.to_string())?;
         Ok((event, payload))
@@ -799,6 +871,7 @@ impl Sync {
             attachments: vec![],
             attachments_omitted: 0,
             attachment_chunk: None,
+            board_sync: None,
             }).map_err(|error| error.to_string())?;
             if serde_json::to_vec(&packet).map_err(|error| error.to_string())?.len() > BOARD_PACKET_BYTES {
                 return Err("The task-board packet exceeds its byte limit.".into());
@@ -829,6 +902,17 @@ impl Sync {
         // I/O, and completion checks the same generation before publishing a receipt.
         self.board_sent.lock().unwrap().retain(|node, _| unchanged.contains(node.as_str()));
         self.board_transfers.lock().unwrap().retain(|node, _| unchanged.contains(node.as_str()));
+        self.board_cycles.lock().unwrap().retain(|node, _| unchanged.contains(node.as_str()));
+        self.board_acked.lock().unwrap().retain(|node, _| unchanged.contains(node.as_str()));
+        self.board_receives.lock().unwrap().retain(|node, receipt| {
+            connected.iter().any(|(connected, generation)| connected == node && *generation == receipt.session)
+        });
+        self.board_received_sessions.lock().unwrap().retain(|node, generation| {
+            connected.iter().any(|(connected, current)| connected == node && current == generation)
+        });
+        self.board_waiting.lock().unwrap().retain(|node, (generation, _)| {
+            connected.iter().any(|(connected, current)| connected == node && current == generation)
+        });
         *sessions = connected.iter().cloned().collect();
     }
 
@@ -869,17 +953,32 @@ impl Sync {
                 let mut transfers = self.board_transfers.lock().unwrap();
                 if already_sent && !transfers.contains_key(node) { continue; }
                 let transfer = transfers.entry(node.to_string()).or_insert_with(|| BoardTransfer {
-                    snapshot: snapshot.clone(), session, next: 0, admitting: false,
+                    snapshot: snapshot.clone(), session, cycle: uuid::Uuid::new_v4().to_string(),
+                    next: 0, admitting: false,
                 });
                 if transfer.admitting { continue; }
                 transfer.admitting = true;
-                (transfer.snapshot.fingerprint.clone(), transfer.next, transfer.snapshot.packets[transfer.next].clone(), transfer.session)
+                let mut packet = transfer.snapshot.packets[transfer.next].clone();
+                packet["board_sync"] = serde_json::to_value(BoardSyncMeta {
+                    fingerprint: transfer.snapshot.fingerprint.clone(),
+                    cycle: transfer.cycle.clone(),
+                    index: transfer.next,
+                    total: transfer.snapshot.packets.len(),
+                }).unwrap_or(Value::Null);
+                (
+                    transfer.snapshot.fingerprint.clone(),
+                    transfer.next,
+                    packet,
+                    transfer.session,
+                    transfer.cycle.clone(),
+                )
             };
             // Check readiness after reserving the per-peer admission slot. A second caller must
             // not reuse a queue-empty observation made before another caller sent its page.
             if !ready(node) {
                 if let Some(transfer) = self.board_transfers.lock().unwrap().get_mut(node)
-                    .filter(|transfer| transfer.session == work.3 && transfer.snapshot.fingerprint == work.0 && transfer.next == work.1)
+                    .filter(|transfer| transfer.session == work.3 && transfer.snapshot.fingerprint == work.0
+                        && transfer.next == work.1 && transfer.cycle == work.4)
                 { transfer.admitting = false; }
                 continue;
             }
@@ -891,13 +990,23 @@ impl Sync {
                 if let Some(transfer) = transfers.get_mut(node).filter(|transfer| {
                     sessions.get(node).copied() == work.3 && transfer.session == work.3
                         && transfer.snapshot.fingerprint == work.0 && transfer.next == work.1
+                        && transfer.cycle == work.4
                 }) {
                     transfer.admitting = false;
                     if admitted.is_ok() { transfer.next += 1; }
                     if transfer.next == transfer.snapshot.packets.len() {
                         transfers.remove(node);
                         drop(transfers);
-                        self.board_sent.lock().unwrap().insert(node.to_string(), work.0);
+                        self.board_sent.lock().unwrap().insert(node.to_string(), work.0.clone());
+                        self.board_cycles.lock().unwrap().insert(
+                            node.to_string(),
+                            BoardCycle {
+                                fingerprint: work.0,
+                                cycle: work.4,
+                                session: work.3,
+                            },
+                        );
+                        self.board_acked.lock().unwrap().remove(node);
                     }
                 }
             }
@@ -911,7 +1020,22 @@ impl Sync {
             .filter_map(|node| link.session_generation(&node).map(|generation| (node, generation))).collect();
         self.refresh_board_sessions(&sessions);
         let connected: Vec<_> = sessions.into_iter().map(|(node, _)| node).collect();
-        let result = self.queue_board_sync_ready(&connected, |node| link.peer_queue_idle(node), |node, packet| {
+        let now = std::time::Instant::now();
+        let ready: HashSet<String> = {
+            let sessions = self.board_sessions.lock().unwrap();
+            let mut waiting = self.board_waiting.lock().unwrap();
+            connected.iter().filter(|node| {
+                let generation = sessions.get(*node).copied().unwrap_or(0);
+                board_page_ready(
+                    &mut waiting,
+                    node,
+                    generation,
+                    link.peer_queue_idle(node),
+                    now,
+                )
+            }).cloned().collect()
+        };
+        let result = self.queue_board_sync_ready(&connected, |node| ready.contains(node), |node, packet| {
             link.send_connected_to(node, PacketKind::Chat, packet).map(|_| ())
         });
         match &result {
@@ -926,9 +1050,78 @@ impl Sync {
 
     fn board_synced_with(&self, link: &crate::link::Link, node: &str) -> Result<bool, String> {
         let fingerprint = self.board_packets()?.fingerprint;
+        let cycle = self.board_cycles.lock().unwrap().get(node).cloned();
+        let acked = self.board_acked.lock().unwrap().get(node).cloned();
+        let session = link.session_generation(node);
         Ok(link.peer_queue_idle(node)
             && self.board_transfers.lock().unwrap().get(node).is_none()
-            && self.board_sent.lock().unwrap().get(node) == Some(&fingerprint))
+            && self.board_sent.lock().unwrap().get(node) == Some(&fingerprint)
+            && cycle.is_some()
+            && acked == cycle
+            && session.is_some()
+            && self.board_received_sessions.lock().unwrap().get(node).copied() == session)
+    }
+
+    fn valid_board_meta(meta: &BoardSyncMeta) -> bool {
+        meta.fingerprint.len() == 64
+            && meta.fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && uuid::Uuid::parse_str(&meta.cycle).is_ok()
+            && meta.total > 0
+            && meta.total <= MAX_BOARD_CHUNKS
+            && meta.index < meta.total
+    }
+
+    fn board_ack(meta: BoardSyncMeta) -> Result<Value, String> {
+        let total = meta.total;
+        serde_json::to_value(Shared {
+            conversation: String::new(),
+            title: String::new(),
+            id: uuid::Uuid::new_v4().to_string(),
+            sender: crate::council::CONSILIUM.into(),
+            kind: NETWORK_TASKS_ACK_KIND.into(),
+            to: vec![],
+            text: String::new(),
+            via: None,
+            owner: None,
+            history: vec![],
+            attachments: vec![],
+            attachments_omitted: 0,
+            attachment_chunk: None,
+            board_sync: Some(BoardSyncMeta { index: total, ..meta }),
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    fn take_board_ack(&self, packet: &PeerPacket, shared: Shared) -> Result<Option<Event>, String> {
+        if shared.sender != crate::council::CONSILIUM
+            || !shared.conversation.is_empty()
+            || shared.owner.is_some()
+            || !shared.text.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(meta) = shared.board_sync else { return Ok(None) };
+        if meta.fingerprint.len() != 64
+            || meta.fingerprint.bytes().any(|byte| !byte.is_ascii_hexdigit())
+            || uuid::Uuid::parse_str(&meta.cycle).is_err()
+            || meta.total == 0
+            || meta.total > MAX_BOARD_CHUNKS
+            || meta.index != meta.total
+        {
+            return Err("invalid task-board merge receipt".into());
+        }
+        let session = crate::link_handle()
+            .and_then(|link| link.session_generation(&packet.node_id))
+            .or_else(|| self.board_sessions.lock().unwrap().get(&packet.node_id).copied());
+        let receipt = BoardCycle {
+            fingerprint: meta.fingerprint,
+            cycle: meta.cycle,
+            session,
+        };
+        if self.board_cycles.lock().unwrap().get(&packet.node_id) == Some(&receipt) {
+            self.board_acked.lock().unwrap().insert(packet.node_id.clone(), receipt);
+        }
+        Ok(None)
     }
 
     /// Merges an authenticated linked computer's replica. Local owner names are translated from
@@ -948,6 +1141,9 @@ impl Sync {
         {
             return Ok(None);
         }
+        if shared.board_sync.as_ref().is_some_and(|meta| !Self::valid_board_meta(meta)) {
+            return Err("invalid task-board transfer metadata".into());
+        }
         let mut snapshot: crate::tasks::ReplicaSnapshot =
             serde_json::from_str(&shared.text).map_err(|_| "invalid network task board")?;
         crate::tasks::localize_snapshot(
@@ -966,9 +1162,48 @@ impl Sync {
                 notify();
             }
             self.board_sent.lock().unwrap().clear();
+            self.board_cycles.lock().unwrap().clear();
+            self.board_acked.lock().unwrap().clear();
             // Reply promptly with the merged set. The periodic fingerprint check is the durable
             // fallback if the link changes state between receipt and this best-effort send.
             share_board("");
+        }
+        if let Some(meta) = shared.board_sync {
+            let session = crate::link_handle()
+                .and_then(|link| link.session_generation(&packet.node_id))
+                .or_else(|| self.board_sessions.lock().unwrap().get(&packet.node_id).copied());
+            let Some(session) = session else { return Ok(None) };
+            let complete = {
+                let mut receipts = self.board_receives.lock().unwrap();
+                let receipt = receipts.entry(packet.node_id.clone()).or_insert_with(|| BoardReceive {
+                    session,
+                    meta: meta.clone(),
+                    received: HashSet::new(),
+                });
+                if receipt.session != session
+                    || receipt.meta.fingerprint != meta.fingerprint
+                    || receipt.meta.cycle != meta.cycle
+                    || receipt.meta.total != meta.total
+                {
+                    *receipt = BoardReceive {
+                        session,
+                        meta: meta.clone(),
+                        received: HashSet::new(),
+                    };
+                }
+                receipt.received.insert(meta.index);
+                receipt.received.len() == meta.total
+            };
+            if complete {
+                self.board_received_sessions.lock().unwrap().insert(packet.node_id.clone(), session);
+                if let Some(link) = crate::link_handle() {
+                    link.send_connected_to(
+                        &packet.node_id,
+                        PacketKind::Chat,
+                        Self::board_ack(meta)?,
+                    )?;
+                }
+            }
         }
         Ok(None)
     }
@@ -1040,6 +1275,7 @@ impl Sync {
             attachments: vec![],
             attachments_omitted: 0,
             attachment_chunk: None,
+            board_sync: None,
         })
         .ok()
     }
@@ -1142,6 +1378,7 @@ impl Sync {
             attachments: vec![],
             attachments_omitted: 0,
             attachment_chunk: None,
+            board_sync: None,
         })
         .ok()
     }
@@ -1378,6 +1615,7 @@ impl Sync {
                         index: index as u32,
                         data: base64_encode(chunk),
                     }),
+                    board_sync: None,
                 };
                 if let Ok(value) = serde_json::to_value(payload) {
                     packets.push(value);
@@ -1541,6 +1779,7 @@ impl Sync {
                 attachments,
                 attachments_omitted,
                 attachment_chunk: None,
+                board_sync: None,
             })
             .ok();
         }
@@ -1559,6 +1798,7 @@ impl Sync {
             attachments,
             attachments_omitted,
             attachment_chunk: None,
+            board_sync: None,
         })
         .ok()?;
         let node = self.me.lock().unwrap().clone();
@@ -1633,6 +1873,7 @@ impl Sync {
             attachments: vec![],
             attachments_omitted: 0,
             attachment_chunk: None,
+            board_sync: None,
         })
         .ok()
     }
@@ -1752,8 +1993,20 @@ impl Sync {
         if shared.kind == "restart_request" {
             return self.take_restart_request(packet, shared, computer);
         }
+        if shared.kind == NETWORK_TASKS_ACK_KIND {
+            return self.take_board_ack(packet, shared);
+        }
         if shared.kind == NETWORK_TASKS_KIND {
-            return self.take_board(packet, shared, computer);
+            let result = self.take_board(packet, shared, computer);
+            match &result {
+                Ok(_) => *self.board_receive_error.lock().unwrap() = None,
+                Err(error) => {
+                    *self.board_receive_error.lock().unwrap() = Some(format!(
+                        "board from {computer} was rejected: {error}"
+                    ));
+                }
+            }
+            return result;
         }
         // Older builds sent one owner-controlled board per conversation. Replacing the universal
         // replica with that partial view would lose tasks, so migration waits for a versioned peer.
@@ -2229,7 +2482,12 @@ pub fn is_mirror(conversation: &str) -> bool {
 /// Latest task-board synchronization failure, if any. Startup checks and the reconnect badge use
 /// this instead of letting a malformed local record or transport error fail silently forever.
 pub fn board_sync_error() -> Option<String> {
-    SYNC.get()?.board_error.lock().unwrap().clone()
+    let sync = SYNC.get()?;
+    sync.board_error
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(|| sync.board_receive_error.lock().unwrap().clone())
 }
 
 /// Canonical conversation identity for transient peer progress, from the in-memory mirror map.
@@ -2337,6 +2595,7 @@ pub fn announce_update(build: &crate::build_id::Build) {
         attachments: vec![],
         attachments_omitted: 0,
         attachment_chunk: None,
+        board_sync: None,
     });
     if let Ok(p) = payload {
         let _ = link.send(PacketKind::Chat, p);
@@ -2362,6 +2621,7 @@ pub fn request_update() -> Result<usize, String> {
         attachments: vec![],
         attachments_omitted: 0,
         attachment_chunk: None,
+        board_sync: None,
     })
     .map_err(|e| e.to_string())?;
     link.send(PacketKind::Chat, payload)?;
@@ -2386,6 +2646,7 @@ pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
         attachments: vec![],
         attachments_omitted: 0,
         attachment_chunk: None,
+        board_sync: None,
     })
     .map_err(|e| e.to_string())?;
     link.send(PacketKind::Chat, payload)?;
@@ -2457,6 +2718,11 @@ fn valid_model_capability(capability: &crate::customai::ModelCapability) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn board_body(mut packet: Value) -> Value {
+        packet["board_sync"] = Value::Null;
+        packet
+    }
 
     #[test]
     fn a_human_mirror_file_reaches_the_owner_journal_and_prompt_once_across_restart() {
@@ -3876,6 +4142,43 @@ mod tests {
     }
 
     #[test]
+    fn busy_chat_traffic_cannot_starve_task_board_pages() {
+        let mut waiting = HashMap::new();
+        let start = std::time::Instant::now();
+        assert!(!board_page_ready(&mut waiting, "node-b", 1, false, start));
+        assert!(!board_page_ready(
+            &mut waiting,
+            "node-b",
+            1,
+            false,
+            start + BOARD_STARVATION - std::time::Duration::from_millis(1),
+        ));
+        assert!(board_page_ready(
+            &mut waiting,
+            "node-b",
+            1,
+            false,
+            start + BOARD_STARVATION,
+        ));
+        assert!(!board_page_ready(
+            &mut waiting,
+            "node-b",
+            1,
+            false,
+            start + BOARD_STARVATION + std::time::Duration::from_secs(1),
+        ));
+        assert!(board_page_ready(&mut waiting, "node-b", 1, true, start));
+        assert!(waiting.is_empty(), "an empty transport queue resets the starvation timer");
+        assert!(!board_page_ready(
+            &mut waiting,
+            "node-b",
+            2,
+            false,
+            start + BOARD_STARVATION * 3,
+        ));
+    }
+
+    #[test]
     fn task_board_session_changes_reoffer_complete_and_partial_cycles() {
         let (root, a, _) = large_task_replica();
         let peers = ["node-b".to_string()];
@@ -3895,11 +4198,11 @@ mod tests {
         a.refresh_board_sessions(&next_session);
         assert!(!a.board_sent.lock().unwrap().contains_key("node-b"));
         a.queue_board_sync(&peers, |_, value| {
-            assert_eq!(value, encoded.packets[0]); Ok(())
+            assert_eq!(board_body(value), encoded.packets[0]); Ok(())
         }).unwrap();
         a.refresh_board_sessions(&next_session);
         a.queue_board_sync(&peers, |_, value| {
-            assert_eq!(value, encoded.packets[1], "unchanged session keeps partial progress"); Ok(())
+            assert_eq!(board_body(value), encoded.packets[1], "unchanged session keeps partial progress"); Ok(())
         }).unwrap();
 
         a.refresh_board_sessions(&[]);
@@ -3907,18 +4210,19 @@ mod tests {
         assert!(a.board_sent.lock().unwrap().is_empty());
         a.refresh_board_sessions(&next_session);
         a.queue_board_sync(&peers, |_, value| {
-            assert_eq!(value, encoded.packets[0]); Ok(())
+            assert_eq!(board_body(value), encoded.packets[0]); Ok(())
         }).unwrap();
         let third_session = [("node-b".to_string(), 3)];
         a.refresh_board_sessions(&third_session);
         a.queue_board_sync(&peers, |_, value| {
-            assert_eq!(value, encoded.packets[0], "partial transfer restarts at page zero after reconnect"); Ok(())
+            assert_eq!(board_body(value), encoded.packets[0], "partial transfer restarts at page zero after reconnect"); Ok(())
         }).unwrap();
 
         // Process restart also replays from zero; repeated chunks merge idempotently.
         let restarted = Sync::new(a.store.clone(), &root.join("a"));
         restarted.refresh_board_sessions(&third_session);
         restarted.queue_board_sync(&peers, |_, value| {
+            let value = board_body(value);
             let mut expected = encoded.packets[0].clone();
             assert_ne!(value["id"], expected["id"], "restart allocates a fresh transport envelope");
             expected["id"] = value["id"].clone();
@@ -3947,10 +4251,10 @@ mod tests {
         assert!(!a.board_sent.lock().unwrap().contains_key("node-b"));
         let encoded = a.board_packets().unwrap();
         a.queue_board_sync(&peers, |_, value| {
-            assert_eq!(value, encoded.packets[0]); Ok(())
+            assert_eq!(board_body(value), encoded.packets[0]); Ok(())
         }).unwrap();
         a.queue_board_sync(&peers, |_, value| {
-            assert_eq!(value, encoded.packets[1]); Ok(())
+            assert_eq!(board_body(value), encoded.packets[1]); Ok(())
         }).unwrap();
         assert_eq!(a.board_sent.lock().unwrap().get("node-b"), Some(&encoded.fingerprint));
         std::fs::remove_dir_all(root).unwrap();
@@ -3984,6 +4288,17 @@ mod tests {
         assert_eq!(a.board_sent.lock().unwrap().get("node-b"), Some(&encoded.fingerprint));
         assert!(!a.board_transfers.lock().unwrap().contains_key("node-b"));
         a.queue_board_sync_ready(&peers, |_| true, |_, _| panic!("the complete fingerprint is already admitted")).unwrap();
+        assert!(a.board_acked.lock().unwrap().get("node-b").is_none(), "transport admission alone is not sync completion");
+        let receipt_meta: BoardSyncMeta = serde_json::from_value(
+            admitted.last().unwrap()["board_sync"].clone(),
+        ).unwrap();
+        let receipt = Sync::board_ack(receipt_meta).unwrap();
+        a.file(&packet("node-b", "board-receipt", receipt), "PC").unwrap();
+        assert_eq!(
+            a.board_acked.lock().unwrap().get("node-b"),
+            a.board_cycles.lock().unwrap().get("node-b"),
+            "only the peer's saved-merge receipt completes the task-board cycle",
+        );
         for (index, value) in admitted.iter().chain(admitted.iter()).enumerate() {
             b.file(&packet("node-a", &format!("chunk-{index}"), value.clone()), "PC").unwrap();
         }

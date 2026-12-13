@@ -313,7 +313,7 @@ async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>, w
     if let Some(error) = crate::peer_sync::board_sync_error() {
         lines.push(line(
             Mark::Bad,
-            format!("Task sync: the shared board was not sent: {error}. Consilium will retry."),
+            format!("Task sync failed: {error}. Consilium will retry."),
         ));
     }
     // The council's AIs, checked at the same time so a slow CLI doesn't hold up the others.

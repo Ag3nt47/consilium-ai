@@ -158,6 +158,31 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+fn source_order_key(event: &Event) -> &str {
+    event
+        .source_event
+        .as_deref()
+        .and_then(|source| source.rsplit('/').next())
+        .filter(|source| !source.is_empty())
+        .unwrap_or(event.id.as_str())
+}
+
+/// Orders an in-memory transcript by the messages' original journal times. Reconnect imports are
+/// appended to the local crash-safe log, so their local sequence numbers describe arrival order;
+/// `ts` and the stable source identity describe the conversation order shared by both computers.
+pub fn order_chronologically(events: &mut [Event]) {
+    events.sort_by(|left, right| {
+        let time = match (left.ts, right.ts) {
+            (a, b) if a > 0 && b > 0 => a.cmp(&b),
+            _ => left.seq.cmp(&right.seq),
+        };
+        if time != std::cmp::Ordering::Equal {
+            return time;
+        }
+        source_order_key(left).cmp(source_order_key(right))
+    });
+}
+
 /// Conversation ids are UUIDs we generate; anything else is refused so an id can never name a path.
 pub fn valid_id(id: &str) -> bool {
     id.len() == 36
@@ -993,6 +1018,52 @@ fn last_seq_within(path: &Path, first_window: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_transcripts_use_original_time_instead_of_arrival_sequence() {
+        let (store, dir) = temp_store();
+        let conversation = store.create("Offline edits").unwrap().id;
+        store.append_imported_with_attachments_at(
+            &conversation,
+            "human",
+            "message",
+            vec![],
+            "arrived first",
+            vec![],
+            Some("PC".into()),
+            Some("ev:pc/c".into()),
+            300,
+        ).unwrap();
+        store.append_imported_with_attachments_at(
+            &conversation,
+            "human",
+            "message",
+            vec![],
+            "arrived second",
+            vec![],
+            Some("PC".into()),
+            Some("ev:pc/a".into()),
+            100,
+        ).unwrap();
+        store.append_imported_with_attachments_at(
+            &conversation,
+            "claude",
+            "message",
+            vec![],
+            "arrived third",
+            vec![],
+            Some("PC".into()),
+            Some("ev:pc/b".into()),
+            200,
+        ).unwrap();
+        let mut events = store.load(&conversation).unwrap();
+        order_chronologically(&mut events);
+        assert_eq!(
+            events.iter().map(|event| event.text.as_str()).collect::<Vec<_>>(),
+            vec!["arrived second", "arrived third", "arrived first"],
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_deleted_human_message_leaves_every_load_but_not_the_log() {

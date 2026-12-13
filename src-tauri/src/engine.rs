@@ -1617,7 +1617,10 @@ fn can_recover_cloud_message(local_process: bool, access: Access, workspace: Opt
 }
 
 impl council::Host for RealHost {
-    fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+    fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, mut events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+        // Imported offline messages retain their original time but necessarily have later local
+        // sequence numbers. Give every AI the same chronological transcript the window shows.
+        store::order_chronologically(&mut events);
         let conv = self.conversation.as_str();
         // One settings read per answer keeps UI/terminal changes fresh without reparsing
         // council.json separately for access, model, members, grants and isolation.

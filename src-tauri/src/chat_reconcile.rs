@@ -438,7 +438,12 @@ pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
         })
         .collect();
     let connected: HashSet<_> = peers.iter().map(|(node, _, _)| node.clone()).collect();
-    let board_error = sync.board_error.lock().unwrap().clone();
+    let board_error = sync
+        .board_error
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(|| sync.board_receive_error.lock().unwrap().clone());
     let mut notices = Vec::new();
     let mut notes = Vec::new();
     let mut sessions = sync.reconciliation.reconnect_sessions.lock().unwrap();
@@ -503,16 +508,31 @@ pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
                     if let Some(changes) = changes.filter(|changes| {
                         changes.added + changes.completed + changes.dropped > 0
                     }) {
-                        let conversation = peer_conversations(sync, &node)
-                            .into_iter()
-                            .filter_map(|conversation| {
-                                sync.store
-                                    .meta(&conversation)
-                                    .ok()
-                                    .map(|meta| (meta.updated, conversation))
-                            })
-                            .max()
-                            .map(|(_, conversation)| conversation);
+                        // Put the summary directly under the peer's newest reconciled chat. The
+                        // older copy has just received its missed messages there; choosing the
+                        // newest arbitrary local owner chat could put the note in an unrelated
+                        // conversation.
+                        let conversation = {
+                            sync.reconciliation
+                                .focus_heads
+                                .lock()
+                                .unwrap()
+                                .get(&node)
+                                .filter(|head| head.session == generation)
+                                .map(|head| head.conversation.clone())
+                        }
+                        .or_else(|| {
+                            peer_conversations(sync, &node)
+                                .into_iter()
+                                .filter_map(|conversation| {
+                                    sync.store
+                                        .meta(&conversation)
+                                        .ok()
+                                        .map(|meta| (meta.updated, conversation))
+                                })
+                                .max()
+                                .map(|(_, conversation)| conversation)
+                        });
                         if let Some(conversation) = conversation {
                             notes.push((
                                 conversation,
@@ -633,7 +653,7 @@ fn retry_failed(sync: &Sync, link: &crate::link::Link) {
                 sender: event.sender.clone(), kind: "message".into(), to: event.to.clone(), text: event.text.clone(),
                 via: None, owner: Some(node.clone()), history: vec![],
                 attachments: prepared.into_iter().map(|attachment| attachment.file).collect(),
-                attachments_omitted: omitted, attachment_chunk: None,
+                attachments_omitted: omitted, attachment_chunk: None, board_sync: None,
             });
             let Ok(payload) = payload else { continue };
             if !chunks.into_iter().all(|chunk| link.send_connected_to(&node, PacketKind::Chat, chunk).is_ok())
