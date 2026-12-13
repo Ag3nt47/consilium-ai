@@ -2080,6 +2080,10 @@ mod tests {
         assert!(s.contains("WAIT: ci <commit SHA>") && s.contains("90-minute safety deadline"));
         assert!(s.contains("PR, superseded, and no-check commits") && s.contains("Only `ci` waits are supported"));
         assert!(s.contains("no tools of your own") && s.contains("command box"));
+        assert!(
+            s.contains("If sandbox, network, policy, or access rules deny an action")
+                && s.contains("Do not retry that action, put it in a command box, or delegate it")
+        );
         assert!(!system("gpt", 1, 1, &ctx).contains("round"));
         let m = members(&["gpt", "claude"]);
         let two = system("gpt", 1, 1, &Context { members: &m, workspace: None, access: Access::Chat, memory: None, project_notes: None });

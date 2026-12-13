@@ -1272,136 +1272,20 @@ async fn run_observed_at(
     elevated_commands: Vec<String>,
     model: Option<&str>,
 ) -> Result<AgentReply, String> {
-    let first = run_at_with_usage(
-        path,
-        kind,
-        access,
-        workspace,
-        system,
-        prompt,
-        files,
-        cancel,
-        RUN_TIMEOUT,
-        activity.clone(),
-        elevated_commands.clone(),
-        model,
+    // A provider turn may have caused side effects or consumed a one-use elevation grant before
+    // returning an empty reply, denial, or model error. Never launch a second provider process.
+    run_at_with_usage(
+        path, kind, access, workspace, system, prompt, files, cancel, RUN_TIMEOUT,
+        activity, elevated_commands, model,
     )
-    .await;
-    // Antigravity can briefly advertise a new default model before Google's generation endpoint
-    // serves it. A provider 404 happens before generation, so a concrete known-live fallback is
-    // safe when the person did not explicitly choose a model.
-    let mut retry_model = model.map(str::to_string);
-    let first = match first {
-        Err(error)
-            if kind == Kind::Antigravity
-                && model.is_none()
-                && is_missing_antigravity_model(&error)
-                && !cancel.is_cancelled() =>
-        {
-            match probe(path, &["models"])
-                .await
-                .and_then(|output| antigravity_fallback_model(&output))
-            {
-                Some(fallback) => {
-                    retry_model = Some(fallback);
-                    run_at_with_usage(
-                        path,
-                        kind,
-                        access,
-                        workspace,
-                        system,
-                        prompt,
-                        files,
-                        cancel,
-                        RUN_TIMEOUT,
-                        activity.clone(),
-                        elevated_commands.clone(),
-                        retry_model.as_deref(),
-                    )
-                    .await
-                }
-                None => Err(error),
-            }
-        }
-        other => other,
-    };
-    // Only an accidental empty success gets one bounded text-only recovery attempt. Explicit
-    // provider denials and Consilium policy/access/safety errors do not match these markers and
-    // remain final. Single-use install/elevation grants are never copied into the recovery.
-    if !cancel.is_cancelled() {
-        if let Some(retry_prompt) = retry_prompt_for_turn(kind, prompt, &first) {
-            return run_at_with_usage(
-                path,
-                kind,
-                access,
-                workspace,
-                system,
-                &retry_prompt,
-                files,
-                cancel,
-                RUN_TIMEOUT,
-                activity,
-                Vec::new(),
-                retry_model.as_deref(),
-            )
-            .await;
-        }
-    }
-    first
-}
-
-fn retry_prompt_for_turn(
-    kind: Kind,
-    prompt: &str,
-    outcome: &Result<AgentReply, String>,
-) -> Option<String> {
-    match outcome {
-        Ok(reply) if kind == Kind::Codex && is_empty_codex_reply(&reply.text) => {
-            Some(format!("{prompt}\n\n{RECOVERY_RESUME_PROMPT}"))
-        }
-        Err(error)
-            if (kind == Kind::Antigravity && is_empty_antigravity_reply(error))
-                || (kind == Kind::ClaudeCode && error == CLAUDE_EMPTY_REPLY_ERROR)
-                || (kind == Kind::GeminiCli && error == GEMINI_CLI_EMPTY_REPLY_ERROR) =>
-        {
-            Some(format!("{prompt}\n\n{RECOVERY_RESUME_PROMPT}"))
-        }
-        _ => None,
-    }
-}
-
-fn is_missing_antigravity_model(error: &str) -> bool {
-    error.contains("NOT_FOUND")
-        && error.contains("code 404")
-        && error.contains("Requested entity was not found")
-}
-
-fn antigravity_fallback_model(output: &str) -> Option<String> {
-    parse_agy_models(output)
-        .iter()
-        .find(|model| {
-            let id = model.id.to_ascii_lowercase();
-            id.contains("-flash-") || id.ends_with("-flash")
-        })
-        .map(|model| model.id.clone())
+    .await
 }
 
 const ANTIGRAVITY_TOOL_DENIED: &str = "Antigravity denied a tool call.";
 const CLAUDE_TOOL_DENIED: &str = "Claude Code denied a tool call.";
-const CODEX_EMPTY_REPLY_PREFIX: &str = "[Codex ended its turn without a reply";
 const CLAUDE_EMPTY_REPLY_ERROR: &str = "Claude CLI ended its turn without a reply";
 const GEMINI_CLI_EMPTY_REPLY_ERROR: &str = "Gemini CLI ended its turn without a reply";
 const ANTIGRAVITY_EMPTY_REPLY_PREFIX: &str = "Antigravity ended its turn without a reply";
-const RECOVERY_RESUME_PROMPT: &str =
-    "Post your result now. Do not repeat completed work or run more tools.";
-
-fn is_empty_codex_reply(text: &str) -> bool {
-    text.starts_with(CODEX_EMPTY_REPLY_PREFIX)
-}
-
-fn is_empty_antigravity_reply(error: &str) -> bool {
-    error.starts_with(ANTIGRAVITY_EMPTY_REPLY_PREFIX)
-}
 
 /// Starts an Antigravity process for `workspace` at `access` so the first Gemini answer after the
 /// app opens skips the startup too (see `take_spare`).
@@ -3779,61 +3663,6 @@ mod plan_tests {
     }
 
     #[test]
-    fn only_empty_success_markers_are_recoverable() {
-        let prompt = "original conversation";
-        let codex = Ok(AgentReply {
-            text: "[Codex ended its turn without a reply; last step: unknown]".into(),
-            usage: None,
-            model: None,
-        });
-        for (kind, outcome) in [
-            (Kind::Codex, codex),
-            (
-                Kind::Antigravity,
-                Err("Antigravity ended its turn without a reply; last step: unknown".into()),
-            ),
-            (Kind::ClaudeCode, Err(CLAUDE_EMPTY_REPLY_ERROR.into())),
-            (Kind::GeminiCli, Err(GEMINI_CLI_EMPTY_REPLY_ERROR.into())),
-        ] {
-            let retry = retry_prompt_for_turn(kind, prompt, &outcome).unwrap();
-            assert!(retry.starts_with(prompt), "{retry}");
-            assert!(retry.ends_with(RECOVERY_RESUME_PROMPT), "{retry}");
-        }
-
-        for (kind, error) in [
-            (Kind::Antigravity, ANTIGRAVITY_TOOL_DENIED),
-            (Kind::ClaudeCode, CLAUDE_TOOL_DENIED),
-            (Kind::Codex, "content_policy_violation"),
-            (Kind::Codex, "administrator approval required"),
-        ] {
-            assert!(
-                retry_prompt_for_turn(kind, prompt, &Err(error.into())).is_none(),
-                "explicit denial must be final: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_missing_antigravity_default_falls_back_to_a_live_flash_model() {
-        let error = "NOT_FOUND (code 404): Requested entity was not found. (ERROR)";
-        assert!(is_missing_antigravity_model(error));
-        assert!(!is_missing_antigravity_model("authentication failed (code 404)"));
-        let models = "Fetching available models...\n\
-gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
-gemini-3.8-flash\tGemini 3.8 Flash\n\
-claude-sonnet-4-6\tClaude Sonnet 4.6";
-        assert_eq!(
-            antigravity_fallback_model(models).as_deref(),
-            Some("gemini-3.8-flash")
-        );
-        assert_eq!(
-            antigravity_fallback_model("gemini-4-pro-high\tGemini 4 Pro (High)")
-                .as_deref(),
-            None
-        );
-    }
-
-    #[test]
     fn unrestricted_access_uses_each_tools_own_bypass_switch() {
         assert!(args(Kind::Codex, Access::Unrestricted).contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
         assert!(args(Kind::ClaudeCode, Access::Unrestricted).contains(&"--dangerously-skip-permissions".to_string()));
@@ -5185,7 +5014,7 @@ exit 7"#,
     }
 
     #[tokio::test]
-    async fn explicit_denials_never_start_another_process() {
+    async fn denials_and_empty_replies_never_start_another_process() {
         let cases = [
             (
                 Kind::Antigravity,
@@ -5204,6 +5033,24 @@ exit 7"#,
                 Access::Chat,
                 r#"{"type":"result","is_error":false,"result":"Partial command content","permission_denials":[{"tool_name":"Bash"}]}"#,
                 CLAUDE_TOOL_DENIED,
+            ),
+            (
+                Kind::Antigravity,
+                Access::Chat,
+                r#"{"event":"result","result":{"status":"SUCCESS","response":""}}"#,
+                "Antigravity ended its turn without a reply; last step: unknown",
+            ),
+            (
+                Kind::ClaudeCode,
+                Access::Chat,
+                r#"{"type":"result","is_error":false,"result":""}"#,
+                CLAUDE_EMPTY_REPLY_ERROR,
+            ),
+            (
+                Kind::GeminiCli,
+                Access::Chat,
+                r#"{"session_id":"test","response":""}"#,
+                GEMINI_CLI_EMPTY_REPLY_ERROR,
             ),
         ];
         for (kind, access, event, expected) in cases {
@@ -5230,45 +5077,36 @@ exit 7"#,
     }
 
     #[tokio::test]
-    async fn empty_success_retries_once_with_the_resume_prompt() {
+    async fn elevated_model_failure_never_starts_a_fallback_process() {
         let p = fake(
             r#"count_file="$(dirname "$0")/count"
-n=0
-if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
-n=$((n + 1))
-echo "$n" > "$count_file"
-cat > "$(dirname "$0")/stdin-$n"
-if [ "$n" -eq 1 ]; then
-    printf '{"session_id":"test","response":""}'
-else
-    printf '{"session_id":"test","response":"Recovered in text."}'
-fi"#,
+printf 'launch\n' >> "$count_file"
+if [ "$1" = "models" ]; then
+    printf 'gemini-3.8-flash\tGemini 3.8 Flash\n'
+    exit 0
+fi
+cat >/dev/null
+printf '%s\n' '{"event":"result","result":{"status":"ERROR","response":"","error":"NOT_FOUND (code 404): Requested entity was not found"}}'
+exit 1"#,
         );
-        let reply = run_observed_at(
+        let error = run_observed_at(
             &p,
-            Kind::GeminiCli,
-            Access::Chat,
-            None,
+            Kind::Antigravity,
+            Access::Unrestricted,
+            p.parent(),
             "system",
-            "original conversation",
+            "elevated turn",
             &crate::attach::Files::default(),
             &CancellationToken::new(),
             None,
-            vec!["single-use grant".into()],
+            vec!["sudo launchctl kickstart system/test".into()],
             None,
         )
         .await
-        .unwrap();
-        assert_eq!(reply.text, "Recovered in text.");
-        assert_eq!(
-            std::fs::read_to_string(p.parent().unwrap().join("count"))
-                .unwrap()
-                .trim(),
-            "2"
-        );
-        let stdin = std::fs::read_to_string(p.parent().unwrap().join("stdin-2")).unwrap();
-        assert!(stdin.contains("original conversation"), "{stdin}");
-        assert!(stdin.contains(RECOVERY_RESUME_PROMPT), "{stdin}");
+        .unwrap_err();
+        assert!(error.contains("NOT_FOUND (code 404)"), "{error}");
+        let launches = std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap();
+        assert_eq!(launches.lines().count(), 1, "elevated turns must never relaunch");
     }
 
     #[tokio::test]
