@@ -40,6 +40,14 @@ pub fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
 /// temporary name is unique to this write, so the app and the terminal saving the same file at
 /// once can't take each other's temporary file away.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, data, replace_file)
+}
+
+fn write_atomic_with(
+    path: &Path,
+    data: &[u8],
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!("{name}.{}-{}.tmp", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]));
     let written = (|| {
@@ -49,7 +57,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         // after a save, and an unflushed file could come back as zeros.
         f.sync_all()
     })();
-    if let Err(e) = written.and_then(|_| replace_file(&tmp, path)) {
+    if let Err(e) = written.and_then(|_| replace(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -132,6 +140,40 @@ pub struct Event {
     /// Source node and event identity for a message imported from a linked computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_event: Option<String>,
+    /// Original journal position learned from a peer. Local sequence remains a storage cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_order: Option<SourceOrder>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceOrder {
+    pub time: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<OrderAnchor>,
+    #[serde(default)]
+    pub run: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OrderAnchor {
+    pub source: String,
+    pub time: u64,
+}
+
+impl SourceOrder {
+    pub(crate) fn valid(&self) -> bool {
+        let limit = now_ms().saturating_add(24 * 60 * 60 * 1000);
+        if self.time > 0 {
+            return self.time <= limit && self.anchor.is_none() && self.run == 0;
+        }
+        self.run > 0 && self.run < (1 << 53) && self.anchor.as_ref().is_none_or(|anchor| {
+            anchor.time > 0 && anchor.time <= limit && anchor.source.len() <= 300
+                && anchor.source.strip_prefix("ev:").and_then(|source| source.split_once('/'))
+                    .is_some_and(|(node, id)| !node.is_empty() && !id.is_empty())
+        })
+    }
 }
 
 /// A title edit's deterministic order, independent of messages and conversation sorting.
@@ -171,44 +213,44 @@ fn source_order_key(event: &Event) -> &str {
 /// appended to the local crash-safe log, so their local sequence numbers describe arrival order;
 /// `ts` and the stable source identity describe the conversation order shared by both computers.
 pub fn order_chronologically(events: &mut [Event]) {
-    use std::cmp::Ordering;
-    let by_time = |a: &Event, b: &Event| {
-        a.ts.cmp(&b.ts)
-            .then_with(|| source_order_key(a).cmp(source_order_key(b)))
-            .then_with(|| a.seq.cmp(&b.seq))
-    };
-    if events.iter().all(|e| e.ts > 0) {
-        events.sort_by(by_time);
+    let time = |event: &Event| event.source_order.as_ref().map_or(event.ts, |order| order.time);
+    if events.iter().all(|event| time(event) > 0) {
+        events.sort_by(|a, b| {
+            time(a).cmp(&time(b))
+                .then_with(|| source_order_key(a).cmp(source_order_key(b)))
+                .then_with(|| a.seq.cmp(&b.seq))
+        });
         return;
     }
-    // A zero `ts` (a clock before 1970 in `now_ms`, or an explicit "ts":0 in a journal) is anchored
-    // to the nearest earlier timestamped event in log order and sorts directly after it, ahead of
-    // any other event with the same time. Zeros with no such event sort first, in log order.
-    // Comparing `ts` for some pairs and `seq` for others is not a total order (300, 0, 100 cycles).
-    let mut by_seq: Vec<usize> = (0..events.len()).collect();
-    by_seq.sort_by_key(|&i| events[i].seq);
-    let mut anchor = vec![(None::<usize>, 0u64); events.len()];
-    let (mut last, mut run) = (None::<usize>, 0u64);
-    for i in by_seq {
-        if events[i].ts > 0 {
-            last = Some(i);
+    // Derive local fallback anchors in journal sequence. An authoritative source anchor
+    // can be absent from this page, so its original time and key travel with the zero run.
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by_key(|&i| events[i].seq);
+    let sequences: HashMap<_, _> = events.iter().map(|event| (source_order_key(event), event.seq)).collect();
+    let mut keys = vec![(0, "", 0, 0); events.len()];
+    let (mut last, mut run) = ((0, "", 0), 0);
+    for &i in &order {
+        let event = &events[i];
+        let ts = time(event);
+        if ts > 0 {
+            last = (ts, source_order_key(event), event.seq);
             run = 0;
         } else {
             run += 1;
         }
-        anchor[i] = (last, run);
-    }
-    let mut order: Vec<usize> = (0..events.len()).collect();
-    order.sort_by(|&a, &b| {
-        let ((anchor_a, run_a), (anchor_b, run_b)) = (anchor[a], anchor[b]);
-        let lead = match (anchor_a, anchor_b) {
-            (Some(x), Some(y)) => by_time(&events[x], &events[y]),
-            (None, Some(_)) => Ordering::Less,
-            (Some(_), None) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
+        let (anchor, position) = match event.source_order.as_ref().filter(|order| order.time == 0) {
+            Some(order) => {
+                let anchor = order.anchor.as_ref().map_or((0, "", 0), |anchor| {
+                    let key = anchor.source.rsplit('/').next().unwrap_or_default();
+                    (anchor.time, key, sequences.get(key).copied().unwrap_or(0))
+                });
+                (anchor, order.run)
+            }
+            None => (last, run),
         };
-        lead.then(run_a.cmp(&run_b)).then_with(|| events[a].seq.cmp(&events[b].seq))
-    });
+        keys[i] = (anchor.0, anchor.1, anchor.2, position);
+    }
+    order.sort_by(|&a, &b| keys[a].cmp(&keys[b]).then_with(|| events[a].seq.cmp(&events[b].seq)));
     let sorted: Vec<Event> = order.iter().map(|&i| events[i].clone()).collect();
     events.clone_from_slice(&sorted);
 }
@@ -589,6 +631,7 @@ impl Store {
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks.json")));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks-reassignment.json")));
         let _ = fs::remove_file(self.attachment_repairs_path(id));
+        let _ = fs::remove_file(self.ordering_path(id));
         let _ = fs::remove_file(self.retracted_path(id));
         let _ = crate::waiting::clear_conversation(&self.dir, id);
         if let Some(path) = self.handoff_path(id) {
@@ -625,12 +668,87 @@ impl Store {
         Self::check(id)?;
         let mut events = read_events(&self.log_path(id));
         let repairs = self.attachment_repairs(id)?;
+        let ordering = self.ordering(id)?;
         for event in &mut events {
             if let Some(attachments) = repairs.get(&event.id) {
                 event.attachments = attachments.clone();
             }
+            if let Some(order) = ordering.get(&event.id) {
+                event.source_order = Some(order.clone());
+            }
         }
         Ok(events)
+    }
+
+    fn ordering_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.source-order.json"))
+    }
+
+    pub(crate) fn ordering(&self, id: &str) -> Result<HashMap<String, SourceOrder>, String> {
+        Self::check(id)?;
+        match fs::read(self.ordering_path(id)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| format!("Could not read chat ordering: {error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(error) => Err(format!("Could not read chat ordering: {error}")),
+        }
+    }
+
+    // Imported legacy events may carry a receiving clock. Only relay a verified hint for those.
+    pub(crate) fn outgoing_order(&self, event: &Event, node: &str) -> Result<Option<SourceOrder>, String> {
+        if let Some(order) = &event.source_order { return Ok(Some(order.clone())); }
+        if event.source_event.is_some() || event.via.is_some() { return Ok(None); }
+        if event.ts > 0 {
+            return Ok(Some(SourceOrder { time: event.ts, anchor: None, run: 0 }));
+        }
+        let mut run = 1;
+        let mut anchor = None;
+        let mut journal = self.load_including_retracted(&event.conversation)?;
+        journal.sort_by_key(|event| event.seq);
+        for earlier in journal.iter().rev().filter(|earlier| earlier.seq < event.seq) {
+            let time = earlier.source_order.as_ref().map_or(earlier.ts, |order| order.time);
+            if time > 0 {
+                let source = earlier.source_event.clone().unwrap_or_else(|| format!("ev:{node}/{}", earlier.id));
+                anchor = Some(OrderAnchor { source, time });
+                break;
+            }
+            run += 1;
+        }
+        Ok(Some(SourceOrder { time: 0, anchor, run }))
+    }
+
+    /// Persist source ordering on the existing IDs without rewriting the append-only journal.
+    pub(crate) fn repair_ordering(
+        &self,
+        id: &str,
+        repairs: Vec<(Event, SourceOrder)>,
+    ) -> Result<Vec<Event>, String> {
+        if repairs.is_empty() { return Ok(Vec::new()); }
+        Self::check(id)?;
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        if !self.log_path(id).is_file() { return Ok(Vec::new()); }
+        let mut ordering = self.ordering(id)?;
+        let retracted = self.retracted(id);
+        let mut changed = Vec::new();
+        for (mut event, order) in repairs {
+            if event.conversation != id || event.source_order.is_some()
+                || retracted.contains(&event.id) || ordering.contains_key(&event.id) {
+                continue;
+            }
+            if !order.valid() {
+                return Err("invalid source journal order".into());
+            }
+            ordering.insert(event.id.clone(), order.clone());
+            event.source_order = Some(order);
+            changed.push(event);
+        }
+        if !changed.is_empty() {
+            let bytes = serde_json::to_vec(&ordering).map_err(|error| error.to_string())?;
+            write_atomic_with(&self.ordering_path(id), &bytes, |from, to| fs::rename(from, to))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(changed)
     }
 
     fn retracted_path(&self, id: &str) -> PathBuf {
@@ -872,7 +990,20 @@ impl Store {
         via: Option<String>, source: &str, local_node: Option<&str>, timestamp: Option<u64>,
         take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
     ) -> Result<ImportResult, String> {
+        self.import_with_order(id, sender, kind, to, text, via, source, local_node, timestamp, None, take)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_with_order(
+        &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
+        via: Option<String>, source: &str, local_node: Option<&str>, timestamp: Option<u64>,
+        source_order: Option<SourceOrder>,
+        take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
+    ) -> Result<ImportResult, String> {
         Self::check(id)?;
+        if source_order.as_ref().is_some_and(|order| !order.valid()) {
+            return Err("invalid source journal order".into());
+        }
         let text = crate::redact::scrub(text);
         let lock = OpenOptions::new().create(true).truncate(false).write(true)
             .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
@@ -893,7 +1024,7 @@ impl Store {
         }
         let attachments = take()?;
         self.append_full_locked(id, sender, kind, to, &text, None, attachments, vec![],
-            via, true, Some(source.to_string()), timestamp).map(ImportResult::Inserted)
+            via, true, Some(source.to_string()), timestamp, source_order).map(ImportResult::Inserted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -924,7 +1055,7 @@ impl Store {
             .open(self.append_lock_path(id))
             .map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
-        self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp)
+        self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp, None)
     }
 
     // The caller already holds append_lock_path(id); never acquire it again here.
@@ -943,6 +1074,7 @@ impl Store {
         foreign: bool,
         source_event: Option<String>,
         timestamp: Option<u64>,
+        source_order: Option<SourceOrder>,
     ) -> Result<Event, String> {
         let mut f = OpenOptions::new()
             .create(true)
@@ -970,6 +1102,7 @@ impl Store {
             attachments,
             via,
             source_event,
+            source_order,
         };
         let mut line = serde_json::to_string(&event).map_err(|e| e.to_string())?;
         line.push('\n');

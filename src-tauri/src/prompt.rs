@@ -1723,6 +1723,7 @@ mod tests {
             attachments: vec![],
             via: None,
             source_event: None,
+            source_order: None,
         }
     }
 
