@@ -19,7 +19,7 @@ test("the whole System Status box glows on hover like the council boxes", () => 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 
 test("the System Status box opens a detailed summary dialog", () => {
-  assert.match(app, /className="system-status-button"\s+aria-haspopup="dialog"/);
+  assert.match(app, /className="system-status"\s+aria-haspopup="dialog"/);
   assert.match(app, /className="modal pc-detail" role="dialog"/);
   assert.match(app, /Share of this PC by AI/);
 });

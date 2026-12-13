@@ -1383,12 +1383,17 @@ function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
  */
 function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
   const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => {
+    setOpen(false);
+    trigger.current?.focus();
+  }, []);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
+  }, [open, close]);
   if (!pressure && !wifi) return null;
   const pct = pressure ? Math.min(100, Math.max(0, pressure.percent)) : 0;
   const color = pressureColor(pct);
@@ -1413,12 +1418,14 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
     );
   };
   return (
-    <section className="system-status" aria-labelledby="system-status-title">
+    <>
       <button
+        ref={trigger}
         type="button"
-        className="system-status-button"
+        className="system-status"
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-labelledby="system-status-title"
         onClick={() => setOpen(true)}
         title="Show PC pressure and Wi-Fi details"
       >
@@ -1446,7 +1453,7 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
         <WifiStrengthBar wifi={wifi} />
       </button>
       {open && createPortal(
-        <div className="modal-backdrop" onClick={() => setOpen(false)}>
+        <div className="modal-backdrop" onClick={close}>
           <div className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby="pc-detail-title"
             onClick={(e) => e.stopPropagation()}>
             <h2 id="pc-detail-title">System Status</h2>
@@ -1487,13 +1494,13 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
             <div className="section-label">Wi-Fi</div>
             <WifiDetail wifi={wifi} />
             <div className="confirm-actions">
-              <button className="btn" onClick={() => setOpen(false)} autoFocus>Close</button>
+              <button className="btn" onClick={close} autoFocus>Close</button>
             </div>
           </div>
         </div>,
         document.body,
       )}
-    </section>
+    </>
   );
 }
 
