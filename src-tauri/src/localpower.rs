@@ -79,11 +79,11 @@ impl Starting {
 }
 
 /// Cancels `id`'s start, if any, and hands back the process it had spawned so the caller ends it.
-fn cancel_start(power: &mut Power, id: &str) -> (bool, Option<std::process::Child>) {
+fn cancel_start(power: &mut Power, id: &str) -> (bool, Option<Ending>) {
     match power.starting.get_mut(id) {
         Some(start) => {
             start.cancel.store(true, Ordering::SeqCst);
-            (true, start.process.take().map(|(child, _registered)| child))
+            (true, start.process.take().map(|(child, _registered)| Ending::new(child)))
         }
         None => (false, None),
     }
@@ -92,28 +92,77 @@ fn cancel_start(power: &mut Power, id: &str) -> (bool, Option<std::process::Chil
 static POWER: Mutex<Option<Power>> = Mutex::new(None);
 
 fn with_power<R>(f: impl FnOnce(&mut Power) -> R) -> R {
-    let mut guard = POWER.lock().unwrap_or_else(|e| e.into_inner());
+    with_power_in(&POWER, f)
+}
+
+fn with_power_in<R>(lock: &Mutex<Option<Power>>, f: impl FnOnce(&mut Power) -> R) -> R {
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let power = guard.get_or_insert_with(Power::default);
     prune(power);
     f(power)
 }
 
+/// A process taken out of `Power` to be ended. Every one is created while the `Power` lock is
+/// held (it is the only way a process leaves `Power` other than quitting's own drain), and it
+/// counts in `ENDING` from that moment until its process group is gone. Quitting drains `Power`
+/// under the same lock and then waits for `ENDING` to reach zero, so it can never return while a
+/// process it didn't see is still between being taken and being ended. Dropping it ends the
+/// process, so no path can forget one.
+struct Ending(Option<std::process::Child>);
+
+impl Ending {
+    fn new(child: std::process::Child) -> Self {
+        *ENDING.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Ending(Some(child))
+    }
+
+    /// Ends the process now, on this thread.
+    fn finish(self) {
+        drop(self);
+    }
+
+    /// Ends the process off the async thread; still counted until it is gone.
+    fn in_background(self) {
+        std::thread::spawn(move || self.finish());
+    }
+
+    #[cfg(test)]
+    fn id(&self) -> u32 {
+        self.0.as_ref().map_or(0, |c| c.id())
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            end(child);
+        }
+        let mut n = ENDING.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        ENDING.1.notify_all();
+    }
+}
+
 /// Forgets servers Consilium started that have since exited and switches every card that used
 /// one off together, so no card shows ON over a server that is gone.
 fn prune(power: &mut Power) {
-    // A group that outlived its grace is force-stopped; SIGKILL cannot be ignored, so it is then
-    // forgotten (keeping it could later signal an unrelated group that reused the ID).
-    power.dying.retain(|d| {
+    // A group that outlived its grace is force-stopped. It becomes an `Ending` here, under the
+    // lock, so it stays counted until its group is confirmed gone: quitting waits for it instead
+    // of returning while the SIGKILLed group still exists.
+    let mut keep = Vec::with_capacity(power.dying.len());
+    for d in power.dying.drain(..) {
         let pgid = d.child.id();
         if !group_alive(pgid) {
-            return false;
+            continue;
         }
         if d.since.elapsed() >= STUBBORN_GRACE {
             signal_group(pgid, true);
-            return false;
+            Ending::new(d.child).in_background();
+            continue;
         }
-        true
-    });
+        keep.push(d);
+    }
+    power.dying = keep;
     let dead: Vec<String> = power
         .servers
         .iter_mut()
@@ -154,7 +203,7 @@ fn endpoint_key(base_url: &str) -> String {
 enum Released {
     NotOn,
     /// Consilium started it and nothing else uses it: end this process.
-    Ended(std::process::Child),
+    Ended(Ending),
     /// Another card that is on still uses it.
     Shared,
     /// The person started it; it is left running.
@@ -169,7 +218,7 @@ fn release(power: &mut Power, id: &str) -> Released {
         return Released::Shared;
     }
     match power.servers.remove(&key).and_then(|s| s.child) {
-        Some(child) => Released::Ended(child),
+        Some(child) => Released::Ended(Ending::new(child)),
         None => Released::External,
     }
 }
@@ -177,7 +226,7 @@ fn release(power: &mut Power, id: &str) -> Released {
 /// Publishes `id` as on, using the server at `key` and the process its start spawned, if any.
 /// Returns whether it was published (false when its start was cancelled meanwhile), whether the
 /// server is one Consilium started, and a process that must be ended because it was not kept.
-fn promote(id: &str, key: &str, cancel: &AtomicBool) -> (bool, bool, Option<std::process::Child>) {
+fn promote(id: &str, key: &str, cancel: &AtomicBool) -> (bool, bool, Option<Ending>) {
     with_power(|power| {
         let process = power
             .starting
@@ -189,7 +238,7 @@ fn promote(id: &str, key: &str, cancel: &AtomicBool) -> (bool, bool, Option<std:
             None => (None, None),
         };
         if cancel.load(Ordering::SeqCst) || power.closing {
-            return (false, false, child);
+            return (false, false, child.map(Ending::new));
         }
         let server = power
             .servers
@@ -201,7 +250,7 @@ fn promote(id: &str, key: &str, cancel: &AtomicBool) -> (bool, bool, Option<std:
                 server.child = Some(c);
                 server._registered = registered;
             } else {
-                leftover = Some(c);
+                leftover = Some(Ending::new(c));
             }
         }
         if !server.users.iter().any(|u| u == id) {
@@ -213,24 +262,15 @@ fn promote(id: &str, key: &str, cancel: &AtomicBool) -> (bool, bool, Option<std:
     })
 }
 
-/// Background ends still running; quitting waits for them so none is cut short by the exit.
+/// Processes taken out of `Power` and not yet ended (see `Ending`); quitting waits for them.
 static ENDING: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
 
-/// Ends a process off the async thread; used where a start is abandoned.
-fn end_in_background(child: std::process::Child) {
-    *ENDING.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-    std::thread::spawn(move || {
-        end(child);
-        let mut n = ENDING.0.lock().unwrap_or_else(|e| e.into_inner());
-        *n -= 1;
-        ENDING.1.notify_all();
-    });
-}
-
-/// Waits until every background end has finished (each is bounded at about 5 s by `end`).
-fn wait_for_background_ends() {
+/// Waits until every taken process has been ended. There is no timeout here: each `Ending`
+/// drops (and decrements) only after `end` returns, and `end` itself is bounded (about 8 s, SIGKILL
+/// included), so this cannot return early while a counted group may still be alive.
+fn wait_for_ends() {
     let n = ENDING.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = ENDING.1.wait_timeout_while(n, Duration::from_secs(8), |n| *n > 0);
+    let _ = ENDING.1.wait_while(n, |n| *n > 0);
 }
 
 /// Whether `id` is a local model whose power this computer controls.
@@ -490,13 +530,15 @@ fn end(mut child: std::process::Child) {
     }
     signal_group(pid, true);
     let _ = child.kill();
-    let _ = child.wait();
-    for _ in 0..20 {
-        if !group_alive(pid) {
+    // Bounded: a blocking `wait` could hang shutdown on a process stuck in the kernel.
+    for _ in 0..50 {
+        let leader_done = child.try_wait().ok().flatten().is_some();
+        if leader_done && !group_alive(pid) {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    eprintln!("[consilium] local model server group {pid} was still present 5 s after SIGKILL");
 }
 
 /// Switches a local model off. A start in progress is cancelled; the server Consilium started
@@ -506,12 +548,12 @@ pub fn turn_off(id: &str) -> PowerReport {
         let (cancelled, pending) = cancel_start(power, id);
         (cancelled, pending, release(power, id))
     });
-    if let Some(child) = pending {
-        end(child);
+    if let Some(pending) = pending {
+        pending.finish();
     }
     let detail = match released {
-        Released::Ended(child) => {
-            end(child);
+        Released::Ended(server) => {
+            server.finish();
             "Turned off; its server was stopped and its memory released.".to_string()
         }
         Released::Shared => "Turned off. Another local model that is on uses the same server, so it keeps running until that one is turned off too.".to_string(),
@@ -525,11 +567,16 @@ pub fn turn_off(id: &str) -> PowerReport {
 /// Ends every server Consilium started, including ones still starting, before it returns;
 /// called when the app quits. A start's async task need not run again for its process to end.
 pub fn stop_all() {
-    for child in with_power(drain_for_exit) {
+    stop_all_in(&POWER);
+}
+
+fn stop_all_in(lock: &Mutex<Option<Power>>) {
+    for child in with_power_in(lock, drain_for_exit) {
         end(child);
     }
-    // A start that was abandoned just before quitting may still be ending its process.
-    wait_for_background_ends();
+    // Any process another thread took out of `Power` before the drain is counted in `ENDING`
+    // (it was counted under the same lock), so this returns only after it is gone too.
+    wait_for_ends();
 }
 
 /// Marks the app as quitting, cancels every start and hands back every process Consilium owns,
@@ -571,13 +618,13 @@ impl Drop for StartingGuard {
     fn drop(&mut self) {
         let leftover = with_power(|power| {
             if power.starting.get(&self.0).is_some_and(|start| start.is(&self.1)) {
-                power.starting.remove(&self.0).and_then(|start| start.process).map(|(child, _registered)| child)
+                power.starting.remove(&self.0).and_then(|start| start.process).map(|(child, _registered)| Ending::new(child))
             } else {
                 None
             }
         });
-        if let Some(child) = leftover {
-            end_in_background(child);
+        if let Some(leftover) = leftover {
+            leftover.in_background();
         }
     }
 }
@@ -586,8 +633,8 @@ impl Drop for StartingGuard {
 enum Pending {
     Running,
     /// The start was cancelled; any process it still owned is handed back to end.
-    Cancelled(Option<std::process::Child>),
-    Exited(std::process::ExitStatus, std::process::Child),
+    Cancelled(Option<Ending>),
+    Exited(std::process::ExitStatus, Ending),
 }
 
 fn poll_pending(id: &str, cancel: &AtomicBool) -> Pending {
@@ -596,14 +643,14 @@ fn poll_pending(id: &str, cancel: &AtomicBool) -> Pending {
             return Pending::Cancelled(None);
         };
         if cancel.load(Ordering::SeqCst) || power.closing {
-            return Pending::Cancelled(start.process.take().map(|(child, _)| child));
+            return Pending::Cancelled(start.process.take().map(|(child, _)| Ending::new(child)));
         }
         let Some((child, _)) = start.process.as_mut() else { return Pending::Cancelled(None) };
         let exited = child.try_wait().ok().flatten();
         match exited {
             Some(status) => {
                 let (child, _registered) = start.process.take().expect("checked above");
-                Pending::Exited(status, child)
+                Pending::Exited(status, Ending::new(child))
             }
             None => Pending::Running,
         }
@@ -719,12 +766,12 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
         match poll_pending(id, &cancel) {
             Pending::Cancelled(child) => {
                 if let Some(child) = child {
-                    end_in_background(child);
+                    child.in_background();
                 }
                 return Err(cancelled_note());
             }
             Pending::Exited(status, child) => {
-                end_in_background(child);
+                child.in_background();
                 return Err(format!("{}'s server stopped while starting ({status}). It may not have enough memory.", entry.name));
             }
             Pending::Running => {}
@@ -739,7 +786,7 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
     }
     let (published, _, leftover) = promote(id, &key, &cancel);
     if let Some(extra) = leftover {
-        end_in_background(extra);
+        extra.in_background();
     }
     if !published {
         return Err(cancelled_note());
@@ -876,7 +923,7 @@ mod tests {
             assert!(matches!(release(&mut power, "a"), Released::Shared));
             assert!(power.members.contains_key("b"), "the other card stays on");
             match release(&mut power, "b") {
-                Released::Ended(child) => end(child),
+                Released::Ended(server) => server.finish(),
                 _ => panic!("the last user must end the server Consilium started"),
             }
             assert!(power.servers.is_empty() && power.members.is_empty());
@@ -939,6 +986,54 @@ mod tests {
             let (published, _, leftover) = promote(id, "loopback:65005", &cancel);
             assert!(!published && leftover.is_none() && !is_on(id));
             with_power(|p| p.starting.remove(id));
+        }
+
+        /// The handoff race: another thread has just taken a starting server out of `Power` (as
+        /// Turn Off, a dropped start or a failed readiness poll do) and is paused before ending
+        /// it. Quitting then drains an empty `Power`, yet must not return until that real
+        /// process group is gone.
+        #[test]
+        fn quitting_waits_for_a_process_taken_out_just_before_it() {
+            use std::sync::{mpsc, Barrier};
+            let lock: &'static Mutex<Option<Power>> = Box::leak(Box::new(Mutex::new(None)));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let child = sleeper();
+            let pgid = child.id();
+            with_power_in(lock, |p| {
+                p.starting.insert(
+                    "qwen-test-handoff".into(),
+                    Starting { cancel: cancel.clone(), process: Some((child, crate::reaper::Registered::new(None))) },
+                )
+            });
+            let taken = Arc::new(Barrier::new(2));
+            let (go, resume) = mpsc::channel::<()>();
+            let taker = {
+                let taken = taken.clone();
+                std::thread::spawn(move || {
+                    let (_, ending) = with_power_in(lock, |p| cancel_start(p, "qwen-test-handoff"));
+                    let ending = ending.expect("the start's process is handed over");
+                    assert_eq!(ending.id(), pgid);
+                    taken.wait(); // paused right after the transfer, lock released
+                    resume.recv().unwrap();
+                    ending.finish();
+                })
+            };
+            taken.wait();
+            let (done_tx, done) = mpsc::channel::<()>();
+            let exit = std::thread::spawn(move || {
+                stop_all_in(lock);
+                done_tx.send(()).unwrap();
+            });
+            assert!(
+                done.recv_timeout(Duration::from_millis(600)).is_err(),
+                "quitting must not return while a taken process is still alive"
+            );
+            assert!(group_alive(pgid), "nothing ended it yet");
+            go.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(10)).expect("quitting returns once the process is ended");
+            assert!(!group_alive(pgid), "the server must be gone when quitting returns");
+            taker.join().unwrap();
+            exit.join().unwrap();
         }
 
         /// A launcher that exits on SIGTERM while its worker ignores SIGTERM, started and waited
@@ -1072,6 +1167,28 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
             }
             assert!(!group_alive(pgid), "the worker must be force-stopped after its grace");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Quitting right as prune force-stops an expired group: prune runs first under the lock
+        /// and takes the group out of `dying`, so the drain sees nothing. Quitting must still
+        /// not return until that group is gone (no polling after it returns).
+        #[test]
+        fn quitting_waits_for_a_group_prune_just_force_stopped() {
+            let (mut child, dir) = stubborn("pruned-expired-exit");
+            let pgid = child.id();
+            launcher_exits(&mut child);
+            signal_group(pgid, false);
+            let since = std::time::Instant::now()
+                .checked_sub(STUBBORN_GRACE + Duration::from_millis(100))
+                .expect("a monotonic clock past the grace");
+            let mut power = Power::default();
+            power.dying.push(Dying { child, _registered: None, since });
+            assert!(group_alive(pgid), "the worker ignored SIGTERM");
+            let lock: &'static Mutex<Option<Power>> = Box::leak(Box::new(Mutex::new(Some(power))));
+            stop_all_in(lock);
+            assert!(!group_alive(pgid), "quitting returned while the force-stopped group still existed");
+            assert!(with_power_in(lock, |p| p.dying.is_empty()));
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
