@@ -25,7 +25,10 @@ test("the tray leaves out boxes auto-run is running but keeps ones the human sta
   assert.match(app, /running: busyCommands,/);
 });
 
-test("auto-continue notes never mark install or elevation requests as approved in the UI", () => {
+test("auto-continue notes never mark human-only, install, or elevation requests as approved in the UI", () => {
   assert.match(app, /function requiresHumanApproval\(request: string\): boolean/);
+  assert.match(app, /\^\\s\*\\\[HUMAN_ONLY\\\]/);
   assert.match(app, /if \(!request \|\| requiresHumanApproval\(request\)\) continue;/);
+  assert.match(app, /if \(e\.seq <= afterSeq && !requiresHumanApproval\(request\)\) continue;/);
+  assert.match(app, /if \(autoApproves && !requiresHumanApproval\(request\)\) continue;/);
 });

@@ -7,7 +7,7 @@ import { stripTypeScriptTypes } from "node:module";
 const path = new URL("../src/App.tsx", import.meta.url);
 const app = readFileSync(path, "utf8").replace(/\r\n/g, "\n");
 const functions = [
-  "requestKey", "requestWords", "withdraws", "requiresHumanApproval",
+  "requestKey", "requestWords", "withdraws", "requiresHumanApproval", "requestText",
   "answeredRequests", "pendingRequests",
 ];
 const source = functions.map((name) => {
@@ -83,4 +83,26 @@ test("a receipt selects the second request in a CRLF reply", () => {
   assert.equal(answered.has("windows:0"), false);
   assert.equal(answered.get("windows:1"), "approved");
   assert.deepEqual(Array.from(pendingRequests(events, answered, 1)), ["windows:0"]);
+});
+
+test("auto-run cannot resolve a human-only request but a direct human answer can", () => {
+  const request = "[HUMAN_ONLY] Publish without the Security Center?";
+  const events = [
+    reply("release", 1, `REQUEST: ${request}`),
+    { ...reply("human-status", 2, "continue"), sender: "human" },
+    receipt(3, "release", 0),
+  ];
+
+  let answered = answeredRequests(events);
+  assert.equal(answered.has("release:0"), false);
+  assert.deepEqual(
+    Array.from(pendingRequests(events, answered, 2)),
+    ["release:0"],
+    "a fresh human-only request before the latest human message stays in the tray",
+  );
+
+  events.push({ ...reply("human-denial", 4, `Denied: ${request}`), sender: "human" });
+  answered = answeredRequests(events);
+  assert.equal(answered.get("release:0"), "denied");
+  assert.deepEqual(Array.from(pendingRequests(events, answered, 2)), []);
 });

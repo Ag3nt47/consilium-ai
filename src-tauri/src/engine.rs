@@ -2798,9 +2798,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn enabling_auto_run_after_pause_approves_ordinary_requests_but_keeps_installs_pending() {
+    async fn enabling_auto_run_after_pause_approves_ordinary_requests_but_keeps_manual_requests_pending() {
         let (app, term, dir) = pair(1);
         let conv = app.store.create("auto-run catch-up approvals").unwrap().id;
+        let release = "[HUMAN_ONLY] Publish without the Security Center?";
+        let install = "Install jq? INSTALL_COMMAND_JSON: \"pip3 install jq==1.0\"";
         save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
         app.store.append(&conv, "claude", "message", vec![], "REQUEST: continue this work?").unwrap();
         app.store
@@ -2809,7 +2811,16 @@ mod tests {
                 "gpt",
                 "message",
                 vec![],
-                "REQUEST: Install jq? INSTALL_COMMAND_JSON: \"pip3 install jq==1.0\"",
+                &format!("REQUEST: {install}"),
+            )
+            .unwrap();
+        app.store
+            .append(
+                &conv,
+                "gpt",
+                "message",
+                vec![],
+                &format!("REQUEST: {release}"),
             )
             .unwrap();
         // Auto-continue paused while Auto-run was off.
@@ -2833,13 +2844,53 @@ mod tests {
         app.auto_continue(&conv);
         until_idle(&[&app, &term], &conv).await;
         let events = app.store.load(&conv).unwrap();
-        assert!(
-            events.iter().any(|e| e.sender == council::CONSILIUM && e.text.contains("Approved: continue this work?")),
-            "ordinary pending request must be auto-approved once auto-run is enabled"
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| {
+                    e.sender == council::CONSILIUM
+                        && e.text.lines().any(|line| line == "Approved: continue this work?")
+                })
+                .count(),
+            1,
+            "ordinary pending request must be auto-approved exactly once"
         );
         assert!(
-            !events.iter().any(|e| e.text.contains("Approved: Install jq?")),
+            !events.iter().any(|e| {
+                e.sender == council::CONSILIUM
+                    && e.text.lines().any(|line| line.starts_with("Approved:") && line.contains("Install jq?"))
+            }),
             "install request must still require manual human approval"
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.sender == council::CONSILIUM
+                    && e.text.lines().any(|line| line.starts_with("Approved:") && line.contains("Security Center?"))
+            }),
+            "explicit human-only request must still require a direct human answer"
+        );
+        assert_eq!(
+            crate::prompt::open_requests(
+                &events,
+                crate::store::now_ms(),
+                crate::prompt::STALE_REQUEST_MS,
+            ),
+            vec![("gpt".into(), install.into()), ("gpt".into(), release.into())],
+            "the ordinary request clears while both manual requests stay pending",
+        );
+
+        app.store
+            .append_with_attachments(&conv, vec![], &format!("Denied: {release}"), vec![])
+            .unwrap();
+        let events = app.store.load(&conv).unwrap();
+        assert_eq!(
+            crate::prompt::open_requests(
+                &events,
+                crate::store::now_ms(),
+                crate::prompt::STALE_REQUEST_MS,
+            ),
+            vec![("gpt".into(), install.into())],
+            "a direct human denial clears the human-only request and nothing else",
         );
         let _ = std::fs::remove_dir_all(dir);
     }
