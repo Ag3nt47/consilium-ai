@@ -63,3 +63,22 @@ test("each workspace asks the backend with its own root", async () => {
   await lookup("/one", ["/one/a"]);
   assert.deepEqual(asked, [["/one", ["/one/a"]], ["/two", ["/two/b"]]]);
 });
+
+test("clearing the workspace lookup asks GitHub again even inside the two-minute window", async () => {
+  let calls = 0;
+  const lookup = makeWorkspaceCiDots(async (_root, want) => {
+    calls += 1;
+    return want.map((path) => ({ path, state: "pass", branch: "main", commit: "abc", failed: [], url: null, detail: null }));
+  }, () => 0);
+  await lookup("/w", ["/w/a"]);
+  await lookup("/w", ["/w/a"]);
+  assert.equal(calls, 1);
+  lookup.clear();
+  await lookup("/w", ["/w/a"]);
+  assert.equal(calls, 2);
+});
+
+test("the update menu re-reads folders and GitHub checks every time it opens", () => {
+  const src = readFileSync(new URL("../src/UpdateMenu.tsx", import.meta.url), "utf8");
+  assert.match(src, /if \(!open\) return;\s*listings\.clear\(\);\s*ciFor\.clear\(\);\s*\}, \[open\]\);/);
+});
