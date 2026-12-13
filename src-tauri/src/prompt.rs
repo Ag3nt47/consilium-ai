@@ -796,10 +796,12 @@ its output comes back to you. Otherwise answer in text, and say what you would c
         s.push_str("\n\n");
         s.push_str(&crate::toolbox::capability(std::env::consts::OS));
     }
+    s.push_str("\n\nIf sandbox, network, policy, or access rules deny an action, report the reason. \
+Do not retry that action, put it in a command box, or delegate it to someone else.");
     let has_native_tools = ctx.workspace.is_some() && matches!(ctx.access, Access::Own | Access::Unrestricted);
     if has_native_tools {
         s.push_str(
-            "\n\nCommand boxes are only for an administrator command or when your own tools failed. Put one exact \
+            "\n\nCommand boxes are only for an administrator command that has not been denied. Put one exact \
 command alone in a fenced native-shell block; it runs once and returns output as a human message. A box for another \
 OS has no Run button. On a linked computer's conversation, a command for that computer goes to an AI there (by \
 handle), not into a box here. Use `sudo` lines (macOS/Linux) or `Start-Process -Verb RunAs` (Windows) when admin \
@@ -833,9 +835,7 @@ keeps the material in the transcript, previews it only after the human clicks Pr
         s.push_str(
             " You can run commands yourself here, on every operating system including Windows: run ordinary \
 commands (PowerShell, cmd, shell, git, npm, builds, tests) with your own tools and don't hand them to the human. Use a \
-command box only for a command that needs administrator rights, or one your own tools failed to run (say why). \
-Never set BypassSandbox: true or request interactive permission prompts in headless runs; if a tool is blocked by the \
-sandbox, network, or permissions, put the exact command in a command box instead.",
+command box only for a command that needs administrator rights and has not been denied.",
         );
     }
     if ctx.workspace.is_some() && matches!(ctx.access, Access::Edit | Access::Own | Access::Unrestricted) {
