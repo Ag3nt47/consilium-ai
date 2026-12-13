@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add a read-only, CI-gated Windows candidate-installer workflow for isolated pre-merge
+  acceptance tests.
+
 ## 0.3.76
 
 - When every task on the shared board is finished (including tasks of AIs that are switched off,
