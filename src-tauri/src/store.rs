@@ -219,6 +219,13 @@ pub struct TurnLock {
     _file: fs::File,
 }
 
+#[derive(Debug)]
+pub(crate) enum ImportResult {
+    Inserted(Event),
+    Existing(Event),
+    Deleted,
+}
+
 impl Store {
     pub fn new(dir: PathBuf) -> std::io::Result<Self> {
         fs::create_dir_all(&dir)?;
@@ -552,12 +559,16 @@ impl Store {
     }
 
     pub fn load(&self, id: &str) -> Result<Vec<Event>, String> {
+        let mut events = self.load_including_retracted(id)?;
+        let retracted = self.retracted(id);
+        events.retain(|event| !retracted.contains(&event.id));
+        Ok(events)
+    }
+
+    /// Identity lookup for peer recovery only; deleted records must never reach a transcript.
+    pub(crate) fn load_including_retracted(&self, id: &str) -> Result<Vec<Event>, String> {
         Self::check(id)?;
         let mut events = read_events(&self.log_path(id));
-        let retracted = self.retracted(id);
-        if !retracted.is_empty() {
-            events.retain(|event| !retracted.contains(&event.id));
-        }
         let repairs = self.attachment_repairs(id)?;
         for event in &mut events {
             if let Some(attachments) = repairs.get(&event.id) {
@@ -625,19 +636,23 @@ impl Store {
     }
 
     pub(crate) fn repair_attachments(
-        &self, id: &str, event_id: &str, attachments: Vec<crate::attach::Attachment>,
-    ) -> Result<Event, String> {
+        &self, id: &str, event_id: &str,
+        take: impl FnOnce(&Event) -> Result<Option<Vec<crate::attach::Attachment>>, String>,
+    ) -> Result<Option<Event>, String> {
         Self::check(id)?;
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        if self.retracted(id).contains(event_id) { return Ok(None); }
+        let mut event = self.load(id)?.into_iter().find(|event| event.id == event_id)
+            .ok_or("The linked message to repair is missing")?;
+        // The callback saves files only after deletion has been excluded under the append lock.
+        let Some(attachments) = take(&event)? else { return Ok(None) };
         if attachments.is_empty() || attachments.iter().any(|attachment| {
             !crate::attach::belongs(&self.files_dir(id), attachment) || !Path::new(&attachment.path).is_file()
         }) {
             return Err("Linked file repairs must reference saved conversation files".into());
         }
-        let lock = OpenOptions::new().create(true).truncate(false).write(true)
-            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
-        lock.lock().map_err(|error| error.to_string())?;
-        let mut event = self.load(id)?.into_iter().find(|event| event.id == event_id)
-            .ok_or("The linked message to repair is missing")?;
         if event.attachments != attachments {
             let mut repairs = self.attachment_repairs(id)?;
             repairs.insert(event.id.clone(), attachments.clone());
@@ -645,7 +660,7 @@ impl Store {
             write_atomic(&self.attachment_repairs_path(id), &bytes).map_err(|error| error.to_string())?;
             event.attachments = attachments;
         }
-        Ok(event)
+        Ok(Some(event))
     }
 
     /// The sequence number of the conversation's newest entry, or 0 when it has none. Read from
@@ -754,23 +769,6 @@ impl Store {
         self.append_full(id, sender, kind, to, text, None, vec![], vec![], via, true, source_event)
     }
 
-    /// A message copied from a linked computer together with files that were copied into this
-    /// conversation's files folder. Imported messages remain inert here just like
-    /// `append_imported`: their REQUEST and ADD_AI lines never gain local authority.
-    #[allow(clippy::too_many_arguments)]
-    pub fn append_imported_with_attachments(
-        &self,
-        id: &str,
-        sender: &str,
-        kind: &str,
-        to: Vec<String>,
-        text: &str,
-        attachments: Vec<crate::attach::Attachment>,
-        via: Option<String>,
-        source_event: Option<String>,
-    ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, None, attachments, vec![], via, true, source_event)
-    }
 
     /// A provider error scoped to the human message in the request's transcript.
     pub fn append_request_error(&self, id: &str, sender: &str, text: &str, context: Vec<String>) -> Result<Event, String> {
@@ -787,6 +785,37 @@ impl Store {
     /// it. An empty `seen` list distinguishes it from a read receipt.
     pub fn append_hidden_usage(&self, id: &str, sender: &str, usage: Option<TokenUsage>) -> Result<Event, String> {
         self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None)
+    }
+
+    /// Source lookup and append share the deletion lock. Files are copied only for a new source.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_once(
+        &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
+        via: Option<String>, source: &str, local_node: Option<&str>,
+        take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
+    ) -> Result<ImportResult, String> {
+        Self::check(id)?;
+        let text = crate::redact::scrub(text);
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        if let Some(mut event) = read_events(&self.log_path(id)).into_iter()
+            .find(|event| event.source_event.as_deref() == Some(source)
+                || local_node.is_some_and(|node| !node.is_empty() && event.source_event.is_none()
+                    && source == format!("ev:{node}/{}", event.id)))
+        {
+            if event.sender != sender || event.text.trim() != text.trim() {
+                return Err("chat source identity changed its message".into());
+            }
+            if self.retracted(id).contains(&event.id) { return Ok(ImportResult::Deleted); }
+            if let Some(attachments) = self.attachment_repairs(id)?.remove(&event.id) {
+                event.attachments = attachments;
+            }
+            return Ok(ImportResult::Existing(event));
+        }
+        let attachments = take()?;
+        self.append_full_locked(id, sender, kind, to, &text, None, attachments, vec![],
+            via, true, Some(source.to_string())).map(ImportResult::Inserted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -816,6 +845,25 @@ impl Store {
             .open(self.append_lock_path(id))
             .map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
+        self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event)
+    }
+
+    // The caller already holds append_lock_path(id); never acquire it again here.
+    #[allow(clippy::too_many_arguments)]
+    fn append_full_locked(
+        &self,
+        id: &str,
+        sender: &str,
+        kind: &str,
+        to: Vec<String>,
+        text: &str,
+        usage: Option<TokenUsage>,
+        attachments: Vec<crate::attach::Attachment>,
+        seen: Vec<String>,
+        via: Option<String>,
+        foreign: bool,
+        source_event: Option<String>,
+    ) -> Result<Event, String> {
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -855,7 +903,6 @@ impl Store {
             }
             let _ = self.write_meta(&meta);
         }
-        drop(lock);
         Ok(event)
     }
 }
@@ -948,6 +995,77 @@ fn last_seq_within(path: &Path, first_window: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_wins_over_stale_import_and_attachment_repair() {
+        let (store, dir) = temp_store();
+        let c = store.create("deleted import").unwrap().id;
+        let source = "ev:other/stable";
+        let event = store.append_imported(&c, "human", "message", vec![], "Gone",
+            Some("Other computer".into()), Some(source.into())).unwrap();
+        let stale = store.load_including_retracted(&c).unwrap();
+        store.retract(&c, &event.id).unwrap();
+        let before = fs::read(store.log_path(&c)).unwrap();
+        let result = store.import_once(&c, "human", "message", vec![], "Gone",
+            Some("Other computer".into()), source, None, || panic!("deleted files must not be saved")).unwrap();
+        assert!(matches!(result, ImportResult::Deleted));
+        assert!(store.repair_attachments(&c, &stale[0].id,
+            |_| panic!("deleted files must not be repaired")).unwrap().is_none());
+        assert_eq!(fs::read(store.log_path(&c)).unwrap(), before);
+        assert!(store.load(&c).unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deletion_wins_over_an_owner_source_created_after_the_snapshot() {
+        let (store, dir) = temp_store();
+        let c = store.create("owner source race").unwrap().id;
+        let snapshot = store.load_including_retracted(&c).unwrap();
+        assert!(snapshot.is_empty());
+        let writer = Store::new(dir.clone()).unwrap();
+        let original = writer.append(&c, "human", "message", vec![], "Owner message").unwrap();
+        assert!(original.source_event.is_none());
+        let source = format!("ev:owner-node/{}", original.id);
+        let existing = store.import_once(&c, "human", "history", vec![], "Owner message",
+            None, &source, Some("owner-node"), || panic!("existing source must not save files")).unwrap();
+        assert!(matches!(existing, ImportResult::Existing(ref event) if event.id == original.id));
+        writer.retract(&c, &original.id).unwrap();
+        let before = fs::read(store.log_path(&c)).unwrap();
+        let result = store.import_once(&c, "human", "message", vec![], "Owner message",
+            None, &source, Some("owner-node"), || panic!("deleted owner source must not save files")).unwrap();
+        assert!(matches!(result, ImportResult::Deleted));
+        assert_eq!(fs::read(store.log_path(&c)).unwrap(), before);
+        assert!(store.load(&c).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deletion_wins_import_check_is_atomic_across_store_handles() {
+        use std::sync::{Arc, Barrier, atomic::{AtomicUsize, Ordering}};
+        let (store, dir) = temp_store();
+        let c = store.create("concurrent import").unwrap().id;
+        let gate = Arc::new(Barrier::new(2));
+        let saves = Arc::new(AtomicUsize::new(0));
+        let import = || {
+            let other = Store::new(dir.clone()).unwrap();
+            gate.wait();
+            other.import_once(&c, "human", "message", vec![], "Once",
+                Some("Other computer".into()), "ev:other/once", None, || {
+                    saves.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![])
+                }).unwrap()
+        };
+        let results = std::thread::scope(|scope| {
+            let first = scope.spawn(&import);
+            let second = scope.spawn(&import);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|result| matches!(result, ImportResult::Inserted(_))).count(), 1);
+        assert_eq!(results.iter().filter(|result| matches!(result, ImportResult::Existing(_))).count(), 1);
+        assert_eq!(saves.load(Ordering::SeqCst), 1);
+        assert_eq!(store.load_including_retracted(&c).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_deleted_human_message_leaves_every_load_but_not_the_log() {
@@ -1526,7 +1644,7 @@ mod tests {
             Some("Mac".into()), Some("ev:owner/document".into())).unwrap();
         let original = fs::read(store.log_path(&chat.id)).unwrap();
         let attachment = crate::attach::save(&store.files_dir(&chat.id), "recovered.txt", b"kept document").unwrap();
-        let repaired = store.repair_attachments(&chat.id, &event.id, vec![attachment.clone()]).unwrap();
+        let repaired = store.repair_attachments(&chat.id, &event.id, |_| Ok(Some(vec![attachment.clone()]))).unwrap().unwrap();
         assert_eq!(repaired.id, event.id);
         assert_eq!(repaired.source_event, event.source_event);
         assert_eq!(fs::read(store.log_path(&chat.id)).unwrap(), original);
@@ -1549,7 +1667,7 @@ mod tests {
         let event = store.append(&chat.id, "human", "message", vec![], "Keep my files").unwrap();
         let other = store.create("Other chat").unwrap();
         let foreign = crate::attach::save(&store.files_dir(&other.id), "foreign.txt", b"elsewhere").unwrap();
-        assert!(store.repair_attachments(&chat.id, &event.id, vec![foreign]).is_err());
+        assert!(store.repair_attachments(&chat.id, &event.id, |_| Ok(Some(vec![foreign]))).is_err());
         assert!(!store.attachment_repairs_path(&chat.id).exists());
         fs::write(store.attachment_repairs_path(&chat.id), b"incomplete repair metadata").unwrap();
         assert!(store.load(&chat.id).is_err());
