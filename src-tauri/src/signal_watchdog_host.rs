@@ -325,9 +325,9 @@ mod launch_path_tests {
     fn strips_verbatim_drive_prefix() {
         assert_eq!(
             launch_path(Path::new(
-                r"\\?\C:\Users\a\watchdog\signal-coordinator-x.stderr.log"
+                r"\\?\C:\Users\example\watchdog\signal-coordinator-x.stderr.log"
             )),
-            PathBuf::from(r"C:\Users\a\watchdog\signal-coordinator-x.stderr.log")
+            PathBuf::from(r"C:\Users\example\watchdog\signal-coordinator-x.stderr.log")
         );
     }
 
