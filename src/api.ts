@@ -998,6 +998,11 @@ export function onConversationSyncChanged(fn: () => void): Promise<UnlistenFn> {
   return listen("conversation-sync-changed", fn);
 }
 
+export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<ChatEvent[]>("consilium://history", (msg) => fn(msg.payload));
+}
+
 export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen<ChatEvent>("consilium://event", (msg) => fn(msg.payload));

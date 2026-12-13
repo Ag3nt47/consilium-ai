@@ -2082,10 +2082,22 @@ pub fn run() {
             app.manage(AppState { engine, security, transcription, live });
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
+            let history_emitter = emitter.clone();
+            peer_sync::set_history_notifier(Box::new(move |events| {
+                let window = history_emitter.clone();
+                let _ = history_emitter.run_on_main_thread(move || {
+                    let _ = window.emit("consilium://history", &events);
+                });
+            }));
             let handler: link::Handler = Arc::new(move |p: &peer_protocol::PeerPacket| {
                 // The conversation journal is authoritative. Queue the visual notification
                 // without putting WebView dispatch on the serial peer delivery worker.
-                if let Some(event) = peer_sync::receive(p) {
+                // History batches already publish every recovered event. Keep their
+                // final event out of live-message speech and other live side effects.
+                if let Some(event) = peer_sync::receive(p).filter(|_| {
+                    !matches!(p.payload.get("kind").and_then(|kind| kind.as_str()),
+                        Some("history" | "chat_sync_page"))
+                }) {
                     let window = emitter.clone();
                     let _ = emitter.run_on_main_thread(move || {
                         let _ = window.emit(EVENT, &event);

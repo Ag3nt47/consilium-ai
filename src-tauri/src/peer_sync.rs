@@ -45,7 +45,7 @@ use crate::store::{Event, Store};
 
 #[path = "chat_reconcile.rs"]
 mod reconcile;
-pub use reconcile::{conversation_sync_status, set_sync_notifier, ConversationSyncStatus};
+pub use reconcile::{conversation_sync_status, set_history_notifier, set_sync_notifier, ConversationSyncStatus};
 
 /// How many recently shared event ids are remembered, so an event shown twice is sent once.
 const RECENT: usize = 4096;
@@ -1736,6 +1736,7 @@ impl Sync {
     /// Files a conversation's earlier messages in its mirror, skipping any already there (by id,
     /// or by sender and text for ones copied before ids were recorded). Returns the last one filed.
     fn file_history(&self, node: &str, local: &str, earlier: Vec<Earlier>, computer: &str) -> Result<Option<Event>, String> {
+        let mut history = reconcile::HistoryBatch::new(reconcile::publish_history);
         let _receiving = self.reconciliation.receiving.lock().unwrap();
         let mut sources = HashSet::new();
         let mut legacy = HashSet::new();
@@ -1761,7 +1762,9 @@ impl Sync {
                 continue;
             }
             let via = shown_via(&item.sender, &item.via, computer);
-            last = Some(self.store.append_imported(local, &item.sender, "message", item.to, &text, via, Some(seen.clone()))?);
+            let event = self.store.append_imported(local, &item.sender, "message", item.to, &text, via, Some(seen.clone()))?;
+            history.push(event.clone());
+            last = Some(event);
             self.mirrors.lock().unwrap().filed.insert(seen);
         }
         self.save(&self.mirrors.lock().unwrap())?;

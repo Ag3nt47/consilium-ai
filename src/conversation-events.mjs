@@ -1,3 +1,27 @@
+/** Merge a bounded repair page while retaining events received during a snapshot read. */
+export function mergeConversationEvents(events, incoming) {
+  const positions = new Map(events.map((event, index) => [event.id, index]));
+  let result = events;
+  let inserted = false;
+  for (const event of incoming) {
+    const index = positions.get(event.id);
+    if (index === undefined) {
+      if (result === events) result = events.slice();
+      positions.set(event.id, result.length);
+      result.push(event);
+      inserted = true;
+    } else {
+      const updated = mergeConversationEvent([result[index]], event)[0];
+      if (updated !== result[index]) {
+        if (result === events) result = events.slice();
+        result[index] = updated;
+      }
+    }
+  }
+  // Preserve journal order here; original-time projection is a separate reconnect change.
+  return inserted ? result.sort((left, right) => left.seq - right.seq) : result;
+}
+
 /** Recovered files update the existing message without adding it again or replacing its actions. */
 export function mergeConversationEvent(events, event) {
   const index = events.findIndex((previous) => previous.id === event.id);
