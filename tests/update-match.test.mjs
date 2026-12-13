@@ -28,7 +28,8 @@ const baseManifest = {
     "release.yml": ["macos-15-intel", "windows-latest", "ubuntu-22.04"],
   },
   frontend: {},
-  backend: { osFiles: {} },
+  backend: { osFiles: {}, maxChecks: {} },
+  pendingPorts: { frontend: {}, backend: {} },
 };
 
 test("repository passes Update Match cross-OS parity check", () => {
@@ -55,6 +56,44 @@ test("detects an unregistered Mac-only UI feature gate", () => {
   }
 });
 
+test("detects a new Mac-only feature inside an already registered file", () => {
+  const dir = makeFixtureRepo();
+  try {
+    writeFileSync(join(dir, "src", "Feature.tsx"), 'export const existing = OS === "mac";\nexport const added = OS === "mac";\n');
+    const manifest = structuredClone(baseManifest);
+    manifest.frontend["src/Feature.tsx"] = { maxMatches: 1, reason: "Existing platform adapter." };
+    const result = analyzeParity(dir, manifest);
+    assert.equal(result.ok, false);
+    assert.ok(result.errors.some((error) => error.includes("Frontend OS gate grew in src/Feature.tsx")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("keeps an unfinished cross-OS port visible when it has a linked task", () => {
+  const dir = makeFixtureRepo();
+  try {
+    writeFileSync(join(dir, "src", "Feature.tsx"), 'export const existing = OS === "mac";\nexport const added = OS === "mac";\n');
+    const manifest = structuredClone(baseManifest);
+    manifest.frontend["src/Feature.tsx"] = { maxMatches: 1, reason: "Existing platform adapter." };
+    manifest.pendingPorts.frontend["src/Feature.tsx"] = {
+      maxMatches: 2,
+      task: "#225",
+      reason: "Windows and Linux port is tracked on the council board.",
+    };
+    const result = analyzeParity(dir, manifest);
+    assert.equal(result.ok, true, result.errors.join("\n"));
+    assert.deepEqual(result.gaps, [{
+      area: "frontend",
+      file: "src/Feature.tsx",
+      task: "#225",
+      reason: "Windows and Linux port is tracked on the council board.",
+    }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("detects an unregistered backend OS gate and gated Tauri command", () => {
   const dir = makeFixtureRepo();
   try {
@@ -73,6 +112,28 @@ test("detects an unregistered backend OS gate and gated Tauri command", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("detects a new backend OS gate inside an already registered adapter", () => {
+  const dir = makeFixtureRepo();
+  try {
+    writeFileSync(join(dir, "src-tauri", "src", "adapter.rs"), '#[cfg(target_os = "macos")]\npub fn existing() {}\n#[cfg(target_os = "macos")]\npub fn added() {}\n');
+    const manifest = structuredClone(baseManifest);
+    manifest.backend.osFiles["src-tauri/src/adapter.rs"] = "Existing platform adapter.";
+    manifest.backend.maxChecks["src-tauri/src/adapter.rs"] = 1;
+    const result = analyzeParity(dir, manifest);
+    assert.equal(result.ok, false);
+    assert.ok(result.errors.some((error) => error.includes("Backend OS gate grew in src-tauri/src/adapter.rs")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("release preflight runs Update Match before installer preparation", () => {
+  const workflow = readFileSync(join(rootDir, ".github", "workflows", "release.yml"), "utf8");
+  const parity = workflow.indexOf("node scripts/update-match.mjs");
+  const prepare = workflow.indexOf('id: v');
+  assert.ok(parity >= 0 && parity < prepare, "release prepare must run Update Match before creating a draft or building installers");
 });
 
 test("detects missing OS in CI workflow", () => {

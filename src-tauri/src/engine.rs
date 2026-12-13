@@ -2817,6 +2817,11 @@ mod tests {
                 .any(|e| e.sender == council::CONSILIUM && e.text.starts_with("Auto-continue paused")),
             "auto-continue should pause before auto-run is enabled"
         );
+        // A later, unrelated human message does not answer either request. Auto-run must use the
+        // same explicit-decision semantics as the request tray instead of dropping older asks.
+        app.store
+            .append_with_attachments(&conv, vec![], "unrelated human status question", vec![])
+            .unwrap();
         // Turning Auto-run on catches up pending ordinary requests without approving installs.
         crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
         app.auto_continue(&conv);

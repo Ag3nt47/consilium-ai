@@ -69,6 +69,7 @@ function inspectInvokeHandlers(libPath) {
 export function analyzeParity(rootDir, manifest) {
   const root = resolve(rootDir);
   const errors = [];
+  const gaps = [];
   const frontendReport = [];
   const backendReport = [];
   const workflowReport = [];
@@ -95,8 +96,20 @@ export function analyzeParity(rootDir, manifest) {
       continue;
     }
     if (matches.length > rule.maxMatches) {
+      const port = manifest.pendingPorts?.frontend?.[rel];
+      if (port && Number.isInteger(port.maxMatches) && matches.length <= port.maxMatches && /^(?:#\d+|https:\/\/\S+)$/.test(port.task ?? "") && port.reason) {
+        gaps.push({ area: "frontend", file: rel, task: port.task, reason: port.reason });
+        frontendReport.push({
+          file: rel,
+          matches: matches.length,
+          maxMatches: rule.maxMatches,
+          status: "pending-port",
+          reason: `${port.reason} (${port.task})`,
+        });
+        continue;
+      }
       errors.push(
-        `Frontend OS gate grew in ${rel}: found ${matches.length}, manifest allows ${rule.maxMatches}. Avoid adding OS-only UI branches; ship new features on macOS, Windows, and Linux together.`,
+        `Frontend OS gate grew in ${rel}: found ${matches.length}, manifest allows ${rule.maxMatches}. Ship the feature on macOS, Windows, and Linux, or add a bounded pendingPorts entry with a linked port task.`,
       );
       frontendReport.push({
         file: rel,
@@ -132,13 +145,25 @@ export function analyzeParity(rootDir, manifest) {
     if (!matches.length) continue;
     seenBackend.add(rel);
     const reason = manifest.backend?.osFiles?.[rel];
-    if (!reason) {
+    const maxChecks = manifest.backend?.maxChecks?.[rel];
+    if (!reason || !Number.isInteger(maxChecks)) {
       errors.push(
-        `Backend OS gate in unregistered file: ${rel} (${matches.length} cfg/cfg! check(s)). Add matching cross-OS implementations or register genuine OS adapters in scripts/update-match.manifest.json.`,
+        `Backend OS gate without a bounded parity manifest entry: ${rel} (${matches.length} cfg/cfg! check(s)). Add matching cross-OS implementations or register a genuine OS adapter with its current maxChecks in scripts/update-match.manifest.json.`,
       );
-      backendReport.push({ file: rel, checks: matches.length, status: "unregistered", reason: "" });
+      backendReport.push({ file: rel, checks: matches.length, maxChecks: 0, status: "unregistered", reason: "" });
+    } else if (matches.length > maxChecks) {
+      const port = manifest.pendingPorts?.backend?.[rel];
+      if (port && Number.isInteger(port.maxChecks) && matches.length <= port.maxChecks && /^(?:#\d+|https:\/\/\S+)$/.test(port.task ?? "") && port.reason) {
+        gaps.push({ area: "backend", file: rel, task: port.task, reason: port.reason });
+        backendReport.push({ file: rel, checks: matches.length, maxChecks, status: "pending-port", reason: `${port.reason} (${port.task})` });
+        continue;
+      }
+      errors.push(
+        `Backend OS gate grew in ${rel}: found ${matches.length}, manifest allows ${maxChecks}. Ship the new feature on macOS, Windows, and Linux, or add a bounded pendingPorts entry with a linked port task.`,
+      );
+      backendReport.push({ file: rel, checks: matches.length, maxChecks, status: "exceeded", reason });
     } else {
-      backendReport.push({ file: rel, checks: matches.length, status: "ok", reason });
+      backendReport.push({ file: rel, checks: matches.length, maxChecks, status: "ok", reason });
     }
   }
   for (const rel of Object.keys(manifest.backend?.osFiles ?? {})) {
@@ -146,6 +171,22 @@ export function analyzeParity(rootDir, manifest) {
       errors.push(`Stale backend manifest entry (file missing): ${rel}`);
     } else if (!seenBackend.has(rel)) {
       errors.push(`Stale backend manifest entry (no non-test OS checks remain): ${rel}`);
+    }
+  }
+  for (const rel of Object.keys(manifest.backend?.maxChecks ?? {})) {
+    if (!(rel in (manifest.backend?.osFiles ?? {}))) {
+      errors.push(`Stale backend maxChecks entry (no adapter reason): ${rel}`);
+    }
+  }
+  for (const [area, entries] of Object.entries(manifest.pendingPorts ?? {})) {
+    if (!['frontend', 'backend'].includes(area)) {
+      errors.push(`Unknown pendingPorts area: ${area}`);
+      continue;
+    }
+    for (const rel of Object.keys(entries ?? {})) {
+      if (!gaps.some((gap) => gap.area === area && gap.file === rel)) {
+        errors.push(`Stale or invalid linked port task for ${area} file: ${rel}`);
+      }
     }
   }
 
@@ -180,6 +221,7 @@ export function analyzeParity(rootDir, manifest) {
   return {
     ok: errors.length === 0,
     errors,
+    gaps,
     frontend: frontendReport,
     backend: backendReport,
     commandsCount: invokeCheck.commands.length,
@@ -209,11 +251,15 @@ function main() {
     }
     console.log(`  Backend OS adapters (${result.backend.length} file(s)):`);
     for (const item of result.backend) {
-      console.log(`    - ${item.file} (${item.checks} cfg check(s)) [${item.status}]: ${item.reason}`);
+      console.log(`    - ${item.file} (${item.checks}/${item.maxChecks} cfg check(s)) [${item.status}]: ${item.reason}`);
     }
     console.log("  CI / Release workflows:");
     for (const wf of result.workflows) {
       console.log(`    - ${wf.workflow}: ${wf.status}${wf.missing.length ? ` (missing ${wf.missing.join(", ")})` : ""}`);
+    }
+    console.log(`  Linked parity gaps (${result.gaps.length}):`);
+    for (const gap of result.gaps) {
+      console.log(`    - ${gap.area} ${gap.file}: ${gap.reason} (${gap.task})`);
     }
   }
 
@@ -226,7 +272,7 @@ function main() {
   }
 
   console.log(
-    `update-match: OK (${result.commandsCount} shared Tauri commands, ${result.frontend.length} frontend OS check files, ${result.backend.length} backend OS adapters, all 3 OS workflows verified).`,
+    `update-match: OK (${result.commandsCount} shared Tauri commands, ${result.frontend.length} frontend OS check files, ${result.backend.length} backend OS adapters, ${result.gaps.length} linked port gap(s), all 3 OS workflows verified).`,
   );
 }
 

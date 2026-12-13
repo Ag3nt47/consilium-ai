@@ -5,6 +5,10 @@
     "ci.yml": ["ubuntu-22.04", "macos-15-intel", "windows-latest"],
     "release.yml": ["macos-15-intel", "windows-latest", "ubuntu-22.04"]
   },
+  "pendingPorts": {
+    "frontend": {},
+    "backend": {}
+  },
   "frontend": {
     "src/App.tsx": {
       "maxMatches": 1,
@@ -40,6 +44,51 @@
     }
   },
   "backend": {
+    "maxChecks": {
+      "src-tauri/src/agent_pool.rs": 1,
+      "src-tauri/src/agents.rs": 15,
+      "src-tauri/src/apiagent.rs": 2,
+      "src-tauri/src/azure_speech.rs": 3,
+      "src-tauri/src/bluetooth/controller.rs": 5,
+      "src-tauri/src/bluetooth/mod.rs": 28,
+      "src-tauri/src/bluetooth/pairing.rs": 24,
+      "src-tauri/src/bridge.rs": 19,
+      "src-tauri/src/ci.rs": 1,
+      "src-tauri/src/claude_resets.rs": 1,
+      "src-tauri/src/cli.rs": 8,
+      "src-tauri/src/follow.rs": 24,
+      "src-tauri/src/lib.rs": 10,
+      "src-tauri/src/link.rs": 2,
+      "src-tauri/src/miner_scan.rs": 12,
+      "src-tauri/src/module_connectors.rs": 11,
+      "src-tauri/src/network_displays.rs": 7,
+      "src-tauri/src/peer_protocol.rs": 2,
+      "src-tauri/src/process_audio/mod.rs": 18,
+      "src-tauri/src/process_audio/native.rs": 3,
+      "src-tauri/src/projects.rs": 1,
+      "src-tauri/src/prompt.rs": 1,
+      "src-tauri/src/reaper.rs": 10,
+      "src-tauri/src/repo.rs": 1,
+      "src-tauri/src/restart.rs": 7,
+      "src-tauri/src/runcmd.rs": 5,
+      "src-tauri/src/safety.rs": 1,
+      "src-tauri/src/searchpath.rs": 10,
+      "src-tauri/src/security_scan.rs": 8,
+      "src-tauri/src/setup.rs": 9,
+      "src-tauri/src/signal_chat.rs": 4,
+      "src-tauri/src/signal_setup.rs": 10,
+      "src-tauri/src/signal_watchdog.rs": 6,
+      "src-tauri/src/signal_watchdog_inbox.rs": 5,
+      "src-tauri/src/skills.rs": 1,
+      "src-tauri/src/toolbox.rs": 1,
+      "src-tauri/src/update.rs": 31,
+      "src-tauri/src/usage.rs": 1,
+      "src-tauri/src/watchdog.rs": 9,
+      "src-tauri/src/watchdog_power.rs": 3,
+      "src-tauri/src/watchdog_sleep.rs": 10,
+      "src-tauri/src/wifi.rs": 6,
+      "src-tauri/src/worktree.rs": 3
+    },
     "osFiles": {
       "src-tauri/src/agent_pool.rs": "OS process-group isolation.",
       "src-tauri/src/agents.rs": "Per-OS CLI binary discovery, PATH handling, and shell wrappers.",

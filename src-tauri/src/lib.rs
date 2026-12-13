@@ -357,6 +357,7 @@ mod tests {
             usage: None,
             attachments: vec![],
             via: None,
+            source_event: None,
         };
         assert!(super::should_auto_run_event(&local, now));
         local.via = Some("Lukes-MBP".into());

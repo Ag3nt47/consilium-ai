@@ -65,12 +65,25 @@ fn is_auto_note(e: &Event) -> bool {
 const APPROVED: &str = "Approved: ";
 const AUTO_APPROVED: &str = "auto-approved because Auto-run this chat is on";
 
-/// Requests from this computer's AIs since the human's last message that nobody has answered
-/// and their AI hasn't withdrawn, oldest first. Another computer's requests (`via`) are answered
-/// there, so they don't hold rounds back here.
-fn unanswered_owned(since_human: &[Event]) -> Vec<(String, String)> {
+/// The request named by an explicit human decision. Unrelated human messages do not answer a
+/// request: the request tray keeps its buttons until it sees one of these same three prefixes.
+fn decided_request(text: &str) -> Option<&str> {
+    let first = text.trim().lines().next()?.trim();
+    for prefix in ["Approved:", "Denied:", "Response to request:"] {
+        if first.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {
+            return first.get(prefix.len()..).map(str::trim).filter(|request| !request.is_empty());
+        }
+    }
+    None
+}
+
+/// Requests from this computer's AIs that nobody has explicitly answered and their AI hasn't
+/// withdrawn, oldest first. Another computer's requests (`via`) are answered there, so they don't
+/// hold rounds back here. Scan the full journal: an unrelated human message starts a fresh round
+/// budget, but it does not make an older request disappear from the request tray.
+fn unanswered_owned(events: &[Event]) -> Vec<(String, String)> {
     let mut asked: Vec<(String, String)> = Vec::new();
-    for e in since_human {
+    for e in events {
         if e.sender == CONSILIUM {
             if is_auto_note(e) {
                 for line in e.text.lines() {
@@ -81,6 +94,12 @@ fn unanswered_owned(since_human: &[Event]) -> Vec<(String, String)> {
                             }
                         }
                     }
+                }
+            }
+        } else if e.sender == "human" && e.kind == "message" {
+            if let Some(request) = decided_request(&e.text) {
+                if let Some(i) = asked.iter().position(|(_, pending)| pending.trim() == request) {
+                    asked.remove(i);
                 }
             }
         } else if e.sender != "human" && e.via.is_none() {
@@ -96,8 +115,8 @@ fn unanswered_owned(since_human: &[Event]) -> Vec<(String, String)> {
     asked
 }
 
-fn unanswered(since_human: &[Event]) -> Vec<String> {
-    unanswered_owned(since_human).into_iter().map(|(_, r)| r).collect()
+fn unanswered(events: &[Event]) -> Vec<String> {
+    unanswered_owned(events).into_iter().map(|(_, r)| r).collect()
 }
 
 /// Automatic work is local to its owner. A mirror's board also contains the other computers'
@@ -154,7 +173,7 @@ pub fn wake(
     let open: Vec<_> = local.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since = &events[since_human_start(events)..];
     let asking: Vec<(String, String)> = if auto_run {
-        unanswered_owned(since)
+        unanswered_owned(events)
             .into_iter()
             .filter(|(_, r)| !crate::prompt::requires_human_approval(r))
             .collect()
@@ -299,7 +318,7 @@ pub fn decide(events: &[Event], board: &Board, auto_run: bool) -> Decision {
 pub fn decide_with(events: &[Event], board: &Board, auto_run: bool, boxes_pending: bool) -> Decision {
     let mut open: Vec<_> = board.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since_human = &events[since_human_start(events)..];
-    let waiting = unanswered(since_human);
+    let waiting = if auto_run { unanswered(events) } else { unanswered(since_human) };
     let (_manual, auto_approvable): (Vec<String>, Vec<String>) =
         waiting.iter().cloned().partition(|r| crate::prompt::requires_human_approval(r));
     if open.is_empty() && (auto_approvable.is_empty() || !auto_run) {
@@ -879,6 +898,34 @@ mod tests {
         }
         many.push(ev(99, 99, "claude", "message", "REQUEST: again?", vec!["again?".into()]));
         assert!(matches!(decide(&many, &empty, true), Decision::Continue(t) if t.contains("Approved: again?")));
+    }
+
+    #[test]
+    fn auto_run_catches_up_a_request_before_an_unrelated_human_message() {
+        let empty = Board::default();
+        let mut events = vec![
+            ev(1, 10, "human", "message", "start", vec![]),
+            ev(2, 20, "claude", "message", "REQUEST: publish the fix?", vec!["publish the fix?".into()]),
+            ev(3, 30, "human", "message", "unrelated status question", vec![]),
+        ];
+        let Decision::Continue(note) = decide(&events, &empty, true) else {
+            panic!("the still-pending request should be approved after Auto-run is enabled")
+        };
+        assert!(note.contains("Approved: publish the fix?"), "{note}");
+        events.push(ev(4, 40, CONSILIUM, "system", &note, vec![]));
+        assert_eq!(decide(&events, &empty, true), Decision::Stop, "the request is approved only once");
+    }
+
+    #[test]
+    fn only_an_explicit_human_decision_resolves_an_older_request() {
+        let empty = Board::default();
+        let mut events = vec![
+            ev(1, 10, "claude", "message", "REQUEST: publish the fix?", vec!["publish the fix?".into()]),
+            ev(2, 20, "human", "message", "tell me the test status", vec![]),
+        ];
+        assert!(matches!(decide(&events, &empty, true), Decision::Continue(note) if note.contains("Approved: publish the fix?")));
+        events.push(ev(3, 30, "human", "message", "Denied: publish the fix?", vec![]));
+        assert_eq!(decide(&events, &empty, true), Decision::Stop);
     }
 
     #[test]
