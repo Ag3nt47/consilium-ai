@@ -6,6 +6,8 @@
   Keep its exact commit and validation record across restarts; after reconnection, push it to a
   dedicated branch and open a PR against `main`, where normal CI and independent review still gate
   the merge. Show queued, retrying and published offline candidates in Settings.
+- Add a read-only, CI-gated Windows candidate-installer workflow for isolated pre-merge
+  acceptance tests.
 
 ## 0.3.76
 
