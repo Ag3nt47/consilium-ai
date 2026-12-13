@@ -106,6 +106,9 @@ pub(super) struct Reconciliation {
     /// One visible reconnect lifecycle per authenticated transport generation.
     reconnect_sessions: Mutex<HashMap<String, ReconnectSession>>,
     task_changes: Mutex<HashMap<String, TaskChanges>>,
+    /// When each peer's last reconnect board was posted, so a flapping link that changed nothing
+    /// doesn't repeat the same waiting-task list.
+    board_posted: Mutex<HashMap<String, Instant>>,
 }
 
 impl Reconciliation {
@@ -193,6 +196,93 @@ struct TaskChanges {
     added: usize,
     completed: usize,
     dropped: usize,
+    added_titles: Vec<String>,
+    completed_titles: Vec<String>,
+    dropped_titles: Vec<String>,
+}
+
+/// Most task titles one reconnect-board line names before summarising the rest.
+const BOARD_LINE_LIMIT: usize = 6;
+/// A board with no task changes (only waiting tasks) is posted at most this often per peer.
+const WAITING_BOARD_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+fn merge_titles(into: &mut Vec<String>, more: Vec<String>) {
+    for title in more {
+        if !into.contains(&title) {
+            into.push(title);
+        }
+    }
+}
+
+fn title_list(titles: &[String]) -> String {
+    let mut out = titles.iter().take(BOARD_LINE_LIMIT).cloned().collect::<Vec<_>>().join("; ");
+    if titles.len() > BOARD_LINE_LIMIT {
+        out.push_str(&format!("; and {} more", titles.len() - BOARD_LINE_LIMIT));
+    }
+    out
+}
+
+fn owner_name(owner: &str) -> String {
+    crate::tasks::owner_agent(owner)
+        .and_then(crate::agents::by_id)
+        .map(|agent| agent.name.to_string())
+        .unwrap_or_else(|| owner.to_string())
+}
+
+/// Open tasks owned by an AI on `peer` (owner "<agent>-<peer slug>") and by an AI on this
+/// computer (a bare agent id), so each side sees what the other still has to do.
+fn waiting_tasks(board: &crate::tasks::Board, peer: &str) -> (Vec<String>, Vec<String>) {
+    let suffix = format!("-{}", crate::prompt::slug(peer));
+    let mut there = Vec::new();
+    let mut here = Vec::new();
+    for task in &board.tasks {
+        if task.status == crate::tasks::Status::Done {
+            continue;
+        }
+        let Some(owner) = task.owner.as_deref() else { continue };
+        let label = format!("#{} {} ({})", task.id, task.title, owner_name(owner));
+        if crate::agents::by_id(owner).is_some() {
+            here.push(label);
+        } else if owner.ends_with(&suffix) && crate::tasks::owner_agent(owner).is_some() {
+            there.push(label);
+        }
+    }
+    (there, here)
+}
+
+/// The reconnect board: what changed on the shared task board while the computers were apart
+/// and which open tasks each side still owns. None when there is nothing to report.
+fn reconnect_board_text(peer: &str, changes: Option<&TaskChanges>, board: &crate::tasks::Board) -> Option<String> {
+    let (there, here) = waiting_tasks(board, peer);
+    let changed = changes.is_some_and(|c| c.added + c.completed + c.dropped > 0);
+    if !changed && there.is_empty() && here.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!(
+        "Reconnect board: {peer} is back. Missed messages were merged in time order."
+    )];
+    if let Some(c) = changes.filter(|_| changed) {
+        lines.push(format!(
+            "While apart: {} task(s) added, {} completed, and {} dropped.",
+            c.added, c.completed, c.dropped
+        ));
+        for (label, titles) in [
+            ("Added", &c.added_titles),
+            ("Completed", &c.completed_titles),
+            ("Dropped", &c.dropped_titles),
+        ] {
+            if !titles.is_empty() {
+                lines.push(format!("- {label}: {}", title_list(titles)));
+            }
+        }
+    }
+    if !there.is_empty() {
+        lines.push(format!("Waiting on {peer}: {}", title_list(&there)));
+    }
+    if !here.is_empty() {
+        lines.push(format!("Waiting on this computer: {}", title_list(&here)));
+    }
+    Some(lines.join("\n"))
 }
 
 pub(super) fn record_task_changes(
@@ -212,6 +302,9 @@ pub(super) fn record_task_changes(
     entry.added = entry.added.saturating_add(delta.added);
     entry.completed = entry.completed.saturating_add(delta.completed);
     entry.dropped = entry.dropped.saturating_add(delta.dropped);
+    merge_titles(&mut entry.added_titles, delta.added_titles);
+    merge_titles(&mut entry.completed_titles, delta.completed_titles);
+    merge_titles(&mut entry.dropped_titles, delta.dropped_titles);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -485,10 +578,17 @@ fn reconnect_task_note(sync: &Sync, node: &str, generation: u64, peer: &str) -> 
         .lock()
         .unwrap()
         .remove(node)
-        .filter(|changes| changes.generation == generation)?;
-    if changes.added + changes.completed + changes.dropped == 0 {
+        .filter(|changes| changes.generation == generation);
+    let changed = changes.as_ref().is_some_and(|c| c.added + c.completed + c.dropped > 0);
+    if !changed
+        && sync.reconciliation.board_posted.lock().unwrap()
+            .get(node)
+            .is_some_and(|at| at.elapsed() < WAITING_BOARD_INTERVAL)
+    {
         return None;
     }
+    let board = crate::tasks::load(sync.store.dir(), "");
+    let text = reconnect_board_text(peer, changes.as_ref(), &board)?;
     let conversation = {
         sync.reconciliation
             .focus_heads
@@ -507,13 +607,8 @@ fn reconnect_task_note(sync: &Sync, node: &str, generation: u64, peer: &str) -> 
             .max()
             .map(|(_, conversation)| conversation)
     })?;
-    Some((
-        conversation,
-        format!(
-            "Reconnect sync from {}: {} task(s) added, {} completed, and {} dropped. Missed messages were merged in time order.",
-            peer, changes.added, changes.completed, changes.dropped
-        ),
-    ))
+    sync.reconciliation.board_posted.lock().unwrap().insert(node.to_string(), Instant::now());
+    Some((conversation, text))
 }
 
 pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
@@ -1294,7 +1389,7 @@ mod tests {
         let record = |generation: u64, added: usize, completed: usize, dropped: usize| {
             sync.reconciliation.task_changes.lock().unwrap().insert(
                 "remote-node".into(),
-                TaskChanges { generation, added, completed, dropped },
+                TaskChanges { generation, added, completed, dropped, ..TaskChanges::default() },
             );
         };
 
@@ -1306,7 +1401,7 @@ mod tests {
             reconnect_task_note(&sync, "remote-node", 7, "MacBook"),
             Some((
                 mirror.id.clone(),
-                "Reconnect sync from MacBook: 2 task(s) added, 1 completed, and 0 dropped. Missed messages were merged in time order.".to_string(),
+                "Reconnect board: MacBook is back. Missed messages were merged in time order.\nWhile apart: 2 task(s) added, 1 completed, and 0 dropped.".to_string(),
             )),
             "the note goes under the peer's newest reconciled chat from this session",
         );
@@ -1333,6 +1428,57 @@ mod tests {
             Some(mirror.id.clone()),
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconnect_board_names_changed_tasks_and_what_each_computer_still_owns() {
+        let task = |id: u32, title: &str, owner: Option<&str>, status: crate::tasks::Status| crate::tasks::Task {
+            id,
+            title: title.into(),
+            owner: owner.map(str::to_string),
+            status,
+            priority: Default::default(),
+            effort: Default::default(),
+            note: None,
+            by: "test".into(),
+            updated: 0,
+        };
+        use crate::tasks::Status::{Doing, Done, Todo};
+        let board = crate::tasks::Board {
+            tasks: vec![
+                task(29, "Local-model power", Some("claude"), Doing),
+                task(30, "Store Qwen4-35B-A3B", Some("gpt-msi-agent47"), Todo),
+                task(31, "Someone else's", Some("gpt-other-pc"), Todo),
+                task(32, "Unowned", None, Todo),
+                task(25, "Release", Some("gpt-msi-agent47"), Done),
+            ],
+            next: 32,
+        };
+        let changes = TaskChanges {
+            generation: 1,
+            added: 1,
+            completed: 1,
+            dropped: 0,
+            added_titles: vec!["#30 Store Qwen4-35B-A3B".into()],
+            completed_titles: vec!["#25 Release".into()],
+            dropped_titles: vec![],
+        };
+        let text = reconnect_board_text("MSI-AGENT47", Some(&changes), &board).unwrap();
+        assert_eq!(
+            text,
+            "Reconnect board: MSI-AGENT47 is back. Missed messages were merged in time order.\n\
+             While apart: 1 task(s) added, 1 completed, and 0 dropped.\n\
+             - Added: #30 Store Qwen4-35B-A3B\n\
+             - Completed: #25 Release\n\
+             Waiting on MSI-AGENT47: #30 Store Qwen4-35B-A3B (ChatGPT)\n\
+             Waiting on this computer: #29 Local-model power (Claude)"
+        );
+        let waiting_only = reconnect_board_text("MSI-AGENT47", None, &board).unwrap();
+        assert!(waiting_only.contains("Waiting on MSI-AGENT47: #30") && !waiting_only.contains("While apart"));
+        let empty = crate::tasks::Board { tasks: vec![], next: 0 };
+        assert_eq!(reconnect_board_text("MSI-AGENT47", None, &empty), None);
+        let many: Vec<String> = (1..=8).map(|n| format!("#{n} t")).collect();
+        assert_eq!(title_list(&many), "#1 t; #2 t; #3 t; #4 t; #5 t; #6 t; and 2 more");
     }
 
     fn packet(node: &str, payload: Value) -> PeerPacket {
