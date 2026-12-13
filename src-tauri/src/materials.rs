@@ -89,7 +89,23 @@ pub(crate) fn external_url(raw: &str) -> Result<String, String> {
         || !parsed.username().is_empty()
         || parsed.password().is_some()
     {
-        return Err("Generated website links must use HTTPS and cannot contain embedded credentials.".into());
+        return Err(
+            "Generated website links must use HTTPS and cannot contain embedded credentials."
+                .into(),
+        );
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Err("Generated website links must use a public host name.".into());
     }
     Ok(parsed.to_string())
 }
@@ -122,11 +138,18 @@ mod tests {
 
     #[test]
     fn generated_links_are_https_only_and_have_no_embedded_credentials() {
-        assert_eq!(external_url("https://example.com/map?q=1").unwrap(), "https://example.com/map?q=1");
+        assert_eq!(
+            external_url("https://example.com/map?q=1").unwrap(),
+            "https://example.com/map?q=1"
+        );
         for url in [
             "http://example.com",
             "javascript:alert(1)",
             "https://user:pass@example.com/",
+            "https://localhost/admin",
+            "https://127.0.0.1/admin",
+            "https://[::1]/admin",
+            "https://router.local/admin",
             "not a url",
         ] {
             assert!(external_url(url).is_err(), "{url}");

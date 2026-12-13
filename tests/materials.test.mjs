@@ -64,10 +64,18 @@ test("SVG, Markdown, JSON, text and website links remain passive and export in t
   assert.equal(link.material.content, "https://example.com/demo?q=1");
   assert.match(materialPreviewDocument(link.material), /https:\/\/example\.com\/demo\?q=1/);
   assert.equal(materialDownload(link.material).mime, "text/plain;charset=utf-8");
-  for (const content of ["http://example.com", "javascript:alert(1)", "https://user:pass@example.com/"]) {
+  for (const content of [
+    "http://example.com",
+    "javascript:alert(1)",
+    "https://user:pass@example.com/",
+    "https://localhost/admin",
+    "https://127.0.0.1/admin",
+    "https://[::1]/admin",
+    "https://router.local/admin",
+  ]) {
     const rejected = parseMaterial(material({ format: "link", content }));
     assert.equal(rejected.ok, false);
-    assert.match(rejected.error, /HTTPS URL/);
+    assert.match(rejected.error, /public HTTPS URL/);
   }
 });
 
@@ -170,19 +178,27 @@ test("invalid envelopes and oversized content fail without partial rendering", (
 
 test("chat integration keeps preview explicit, sandboxed, persistent and exportable", async () => {
   const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
-  const [card, app, api, backend, prompt, capabilitySource] = await Promise.all([
+  const [card, app, api, backend, prompt, capabilitySource, tauriConfigSource] = await Promise.all([
     read("src/MaterialCard.tsx"),
     read("src/App.tsx"),
     read("src/api.ts"),
     read("src-tauri/src/lib.rs"),
     read("src-tauri/src/prompt.rs"),
     read("src-tauri/capabilities/default.json"),
+    read("src-tauri/tauri.conf.json"),
   ]);
   const capability = JSON.parse(capabilitySource);
+  const tauriConfig = JSON.parse(tauriConfigSource);
   assert.match(card, /useState\(false\)/);
   assert.match(card, /sandbox=""/);
   assert.match(card, /referrerPolicy="no-referrer"/);
   assert.match(card, /Open window/);
+  assert.match(card, /Load live/);
+  assert.match(card, /Unload live/);
+  assert.match(card, /src=\{material\.content\}/);
+  assert.match(card, /LIVE_FRAME_SANDBOX/);
+  assert.match(card, /allow-scripts/);
+  assert.match(card, /referrerPolicy="no-referrer"/);
   assert.match(card, /createPortal/);
   assert.match(card, /api\.openExternalUrl\(material\.content\)/);
   assert.match(card, /api\.saveMaterial\(path, download\.content\)/);
@@ -191,8 +207,11 @@ test("chat integration keeps preview explicit, sandboxed, persistent and exporta
   assert.match(backend, /materials::save_material/);
   assert.match(backend, /open_external_url/);
   assert.match(prompt, /one closed `material` fence/);
-  assert.match(prompt, /SVG for pictures, diagrams, and maps/);
+  assert.match(prompt, /SVG for pictures, diagrams, and offline maps/);
+  assert.match(prompt, /external website or live map/);
+  assert.match(prompt, /explicitly clicks Load live/);
   assert.ok(capability.permissions.includes("dialog:allow-save"));
+  assert.match(tauriConfig.app.security.csp, /frame-src 'self' https:/);
 });
 
 test("generated and attached pictures and documents render inside chat with bounded previews", async () => {

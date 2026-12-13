@@ -859,8 +859,9 @@ UI in chat, you may emit one closed `material` fence containing exactly one JSON
 Use a `strata` fence as an alias only when identifying Strata-generated output. HTML and SVG are passive: no scripts, \
 event handlers, forms, frames, remote URLs, or external assets; use inline CSS and embedded data images. Consilium \
 keeps the material in the transcript, previews it only after the human clicks Preview or Open window, and exports \
-validated content. Use SVG for pictures, diagrams, and maps; Markdown for documents; HTML for example websites and \
-dashboards; and `link` with one HTTPS URL for a website card that opens only after the human clicks it.",
+validated content. Use SVG for pictures, diagrams, and offline maps; Markdown for documents; HTML for example websites \
+and dashboards; and `link` with one HTTPS URL for an external website or live map. A link stays an offline card until \
+the human explicitly clicks Load live to embed it in a sandboxed chat frame, or Open website to use their browser.",
     );
     if matches!(ctx.access, Access::Own | Access::Unrestricted) {
         s.push_str(

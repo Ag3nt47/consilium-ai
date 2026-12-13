@@ -389,10 +389,12 @@ export function parseMaterial(source) {
   if (format === "link") {
     try {
       const url = new URL(content.trim());
-      if (url.protocol !== "https:" || url.username || url.password || url.href.length > 2048) throw new Error("unsafe link");
+      if (url.protocol !== "https:" || url.username || url.password || url.href.length > 2048 || !isPublicWebHost(url.hostname)) {
+        throw new Error("unsafe link");
+      }
       content = url.href;
     } catch {
-      return { ok: false, error: "Link material content must be one HTTPS URL without embedded credentials." };
+      return { ok: false, error: "Link material content must be one public HTTPS URL without embedded credentials." };
     }
   }
   if (format === "html" || format === "svg") {
@@ -418,6 +420,13 @@ export function parseMaterial(source) {
 
 function escapeHtml(value) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+
+function isPublicWebHost(hostname) {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return false;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":")) return false;
+  return true;
 }
 
 function passiveContent(material) {

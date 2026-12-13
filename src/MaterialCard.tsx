@@ -22,16 +22,37 @@ function extension(filename: string): string {
   return filename.split(".").pop() ?? "txt";
 }
 
+const LIVE_FRAME_SANDBOX = "allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts";
+
+function LiveMaterialFrame({ material, className, title }: { material: MaterialDocument; className: string; title: string }) {
+  return (
+    <iframe
+      className={className}
+      title={title}
+      sandbox={LIVE_FRAME_SANDBOX}
+      referrerPolicy="no-referrer"
+      loading="lazy"
+      src={material.content}
+    />
+  );
+}
+
 function MaterialActions({ material, source }: { material: MaterialDocument; source: string }) {
   const [preview, setPreview] = useState(false);
+  const [inlineLive, setInlineLive] = useState(false);
   const [windowOpen, setWindowOpen] = useState(false);
+  const [windowLive, setWindowLive] = useState(false);
   const [note, setNote] = useState("");
   const previewDocument = useMemo(() => materialPreviewDocument(material), [material]);
+  const isLink = material.format === "link";
 
   useEffect(() => {
     if (!windowOpen) return;
     const close = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setWindowOpen(false);
+      if (event.key === "Escape") {
+        setWindowLive(false);
+        setWindowOpen(false);
+      }
     };
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
@@ -74,16 +95,22 @@ function MaterialActions({ material, source }: { material: MaterialDocument; sou
         <span className="material-format">{material.format}</span>
         <span className="material-actions">
           <button type="button" className="btn small-btn" onClick={() => setPreview((shown) => !shown)}>
-            {preview ? "Hide preview" : "Preview"}
+            {preview ? "Hide preview" : isLink ? "Offline preview" : "Preview"}
           </button>
           <button type="button" className="btn small-btn" onClick={() => setWindowOpen(true)}>
             Open window
           </button>
-          {material.format === "link" && (
+          {isLink && <>
+            <button type="button" className="btn small-btn" onClick={() => {
+              setInlineLive((loaded) => !loaded);
+              setPreview(true);
+            }}>
+              {inlineLive ? "Unload live" : "Load live"}
+            </button>
             <button type="button" className="btn small-btn" onClick={() => void api.openExternalUrl(material.content).catch((error) => setNote(`Couldn't open link: ${error}`))}>
               Open website
             </button>
-          )}
+          </>}
           <button type="button" className="btn small-btn" onClick={() => void exportMaterial()}>
             Export
           </button>
@@ -93,8 +120,17 @@ function MaterialActions({ material, source }: { material: MaterialDocument; sou
         </span>
       </div>
       {note && <div className="material-note" role="status">{note}</div>}
-      {material.format === "link" && <div className="material-link-summary">{material.content}</div>}
-      {preview && (
+      {isLink && <div className="material-link-summary">
+        <span>{material.content}</span>
+        <small>External content stays offline until you choose Load live. Some sites may refuse to appear in a frame.</small>
+      </div>}
+      {preview && inlineLive && isLink ? (
+        <LiveMaterialFrame
+          className="material-preview material-live-frame"
+          material={material}
+          title={`Live website: ${material.title}`}
+        />
+      ) : preview && (
         <iframe
           className="material-preview"
           title={`Preview: ${material.title}`}
@@ -107,21 +143,38 @@ function MaterialActions({ material, source }: { material: MaterialDocument; sou
       )}
       {windowOpen && createPortal(
         <div className="material-window-backdrop" role="presentation" onMouseDown={(event) => {
-          if (event.target === event.currentTarget) setWindowOpen(false);
+          if (event.target === event.currentTarget) {
+            setWindowLive(false);
+            setWindowOpen(false);
+          }
         }}>
           <section className="material-window" role="dialog" aria-modal="true" aria-label={material.title}>
             <header>
               <span className="material-title">{material.title}</span>
               <span className="material-format">{material.format}</span>
-              <button type="button" className="btn small-btn" autoFocus onClick={() => setWindowOpen(false)}>Close</button>
+              {isLink && <button type="button" className="btn small-btn" onClick={() => setWindowLive((loaded) => !loaded)}>
+                {windowLive ? "Unload live" : "Load live"}
+              </button>}
+              <button type="button" className="btn small-btn" autoFocus onClick={() => {
+                setWindowLive(false);
+                setWindowOpen(false);
+              }}>Close</button>
             </header>
-            <iframe
-              className="material-window-preview"
-              title={`Window: ${material.title}`}
-              sandbox=""
-              referrerPolicy="no-referrer"
-              srcDoc={previewDocument}
-            />
+            {windowLive && isLink ? (
+              <LiveMaterialFrame
+                className="material-window-preview material-live-frame"
+                material={material}
+                title={`Live window: ${material.title}`}
+              />
+            ) : (
+              <iframe
+                className="material-window-preview"
+                title={`Window: ${material.title}`}
+                sandbox=""
+                referrerPolicy="no-referrer"
+                srcDoc={previewDocument}
+              />
+            )}
           </section>
         </div>,
         document.body,
