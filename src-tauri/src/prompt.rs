@@ -796,10 +796,13 @@ its output comes back to you. Otherwise answer in text, and say what you would c
         s.push_str("\n\n");
         s.push_str(&crate::toolbox::capability(std::env::consts::OS));
     }
+    s.push_str("\n\nIf sandbox, network, policy, or access rules deny an action, report the reason. \
+Do not retry that action, put it in a command box, or delegate it to someone else.");
     let has_native_tools = ctx.workspace.is_some() && matches!(ctx.access, Access::Own | Access::Unrestricted);
     if has_native_tools {
         s.push_str(
-            "\n\nCommand boxes are only for an administrator command or when your own tools failed. Put one exact \
+            "\n\nCommand boxes are only for an administrator command that has not been denied, or when your \
+own tools failed for a reason other than a policy or access denial. Put one exact \
 command alone in a fenced native-shell block; it runs once and returns output as a human message. A box for another \
 OS has no Run button. On a linked computer's conversation, a command for that computer goes to an AI there (by \
 handle), not into a box here. Use `sudo` lines (macOS/Linux) or `Start-Process -Verb RunAs` (Windows) when admin \
@@ -833,7 +836,8 @@ keeps the material in the transcript, previews it only after the human clicks Pr
         s.push_str(
             " You can run commands yourself here, on every operating system including Windows: run ordinary \
 commands (PowerShell, cmd, shell, git, npm, builds, tests) with your own tools and don't hand them to the human. Use a \
-command box only for a command that needs administrator rights, or one your own tools failed to run (say why).",
+command box only for an administrator command that has not been denied, or when your own tools failed for a reason \
+other than a policy or access denial.",
         );
     }
     if ctx.workspace.is_some() && matches!(ctx.access, Access::Edit | Access::Own | Access::Unrestricted) {
@@ -2076,6 +2080,10 @@ mod tests {
         assert!(s.contains("WAIT: ci <commit SHA>") && s.contains("90-minute safety deadline"));
         assert!(s.contains("PR, superseded, and no-check commits") && s.contains("Only `ci` waits are supported"));
         assert!(s.contains("no tools of your own") && s.contains("command box"));
+        assert!(
+            s.contains("If sandbox, network, policy, or access rules deny an action")
+                && s.contains("Do not retry that action, put it in a command box, or delegate it")
+        );
         assert!(!system("gpt", 1, 1, &ctx).contains("round"));
         let m = members(&["gpt", "claude"]);
         let two = system("gpt", 1, 1, &Context { members: &m, workspace: None, access: Access::Chat, memory: None, project_notes: None });
