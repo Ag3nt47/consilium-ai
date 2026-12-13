@@ -138,6 +138,28 @@ struct ReconnectSession {
     started: Instant,
 }
 
+/// A completed reconnect lifecycle is final for its authenticated transport generation. Routine
+/// chat traffic after convergence must not turn the badge back into a timeout failure.
+fn reconnect_terminal(
+    status: &ReconnectSession,
+    board_error: Option<&str>,
+    synced: bool,
+    elapsed: Duration,
+) -> Option<(&'static str, String)> {
+    if status.phase == "complete" {
+        return None;
+    }
+    if let Some(error) = board_error {
+        Some(("failed", format!("Task sync failed: {error}. Consilium will retry.")))
+    } else if synced {
+        Some(("complete", String::new()))
+    } else if elapsed >= Duration::from_secs(180) {
+        Some(("failed", "Sync is taking longer than expected. Consilium is still retrying.".into()))
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 struct TaskChanges {
     generation: u64,
@@ -438,12 +460,6 @@ pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
         })
         .collect();
     let connected: HashSet<_> = peers.iter().map(|(node, _, _)| node.clone()).collect();
-    let board_error = sync
-        .board_error
-        .lock()
-        .unwrap()
-        .clone()
-        .or_else(|| sync.board_receive_error.lock().unwrap().clone());
     let mut notices = Vec::new();
     let mut notes = Vec::new();
     let mut sessions = sync.reconciliation.reconnect_sessions.lock().unwrap();
@@ -472,28 +488,18 @@ pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
         let Some(status) = sessions.get_mut(&node) else {
             continue;
         };
-        let terminal = if let Some(error) = board_error.as_ref() {
-            Some((
-                "failed",
-                format!("Task sync failed: {error}. Consilium will retry."),
-            ))
-        } else if sync.board_synced_with(link, &node).unwrap_or(false)
-            && peer_chats_synced(sync, link, &node, generation)
-        {
-            let chats = peer_conversations(sync, &node).len();
-            let tasks = crate::tasks::load(sync.store.dir(), "").tasks.len();
-            Some((
-                "complete",
-                format!("Sync complete: {chats} chats and {tasks} tasks are current."),
-            ))
-        } else if status.started.elapsed() >= Duration::from_secs(180) {
-            Some((
-                "failed",
-                "Sync is taking longer than expected. Consilium is still retrying.".into(),
-            ))
-        } else {
-            None
-        };
+        let board_error = sync.board_error.lock().unwrap().clone()
+            .or_else(|| sync.board_receive_errors.lock().unwrap().get(&node).cloned())
+            .or_else(|| sync.board_peer_errors.lock().unwrap().get(&node).cloned());
+        let synced = sync.board_synced_with(link, &node).unwrap_or(false)
+            && peer_chats_synced(sync, link, &node, generation);
+        let terminal = reconnect_terminal(status, board_error.as_deref(), synced, status.started.elapsed())
+            .map(|(phase, detail)| {
+                if phase != "complete" { return (phase, detail); }
+                let chats = peer_conversations(sync, &node).len();
+                let tasks = crate::tasks::load(sync.store.dir(), "").tasks.len();
+                ("complete", format!("Sync complete: {chats} chats and {tasks} tasks are current."))
+            });
         if let Some((phase, detail)) = terminal {
             if status.phase != phase {
                 status.phase = phase.into();
@@ -1146,6 +1152,37 @@ mod tests {
         *owner.me.lock().unwrap() = "owner-node".into();
         *mirror.me.lock().unwrap() = "mirror-node".into();
         (root, owner, mirror, conversation)
+    }
+
+    #[test]
+    fn completed_reconnect_does_not_regress_when_later_chat_traffic_is_pending() {
+        let completed = ReconnectSession {
+            generation: 7,
+            peer: "PC".into(),
+            phase: "complete".into(),
+            started: Instant::now(),
+        };
+        assert_eq!(
+            reconnect_terminal(
+                &completed,
+                Some("a later background packet is still queued"),
+                false,
+                Duration::from_secs(181),
+            ),
+            None,
+        );
+
+        let failed = ReconnectSession {
+            generation: 7,
+            peer: "PC".into(),
+            phase: "failed".into(),
+            started: Instant::now(),
+        };
+        assert_eq!(
+            reconnect_terminal(&failed, None, true, Duration::from_secs(181)),
+            Some(("complete", String::new())),
+            "a failed attempt may still recover once both peers confirm convergence",
+        );
     }
 
     #[test]

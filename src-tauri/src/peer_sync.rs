@@ -133,6 +133,7 @@ struct Mirrors {
 // lossless v2 chunks while retaining the existing version-1 on-disk replica/migration format.
 const NETWORK_TASKS_KIND: &str = "network_tasks_v2";
 const NETWORK_TASKS_ACK_KIND: &str = "network_tasks_v2_ack";
+const NETWORK_TASKS_REJECTED: &str = "The peer rejected this task-board cycle and will retry.";
 const BOARD_PACKET_BYTES: usize = 256 * 1024;
 const MAX_BOARD_CHUNKS: usize = 1024;
 const BOARD_POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -242,8 +243,11 @@ pub struct Sync {
     /// Most recent board-send failure. It is visible in reconnect status and the startup check
     /// instead of being discarded by a best-effort polling caller.
     board_error: Mutex<Option<String>>,
-    /// Most recent authenticated board page that could not be validated or saved.
-    board_receive_error: Mutex<Option<String>>,
+    /// Most recent authenticated board page per peer that could not be validated or saved.
+    /// A malformed board from one computer must not mark every reconnect as failed.
+    board_receive_errors: Mutex<HashMap<String, String>>,
+    /// Authenticated rejection returned by the peer for this computer's current board cycle.
+    board_peer_errors: Mutex<HashMap<String, String>>,
     /// Tells every app window that a linked computer changed the universal board.
     board_change: OnceLock<BoardChange>,
     sync_note: OnceLock<SyncNote>,
@@ -399,7 +403,8 @@ impl Sync {
             board_waiting: Mutex::new(HashMap::new()),
             board_cache: Mutex::new(None),
             board_error: Mutex::new(None),
-            board_receive_error: Mutex::new(None),
+            board_receive_errors: Mutex::new(HashMap::new()),
+            board_peer_errors: Mutex::new(HashMap::new()),
             board_change: OnceLock::new(),
             sync_note: OnceLock::new(),
             reply_filing: Mutex::new(()),
@@ -913,6 +918,8 @@ impl Sync {
         self.board_waiting.lock().unwrap().retain(|node, (generation, _)| {
             connected.iter().any(|(connected, current)| connected == node && current == generation)
         });
+        self.board_receive_errors.lock().unwrap().retain(|node, _| unchanged.contains(node.as_str()));
+        self.board_peer_errors.lock().unwrap().retain(|node, _| unchanged.contains(node.as_str()));
         *sessions = connected.iter().cloned().collect();
     }
 
@@ -1071,7 +1078,7 @@ impl Sync {
             && meta.index < meta.total
     }
 
-    fn board_ack(meta: BoardSyncMeta) -> Result<Value, String> {
+    fn board_ack(meta: BoardSyncMeta, accepted: bool) -> Result<Value, String> {
         let total = meta.total;
         serde_json::to_value(Shared {
             conversation: String::new(),
@@ -1080,7 +1087,7 @@ impl Sync {
             sender: crate::council::CONSILIUM.into(),
             kind: NETWORK_TASKS_ACK_KIND.into(),
             to: vec![],
-            text: String::new(),
+            text: if accepted { String::new() } else { NETWORK_TASKS_REJECTED.into() },
             via: None,
             owner: None,
             history: vec![],
@@ -1096,7 +1103,7 @@ impl Sync {
         if shared.sender != crate::council::CONSILIUM
             || !shared.conversation.is_empty()
             || shared.owner.is_some()
-            || !shared.text.is_empty()
+            || (!shared.text.is_empty() && shared.text != NETWORK_TASKS_REJECTED)
         {
             return Ok(None);
         }
@@ -1118,8 +1125,20 @@ impl Sync {
             cycle: meta.cycle,
             session,
         };
-        if self.board_cycles.lock().unwrap().get(&packet.node_id) == Some(&receipt) {
-            self.board_acked.lock().unwrap().insert(packet.node_id.clone(), receipt);
+        let current = self.board_cycles.lock().unwrap().get(&packet.node_id).cloned();
+        if current.as_ref() == Some(&receipt) {
+            if shared.text == NETWORK_TASKS_REJECTED {
+                self.board_sent.lock().unwrap().remove(&packet.node_id);
+                self.board_cycles.lock().unwrap().remove(&packet.node_id);
+                self.board_acked.lock().unwrap().remove(&packet.node_id);
+                self.board_peer_errors.lock().unwrap().insert(
+                    packet.node_id.clone(),
+                    NETWORK_TASKS_REJECTED.into(),
+                );
+            } else {
+                self.board_peer_errors.lock().unwrap().remove(&packet.node_id);
+                self.board_acked.lock().unwrap().insert(packet.node_id.clone(), receipt);
+            }
         }
         Ok(None)
     }
@@ -1200,9 +1219,10 @@ impl Sync {
                     link.send_connected_to(
                         &packet.node_id,
                         PacketKind::Chat,
-                        Self::board_ack(meta)?,
+                        Self::board_ack(meta, true)?,
                     )?;
                 }
+                self.board_receive_errors.lock().unwrap().remove(&packet.node_id);
             }
         }
         Ok(None)
@@ -1997,13 +2017,17 @@ impl Sync {
             return self.take_board_ack(packet, shared);
         }
         if shared.kind == NETWORK_TASKS_KIND {
+            let receipt = shared.board_sync.clone().filter(Self::valid_board_meta);
             let result = self.take_board(packet, shared, computer);
-            match &result {
-                Ok(_) => *self.board_receive_error.lock().unwrap() = None,
-                Err(error) => {
-                    *self.board_receive_error.lock().unwrap() = Some(format!(
-                        "board from {computer} was rejected: {error}"
-                    ));
+            if let Err(error) = &result {
+                self.board_receive_errors.lock().unwrap().insert(
+                    packet.node_id.clone(),
+                    format!("board from {computer} was rejected: {error}"),
+                );
+                if let (Some(meta), Some(link)) = (receipt, crate::link_handle()) {
+                    if let Ok(rejected) = Self::board_ack(meta, false) {
+                        let _ = link.send_connected_to(&packet.node_id, PacketKind::Chat, rejected);
+                    }
                 }
             }
             return result;
@@ -2487,7 +2511,8 @@ pub fn board_sync_error() -> Option<String> {
         .lock()
         .unwrap()
         .clone()
-        .or_else(|| sync.board_receive_error.lock().unwrap().clone())
+        .or_else(|| sync.board_receive_errors.lock().unwrap().values().next().cloned())
+        .or_else(|| sync.board_peer_errors.lock().unwrap().values().next().cloned())
 }
 
 /// Canonical conversation identity for transient peer progress, from the in-memory mirror map.
@@ -4292,7 +4317,7 @@ mod tests {
         let receipt_meta: BoardSyncMeta = serde_json::from_value(
             admitted.last().unwrap()["board_sync"].clone(),
         ).unwrap();
-        let receipt = Sync::board_ack(receipt_meta).unwrap();
+        let receipt = Sync::board_ack(receipt_meta, true).unwrap();
         a.file(&packet("node-b", "board-receipt", receipt), "PC").unwrap();
         assert_eq!(
             a.board_acked.lock().unwrap().get("node-b"),
@@ -4304,6 +4329,37 @@ mod tests {
         }
         assert_eq!(crate::tasks::load(b.store.dir(), "after-reconnect").tasks.len(), 400);
         assert_eq!(crate::tasks::snapshot(a.store.dir()).unwrap(), crate::tasks::snapshot(b.store.dir()).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_rejected_task_board_cycle_is_visible_and_retried_with_a_new_identity() {
+        let (root, a, _) = large_task_replica();
+        let peers = ["node-b".to_string()];
+        let mut admitted = Vec::new();
+        let page_count = a.board_packets().unwrap().packets.len();
+        for _ in 0..page_count {
+            a.queue_board_sync(&peers, |_, value| { admitted.push(value); Ok(()) }).unwrap();
+        }
+        let rejected_meta: BoardSyncMeta = serde_json::from_value(
+            admitted.last().unwrap()["board_sync"].clone(),
+        ).unwrap();
+        let rejected_cycle = rejected_meta.cycle.clone();
+        let rejection = Sync::board_ack(rejected_meta, false).unwrap();
+        a.file(&packet("node-b", "board-rejected", rejection), "PC").unwrap();
+        assert_eq!(
+            a.board_peer_errors.lock().unwrap().get("node-b").map(String::as_str),
+            Some(NETWORK_TASKS_REJECTED),
+        );
+        assert!(!a.board_sent.lock().unwrap().contains_key("node-b"));
+        assert!(!a.board_cycles.lock().unwrap().contains_key("node-b"));
+
+        let mut retried = None;
+        a.queue_board_sync(&peers, |_, value| { retried = Some(value); Ok(()) }).unwrap();
+        let retried_meta: BoardSyncMeta = serde_json::from_value(
+            retried.unwrap()["board_sync"].clone(),
+        ).unwrap();
+        assert_ne!(retried_meta.cycle, rejected_cycle);
         std::fs::remove_dir_all(root).unwrap();
     }
 
