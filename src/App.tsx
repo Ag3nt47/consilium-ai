@@ -12,7 +12,7 @@ import { wifiColor, wifiDetail, wifiLabel } from "./wifi-strength.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
-import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -930,10 +930,8 @@ function UsageBar({ label, percent, windows, aria, note }: { label: string; perc
     <div className="usage-row" title={note ? `${note}\n${details}` : details}>
       <div className="usage-label">
         <span className="usage-name">{label}</span>
-        <span>
-          <b>{remaining}%</b>
-          {reset && <small> · resets {resetTime(reset)}</small>}
-        </span>
+        <b className="usage-value">{remaining}%</b>
+        {reset && <small className="usage-reset">resets {resetTime(reset)}</small>}
       </div>
       <div
         className="usage-track"
@@ -998,14 +996,18 @@ function usagePeriod(window: UsageWindow): "session" | "weekly" | "other" {
 }
 
 function UsagePeriod({ agent, label, windows }: { agent: AgentInfo; label: string; windows: UsageWindow[] }) {
+  const reasonId = useId();
+  const unavailableReason = agent.tool + " did not report this usage window";
   return windows.length ? (
     <UsageBar label={label} percent={Math.min(...windows.map((window) => window.remaining_percent))}
       windows={windows} aria={`${agent.name} ${label.toLowerCase()} usage remaining`} />
   ) : (
-    <div className="usage-row" title={`${agent.tool} did not report this usage window`}>
+    <div className="usage-row" data-tip={unavailableReason}>
       <div className="usage-label">
         <span className="usage-name">{label}</span>
-        <span className="usage-unavailable">Unavailable</span>
+        <span className="usage-value usage-unavailable" tabIndex={0}
+          aria-describedby={reasonId} data-tip-focus>Unavailable</span>
+        <span className="visually-hidden" id={reasonId}>{unavailableReason}</span>
       </div>
     </div>
   );
@@ -1017,7 +1019,7 @@ function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forec
   const model = usage?.model;
   const plan = usage?.overall?.windows ?? (model ? [] : usage?.windows ?? []);
   return (
-    <div className="usage-meter">
+    <div className="usage-meter" title="">
       <UsagePeriod agent={agent} label="Current session" windows={plan.filter((window) => usagePeriod(window) === "session")} />
       <UsagePeriod agent={agent} label="Overall weekly" windows={plan.filter((window) => usagePeriod(window) === "weekly")} />
       {plan.filter((window) => usagePeriod(window) === "other").map((window, index) => (

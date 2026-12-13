@@ -1,7 +1,8 @@
 // Quick hover explanations for every control. Any element with a `title` (or
 // `data-tip`) gets a styled bubble after a short pause, instead of the slow
 // native tooltip. The title is moved into `data-tip` while hovering so the
-// native one doesn't also appear, and put back afterwards.
+// native one doesn't also appear, and put back afterwards. Rows can opt into
+// keyboard focus with data-tip-focus on their focusable control.
 
 const DELAY_MS = 350;
 
@@ -13,6 +14,7 @@ export function installHoverTips(): () => void {
 
   let target: HTMLElement | null = null;
   let timer: number | undefined;
+  let focused: HTMLElement | null = null;
 
   const tipOf = (el: HTMLElement) => el.getAttribute("data-tip") ?? "";
 
@@ -25,6 +27,7 @@ export function installHoverTips(): () => void {
       target.removeAttribute("data-tip-from-title");
     }
     target = null;
+    focused = null;
   }
 
   function place(el: HTMLElement) {
@@ -39,39 +42,91 @@ export function installHoverTips(): () => void {
     bubble.style.left = `${left}px`;
   }
 
-  function over(e: MouseEvent) {
-    const el = (e.target as HTMLElement | null)?.closest<HTMLElement>("[title],[data-tip]");
-    if (el === target) return;
-    hide();
-    if (!el) return;
-    const title = el.getAttribute("title");
-    if (title) {
-      el.setAttribute("data-tip", title);
-      el.setAttribute("data-tip-from-title", "");
-      el.removeAttribute("title");
+  function nearestTip(node: EventTarget | null) {
+    return node instanceof Element ? node.closest<HTMLElement>("[title],[data-tip]") : null;
+  }
+
+  function show(el: HTMLElement, focusTarget: HTMLElement | null = null) {
+    if (target !== el) {
+      hide();
+      const title = el.getAttribute("title");
+      if (title && !el.hasAttribute("data-tip")) {
+        el.setAttribute("data-tip", title);
+        el.setAttribute("data-tip-from-title", "");
+        el.removeAttribute("title");
+      }
+      if (!tipOf(el).trim()) return;
+      target = el;
     }
-    const text = tipOf(el);
-    if (!text.trim()) return;
-    target = el;
-    timer = window.setTimeout(() => {
+
+    focused = focusTarget;
+    window.clearTimeout(timer);
+    const reveal = () => {
       if (target !== el || !el.isConnected) return;
-      bubble.textContent = text;
+      bubble.textContent = tipOf(el);
       bubble.classList.add("show");
-      place(el);
-    }, DELAY_MS);
+      place(focusTarget ?? el);
+    };
+    if (focusTarget) reveal();
+    else timer = window.setTimeout(reveal, DELAY_MS);
+  }
+
+  function over(e: MouseEvent) {
+    const el = nearestTip(e.target);
+    if (focused || el === target || el === nearestTip(e.relatedTarget)) return;
+    if (el) show(el);
+    else hide();
+  }
+
+  function focusIn(e: FocusEvent) {
+    const el = e.target;
+    if (!(el instanceof HTMLElement) || !el.hasAttribute("data-tip-focus")) return;
+    const tip = nearestTip(el);
+    if (tip) show(tip, el);
+  }
+
+  function focusOut(e: FocusEvent) {
+    if (focused && e.target === focused) hide();
+  }
+
+  function keyDown(e: KeyboardEvent) {
+    if (!focused || e.key === "Escape") hide();
+  }
+
+  function reposition(e: Event) {
+    if (!focused?.isConnected) {
+      hide();
+      return;
+    }
+    const anchor = focused.getBoundingClientRect();
+    const scroller = e.target instanceof Element && e.target.contains(focused)
+      ? e.target.getBoundingClientRect()
+      : null;
+    if (anchor.bottom <= Math.max(0, scroller?.top ?? 0)
+      || anchor.top >= Math.min(window.innerHeight, scroller?.bottom ?? window.innerHeight)) {
+      hide();
+      return;
+    }
+    place(focused);
   }
 
   document.addEventListener("mouseover", over);
+  document.addEventListener("focusin", focusIn);
+  document.addEventListener("focusout", focusOut);
   document.addEventListener("mousedown", hide, true);
-  document.addEventListener("keydown", hide, true);
-  window.addEventListener("scroll", hide, true);
+  document.addEventListener("keydown", keyDown, true);
+  window.addEventListener("scroll", reposition, true);
+  window.addEventListener("resize", reposition);
   window.addEventListener("blur", hide);
   return () => {
     hide();
     document.removeEventListener("mouseover", over);
+    document.removeEventListener("focusin", focusIn);
+    document.removeEventListener("focusout", focusOut);
     document.removeEventListener("mousedown", hide, true);
-    document.removeEventListener("keydown", hide, true);
-    window.removeEventListener("scroll", hide, true);
+    document.removeEventListener("keydown", keyDown, true);
+    window.removeEventListener("scroll", reposition, true);
+    window.removeEventListener("resize", reposition);
     window.removeEventListener("blur", hide);
     bubble.remove();
   };
