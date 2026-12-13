@@ -26,6 +26,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(120);
 const HEADROOM_MB: u64 = 768;
 /// When the weights' size is unknown, assume a small (3B, 4-bit) model.
 const DEFAULT_NEED_MB: u64 = 3 * 1024;
+/// How long a server group whose launcher exited by itself gets to end after SIGTERM before the
+/// rest of its group is force-stopped.
+const STUBBORN_GRACE: Duration = Duration::from_secs(3);
 
 /// A model server one or more cards use, keyed by its normalized address (two cards that point
 /// at the same Ollama share one server).
@@ -46,8 +49,18 @@ struct Power {
     /// Turn Off, deletion and quitting can end it at once without waiting for the start's async
     /// task to run again.
     starting: HashMap<String, Starting>,
+    /// Groups of servers whose launcher exited by itself, sent SIGTERM and kept here (still
+    /// owned) until the whole group is gone, so a worker that ignores SIGTERM is force-stopped
+    /// after `STUBBORN_GRACE` or by quitting.
+    dying: Vec<Dying>,
     /// Set when the app quits: no start may publish a server after that.
     closing: bool,
+}
+
+struct Dying {
+    child: std::process::Child,
+    _registered: Option<crate::reaper::Registered>,
+    since: std::time::Instant,
 }
 
 /// A start in progress.
@@ -88,6 +101,19 @@ fn with_power<R>(f: impl FnOnce(&mut Power) -> R) -> R {
 /// Forgets servers Consilium started that have since exited and switches every card that used
 /// one off together, so no card shows ON over a server that is gone.
 fn prune(power: &mut Power) {
+    // A group that outlived its grace is force-stopped; SIGKILL cannot be ignored, so it is then
+    // forgotten (keeping it could later signal an unrelated group that reused the ID).
+    power.dying.retain(|d| {
+        let pgid = d.child.id();
+        if !group_alive(pgid) {
+            return false;
+        }
+        if d.since.elapsed() >= STUBBORN_GRACE {
+            signal_group(pgid, true);
+            return false;
+        }
+        true
+    });
     let dead: Vec<String> = power
         .servers
         .iter_mut()
@@ -98,9 +124,16 @@ fn prune(power: &mut Power) {
             for user in &server.users {
                 power.members.remove(user);
             }
-            // The launcher has exited; anything left in its group goes too.
-            if let Some(child) = &server.child {
+            // The launcher has exited; anything left in its group goes too. The group stays
+            // owned in `dying` until it is gone, and a later prune force-stops what ignored SIGTERM.
+            if let Some(child) = server.child {
                 signal_group(child.id(), false);
+                power.dying.push(Dying { child, _registered: server._registered, since: std::time::Instant::now() });
+                // Make sure that later prune happens even if nothing else touches the switches.
+                std::thread::spawn(|| {
+                    std::thread::sleep(STUBBORN_GRACE + Duration::from_millis(200));
+                    with_power(|_| ());
+                });
             }
         }
     }
@@ -180,9 +213,24 @@ fn promote(id: &str, key: &str, cancel: &AtomicBool) -> (bool, bool, Option<std:
     })
 }
 
+/// Background ends still running; quitting waits for them so none is cut short by the exit.
+static ENDING: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
 /// Ends a process off the async thread; used where a start is abandoned.
 fn end_in_background(child: std::process::Child) {
-    std::thread::spawn(move || end(child));
+    *ENDING.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    std::thread::spawn(move || {
+        end(child);
+        let mut n = ENDING.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n -= 1;
+        ENDING.1.notify_all();
+    });
+}
+
+/// Waits until every background end has finished (each is bounded at about 5 s by `end`).
+fn wait_for_background_ends() {
+    let n = ENDING.0.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = ENDING.1.wait_timeout_while(n, Duration::from_secs(8), |n| *n > 0);
 }
 
 /// Whether `id` is a local model whose power this computer controls.
@@ -480,6 +528,8 @@ pub fn stop_all() {
     for child in with_power(drain_for_exit) {
         end(child);
     }
+    // A start that was abandoned just before quitting may still be ending its process.
+    wait_for_background_ends();
 }
 
 /// Marks the app as quitting, cancels every start and hands back every process Consilium owns,
@@ -496,6 +546,7 @@ fn drain_for_exit(power: &mut Power) -> Vec<std::process::Child> {
         .collect();
     power.members.clear();
     children.extend(power.servers.drain().filter_map(|(_, s)| s.child));
+    children.extend(power.dying.drain(..).map(|d| d.child));
     children
 }
 
@@ -559,17 +610,19 @@ fn poll_pending(id: &str, cancel: &AtomicBool) -> Pending {
     })
 }
 
-/// Hands a freshly spawned process to its start's entry. When the start was already cancelled
-/// (or the app is quitting) the process is handed back to be ended at once.
-fn adopt(id: &str, cancel: &AtomicBool, child: std::process::Child) -> Result<(), std::process::Child> {
+/// Spawns `id`'s server straight into its start's entry, under the same lock that Turn Off,
+/// deletion and quitting take, so none of them can run between the process's creation and its
+/// ownership. Nothing is spawned when the start was already cancelled or the app is quitting
+/// (`Err(None)`); `Err(Some(_))` is a spawn failure.
+fn spawn_into(power: &mut Power, id: &str, cancel: &AtomicBool, launcher: &Launcher) -> Result<(), Option<String>> {
+    if cancel.load(Ordering::SeqCst) || power.closing {
+        return Err(None);
+    }
+    let Some(start) = power.starting.get_mut(id).filter(|start| start.is(cancel)) else { return Err(None) };
+    let child = spawn(launcher).map_err(Some)?;
     let registered = crate::reaper::Registered::new(Some(child.id()));
-    with_power(|power| match power.starting.get_mut(id).filter(|start| start.is(cancel)) {
-        Some(start) if !cancel.load(Ordering::SeqCst) && !power.closing => {
-            start.process = Some((child, registered));
-            Ok(())
-        }
-        _ => Err(child),
-    })
+    start.process = Some((child, registered));
+    Ok(())
 }
 
 /// Turns a local model on: frees room if needed, starts its server and waits for it to answer.
@@ -655,9 +708,10 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
 
     // From here the process lives in this start's entry, where Turn Off, deletion and quitting
     // can end it synchronously; this task only polls it.
-    if let Err(child) = adopt(id, &cancel, spawn(&launcher)?) {
-        end_in_background(child);
-        return Err(cancelled_note());
+    match with_power(|power| spawn_into(power, id, &cancel, &launcher)) {
+        Ok(()) => {}
+        Err(Some(error)) => return Err(error),
+        Err(None) => return Err(cancelled_note()),
     }
     let deadline = std::time::Instant::now() + START_TIMEOUT;
     loop {
@@ -887,14 +941,14 @@ mod tests {
             with_power(|p| p.starting.remove(id));
         }
 
-        #[test]
-        fn shutdown_waits_for_the_whole_group_not_just_the_launcher() {
+        /// A launcher that exits on SIGTERM while its worker ignores SIGTERM, started and waited
+        /// on until the worker is up. Returns the launcher process and its temp folder.
+        fn stubborn(tag: &str) -> (std::process::Child, PathBuf) {
             use std::os::unix::fs::PermissionsExt;
-            let dir = std::env::temp_dir().join(format!("consilium-localpower-group-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("consilium-localpower-{tag}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let script = dir.join("stubborn-server");
             let ready = dir.join("worker-ready");
-            // The launcher exits on SIGTERM; its worker ignores SIGTERM and would outlive it.
             let body = format!(
                 "#!/bin/sh\nperl -e '$SIG{{TERM}}=\"IGNORE\"; open(F, \">\", \"{}\"); close(F); sleep 60' &\nsleep 60\n",
                 ready.display()
@@ -902,7 +956,6 @@ mod tests {
             std::fs::write(&script, body).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             let child = spawn(&Launcher::Program(script)).unwrap();
-            let pgid = child.id();
             // Wait until the worker is ignoring SIGTERM (a busy runner can take seconds to start it).
             for _ in 0..300 {
                 if ready.exists() {
@@ -911,9 +964,114 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
             }
             assert!(ready.exists(), "the worker never started");
+            (child, dir)
+        }
+
+        /// Ends only the launcher, leaving its SIGTERM-ignoring worker running in the group.
+        fn launcher_exits(child: &mut std::process::Child) {
+            // SAFETY: SIGKILL to the launcher process this test spawned.
+            unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+            let _ = child.wait();
+        }
+
+        #[test]
+        fn shutdown_waits_for_the_whole_group_not_just_the_launcher() {
+            let (child, dir) = stubborn("group");
+            let pgid = child.id();
             assert!(group_alive(pgid));
             end(child);
             assert!(!group_alive(pgid), "the worker must not survive the launcher");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Quitting first: a start can no longer spawn, so no process exists for exit to miss.
+        #[test]
+        fn a_start_cannot_spawn_once_quitting_has_drained() {
+            let mut power = Power::default();
+            let cancel = Arc::new(AtomicBool::new(false));
+            power.starting.insert("qwen-test-late".into(), Starting { cancel: cancel.clone(), process: None });
+            assert!(drain_for_exit(&mut power).is_empty());
+            let dir = std::env::temp_dir().join(format!("consilium-localpower-late-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("spawned");
+            let script = dir.join("late-server");
+            std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(matches!(spawn_into(&mut power, "qwen-test-late", &cancel, &Launcher::Program(script)), Err(None)));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!marker.exists(), "nothing may be spawned after quitting drained the starts");
+            assert!(power.starting["qwen-test-late"].process.is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Spawning first: the process is owned by the start entry the moment it exists, so the
+        /// next thing to take the lock (here, quitting) ends it.
+        #[test]
+        fn a_spawned_start_is_owned_before_quitting_can_run() {
+            let mut power = Power::default();
+            let cancel = Arc::new(AtomicBool::new(false));
+            power.starting.insert("qwen-test-owned".into(), Starting { cancel: cancel.clone(), process: None });
+            let script = std::env::temp_dir().join(format!("consilium-localpower-owned-{}", std::process::id()));
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            spawn_into(&mut power, "qwen-test-owned", &cancel, &Launcher::Program(script.clone())).unwrap();
+            let children = drain_for_exit(&mut power);
+            assert_eq!(children.len(), 1);
+            let pgid = children[0].id();
+            for child in children {
+                end(child);
+            }
+            assert!(!group_alive(pgid));
+            let _ = std::fs::remove_file(&script);
+        }
+
+        /// A launcher that exits by itself leaves a worker ignoring SIGTERM: prune keeps owning
+        /// the group, and quitting force-stops it.
+        #[test]
+        fn quitting_ends_a_stubborn_worker_whose_launcher_exited() {
+            let (mut child, dir) = stubborn("pruned-exit");
+            let pgid = child.id();
+            launcher_exits(&mut child);
+            let mut power = Power::default();
+            power.servers.insert("loopback:65006".into(), Server { child: Some(child), _registered: None, users: vec!["a".into()] });
+            power.members.insert("a".into(), "loopback:65006".into());
+            prune(&mut power);
+            assert!(power.servers.is_empty() && power.members.is_empty());
+            assert_eq!(power.dying.len(), 1, "the surviving group must stay owned");
+            assert!(group_alive(pgid), "the worker ignored SIGTERM");
+            for child in drain_for_exit(&mut power) {
+                end(child);
+            }
+            assert!(!group_alive(pgid), "quitting must force-stop the worker");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Without quitting, a later prune force-stops the stubborn worker after the grace.
+        #[test]
+        fn prune_force_stops_a_stubborn_worker_after_its_grace() {
+            let (mut child, dir) = stubborn("pruned-grace");
+            let pgid = child.id();
+            launcher_exits(&mut child);
+            let mut power = Power::default();
+            power.servers.insert("loopback:65007".into(), Server { child: Some(child), _registered: None, users: vec!["a".into()] });
+            prune(&mut power);
+            assert!(group_alive(pgid));
+            std::thread::sleep(STUBBORN_GRACE + Duration::from_millis(100));
+            prune(&mut power);
+            assert!(power.dying.is_empty());
+            for _ in 0..30 {
+                if !group_alive(pgid) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(!group_alive(pgid), "the worker must be force-stopped after its grace");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
