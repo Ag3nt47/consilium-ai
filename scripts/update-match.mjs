@@ -16,7 +16,6 @@ const FRONTEND_OS_RE =
   /\bOS\s*[!=]==?\s*["'](?:mac|windows|linux)["']|\bnavigator\.(?:platform|userAgent)\b|\bprocess\.platform\b/g;
 const RUST_OS_RE =
   /#\[cfg(?:_attr)?\([^)]*(?:macos|windows|linux|unix)[^)]*\)|cfg!\([^)]*(?:macos|windows|linux|unix)[^)]*\)/g;
-const RUST_TEST_MOD_RE = /\n#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+/;
 
 function walkFiles(dir, predicate, out = []) {
   if (!existsSync(dir)) return out;
@@ -33,12 +32,6 @@ function walkFiles(dir, predicate, out = []) {
 
 function toPosix(p) {
   return p.split("\\").join("/");
-}
-
-/** Strips trailing inline unit-test module and comments isn't needed for structural #[cfg] scan. */
-function nonTestRustSource(text) {
-  const match = RUST_TEST_MOD_RE.exec(text);
-  return match ? text.slice(0, match.index) : text;
 }
 
 /** Extracts the `tauri::generate_handler![...]` body from lib.rs and checks for #[cfg] gates inside it. */
@@ -140,7 +133,7 @@ export function analyzeParity(rootDir, manifest) {
   const seenBackend = new Set();
   for (const full of rsFiles) {
     const rel = toPosix(relative(root, full));
-    const text = nonTestRustSource(readFileSync(full, "utf8"));
+    const text = readFileSync(full, "utf8");
     const matches = text.match(RUST_OS_RE) ?? [];
     if (!matches.length) continue;
     seenBackend.add(rel);
@@ -170,7 +163,7 @@ export function analyzeParity(rootDir, manifest) {
     if (!existsSync(join(root, rel))) {
       errors.push(`Stale backend manifest entry (file missing): ${rel}`);
     } else if (!seenBackend.has(rel)) {
-      errors.push(`Stale backend manifest entry (no non-test OS checks remain): ${rel}`);
+      errors.push(`Stale backend manifest entry (no OS checks remain): ${rel}`);
     }
   }
   for (const rel of Object.keys(manifest.backend?.maxChecks ?? {})) {

@@ -1500,8 +1500,7 @@ fn running_commands() -> Vec<String> {
 
 /// "Always run" (Settings): once the human turned it on, command boxes in a reply from a
 /// Whether an incoming event is a fresh local AI message whose command boxes may auto-run here.
-/// Messages relayed from a linked computer (`via.is_some()`) run on that computer; local AI
-/// replies in a mirrored chat (`via.is_none()`) still auto-run natively on this host.
+/// Relayed events never qualify. The caller also keeps command execution in chats this computer owns.
 fn should_auto_run_event(e: &Event, now_ms: u64) -> bool {
     e.kind == "message"
         && e.sender != "human"
@@ -1515,7 +1514,7 @@ fn should_auto_run_event(e: &Event, now_ms: u64) -> bool {
 /// Boxes that need admin rights, install software or that Consilium refuses still wait for the
 /// human (`runcmd::auto_runnable`).
 fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
-    if !should_auto_run_event(e, store::now_ms()) {
+    if peer_sync::is_mirror(&e.conversation) || !should_auto_run_event(e, store::now_ms()) {
         return;
     }
     let blocks = runcmd::fenced_blocks(&e.text);
@@ -1576,6 +1575,9 @@ fn catch_up_chat_auto_run(engine: Arc<Engine>, conversation: String) {
 /// arrives, so ones posted while it was off would otherwise wait for a click forever. A note names
 /// them first and they start after `autocontinue::DELAY_SECS`, so the human can Deny any of them.
 fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
+    if peer_sync::is_mirror(&conversation) {
+        return;
+    }
     reconcile_unknown_outcomes(&engine, &conversation);
     let started = engine.data.join("run-started");
     let Ok(events) = engine.store.load(&conversation) else {

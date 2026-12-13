@@ -129,6 +129,24 @@ test("detects a new backend OS gate inside an already registered adapter", () =>
   }
 });
 
+test("detects a production OS gate after an inline Rust test module", () => {
+  const dir = makeFixtureRepo();
+  try {
+    writeFileSync(
+      join(dir, "src-tauri", "src", "adapter.rs"),
+      '#[cfg(windows)]\npub fn existing() {}\n#[cfg(test)]\nmod tests {}\n#[cfg(target_os = "macos")]\npub fn added() {}\n',
+    );
+    const manifest = structuredClone(baseManifest);
+    manifest.backend.osFiles["src-tauri/src/adapter.rs"] = "Existing platform adapter.";
+    manifest.backend.maxChecks["src-tauri/src/adapter.rs"] = 1;
+    const result = analyzeParity(dir, manifest);
+    assert.equal(result.ok, false);
+    assert.ok(result.errors.some((error) => error.includes("Backend OS gate grew in src-tauri/src/adapter.rs")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("release preflight runs Update Match before installer preparation", () => {
   const workflow = readFileSync(join(rootDir, ".github", "workflows", "release.yml"), "utf8");
   const parity = workflow.indexOf("node scripts/update-match.mjs");
