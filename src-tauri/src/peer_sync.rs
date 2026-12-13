@@ -1932,10 +1932,12 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
             waking.from_linked(conversation, e, may_start)
         },
     ));
-    let board_ui = engine.ui.clone();
-    let _ = s
-        .board_change
-        .set(Box::new(move || board_ui.task_board_changed()));
+    let board_engine = engine.clone();
+    let _ = s.board_change.set(Box::new(move || {
+        board_engine.ui.task_board_changed();
+        // A linked computer may have finished the last task: run the completion check here.
+        board_engine.board_changed(None);
+    }));
     // Sends conversations a linked computer doesn't have yet, now and whenever one is paired.
     let engine = engine.clone();
     let spawner = engine.clone();

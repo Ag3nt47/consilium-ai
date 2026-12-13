@@ -675,6 +675,7 @@ async fn tasks_apply(state: State<'_, AppState>, id: String, op: tasks::Op) -> R
             engine.ui.task_board_changed();
             engine.note(&id, &note)?;
             peer_sync::share_board(&id);
+            engine.board_changed(Some(&id));
         }
         Ok(tasks::load(dir, &id))
     }).await
