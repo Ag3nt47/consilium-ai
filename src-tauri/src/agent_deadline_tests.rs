@@ -106,6 +106,8 @@ async fn stderr_between_stdout_chunks_does_not_break_progress() {
 
 #[tokio::test]
 async fn a_completed_claude_result_survives_a_cli_shutdown_hang() {
+    // Compile the fixture first so a cold rustc run on a loaded machine is not timed.
+    native_fixture();
     let started = std::time::Instant::now();
     let reply = fixture("result-hang", FIXTURE_IDLE, &CancellationToken::new(), None)
         .await
