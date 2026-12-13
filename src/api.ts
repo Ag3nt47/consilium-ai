@@ -239,6 +239,20 @@ export interface ConversationSyncStatus {
   synced: boolean;
 }
 
+/** The canonical newest chat chosen after linked computers finish reconnect reconciliation. */
+export interface ReconnectFocus {
+  conversation: string;
+  updated: number;
+}
+
+/** Device reconnect and its bounded chat/task catch-up lifecycle. */
+export interface ReconnectSyncStatus {
+  node: string;
+  peer: string;
+  phase: "syncing" | "complete" | "failed";
+  detail: string;
+}
+
 /** How much an AI may do in a conversation's project folder. */
 export type Access = "chat" | "read" | "edit" | "own" | "unrestricted";
 
@@ -1010,10 +1024,21 @@ export type DeletedMessage = { conversation: string; id: string };
 
 /** A message deleted on a linked computer, so an open chat can drop it straight away. */
 export function onRetracted(fn: (deleted: DeletedMessage) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
   return listen<DeletedMessage>("consilium://retracted", (msg) => {
     markDeleted(msg.payload.id);
     fn(msg.payload);
   });
+}
+
+export function onReconnectFocus(fn: (focus: ReconnectFocus) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<ReconnectFocus>("consilium://reconnect-focus", (msg) => fn(msg.payload));
+}
+
+export function onReconnectSync(fn: (status: ReconnectSyncStatus) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<ReconnectSyncStatus>("consilium://reconnect-sync", (msg) => fn(msg.payload));
 }
 
 export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {
