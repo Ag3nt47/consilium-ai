@@ -1475,10 +1475,30 @@ fn refusal_marker(text: &str) -> Option<usize> {
         .min()
 }
 
-fn refused_tool_partial(text: &str) -> Option<&str> {
+fn refused_tool_partial(text: &str) -> Option<String> {
     let marker = refusal_marker(text)?;
     let partial = text[..marker].trim();
-    (!partial.is_empty()).then_some(partial)
+    if partial.is_empty() {
+        return None;
+    }
+    // Partial provider output was never accepted as the turn's reply. Preserve its prose so the
+    // recovery does not repeat completed reasoning, but never put an attempted command box back
+    // into the model prompt where it could be echoed and auto-run as if it were newly requested.
+    let mut cleaned = String::new();
+    let mut fenced = false;
+    for line in partial.lines() {
+        if line.trim_start().starts_with("```") {
+            if !fenced {
+                cleaned.push_str("[command box omitted from recovery context]\n");
+            }
+            fenced = !fenced;
+        } else if !fenced {
+            cleaned.push_str(line);
+            cleaned.push('\n');
+        }
+    }
+    let cleaned = cleaned.trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
 fn refused_tools(detail: &str) -> &str {
@@ -4066,7 +4086,7 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
 {"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#;
         let partial = antigravity_reply(partial).unwrap();
         assert!(partial.starts_with("Checking\n\n"), "{partial}");
-        assert_eq!(refused_tool_partial(&partial), Some("Checking"));
+        assert_eq!(refused_tool_partial(&partial).as_deref(), Some("Checking"));
         let retry = retry_prompt_for_turn(
             Kind::Antigravity,
             "original conversation",
@@ -4076,6 +4096,19 @@ claude-sonnet-4-6\tClaude Sonnet 4.6";
         assert!(retry.contains("original conversation"), "{retry}");
         assert!(retry.contains("PARTIAL ANSWER FROM THE INTERRUPTED ATTEMPT:\nChecking"), "{retry}");
         assert!(retry.contains("command box"), "{retry}");
+        let partial_with_box = format!(
+            "Inspected the repository.\n```bash\ngit status\n```\nFound one issue.\n\n{ANTIGRAVITY_REFUSED_TOOL_PREFIX}Bash), so this attempt could not finish.]"
+        );
+        let retry = retry_prompt_for_turn(
+            Kind::Antigravity,
+            "original conversation",
+            &Ok(AgentReply { text: partial_with_box, usage: None, model: None }),
+        )
+        .unwrap();
+        assert!(retry.contains("Inspected the repository."), "{retry}");
+        assert!(retry.contains("Found one issue."), "{retry}");
+        assert!(retry.contains("[command box omitted from recovery context]"), "{retry}");
+        assert!(!retry.contains("git status") && !retry.contains("```"), "{retry}");
         let failed = r#"{"event":"result","result":{"status":"ERROR","response":"","error":"authentication failed or timed out"}}"#;
         assert_eq!(antigravity_reply(failed).unwrap_err(), "authentication failed or timed out (ERROR)");
         let failed_after_text = r#"{"event":"step_update","step_update":{"text_delta":"Partial"}}
