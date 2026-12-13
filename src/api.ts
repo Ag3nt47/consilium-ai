@@ -223,6 +223,13 @@ export interface Attachment {
   text_path?: string | null;
 }
 
+export interface AttachmentPreview {
+  kind: "image" | "text";
+  /** Data URL for an image, inert plain text for a document. */
+  content: string;
+  truncated: boolean;
+}
+
 export interface Conversation {
   id: string;
   title: string;
@@ -772,6 +779,7 @@ const appApi = {
   removeMessage: (id: string, event: string) => invoke<void>("delete_message", { id, event }),
   exportMarkdown: (id: string) => invoke<string>("export_markdown", { id }),
   saveMaterial: (path: string, content: string) => invoke<void>("save_material", { path, content }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
   send: (id: string, text: string, targets: string[], rounds: number, interrupt = false, attachments: Attachment[] = []) =>
@@ -782,6 +790,7 @@ const appApi = {
   attachData: (id: string, name: string, data: number[]) => invoke<Attachment>("attach_data", { id, name, data }),
   attachClipboardImage: (id: string) => invoke<Attachment>("attach_clipboard_image", { id }),
   openAttachment: (id: string, attachment: Attachment) => invoke<void>("open_attachment", { id, attachment }),
+  previewAttachment: (id: string, attachment: Attachment) => invoke<AttachmentPreview>("preview_attachment", { id, attachment }),
   /** Opens an installed app by name, after the human confirms a spoken "open <app>". */
   openApp: (name: string) => invoke<void>("open_app", { name }),
   /** Runs command box `index` of AI message `eventId` once; its output goes to that AI as your message. */

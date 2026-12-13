@@ -855,10 +855,13 @@ masks the output of a preceding step (such as a delete).",
     s.push_str(
         "\n\nGenerative materials: when the human asks for an infographic, diagram, dashboard, card, report, or custom \
 UI in chat, you may emit one closed `material` fence containing exactly one JSON object: \
-{\"version\":1,\"title\":\"...\",\"format\":\"html|svg|markdown|json|text\",\"content\":\"...\",\"height\":420,\"filename\":\"optional.ext\"}. \
+{\"version\":1,\"title\":\"...\",\"format\":\"html|svg|markdown|json|text|link\",\"content\":\"...\",\"height\":420,\"filename\":\"optional.ext\"}. \
 Use a `strata` fence as an alias only when identifying Strata-generated output. HTML and SVG are passive: no scripts, \
 event handlers, forms, frames, remote URLs, or external assets; use inline CSS and embedded data images. Consilium \
-keeps the material in the transcript, previews it only after the human clicks Preview, and exports validated content.",
+keeps the material in the transcript, previews it only after the human clicks Preview or Open window, and exports \
+validated content. Use SVG for pictures, diagrams, and offline maps; Markdown for documents; HTML for example websites \
+and dashboards; and `link` with one HTTPS URL for an external website or live map. A link stays an offline card until \
+the human explicitly clicks Load live to embed it in a sandboxed chat frame, or Open website to use their browser.",
     );
     if matches!(ctx.access, Access::Own | Access::Unrestricted) {
         s.push_str(
