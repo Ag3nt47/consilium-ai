@@ -2225,13 +2225,17 @@ fn windows_paths_equal(left: &Path, right: &Path) -> bool {
 #[cfg(windows)]
 fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32), String> {
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
+    };
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FileRenameInfoEx, GetFileInformationByHandle, SetFileInformationByHandle,
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-        FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
     };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
     if destination.exists() {
         return Err("refused an existing destination".into());
@@ -2307,7 +2311,11 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
     let destination_handle = unsafe {
         CreateFileW(
             destination_parent_wide.as_ptr(),
-            FILE_LIST_DIRECTORY | READ_CONTROL,
+            FILE_LIST_DIRECTORY
+                | FILE_TRAVERSE
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE
+                | READ_CONTROL,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -2376,21 +2384,19 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
             .len()
             .checked_mul(std::mem::size_of::<u16>())
             .ok_or("the Windows quarantine destination is too long")?;
-        let total_bytes = std::mem::size_of::<FILE_RENAME_INFO>()
-            .checked_add(name_bytes.saturating_sub(std::mem::size_of::<u16>()))
+        let total_bytes = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName)
+            .checked_add(name_bytes)
             .ok_or("the Windows quarantine rename request is too large")?;
         if name_bytes > u32::MAX as usize || total_bytes > u32::MAX as usize {
             return Err("the Windows quarantine destination is too long".into());
         }
-        // `Vec<usize>` supplies the alignment required by FILE_RENAME_INFO while still giving us
-        // room for its variable-length UTF-16 file name.
+        // `Vec<usize>` supplies the alignment required by FILE_RENAME_INFORMATION while still
+        // giving us room for its variable-length UTF-16 file name.
         let words = total_bytes.div_ceil(std::mem::size_of::<usize>());
         let mut buffer = vec![0_usize; words];
-        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
         unsafe {
-            // FileRenameInfoEx is the documented extended class for a handle-relative target.
-            // Zero flags preserve the no-overwrite behavior.
-            (*info).Anonymous.Flags = 0;
+            (*info).Anonymous.ReplaceIfExists = false;
             (*info).RootDirectory = destination_handle;
             (*info).FileNameLength = name_bytes as u32;
             std::ptr::copy_nonoverlapping(
@@ -2399,13 +2405,23 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
                 destination_wide.len(),
             );
         }
-        if unsafe {
-            SetFileInformationByHandle(handle, FileRenameInfoEx, info.cast(), total_bytes as u32)
-        } == 0
-        {
+        let mut io_status = IO_STATUS_BLOCK::default();
+        // NtSetInformationFile is Windows' documented handle-relative rename path. Keeping both
+        // handles open makes the destination immune to ancestor junction swaps and avoids the
+        // invalid-parameter failure produced by FileRenameInfoEx on supported Windows runners.
+        let status = unsafe {
+            NtSetInformationFile(
+                handle,
+                &mut io_status,
+                info.cast(),
+                total_bytes as u32,
+                FileRenameInformation,
+            )
+        };
+        if status < 0 {
             return Err(format!(
-                "couldn't atomically move the Windows quarantine item (error {})",
-                unsafe { GetLastError() }
+                "couldn't atomically move the Windows quarantine item (NTSTATUS 0x{:08X})",
+                status as u32
             ));
         }
         Ok((0, 0, 0))
