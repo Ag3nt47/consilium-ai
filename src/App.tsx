@@ -4,7 +4,7 @@ import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
-import { mergeConversationEvent, mergeConversationEvents } from "./conversation-events.mjs";
+import { mergeConversationEvent, mergeConversationEvents, markDeleted } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement, resetsAvailableLabel } from "./reset-forecast.mjs";
 import { BING_MAX_INDEX, formatBingDate, stepWallpaperIndex, wallpaperDayLabel } from "./wallpaper-nav.mjs";
@@ -25,6 +25,7 @@ import {
   onActivity,
   onEvent,
   onHistory,
+  onRetracted,
   onTurn,
   onQuickSummon,
   senderName,
@@ -2162,11 +2163,19 @@ export default function App() {
         if (currentRef.current) api.switchedOff(currentRef.current).then(setOffHere).catch(() => setOffHere([]));
       }
     });
-    const unHistory = onHistory((batch) => {
-      const recovered = batch.filter((event) => event.conversation === currentRef.current);
-      if (recovered.length) setEvents((previous) => mergeConversationEvents(previous, recovered));
-      void refreshAfterEvent();
-    });
+    const unHistory = Promise.all([
+      onHistory((batch) => {
+        const recovered = batch.filter((event) => event.conversation === currentRef.current);
+        if (recovered.length) setEvents((previous) => mergeConversationEvents(previous, recovered));
+        void refreshAfterEvent();
+      }),
+      // A deletion from a linked computer leaves the open chat now, not on reopen.
+      onRetracted((deleted) => {
+        if (deleted.conversation === currentRef.current) {
+          setEvents((previous) => previous.filter((event) => event.id !== deleted.id));
+        }
+      }),
+    ]).then(([history, retracted]) => () => { history(); retracted(); });
     const un2 = onTurn((t) => {
       if (t.conversation === currentRef.current) {
         turnUpdatesRef.current += 1;
@@ -4286,7 +4295,7 @@ export default function App() {
                         setArmedDelete(null);
                         const conversation = current;
                         api.removeMessage(conversation, e.id)
-                          .then(() => setEvents((prev) => prev.filter((item) => item.id !== e.id)))
+                          .then(() => { markDeleted(e.id); setEvents((prev) => prev.filter((item) => item.id !== e.id)); })
                           .catch((err) => setError(String(err)));
                       }}
                     >

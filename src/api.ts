@@ -1,3 +1,4 @@
+import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
 import type { CiStatus } from "./projects";
 import { invoke } from "@tauri-apps/api/core";
@@ -1003,6 +1004,16 @@ export function onConversationSyncChanged(fn: () => void): Promise<UnlistenFn> {
 export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen<ChatEvent[]>("consilium://history", (msg) => fn(msg.payload));
+}
+
+export type DeletedMessage = { conversation: string; id: string };
+
+/** A message deleted on a linked computer, so an open chat can drop it straight away. */
+export function onRetracted(fn: (deleted: DeletedMessage) => void): Promise<UnlistenFn> {
+  return listen<DeletedMessage>("consilium://retracted", (msg) => {
+    markDeleted(msg.payload.id);
+    fn(msg.payload);
+  });
 }
 
 export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {

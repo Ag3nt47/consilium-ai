@@ -2241,8 +2241,14 @@ pub fn run() {
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
             let deleting = app.state::<AppState>().engine.clone();
+            let retract_emitter = app.handle().clone();
             peer_sync::on_retracted(move |id, gone| {
-                if let Err(error) = apply_deletion(&deleting, id, gone) { eprintln!("linked deletion: {error}"); }
+                // Tell an open window first, so a queued history batch can't show it again.
+                let window = retract_emitter.clone();
+                let deleted = serde_json::json!({ "conversation": id, "id": gone.id });
+                let _ = retract_emitter.run_on_main_thread(move || {
+                    let _ = window.emit("consilium://retracted", &deleted);
+                });                if let Err(error) = apply_deletion(&deleting, id, gone) { eprintln!("linked deletion: {error}"); }
             });
             let emitter = app.handle().clone();
             peer_sync::set_sync_notifier(Box::new(move || {
