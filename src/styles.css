@@ -4496,6 +4496,11 @@ button.attachment {
    windows the cards get more compact. From the fifth AI the list scrolls in its own box. */
 .sidebar .agents:not(.many) { flex: 0 0 auto; min-height: 0; }
 .agent-list:not(.scrolls) { flex: none; overflow: hidden; }
+/* The list clips (it scrolls when the council is tall), so give hovered cards room for their
+   outline and glow; the negative margin keeps the cards where they were. */
+.sidebar .agent-list { padding: 4px; margin: -4px; }
+.sidebar .agent-list.scrolls { padding-right: 7px; }
+.sidebar .agent:hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) { box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent), 0 0 4px color-mix(in srgb, var(--accent) 45%, transparent); }
 .conversations { min-height: min(56px, 8vh); }
 @media (max-height: 820px) {
   .sidebar { gap: 8px; padding-top: 10px; padding-bottom: 10px; }
@@ -5281,16 +5286,18 @@ button.attachment {
 
 [data-theme="glass"] .agent {
   padding: 10px 12px;
-  transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 220ms ease, box-shadow 220ms ease;
+  transition: border-color 220ms ease, box-shadow 220ms ease;
 }
 
-[data-theme="glass"] .agent:hover:not(:has(:is(button, input, select, a):hover)) {
-  transform: translateY(-2px);
+/* No lift on hover: a translated glass card inside the council's clipping scroller was torn by
+   WebKit (right edge and lower half cut off while the pointer was over it), and its 44px drop
+   shadow was clipped anyway. The glow stays small enough to fit the list's padding. */
+[data-theme="glass"] .sidebar .agent:hover:not(:has(:is(button, input, select, a):hover)) {
   border-color: rgba(255, 255, 255, 0.28);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.25),
-    0 22px 44px rgba(0, 0, 0, 0.34),
-    0 0 28px color-mix(in srgb, var(--accent) 12%, transparent);
+    0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent),
+    0 0 6px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 [data-theme="glass"] :is(.brand-version, .tokens-tag, .usage-label, .usage-forecast, .pc-pressure-val, .pc-pressure-sub, .wifi-strength, .when, .agent-load, .task-chip-count, .ci-badge, .pv-tab) {
@@ -5687,10 +5694,6 @@ button.attachment {
   [data-theme="retro84"] :is(.agent, .msg, .btn, .chip) {
     transition: none;
     animation: none;
-  }
-
-  [data-theme="glass"] .agent:hover:not(:has(:is(button, input, select, a):hover)) {
-    transform: none;
   }
 
   [data-theme="netrunner"] .agent-working .dot-working::after {
