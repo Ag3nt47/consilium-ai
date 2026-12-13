@@ -340,6 +340,33 @@ mod tests {
     }
 
     #[test]
+    fn auto_run_event_eligibility_allows_local_events_and_skips_relayed_via() {
+        let now = 200_000;
+        let mut local = crate::store::Event {
+            id: "1".into(),
+            seq: 1,
+            ts: now - 1_000,
+            conversation: "c".into(),
+            sender: "gemini".into(),
+            kind: "message".into(),
+            to: vec![],
+            text: "```powershell\nGet-Date\n```".into(),
+            requests: vec![],
+            add_ai: vec![],
+            seen: vec![],
+            usage: None,
+            attachments: vec![],
+            via: None,
+        };
+        assert!(super::should_auto_run_event(&local, now));
+        local.via = Some("Lukes-MBP".into());
+        assert!(!super::should_auto_run_event(&local, now), "remote relayed events must run on their own computer");
+        local.via = None;
+        local.ts = now - 120_001;
+        assert!(!super::should_auto_run_event(&local, now), "old events wait for manual Run or catch-up");
+    }
+
+    #[test]
     fn agents_sort_members_first_then_catalogue_order() {
         let members = vec!["claude".to_string(), "gpt".to_string()];
         // Arrival order of the parallel checks varies; the result must not.
@@ -473,7 +500,7 @@ fn set_chat_auto_run(state: State<AppState>, conversation: String, on: bool) -> 
     };
     let _ = state.engine.note(&conversation, text);
     if now {
-        catch_up_auto_run(state.engine.clone(), conversation.clone());
+        catch_up_chat_auto_run(state.engine.clone(), conversation.clone());
     }
     Ok(now)
 }
@@ -1467,16 +1494,23 @@ fn running_commands() -> Vec<String> {
 }
 
 /// "Always run" (Settings): once the human turned it on, command boxes in a reply from a
+/// Whether an incoming event is a fresh local AI message whose command boxes may auto-run here.
+/// Messages relayed from a linked computer (`via.is_some()`) run on that computer; local AI
+/// replies in a mirrored chat (`via.is_none()`) still auto-run natively on this host.
+fn should_auto_run_event(e: &Event, now_ms: u64) -> bool {
+    e.kind == "message"
+        && e.sender != "human"
+        && e.sender != "consilium"
+        && e.via.is_none()
+        && e.text.contains("```")
+        && now_ms.saturating_sub(e.ts) <= 120_000
+}
+
 /// Full-capacity AI run without a Run click, one after another, each reporting back as Run does.
 /// Boxes that need admin rights, install software or that Consilium refuses still wait for the
 /// human (`runcmd::auto_runnable`).
 fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
-    if e.kind != "message" || e.sender == "human" || e.sender == "consilium" || !e.text.contains("```") {
-        return;
-    }
-    // Only replies arriving now: an old box shown again (a reload, another process's log) waits
-    // for the human, and a conversation another computer owns runs its commands there.
-    if store::now_ms().saturating_sub(e.ts) > 120_000 || peer_sync::is_mirror(&e.conversation) {
+    if !should_auto_run_event(e, store::now_ms()) {
         return;
     }
     let blocks = runcmd::fenced_blocks(&e.text);
@@ -1525,14 +1559,18 @@ fn run_in_turn(engine: Arc<Engine>, e: &Event, runnable: Vec<usize>) {
     });
 }
 
+/// Catches up both waiting local command boxes and pending ordinary `REQUEST:` approvals
+/// when Auto-run is enabled or when Consilium starts with Auto-run already on.
+fn catch_up_chat_auto_run(engine: Arc<Engine>, conversation: String) {
+    catch_up_auto_run(engine.clone(), conversation.clone());
+    engine.schedule_auto_continue(&conversation);
+}
+
 /// When Auto-run is turned on in a chat, runs the AI boxes posted recently that
 /// are still waiting (under `autocontinue::CATCH_UP_MS` old): auto-run only sees a box as it
 /// arrives, so ones posted while it was off would otherwise wait for a click forever. A note names
 /// them first and they start after `autocontinue::DELAY_SECS`, so the human can Deny any of them.
 fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
-    if crate::peer_sync::is_mirror(&conversation) {
-        return;
-    }
     reconcile_unknown_outcomes(&engine, &conversation);
     let started = engine.data.join("run-started");
     let Ok(events) = engine.store.load(&conversation) else {
@@ -2198,7 +2236,7 @@ pub fn run() {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     for c in engine.store.list() {
                         if auto_run::is_on(engine.store.dir(), &c.id) {
-                            catch_up_auto_run(engine.clone(), c.id);
+                            catch_up_chat_auto_run(engine.clone(), c.id);
                         }
                     }
                 });

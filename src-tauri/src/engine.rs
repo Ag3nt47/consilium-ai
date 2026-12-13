@@ -725,7 +725,7 @@ impl Engine {
     /// After a turn ends, waits a little (so the human can step in), then starts another round if
     /// the task board still has open work. See `autocontinue`.
     /// With Auto-continue off, the same call only runs the completion check.
-    fn schedule_auto_continue(self: &Arc<Self>, conv: &str) {
+    pub(crate) fn schedule_auto_continue(self: &Arc<Self>, conv: &str) {
         let engine = self.clone();
         let conv = conv.to_string();
         let wait = crate::autocontinue::delay_secs(crate::auto_run::is_on(self.store.dir(), &conv));
@@ -2789,6 +2789,47 @@ mod tests {
         assert!(!app.busy(&conv));
         assert_eq!(said(&app, &conv).len(), 2, "the same approval is never redispatched");
         assert!(crate::auto_run::is_on(app.store.dir(), &conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enabling_auto_run_after_pause_approves_ordinary_requests_but_keeps_installs_pending() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("auto-run catch-up approvals").unwrap().id;
+        app.store.append(&conv, "claude", "message", vec![], "REQUEST: continue this work?").unwrap();
+        app.store
+            .append(
+                &conv,
+                "gpt",
+                "message",
+                vec![],
+                "REQUEST: Install jq? INSTALL_COMMAND_JSON: \"pip3 install jq==1.0\"",
+            )
+            .unwrap();
+        // Auto-continue paused while Auto-run was off.
+        app.auto_continue(&conv);
+        until_idle(&[&app, &term], &conv).await;
+        assert!(
+            app.store
+                .load(&conv)
+                .unwrap()
+                .iter()
+                .any(|e| e.sender == council::CONSILIUM && e.text.starts_with("Auto-continue paused")),
+            "auto-continue should pause before auto-run is enabled"
+        );
+        // Turning Auto-run on catches up pending ordinary requests without approving installs.
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        app.auto_continue(&conv);
+        until_idle(&[&app, &term], &conv).await;
+        let events = app.store.load(&conv).unwrap();
+        assert!(
+            events.iter().any(|e| e.sender == council::CONSILIUM && e.text.contains("Approved: continue this work?")),
+            "ordinary pending request must be auto-approved once auto-run is enabled"
+        );
+        assert!(
+            !events.iter().any(|e| e.text.contains("Approved: Install jq?")),
+            "install request must still require manual human approval"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
