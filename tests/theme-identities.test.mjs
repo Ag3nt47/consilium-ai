@@ -48,3 +48,12 @@ test("theme identities remain local and reduced-motion aware", () => {
   assert.match(app, /name:\s*"Netrunner"[\s\S]*Tactical cyberdeck HUD/);
   assert.match(app, /name:\s*"Retro '84"[\s\S]*Synthwave CRT/);
 });
+
+test("GlassOS applies accent hover glow across left-sidebar boxes", () => {
+  assert.match(
+    css,
+    /\[data-theme="glass"\] \.sidebar :is\(\.system-status, \.conv, \.chat-select-btn, \.btn, \.btn\.primary, \.btn\.on, \.task-summary, \.task-item, \.task-current\):hover:not\(:disabled\)[\s\S]*box-shadow:[\s\S]*0 0 12px color-mix/,
+  );
+  assert.match(css, /\[data-theme="glass"\] \.chat-select-panel \.conv:hover/);
+  assert.match(css, /\[data-theme="glass"\] \.sidebar \.conversations,[\s\S]*padding:\s*4px;\s*margin:\s*-4px;/);
+});
