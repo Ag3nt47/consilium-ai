@@ -282,7 +282,7 @@ mod tests {
         // deleted message the newest one and stopped this turn.
         store.append(&c, "human", "message", vec![], "new ask").unwrap();
         store.append(&c, "consilium", "system", vec![], "Tasks: Claude added #8 New thing.").unwrap();
-        let (later, started) = super::deletion_scope(&store.load(&c).unwrap(), gone.seq);
+        let (later, started) = super::deletion_scope(&store.load(&c).unwrap(), &gone);
         assert!(later, "the newer human message is seen after the tombstone");
         assert_eq!(started, vec![7], "only tasks before the next human message are dropped");
 
@@ -290,7 +290,27 @@ mod tests {
         let last = store.append(&only, "human", "message", vec![], "solo").unwrap();
         store.retract(&only, &last.id).unwrap();
         store.append(&only, "consilium", "system", vec![], "Tasks: Claude added #9 Late note.").unwrap();
-        assert_eq!(super::deletion_scope(&store.load(&only).unwrap(), last.seq), (false, vec![9]));
+        assert_eq!(super::deletion_scope(&store.load(&only).unwrap(), &last), (false, vec![9]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_from_the_deleted_messages_answer_is_dropped_even_after_a_newer_message() {
+        let dir = std::env::temp_dir().join(format!("delete-provenance-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        let c = store.create("provenance").unwrap().id;
+        let old = store.append(&c, "human", "message", vec![], "old ask").unwrap();
+        let new = store.append(&c, "human", "message", vec![], "new ask").unwrap();
+        // The answer to the old ask finishes after the new ask was sent; then the newer turn.
+        store.append_note_about(&c, "consilium", "Tasks: Claude added #7 Old thing.", vec![old.id.clone()]).unwrap();
+        store.append_note_about(&c, "consilium", "Tasks: Claude added #8 New thing.", vec![new.id.clone()]).unwrap();
+        store.retract(&c, &old.id).unwrap();
+        let (later, started) = super::deletion_scope(&store.load(&c).unwrap(), &old);
+        assert!(later);
+        assert_eq!(started, vec![7], "the old answer's task goes; the newer request's task stays");
+        // Deleting the newer ask drops only its own task.
+        store.retract(&c, &new.id).unwrap();
+        assert_eq!(super::deletion_scope(&store.load(&c).unwrap(), &new), (false, vec![8]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -680,8 +700,9 @@ fn apply_deletion(engine: &Arc<engine::Engine>, id: &str, gone: &Event) -> Resul
     let finishing = engine.clone();
     let conv = id.to_string();
     let seq = gone.seq;
+    let deleted = gone.clone();
     engine.stop_for_deleted(id, seq, Box::new(move |stopped| {
-        if let Err(error) = finish_deletion(&finishing, &conv, seq, stopped) {
+        if let Err(error) = finish_deletion(&finishing, &conv, &deleted, stopped) {
             eprintln!("delete message: {error}");
         }
     }));
@@ -689,9 +710,9 @@ fn apply_deletion(engine: &Arc<engine::Engine>, id: &str, gone: &Event) -> Resul
 }
 
 /// Runs once the turn answering the deleted message (if any) has stopped.
-fn finish_deletion(engine: &Arc<engine::Engine>, id: &str, seq: u64, stopped: bool) -> Result<(), String> {
+fn finish_deletion(engine: &Arc<engine::Engine>, id: &str, gone: &Event, stopped: bool) -> Result<(), String> {
     // Reload after stopping: task notes written while the turn wound down count too.
-    let (_, started) = deletion_scope(&engine.store.load(id)?, seq);
+    let (_, started) = deletion_scope(&engine.store.load(id)?, gone);
     let dropped = tasks::cancel_for_deleted_message(engine.store.dir(), &started)?;
     engine.note(id, &deleted_message_note(stopped))?;
     if let Some(note) = dropped {
@@ -702,13 +723,23 @@ fn finish_deletion(engine: &Arc<engine::Engine>, id: &str, seq: u64, stopped: bo
     Ok(())
 }
 
-/// For a message deleted at `seq`: whether a newer human message exists, and the task numbers
-/// added by Consilium notes between it and the next human message.
-fn deletion_scope(events: &[Event], seq: u64) -> (bool, Vec<u32>) {
+/// For the deleted message `gone`: whether a newer human message exists, and the task numbers
+/// its turns added. A task note that records which message its turn answered (see
+/// `Store::append_note_about`) counts exactly when that is `gone`, wherever it sits in the
+/// journal: an answer to `gone` that finished after a newer message still counts, and an answer
+/// to the newer message never does. Notes without that record (older ones, or copies from a
+/// linked computer) count when they fall between `gone` and the next human message.
+fn deletion_scope(events: &[Event], gone: &Event) -> (bool, Vec<u32>) {
+    let seq = gone.seq;
     let human = |e: &Event| e.sender == "human" && e.kind == "message";
     let next = events.iter().filter(|e| e.seq > seq && human(e)).map(|e| e.seq).min();
+    // A copy of a message from a linked computer is known there by its original id.
+    let is_gone = |about: &String| {
+        *about == gone.id || gone.source_event.as_deref().is_some_and(|source| source.ends_with(&format!("/{about}")))
+    };
     let started = events.iter()
-        .filter(|e| e.seq > seq && next.is_none_or(|n| e.seq < n) && e.kind == "system")
+        .filter(|e| e.seq > seq && e.kind == "system")
+        .filter(|e| if e.seen.is_empty() { next.is_none_or(|n| e.seq < n) } else { e.seen.iter().any(is_gone) })
         .flat_map(|e| tasks::added_in_note(&e.text))
         .collect();
     (next.is_some(), started)

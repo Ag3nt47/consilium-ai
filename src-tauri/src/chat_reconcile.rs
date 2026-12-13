@@ -239,7 +239,7 @@ pub(super) fn poll(sync: &Sync, link: &crate::link::Link) {
             let Some(session) = link.session_generation(&node) else { continue };
             let target = sync.store.last_seq(&meta.id);
             let mut frame = Frame::new("chat_sync_probe", meta.clone(), uuid::Uuid::new_v4().to_string(), target);
-            frame.retracted = sync.retracted_sources(&meta.id, MAX_RETRACTED);
+            frame.retracted = sync.retracted_sources(&meta.id, &node, MAX_RETRACTED);
             let Ok(payload) = frame.value() else { continue };
             progress(sync, &meta.id, &node, &frame, session, false, sync.reconciliation.epoch(&meta.id));
             if link.send_connected_to(&node, PacketKind::Chat, payload).is_ok() {
@@ -620,7 +620,7 @@ pub(super) fn receive(
                 let mut request = Frame::new("chat_sync_request", sync.store.meta(&local)?, frame.request.clone(), frame.target);
                 request.conversation = frame.conversation.clone();
                 request.after = cursor.through;
-                request.retracted = sync.retracted_sources(&local, MAX_RETRACTED);
+                request.retracted = sync.retracted_sources(&local, node, MAX_RETRACTED);
                 progress(sync, &local, node, &frame, session, false, sync.reconciliation.epoch(&local));
                 drop(_receiving);
                 send(request.value()?)?;
@@ -770,7 +770,7 @@ mod tests {
     fn repair_with(owner: &Sync, mirror: &Sync, conversation: &str, mut deliver: impl FnMut(&mut Value) -> bool) -> Result<Vec<Value>, String> {
         let mut probe = Frame::new("chat_sync_probe", owner.store.meta(conversation).unwrap(),
             uuid::Uuid::new_v4().to_string(), owner.store.last_seq(conversation));
-        probe.retracted = owner.retracted_sources(conversation, MAX_RETRACTED);
+        probe.retracted = owner.retracted_sources(conversation, "mirror-node", MAX_RETRACTED);
         progress(owner, conversation, "mirror-node", &probe, 1, false, owner.reconciliation.epoch(conversation));
         let mut pending = VecDeque::from([(true, probe.value().unwrap())]);
         let mut sent = Vec::new();
@@ -821,6 +821,28 @@ mod tests {
         repair(&owner, &mirror, &conversation);
         assert_eq!(texts(&mirror, &local), ["keep"]);
         assert_eq!(texts(&owner, &conversation), ["keep"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_linked_computer_gets_every_page_of_deletions_when_polled_in_turn() {
+        let (root, owner, _mirror, conversation) = setup();
+        let total = MAX_RETRACTED + 44;
+        for i in 0..total {
+            let ask = owner.store.append(&conversation, "human", "message", vec![], &format!("ask {i}")).unwrap();
+            owner.store.retract(&conversation, &ask.id).unwrap();
+        }
+        // The poll loop asks once per connected peer, always in the same order.
+        let mut got: HashMap<&str, HashSet<String>> = HashMap::new();
+        for _ in 0..2 {
+            for peer in ["peer-a", "peer-b"] {
+                let page = owner.retracted_sources(&conversation, peer, MAX_RETRACTED);
+                assert!(page.len() <= MAX_RETRACTED, "each packet stays bounded");
+                got.entry(peer).or_default().extend(page);
+            }
+        }
+        assert_eq!(got["peer-a"].len(), total, "the first peer gets both pages");
+        assert_eq!(got["peer-b"].len(), total, "the second peer gets both pages, not only page 2");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1312,7 +1334,7 @@ mod tests {
     fn repair_until_error(owner: &Sync, mirror: &Sync, conversation: &str) -> String {
         let mut probe = Frame::new("chat_sync_probe", owner.store.meta(conversation).unwrap(),
             uuid::Uuid::new_v4().to_string(), owner.store.last_seq(conversation));
-        probe.retracted = owner.retracted_sources(conversation, MAX_RETRACTED);
+        probe.retracted = owner.retracted_sources(conversation, "mirror-node", MAX_RETRACTED);
         progress(owner, conversation, "mirror-node", &probe, 1, false, owner.reconciliation.epoch(conversation));
         let mut pending = VecDeque::from([(true, probe.value().unwrap())]);
         for _ in 0..20 {

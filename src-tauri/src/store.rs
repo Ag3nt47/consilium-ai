@@ -719,6 +719,13 @@ impl Store {
         self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, source_event.map(String::from))
     }
 
+    /// A Consilium note written for the turn answering the human messages `about` (their event
+    /// ids), so later actions on those messages (deleting one) can find what the turn did even
+    /// when newer messages arrived before the note.
+    pub fn append_note_about(&self, id: &str, sender: &str, text: &str, about: Vec<String>) -> Result<Event, String> {
+        self.append_full(id, sender, "system", vec![], text, None, vec![], about, None, false, None)
+    }
+
     pub fn append_with_usage(
         &self,
         id: &str,

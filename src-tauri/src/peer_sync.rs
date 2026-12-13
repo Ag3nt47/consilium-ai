@@ -1155,12 +1155,14 @@ impl Sync {
         Ok(None)
     }
 
-    /// Canonical ids of up to `max` human messages deleted from `conversation`. With more than
-    /// `max`, each call sends the next page (newest first, then older ones, then round again), so
-    /// every deletion reaches a computer that missed it within a few reconnect probes while each
-    /// packet stays bounded.
-    pub(crate) fn retracted_sources(&self, conversation: &str, max: usize) -> Vec<String> {
-        static PAGES: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    /// Canonical ids of up to `max` human messages deleted from `conversation`, for the linked
+    /// computer `peer`. With more than `max`, each call for the same peer sends that peer the
+    /// next page (newest first, then older ones, then round again), so every deletion reaches a
+    /// computer that missed it within a few reconnect probes while each packet stays bounded.
+    /// Pages are counted per (conversation, peer): with several peers polled in turn, a shared
+    /// counter would hand each peer the same page forever.
+    pub(crate) fn retracted_sources(&self, conversation: &str, peer: &str, max: usize) -> Vec<String> {
+        static PAGES: OnceLock<Mutex<HashMap<(String, String), usize>>> = OnceLock::new();
         let sources: Vec<String> =
             self.store.retracted_events(conversation).iter().rev().filter_map(|e| self.canonical_source(e)).collect();
         if sources.len() <= max || max == 0 {
@@ -1169,7 +1171,7 @@ impl Sync {
         let pages = sources.len().div_ceil(max);
         let page = {
             let mut next = PAGES.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
-            let slot = next.entry(conversation.to_string()).or_default();
+            let slot = next.entry((conversation.to_string(), peer.to_string())).or_default();
             let page = *slot % pages;
             *slot = page + 1;
             page

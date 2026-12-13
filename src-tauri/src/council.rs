@@ -694,6 +694,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             }
         }
         let request_context = policy_context(&events);
+        // The human message this answer works from: tasks it adds belong to that message even if
+        // the human sends a newer one before the answer finishes.
+        let answering: Vec<String> = events.iter().rev()
+            .find(|e| e.sender == "human" && e.kind == "message")
+            .map(|e| vec![e.id.clone()])
+            .unwrap_or_default();
         let (result, _workload) = match s.host.ask(agent, n, rounds, events, mine).await {
             Ok(completed) => (Ok(completed.reply), completed.workload),
             Err(error) => (Err(error), None),
@@ -799,7 +805,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                         note_as(&s, &id, &note);
                     }
                     if let Some(note) = s.host.tasks(agent, &reply.text) {
-                        note_as(&s, CONSILIUM, &note);
+                        if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, answering.clone()) {
+                            s.host.event(&e);
+                        }
                     }
                 }
                 let mut start = Vec::new();
