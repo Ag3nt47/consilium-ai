@@ -225,12 +225,26 @@ pub struct PlanReceipt {
     pub skipped: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoardDelta {
     pub added: usize,
     pub completed: usize,
     pub dropped: usize,
     pub changed: bool,
+    /// "#n title" for each task the merge added, completed or dropped, in task-number order.
+    pub added_titles: Vec<String>,
+    pub completed_titles: Vec<String>,
+    pub dropped_titles: Vec<String>,
+}
+
+fn task_label(task: &Task) -> String {
+    format!("#{} {}", task.id, task.title)
+}
+
+fn sorted_labels<'a>(tasks: impl Iterator<Item = &'a Task>) -> Vec<String> {
+    let mut tasks: Vec<&Task> = tasks.collect();
+    tasks.sort_by_key(|task| task.id);
+    tasks.into_iter().map(task_label).collect()
 }
 
 /// A change to the board, from a `TASK:` line or the app.
@@ -778,33 +792,42 @@ pub fn merge_snapshot_with_delta(
     if stored == before {
         return Ok(BoardDelta::default());
     }
-    let added = stored
-        .records
-        .keys()
-        .filter(|key| !before.records.contains_key(*key))
-        .count();
-    let completed = stored
-        .records
-        .iter()
-        .filter(|(key, record)| {
-            record.task.status == Status::Done
-                && before
-                    .records
-                    .get(*key)
-                    .is_some_and(|old| old.task.status != Status::Done)
-        })
-        .count();
-    let dropped = before
-        .records
-        .keys()
-        .filter(|key| !stored.records.contains_key(*key) && stored.tombstones.contains_key(*key))
-        .count();
+    let added_titles = sorted_labels(
+        stored
+            .records
+            .iter()
+            .filter(|(key, _)| !before.records.contains_key(*key))
+            .map(|(_, record)| &record.task),
+    );
+    let completed_titles = sorted_labels(
+        stored
+            .records
+            .iter()
+            .filter(|(key, record)| {
+                record.task.status == Status::Done
+                    && before
+                        .records
+                        .get(*key)
+                        .is_some_and(|old| old.task.status != Status::Done)
+            })
+            .map(|(_, record)| &record.task),
+    );
+    let dropped_titles = sorted_labels(
+        before
+            .records
+            .iter()
+            .filter(|(key, _)| !stored.records.contains_key(*key) && stored.tombstones.contains_key(*key))
+            .map(|(_, record)| &record.task),
+    );
     save_stored(conversations, &stored)?;
     Ok(BoardDelta {
-        added,
-        completed,
-        dropped,
+        added: added_titles.len(),
+        completed: completed_titles.len(),
+        dropped: dropped_titles.len(),
         changed: true,
+        added_titles,
+        completed_titles,
+        dropped_titles,
     })
 }
 
