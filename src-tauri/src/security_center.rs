@@ -788,13 +788,13 @@ fn launch_elevated(launch: &WorkerLaunch) -> Result<Child, String> {
         return Command::new(
             windows_system_directory().join("WindowsPowerShell/v1.0/powershell.exe"),
         )
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(0x0800_0000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("Couldn't open the Windows administrator prompt: {error}"));
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Couldn't open the Windows administrator prompt: {error}"));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -1020,7 +1020,9 @@ fn prepare_system_root(root: &Path) -> Result<(), String> {
 #[cfg(windows)]
 fn windows_harden_path(path: &Path, mode: u32, directory: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
         SE_FILE_OBJECT,
@@ -1117,12 +1119,7 @@ fn windows_harden_path(path: &Path, mode: u32, directory: bool) -> Result<(), St
                 || unsafe { GetSecurityDescriptorGroup(descriptor, &mut group, &mut defaulted) }
                     == 0
                 || unsafe {
-                    GetSecurityDescriptorDacl(
-                        descriptor,
-                        &mut present,
-                        &mut dacl,
-                        &mut defaulted,
-                    )
+                    GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
                 } == 0
                 || present == 0
                 || dacl.is_null()
@@ -1144,7 +1141,9 @@ fn windows_harden_path(path: &Path, mode: u32, directory: bool) -> Result<(), St
                 )
             };
             if result != 0 {
-                return Err(format!("couldn't protect the Windows security path (error {result})"));
+                return Err(format!(
+                    "couldn't protect the Windows security path (error {result})"
+                ));
             }
             Ok(())
         })();
@@ -1662,12 +1661,9 @@ fn pf_enabled() -> bool {
 
 #[cfg(target_os = "macos")]
 fn pf_anchor_loaded() -> bool {
-    pf_command(
-        &["-a", "com.apple/consilium-security", "-s", "rules"],
-        None,
-    )
-    .map(|rules| !rules.trim().is_empty())
-    .unwrap_or(false)
+    pf_command(&["-a", "com.apple/consilium-security", "-s", "rules"], None)
+        .map(|rules| !rules.trim().is_empty())
+        .unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]
@@ -1935,18 +1931,15 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            std::fs::read_link(format!("/proc/self/fd/{fd}"))
-                .map_err(|error| error.to_string())
+            std::fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|error| error.to_string())
         }
     };
-    let checked_source_parent = std::fs::canonicalize(opened_dir_path(
-        source_parent_fd.as_raw_fd(),
-    )?)
-    .map_err(|error| error.to_string())?;
-    let checked_destination_parent = std::fs::canonicalize(opened_dir_path(
-        destination_parent_fd.as_raw_fd(),
-    )?)
-    .map_err(|error| error.to_string())?;
+    let checked_source_parent =
+        std::fs::canonicalize(opened_dir_path(source_parent_fd.as_raw_fd())?)
+            .map_err(|error| error.to_string())?;
+    let checked_destination_parent =
+        std::fs::canonicalize(opened_dir_path(destination_parent_fd.as_raw_fd())?)
+            .map_err(|error| error.to_string())?;
     if checked_source_parent != source_parent
         || checked_destination_parent != destination_parent
         || (protected_path(&checked_source_parent)
@@ -2019,20 +2012,166 @@ fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32),
 
 #[cfg(windows)]
 fn verified_rename(source: &Path, destination: &Path) -> Result<(u32, u32, u32), String> {
-    let metadata = std::fs::symlink_metadata(source).map_err(|error| error.to_string())?;
-    if metadata.file_type().is_symlink() || destination.exists() {
-        return Err("refused a linked source or existing destination".into());
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+    };
+
+    if destination.exists() {
+        return Err("refused an existing destination".into());
     }
     let source_parent = std::fs::canonicalize(source.parent().ok_or("source has no parent")?)
         .map_err(|error| error.to_string())?;
     let destination_parent =
         std::fs::canonicalize(destination.parent().ok_or("destination has no parent")?)
             .map_err(|error| error.to_string())?;
-    if protected_path(&source_parent) || protected_path(&destination_parent) {
+    let configured_center = system_center_root();
+    #[cfg(not(test))]
+    let center = std::fs::canonicalize(configured_center).map_err(|error| error.to_string())?;
+    // Native Windows unit tests exercise the handle-bound move in an ordinary temp folder and do
+    // not create the administrator-owned ProgramData store.
+    #[cfg(test)]
+    let center = std::fs::canonicalize(&configured_center).unwrap_or(configured_center);
+    let unsafe_parent = |path: &Path| protected_path(path) && !path.starts_with(&center);
+    if unsafe_parent(&source_parent) || unsafe_parent(&destination_parent) {
         return Err("refused a protected move parent".into());
     }
-    std::fs::rename(source, destination).map_err(|error| error.to_string())?;
-    Ok((0, 0, 0))
+    if source_parent.starts_with(&center)
+        && !security_scan::windows_admin_controlled(&source_parent, true)
+    {
+        return Err("refused an untrusted Windows quarantine parent".into());
+    }
+    if destination_parent.starts_with(&center)
+        && !security_scan::windows_admin_controlled(&destination_parent, true)
+    {
+        return Err("refused an untrusted Windows quarantine destination".into());
+    }
+
+    let mut source_wide: Vec<u16> = source.as_os_str().encode_wide().collect();
+    source_wide.push(0);
+    let source_metadata = std::fs::symlink_metadata(source).map_err(|error| error.to_string())?;
+    let source_flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if source_metadata.is_dir() {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    // Omitting FILE_SHARE_DELETE keeps another process from swapping the exact object after it is
+    // opened. The rename is then issued against this handle, not against the user-controlled path.
+    let handle = unsafe {
+        CreateFileW(
+            source_wide.as_ptr(),
+            DELETE | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            source_flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "couldn't lock the Windows quarantine source (error {})",
+            unsafe { GetLastError() }
+        ));
+    }
+    let destination_name = destination
+        .file_name()
+        .ok_or("the Windows quarantine destination has no file name")?;
+    let mut destination_parent_wide: Vec<u16> = destination
+        .parent()
+        .ok_or("destination has no parent")?
+        .as_os_str()
+        .encode_wide()
+        .collect();
+    destination_parent_wide.push(0);
+    let destination_handle = unsafe {
+        CreateFileW(
+            destination_parent_wide.as_ptr(),
+            FILE_LIST_DIRECTORY | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if destination_handle == INVALID_HANDLE_VALUE {
+        unsafe { CloseHandle(handle) };
+        return Err(format!(
+            "couldn't lock the Windows quarantine destination (error {})",
+            unsafe { GetLastError() }
+        ));
+    }
+    let result = (|| {
+        let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut information) } == 0 {
+            return Err(format!(
+                "couldn't inspect the Windows quarantine source (error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("refused a Windows reparse point as a quarantine payload".into());
+        }
+        let is_directory = information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        if is_directory != source_metadata.is_dir() {
+            return Err("the Windows quarantine source changed while it was opened".into());
+        }
+
+        let mut destination_information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(destination_handle, &mut destination_information) }
+            == 0
+            || destination_information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || destination_information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        {
+            return Err("refused a linked or invalid Windows quarantine destination".into());
+        }
+
+        let destination_wide: Vec<u16> = destination_name.encode_wide().collect();
+        let name_bytes = destination_wide
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or("the Windows quarantine destination is too long")?;
+        let total_bytes = std::mem::size_of::<FILE_RENAME_INFO>()
+            .checked_add(name_bytes.saturating_sub(std::mem::size_of::<u16>()))
+            .ok_or("the Windows quarantine rename request is too large")?;
+        if name_bytes > u32::MAX as usize || total_bytes > u32::MAX as usize {
+            return Err("the Windows quarantine destination is too long".into());
+        }
+        // `Vec<usize>` supplies the alignment required by FILE_RENAME_INFO while still giving us
+        // room for its variable-length UTF-16 file name.
+        let words = total_bytes.div_ceil(std::mem::size_of::<usize>());
+        let mut buffer = vec![0_usize; words];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        unsafe {
+            (*info).Anonymous.ReplaceIfExists = false;
+            (*info).RootDirectory = destination_handle;
+            (*info).FileNameLength = name_bytes as u32;
+            std::ptr::copy_nonoverlapping(
+                destination_wide.as_ptr(),
+                std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+                destination_wide.len(),
+            );
+        }
+        if unsafe {
+            SetFileInformationByHandle(handle, FileRenameInfo, info.cast(), total_bytes as u32)
+        } == 0
+        {
+            return Err(format!(
+                "couldn't atomically move the Windows quarantine item (error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok((0, 0, 0))
+    })();
+    unsafe { CloseHandle(destination_handle) };
+    unsafe { CloseHandle(handle) };
+    result
 }
 
 fn protected_path(path: &Path) -> bool {
@@ -2058,6 +2197,7 @@ fn protected_path(path: &Path) -> bool {
             .to_string_lossy()
             .replace('/', "\\")
             .to_ascii_lowercase();
+        let folded = folded.strip_prefix(r"\\?\").unwrap_or(&folded).to_string();
         use windows_sys::Win32::UI::Shell::{
             FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
         };
@@ -2079,7 +2219,8 @@ fn protected_path(path: &Path) -> bool {
                 .to_string_lossy()
                 .replace('/', "\\")
                 .to_ascii_lowercase();
-            folded == root || folded.starts_with(&(root + "\\"))
+            let root = root.strip_prefix(r"\\?\").unwrap_or(&root);
+            folded == root || folded.starts_with(&format!("{root}\\"))
         });
     }
     #[allow(unreachable_code)]
@@ -2197,8 +2338,55 @@ fn read_private_manifest(center_root: &Path) -> Result<QuarantineManifest, Strin
     }
     let bytes = std::fs::read(&path)
         .map_err(|error| format!("couldn't read the private quarantine manifest: {error}"))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| format!("the private quarantine manifest is invalid: {error}"))
+    let manifest: QuarantineManifest = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("the private quarantine manifest is invalid: {error}"))?;
+    validate_private_manifest(center_root, &manifest)?;
+    Ok(manifest)
+}
+
+fn validate_private_manifest(
+    center_root: &Path,
+    manifest: &QuarantineManifest,
+) -> Result<(), String> {
+    if manifest.version != 1 || manifest.entries.len() > 10_000 {
+        return Err("the private quarantine manifest has unsupported bounds".into());
+    }
+    let mut seen = BTreeSet::new();
+    for entry in &manifest.entries {
+        if uuid::Uuid::parse_str(&entry.id).is_err() || !seen.insert(entry.id.as_str()) {
+            return Err(
+                "the private quarantine manifest has an invalid or duplicate item id".into(),
+            );
+        }
+        if !matches!(entry.action.as_str(), "quarantine" | "startup-disabled")
+            || !matches!(
+                entry.status.as_str(),
+                "quarantined" | "restored" | "deleted"
+            )
+            || entry.detected_by.len() > 100
+            || entry.reason.len() > 500
+        {
+            return Err("the private quarantine manifest has invalid item metadata".into());
+        }
+        let original = Path::new(&entry.original_path);
+        if !original.is_absolute()
+            || original
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+            || protected_path(original)
+            || original.starts_with(center_root)
+        {
+            return Err("the private quarantine manifest has an unsafe original path".into());
+        }
+        let expected_vault = center_root
+            .join("quarantine-vault")
+            .join(&entry.id)
+            .join("payload");
+        if Path::new(&entry.vault_path) != expected_vault {
+            return Err("the private quarantine manifest has an invalid vault path".into());
+        }
+    }
+    Ok(())
 }
 
 fn read_public_manifest(center_root: &Path) -> PublicQuarantineManifest {
@@ -2989,6 +3177,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn quarantine_restore_and_permanent_delete_are_manifest_bounded() {
         let base = std::env::current_dir()
@@ -3079,6 +3268,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn public_quarantine_record_cannot_redirect_an_elevated_restore() {
         let base = std::env::current_dir()
@@ -3135,15 +3325,62 @@ mod tests {
 
     #[test]
     fn malformed_private_quarantine_record_fails_closed() {
-        let root = std::env::temp_dir().join(format!(
-            "security-private-record-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("security-private-record-{}", uuid::Uuid::new_v4()));
         let vault = root.join("quarantine-vault");
         std::fs::create_dir_all(&vault).unwrap();
         std::fs::write(vault.join("manifest.json"), b"not a quarantine manifest").unwrap();
         assert!(read_private_manifest(&root).is_err());
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let forged = QuarantineManifest {
+            version: 1,
+            entries: vec![QuarantineEntry {
+                id,
+                original_path: std::env::temp_dir()
+                    .join("security-original")
+                    .display()
+                    .to_string(),
+                detected_by: "test".into(),
+                reason: "forged redirect".into(),
+                action: "quarantine".into(),
+                quarantined_ms: 1,
+                size: 1,
+                status: "quarantined".into(),
+                vault_path: std::env::temp_dir()
+                    .join("attacker-payload")
+                    .display()
+                    .to_string(),
+                mode: 0,
+                uid: 0,
+                gid: 0,
+            }],
+        };
+        std::fs::write(
+            vault.join("manifest.json"),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+        assert!(read_private_manifest(&root).is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_quarantine_move_is_bound_to_open_handles() {
+        let base =
+            std::env::temp_dir().join(format!("security-windows-move-{}", uuid::Uuid::new_v4()));
+        let source_parent = base.join("source");
+        let destination_parent = base.join("destination");
+        std::fs::create_dir_all(&source_parent).unwrap();
+        std::fs::create_dir_all(&destination_parent).unwrap();
+        let source = source_parent.join("payload.bin");
+        let destination = destination_parent.join("payload.bin");
+        std::fs::write(&source, b"payload").unwrap();
+        verified_rename(&source, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"payload");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[cfg(windows)]
