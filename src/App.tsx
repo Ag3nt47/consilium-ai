@@ -130,9 +130,8 @@ const nextBackdrop = (mode: BackdropMode): BackdropMode => mode === "rain" ? "st
 
 type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; autoApplyUi: boolean; showComposerTools: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs };
 const PREFS_KEY = "consilium.prefs";
-/** macOS shows one update button in the main window: no banner, no separate Request / Apply /
- *  Update Now buttons and no sidebar emblem. Updates there come from GitHub's releases. */
-const ONE_UPDATE_CONTROL = OS === "mac";
+/** Windows and macOS use one main-window control for GitHub release updates. */
+const ONE_UPDATE_CONTROL = OS === "mac" || OS === "windows";
 const REQUEST_FLOOR_KEY = "consilium.request-floor.v2";
 
 function loadPrefs(): Prefs {
@@ -5151,7 +5150,7 @@ export default function App() {
               </span>
             </div>
             {downloadError && <p className="error small" role="status">{downloadError}</p>}
-            {!ONE_UPDATE_CONTROL && <div className="row wrap">
+            {OS !== "mac" && <div className="row wrap">
               <button className="btn ghost" disabled={requestingInstallers} onClick={() => void buildInstallers()}>
                 {requestingInstallers ? "Requesting installer builds…" : "Build draft installers"}
               </button>
