@@ -53,6 +53,7 @@ import {
   type ModelChoice,
   type LinkStatus,
   type ReconnectSyncStatus,
+  type OfflineUpdateStatus,
 } from "./api";
 import { LocalPowerButton, isLocalOffline } from "./localpower";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
@@ -1717,6 +1718,7 @@ export default function App() {
   const [downloadError, setDownloadError] = useState("");
   const [requestingInstallers, setRequestingInstallers] = useState(false);
   const [installerRequest, setInstallerRequest] = useState<{ message: string; url?: string } | null>(null);
+  const [offlineUpdates, setOfflineUpdates] = useState<OfflineUpdateStatus | null>(null);
 
   function closeFeatureRequest() {
     if (featureRequestBusy) return;
@@ -1830,6 +1832,7 @@ export default function App() {
   const pollStaged = useCallback(() => {
     api.updateAvailable().then(setStaged).catch(() => undefined);
     api.uiUpdateAvailable().then(setStagedUi).catch(() => undefined);
+    if (IN_APP) api.offlineUpdateStatus().then(setOfflineUpdates).catch(() => undefined);
     // A linked computer is installing an update: look for the release now, so this one follows.
     api.releaseCheckRequested()
       .then((now) => (now ? checkForUpdate(true, updateHooks).then(setUpdate) : undefined))
@@ -5225,6 +5228,27 @@ export default function App() {
                 ? "The app installs the update and restarts automatically after running commands finish."
                 : "Click Update Now when the installer is ready."}
             </p>
+            {offlineUpdates && (offlineUpdates.items.length > 0 || offlineUpdates.error) && (
+              <div className="settings-note" role="status">
+                <strong>Offline local-AI updates</strong>
+                {offlineUpdates.error ? (
+                  <p className="error small">{offlineUpdates.error}</p>
+                ) : (
+                  <>
+                    <p className="muted small">
+                      {offlineUpdates.pending + offlineUpdates.publishing + offlineUpdates.failed} waiting or retrying;{" "}
+                      {offlineUpdates.published} pushed as {offlineUpdates.published === 1 ? "a PR" : "PRs"}. Exact commits stay queued across restarts and reconnects.
+                    </p>
+                    {offlineUpdates.items.slice(-3).map((item) => (
+                      <p className="muted small" key={`${item.commit}-${item.branch}`}>
+                        <code>{item.commit}</code> · {item.state} · {item.detail}{" "}
+                        {item.pr_url && <button className="link" onClick={() => openUrl(item.pr_url!)}>Open PR</button>}
+                      </p>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
             <p className="muted small">
               Conversations stay on this computer. CLI agents use their provider's existing sign-in.
               Optional API-agent keys are stored locally.

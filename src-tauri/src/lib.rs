@@ -39,6 +39,7 @@ mod module_connectors;
 mod module_packages;
 mod network_displays;
 mod offload;
+mod offline_update;
 pub mod ollama;
 pub mod peer_protocol;
 pub mod resources;
@@ -1263,6 +1264,12 @@ fn release_check_requested() -> bool {
     follow::take_release_check()
 }
 
+/// Locally built candidates waiting to be published, or already published after reconnection.
+#[tauri::command]
+fn offline_update_status() -> offline_update::Status {
+    data_dir().map(|data| offline_update::status(&data)).unwrap_or_default()
+}
+
 /// Turns automatic install-and-restart on or off (Settings → Updates).
 #[tauri::command]
 fn set_auto_install_updates(state: State<AppState>, on: bool) -> Result<(), String> {
@@ -2360,6 +2367,8 @@ pub fn run() {
             }
             // Keeps this computer on the newest build any linked computer runs.
             follow::start(app.state::<AppState>().engine.clone(), data.clone());
+            // Locally tested builds made while offline are pushed as PRs once GitHub is reachable.
+            offline_update::start(app.state::<AppState>().engine.clone(), data.clone());
             // Installs newer builds by itself and restarts, unless turned off in Settings.
             start_auto_install(app.handle().clone(), app.state::<AppState>().engine.clone());
             // Restarts the app if it freezes (a lock that stays taken, a stalled runtime).
@@ -2504,6 +2513,7 @@ pub fn run() {
             set_auto_install_updates,
             stress_test_link,
             release_check_requested,
+            offline_update_status,
             request_peer_update,
             restart_app,
             agent_branches,

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Let local offline AIs test, build and stage a clean committed Consilium update without GitHub.
+  Keep its exact commit and validation record across restarts; after reconnection, push it to a
+  dedicated branch and open a PR against `main`, where normal CI and independent review still gate
+  the merge. Show queued, retrying and published offline candidates in Settings.
+- Add a read-only, CI-gated Windows candidate-installer workflow for isolated pre-merge
+  acceptance tests.
+
 ## 0.3.76
 
 - When every task on the shared board is finished (including tasks of AIs that are switched off,
