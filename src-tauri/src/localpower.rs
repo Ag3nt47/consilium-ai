@@ -42,11 +42,38 @@ struct Power {
     /// Card id → the address key of the server it uses.
     members: HashMap<String, String>,
     servers: HashMap<String, Server>,
-    /// Cards being started, each with a flag that Turn Off, deletion or quitting sets so the
-    /// start can never publish a server (or keep its process) afterwards.
-    starting: HashMap<String, Arc<AtomicBool>>,
+    /// Cards being started. Each start owns its process here from the moment it is spawned, so
+    /// Turn Off, deletion and quitting can end it at once without waiting for the start's async
+    /// task to run again.
+    starting: HashMap<String, Starting>,
     /// Set when the app quits: no start may publish a server after that.
     closing: bool,
+}
+
+/// A start in progress.
+struct Starting {
+    /// Set by Turn Off, deletion or quitting; the start may never publish a server afterwards.
+    cancel: Arc<AtomicBool>,
+    /// The server process this start spawned (and its crash-reaper registration), until it is
+    /// published as on, abandoned, or taken by whoever cancelled the start.
+    process: Option<(std::process::Child, crate::reaper::Registered)>,
+}
+
+impl Starting {
+    fn is(&self, cancel: &AtomicBool) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.cancel), cancel)
+    }
+}
+
+/// Cancels `id`'s start, if any, and hands back the process it had spawned so the caller ends it.
+fn cancel_start(power: &mut Power, id: &str) -> (bool, Option<std::process::Child>) {
+    match power.starting.get_mut(id) {
+        Some(start) => {
+            start.cancel.store(true, Ordering::SeqCst);
+            (true, start.process.take().map(|(child, _registered)| child))
+        }
+        None => (false, None),
+    }
 }
 
 static POWER: Mutex<Option<Power>> = Mutex::new(None);
@@ -114,17 +141,20 @@ fn release(power: &mut Power, id: &str) -> Released {
     }
 }
 
-/// Publishes `id` as on, using the server at `key`. Returns whether it was published (false
-/// when its start was cancelled meanwhile), whether the server is one Consilium started, and a
-/// process that must be ended because it was not kept.
-fn promote(
-    id: &str,
-    key: &str,
-    child: Option<std::process::Child>,
-    registered: Option<crate::reaper::Registered>,
-    cancel: &AtomicBool,
-) -> (bool, bool, Option<std::process::Child>) {
+/// Publishes `id` as on, using the server at `key` and the process its start spawned, if any.
+/// Returns whether it was published (false when its start was cancelled meanwhile), whether the
+/// server is one Consilium started, and a process that must be ended because it was not kept.
+fn promote(id: &str, key: &str, cancel: &AtomicBool) -> (bool, bool, Option<std::process::Child>) {
     with_power(|power| {
+        let process = power
+            .starting
+            .get_mut(id)
+            .filter(|start| start.is(cancel))
+            .and_then(|start| start.process.take());
+        let (child, registered) = match process {
+            Some((child, registered)) => (Some(child), Some(registered)),
+            None => (None, None),
+        };
         if cancel.load(Ordering::SeqCst) || power.closing {
             return (false, false, child);
         }
@@ -424,10 +454,13 @@ fn end(mut child: std::process::Child) {
 /// Switches a local model off. A start in progress is cancelled; the server Consilium started
 /// ends once no card that is on still uses it.
 pub fn turn_off(id: &str) -> PowerReport {
-    let (cancelled, released) = with_power(|power| {
-        let cancelled = power.starting.get(id).map(|flag| flag.store(true, Ordering::SeqCst)).is_some();
-        (cancelled, release(power, id))
+    let (cancelled, pending, released) = with_power(|power| {
+        let (cancelled, pending) = cancel_start(power, id);
+        (cancelled, pending, release(power, id))
     });
+    if let Some(child) = pending {
+        end(child);
+    }
     let detail = match released {
         Released::Ended(child) => {
             end(child);
@@ -435,25 +468,35 @@ pub fn turn_off(id: &str) -> PowerReport {
         }
         Released::Shared => "Turned off. Another local model that is on uses the same server, so it keeps running until that one is turned off too.".to_string(),
         Released::External => "Turned off. Its server was already running before Consilium turned it on, so it was left running.".to_string(),
-        Released::NotOn if cancelled => "Turned off while it was starting; the server it was starting is being stopped.".to_string(),
+        Released::NotOn if cancelled => "Turned off while it was starting; the server it was starting was stopped.".to_string(),
         Released::NotOn => "It was already off.".to_string(),
     };
     report(id, "off", Vec::new(), 0, available_mb(), None, Vec::new(), detail)
 }
 
-/// Ends every server Consilium started and cancels starts in progress; called when the app quits.
+/// Ends every server Consilium started, including ones still starting, before it returns;
+/// called when the app quits. A start's async task need not run again for its process to end.
 pub fn stop_all() {
-    let children: Vec<std::process::Child> = with_power(|power| {
-        power.closing = true;
-        for flag in power.starting.values() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        power.members.clear();
-        power.servers.drain().filter_map(|(_, s)| s.child).collect()
-    });
-    for child in children {
+    for child in with_power(drain_for_exit) {
         end(child);
     }
+}
+
+/// Marks the app as quitting, cancels every start and hands back every process Consilium owns,
+/// both servers that are on and ones still starting.
+fn drain_for_exit(power: &mut Power) -> Vec<std::process::Child> {
+    power.closing = true;
+    let mut children: Vec<std::process::Child> = power
+        .starting
+        .values_mut()
+        .filter_map(|start| {
+            start.cancel.store(true, Ordering::SeqCst);
+            start.process.take().map(|(child, _registered)| child)
+        })
+        .collect();
+    power.members.clear();
+    children.extend(power.servers.drain().filter_map(|(_, s)| s.child));
+    children
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,16 +513,63 @@ fn report(
     PowerReport { id: id.into(), state: state.into(), freed, need_mb, available_mb, short_by_mb, top_apps, detail }
 }
 
-/// Removes this start's entry (and only this start's) when the start ends, however it ends.
+/// Removes this start's entry (and only this start's) when the start ends, however it ends,
+/// ending any process it still owns: a start whose task is dropped mid-wait leaves nothing running.
 struct StartingGuard(String, Arc<AtomicBool>);
 impl Drop for StartingGuard {
     fn drop(&mut self) {
-        with_power(|power| {
-            if power.starting.get(&self.0).is_some_and(|f| Arc::ptr_eq(f, &self.1)) {
-                power.starting.remove(&self.0);
+        let leftover = with_power(|power| {
+            if power.starting.get(&self.0).is_some_and(|start| start.is(&self.1)) {
+                power.starting.remove(&self.0).and_then(|start| start.process).map(|(child, _registered)| child)
+            } else {
+                None
             }
         });
+        if let Some(child) = leftover {
+            end_in_background(child);
+        }
     }
+}
+
+/// What a start's process is doing, read under the lock that cancelling takes.
+enum Pending {
+    Running,
+    /// The start was cancelled; any process it still owned is handed back to end.
+    Cancelled(Option<std::process::Child>),
+    Exited(std::process::ExitStatus, std::process::Child),
+}
+
+fn poll_pending(id: &str, cancel: &AtomicBool) -> Pending {
+    with_power(|power| {
+        let Some(start) = power.starting.get_mut(id).filter(|start| start.is(cancel)) else {
+            return Pending::Cancelled(None);
+        };
+        if cancel.load(Ordering::SeqCst) || power.closing {
+            return Pending::Cancelled(start.process.take().map(|(child, _)| child));
+        }
+        let Some((child, _)) = start.process.as_mut() else { return Pending::Cancelled(None) };
+        let exited = child.try_wait().ok().flatten();
+        match exited {
+            Some(status) => {
+                let (child, _registered) = start.process.take().expect("checked above");
+                Pending::Exited(status, child)
+            }
+            None => Pending::Running,
+        }
+    })
+}
+
+/// Hands a freshly spawned process to its start's entry. When the start was already cancelled
+/// (or the app is quitting) the process is handed back to be ended at once.
+fn adopt(id: &str, cancel: &AtomicBool, child: std::process::Child) -> Result<(), std::process::Child> {
+    let registered = crate::reaper::Registered::new(Some(child.id()));
+    with_power(|power| match power.starting.get_mut(id).filter(|start| start.is(cancel)) {
+        Some(start) if !cancel.load(Ordering::SeqCst) && !power.closing => {
+            start.process = Some((child, registered));
+            Ok(())
+        }
+        _ => Err(child),
+    })
 }
 
 /// Turns a local model on: frees room if needed, starts its server and waits for it to answer.
@@ -495,15 +585,15 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
         if power.closing {
             return Err("Consilium is quitting.".to_string());
         }
-        if let Some(flag) = power.starting.get(id) {
-            return Err(if flag.load(Ordering::SeqCst) {
+        if let Some(start) = power.starting.get(id) {
+            return Err(if start.cancel.load(Ordering::SeqCst) {
                 "Its earlier start is still being stopped; try again in a moment.".to_string()
             } else {
                 "It's already starting.".to_string()
             });
         }
         let flag = Arc::new(AtomicBool::new(false));
-        power.starting.insert(id.to_string(), flag.clone());
+        power.starting.insert(id.to_string(), Starting { cancel: flag.clone(), process: None });
         Ok(flag)
     })?;
     let _guard = StartingGuard(id.to_string(), cancel.clone());
@@ -514,7 +604,7 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
 
     // A server already answering at this address: share it.
     if answers(&base_url).await {
-        let (published, owned, _) = promote(id, &key, None, None, &cancel);
+        let (published, owned, _) = promote(id, &key, &cancel);
         if !published {
             return Err(cancelled_note());
         }
@@ -563,28 +653,37 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
         )));
     }
 
-    let mut child = spawn(&launcher)?;
-    let registered = crate::reaper::Registered::new(Some(child.id()));
+    // From here the process lives in this start's entry, where Turn Off, deletion and quitting
+    // can end it synchronously; this task only polls it.
+    if let Err(child) = adopt(id, &cancel, spawn(&launcher)?) {
+        end_in_background(child);
+        return Err(cancelled_note());
+    }
     let deadline = std::time::Instant::now() + START_TIMEOUT;
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        if cancel.load(Ordering::SeqCst) {
-            end_in_background(child);
-            return Err(cancelled_note());
+        match poll_pending(id, &cancel) {
+            Pending::Cancelled(child) => {
+                if let Some(child) = child {
+                    end_in_background(child);
+                }
+                return Err(cancelled_note());
+            }
+            Pending::Exited(status, child) => {
+                end_in_background(child);
+                return Err(format!("{}'s server stopped while starting ({status}). It may not have enough memory.", entry.name));
+            }
+            Pending::Running => {}
         }
         if answers(&base_url).await {
             break;
         }
-        if let Some(status) = child.try_wait().ok().flatten() {
-            end_in_background(child);
-            return Err(format!("{}'s server stopped while starting ({status}). It may not have enough memory.", entry.name));
-        }
         if std::time::Instant::now() > deadline {
-            end_in_background(child);
+            // The guard ends the process this start still owns.
             return Err(format!("{}'s server didn't answer within {} s, so it was stopped again.", entry.name, START_TIMEOUT.as_secs()));
         }
     }
-    let (published, _, leftover) = promote(id, &key, Some(child), Some(registered), &cancel);
+    let (published, _, leftover) = promote(id, &key, &cancel);
     if let Some(extra) = leftover {
         end_in_background(extra);
     }
@@ -685,7 +784,7 @@ mod tests {
     #[test]
     fn a_cancelled_start_never_publishes_and_hands_its_process_back() {
         let flag = AtomicBool::new(true);
-        let (published, _, leftover) = promote("qwen-test-cancelled", "loopback:65001", None, None, &flag);
+        let (published, _, leftover) = promote("qwen-test-cancelled", "loopback:65001", &flag);
         assert!(!published && leftover.is_none());
         assert!(!is_on("qwen-test-cancelled"));
     }
@@ -694,11 +793,11 @@ mod tests {
     fn turning_off_during_a_start_cancels_it() {
         let id = "qwen-test-starting";
         let flag = Arc::new(AtomicBool::new(false));
-        with_power(|p| p.starting.insert(id.to_string(), flag.clone()));
+        with_power(|p| p.starting.insert(id.to_string(), Starting { cancel: flag.clone(), process: None }));
         let r = turn_off(id);
         assert!(flag.load(Ordering::SeqCst), "the start must see the cancel");
         assert!(r.detail.contains("while it was starting"));
-        let (published, _, _) = promote(id, "loopback:65002", None, None, &flag);
+        let (published, _, _) = promote(id, "loopback:65002", &flag);
         assert!(!published && !is_on(id));
         with_power(|p| p.starting.remove(id));
     }
@@ -742,6 +841,50 @@ mod tests {
             power.members.insert("b".into(), "loopback:65004".into());
             prune(&mut power);
             assert!(power.members.is_empty() && power.servers.is_empty());
+        }
+
+        /// Quitting while a start waits on a slow readiness check ends its real process at once:
+        /// the start's async task never runs again here, yet nothing is left running.
+        #[test]
+        fn quitting_ends_a_server_that_is_still_starting() {
+            let mut power = Power::default();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let child = sleeper();
+            let pgid = child.id();
+            power.starting.insert(
+                "qwen-test-exit".into(),
+                Starting { cancel: cancel.clone(), process: Some((child, crate::reaper::Registered::new(None))) },
+            );
+            let children = drain_for_exit(&mut power);
+            assert_eq!(children.len(), 1, "the pending process is handed to the exit path");
+            for child in children {
+                end(child);
+            }
+            assert!(!group_alive(pgid), "the starting server must be gone when the app exits");
+            assert!(cancel.load(Ordering::SeqCst) && power.closing);
+            assert!(power.starting["qwen-test-exit"].process.is_none());
+        }
+
+        /// Turn Off during a start ends the spawned process itself, and the start then sees it
+        /// was cancelled without getting the process back.
+        #[test]
+        fn turning_off_a_starting_model_ends_its_process_synchronously() {
+            let id = "qwen-test-starting-real";
+            let cancel = Arc::new(AtomicBool::new(false));
+            let child = sleeper();
+            let pgid = child.id();
+            with_power(|p| {
+                p.starting.insert(
+                    id.into(),
+                    Starting { cancel: cancel.clone(), process: Some((child, crate::reaper::Registered::new(None))) },
+                )
+            });
+            turn_off(id);
+            assert!(!group_alive(pgid), "Turn Off must end the starting server before it returns");
+            assert!(matches!(poll_pending(id, &cancel), Pending::Cancelled(None)));
+            let (published, _, leftover) = promote(id, "loopback:65005", &cancel);
+            assert!(!published && leftover.is_none() && !is_on(id));
+            with_power(|p| p.starting.remove(id));
         }
 
         #[test]
