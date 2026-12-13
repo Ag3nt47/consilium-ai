@@ -1971,7 +1971,10 @@ pub fn sweep_stale(data: &Path) -> Vec<PathBuf> {
     // A version that doesn't start with a digit can't be compared, so it is kept for a person to see.
     let comparable = staged_build(data).is_some_and(|b| b.version.starts_with(|c: char| c.is_ascii_digit()));
     if comparable && staged(data).is_none() {
-        let target = if cfg!(target_os = "macos") { staged_app(data) } else { staged_dir(data) };
+        #[cfg(target_os = "macos")]
+        let target = staged_app(data);
+        #[cfg(not(target_os = "macos"))]
+        let target = staged_dir(data);
         remove(&mut removed, target);
         if build_stamp(data).is_file() {
             remove(&mut removed, build_stamp(data));
