@@ -38,6 +38,9 @@
 - Keep pending requests in the waiting-request tray when Auto-run catches up after a pause, keep
   its confirmation text pointed at the control above the message box, and give reconnect messages
   with zero timestamps a stable order.
+- Let AIs mark factual questions, release-scope decisions and system-driver installs as human-only,
+  keeping those requests visible and pending through live Auto-run, restart and catch-up until the
+  human explicitly approves or denies them.
 - The approval-gated PC Security Center is deferred to 0.3.77 pending its elevated acceptance run
   in an isolated Windows guest with no writable host shares.
 
