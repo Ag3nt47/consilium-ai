@@ -5218,7 +5218,7 @@ printf '{"type":"turn.completed"}\n'"#;
         assert_eq!(launches(&p), 2);
         // Two failures: only one retry, and the error says so.
         let p = fake(&script.replace("${FAILS:-1}", "2"));
-        let error = run(p.clone(), Vec::new()).await.unwrap_err();
+        let error = run(p.clone(), Vec::new()).await.err().expect("two failures stay an error");
         assert!(error.contains("also failed on one automatic retry"), "{error}");
         assert_eq!(launches(&p), 2);
         // A turn carrying an elevation grant is never relaunched.
