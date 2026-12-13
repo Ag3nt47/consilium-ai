@@ -1242,8 +1242,38 @@ pub async fn run_with_files_observed(
     }
     let kind = effective_kind(agent);
     let path = find(kind).ok_or_else(|| format!("{} isn't installed", agent.name))?;
-    let first = run_at_with_usage(
+    run_observed_at(
         &path,
+        kind,
+        access,
+        workspace,
+        system,
+        prompt,
+        files,
+        cancel,
+        activity,
+        elevated_commands,
+        model,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_observed_at(
+    path: &Path,
+    kind: Kind,
+    access: Access,
+    workspace: Option<&Path>,
+    system: &str,
+    prompt: &str,
+    files: &crate::attach::Files,
+    cancel: &CancellationToken,
+    activity: Option<ActivitySink>,
+    elevated_commands: Vec<String>,
+    model: Option<&str>,
+) -> Result<AgentReply, String> {
+    let first = run_at_with_usage(
+        path,
         kind,
         access,
         workspace,
@@ -1269,14 +1299,14 @@ pub async fn run_with_files_observed(
                 && is_missing_antigravity_model(&e)
                 && !cancel.is_cancelled() =>
         {
-            match probe(&path, &["models"])
+            match probe(path, &["models"])
                 .await
                 .and_then(|out| antigravity_fallback_model(&out))
             {
                 Some(fallback) => {
                     retry_model = Some(fallback);
                     run_at_with_usage(
-                        &path,
+                        path,
                         kind,
                         access,
                         workspace,
@@ -1296,52 +1326,61 @@ pub async fn run_with_files_observed(
         }
         other => other,
     };
-    // Antigravity can end a turn with no reply when a tool was refused or when its stream reports
-    // SUCCESS after a model error. Ask once more for the result instead of exposing the stream or
-    // leaving the council without an answer. This match is deliberately not a loop: a second empty
-    // response is returned as the compact error produced by `antigravity_reply`.
-    match first {
-        Err(e) if kind == Kind::Antigravity && is_refused_tool(&e) && !cancel.is_cancelled() => {
-            let retry = format!("{system}\n\n{}", refused_tool_note(&e));
-            run_at_with_usage(
-                &path,
-                kind,
-                access,
-                workspace,
-                &retry,
-                prompt,
-                files,
-                cancel,
-                RUN_TIMEOUT,
-                activity,
-                elevated_commands,
-                retry_model.as_deref(),
-            )
-            .await
-        }
-        Err(e)
-            if kind == Kind::Antigravity
-                && is_empty_antigravity_reply(&e)
-                && !cancel.is_cancelled() =>
-        {
-            resume_empty_antigravity(
-                &path,
-                access,
-                workspace,
-                system,
-                prompt,
-                files,
-                cancel,
-                activity,
-                elevated_commands,
-                retry_model.as_deref(),
-            )
-            .await
-        }
-        other => other,
+    // Antigravity, Claude Code, Codex, and the Gemini CLI can end a turn with a refused tool or
+    // an empty response instead of delivering a council reply. Ask once more for the result so the
+    // council gets an answer (or a clear command box) instead of a placeholder or raw failure.
+    // This match is deliberately not a loop: a second refused/empty response is returned as-is.
+    if cancel.is_cancelled() {
+        return first;
     }
+    let Some(retry_prompt) = retry_prompt_for_turn(kind, prompt, &first) else {
+        return first;
+    };
+    run_at_with_usage(
+        path,
+        kind,
+        access,
+        workspace,
+        system,
+        &retry_prompt,
+        files,
+        cancel,
+        RUN_TIMEOUT,
+        activity,
+        elevated_commands,
+        retry_model.as_deref(),
+    )
+    .await
 }
 
+fn retry_prompt_for_turn(
+    kind: Kind,
+    prompt: &str,
+    outcome: &Result<AgentReply, String>,
+) -> Option<String> {
+    let note = match outcome {
+        Ok(reply) if matches!(kind, Kind::Antigravity | Kind::ClaudeCode) && is_refused_tool(&reply.text) => {
+            refused_tool_note(&reply.text)
+        }
+        Ok(reply) if kind == Kind::Codex && is_empty_codex_reply(&reply.text) => {
+            ANTIGRAVITY_RESUME_PROMPT.to_string()
+        }
+        Err(error) if kind == Kind::Antigravity && is_refused_tool(error) => {
+            refused_tool_note(error)
+        }
+        Err(error)
+            if (kind == Kind::Antigravity && is_empty_antigravity_reply(error))
+                || (kind == Kind::ClaudeCode && error == CLAUDE_EMPTY_REPLY_ERROR)
+                || (kind == Kind::GeminiCli && error == GEMINI_CLI_EMPTY_REPLY_ERROR) =>
+        {
+            ANTIGRAVITY_RESUME_PROMPT.to_string()
+        }
+        _ => return None,
+    };
+    Some(format!("{prompt}\n\n{note}"))
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn resume_empty_antigravity(
     path: &Path,
@@ -1395,8 +1434,21 @@ fn antigravity_fallback_model(output: &str) -> Option<String> {
         .map(|m| m.id.clone())
 }
 
-fn is_refused_tool(error: &str) -> bool {
-    error.contains("its access doesn't allow")
+const ANTIGRAVITY_REFUSED_TOOL_PREFIX: &str = "[Antigravity refused Gemini's tool call (";
+const CLAUDE_REFUSED_TOOL_PREFIX: &str = "[Claude Code refused tool call (";
+const CODEX_EMPTY_REPLY_PREFIX: &str = "[Codex ended its turn without a reply";
+const CLAUDE_EMPTY_REPLY_ERROR: &str = "Claude CLI ended its turn without a reply";
+const GEMINI_CLI_EMPTY_REPLY_ERROR: &str = "Gemini CLI ended its turn without a reply";
+
+fn is_refused_tool(text: &str) -> bool {
+    text.starts_with(ANTIGRAVITY_REFUSED_TOOL_PREFIX)
+        || text.starts_with(CLAUDE_REFUSED_TOOL_PREFIX)
+        || text.contains("its access doesn't allow")
+        || text.contains("can only read files at this access level")
+}
+
+fn is_empty_codex_reply(text: &str) -> bool {
+    text.starts_with(CODEX_EMPTY_REPLY_PREFIX)
 }
 
 const ANTIGRAVITY_EMPTY_REPLY_PREFIX: &str = "Antigravity ended its turn without a reply";
@@ -1407,12 +1459,26 @@ fn is_empty_antigravity_reply(error: &str) -> bool {
     error.starts_with(ANTIGRAVITY_EMPTY_REPLY_PREFIX)
 }
 
-fn refused_tool_note(error: &str) -> String {
-    let tools = error.split_once('(').and_then(|(_, r)| r.split_once(')')).map_or("a tool", |(t, _)| t);
+fn refused_tools(detail: &str) -> &str {
+    if detail.contains("can only read files at this access level") {
+        return "a shell command";
+    }
+    detail
+        .split_once('(')
+        .and_then(|(_, r)| r.split_once(')'))
+        .map(|(t, _)| t.trim())
+        .filter(|t| !t.is_empty())
+        .unwrap_or("a tool")
+}
+
+fn refused_tool_note(detail: &str) -> String {
+    let tools = refused_tools(detail);
     format!(
-        "NOTE FROM CONSILIUM: your last try at this turn used {tools}, which this access level doesn't allow, so it \
-         stopped with no reply. Answer in text this time. Read what you need from the transcript; anything that needs \
-         running (reading a file, a build, a test) goes in a command box, which Consilium runs and reports back."
+        "NOTE FROM CONSILIUM: your last try at this turn used {tools}, which was refused in headless mode \
+         (either this access level doesn't allow it or an interactive/unsandboxed permission such as \
+         BypassSandbox: true was requested). Answer in text this time without calling {tools} or setting \
+         BypassSandbox: true. Read what you need from the transcript; anything that needs running (outside-sandbox, \
+         network, a file read, a build, a test) goes in a command box, which Consilium runs and reports back."
     )
 }
 
@@ -1822,26 +1888,22 @@ async fn execute(
     let stdout = String::from_utf8_lossy(&out_buf.lock().unwrap()).to_string();
     let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).to_string();
 
+    let succeeded = status.as_ref().is_some_and(std::process::ExitStatus::success);
     let usage = token_usage_from_output(kind, &stdout);
     let model = reply_model(kind, &stdout);
     let reply = match kind {
         Kind::Codex => std::fs::read_to_string(reply_file).unwrap_or_default(),
-        Kind::ClaudeCode => match claude_result(&stdout) {
-            Some(v) => {
-                let text = v["result"].as_str().unwrap_or_default().to_string();
-                if v["is_error"].as_bool() == Some(true) {
-                    return Err(tail(if text.is_empty() { &stderr } else { &text }));
-                }
-                text
-            }
-            None => String::new(),
-        },
+        Kind::ClaudeCode => claude_reply(&stdout, &stderr, succeeded)?,
         Kind::GeminiCli => match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
             Ok(v) => {
                 if let Some(msg) = v["error"]["message"].as_str() {
                     return Err(tail(msg));
                 }
-                v["response"].as_str().unwrap_or_default().to_string()
+                let text = v["response"].as_str().unwrap_or_default().to_string();
+                if text.trim().is_empty() && succeeded {
+                    return Err(GEMINI_CLI_EMPTY_REPLY_ERROR.to_string());
+                }
+                text
             }
             Err(_) => String::new(),
         },
@@ -3307,15 +3369,58 @@ fn antigravity_reply(stdout: &str) -> Result<String, String> {
     let text = r["response"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string).unwrap_or(streamed);
     if text.trim().is_empty() {
         if let Some(denied) = r["denied_actions"].as_array().filter(|d| !d.is_empty()) {
-            let names: Vec<&str> = denied.iter().filter_map(|d| d["display_name"].as_str()).collect();
-            // A refused tool is not a failed turn (#37): say so in the reply, so the council sees it
-            // and Gemini posts a command box next time, without the "couldn't answer" alarm.
+            let tools = denied_tool_names(denied, &["display_name", "tool_name", "action"]);
+            // A refused tool is not a failed turn (#37): return a compact note instead of an
+            // alarm, and let `run_observed_at` ask once more for a text/command-box reply.
             return Ok(format!(
-                "[Antigravity refused Gemini's tool call ({}), so this turn has no text. Gemini: post commands in a command box instead of running them yourself.]",
-                names.join(", ")
+                "{ANTIGRAVITY_REFUSED_TOOL_PREFIX}{tools}), so this turn has no text. Gemini: post commands in a command box instead of running them yourself.]"
             ));
         }
         return Err(antigravity_empty_reply(last_step.as_deref(), model_error));
+    }
+    Ok(text)
+}
+
+fn denied_tool_names(items: &[serde_json::Value], keys: &[&str]) -> String {
+    let mut names = Vec::new();
+    for item in items {
+        let Some(name) = keys
+            .iter()
+            .filter_map(|key| item[*key].as_str())
+            .map(str::trim)
+            .find(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        "a tool".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+fn claude_reply(stdout: &str, stderr: &str, succeeded: bool) -> Result<String, String> {
+    let Some(v) = claude_result(stdout) else {
+        return Ok(String::new());
+    };
+    let text = v["result"].as_str().unwrap_or_default().to_string();
+    if v["is_error"].as_bool() == Some(true) {
+        return Err(tail(if text.is_empty() { stderr } else { &text }));
+    }
+    if text.trim().is_empty() {
+        if let Some(denied) = v["permission_denials"].as_array().filter(|d| !d.is_empty()) {
+            let tools = denied_tool_names(denied, &["tool_name", "display_name", "name"]);
+            return Ok(format!(
+                "{CLAUDE_REFUSED_TOOL_PREFIX}{tools}), so this turn has no text. Claude: post commands in a command box instead of running them yourself.]"
+            ));
+        }
+        if succeeded {
+            return Err(CLAUDE_EMPTY_REPLY_ERROR.to_string());
+        }
     }
     Ok(text)
 }
@@ -3781,6 +3886,37 @@ mod plan_tests {
         assert!(is_refused_tool(e) && !is_refused_tool("stopped"));
         let note = refused_tool_note(e);
         assert!(note.contains("used Bash, ReadFile") && note.contains("command box"), "{note}");
+        assert!(note.contains("BypassSandbox: true"), "{note}");
+        let antigravity_note = "[Antigravity refused Gemini's tool call (Bash), so this turn has no text. Gemini: post commands in a command box instead of running them yourself.]";
+        assert!(is_refused_tool(antigravity_note));
+        let retry = retry_prompt_for_turn(
+            Kind::Antigravity,
+            "prompt",
+            &Ok(AgentReply { text: antigravity_note.into(), usage: None, model: None }),
+        )
+        .unwrap();
+        assert!(retry.contains("used Bash") && retry.contains("BypassSandbox: true"), "{retry}");
+        assert!(retry_prompt_for_turn(
+            Kind::Codex,
+            "prompt",
+            &Ok(AgentReply { text: "[Codex ended its turn without a reply; last step: Running command]".into(), usage: None, model: None }),
+        )
+        .unwrap()
+        .ends_with(ANTIGRAVITY_RESUME_PROMPT));
+        assert!(retry_prompt_for_turn(
+            Kind::ClaudeCode,
+            "prompt",
+            &Err(CLAUDE_EMPTY_REPLY_ERROR.into()),
+        )
+        .unwrap()
+        .ends_with(ANTIGRAVITY_RESUME_PROMPT));
+        assert!(retry_prompt_for_turn(
+            Kind::GeminiCli,
+            "prompt",
+            &Err(GEMINI_CLI_EMPTY_REPLY_ERROR.into()),
+        )
+        .unwrap()
+        .ends_with(ANTIGRAVITY_RESUME_PROMPT));
         let k = |d: &str| spare_key(Path::new("agy"), Path::new(d), &["--mode".into(), "plan".into()]);
         assert_eq!(k("/a"), k("/a"));
         assert_ne!(k("/a"), k("/b"), "a spare is only for the same folder and arguments");
@@ -5195,6 +5331,125 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"reported","erro
         let content = event["message"]["content"].as_str().unwrap();
         assert!(content.contains(transcript), "{content}");
         assert!(content.ends_with(ANTIGRAVITY_RESUME_PROMPT), "{content}");
+    }
+
+    #[tokio::test]
+    async fn refused_tool_and_empty_turns_retry_once_and_recover() {
+        let p = fake(
+            r#"count_file="$(dirname "$0")/count"
+n=0
+if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
+n=$((n + 1))
+echo "$n" > "$count_file"
+capture="$(dirname "$0")/stdin-$n"
+cat > "$capture"
+if [ "$n" -eq 1 ]; then
+    echo '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"},{"action":"command","display_name":"Bash"}]}}'
+else
+    echo '{"event":"result","result":{"status":"SUCCESS","response":"```bash\ngh pr list\n```","error":""}}'
+fi"#,
+        );
+        let reply = run_observed_at(
+            &p,
+            Kind::Antigravity,
+            Access::Unrestricted,
+            None,
+            "system",
+            "check PRs",
+            &crate::attach::Files::default(),
+            &CancellationToken::new(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.text, "```bash\ngh pr list\n```");
+        assert_eq!(std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().trim(), "2");
+        let second = std::fs::read_to_string(p.parent().unwrap().join("stdin-2")).unwrap();
+        assert!(second.contains("used Bash") && second.contains("BypassSandbox: true"), "{second}");
+
+        let always_refused = fake(
+            r#"cat >/dev/null
+echo '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command"}]}}'"#,
+        );
+        let fallback = run_observed_at(
+            &always_refused,
+            Kind::Antigravity,
+            Access::Chat,
+            None,
+            "system",
+            "check PRs",
+            &crate::attach::Files::default(),
+            &CancellationToken::new(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(fallback.text.starts_with(ANTIGRAVITY_REFUSED_TOOL_PREFIX), "{}", fallback.text);
+        assert!(fallback.text.contains("(command)"), "{}", fallback.text);
+
+        let claude_denied = fake(
+            r#"count_file="$(dirname "$0")/count"
+n=0
+if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
+n=$((n + 1))
+echo "$n" > "$count_file"
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+    printf '{"type":"result","is_error":false,"result":"","permission_denials":[{"tool_name":"Bash"}]}'
+else
+    printf '{"type":"result","is_error":false,"result":"recovered claude"}'
+fi"#,
+        );
+        let claude_reply = run_observed_at(
+            &claude_denied,
+            Kind::ClaudeCode,
+            Access::Chat,
+            None,
+            "system",
+            "check PRs",
+            &crate::attach::Files::default(),
+            &CancellationToken::new(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claude_reply.text, "recovered claude");
+
+        let gemini_empty = fake(
+            r#"count_file="$(dirname "$0")/count"
+n=0
+if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
+n=$((n + 1))
+echo "$n" > "$count_file"
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+    printf '{"session_id":"x","response":""}'
+else
+    printf '{"session_id":"x","response":"recovered gemini"}'
+fi"#,
+        );
+        let gemini_reply = run_observed_at(
+            &gemini_empty,
+            Kind::GeminiCli,
+            Access::Chat,
+            None,
+            "system",
+            "check PRs",
+            &crate::attach::Files::default(),
+            &CancellationToken::new(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gemini_reply.text, "recovered gemini");
     }
 
     #[tokio::test]
