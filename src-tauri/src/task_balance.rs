@@ -13,12 +13,6 @@ pub fn capacities(snapshot: &crate::usage::Snapshot, owners: &[String], now: u64
     }).collect()
 }
 
-/// Filter new work only. Existing ownership and explicit user turns keep their normal path.
-pub fn available(owners: &[String], capacity: &HashMap<String, u8>) -> Vec<String> {
-    owners.iter().filter(|owner| owner_agent(owner)
-        .is_some_and(|agent| capacity.get(agent).copied() != Some(0))).cloned().collect()
-}
-
 /// Filter measured exhaustion before choosing the flagship/local tier.
 pub fn new_work_owners(owners: &[String], capacity: &HashMap<String, u8>) -> Vec<String> {
     new_work_owners_with(owners, capacity, |owner| {
@@ -238,7 +232,7 @@ mod tests {
         let board = Board { tasks: vec![task(1, None, Effort::Heavy)], next: 1 };
         let capacity = HashMap::from([("gpt".into(), 20), ("gemini".into(), 100)]);
         let eligible = crate::autocontinue::wake(&[], &board, &ready(), false, |id| id == "gemini");
-        let candidates = available(&eligible.woken, &capacity);
+        let candidates = new_work_owners(&eligible.woken, &capacity);
         assert_eq!(queue(&board, &candidates, &capacity)[0].1, "gpt");
         assert!(!for_prompt(&board, &candidates, &capacity).contains("@gemini"));
     }
@@ -248,7 +242,7 @@ mod tests {
         let board = Board { tasks: vec![task(1, Some("gpt"), Effort::Heavy),
             task(2, None, Effort::Light)], next: 2 };
         let capacity = HashMap::from([("gpt".into(), 0), ("gemini".into(), 50)]);
-        let candidates = available(&ready(), &capacity);
+        let candidates = new_work_owners(&ready(), &capacity);
         assert_eq!(candidates, vec!["gemini"]);
         let view = dispatch_board(&board, &candidates, &capacity);
         assert_eq!(view.tasks[0], board.tasks[0]);
@@ -309,7 +303,6 @@ mod readiness_tests {
     fn unknown_owners_remain_excluded() {
         let owners = vec!["gpt".to_string(), "unregisteredbalancefixture".to_string()];
         let zero = HashMap::from([("gpt".into(), 0)]);
-        assert!(available(&owners, &zero).is_empty());
         assert!(new_work_owners(&owners, &zero).is_empty());
         assert!(new_work_owners_with(&owners, &zero, fixture_owner).is_empty());
         let positive = HashMap::from([("gpt".into(), 1)]);
