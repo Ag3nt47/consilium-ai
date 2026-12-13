@@ -50,12 +50,15 @@ export function makeCiDots(fetcher, now = () => Date.now()) {
  */
 export function makeWorkspaceCiDots(fetcher, now = () => Date.now()) {
   const byRoot = new Map();
-  return function lookup(workspace, paths) {
+  function lookup(workspace, paths) {
     let one = byRoot.get(workspace);
     if (!one) {
       one = makeCiDots((want) => fetcher(workspace, want), now);
       byRoot.set(workspace, one);
     }
     return one(paths);
-  };
+  }
+  /** Drops every kept answer, so the next lookup asks GitHub again (the menu was reopened). */
+  lookup.clear = () => byRoot.clear();
+  return lookup;
 }

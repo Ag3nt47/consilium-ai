@@ -166,7 +166,9 @@ const INVENTORY_PROJECTS: usize = 200;
 const INVENTORY_TIME: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Every GitHub-backed main checkout under `root`, at most two levels deep, deduplicated by
-/// `owner/name`. Worktrees and repositories without a GitHub `origin` are skipped. Fails rather
+/// `owner/name`. A project whose main checkout lives elsewhere but has a worktree here is listed
+/// through that worktree (the first one by path), so it isn't silently left out. Repositories
+/// without a GitHub `origin` are skipped. Fails rather
 /// than returning a partial list when the entry or time budget runs out, so "review every
 /// project" is never silently narrowed.
 pub fn github_projects(root: &Path) -> Result<Vec<GithubProject>, String> {
@@ -174,6 +176,8 @@ pub fn github_projects(root: &Path) -> Result<Vec<GithubProject>, String> {
     let started = std::time::Instant::now();
     let mut seen = 0usize;
     let mut found: Vec<GithubProject> = Vec::new();
+    // Worktrees seen, used only for projects with no main checkout under `root`.
+    let mut via_worktree: Vec<GithubProject> = Vec::new();
     let mut queue: std::collections::VecDeque<(PathBuf, usize)> = [(root, 0)].into();
     while let Some((dir, depth)) = queue.pop_front() {
         let Ok(read) = std::fs::read_dir(&dir) else { continue };
@@ -202,9 +206,24 @@ pub fn github_projects(root: &Path) -> Result<Vec<GithubProject>, String> {
                         found.push(GithubProject { path: p.to_string_lossy().into_owned(), github: slug });
                     }
                 }
+            } else if git.is_file() {
+                if let Some(slug) = worktree_main(&p).as_deref().and_then(github_of) {
+                    via_worktree.push(GithubProject { path: p.to_string_lossy().into_owned(), github: slug });
+                }
             } else if !git.exists() && depth + 1 < INVENTORY_DEPTH {
                 queue.push_back((p, depth + 1));
             }
+        }
+    }
+    via_worktree.sort_by(|a, b| a.path.cmp(&b.path));
+    for wt in via_worktree {
+        if !found.iter().any(|f| f.github.eq_ignore_ascii_case(&wt.github)) {
+            if found.len() == INVENTORY_PROJECTS {
+                return Err(format!(
+                    "The project folder has more than {INVENTORY_PROJECTS} GitHub projects; choose a narrower default folder."
+                ));
+            }
+            found.push(wt);
         }
     }
     found.sort_by_key(|a| a.github.to_lowercase());
@@ -301,5 +320,36 @@ mod tests {
         assert!(slugs.contains(&"o/lib"));
         assert!(github_projects(&root.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inventory_lists_a_project_whose_main_checkout_is_elsewhere_through_its_worktree() {
+        let base = std::env::temp_dir().join(format!("consilium-wt-inv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Projects");
+        let worktree = |dir: &Path, main: &Path, name: &str| {
+            std::fs::create_dir_all(main.join(".git/worktrees").join(name)).unwrap();
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees").join(name).display())).unwrap();
+        };
+        // Main checkout outside the workspace, two worktrees inside it.
+        let suite = base.join("elsewhere/Suite");
+        std::fs::create_dir_all(suite.join(".git")).unwrap();
+        std::fs::write(suite.join(".git/config"), "[remote \"origin\"]\n\turl = https://github.com/o/Suite.git\n").unwrap();
+        worktree(&root.join("suite-b"), &suite, "suite-b");
+        worktree(&root.join("suite-a"), &suite, "suite-a");
+        // Main checkout inside the workspace: listed by it, not by its worktree.
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join(".git")).unwrap();
+        std::fs::write(app.join(".git/config"), "[remote \"origin\"]\n\turl = https://github.com/o/app.git\n").unwrap();
+        worktree(&root.join("app-fix"), &app, "app-fix");
+
+        let got = github_projects(&root).unwrap();
+        assert_eq!(got.len(), 2, "{got:?}");
+        let app_entry = got.iter().find(|p| p.github == "o/app").unwrap();
+        assert!(app_entry.path.ends_with("app"), "{}", app_entry.path);
+        let suite_entry = got.iter().find(|p| p.github == "o/Suite").unwrap();
+        assert!(suite_entry.path.ends_with("suite-a"), "{}", suite_entry.path);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
