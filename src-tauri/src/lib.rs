@@ -928,6 +928,21 @@ fn open_attachment(app: AppHandle, state: State<AppState>, id: String, attachmen
     app.opener().open_path(&attachment.path, None::<&str>).map_err(|e| e.to_string())
 }
 
+/// Returns a bounded inert image/text preview for one of this conversation's saved attachments.
+#[tauri::command]
+fn preview_attachment(state: State<AppState>, id: String, attachment: attach::Attachment) -> Result<attach::AttachmentPreview, String> {
+    attach::preview(&state.engine.store.files_dir(&id), &attachment)
+}
+
+/// Opens an AI-posted website card only after the human clicks it. Generated previews themselves
+/// remain network-isolated; only a normal HTTPS URL without embedded credentials reaches here.
+#[tauri::command]
+fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = materials::external_url(&url)?;
+    app.opener().open_url(url, None::<&str>).map_err(|error| error.to_string())
+}
+
 /// Whether `name` is safe to pass to the system's app launcher: letters, digits, spaces and a few
 /// punctuation marks only, so it can't carry flags, paths, quotes or shell syntax.
 fn valid_app_name(name: &str) -> bool {
@@ -2504,6 +2519,8 @@ pub fn run() {
             attach_data,
             attach_clipboard_image,
             open_attachment,
+            preview_attachment,
+            open_external_url,
             open_app,
             get_daily_wallpaper,
             link_status,

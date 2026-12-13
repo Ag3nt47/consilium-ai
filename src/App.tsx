@@ -77,6 +77,7 @@ import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
 import { SecurityScanSettings } from "./security";
 import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
+import { ChatAttachments } from "./ChatAttachments";
 import { isMaterialLanguage } from "./materials.mjs";
 import { CiBadge, ProjectVersions } from "./projects";
 import { TaskBoardPanel } from "./tasks";
@@ -4400,13 +4401,7 @@ export default function App() {
                   )}
                 </div>
                 {e.attachments && e.attachments.length > 0 && (
-                  <div className="attachments">
-                    {e.attachments.map((a) => (
-                      <button key={a.path} className="attachment" title={`Open ${a.name}`} onClick={() => current && api.openAttachment(current, a).catch((err) => setError(String(err)))}>
-                        {attachmentIcon(a.kind)} {a.name} <small>{fileSize(a.size)}</small>
-                      </button>
-                    ))}
-                  </div>
+                  current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
                 )}
                 <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} />
                 {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (

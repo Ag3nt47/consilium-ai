@@ -42,7 +42,7 @@ test("valid materials get bounded display and export metadata", () => {
   assert.equal(exported.content, preview);
 });
 
-test("SVG, Markdown, JSON and text remain passive and export in their native formats", () => {
+test("SVG, Markdown, JSON, text and website links remain passive and export in their native formats", () => {
   const svg = parseMaterial(material({ format: "svg", content: '<svg xmlns="http://www.w3.org/2000/svg"><rect width="20" height="10"/></svg>' }));
   assert.equal(svg.ok, true);
   assert.equal(materialDownload(svg.material).mime, "image/svg+xml;charset=utf-8");
@@ -58,6 +58,17 @@ test("SVG, Markdown, JSON and text remain passive and export in their native for
   const text = parseMaterial(material({ format: "text", content: "<b>shown literally</b>" }));
   assert.equal(text.ok, true);
   assert.match(materialPreviewDocument(text.material), /&lt;b&gt;shown literally&lt;\/b&gt;/);
+
+  const link = parseMaterial(material({ format: "link", content: "https://example.com/demo?q=1" }));
+  assert.equal(link.ok, true);
+  assert.equal(link.material.content, "https://example.com/demo?q=1");
+  assert.match(materialPreviewDocument(link.material), /https:\/\/example\.com\/demo\?q=1/);
+  assert.equal(materialDownload(link.material).mime, "text/plain;charset=utf-8");
+  for (const content of ["http://example.com", "javascript:alert(1)", "https://user:pass@example.com/"]) {
+    const rejected = parseMaterial(material({ format: "link", content }));
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.error, /HTTPS URL/);
+  }
 });
 
 test("active code, navigation, network loads and malformed SVG are rejected", () => {
@@ -171,10 +182,34 @@ test("chat integration keeps preview explicit, sandboxed, persistent and exporta
   assert.match(card, /useState\(false\)/);
   assert.match(card, /sandbox=""/);
   assert.match(card, /referrerPolicy="no-referrer"/);
+  assert.match(card, /Open window/);
+  assert.match(card, /createPortal/);
+  assert.match(card, /api\.openExternalUrl\(material\.content\)/);
   assert.match(card, /api\.saveMaterial\(path, download\.content\)/);
   assert.match(app, /isMaterialLanguage\(fence\.lang\)/);
   assert.match(api, /invoke<void>\("save_material"/);
   assert.match(backend, /materials::save_material/);
+  assert.match(backend, /open_external_url/);
   assert.match(prompt, /one closed `material` fence/);
+  assert.match(prompt, /SVG for pictures, diagrams, and maps/);
   assert.ok(capability.permissions.includes("dialog:allow-save"));
+});
+
+test("generated and attached pictures and documents render inside chat with bounded previews", async () => {
+  const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
+  const [attachments, app, api, backend, attachBackend] = await Promise.all([
+    read("src/ChatAttachments.tsx"),
+    read("src/App.tsx"),
+    read("src/api.ts"),
+    read("src-tauri/src/lib.rs"),
+    read("src-tauri/src/attach.rs"),
+  ]);
+  assert.match(attachments, /IntersectionObserver/);
+  assert.match(attachments, /<img src=\{preview\.content\}/);
+  assert.match(attachments, /chat-document-preview/);
+  assert.match(app, /<ChatAttachments conversation=\{current\}/);
+  assert.match(api, /invoke<AttachmentPreview>\("preview_attachment"/);
+  assert.match(backend, /preview_attachment/);
+  assert.match(attachBackend, /MAX_PREVIEW_IMAGE_BYTES/);
+  assert.match(attachBackend, /that isn't one of this conversation's attachments/);
 });

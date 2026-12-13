@@ -1,14 +1,15 @@
 export const MATERIAL_LANGUAGES = new Set(["material", "strata"]);
 export const MAX_MATERIAL_BYTES = 256 * 1024;
 
-const FORMATS = new Set(["html", "svg", "markdown", "json", "text"]);
-const EXTENSIONS = { html: "html", svg: "svg", markdown: "md", json: "json", text: "txt" };
+const FORMATS = new Set(["html", "svg", "markdown", "json", "text", "link"]);
+const EXTENSIONS = { html: "html", svg: "svg", markdown: "md", json: "json", text: "txt", link: "txt" };
 const MIME_TYPES = {
   html: "text/html;charset=utf-8",
   svg: "image/svg+xml;charset=utf-8",
   markdown: "text/markdown;charset=utf-8",
   json: "application/json;charset=utf-8",
   text: "text/plain;charset=utf-8",
+  link: "text/plain;charset=utf-8",
 };
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace";
@@ -357,7 +358,7 @@ export function parseMaterial(source) {
   const title = cleanTitle(value.title);
   if (!title) return { ok: false, error: "Material title must be 1–80 printable characters." };
   const format = typeof value.format === "string" ? value.format.toLowerCase() : "";
-  if (!FORMATS.has(format)) return { ok: false, error: "Material format must be html, svg, markdown, json, or text." };
+  if (!FORMATS.has(format)) return { ok: false, error: "Material format must be html, svg, markdown, json, text, or link." };
 
   let content = value.content;
   if (format === "json") {
@@ -384,6 +385,15 @@ export function parseMaterial(source) {
   } else {
     if (typeof content !== "string" || !content.trim()) return { ok: false, error: "Material content must not be empty." };
     if (utf8Bytes(content) > MAX_MATERIAL_BYTES) return { ok: false, error: "Material content exceeds the 256 KiB limit." };
+  }
+  if (format === "link") {
+    try {
+      const url = new URL(content.trim());
+      if (url.protocol !== "https:" || url.username || url.password || url.href.length > 2048) throw new Error("unsafe link");
+      content = url.href;
+    } catch {
+      return { ok: false, error: "Link material content must be one HTTPS URL without embedded credentials." };
+    }
   }
   if (format === "html" || format === "svg") {
     const unsafe = unsafeMarkup(content, format);
@@ -413,7 +423,7 @@ function escapeHtml(value) {
 function passiveContent(material) {
   if (material.format === "html") return material.content;
   if (material.format === "svg") return `<main class="svg-material">${material.content}</main>`;
-  const label = material.format === "markdown" ? "Markdown" : material.format === "json" ? "Data" : "Text";
+  const label = material.format === "markdown" ? "Markdown" : material.format === "json" ? "Data" : material.format === "link" ? "Website" : "Text";
   return `<main><div class="passive-label">${label}</div><pre>${escapeHtml(material.content)}</pre></main>`;
 }
 

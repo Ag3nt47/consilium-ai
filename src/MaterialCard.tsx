@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, IN_APP } from "./api";
 import {
@@ -23,8 +24,18 @@ function extension(filename: string): string {
 
 function MaterialActions({ material, source }: { material: MaterialDocument; source: string }) {
   const [preview, setPreview] = useState(false);
+  const [windowOpen, setWindowOpen] = useState(false);
   const [note, setNote] = useState("");
   const previewDocument = useMemo(() => materialPreviewDocument(material), [material]);
+
+  useEffect(() => {
+    if (!windowOpen) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setWindowOpen(false);
+    };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [windowOpen]);
 
   async function copy() {
     try {
@@ -65,6 +76,14 @@ function MaterialActions({ material, source }: { material: MaterialDocument; sou
           <button type="button" className="btn small-btn" onClick={() => setPreview((shown) => !shown)}>
             {preview ? "Hide preview" : "Preview"}
           </button>
+          <button type="button" className="btn small-btn" onClick={() => setWindowOpen(true)}>
+            Open window
+          </button>
+          {material.format === "link" && (
+            <button type="button" className="btn small-btn" onClick={() => void api.openExternalUrl(material.content).catch((error) => setNote(`Couldn't open link: ${error}`))}>
+              Open website
+            </button>
+          )}
           <button type="button" className="btn small-btn" onClick={() => void exportMaterial()}>
             Export
           </button>
@@ -74,6 +93,7 @@ function MaterialActions({ material, source }: { material: MaterialDocument; sou
         </span>
       </div>
       {note && <div className="material-note" role="status">{note}</div>}
+      {material.format === "link" && <div className="material-link-summary">{material.content}</div>}
       {preview && (
         <iframe
           className="material-preview"
@@ -84,6 +104,27 @@ function MaterialActions({ material, source }: { material: MaterialDocument; sou
           srcDoc={previewDocument}
           style={{ height: `${material.height}px` }}
         />
+      )}
+      {windowOpen && createPortal(
+        <div className="material-window-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setWindowOpen(false);
+        }}>
+          <section className="material-window" role="dialog" aria-modal="true" aria-label={material.title}>
+            <header>
+              <span className="material-title">{material.title}</span>
+              <span className="material-format">{material.format}</span>
+              <button type="button" className="btn small-btn" autoFocus onClick={() => setWindowOpen(false)}>Close</button>
+            </header>
+            <iframe
+              className="material-window-preview"
+              title={`Window: ${material.title}`}
+              sandbox=""
+              referrerPolicy="no-referrer"
+              srcDoc={previewDocument}
+            />
+          </section>
+        </div>,
+        document.body,
       )}
     </div>
   );

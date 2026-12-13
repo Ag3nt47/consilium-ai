@@ -77,6 +77,23 @@ pub(crate) fn save_material(path: String, content: String) -> Result<(), String>
     save_file(Path::new(&path), &content)
 }
 
+/// Validates the one external action a generated material may request. Preview documents stay
+/// offline; the returned HTTPS URL is opened only after a human click in the host UI.
+pub(crate) fn external_url(raw: &str) -> Result<String, String> {
+    if raw.len() > 2048 {
+        return Err("That web address is too long.".into());
+    }
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| "That isn't a valid web address.")?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Generated website links must use HTTPS and cannot contain embedded credentials.".into());
+    }
+    Ok(parsed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +118,19 @@ mod tests {
         )
         .is_err());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn generated_links_are_https_only_and_have_no_embedded_credentials() {
+        assert_eq!(external_url("https://example.com/map?q=1").unwrap(), "https://example.com/map?q=1");
+        for url in [
+            "http://example.com",
+            "javascript:alert(1)",
+            "https://user:pass@example.com/",
+            "not a url",
+        ] {
+            assert!(external_url(url).is_err(), "{url}");
+        }
     }
 
     #[test]
