@@ -36,6 +36,17 @@ pub enum Claim {
     Secondary,
 }
 
+/// Adapter used by update helpers. The GUI itself keeps using `Instance` directly so it can
+/// publish and activate its HWND; helpers need only the same kernel admission guarantee.
+pub struct ProfileInstance {
+    inner: Instance,
+}
+
+pub enum Acquisition {
+    Acquired(ProfileInstance),
+    Busy { profile: PathBuf },
+}
+
 /// Closing the final mutex handle releases the admission lock. It is not thread-owned.
 /// Keep the directory open too, so its identity cannot be deleted and reused while we run.
 pub struct Instance {
@@ -226,6 +237,46 @@ pub fn claim(profile: &Path) -> io::Result<Claim> {
         window_property,
         window: None,
     }))
+}
+
+impl ProfileInstance {
+    pub fn acquire(profile: &Path) -> io::Result<Acquisition> {
+        match claim(profile)? {
+            Claim::Primary(inner) => Ok(Acquisition::Acquired(Self { inner })),
+            Claim::Secondary => Ok(Acquisition::Busy {
+                profile: fs::canonicalize(profile)?,
+            }),
+        }
+    }
+
+    pub fn profile(&self) -> &Path {
+        self.inner.profile()
+    }
+}
+
+/// Convert canonical verbatim paths to spellings understood by Windows PowerShell 5.1.
+pub(crate) fn windows_path(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    let mut result = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:\\", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut result = PathBuf::from(r"\\");
+            result.push(server);
+            result.push(share);
+            result
+        }
+        _ => return path.to_path_buf(),
+    };
+    for component in components {
+        if component != Component::RootDir {
+            result.push(component.as_os_str());
+        }
+    }
+    result
 }
 
 impl Instance {

@@ -426,8 +426,10 @@ mod tests {
         }
         let packet = magic_packet(mac);
         assert_eq!(&packet[..6], &[0xff; 6]);
-        assert_eq!(packet[6..].chunks_exact(6).count(), 16);
-        assert!(packet[6..].chunks_exact(6).all(|part| part == mac));
+        let (repetitions, remainder) = packet[6..].as_chunks::<6>();
+        assert_eq!(repetitions.len(), 16);
+        assert!(remainder.is_empty());
+        assert!(repetitions.iter().all(|part| part == &mac));
     }
 
     #[test]
