@@ -4,7 +4,7 @@ import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
-import { mergeConversationEvent, orderConversationEvents } from "./conversation-events.mjs";
+import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement, resetsAvailableLabel } from "./reset-forecast.mjs";
 import { BING_MAX_INDEX, formatBingDate, stepWallpaperIndex, wallpaperDayLabel } from "./wallpaper-nav.mjs";
@@ -24,6 +24,8 @@ import {
   IN_APP,
   onActivity,
   onEvent,
+  onHistory,
+  onRetracted,
   onReconnectFocus,
   onReconnectSync,
   onTurn,
@@ -1524,7 +1526,12 @@ export default function App() {
   const [events, setEvents] = useState<ChatEvent[]>([]);
   // The chat draws only the events from this index on (transcript-window.mjs). A council that ran
   // for days has thousands of messages, and drawing them all made the window stop responding.
-  const [windowStart, setWindowStart] = useState(0);
+  const [storedWindowStart, setWindowStart] = useState(0);
+  const [pendingSnapshotWindow, setPendingSnapshotWindow] = useState<string | null>(null);
+  // Bound the first snapshot render before the effect persists its window.
+  const windowStart = pendingSnapshotWindow === current
+    ? initialStart(events.length)
+    : storedWindowStart;
   const visibleEvents = useMemo(() => (windowStart > 0 ? events.slice(windowStart) : events), [events, windowStart]);
   const [turn, setTurn] = useState<TurnState | null>(null);
   const [activities, setActivities] = useState<Record<string, AgentActivity>>({});
@@ -2160,6 +2167,19 @@ export default function App() {
         if (currentRef.current) api.switchedOff(currentRef.current).then(setOffHere).catch(() => setOffHere([]));
       }
     });
+    const unHistory = Promise.all([
+      onHistory((batch) => {
+        const recovered = batch.filter((event) => event.conversation === currentRef.current);
+        if (recovered.length) setEvents((previous) => mergeConversationEvents(previous, recovered));
+        void refreshAfterEvent();
+      }),
+      // A deletion from a linked computer leaves the open chat now, not on reopen.
+      onRetracted((deleted) => {
+        if (deleted.conversation === currentRef.current) {
+          setEvents((previous) => previous.filter((event) => event.id !== deleted.id));
+        }
+      }),
+    ]).then(([history, retracted]) => () => { history(); retracted(); });
     const un2 = onTurn((t) => {
       if (t.conversation === currentRef.current) {
         turnUpdatesRef.current += 1;
@@ -2229,6 +2249,7 @@ export default function App() {
     return () => {
       disposed = true;
       un1.then((f) => f());
+      unHistory.then((f) => f());
       un2.then((f) => f());
       un3.then((f) => f());
       un4.then((f) => f());
@@ -2276,19 +2297,34 @@ export default function App() {
 
   useEffect(() => {
     if (!current) return;
+    let disposed = false;
+    setPendingSnapshotWindow(null);
+    setEvents([]);
     setTurn(null);
     setTurnStartTime(null);
     setActivities({});
     setRequestFloor(null);
     api.load(current)
       .then((loaded) => {
-        setEvents(orderConversationEvents(loaded));
-        setWindowStart(initialStart(loaded.length));
+        if (disposed || currentRef.current !== current) return;
+        loaded = orderConversationEvents(loaded);
+        setEvents((previous) => mergeConversationEvents(loaded,
+          previous.filter((event) => event.conversation === current)));
+        setPendingSnapshotWindow(current);
         setRequestFloor(initializeRequestFloor(current, loaded));
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => {
+        if (!disposed && currentRef.current === current) setError(String(e));
+      });
     restoreTurn(current);
+    return () => { disposed = true; };
   }, [current, restoreTurn]);
+
+  useLayoutEffect(() => {
+    if (!current || pendingSnapshotWindow !== current) return;
+    setWindowStart(initialStart(events.length));
+    setPendingSnapshotWindow(null);
+  }, [current, events.length, pendingSnapshotWindow]);
 
   useEffect(() => {
     followRef.current = true;
@@ -4322,7 +4358,7 @@ export default function App() {
                         setArmedDelete(null);
                         const conversation = current;
                         api.removeMessage(conversation, e.id)
-                          .then(() => setEvents((prev) => prev.filter((item) => item.id !== e.id)))
+                          .then(() => { markDeleted(e.id); setEvents((prev) => prev.filter((item) => item.id !== e.id)); })
                           .catch((err) => setError(String(err)));
                       }}
                     >
