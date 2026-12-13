@@ -111,6 +111,17 @@ struct Running {
     /// The newest event checked for messages sent from the other process. Locked while such a
     /// message is joined into the turn, so `watch` and the turn's end never both take it, or miss it.
     cursor: Arc<Mutex<u64>>,
+    /// The newest event when the turn began; the human message it answers is at or before it.
+    start: u64,
+    /// The turn's round allowance, reused if a newer message is restarted after a deletion.
+    rounds: u32,
+}
+
+/// Whether a turn that began when `start` was the newest event is answering the human message
+/// at `seq` (already removed from `events`): it is the turn's newest human message at the start
+/// (no other human message between it and `start`), or it arrived while the turn was running.
+fn turn_answers(events: &[Event], start: u64, seq: u64) -> bool {
+    seq > start || !events.iter().any(|e| e.seq > seq && e.seq <= start && e.sender == "human" && e.kind == "message")
 }
 
 /// One machine-wide local-AI slot. OS file locks are shared by the desktop app and terminal
@@ -657,6 +668,8 @@ impl Engine {
             started: store::now_ms(),
             lock,
             cursor: Arc::new(Mutex::new(cursor)),
+            start: cursor,
+            rounds: pending.rounds,
         };
         running.insert(pending.conversation.clone(), live.clone());
         self.journal.begin(pending.clone());
@@ -955,6 +968,82 @@ impl Engine {
             r.remove(conversation);
             drop(r);
             self.ui.turn(TurnState::idle(conversation));
+        }
+    }
+
+    /// The human deleted their message at `seq` (already tombstoned, so it is gone from the
+    /// journal). Stops the running turn if it is answering that message: the turn began with it
+    /// as its newest human message, or took it in while running. A newer message the stopped turn
+    /// had also taken in, and no AI has answered since, gets a turn of its own afterwards, so
+    /// deleting an old ask never swallows a newer one. A turn running in the other process is
+    /// stopped only when no newer human message exists. Returns whether a turn is being stopped.
+    ///
+    /// `after(stopped)` runs once the stop has finished (at once when nothing here is stopped),
+    /// before any restart: dropping the deleted message's tasks there means a reply that was
+    /// already finishing when the stop came is in the journal first, so its TASK lines are
+    /// dropped with the rest instead of surviving.
+    pub fn stop_for_deleted(
+        self: &Arc<Self>,
+        conv: &str,
+        seq: u64,
+        after: Box<dyn FnOnce(bool) + Send>,
+    ) -> bool {
+        let events = self.store.load(conv).unwrap_or_default();
+        let human = |e: &Event| e.sender == "human" && e.kind == "message";
+        let entry = self.running.lock().unwrap().get(conv).cloned();
+        let Some(live) = entry else {
+            let later = events.iter().any(|e| e.seq > seq && human(e));
+            let stopped = !later && self.store.turn_locked(conv) && self.stop(conv);
+            after(stopped);
+            return stopped;
+        };
+        if !turn_answers(&events, live.start, seq) {
+            drop(live);
+            after(false);
+            return false;
+        }
+        // Don't keep the stopped turn's lock alive in the task below; the restart needs it.
+        let rounds = live.rounds;
+        drop(live);
+        let engine = self.clone();
+        let conv = conv.to_string();
+        (self.spawn)(Box::pin(async move {
+            engine.stop_and_wait(&conv).await;
+            after(true);
+            engine.restart_after_deletion(&conv, seq, rounds);
+        }));
+        true
+    }
+
+    /// After a deletion stopped a turn: start one for newer human messages nobody has answered.
+    fn restart_after_deletion(self: &Arc<Self>, conv: &str, seq: u64, rounds: u32) {
+        let events = self.store.load(conv).unwrap_or_default();
+        // A real reply, not the empty placeholder or "Stopped …" note the stopped turn left.
+        let replied_after = |n: u64| {
+            events.iter().any(|e| {
+                e.seq > n
+                    && e.kind == "message"
+                    && !e.text.trim().is_empty()
+                    && e.sender != "human"
+                    && e.sender != council::CONSILIUM
+            })
+        };
+        let newer: Vec<Event> = events
+            .iter()
+            .filter(|e| e.seq > seq && e.sender == "human" && e.kind == "message" && !replied_after(e.seq))
+            .cloned()
+            .collect();
+        let targets = self.targets_of(&newer, conv);
+        if targets.is_empty() {
+            return;
+        }
+        let last = events.last().map_or(seq, |e| e.seq);
+        let mut running = self.running.lock().unwrap();
+        if running.contains_key(conv) {
+            return;
+        }
+        if let Some(lock) = self.store.try_turn_lock(conv) {
+            self.begin(&mut running, Pending::new(conv, targets, rounds), Arc::new(lock), last);
         }
     }
 
@@ -2716,6 +2805,92 @@ mod tests {
         assert!(all.contains(&"claude: Claude heard: second".to_string()), "{all:?}");
         assert!(all.contains(&"gpt: ChatGPT heard: second".to_string()), "{all:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_drops_tasks_only_after_the_stopped_turn_has_finished() {
+        let (app, term, dir) = pair(1_500);
+        let conv = app.store.create("x").unwrap().id;
+        let ask = app.send(&conv, "only ask", vec!["gpt".into()], 1).unwrap();
+        assert!(app.running_here(&conv));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        app.store.retract(&conv, &ask.id).unwrap();
+        let seen: Arc<Mutex<Option<(bool, bool)>>> = Arc::default();
+        let record = seen.clone();
+        let watching = app.clone();
+        let watched = conv.clone();
+        assert!(app.stop_for_deleted(&conv, ask.seq, Box::new(move |stopped| {
+            *record.lock().unwrap() = Some((stopped, watching.running_here(&watched)));
+        })));
+        // Scheduling the stop must not run the task drop yet: the turn may still commit a reply.
+        assert!(seen.lock().unwrap().is_none(), "the drop waits for the stop to finish");
+        let started = std::time::Instant::now();
+        while seen.lock().unwrap().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10), "the drop never ran");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(*seen.lock().unwrap(), Some((true, false)), "it ran once the turn was gone");
+        until_idle(&[&app, &term], &conv).await;
+        // With nothing to stop, it runs at once.
+        let ran: Arc<Mutex<Option<bool>>> = Arc::default();
+        let record = ran.clone();
+        assert!(!app.stop_for_deleted(&conv, ask.seq, Box::new(move |stopped| *record.lock().unwrap() = Some(stopped))));
+        assert_eq!(*ran.lock().unwrap(), Some(false));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_the_ask_a_turn_is_answering_stops_it_and_restarts_the_newer_message() {
+        let (app, term, dir) = pair(1_500);
+        let conv = app.store.create("x").unwrap().id;
+        let first = app.send(&conv, "first", vec!["gpt".into()], 1).unwrap();
+        assert!(app.running_here(&conv));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A newer ask is taken into the running turn, then the human deletes the old one.
+        app.send(&conv, "second", vec!["claude".into()], 1).unwrap();
+        app.store.retract(&conv, &first.id).unwrap();
+        assert!(app.stop_for_deleted(&conv, first.seq, Box::new(|_| {})), "the running turn was answering the deleted ask");
+        // The stop and the restart are two steps, so wait for the answer rather than for idle.
+        let started = std::time::Instant::now();
+        while !said(&app, &conv).iter().any(|m| m.contains("heard: second")) && started.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        until_idle(&[&app, &term], &conv).await;
+        let all = said(&app, &conv);
+        assert!(all.iter().all(|m| !m.contains("heard: first")), "{all:?}");
+        assert!(all.contains(&"claude: Claude heard: second".to_string()), "the newer ask still gets answered: {all:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_an_older_ask_leaves_the_turn_answering_a_newer_one() {
+        let (app, term, dir) = pair(300);
+        let conv = app.store.create("x").unwrap().id;
+        let old = app.send(&conv, "old", vec!["gpt".into()], 1).unwrap();
+        until_idle(&[&app, &term], &conv).await;
+        app.send(&conv, "new", vec!["gpt".into()], 1).unwrap();
+        app.store.retract(&conv, &old.id).unwrap();
+        assert!(!app.stop_for_deleted(&conv, old.seq, Box::new(|_| {})));
+        until_idle(&[&app, &term], &conv).await;
+        assert!(said(&app, &conv).contains(&"gpt: ChatGPT heard: new".to_string()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_turn_answers_its_newest_starting_ask_and_anything_taken_in_later() {
+        let ev = |seq: u64, sender: &str| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("e{seq}"), "seq": seq, "ts": seq, "conversation": "c",
+                "sender": sender, "kind": "message", "to": [], "text": "t",
+            }))
+            .unwrap()
+        };
+        // Deleted e3 was the newest human message when the turn began at 4; e6 came later.
+        let events = vec![ev(1, "human"), ev(2, "gpt"), ev(4, "gpt"), ev(6, "human")];
+        assert!(turn_answers(&events, 4, 3), "the turn's own ask, with a newer one queued");
+        assert!(!turn_answers(&events, 7, 3), "a newer ask (e6) started this turn");
+        assert!(turn_answers(&events, 4, 5), "taken in while the turn ran");
+        assert!(!turn_answers(&events, 4, 0), "an older ask: e1 is between it and the start");
     }
 
     #[tokio::test(flavor = "multi_thread")]
