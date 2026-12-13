@@ -5440,7 +5440,7 @@ fi"#,
         );
         let ws = std::env::temp_dir().join(format!("consilium-read-recovery-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
-        let error = run_observed_at(
+        let error = match run_observed_at(
             &p,
             Kind::Antigravity,
             Access::Read,
@@ -5454,7 +5454,10 @@ fi"#,
             None,
         )
         .await
-        .expect_err("Consilium access denials must not be retried");
+        {
+            Err(error) => error,
+            Ok(_) => panic!("Consilium access denials must not be retried"),
+        };
         let _ = std::fs::remove_dir_all(ws);
         assert!(error.contains("can only read files at this access level"), "{error}");
         assert_eq!(std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().trim(), "1");
