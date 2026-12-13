@@ -45,7 +45,9 @@ use crate::store::{Event, Store};
 
 #[path = "chat_reconcile.rs"]
 mod reconcile;
-pub use reconcile::{conversation_sync_status, set_sync_notifier, ConversationSyncStatus};
+pub use reconcile::{
+    conversation_sync_status, set_focus_notifier, set_sync_notifier, ConversationSyncStatus,
+};
 
 /// How many recently shared event ids are remembered, so an event shown twice is sent once.
 const RECENT: usize = 4096;

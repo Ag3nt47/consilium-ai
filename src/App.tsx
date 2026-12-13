@@ -24,6 +24,7 @@ import {
   IN_APP,
   onActivity,
   onEvent,
+  onReconnectFocus,
   onTurn,
   onQuickSummon,
   senderName,
@@ -2169,6 +2170,14 @@ export default function App() {
       if (activity.conversation !== currentRef.current) return;
       setActivities((previous) => mergeActivitySnapshot(activity.conversation, previous, [activity]));
     });
+    const un4 = onReconnectFocus(async (focus) => {
+      const list = await refreshList().catch(() => [] as Conversation[]);
+      if (disposed || !list.some((conversation) => conversation.id === focus.conversation)) return;
+      if (currentRef.current !== focus.conversation) {
+        setCurrent(focus.conversation);
+        setToast("Reconnected and opened the newest synced chat.");
+      }
+    });
     // Updates sent before these listeners were ready are gone, so ask once more what is running.
     void Promise.all([un2, un3]).then(() => {
       if (!disposed && currentRef.current) restoreTurn(currentRef.current);
@@ -2188,6 +2197,7 @@ export default function App() {
       un1.then((f) => f());
       un2.then((f) => f());
       un3.then((f) => f());
+      un4.then((f) => f());
       window.removeEventListener("focus", onFocus);
     };
   }, [refreshAgents, refreshList, restoreTurn]);

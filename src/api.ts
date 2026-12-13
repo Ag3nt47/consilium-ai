@@ -238,6 +238,12 @@ export interface ConversationSyncStatus {
   synced: boolean;
 }
 
+/** The canonical newest chat chosen after linked computers finish reconnect reconciliation. */
+export interface ReconnectFocus {
+  conversation: string;
+  updated: number;
+}
+
 /** How much an AI may do in a conversation's project folder. */
 export type Access = "chat" | "read" | "edit" | "own" | "unrestricted";
 
@@ -996,6 +1002,11 @@ export const api: typeof appApi = IN_APP ? appApi : ({
 export function onConversationSyncChanged(fn: () => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen("conversation-sync-changed", fn);
+}
+
+export function onReconnectFocus(fn: (focus: ReconnectFocus) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<ReconnectFocus>("consilium://reconnect-focus", (msg) => fn(msg.payload));
 }
 
 export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {
