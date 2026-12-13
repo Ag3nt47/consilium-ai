@@ -5089,7 +5089,7 @@ cat >/dev/null
 printf '%s\n' '{"event":"result","result":{"status":"ERROR","response":"","error":"NOT_FOUND (code 404): Requested entity was not found"}}'
 exit 1"#,
         );
-        let error = run_observed_at(
+        let outcome = run_observed_at(
             &p,
             Kind::Antigravity,
             Access::Unrestricted,
@@ -5102,8 +5102,11 @@ exit 1"#,
             vec!["sudo launchctl kickstart system/test".into()],
             None,
         )
-        .await
-        .unwrap_err();
+        .await;
+        let error = match outcome {
+            Ok(_) => panic!("expected the elevated model failure to end the turn"),
+            Err(error) => error,
+        };
         assert!(error.contains("NOT_FOUND (code 404)"), "{error}");
         let launches = std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap();
         assert_eq!(launches.lines().count(), 1, "elevated turns must never relaunch");
