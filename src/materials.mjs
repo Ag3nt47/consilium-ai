@@ -429,16 +429,137 @@ function isPublicWebHost(hostname) {
   return true;
 }
 
+function markdownInline(value) {
+  return escapeHtml(value)
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/__([^_\n]+)__/g, "<strong>$1</strong>")
+    .replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
+    .replace(/(^|[^_])_([^_\n]+)_/g, "$1<em>$2</em>");
+}
+
+function markdownCells(line) {
+  return line.trim().replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
+}
+
+function isMarkdownTableDivider(line) {
+  const cells = markdownCells(line);
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+}
+
+/** Render a deliberately small Markdown subset after escaping every source token. */
+function markdownContent(source) {
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  const output = ['<main class="markdown-document">'];
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line.trim()) {
+      index += 1;
+      continue;
+    }
+
+    const fence = line.match(/^\s{0,3}```([a-z0-9_-]*)\s*$/i);
+    if (fence) {
+      const code = [];
+      index += 1;
+      while (index < lines.length && !/^\s{0,3}```\s*$/.test(lines[index])) {
+        code.push(lines[index]);
+        index += 1;
+      }
+      if (index < lines.length) index += 1;
+      const language = fence[1] ? ` data-language="${escapeHtml(fence[1])}"` : "";
+      output.push(`<pre class="markdown-code"><code${language}>${escapeHtml(code.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    const heading = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (heading) {
+      const level = heading[1].length;
+      output.push(`<h${level}>${markdownInline(heading[2])}</h${level}>`);
+      index += 1;
+      continue;
+    }
+
+    if (/^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      output.push("<hr>");
+      index += 1;
+      continue;
+    }
+
+    if (index + 1 < lines.length && line.includes("|") && isMarkdownTableDivider(lines[index + 1])) {
+      const headers = markdownCells(line);
+      index += 2;
+      const rows = [];
+      while (index < lines.length && lines[index].includes("|") && lines[index].trim()) {
+        rows.push(markdownCells(lines[index]));
+        index += 1;
+      }
+      output.push("<div class=\"markdown-table-wrap\"><table><thead><tr>");
+      for (const header of headers) output.push(`<th>${markdownInline(header)}</th>`);
+      output.push("</tr></thead><tbody>");
+      for (const row of rows) {
+        output.push("<tr>");
+        for (let cell = 0; cell < headers.length; cell += 1) {
+          output.push(`<td>${markdownInline(row[cell] ?? "")}</td>`);
+        }
+        output.push("</tr>");
+      }
+      output.push("</tbody></table></div>");
+      continue;
+    }
+
+    if (/^\s{0,3}>\s?/.test(line)) {
+      const quote = [];
+      while (index < lines.length && /^\s{0,3}>\s?/.test(lines[index])) {
+        quote.push(lines[index].replace(/^\s{0,3}>\s?/, ""));
+        index += 1;
+      }
+      output.push(`<blockquote>${quote.map(markdownInline).join("<br>")}</blockquote>`);
+      continue;
+    }
+
+    const list = line.match(/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/);
+    if (list) {
+      const ordered = /^\d/.test(list[1]);
+      const tag = ordered ? "ol" : "ul";
+      output.push(`<${tag}>`);
+      while (index < lines.length) {
+        const item = lines[index].match(/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/);
+        if (!item || /^\d/.test(item[1]) !== ordered) break;
+        output.push(`<li>${markdownInline(item[2])}</li>`);
+        index += 1;
+      }
+      output.push(`</${tag}>`);
+      continue;
+    }
+
+    const paragraph = [line.trim()];
+    index += 1;
+    while (index < lines.length && lines[index].trim() &&
+      !/^\s{0,3}(?:#{1,6}\s+|```|>\s?|[-+*]\s+|\d+[.)]\s+)/.test(lines[index]) &&
+      !(index + 1 < lines.length && lines[index].includes("|") && isMarkdownTableDivider(lines[index + 1]))) {
+      paragraph.push(lines[index].trim());
+      index += 1;
+    }
+    output.push(`<p>${markdownInline(paragraph.join(" "))}</p>`);
+  }
+  output.push("</main>");
+  return output.join("");
+}
+
 function passiveContent(material) {
   if (material.format === "html") return material.content;
   if (material.format === "svg") return `<main class="svg-material">${material.content}</main>`;
-  const label = material.format === "markdown" ? "Markdown" : material.format === "json" ? "Data" : material.format === "link" ? "Website" : "Text";
+  if (material.format === "markdown") return markdownContent(material.content);
+  const label = material.format === "json" ? "Data" : material.format === "link" ? "Website" : "Text";
   return `<main><div class="passive-label">${label}</div><pre>${escapeHtml(material.content)}</pre></main>`;
 }
 
 /** A standalone opaque-origin iframe document with no scripts, network, forms, or parent access. */
 export function materialPreviewDocument(material) {
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${CSP}"><meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(material.title)}</title><style>:root{color-scheme:dark light;font-family:Inter,ui-sans-serif,system-ui,sans-serif}*{box-sizing:border-box}html,body{min-height:100%;margin:0}body{padding:18px;background:#0b1020;color:#e7edf8}main{max-width:100%;margin:auto}pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.passive-label{margin-bottom:10px;color:#8ca3c7;font-size:12px;text-transform:uppercase;letter-spacing:.08em}.svg-material{display:grid;place-items:center;min-height:100%}.svg-material>svg{max-width:100%;height:auto}a{color:#80bfff}button,input,select,textarea{font:inherit}@media(prefers-color-scheme:light){body{background:#f7f9fd;color:#152033}.passive-label{color:#52657f}}</style></head><body>${passiveContent(material)}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${CSP}"><meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(material.title)}</title><style>:root{color-scheme:dark light;font-family:Inter,ui-sans-serif,system-ui,sans-serif}*{box-sizing:border-box}html,body{min-height:100%;margin:0}body{padding:18px;background:#0b1020;color:#e7edf8}main{max-width:100%;margin:auto}pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.passive-label{margin-bottom:10px;color:#8ca3c7;font-size:12px;text-transform:uppercase;letter-spacing:.08em}.svg-material{display:grid;place-items:center;min-height:100%}.svg-material>svg{max-width:100%;height:auto}.markdown-document{line-height:1.6}.markdown-document :first-child{margin-top:0}.markdown-document h1,.markdown-document h2,.markdown-document h3{line-height:1.2;margin:1.25em 0 .55em}.markdown-document h1{font-size:1.85rem}.markdown-document h2{font-size:1.45rem}.markdown-document h3{font-size:1.2rem}.markdown-document p,.markdown-document ul,.markdown-document ol,.markdown-document blockquote{margin:.7em 0}.markdown-document blockquote{border-left:3px solid #6786b8;margin-left:0;padding:.2em 0 .2em 1em;color:#b9c8df}.markdown-document code{border-radius:4px;background:#1a2438;padding:.12em .35em;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.markdown-document .markdown-code{border:1px solid #26344e;border-radius:8px;background:#111a2b;padding:12px;overflow:auto}.markdown-document .markdown-code code{background:none;padding:0}.markdown-table-wrap{max-width:100%;overflow:auto}.markdown-document table{width:100%;border-collapse:collapse;margin:.8em 0}.markdown-document th,.markdown-document td{border:1px solid #33435f;padding:.45em .6em;text-align:left}.markdown-document th{background:#172239}.markdown-document hr{border:0;border-top:1px solid #33435f;margin:1.3em 0}a{color:#80bfff}button,input,select,textarea{font:inherit}@media(prefers-color-scheme:light){body{background:#f7f9fd;color:#152033}.passive-label{color:#52657f}.markdown-document blockquote{color:#52657f}.markdown-document code{background:#e9eef6}.markdown-document .markdown-code{background:#f0f3f8;border-color:#c8d2e1}.markdown-document th{background:#edf2f8}.markdown-document th,.markdown-document td{border-color:#c8d2e1}}</style></head><body>${passiveContent(material)}</body></html>`;
 }
 
 /** The exact bytes Consilium saves after the human chooses an export path. */

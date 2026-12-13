@@ -47,9 +47,18 @@ test("SVG, Markdown, JSON, text and website links remain passive and export in t
   assert.equal(svg.ok, true);
   assert.equal(materialDownload(svg.material).mime, "image/svg+xml;charset=utf-8");
 
-  const markdown = parseMaterial(material({ format: "markdown", content: "# Safe\n\n- one" }));
+  const markdown = parseMaterial(material({
+    format: "markdown",
+    content: "# Safe <script>alert(1)</script>\n\n- **one**\n- two\n\n| Name | Value |\n| --- | ---: |\n| CPU | `42%` |\n\n> Quoted\n\n```js\nconst safe = true;\n```",
+  }));
   assert.equal(markdown.ok, true);
-  assert.match(materialPreviewDocument(markdown.material), /# Safe/);
+  const markdownPreview = materialPreviewDocument(markdown.material);
+  assert.match(markdownPreview, /<h1>Safe &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/h1>/);
+  assert.match(markdownPreview, /<ul><li><strong>one<\/strong><\/li><li>two<\/li><\/ul>/);
+  assert.match(markdownPreview, /<table><thead><tr><th>Name<\/th><th>Value<\/th>/);
+  assert.match(markdownPreview, /<blockquote>Quoted<\/blockquote>/);
+  assert.match(markdownPreview, /<pre class="markdown-code"><code data-language="js">const safe = true;/);
+  assert.doesNotMatch(markdownPreview, /<script>alert/);
 
   const json = parseMaterial(material({ format: "json", content: { labels: ["A"], values: [4] } }));
   assert.equal(json.ok, true);
