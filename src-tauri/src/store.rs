@@ -1808,6 +1808,18 @@ mod tests {
         let mut events = vec![event(1, 300), event(2, 0), event(3, 300)];
         order_chronologically(&mut events);
         assert_eq!(seqs(&events), vec![1, 2, 3], "a zero ts sits right after its predecessor, before equal times");
+        // Same 300/0/300 run with the source IDs swapped: the anchor's ID now sorts after its
+        // same-time sibling, and the zero run must still follow the anchor rather than the sibling.
+        let named = |id: &str, seq: u64, ts: u64| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "seq": seq, "ts": ts, "conversation": "c",
+                "sender": "human", "kind": "message", "text": format!("{seq}"),
+            }))
+            .unwrap()
+        };
+        let mut events = vec![named("b", 1, 300), named("z", 2, 0), named("a", 3, 300)];
+        order_chronologically(&mut events);
+        assert_eq!(seqs(&events), vec![3, 1, 2], "a zero ts stays with its anchor when sibling IDs reverse");
         let mut events = vec![event(1, 0), event(2, 0), event(3, 50), event(4, 0), event(5, 20)];
         order_chronologically(&mut events);
         assert_eq!(seqs(&events), vec![1, 2, 5, 3, 4], "leading zeros stay first, in log order");
