@@ -4,8 +4,9 @@
 // Safely frees reclaimable local-AI memory before starting a local model (such as Qwen2.5-Coder-3B
 // or DeepSeek-R1-8B) without requiring administrator rights and without closing user applications:
 //   1. Unloads idle models held in Ollama via `keep_alive: 0` (leaves the Ollama service running).
-//   2. Stops non-kept local inference workers (`llama-server`, `ggml-rpc-server`, `ollama-runner`)
-//      when memory is needed or `--stop-idle-servers` is requested.
+//   2. Stops only Consilium-owned local inference workers (`--owned-pid` or `--state-file`)
+//      outside `--keep-port` / `--keep-pid` when memory is needed or `--stop-idle-servers` is
+//      requested. Unknown matching processes are reported only and never stopped.
 //   3. Measures available RAM before/after across macOS, Windows, and Linux and reports top RAM
 //      consumers and optional Consilium features to pause when memory remains short.
 //
@@ -44,6 +45,9 @@ export function parseArgs(argv) {
   const options = {
     needMb: 0,
     keepPorts: new Set(),
+    keepPids: new Set(),
+    ownedPids: new Set(),
+    stateFile: null,
     ollamaUrl: DEFAULT_OLLAMA_URL,
     useOllama: true,
     stopIdleServers: false,
@@ -74,6 +78,27 @@ export function parseArgs(argv) {
       }
       options.keepPorts.add(port);
       i += 1;
+    } else if (arg === "--keep-pid") {
+      const pid = Number(argv[i + 1]);
+      if (!Number.isInteger(pid) || pid < 1) {
+        fail(`Invalid --keep-pid value: ${argv[i + 1] ?? ""}`);
+      }
+      options.keepPids.add(pid);
+      i += 1;
+    } else if (arg === "--owned-pid") {
+      const pid = Number(argv[i + 1]);
+      if (!Number.isInteger(pid) || pid < 1) {
+        fail(`Invalid --owned-pid value: ${argv[i + 1] ?? ""}`);
+      }
+      options.ownedPids.add(pid);
+      i += 1;
+    } else if (arg === "--state-file") {
+      const filePath = (argv[i + 1] ?? "").trim();
+      if (!filePath) {
+        fail("Invalid --state-file value: path must not be empty");
+      }
+      options.stateFile = filePath;
+      i += 1;
     } else if (arg === "--ollama-url") {
       const url = argv[i + 1] ?? "";
       if (!isLoopbackUrl(url)) {
@@ -83,7 +108,7 @@ export function parseArgs(argv) {
       i += 1;
     } else {
       fail(
-        `Unknown option ${arg}. Usage: local-ai-compensate.mjs [--need-mb N] [--keep-port PORT] [--ollama-url URL] [--no-ollama] [--stop-idle-servers] [--dry-run] [--json]`,
+        `Unknown option ${arg}. Usage: local-ai-compensate.mjs [--need-mb N] [--keep-port PORT] [--keep-pid PID] [--owned-pid PID] [--state-file PATH] [--ollama-url URL] [--no-ollama] [--stop-idle-servers] [--dry-run] [--json]`,
       );
     }
   }
@@ -247,12 +272,80 @@ export function listProcesses(osPlatform = platform()) {
   }
 }
 
-export function findIdleLocalServers(processes, keepPorts, selfPid = process.pid) {
+export function loadOwnedState(stateFile, readFile = readFileSync) {
+  const ownedPids = new Set();
+  const pidPorts = new Map();
+  if (!stateFile) return { ownedPids, pidPorts };
+
+  let raw;
+  try {
+    raw = readFile(stateFile, "utf8");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { ownedPids, pidPorts };
+    throw err;
+  }
+
+  const parsed = JSON.parse(raw);
+  const recordEntry = (entry) => {
+    if (Number.isInteger(entry) && entry > 0) {
+      ownedPids.add(entry);
+      return;
+    }
+    if (!entry || typeof entry !== "object") return;
+    const pid = Number(entry.pid);
+    if (!Number.isInteger(pid) || pid <= 0) return;
+    ownedPids.add(pid);
+    const port = Number(entry.port);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      pidPorts.set(pid, port);
+    }
+  };
+
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) recordEntry(item);
+  } else if (parsed && typeof parsed === "object") {
+    for (const key of ["ownedPids", "pids", "servers"]) {
+      if (Array.isArray(parsed[key])) {
+        for (const item of parsed[key]) recordEntry(item);
+      }
+    }
+    if (parsed.running && typeof parsed.running === "object" && !Array.isArray(parsed.running)) {
+      for (const item of Object.values(parsed.running)) recordEntry(item);
+    }
+  }
+
+  return { ownedPids, pidPorts };
+}
+
+export function findIdleLocalServers(
+  processes,
+  keepPorts = new Set(),
+  selfPid = process.pid,
+  ownedPids = new Set(),
+  keepPids = new Set(),
+  pidPorts = new Map(),
+) {
+  if (!ownedPids || ownedPids.size === 0) return [];
   return processes.filter((proc) => {
     if (proc.pid === selfPid) return false;
     if (!LOCAL_SERVER_BASENAMES.has(proc.name)) return false;
-    if (proc.port !== null && keepPorts.has(proc.port)) return false;
+    if (!ownedPids.has(proc.pid)) return false;
+    if (keepPids && keepPids.has(proc.pid)) return false;
+    const effectivePort = proc.port ?? pidPorts.get(proc.pid) ?? null;
+    if (effectivePort !== null && keepPorts.has(effectivePort)) return false;
     return true;
+  });
+}
+
+export function findUnownedLocalServers(
+  processes,
+  selfPid = process.pid,
+  ownedPids = new Set(),
+) {
+  return processes.filter((proc) => {
+    if (proc.pid === selfPid) return false;
+    if (!LOCAL_SERVER_BASENAMES.has(proc.name)) return false;
+    return !ownedPids || !ownedPids.has(proc.pid);
   });
 }
 
@@ -362,11 +455,24 @@ export async function runCompensate(options, deps = {}) {
     current = measure();
   }
 
+  const state = loadOwnedState(options.stateFile, deps.readFileSync || readFileSync);
+  const ownedPids = new Set([...(options.ownedPids || []), ...state.ownedPids]);
+  const keepPids = options.keepPids || new Set();
+  const keepPorts = options.keepPorts || new Set();
+
   const processes = listProcs();
+  const unownedServers = findUnownedLocalServers(processes, deps.selfPid, ownedPids);
   const shouldStopServers =
     options.stopIdleServers || (options.needMb > 0 && current.availableMb < options.needMb);
   if (shouldStopServers) {
-    const idleServers = findIdleLocalServers(processes, options.keepPorts, deps.selfPid);
+    const idleServers = findIdleLocalServers(
+      processes,
+      keepPorts,
+      deps.selfPid,
+      ownedPids,
+      keepPids,
+      state.pidPorts,
+    );
     for (const srv of idleServers) {
       if (options.dryRun) {
         actions.push({
@@ -394,6 +500,14 @@ export async function runCompensate(options, deps = {}) {
         });
       }
     }
+    for (const srv of unownedServers) {
+      actions.push({
+        kind: "observe-unowned-server",
+        target: `${srv.name} (pid ${srv.pid}${srv.port ? `, port ${srv.port}` : ""})`,
+        status: "reported-only",
+        estimatedMb: srv.rssMb,
+      });
+    }
     if (!options.dryRun && actions.some((a) => a.status === "stopped")) {
       await sleep(500);
     }
@@ -416,6 +530,12 @@ export async function runCompensate(options, deps = {}) {
     freedMb,
     shortByMb,
     actions,
+    observedLocalServers: unownedServers.map((srv) => ({
+      pid: srv.pid,
+      name: srv.name,
+      port: srv.port,
+      rssMb: srv.rssMb,
+    })),
     topProcesses,
     featureHints,
   };

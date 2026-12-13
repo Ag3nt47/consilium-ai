@@ -4,7 +4,9 @@ import {
   buildFeatureHints,
   extractPortFromArgs,
   findIdleLocalServers,
+  findUnownedLocalServers,
   isLoopbackUrl,
+  loadOwnedState,
   parseArgs,
   parseDarwinVmStat,
   parseLinuxMeminfo,
@@ -14,7 +16,7 @@ import {
   unloadOllamaModels,
 } from "../scripts/local-ai-compensate.mjs";
 
-test("parseArgs validates ports, memory target, and loopback Ollama URLs", () => {
+test("parseArgs validates ports, owned/keep pids, state-file, memory target, and loopback Ollama URLs", () => {
   const parsed = parseArgs([
     "--need-mb",
     "3072",
@@ -22,11 +24,20 @@ test("parseArgs validates ports, memory target, and loopback Ollama URLs", () =>
     "8080",
     "--keep-port",
     "8081",
+    "--keep-pid",
+    "111",
+    "--owned-pid",
+    "222",
+    "--state-file",
+    "/tmp/localpower.json",
     "--dry-run",
     "--json",
   ]);
   assert.equal(parsed.needMb, 3072);
   assert.deepEqual([...parsed.keepPorts], [8080, 8081]);
+  assert.deepEqual([...parsed.keepPids], [111]);
+  assert.deepEqual([...parsed.ownedPids], [222]);
+  assert.equal(parsed.stateFile, "/tmp/localpower.json");
   assert.equal(parsed.dryRun, true);
   assert.equal(parsed.json, true);
 
@@ -35,6 +46,9 @@ test("parseArgs validates ports, memory target, and loopback Ollama URLs", () =>
   assert.equal(isLoopbackUrl("https://evil.example.com"), false);
   assert.throws(() => parseArgs(["--ollama-url", "https://evil.example.com"]), /loopback/);
   assert.throws(() => parseArgs(["--keep-port", "99999"]), /Invalid --keep-port/);
+  assert.throws(() => parseArgs(["--owned-pid", "0"]), /Invalid --owned-pid/);
+  assert.throws(() => parseArgs(["--keep-pid", "-5"]), /Invalid --keep-pid/);
+  assert.throws(() => parseArgs(["--state-file", "   "]), /Invalid --state-file/);
 });
 
 test("memory parsers compute available RAM on macOS vm_stat and Linux /proc/meminfo", () => {
@@ -58,26 +72,59 @@ test("memory parsers compute available RAM on macOS vm_stat and Linux /proc/memi
   assert.equal(linuxMem.source, "/proc/meminfo");
 });
 
-test("process inspection targets only non-kept local inference servers and ignores user apps", () => {
+test("process inspection targets only Consilium-owned local servers and reports unknown servers without stopping them", () => {
   const psOutput = [
     "  101 2097152 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --type=renderer",
     "  202 2200000 /opt/local/llama-server -m qwen.gguf --port 8080",
     "  303 4800000 /opt/local/llama-server -m deepseek.gguf --port=8081",
     "  404  512000 /opt/local/ggml-rpc-server --port 50052",
+    "  505 1500000 /opt/local/llama-server -m custom.gguf -c 4096",
   ].join("\n");
   const procs = parseUnixPs(psOutput);
-  assert.equal(procs.length, 4);
+  assert.equal(procs.length, 5);
   assert.equal(procs[0].name, "google chrome");
   assert.equal(extractPortFromArgs("llama-server --port=8081"), 8081);
   assert.equal(extractPortFromArgs("llama-server --port 8080"), 8080);
+  assert.equal(extractPortFromArgs("llama-server -m custom.gguf -c 4096"), null);
 
-  const idle = findIdleLocalServers(procs, new Set([8080]), 999);
+  // Without explicit owned PIDs, nothing is eligible for stopping.
+  assert.deepEqual(findIdleLocalServers(procs, new Set([8080]), 999), []);
+
+  // Only PID 303 (owned, not on keepPort 8080) is eligible; 404 (split-model ggml-rpc-server)
+  // and 505 (portless llama-server) remain unowned and are reported only.
+  const owned = new Set([202, 303]);
+  const idle = findIdleLocalServers(procs, new Set([8080]), 999, owned);
   assert.deepEqual(
     idle.map((p) => p.pid),
-    [303, 404],
+    [303],
+  );
+  const unowned = findUnownedLocalServers(procs, 999, owned);
+  assert.deepEqual(
+    unowned.map((p) => p.pid),
+    [404, 505],
   );
   const top = summarizeTopProcesses(procs, 2);
   assert.equal(top[0].name, "llama-server");
+});
+
+test("loadOwnedState reads Consilium local-power state records and missing files safely", () => {
+  const missing = loadOwnedState("/nonexistent/state.json", () => {
+    const err = new Error("ENOENT");
+    err.code = "ENOENT";
+    throw err;
+  });
+  assert.equal(missing.ownedPids.size, 0);
+
+  const loaded = loadOwnedState("/tmp/localpower.json", () =>
+    JSON.stringify({
+      running: {
+        deepseek: { pid: 303, port: 8081 },
+        qwen: { pid: 202, port: 8080 },
+      },
+    }),
+  );
+  assert.deepEqual([...loaded.ownedPids].sort((a, b) => a - b), [202, 303]);
+  assert.equal(loaded.pidPorts.get(303), 8081);
 });
 
 test("unloadOllamaModels uses keep_alive 0 without killing the daemon", async () => {
@@ -100,10 +147,10 @@ test("unloadOllamaModels uses keep_alive 0 without killing the daemon", async ()
   assert.equal(JSON.parse(calls[2].init.body).keep_alive, 0);
 });
 
-test("runCompensate frees Ollama weights and non-kept local servers and reports feature hints", async () => {
+test("runCompensate frees Ollama weights and Consilium-owned servers while only reporting unrelated servers", async () => {
   let step = 0;
   const killed = [];
-  const options = parseArgs(["--need-mb", "3072", "--keep-port", "8080"]);
+  const options = parseArgs(["--need-mb", "3072", "--keep-port", "8080", "--owned-pid", "55", "--owned-pid", "56"]);
   const report = await runCompensate(options, {
     platform: "darwin",
     selfPid: 1,
@@ -120,6 +167,9 @@ test("runCompensate frees Ollama weights and non-kept local servers and reports 
     listProcesses: () => [
       { pid: 55, rssMb: 1800, name: "llama-server", rawName: "llama-server", args: "--port 8081", port: 8081 },
       { pid: 56, rssMb: 1900, name: "llama-server", rawName: "llama-server", args: "--port 8080", port: 8080 },
+      { pid: 66, rssMb: 1200, name: "llama-server", rawName: "llama-server", args: "--port 9090", port: 9090 },
+      { pid: 67, rssMb: 512, name: "ggml-rpc-server", rawName: "ggml-rpc-server", args: "--host 0.0.0.0", port: null },
+      { pid: 68, rssMb: 900, name: "llama-server", rawName: "llama-server", args: "-m custom.gguf", port: null },
       { pid: 77, rssMb: 900, name: "firefox", rawName: "firefox", args: "firefox", port: null },
     ],
     stopProcess: (pid) => killed.push(pid),
@@ -129,6 +179,11 @@ test("runCompensate frees Ollama weights and non-kept local servers and reports 
   assert.equal(report.ok, true);
   assert.equal(report.freedMb, 2300);
   assert.equal(report.shortByMb, 0);
-  assert.equal(report.actions.length, 2);
+  assert.deepEqual(
+    report.observedLocalServers.map((s) => s.pid),
+    [66, 67, 68],
+  );
+  assert.equal(report.actions.filter((a) => a.status === "stopped").length, 1);
+  assert.equal(report.actions.filter((a) => a.status === "reported-only").length, 3);
   assert.ok(buildFeatureHints(0, 8192).length >= 2);
 });
