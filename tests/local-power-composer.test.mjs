@@ -18,5 +18,10 @@ test("automatically removed local chips return only after their model turns on",
   assert.match(effect, /autoLocalOff\.current\.add\(id\)/);
   assert.match(effect, /if \(offline\.has\(id\)\) continue/);
   assert.match(effect, /autoLocalOff\.current\.delete\(id\)/);
-  assert.match(effect, /members\.some\(\(member\) => member\.id === id\)/);
+  assert.match(effect, /if \(memberIds\.has\(id\)\) restore\.push\(id\)/);
+  assert.doesNotMatch(
+    effect,
+    /setTargets\(\(selected\) => \{[\s\S]*autoLocalOff\.current/,
+    "React state updaters must remain pure when StrictMode invokes them twice",
+  );
 });

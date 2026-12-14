@@ -2871,26 +2871,29 @@ export default function App() {
   const autoLocalOff = useRef<Set<string>>(new Set());
   const localOfflineIds = members.filter(isLocalOffline).map((member) => member.id);
   const localOfflineKey = localOfflineIds.slice().sort().join(",");
+  const targetSelectionKey = targets.slice().sort().join(",");
   useEffect(() => {
     const offline = new Set(localOfflineKey ? localOfflineKey.split(",") : []);
-    setTargets((selected) => {
-      let next = selected;
-      for (const id of offline) {
-        if (next.includes(id)) {
-          next = next.filter((candidate) => candidate !== id);
-          autoLocalOff.current.add(id);
-        }
-      }
-      for (const id of [...autoLocalOff.current]) {
-        if (offline.has(id)) continue;
-        autoLocalOff.current.delete(id);
-        if (members.some((member) => member.id === id) && !next.includes(id)) next = [...next, id];
-      }
-      return next;
-    });
-    // localOfflineKey captures the power state; members is intentionally read from this render.
+    const selectedOffline = targets.filter((id) => offline.has(id));
+    if (selectedOffline.length) {
+      for (const id of selectedOffline) autoLocalOff.current.add(id);
+      setTargets((selected) => selected.filter((id) => !offline.has(id)));
+      return;
+    }
+
+    const memberIds = new Set(members.map((member) => member.id));
+    const restore: string[] = [];
+    for (const id of [...autoLocalOff.current]) {
+      if (offline.has(id)) continue;
+      autoLocalOff.current.delete(id);
+      if (memberIds.has(id)) restore.push(id);
+    }
+    if (restore.length) {
+      setTargets((selected) => [...selected, ...restore.filter((id) => !selected.includes(id))]);
+    }
+    // These keys capture the power and selection state; members is read from this render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [localOfflineKey]);
+  }, [localOfflineKey, targetSelectionKey]);
   // The AI chips above the chat box are always visible, so the chosen chips always decide who answers.
   // Compact mode still hides Discuss, so a hidden Discuss state can't turn a message into a debate.
   const composerTargets = () => composerTargetIds(
