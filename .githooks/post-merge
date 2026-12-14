@@ -1,0 +1,16 @@
+#!/bin/sh
+# Consilium post-merge cleanup. After a pull brings in new commits, runs the same upkeep as
+# `npm run clean:schedule` (scripts/clean.mjs --long-run: idle temp workspaces, logs, test
+# artifacts, dist/, finished worktrees with branches kept, old app-data leftovers). It shares that
+# schedule's every-two-days stamp, so a pull never doubles the work, and runs sooner only when the
+# disk is nearly full. It runs in the background so git never waits; live turns, builds and
+# unmerged or uncommitted worktrees stay protected by clean.mjs.
+#
+# Enabled with the other hooks:  git config core.hooksPath .githooks
+command -v node >/dev/null 2>&1 || exit 0
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+[ -f "$root/scripts/clean.mjs" ] || exit 0
+# Git sets these for hooks; clean.mjs runs git in other worktrees and must not inherit them.
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+(cd "$root" && node scripts/clean.mjs --long-run --if-due 2 >/dev/null 2>&1 &)
+exit 0

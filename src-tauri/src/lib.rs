@@ -58,6 +58,7 @@ mod project_tree;
 pub mod watchdog;
 mod prompt;
 mod reaper;
+mod post_update;
 mod restart;
 mod repo;
 mod runcmd;
@@ -1028,6 +1029,10 @@ fn announce_update(engine: &Engine, data: &std::path::Path) {
     let before = before.trim();
     if before == now {
         return;
+    }
+    if !before.is_empty() {
+        // Removes what the update left behind once startup has settled; see `post_update`.
+        post_update::spawn_after_update(data.to_path_buf(), before.to_string());
     }
     // The first run of a version that records this: an existing install is being updated if it
     // already has conversations.
