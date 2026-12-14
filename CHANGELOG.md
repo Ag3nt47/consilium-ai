@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.3.77
+
+- Highlight Council cards red in every theme while an AI is out of usage, including on hover, and
+  clear the highlight as soon as its quota returns.
+- Let Check for Update and Update All browse every repository owned by the signed-in GitHub
+  account, including ones with no local checkout, with a CI dot for each. Re-read projects each
+  time the menu opens and include worktree-only projects.
+- Add generative chat windows: offline previews, opt-in live HTTPS website and map frames, pop-out
+  windows, pictures and formatted documents.
+- Add Turn On/Off switches for local models (off by default; turning one off stops its server and
+  frees its memory), a RAM clean-up script, and optional Strata local inference.
+- Replace the inline chat list with an expandable Chat Selection menu, and group Council and task
+  controls into expandable trees. Make the System Status box one click target and color-code
+  Explainability. Keep council cards and usage details readable in narrow sidebars and on hover,
+  and add the GlassOS sidebar glow.
+- On reconnect, name the tasks that changed and what each computer still owns. Keep messages with
+  a zero timestamp right after the message before them.
+- Keep update backups until the new version has started successfully, and run the completion
+  audit only when the board is 100% done.
+- Retry Codex connection failures once before a turn and report signal exits. Keep Antigravity
+  answers after optional tool denials. Harden module dot-folder filtering, rollback errors and
+  signing parity, and reject symbolic links in Windows material exports.
 - Let local offline AIs test, build and stage a clean committed Consilium update without GitHub.
   Keep its exact commit and validation record across restarts; after reconnection, push it to a
   dedicated branch and open a PR against `main`, where normal CI and independent review still gate
