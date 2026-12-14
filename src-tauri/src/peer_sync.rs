@@ -2507,12 +2507,22 @@ fn replay_inbox() {
     if let Some((s, link)) = SYNC.get().zip(crate::link_handle()) {
         let replayed = link.inbox();
         let mut failed = HashSet::new();
+        // The window may already have loaded a chat this replay adds to, so recovered messages go
+        // out on the history channel: it merges them into the open transcript and refreshes the
+        // chat list, without live-message speech. The batch publishes when it drops, including
+        // if a later packet panics.
+        let mut recovered = reconcile::HistoryBatch::new(reconcile::publish_history);
         for p in &replayed {
             let name = link.peer_name(&p.node_id);
-            if s.file(p, &name).is_err() {
-                failed.insert(p.id.clone());
+            match s.file(p, &name) {
+                Ok(Some(event)) => recovered.push(event),
+                Ok(None) => {}
+                Err(_) => {
+                    failed.insert(p.id.clone());
+                }
             }
         }
+        drop(recovered);
         // Everything offered is filed (or had nothing to file): keep only failures and late arrivals.
         let offered: HashSet<String> = replayed.into_iter().map(|p| p.id).collect();
         let _ = link.retain_inbox(|p| failed.contains(&p.id) || !offered.contains(&p.id));
