@@ -1489,6 +1489,7 @@ impl Sync {
         }
         if !gone.is_empty() {
             self.reconciliation.changed(local);
+            note_replayed(local);
             if let Some(handler) = RETRACTED.get() {
                 for e in &gone {
                     handler(local, e);
@@ -2490,15 +2491,119 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
             tokio::time::sleep(BOARD_POLL_EVERY).await;
         }
     }));
+    // Closed before `SYNC` is set, so no live packet can be filed ahead of the replay.
+    *REPLAY_GATE.0.lock().unwrap_or_else(|p| p.into_inner()) = ReplayState::Running;
+    *REPLAYING.lock().unwrap_or_else(|p| p.into_inner()) = Some(HashSet::new());
     let _ = SYNC.set(s);
-    // Files anything saved in the inbox but not filed before the last quit or crash.
+    // Files anything saved in the inbox but not filed before the last quit or crash. `init` runs
+    // in the app's setup on the window's main thread, and a long-lived inbox can hold hundreds of
+    // megabytes (422 MB froze the Windows window for five minutes after the 0.3.77 update), so
+    // the replay runs on its own thread, started by `start_inbox_replay` once the app has
+    // registered its deletion handler.
+}
+
+/// The startup replay's progress. While it runs, `receive` waits: live packets queue on the
+/// delivery worker (already saved in the inbox) and are filed after it, in arrival order. So a
+/// live deletion can't overtake the replayed message it deletes, and the replay never races a
+/// live filing in the same conversation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayState {
+    NotStarted,
+    Running,
+    Done,
+}
+
+static REPLAY_GATE: (Mutex<ReplayState>, std::sync::Condvar) =
+    (Mutex::new(ReplayState::NotStarted), std::sync::Condvar::new());
+
+/// Whether the startup replay is still running. The stall watchdog doesn't count packets queued
+/// behind it as a stuck delivery worker.
+pub fn inbox_replay_running() -> bool {
+    *REPLAY_GATE.0.lock().unwrap_or_else(|p| p.into_inner()) == ReplayState::Running
+}
+
+fn wait_for_replay() {
+    let mut state = REPLAY_GATE.0.lock().unwrap_or_else(|p| p.into_inner());
+    while *state == ReplayState::Running {
+        state = REPLAY_GATE.1.wait(state).unwrap_or_else(|p| p.into_inner());
+    }
+}
+
+static REPLAY_NOTIFIER: OnceLock<Box<dyn Fn(Vec<String>) + Send + std::marker::Sync>> = OnceLock::new();
+
+/// Called once when the startup replay has changed something, with the ids of the conversations
+/// it changed (never the events, so a large recovery stays small on the window's main thread).
+/// The window re-reads an affected open chat from disk.
+pub fn set_replay_notifier(notify: Box<dyn Fn(Vec<String>) + Send + std::marker::Sync>) {
+    let _ = REPLAY_NOTIFIER.set(notify);
+}
+
+/// The conversations the startup replay changed, once it has finished.
+static REPLAY_DONE: OnceLock<Vec<String>> = OnceLock::new();
+
+/// `None` while the startup replay is still running; afterwards the ids it changed. A window
+/// whose listener was registered after the completion signal reads this instead.
+pub fn inbox_replay_result() -> Option<Vec<String>> {
+    REPLAY_DONE.get().cloned()
+}
+
+/// While the startup replay runs: the conversations it has changed (filed or deleted).
+static REPLAYING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn note_replayed(conversation: &str) {
+    if let Some(touched) = REPLAYING.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        touched.insert(conversation.to_string());
+    }
+}
+
+/// Ends the replay when dropped, including after a panic: records the result, signals the
+/// window, then lets the queued live packets through.
+struct ReplayFinished;
+
+impl Drop for ReplayFinished {
+    fn drop(&mut self) {
+        let touched = REPLAYING.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default();
+        let mut ids: Vec<String> = touched.into_iter().collect();
+        ids.sort();
+        // Recorded before signalling, so a window that checks after missing the signal sees it.
+        let _ = REPLAY_DONE.set(ids.clone());
+        if !ids.is_empty() {
+            if let Some(notify) = REPLAY_NOTIFIER.get() {
+                notify(ids);
+            }
+        }
+        *REPLAY_GATE.0.lock().unwrap_or_else(|p| p.into_inner()) = ReplayState::Done;
+        REPLAY_GATE.1.notify_all();
+    }
+}
+
+/// Starts the startup inbox replay. Called after `on_retracted`, so a message the replay files
+/// and then deletes still stops any turn and clears its unfinished tasks.
+pub fn start_inbox_replay() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let replay = std::thread::Builder::new().name("peer-inbox-replay".into()).spawn(replay_inbox);
+    if let Err(e) = replay {
+        eprintln!("peer sync: couldn't start the inbox replay thread ({e}); replaying inline");
+        replay_inbox();
+    }
+}
+
+fn replay_inbox() {
+    let _finished = ReplayFinished;
     if let Some((s, link)) = SYNC.get().zip(crate::link_handle()) {
         let replayed = link.inbox();
         let mut failed = HashSet::new();
         for p in &replayed {
             let name = link.peer_name(&p.node_id);
-            if s.file(p, &name).is_err() {
-                failed.insert(p.id.clone());
+            match s.file(p, &name) {
+                Ok(Some(event)) => note_replayed(&event.conversation),
+                Ok(None) => {}
+                Err(_) => {
+                    failed.insert(p.id.clone());
+                }
             }
         }
         // Everything offered is filed (or had nothing to file): keep only failures and late arrivals.
@@ -2691,6 +2796,7 @@ pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
 /// Files a packet that just arrived from a paired computer.
 pub fn receive(packet: &PeerPacket) -> Option<Event> {
     let (s, link) = SYNC.get().zip(crate::link_handle())?;
+    wait_for_replay();
     s.file(packet, &link.peer_name(&packet.node_id)).ok().flatten()
 }
 
@@ -3517,6 +3623,23 @@ mod tests {
         assert!(b.file(&packet("node-a", "r3", forged), "Mac").unwrap().is_none());
         assert!(b.store.load(&copy.conversation).unwrap().iter().any(|e| e.id == mirrored.id));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_packets_wait_for_the_startup_replay() {
+        *REPLAY_GATE.0.lock().unwrap() = ReplayState::Running;
+        assert!(inbox_replay_running(), "the stall watchdog sees the replay");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            wait_for_replay();
+            done_tx.send(()).unwrap();
+        });
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "held while replaying");
+        drop(ReplayFinished);
+        done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("released when the replay ends");
+        waiter.join().unwrap();
+        assert!(!inbox_replay_running());
+        assert!(inbox_replay_result().is_some(), "completion is recorded for a late window");
     }
 
     #[test]

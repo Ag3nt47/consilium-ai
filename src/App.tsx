@@ -25,6 +25,7 @@ import {
   onActivity,
   onEvent,
   onHistory,
+  onInboxReplayed,
   onRetracted,
   onReconnectFocus,
   onReconnectSync,
@@ -1467,7 +1468,7 @@ function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
 /** Wi-Fi section of the System Status dialog: connection, link quality, signal and link rate. */
 function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
   if (!wifi) return <p className="muted small">Wi-Fi status isn't available on this computer.</p>;
-  if (!wifi.connected) return <p className="muted small">Wi-Fi is off or not connected (a wired connection may still be in use).</p>;
+  if (!wifi.connected) return <p className="muted small">Wi-Fi is off or not connected.</p>;
   const pct = Math.min(100, Math.max(0, Math.round(wifi.percent)));
   const color = wifiColor(pct);
   return (
@@ -1491,23 +1492,107 @@ function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
   );
 }
 
-/**
- * The sidebar's System Status box. The whole box is one button: hovering highlights all of it,
- * and clicking (or Enter) opens one live summary with PC pressure and Wi-Fi.
- */
+function EthernetDetail({ ethernet }: { ethernet: WifiStatus["ethernet"] }) {
+  if (!ethernet) return <p className="muted small">Ethernet status isn’t available on this computer.</p>;
+  if (!ethernet.connected) return <p className="muted small">Ethernet isn’t connected.</p>;
+  const rate = ethernet.link_mbps;
+  return (
+    <dl className="pc-detail-grid">
+      <dt>Status</dt><dd>Connected</dd>
+      <dt>Link rate</dt><dd>{typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? `${Math.round(rate)} Mbps` : "not reported"}</dd>
+    </dl>
+  );
+}
+
+const HOVER_OPEN_DELAY_MS = 150;
+
+/** Hover reveals the live readout without taking focus. Click or keyboard activation opens its dialog. */
 function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
   const [open, setOpen] = useState(false);
+  const [preview, setPreview] = useState<CSSProperties | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const previewPanel = useRef<HTMLDivElement>(null);
+  const leaveTimer = useRef<number | undefined>(undefined);
+  const enterTimer = useRef<number | undefined>(undefined);
+  const detailId = useId();
+  const previewOpen = preview !== null;
+
+  const keepPreview = () => window.clearTimeout(leaveTimer.current);
+  const hidePreview = useCallback(() => {
+    window.clearTimeout(leaveTimer.current);
+    window.clearTimeout(enterTimer.current);
+    setPreview(null);
+  }, []);
+  const leavePreview = () => {
+    keepPreview();
+    window.clearTimeout(enterTimer.current);
+    // Leave enough time to cross the gap from the card to the floating readout.
+    leaveTimer.current = window.setTimeout(hidePreview, 260);
+  };
+  const positionPreview = useCallback(() => {
+    const rect = trigger.current?.getBoundingClientRect();
+    if (!rect) return;
+    const margin = 10;
+    const gap = 8;
+    const width = Math.min(360, Math.max(0, window.innerWidth - 2 * margin));
+    const rightSide = rect.right + gap;
+    const leftSide = rect.left - gap - width;
+    const fitsRight = rightSide + width <= window.innerWidth - margin;
+    const fitsLeft = leftSide >= margin;
+    const beside = fitsRight || fitsLeft;
+    const left = fitsRight ? rightSide : fitsLeft ? leftSide : Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin));
+
+    // If neither side fits, use the space below or above instead of covering the trigger.
+    const top = Math.max(margin, beside ? rect.top : rect.bottom + gap);
+    const bottom = Math.max(margin, window.innerHeight - (beside ? rect.bottom : rect.top - gap));
+    const maxHeight = Math.min(560, window.innerHeight - Math.min(top, bottom) - margin);
+    const verticalAnchor = top <= bottom ? { top } : { bottom };
+    setPreview(maxHeight > 0 ? { left, width, maxHeight, ...verticalAnchor } : null);
+  }, []);
+
   const close = useCallback(() => {
     setOpen(false);
     trigger.current?.focus();
   }, []);
+
+  useEffect(() => () => window.clearTimeout(leaveTimer.current), []);
+  useLayoutEffect(() => {
+    if (!previewOpen) return;
+    const onScroll = (event: Event) => {
+      if (event.target !== previewPanel.current) positionPreview();
+    };
+    window.addEventListener("resize", positionPreview);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("resize", positionPreview);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [previewOpen, positionPreview]);
+
   useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    if (!open && !previewOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (open) close();
+      else hidePreview();
+    };
+    const onDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (previewOpen && target instanceof Node && !trigger.current?.contains(target) && !previewPanel.current?.contains(target)) {
+        hidePreview();
+      }
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, close]);
+    window.addEventListener("pointerdown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onDown);
+    };
+  }, [open, previewOpen, close, hidePreview]);
+  useEffect(() => () => {
+    window.clearTimeout(leaveTimer.current);
+    window.clearTimeout(enterTimer.current);
+  }, []);
   if (!pressure && !wifi) return null;
   const pct = pressure ? Math.min(100, Math.max(0, pressure.percent)) : 0;
   const color = pressureColor(pct);
@@ -1531,6 +1616,52 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
       </div>
     );
   };
+  const details = (
+    <>
+      <h2 id={`${detailId}-title`}>System Status</h2>
+      {pressure ? (
+        <>
+          <div className="section-label">
+            PC pressure <span style={{ color }}>{pct}%</span>{" "}
+            <span className="pc-detail-label" style={{ color }}>{pressure.label}</span>
+          </div>
+          <p className="muted small">The overall figure combines CPU and memory load.</p>
+          {meter("CPU", pressure.cpu_percent, `${pressure.cores} logical core${pressure.cores === 1 ? "" : "s"}`)}
+          {meter("Memory", pressure.memory_percent, `${gib(used)} used of ${gib(total)} · ${gib(available)} free`)}
+        </>
+      ) : (
+        <p className="muted small">PC pressure isn't available yet.</p>
+      )}
+      <div className="section-label">Wi-Fi</div>
+      <WifiDetail wifi={wifi} />
+      <div className="section-label">Ethernet</div>
+      <EthernetDetail ethernet={wifi?.ethernet} />
+      {pressure && (
+        <>
+          <div className="section-label">How Consilium is adapting</div>
+          <dl className="pc-detail-grid">
+            <dt>Hardware profile</dt><dd>{pressure.hardware_profile}</dd>
+            <dt>Adaptive mode</dt><dd>{ADAPTIVE_MODE_HELP[pressure.adaptive_mode] ?? pressure.adaptive_mode}</dd>
+            <dt>AIs at once</dt><dd>at most {pressure.recommended_parallel_agents}</dd>
+          </dl>
+          <div className="section-label">Share of this PC by AI</div>
+          {shares.length ? (
+            <dl className="pc-detail-grid">
+              {shares.map(([id, v]) => (
+                <Fragment key={id}>
+                  <dt>{names[id] ?? id}</dt>
+                  <dd style={{ color: pressureColor(v) }}>{v}%</dd>
+                </Fragment>
+              ))}
+              <dt>All AIs together</dt><dd>{Math.round(shareSum)}%</dd>
+            </dl>
+          ) : (
+            <p className="muted small">No AI process is running right now.</p>
+          )}
+        </>
+      )}
+    </>
+  );
   return (
     <>
       <button
@@ -1539,9 +1670,21 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
         className="system-status"
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-controls={open || previewOpen ? detailId : undefined}
+        data-active={open || previewOpen ? "true" : undefined}
         aria-labelledby="system-status-title"
-        onClick={() => setOpen(true)}
-        title="Show PC pressure and Wi-Fi details"
+        onPointerEnter={(event) => {
+          if (event.pointerType !== "mouse" || open) return;
+          keepPreview();
+          // A short hover delay keeps a pointer sweeping past the sidebar from flashing the readout.
+          window.clearTimeout(enterTimer.current);
+          enterTimer.current = window.setTimeout(positionPreview, HOVER_OPEN_DELAY_MS);
+        }}
+        onPointerLeave={(event) => {
+          // No previewOpen guard: a fast flick can leave before React re-renders, and closing is harmless.
+          if (event.pointerType === "mouse") leavePreview();
+        }}
+        onClick={() => { hidePreview(); setOpen(true); }}
       >
         <div id="system-status-title" className="system-status-title">System Status</div>
         {pressure && (
@@ -1566,47 +1709,26 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
         )}
         <WifiStrengthBar wifi={wifi} />
       </button>
+      {!open && preview && createPortal(
+        <div
+          ref={previewPanel}
+          id={detailId}
+          className="folder-panel pc-detail system-status-preview"
+          role="region"
+          aria-labelledby={`${detailId}-title`}
+          style={preview}
+          onPointerEnter={keepPreview}
+          onPointerLeave={leavePreview}
+        >
+          {details}
+        </div>,
+        document.body,
+      )}
       {open && createPortal(
         <div className="modal-backdrop" onClick={close}>
-          <div className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby="pc-detail-title"
+          <div id={detailId} className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby={`${detailId}-title`}
             onClick={(e) => e.stopPropagation()}>
-            <h2 id="pc-detail-title">System Status</h2>
-            <p className="muted small">Live: updates while this window is open.</p>
-            {pressure ? (
-              <>
-                <div className="section-label">
-                  PC pressure <span style={{ color }}>{pct}%</span>{" "}
-                  <span className="pc-detail-label" style={{ color }}>{pressure.label}</span>
-                </div>
-                <p className="muted small">The overall figure combines CPU and memory load.</p>
-                {meter("CPU", pressure.cpu_percent, `${pressure.cores} logical core${pressure.cores === 1 ? "" : "s"}`)}
-                {meter("Memory", pressure.memory_percent, `${gib(used)} used of ${gib(total)} · ${gib(available)} free`)}
-                <div className="section-label">How Consilium is adapting</div>
-                <dl className="pc-detail-grid">
-                  <dt>Hardware profile</dt><dd>{pressure.hardware_profile}</dd>
-                  <dt>Adaptive mode</dt><dd>{ADAPTIVE_MODE_HELP[pressure.adaptive_mode] ?? pressure.adaptive_mode}</dd>
-                  <dt>AIs at once</dt><dd>at most {pressure.recommended_parallel_agents}</dd>
-                </dl>
-                <div className="section-label">Share of this PC by AI</div>
-                {shares.length ? (
-                  <dl className="pc-detail-grid">
-                    {shares.map(([id, v]) => (
-                      <Fragment key={id}>
-                        <dt>{names[id] ?? id}</dt>
-                        <dd style={{ color: pressureColor(v) }}>{v}%</dd>
-                      </Fragment>
-                    ))}
-                    <dt>All AIs together</dt><dd>{Math.round(shareSum)}%</dd>
-                  </dl>
-                ) : (
-                  <p className="muted small">No AI process is running right now.</p>
-                )}
-              </>
-            ) : (
-              <p className="muted small">PC pressure isn't available yet.</p>
-            )}
-            <div className="section-label">Wi-Fi</div>
-            <WifiDetail wifi={wifi} />
+            {details}
             <div className="confirm-actions">
               <button className="btn" onClick={close} autoFocus>Close</button>
             </div>
@@ -1842,6 +1964,21 @@ export default function App() {
   const [decidingRequests, setDecidingRequests] = useState<Set<string>>(() => new Set());
   const [requestFloor, setRequestFloor] = useState<number | null>(null);
   const currentRef = useRef<string | null>(null);
+  // Transcript reads per conversation, so a slower older read (the first load) can't overwrite
+  // a newer one (the reload after the startup inbox replay) and bring back a deleted message.
+  const transcriptReadsRef = useRef(new Map<string, { issued: number; applied: number }>());
+  const beginTranscriptRead = useCallback((conversation: string) => {
+    const reads = transcriptReadsRef.current;
+    const record = reads.get(conversation) ?? { issued: 0, applied: 0 };
+    reads.set(conversation, record);
+    const generation = ++record.issued;
+    // True when this read is the newest applied so far; it then becomes the floor.
+    return () => {
+      if (generation < record.applied) return false;
+      record.applied = generation;
+      return true;
+    };
+  }, []);
   /** Turn updates received for the open conversation, to tell a snapshot from a newer update. */
   const turnUpdatesRef = useRef(0);
   const agentRefreshRef = useRef<Promise<void> | null>(null);
@@ -1885,9 +2022,10 @@ export default function App() {
       [],
       false,
       members.filter(isExhausted).map((member) => member.id),
+      members.filter(isLocalOffline).map((member) => member.id),
     );
     if (!recipients.length) {
-      setFeatureRequestError("Every council member is out of usage. Try again after one becomes available.");
+      setFeatureRequestError("Every council member is out of usage or switched off. Try again after one becomes available.");
       return;
     }
     setFeatureRequestBusy(true);
@@ -2350,7 +2488,38 @@ export default function App() {
       if (!list.length) await refreshList();
       setCurrent(first.id);
     }).catch((e) => setError(`Couldn't load your conversations: ${e}. Sending a message will try again.`));
+    // Open-chat re-reads after the startup inbox replay. Events that arrive while one is
+    // reading (an attachment repair keeps its sequence number) are kept and merged over the
+    // snapshot, so the disk read can't hide them; a deletion during the read removes them.
+    const replayReads = new Set<{ conversation: string; received: Map<string, ChatEvent>; deleted: Set<string> }>();
+    const noteDuringReplayRead = (event: ChatEvent) => {
+      for (const read of replayReads) {
+        if (read.conversation === event.conversation) read.received.set(event.id, event);
+      }
+    };
+    const reloadAfterReplay = (conversations: string[] | null) => {
+      const open = currentRef.current;
+      if (!open || !conversations?.includes(open)) return;
+      const read = { conversation: open, received: new Map<string, ChatEvent>(), deleted: new Set<string>() };
+      replayReads.add(read);
+      const newest = beginTranscriptRead(open);
+      api.load(open)
+        .then((loaded) => {
+          if (disposed || currentRef.current !== open || !newest()) return;
+          // The refreshed transcript is the baseline: live packets wait for the replay, so
+          // anything newer on screen arrived during this read and is in `received`. An event
+          // shown before and missing from disk now was deleted, even if its notice was missed.
+          const received = [...read.received.values()];
+          setEvents(mergeConversationEvents(orderConversationEvents(loaded), received)
+            .filter((event) => !read.deleted.has(event.id)));
+          // Draw only the newest part, as a normal load does; the replay may add thousands.
+          setPendingSnapshotWindow(open);
+        })
+        .catch(() => undefined)
+        .finally(() => replayReads.delete(read));
+    };
     const un1 = onEvent((e) => {
+      noteDuringReplayRead(e);
       if (e.conversation === currentRef.current) {
         setEvents((prev) => mergeConversationEvent(prev, e));
         // In voice chat, AI replies are read aloud as they arrive.
@@ -2369,17 +2538,41 @@ export default function App() {
     });
     const unHistory = Promise.all([
       onHistory((batch) => {
+        batch.forEach(noteDuringReplayRead);
         const recovered = batch.filter((event) => event.conversation === currentRef.current);
         if (recovered.length) setEvents((previous) => mergeConversationEvents(previous, recovered));
         void refreshAfterEvent();
       }),
       // A deletion from a linked computer leaves the open chat now, not on reopen.
       onRetracted((deleted) => {
+        for (const read of replayReads) {
+          if (read.conversation !== deleted.conversation) continue;
+          read.received.delete(deleted.id);
+          read.deleted.add(deleted.id);
+        }
         if (deleted.conversation === currentRef.current) {
           setEvents((previous) => previous.filter((event) => event.id !== deleted.id));
         }
       }),
-    ]).then(([history, retracted]) => () => { history(); retracted(); });
+      // The startup inbox replay runs in the background and may file messages into the chat
+      // that is already open. Re-read it from disk rather than merging an event batch, so a
+      // message retracted during the replay stays gone.
+      onInboxReplayed((conversations) => {
+        void refreshAfterEvent();
+        reloadAfterReplay(conversations);
+      }),
+    ]).then(([history, retracted, replayed]) => {
+      // The replay may have finished before these listeners existed; ask once, now that a
+      // later signal can't be missed. Re-reading twice is harmless.
+      api.inboxReplayResult()
+        .then((conversations) => {
+          if (disposed || !conversations?.length) return;
+          void refreshAfterEvent();
+          reloadAfterReplay(conversations);
+        })
+        .catch(() => undefined);
+      return () => { history(); retracted(); replayed(); };
+    });
     const un2 = onTurn((t) => {
       if (t.conversation === currentRef.current) {
         turnUpdatesRef.current += 1;
@@ -2456,7 +2649,7 @@ export default function App() {
       un5.then((f) => f());
       window.removeEventListener("focus", onFocus);
     };
-  }, [refreshAgents, refreshList, restoreTurn]);
+  }, [refreshAgents, refreshList, restoreTurn, beginTranscriptRead]);
 
   // Checks GitHub at launch and every 30 minutes (5 while a pushed version awaits its release); a newer release is downloaded and staged, and
   // with automatic install on (Settings → Updates) Consilium installs it and restarts by itself.
@@ -2504,12 +2697,16 @@ export default function App() {
     setTurnStartTime(null);
     setActivities({});
     setRequestFloor(null);
+    const newest = beginTranscriptRead(current);
     api.load(current)
       .then((loaded) => {
         if (disposed || currentRef.current !== current) return;
         loaded = orderConversationEvents(loaded);
-        setEvents((previous) => mergeConversationEvents(loaded,
-          previous.filter((event) => event.conversation === current)));
+        // A newer read (the replay reload) already applied: keep it, it honours deletions.
+        if (newest()) {
+          setEvents((previous) => mergeConversationEvents(loaded,
+            previous.filter((event) => event.conversation === current)));
+        }
         setPendingSnapshotWindow(current);
         setRequestFloor(initializeRequestFloor(current, loaded));
       })
@@ -2518,7 +2715,7 @@ export default function App() {
       });
     restoreTurn(current);
     return () => { disposed = true; };
-  }, [current, restoreTurn]);
+  }, [current, restoreTurn, beginTranscriptRead]);
 
   useLayoutEffect(() => {
     if (!current || pendingSnapshotWindow !== current) return;
@@ -2700,8 +2897,7 @@ export default function App() {
     .filter((line): line is string => Boolean(line)),
     ...peerProgress.map(({ id, computer, activity }) => `${senderName(id, agents)} (${computer}): ${activity?.label || "Working"}${activity?.detail ? ` · ${activity.detail}` : ""}`),
   ];
-  // Color-coded chips, one per working AI: the dot and tint show what kind of work it is doing.
-  const activityChips = [
+  const activityLines = [
     ...thinkingIds.map((id) => {
       const activity = activities[id];
       const live = activity && activity.conversation === current ? activity : null;
@@ -2713,8 +2909,8 @@ export default function App() {
       kind: activity?.kind ?? "working",
       label: activity?.label || "Working",
     })),
-  ].map((chip) => ({ ...chip, group: activityColorGroup(chip.kind, chip.label) }));
-  const leadActivityColor = activityChips[0]?.group.color;
+  ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.label) }));
+  const leadActivityColor = activityLines[0]?.group.color;
   const thinking = nativeActivity.length
     ? nativeActivity.join("  •  ")
     : thinkingNames.length
@@ -2864,13 +3060,42 @@ export default function App() {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exhaustedKey]);
-  // The AI chips above the chat box are always visible, so the chosen chips always decide who answers.
-  // Compact mode still hides Discuss, so a hidden Discuss state can't turn a message into a debate.
+  // A local model that is switched off in its council card must also be switched off under Ask.
+  // Remember only selections removed by this effect, so turning the model back on restores its
+  // chip without overriding a chip the human had already switched off themselves.
+  const autoLocalOff = useRef<Set<string>>(new Set());
+  const localOfflineIds = members.filter(isLocalOffline).map((member) => member.id);
+  const localOfflineKey = localOfflineIds.slice().sort().join(",");
+  const targetSelectionKey = targets.slice().sort().join(",");
+  useEffect(() => {
+    const offline = new Set(localOfflineKey ? localOfflineKey.split(",") : []);
+    const selectedOffline = targets.filter((id) => offline.has(id));
+    if (selectedOffline.length) {
+      for (const id of selectedOffline) autoLocalOff.current.add(id);
+      setTargets((selected) => selected.filter((id) => !offline.has(id)));
+      return;
+    }
+
+    const memberIds = new Set(members.map((member) => member.id));
+    const restore: string[] = [];
+    for (const id of [...autoLocalOff.current]) {
+      if (offline.has(id)) continue;
+      autoLocalOff.current.delete(id);
+      if (memberIds.has(id)) restore.push(id);
+    }
+    if (restore.length) {
+      setTargets((selected) => [...selected, ...restore.filter((id) => !selected.includes(id))]);
+    }
+    // These keys capture the power and selection state; members is read from this render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localOfflineKey, targetSelectionKey]);
+  // Exclude offline local models even before their saved selection has been reconciled.
   const composerTargets = () => composerTargetIds(
     members.map((member) => member.id),
     targets,
     true,
     members.filter(isExhausted).map((member) => member.id),
+    localOfflineIds,
   );
   const composerRounds = () => composerRoundCount(prefs.showComposerTools, discuss, rounds);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
@@ -4640,14 +4865,16 @@ export default function App() {
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
                 <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
-                {activityChips.length > 0 && (
-                  <div className="activity-chips">
-                    {activityChips.map((chip) => (
-                      <span key={chip.key} className={`activity-chip activity-${chip.group.id}`}
-                        style={{ "--activity": chip.group.color } as CSSProperties}
-                        title={`${chip.name}: ${chip.group.label}`}>
-                        <span className="activity-dot" aria-hidden="true" />
-                        {chip.name} · {chip.label}
+                {activityLines.length > 0 && (
+                  <div className="activity-lines">
+                    {activityLines.map((activity) => (
+                      <span
+                        key={activity.key}
+                        className="activity-line"
+                        style={{ "--activity": activity.group.color } as CSSProperties}
+                        title={`${activity.name}: ${activity.group.label}`}
+                      >
+                        {activity.name} · {activity.label}
                       </span>
                     ))}
                   </div>
@@ -4685,21 +4912,20 @@ export default function App() {
             />
           )}
           <div className="composer-controls collapsible-ask composer-feature-bar">
-            {/* The AI chips stay visible even with the advanced controls hidden. */}
-            <>
-                <span className="section-label">Ask</span>
-                {members.map((a) => (
-                  <label
-                    key={a.id}
-                    className={`chip chip-${a.id} ${targets.includes(a.id) ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}`}
-                    title={isExhausted(a) ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.` : undefined}
-                  >
-                    <input type="checkbox" checked={targets.includes(a.id)} onChange={() => toggleTarget(a.id)} />
-                    {a.name}
-                    {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
-                  </label>
-                ))}
-            </>
+            <span className="section-label">Ask</span>
+            {members.filter((a) => !isLocalOffline(a)).map((a) => (
+              <label
+                key={a.id}
+                className={`chip chip-${a.id} ${targets.includes(a.id) ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}`}
+                title={isExhausted(a)
+                  ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.`
+                  : undefined}
+              >
+                <input type="checkbox" checked={targets.includes(a.id)} onChange={() => toggleTarget(a.id)} />
+                {a.name}
+                {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
+              </label>
+            ))}
             <span className="spacer" />
             {(prefs.showComposerTools || totalUnanswered > 0) && (
               <button

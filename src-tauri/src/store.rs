@@ -22,11 +22,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// reports "not the same device"); then the contents are written over `path` in place. `path` is
 /// never removed first, so a failed save leaves the old file, not none.
 pub fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    for attempt in 0..5u64 {
-        if fs::rename(tmp, path).is_ok() {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+    if rename_into_place(tmp, path).is_ok() {
+        return Ok(());
     }
     let data = fs::read(tmp)?;
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
@@ -34,6 +31,21 @@ pub fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
     f.sync_all()?;
     let _ = fs::remove_file(tmp);
     Ok(())
+}
+
+/// Renames `tmp` over `path`, retrying briefly, and never falls back to rewriting `path` in
+/// place: a file whose old contents must survive an interrupted write (the peer inbox, whose
+/// packets the sender already counts as delivered) is either replaced whole or left as it was.
+pub fn rename_into_place(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..5u64 {
+        match fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
 /// Writes `data` to a temporary file next to `path`, flushed to disk, and puts it in place. The

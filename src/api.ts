@@ -480,6 +480,7 @@ export interface WifiStatus {
   percent: number;
   rssi_dbm?: number | null;
   link_mbps?: number | null;
+  ethernet?: { connected: boolean; link_mbps?: number | null } | null;
 }
 
 /** Authenticated capacity report from one linked computer. */
@@ -771,6 +772,8 @@ export function buildCompare(b: Build, mine: Build): "newer" | "older" | "same" 
 
 const appApi = {
   agents: () => invoke<AgentInfo[]>("agents_status"),
+  /** null while the startup inbox replay runs; afterwards the conversations it added to. */
+  inboxReplayResult: () => invoke<string[] | null>("inbox_replay_result"),
   /** Keys (`eventId#index`) of command boxes running on this computer, including auto-run ones. */
   runningCommands: () => invoke<string[]>("running_commands"),
   /** Remaining plan usage per council member id; members that don't report it are absent. */
@@ -1044,11 +1047,18 @@ export interface UpdateDownloadStatus {
 export const api: typeof appApi = IN_APP ? appApi : ({
   ...demoApi,
   conversationSyncStatus: async () => ({}),
+  inboxReplayResult: async () => [] as string[],
 } as unknown as typeof appApi);
 
 export function onConversationSyncChanged(fn: () => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen("conversation-sync-changed", fn);
+}
+
+/** The startup inbox replay finished; payload is the ids of the conversations it added to. */
+export function onInboxReplayed(fn: (conversations: string[]) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<string[]>("consilium://inbox-replayed", (msg) => fn(msg.payload));
 }
 
 export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn> {

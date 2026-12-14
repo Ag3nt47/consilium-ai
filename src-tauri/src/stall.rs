@@ -124,7 +124,8 @@ pub fn start(app: tauri::AppHandle, engine: Arc<crate::engine::Engine>, data: Pa
                     ));
                 }
                 let delivery = link.delivery_health(now);
-                if sync_delivery_stuck(delivery) {
+                // Packets queue behind the startup inbox replay on purpose; that isn't a stall.
+                if sync_delivery_stuck(delivery) && !crate::peer_sync::inbox_replay_running() {
                     if now < retry_after {
                         continue;
                     }

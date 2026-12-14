@@ -5,15 +5,26 @@
 //! negotiated link rate is reported beside it when the OS exposes one. Each platform uses a
 //! built-in, read-only tool: macOS `airport -I` (removed in macOS 14.4) with `system_profiler` as
 //! the fallback, Windows `netsh wlan show interfaces`, and Linux `/proc/net/wireless` (+ `iw` for
-//! the rate).
+//! the rate). Wired Ethernet is sampled independently so its status is available even when
+//! Wi-Fi is off or its platform probe fails.
 //!
 //! Probing is bounded three ways: every spawned tool is killed after [`PROBE_TIMEOUT`], only one
-//! probe runs at a time (concurrent callers wait and reuse its result), and results are cached by
+//! probe of each kind runs at a time, and results are cached by
 //! cost: a few seconds for cheap probes, a minute for `system_profiler`, which takes seconds.
 
 use serde::Serialize;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+mod ethernet;
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct EthernetStatus {
+    /// An active wired link.
+    pub connected: bool,
+    /// Negotiated speed in Mbps, when available.
+    pub link_mbps: Option<f64>,
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct WifiStatus {
@@ -24,14 +35,16 @@ pub struct WifiStatus {
     pub rssi_dbm: Option<i32>,
     /// Negotiated link rate in Mbps, when the OS reports it.
     pub link_mbps: Option<f64>,
+    /// None when the Ethernet probe cannot determine the link state.
+    pub ethernet: Option<EthernetStatus>,
 }
 
 impl WifiStatus {
     fn off() -> Self {
-        Self { connected: false, percent: 0, rssi_dbm: None, link_mbps: None }
+        Self { connected: false, percent: 0, rssi_dbm: None, link_mbps: None, ethernet: None }
     }
     fn from_dbm(dbm: i32, link_mbps: Option<f64>) -> Self {
-        Self { connected: true, percent: quality_from_dbm(dbm), rssi_dbm: Some(dbm), link_mbps }
+        Self { connected: true, percent: quality_from_dbm(dbm), rssi_dbm: Some(dbm), link_mbps, ethernet: None }
     }
 }
 
@@ -61,26 +74,36 @@ fn cache_for(cost: Cost) -> Duration {
 /// Hard ceiling for any spawned tool; a hung one is killed and reaped.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
-type Cached = Option<(Instant, Duration, WifiStatus)>;
+type Cached<T> = Option<(Instant, Duration, T)>;
 
-fn fresh(cache: &Mutex<Cached>) -> Option<WifiStatus> {
+fn fresh<T: Clone>(cache: &Mutex<Cached<T>>) -> Option<T> {
     let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
     let (at, ttl, status) = guard.as_ref()?;
     (at.elapsed() < *ttl).then(|| status.clone())
 }
 
 pub fn sample() -> WifiStatus {
-    static CACHE: Mutex<Cached> = Mutex::new(None);
-    static PROBING: Mutex<()> = Mutex::new(());
-    sample_with(&CACHE, &PROBING, probe)
+    static WIFI_CACHE: Mutex<Cached<WifiStatus>> = Mutex::new(None);
+    static WIFI_PROBING: Mutex<()> = Mutex::new(());
+    static ETHERNET_CACHE: Mutex<Cached<Option<EthernetStatus>>> = Mutex::new(None);
+    static ETHERNET_PROBING: Mutex<()> = Mutex::new(());
+
+    let mut status = sample_with(&WIFI_CACHE, &WIFI_PROBING, || {
+        let (status, cost) = probe();
+        (status.unwrap_or_else(WifiStatus::off), cost)
+    });
+    status.ethernet = sample_with(&ETHERNET_CACHE, &ETHERNET_PROBING, || {
+        (ethernet::probe(), Cost::Cheap)
+    });
+    status
 }
 
 /// Cache lookup plus single-flight probing; split out so tests can count probe calls.
-fn sample_with(
-    cache: &Mutex<Cached>,
+fn sample_with<T: Clone>(
+    cache: &Mutex<Cached<T>>,
     probing: &Mutex<()>,
-    probe: impl FnOnce() -> (Option<WifiStatus>, Cost),
-) -> WifiStatus {
+    probe: impl FnOnce() -> (T, Cost),
+) -> T {
     if let Some(status) = fresh(cache) {
         return status;
     }
@@ -90,7 +113,6 @@ fn sample_with(
         return status;
     }
     let (status, cost) = probe();
-    let status = status.unwrap_or_else(WifiStatus::off);
     *cache.lock().unwrap_or_else(|p| p.into_inner()) =
         Some((Instant::now(), cache_for(cost), status.clone()));
     status
@@ -234,7 +256,7 @@ fn parse_netsh(text: &str) -> Option<WifiStatus> {
     let percent = percent.min(100);
     // Inverse of the quality mapping, so the tooltip can still show an approximate dBm.
     let dbm = i32::from(percent) / 2 - 100;
-    Some(WifiStatus { connected: true, percent, rssi_dbm: Some(dbm), link_mbps: rate })
+    Some(WifiStatus { connected: true, percent, rssi_dbm: Some(dbm), link_mbps: rate, ethernet: None })
 }
 
 /// `/proc/net/wireless`: `wlan0: 0000   54.  -56.  -256 ...` (level in dBm on modern drivers).
@@ -317,12 +339,12 @@ mod tests {
 
     #[test]
     fn cached_reading_is_reused_without_probing_again() {
-        let cache: Mutex<Cached> = Mutex::new(None);
+        let cache = Mutex::new(None);
         let probing = Mutex::new(());
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let probe = || {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            (Some(WifiStatus::from_dbm(-60, None)), Cost::Heavy)
+            (WifiStatus::from_dbm(-60, None), Cost::Heavy)
         };
         let first = sample_with(&cache, &probing, probe);
         let second = sample_with(&cache, &probing, probe);
@@ -332,6 +354,21 @@ mod tests {
         cache.lock().unwrap().as_mut().unwrap().1 = Duration::ZERO;
         sample_with(&cache, &probing, probe);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn ethernet_serialization_distinguishes_unavailable_and_disconnected() {
+        let mut status = WifiStatus::off();
+        let wifi_only = serde_json::to_value(&status).unwrap();
+        assert_eq!(wifi_only["ethernet"], serde_json::Value::Null);
+        status.ethernet = Some(EthernetStatus { connected: false, link_mbps: None });
+        let disconnected = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            disconnected["ethernet"],
+            serde_json::json!({ "connected": false, "link_mbps": null })
+        );
+        assert_eq!(disconnected["connected"], wifi_only["connected"]);
+        assert_eq!(disconnected["percent"], wifi_only["percent"]);
     }
 
     #[cfg(unix)]

@@ -2025,6 +2025,9 @@ fn is_transient_transport_error(stderr: &str) -> bool {
         "connection refused",
         "dns error",
         "failed to lookup address",
+        // Codex's ChatGPT-workspace lookup runs before the turn; a slow network right after a
+        // restart times it out ("workspace routing discovery timed out").
+        "workspace routing discovery timed out",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -5251,6 +5254,8 @@ exit 7"#,
         assert!(error.contains("(killed by signal 15 (SIGTERM))"), "{error}");
         let in_stream = r#"{"type":"turn.failed","error":{"message":"error sending request for url (https://chatgpt.com/backend-api/codex/responses)"}}"#;
         assert!(is_codex_pre_turn_connect_error(&codex_run_error(false, "", in_stream, "", "exit 1").unwrap()));
+        let routing = r#"{"type":"error","message":"workspace routing discovery timed out"}"#;
+        assert!(is_codex_pre_turn_connect_error(&codex_run_error(false, "", routing, "", "exit 1").unwrap()));
         // Any turn item means the run may have done something: report it, never retry.
         let acted = r#"{"type":"turn.started"}
 {"type":"item.started","item":{"type":"command_execution","command":"touch x"}}"#;

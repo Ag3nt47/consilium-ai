@@ -1545,9 +1545,8 @@ pre {
 /* Explainability color codes: one color per kind of work (see src/activity-colors.mjs). */
 .thinking { border-top: 2px solid var(--activity, var(--border)); }
 .thinking .pulse { background: var(--activity, var(--accent)); }
-.activity-chips { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-bottom: 4px; }
-.activity-chip { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px; font-size: 11px; line-height: 16px; color: var(--text); border: 1px solid color-mix(in srgb, var(--activity) 55%, transparent); background: color-mix(in srgb, var(--activity) 14%, transparent); }
-.activity-dot { inline-size: 7px; block-size: 7px; border-radius: 50%; background: var(--activity); box-shadow: 0 0 5px var(--activity); flex: none; }
+.activity-lines { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 4px; }
+.activity-line { color: color-mix(in srgb, var(--activity) 55%, var(--text)); }
 .agent-progress { min-width: 0; min-height: 0; max-block-size: 197px; display: flex; flex-direction: column; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 8px 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
 .agent-progress-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .agent-progress-list:focus-visible,
@@ -2925,7 +2924,7 @@ button.attachment {
   padding-top: 5px;
 }
 
-/* Detailed PC pressure summary, opened by clicking the sidebar meter. */
+/* System Status shares its details between the hover readout and the dialog. */
 .pc-detail h2 { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .pc-detail-label { font-size: 13px; font-weight: 500; }
 .pc-detail-meter { display: flex; flex-direction: column; gap: 4px; }
@@ -2934,6 +2933,23 @@ button.attachment {
 .pc-detail-grid { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; }
 .pc-detail-grid dt { color: var(--muted); }
 .pc-detail-grid dd { margin: 0; text-transform: none; }
+
+.folder-panel.system-status-preview {
+  position: fixed;
+  z-index: 19;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  animation: none;
+}
+.system-status-preview h2 { margin: 0; font: 600 16px var(--brand-font); }
+.system-status-preview > :is(p, .section-label) { margin: 0; }
+.system-status-preview .pc-detail-grid { grid-template-columns: max-content minmax(0, 1fr); }
+.system-status-preview .pc-detail-grid dd { overflow-wrap: anywhere; }
 
 /* Per-AI share of the PC, next to each AI's name (green to red). */
 .agent-load {
@@ -5275,6 +5291,7 @@ button.attachment {
 .agent { transition: box-shadow 0.15s ease; }
 :is(.btn, .chip, .pv-tab, .task-pill, .conv, .system-status, textarea, select,
     input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])):hover:not(:disabled),
+.sidebar .system-status[data-active="true"],
 :is(.msg, .note, .thinking, .request, .agent):hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent),
@@ -5711,7 +5728,7 @@ button.attachment {
 }
 
 [data-theme="glass"] .sidebar :is(.system-status, .conv, .chat-select-btn, .btn, .btn.primary, .btn.on, .task-summary, .task-item, .task-current):hover:not(:disabled),
-[data-theme="glass"] .sidebar .system-status:has(.pc-pressure:hover),
+[data-theme="glass"] .sidebar .system-status[data-active="true"],
 [data-theme="glass"] .chat-select-panel .conv:hover {
   border-color: color-mix(in srgb, var(--accent) 55%, rgba(255, 255, 255, 0.28));
   box-shadow:
@@ -5721,7 +5738,7 @@ button.attachment {
 }
 
 [data-theme="glass"] .sidebar .system-status:hover,
-[data-theme="glass"] .sidebar .system-status:has(.pc-pressure:hover) {
+[data-theme="glass"] .sidebar .system-status[data-active="true"] {
   background:
     linear-gradient(145deg, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.03) 42%),
     var(--panel);
