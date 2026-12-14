@@ -2706,14 +2706,28 @@ impl Link {
                 }
             }
         });
+        let (heartbeat_tx, mut heartbeat_rx) = mpsc::channel(1);
+        // Keep polling incoming frames while a partial write waits for the peer to read.
+        // The writer must retain its position across those reads.
+        let writer = async {
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    line = heartbeat_rx.recv() => line,
+                    line = rx.recv() => line,
+                };
+                let Some(line) = line else { break };
+                if !write_session_frame(&mut w, line, &token, SESSION_WRITE_IDLE).await {
+                    break;
+                }
+            }
+        };
+        tokio::pin!(writer);
         let mut beat = tokio::time::interval(HEARTBEAT);
         loop {
             tokio::select! {
                 _ = token.cancelled() => break,
-                line = rx.recv() => {
-                    let Some(line) = line else { break };
-                    if !write_session_frame(&mut w, line, &token, SESSION_WRITE_IDLE).await { break; }
-                }
+                _ = &mut writer => break,
                 frame = in_rx.recv() => {
                     let Some(Ok(Wire::Sealed { from, n, c })) = frame else { break };
                     if from != peer.node_id { break; }
@@ -2755,7 +2769,7 @@ impl Link {
                         &key,
                     );
                     if let Ok(line) = ping.and_then(|p| seal(&me, &key, &p)) {
-                        if !write_session_frame(&mut w, line, &token, SESSION_WRITE_IDLE).await { break; }
+                        let _ = heartbeat_tx.try_send(line);
                     }
                 }
             }
@@ -4461,6 +4475,73 @@ mod tests {
         let receive = tokio::spawn(async move { read_line(&mut BufReader::new(reader)).await });
         assert!(write_session_frame(&mut writer, "frame".into(), &CancellationToken::new(), Duration::from_secs(1)).await);
         assert_eq!(receive.await.unwrap().unwrap(), "frame");
+    }
+
+    #[tokio::test]
+    async fn a_blocked_outgoing_write_does_not_block_incoming_messages() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = std::env::temp_dir().join(format!("link-duplex-{}", uuid::Uuid::new_v4()));
+        let (local, received) = node(&dir, "local");
+        let (remote, _) = node(&dir, "remote");
+        trust_memory_pair(&local, &remote);
+        let (local_id, _) = local.me();
+        let (remote_id, _) = remote.me();
+        let peer = local.peer(&remote_id).unwrap();
+        let key = peer_key(&peer).unwrap();
+        let outbound = local.send(PacketKind::Chat, json!({"text": "queued message"})).unwrap();
+        let inbound = PeerPacket::signed(
+            &remote_id, now_ms(), PacketKind::Chat, 1, json!({"text": "incoming message"}), &key,
+        ).unwrap();
+        let line = seal(&remote_id, &key, &inbound).unwrap() + "\n";
+
+        let (stream, mut remote_stream) = tokio::io::duplex(1);
+        let stream: LinkStream = Box::new(stream);
+        let (read, write) = tokio::io::split(stream);
+        let evidence = memory_evidence("020000000001", "020000000002");
+        let token = CancellationToken::new();
+        let session_token = token.clone();
+        let session_key = key.clone();
+        let running = tokio::spawn(async move {
+            local.session(
+                peer, session_key, BufReader::new(read), write, evidence.remote_endpoint(),
+                evidence, None, session_token,
+            ).await
+        });
+        // Prove that a write has started, then leave that direction blocked.
+        let mut first_byte = [0];
+        tokio::time::timeout(Duration::from_secs(2), remote_stream.read_exact(&mut first_byte))
+            .await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), remote_stream.write_all(line.as_bytes()))
+            .await.unwrap().unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+            while received.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.is_ok();
+        let resumed = delivered && tokio::time::timeout(Duration::from_secs(2), async {
+            let stream = AsyncReadExt::chain(std::io::Cursor::new(first_byte), remote_stream);
+            let mut reader = BufReader::new(stream);
+            let mut got_outbound = false;
+            let mut got_ack = false;
+            while !got_outbound || !got_ack {
+                let Wire::Sealed { from, n, c } = read_wire(&mut reader).await.unwrap() else {
+                    panic!("expected an authenticated session frame");
+                };
+                assert_eq!(from, local_id);
+                let packet = open(&from, &key, &n, &c).unwrap();
+                got_outbound |= packet.id == outbound;
+                got_ack |= packet.kind == PacketKind::Acknowledgement
+                    && packet.payload["ack"].as_str() == Some(inbound.id.as_str());
+            }
+        }).await.is_ok();
+
+        token.cancel();
+        running.await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(delivered, "the authenticated message must be delivered while the write is blocked");
+        assert!(resumed, "the partial write must resume and acknowledge the incoming message");
+        assert_eq!(*received.lock().unwrap(), vec![inbound]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
