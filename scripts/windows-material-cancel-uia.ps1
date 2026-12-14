@@ -1,0 +1,56 @@
+param(
+    [Parameter(Mandatory)][long]$Window,
+    [Parameter(Mandatory)][int]$ConsiliumPid,
+    [Parameter(Mandatory)][ValidateSet('probe', 'export')][string]$Action
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Window)
+if ($null -eq $root -or $root.Current.ProcessId -ne $ConsiliumPid) { throw 'Main window ownership changed.' }
+$scope = [System.Windows.Automation.TreeScope]::Descendants
+$name = [System.Windows.Automation.AutomationElement]::NameProperty
+$type = [System.Windows.Automation.AutomationElement]::ControlTypeProperty
+$buttonType = [System.Windows.Automation.ControlType]::Button
+
+function Find-Button([string]$Label) {
+    $matchesName = [System.Windows.Automation.PropertyCondition]::new($name, $Label)
+    $isButton = [System.Windows.Automation.PropertyCondition]::new($type, $buttonType)
+    $condition = [System.Windows.Automation.AndCondition]::new($matchesName, $isButton)
+    return $root.FindFirst($scope, $condition)
+}
+
+function Invoke-Button($Button) {
+    $invokePattern = $Button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $invokePattern.Invoke()
+}
+
+$cardTitle = 'Hosted Windows Save Probe'
+$export = Find-Button 'Export'
+$copy = Find-Button 'Copy source'
+$names = @($root.FindAll($scope, [System.Windows.Automation.Condition]::TrueCondition) |
+    ForEach-Object { $_.Current.Name } | Where-Object { $_ } | Select-Object -First 90)
+if ($null -eq $export -or $null -eq $copy) {
+    $chatMatch = [System.Windows.Automation.PropertyCondition]::new($name, $cardTitle)
+    $chat = $root.FindFirst($scope, $chatMatch)
+    if ($chat -and $Action -eq 'probe') {
+        $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+        foreach ($attempt in 1..4) {
+            if ($null -eq $chat) { break }
+            $pattern = $null
+            if ($chat.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+                $pattern.Invoke()
+                break
+            }
+            $chat = $walker.GetParent($chat)
+        }
+    }
+    @{ready=$false; names=($names | Select-Object -First 45)} | ConvertTo-Json -Compress -Depth 3
+    exit 0
+}
+if ($Action -eq 'export') {
+    Invoke-Button $export
+}
+$status = @($names | Where-Object { $_ -match "^Saved consilium-material-cancel-hosted|^Couldn't export:" })
+@{ready=$export.Current.IsEnabled; status=($status -join '; ')} | ConvertTo-Json -Compress

@@ -88,8 +88,6 @@ $root = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null
 $env:CONSILIUM_DATA = Join-Path $root 'profile'
 $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $root 'webview'
-$port = Get-Random -Minimum 37000 -Maximum 48000
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port"
 New-Item -ItemType Directory -Path $env:CONSILIUM_DATA | Out-Null
 '{"auto_install_updates":false,"members":[]}' | Set-Content -LiteralPath (Join-Path $env:CONSILIUM_DATA 'council.json')
 $setup = Start-Process -FilePath $Installer -ArgumentList '/S', '/UPDATE' -Wait -PassThru
@@ -107,12 +105,17 @@ $message = $fence + "material`n" + ($material | ConvertTo-Json -Compress) + "`n"
 if ($LASTEXITCODE -ne 0) { throw 'Could not create the disposable test chat.' }
 & $program say --conversation $title -- $message | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Could not add the disposable material card.' }
-if (-not (Get-ChildItem -LiteralPath (Join-Path $env:CONSILIUM_DATA 'conversations') -Filter '*.jsonl' |
-    Select-String -Pattern $filename -SimpleMatch -Quiet)) { throw 'The disposable chat is missing its material card.' }
+$events = @(Get-ChildItem -LiteralPath (Join-Path $env:CONSILIUM_DATA 'conversations') -Filter '*.jsonl' |
+    Get-Content | ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.kind -eq 'message' -and $_.text -like "*$filename*" })
+if ($events.Count -ne 1 -or $events[0].text -cne $message) {
+    throw 'The official CLI did not save the exact material fence in the test chat.'
+}
+Write-Host 'Verified that the official CLI stored the complete, exact material fence.'
 
-$cdp = Join-Path $PSScriptRoot 'windows-material-cancel-cdp.mjs'
+$uia = Join-Path $PSScriptRoot 'windows-material-cancel-uia.ps1'
 function Read-Card([string]$Action) {
-    $result = & node $cdp $port $Action 2>&1
+    $result = & powershell.exe -NoProfile -NonInteractive -STA -File $uia -Window $main.ToInt64() -ConsiliumPid $gui.Id -Action $Action 2>&1
     $script:LastCardProbe = ($result | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { return $null }
     return ($script:LastCardProbe | ConvertFrom-Json)
@@ -136,7 +139,7 @@ try {
         if ($value -ne [IntPtr]::Zero) { $value }
     } 'The released app never opened its main window.'
     Write-Host "Found the released app's genuine main window."
-    $null = Wait-Until { $state = Read-Card 'probe'; if ($state.ready) { $state } } 'Material card never appeared in the WebView2 test chat.' 45
+    $null = Wait-Until { $state = Read-Card 'probe'; if ($state.ready) { $state } } 'Material card did not expose its Export and Copy source controls.' 45
     foreach ($action in @('Escape','Cancel')) {
         $state = Read-Card 'export'
         if (-not $state.ready) { throw 'Could not open the real Save dialog.' }
@@ -153,14 +156,13 @@ try {
         } "The real Save dialog remained open after $action."
         $state = Wait-Until { $value = Read-Card 'probe'; if ($value.ready) { $value } } 'The card became unresponsive.'
         if ($state.status) { throw "Unexpected export status after ${action}: $($state.status)" }
-        $main = [MaterialSaveProbe]::FindOwned($gui.Id, 'Consilium', $null)
-        if ($main -eq [IntPtr]::Zero) { throw 'The app was unresponsive after dismissal.' }
+        if ([MaterialSaveProbe]::FindOwned($gui.Id, 'Consilium', $null) -ne $main) { throw 'The app was unresponsive after dismissal.' }
         Test-NoFile
         Write-Host "PASS: $action closed the native Windows Save dialog, the card and app remained responsive, and no file or export status appeared."
     }
 }
 catch {
-    if ($script:LastCardProbe) { Write-Host "Latest isolated WebView2 probe: $script:LastCardProbe" }
+    if ($script:LastCardProbe) { Write-Host "Latest isolated UI Automation probe: $script:LastCardProbe" }
     throw
 }
 finally {
