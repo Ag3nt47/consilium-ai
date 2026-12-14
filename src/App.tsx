@@ -3396,6 +3396,24 @@ export default function App() {
 
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
+  const hasLocalAutoApproval = useMemo(() => {
+    if (!autoApproves || !unanswered.length) return false;
+    const pending = new Set(unanswered);
+    return events.some((event) => {
+      // A linked computer approves its own AI requests. Rechecking those here would create two
+      // competing approval receipts when Auto-run is enabled at both ends.
+      if (event.sender === "human" || event.via) return false;
+      return event.text.split(/\r?\n/).some((line, index) => {
+        const request = requestText(line);
+        return !!request && pending.has(requestKey(event.id, index)) && !requiresHumanApproval(request);
+      });
+    });
+  }, [autoApproves, events, unanswered]);
+  useEffect(() => {
+    if (!current || !hasLocalAutoApproval) return;
+    // The backend delays the check like every other auto-approval, leaving time for a human Deny.
+    api.recheckChatAutoRun(current).catch((err) => setError(`Couldn't resume Auto-run approvals: ${err}`));
+  }, [current, hasLocalAutoApproval]);
   const [trayExpiryTick, setTrayExpiryTick] = useState(0);
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);

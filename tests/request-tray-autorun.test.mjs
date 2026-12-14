@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+const api = readFileSync(new URL("../src/api.ts", import.meta.url), "utf8");
+const backend = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
 
 test("the request tray starts minimized and follows auto-run", () => {
   assert.match(app, /const \[collapsed, setCollapsed\] = useState\(autoRun\);/);
@@ -31,4 +33,14 @@ test("auto-continue notes never mark human-only, install, or elevation requests 
   assert.match(app, /if \(!request \|\| requiresHumanApproval\(request\)\) continue;/);
   assert.match(app, /if \(e\.seq <= afterSeq && !requiresHumanApproval\(request\)\) continue;/);
   assert.match(app, /if \(autoApproves && !requiresHumanApproval\(request\)\) continue;/);
+});
+
+test("an auto-run chat rechecks a newly visible local ordinary request", () => {
+  assert.match(app, /const hasLocalAutoApproval = useMemo\(\(\) => \{/);
+  assert.match(app, /if \(event\.sender === "human" \|\| event\.via\) return false;/);
+  assert.match(app, /pending\.has\(requestKey\(event\.id, index\)\) && !requiresHumanApproval\(request\)/);
+  assert.match(app, /api\.recheckChatAutoRun\(current\)/);
+  assert.match(api, /recheckChatAutoRun: \(conversation: string\) => invoke<void>\("recheck_chat_auto_run"/);
+  assert.match(backend, /fn recheck_chat_auto_run\(state: State<AppState>, conversation: String\)/);
+  assert.match(backend, /chat_auto_run,\s+recheck_chat_auto_run,\s+switched_off,/);
 });

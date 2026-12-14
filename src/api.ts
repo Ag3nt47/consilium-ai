@@ -941,6 +941,8 @@ const appApi = {
   setAiOn: (conversation: string, agent: string, on: boolean) => invoke<string[]>("set_ai_on", { conversation, agent, on }),
   setChatAutoRun: (conversation: string, on: boolean) => invoke<boolean>("set_chat_auto_run", { conversation, on }),
   chatAutoRun: (conversation: string) => invoke<boolean>("chat_auto_run", { conversation }),
+  /** Replays pending ordinary local requests after an Auto-run wake-up race. */
+  recheckChatAutoRun: (conversation: string) => invoke<void>("recheck_chat_auto_run", { conversation }),
   switchedOff: (conversation: string) => invoke<string[]>("switched_off", { conversation }),
   setAccess: (agent: string, access: Access) => invoke<void>("set_access", { agent, access }),
   setModel: (agent: string, model: string | null) => invoke<void>("set_model", { agent, model }),
