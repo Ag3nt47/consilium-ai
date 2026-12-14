@@ -542,6 +542,14 @@ fn chat_auto_run(state: State<AppState>, conversation: String) -> bool {
 /// repeated calls are harmless and human-only/install/elevation requests remain manual.
 #[tauri::command]
 fn recheck_chat_auto_run(state: State<AppState>, conversation: String) {
+    // Mirrors approve on the computer that owns the chat; a running turn schedules its own check
+    // when it ends.
+    if !store::valid_id(&conversation)
+        || peer_sync::is_mirror(&conversation)
+        || state.engine.busy(&conversation)
+    {
+        return;
+    }
     if auto_run::is_on(state.engine.store.dir(), &conversation)
         && state.engine.config.get().auto_continue
     {

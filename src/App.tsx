@@ -416,14 +416,20 @@ function requestText(line: string): string | null {
  * chat. Depending on the request keys, rather than only whether one exists, also wakes when one
  * request is resolved and another appears in the same event snapshot.
  */
-function localAutoApprovalSignature(events: ChatEvent[], unanswered: readonly string[], autoApproves: boolean): string {
+function localAutoApprovalSignature(
+  events: ChatEvent[],
+  unanswered: readonly string[],
+  autoApproves: boolean,
+  off: readonly string[] = [],
+): string {
   if (!autoApproves || !unanswered.length) return "";
   const pending = new Set(unanswered);
   const keys: string[] = [];
   for (const event of events) {
     // A linked computer approves its own AI requests. Rechecking those here would create two
-    // competing approval receipts when Auto-run is enabled at both ends.
-    if (event.sender === "human" || event.via) continue;
+    // competing approval receipts when Auto-run is enabled at both ends. The backend also skips
+    // AIs switched off in this chat, so asking for them would only keep a recheck loop alive.
+    if (event.sender === "human" || event.via || off.includes(event.sender)) continue;
     for (const [index, line] of event.text.split(/\r?\n/).entries()) {
       const request = requestText(line);
       const key = requestKey(event.id, index);
@@ -3419,11 +3425,15 @@ export default function App() {
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
   const autoApprovalWakeKey = useMemo(
-    () => localAutoApprovalSignature(events, unanswered, autoApproves),
-    [autoApproves, events, unanswered],
+    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere),
+    [autoApproves, events, unanswered, offHere],
   );
+  // The last wake key sent per chat, so switching back to a chat doesn't ask again for the same requests.
+  const autoApprovalWoken = useRef(new Map<string, string>());
   useEffect(() => {
     if (!current || !autoApprovalWakeKey) return;
+    if (autoApprovalWoken.current.get(current) === autoApprovalWakeKey) return;
+    autoApprovalWoken.current.set(current, autoApprovalWakeKey);
     // The backend delays the check like every other auto-approval, leaving time for a human Deny.
     api.recheckChatAutoRun(current).catch((err) => setError(`Couldn't resume Auto-run approvals: ${err}`));
   }, [current, autoApprovalWakeKey]);

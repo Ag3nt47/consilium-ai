@@ -186,6 +186,46 @@ pub struct Engine {
     /// Shared OS-lock folder and portable CPU/RAM-based limit for local provider CLIs.
     agent_slot_dir: PathBuf,
     agent_slot_limit: usize,
+    /// Conversations whose Auto-continue check is running now. The window's recheck and the end
+    /// of a turn can both schedule one a few milliseconds apart; only one may post an approval.
+    continuing: InFlight,
+    /// Conversations with a 30-second recheck timer already pending, so repeated wake-ups share
+    /// one loop instead of starting another each time.
+    rechecking: InFlight,
+}
+
+/// A set of conversation ids, each held by at most one caller at a time.
+#[derive(Default)]
+pub(crate) struct InFlight(Mutex<HashSet<String>>);
+
+/// Releases a conversation from an `InFlight` set when dropped, even if the holder panics.
+pub(crate) struct InFlightGuard<'a> {
+    set: &'a InFlight,
+    conv: String,
+}
+
+impl InFlight {
+    /// `None` while another caller holds `conv`.
+    pub(crate) fn enter(&self, conv: &str) -> Option<InFlightGuard<'_>> {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.insert(conv.to_string())
+            .then(|| InFlightGuard { set: self, conv: conv.to_string() })
+    }
+
+    /// Takes `conv` without a guard; the caller must `release` it.
+    fn claim(&self, conv: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(conv.to_string())
+    }
+
+    fn release(&self, conv: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(conv);
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.set.release(&self.conv);
+    }
 }
 
 impl Engine {
@@ -218,6 +258,8 @@ impl Engine {
             mine: Mutex::new(HashSet::new()),
             agent_slot_dir: data.join("agent-slots"),
             agent_slot_limit,
+            continuing: InFlight::default(),
+            rechecking: InFlight::default(),
         })
     }
 
@@ -744,10 +786,14 @@ impl Engine {
 
     /// Looks again later while a command box holds the next round back.
     fn recheck_auto_continue(self: &Arc<Self>, conv: &str) {
+        if !self.rechecking.claim(conv) {
+            return;
+        }
         let engine = self.clone();
         let conv = conv.to_string();
         (self.spawn)(Box::pin(async move {
             tokio::time::sleep(Duration::from_secs(crate::autocontinue::RECHECK_SECS)).await;
+            engine.rechecking.release(&conv);
             engine.auto_continue(&conv);
         }));
     }
@@ -830,6 +876,14 @@ impl Engine {
     }
 
     fn auto_continue(self: &Arc<Self>, conv: &str) {
+        // Checked again inside: the turn this call starts makes a later caller see busy().
+        let Some(_guard) = self.continuing.enter(conv) else {
+            return;
+        };
+        self.auto_continue_once(conv);
+    }
+
+    fn auto_continue_once(self: &Arc<Self>, conv: &str) {
         if self.busy(conv) {
             return;
         }
@@ -2083,6 +2137,19 @@ or run commands. Reply with exactly the word OK and nothing else.";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn in_flight_admits_one_caller_per_conversation_until_released() {
+        let set = super::InFlight::default();
+        let first = set.enter("chat-a").expect("first caller enters");
+        assert!(set.enter("chat-a").is_none(), "a second caller must not run alongside the first");
+        assert!(set.enter("chat-b").is_some(), "other conversations are independent");
+        drop(first);
+        assert!(set.enter("chat-a").is_some(), "dropping the guard releases the conversation");
+        assert!(set.claim("chat-c") && !set.claim("chat-c"), "only one recheck timer per conversation");
+        set.release("chat-c");
+        assert!(set.claim("chat-c"));
+    }
+
     use super::*;
     use crate::agents::AgentReply;
 

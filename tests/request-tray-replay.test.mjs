@@ -121,3 +121,14 @@ test("replacing one pending request with another changes the Auto-run wake key",
   assert.equal(second, "request-b:0");
   assert.notEqual(second, first, "request B must trigger a fresh effect after request A resolves");
 });
+
+test("the Auto-run wake key ignores human, mirrored, switched-off and human-only requests", () => {
+  const ordinary = reply("ordinary", 2, "REQUEST: approve A?");
+  const mirrored = { ...reply("mirrored", 3, "REQUEST: approve B?"), via: "peer" };
+  const offline = { ...reply("offline", 4, "REQUEST: approve C?"), sender: "gemini" };
+  const pending = ["ordinary:0", "mirrored:0", "offline:0"];
+
+  assert.equal(localAutoApprovalSignature([ordinary, mirrored, offline], pending, true, ["gemini"]), "ordinary:0");
+  assert.equal(localAutoApprovalSignature([ordinary], ["ordinary:0"], false), "", "Auto-run off never wakes");
+  assert.equal(localAutoApprovalSignature([ordinary], [], true), "", "answered requests never wake");
+});
