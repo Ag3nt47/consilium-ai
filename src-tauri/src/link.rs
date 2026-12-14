@@ -5296,9 +5296,14 @@ mod rejection_tests {
 mod window_tests {
     use super::*;
 
+    /// A fresh random 32-byte key per run (same construction as `tests::random_test_key`).
+    fn window_test_key() -> Vec<u8> {
+        uuid::Uuid::new_v4().as_bytes().iter().chain(uuid::Uuid::new_v4().as_bytes()).copied().collect()
+    }
+
     #[test]
     fn send_window_caps_in_flight_and_refills_in_order() {
-        let key = [7u8; 32];
+        let key = window_test_key();
         let mut s = PeerState::default();
         for seq in 1..=100u64 {
             s.outbox.push_back(
