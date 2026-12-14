@@ -7,6 +7,8 @@ test("folderContains accepts the folder and its descendants only", () => {
   assert.equal(folderContains("/u/Projects/", "/u/Projects/app"), true);
   assert.equal(folderContains("/u/Projects", "/u/Projects-old/app"), false);
   assert.equal(folderContains("C:\\Work", "C:/Work/app"), true);
+  assert.equal(folderContains("C:\\Work", "\\\\?\\C:\\work\\app"), true);
+  assert.equal(folderContains("\\\\server\\share", "\\\\?\\UNC\\server\\share\\app"), true);
   assert.equal(folderContains(null, "/u"), false);
 });
 
@@ -22,6 +24,8 @@ test("update-all prompt lists the concrete inventory", () => {
   assert.match(text, /each of these 2 GitHub projects from my account/);
   assert.match(text, /^- o\/a \(\/p\/a\)$/m);
   assert.match(text, /^- o\/b \(https:\/\/github\.com\/o\/b\)$/m);
+  assert.match(text, /claimed with TASK: lines/);
+  assert.match(text, /work in worktrees, open one PR per project/);
   assert.match(focusPrompt([{ path: null, label: "o/b" }]), /o\/b \(https:\/\/github\.com\/o\/b\)/);
 });
 

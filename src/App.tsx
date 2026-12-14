@@ -4726,7 +4726,8 @@ export default function App() {
               <span aria-hidden="true">＋</span> Add Button/Feature
             </button>
             <UpdateMenu
-              workspace={council?.default_workspace ?? meta?.workspace ?? null}
+              workspace={meta?.workspace ?? council?.default_workspace ?? null}
+              accountWorkspace={council?.default_workspace ?? meta?.workspace ?? null}
               canAsk={Boolean(current && members.length)}
               onFocusProjects={focusProjects}
               onRequestConsiliumUpdate={() => void requestUpdate()}

@@ -1,11 +1,21 @@
 // Council messages sent from the update button's hover menu.
 
-/** Whether `child` is `parent` or inside it (either path separator, case kept). */
+function normalizePath(path) {
+  return path.replace(/\\/g, "/")
+    .replace(/^\/\/\?\/UNC\//i, "//")
+    .replace(/^\/\/\?\//, "")
+    .replace(/\/+$/, "");
+}
+
+/** Whether `child` is `parent` or inside it. */
 export function folderContains(parent, child) {
   if (!parent || !child) return false;
-  const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "");
-  const a = norm(parent);
-  const b = norm(child);
+  let a = normalizePath(parent);
+  let b = normalizePath(child);
+  if (/^(?:[a-z]:|\/\/)/i.test(a)) {
+    a = a.toLowerCase();
+    b = b.toLowerCase();
+  }
   return b === a || b.startsWith(`${a}/`);
 }
 
@@ -14,9 +24,8 @@ export function folderContains(parent, child) {
  * folder holding every pick (never above `root`, which is used when they share nothing deeper).
  */
 export function focusScope(picks, root) {
-  const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "");
   if (picks.length === 1) return picks[0].path;
-  const parts = picks.map((p) => norm(p.path).split("/"));
+  const parts = picks.map((p) => normalizePath(p.path).split("/"));
   const common = [];
   for (let i = 0; parts.every((x) => i < x.length && x[i] === parts[0][i]); i++) common.push(parts[0][i]);
   const shared = common.join("/");
@@ -37,7 +46,7 @@ export function focusPrompt(picks) {
 /** "Update All" message naming every discovered GitHub project. */
 export function updateAllPrompt(root, projects) {
   const list = projects.map((p) => `- ${projectReference(p.github, p.path)}`).join("\n");
-  return `Update All: review each of these ${projects.length} GitHub projects from my account for dependency and toolchain updates, bug fixes, performance improvements and security advisories. Skip projects I've put on hold.${root ? ` Local project folder: ${root}.` : ""}\n${list}\nUse GitHub to review repositories without a checkout. Report findings per project and propose owners. Follow the usual approvals before installing, merging or publishing changes.`;
+  return `Update All: review each of these ${projects.length} GitHub projects from my account for dependency and toolchain updates, bug fixes, performance improvements and security patches (advisories, Dependabot and CodeQL alerts, failing checks). Skip projects I've put on hold.${root ? ` Local project folder: ${root}.` : ""}\n${list}\nUse GitHub to review repositories without a checkout and use a separate checkout if they need local changes. Reply first with one short plan: findings per project and owners, split by remaining plan usage, claimed with TASK: lines. Then work in worktrees, open one PR per project with one named reviewer, and merge only after checks pass. Nothing is installed, merged or published without passing checks and the usual approvals.`;
 }
 
 function projectReference(label, path) {
