@@ -1,0 +1,201 @@
+/* Reserve the final block geometry and reveal its paint in place. */
+[data-reveal] {
+  --rv-reveal-offset: 0ms;
+  --rv-anchor-duration: 110ms;
+  --rv-box-delay: 90ms;
+  --rv-box-duration: 250ms;
+  --rv-content-delay: 160ms;
+  --rv-content-duration: 160ms;
+  --rv-ease: cubic-bezier(.16, 1, .3, 1);
+  --rv-anchor-height: 2px;
+  --rv-anchor-radius: 0;
+  --rv-anchor-origin: left center;
+  --rv-anchor-paint: var(--accent);
+  --rv-surface: var(--panel);
+  --rv-radius: var(--radius);
+  --rv-border: var(--border);
+  --rv-shadow: none;
+  --rv-backdrop: none;
+  --rv-shape: none;
+  position: relative;
+  isolation: isolate;
+  min-width: 0;
+
+  /* Only these card roots transfer their paint to the shared surface. */
+  background: transparent !important;
+  border-color: transparent !important;
+  border-radius: var(--rv-radius) !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+  clip-path: none !important;
+}
+
+[data-reveal="message"].msg { animation: none !important; }
+[data-reveal]::before,
+[data-reveal]::after { content: none !important; }
+
+[data-reveal-nested="true"] {
+  --rv-reveal-offset: calc(var(--rv-box-delay) + 90ms + var(--reveal-order, 0) * 24ms);
+}
+
+.reveal-decoration,
+.reveal-aperture,
+.reveal-surface {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.reveal-decoration { z-index: 0; }
+
+.reveal-surface {
+  border: 1px solid var(--rv-border);
+  background: var(--rv-surface);
+  -webkit-backdrop-filter: var(--rv-backdrop);
+  backdrop-filter: var(--rv-backdrop);
+  box-shadow: var(--rv-shadow);
+  clip-path: var(--rv-shape);
+}
+
+.reveal-anchor {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  block-size: var(--rv-anchor-height);
+  border-radius: var(--rv-anchor-radius);
+  transform-origin: var(--rv-anchor-origin);
+  background: var(--rv-anchor-paint);
+  box-shadow: var(--rv-anchor-shadow, none);
+  pointer-events: none;
+  opacity: 0;
+}
+
+.reveal-content {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+}
+
+[data-reveal-active="true"] > .reveal-decoration > .reveal-anchor {
+  animation:
+    card-anchor-extend var(--rv-anchor-duration) ease-out var(--rv-reveal-offset) both,
+    card-anchor-settle 80ms ease-out calc(var(--rv-reveal-offset) + var(--rv-box-delay) + 40ms) forwards;
+}
+
+[data-reveal-active="true"] > .reveal-decoration > .reveal-aperture {
+  animation: card-aperture-open var(--rv-box-duration) var(--rv-ease)
+    calc(var(--rv-reveal-offset) + var(--rv-box-delay)) backwards;
+}
+
+[data-reveal-active="true"] > .reveal-content {
+  animation: card-content-lock var(--rv-content-duration) ease-out
+    calc(var(--rv-reveal-offset) + var(--rv-content-delay)) backwards;
+}
+
+/* Keyboard users can reach controls while a card is revealing. */
+[data-reveal-active="true"] > .reveal-content:focus-within { animation: none; }
+
+@keyframes card-anchor-extend {
+  from { transform: scaleX(0); opacity: 1; }
+  to { transform: scaleX(1); opacity: 1; }
+}
+
+@keyframes card-anchor-settle {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes card-aperture-open {
+  from { clip-path: inset(0 0 100% 0); }
+  to { clip-path: inset(0); }
+}
+
+@keyframes card-content-lock {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes card-content-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.card-writing {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: top;
+}
+
+.card-writing-reserve { opacity: 0; }
+.card-writing-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Match the terminal's line boxes before, during, and after writing. */
+[data-reveal="command"] pre > code { display: block; }
+[data-reveal="command"] pre > code > .card-writing {
+  display: block;
+  width: max-content;
+  max-width: none;
+}
+
+[data-theme="glass"] [data-reveal="command"] .command-receipt-meta {
+  padding: 2px 8px;
+  border: 1px solid rgb(255 255 255 / 22%);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 9%);
+  color: #e1edf9;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-theme] [data-reveal="hint"].chat-quick-hint {
+  --rv-anchor-duration: 65ms;
+  --rv-box-delay: 55ms;
+  --rv-box-duration: 115ms;
+  --rv-content-delay: 90ms;
+  --rv-content-duration: 80ms;
+  position: fixed;
+  z-index: 9000;
+  inline-size: max-content;
+  max-inline-size: min(18rem, calc(100vw - 24px));
+  padding: 7px 10px;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  pointer-events: none;
+}
+
+[data-theme="glass"] [data-reveal="hint"].chat-quick-hint {
+  --rv-radius: 10px;
+}
+
+body:has(.chat-quick-hint) .hover-tip { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  [data-reveal-active="true"] > .reveal-decoration > :is(.reveal-anchor, .reveal-aperture) {
+    animation: none;
+  }
+
+  [data-reveal-active="true"] > .reveal-content {
+    animation: card-content-fade 120ms ease-out;
+  }
+
+  [data-reveal-active="true"] > .reveal-content:focus-within { animation: none; }
+  .card-writing-reserve { opacity: 1; }
+  .card-writing-overlay { display: none; }
+}
+
+[data-effects="off"] [data-reveal-active="true"] > .reveal-decoration > :is(.reveal-anchor, .reveal-aperture),
+[data-effects="off"] [data-reveal-active="true"] > .reveal-content {
+  animation: none;
+}
+
+[data-effects="off"] .card-writing-reserve { opacity: 1; }
+[data-effects="off"] .card-writing-overlay { display: none; }

@@ -1,0 +1,440 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const root = resolve(process.argv[2] ?? process.cwd());
+const report = process.env.CONSILIUM_CARD_REVEAL_REPORT;
+const modulePath = process.env.CONSILIUM_PLAYWRIGHT_MODULE;
+const results = [];
+let server, browser, cache, cachePrefix;
+
+const fixturePath = "/__card-reveal-webkit__.html";
+const productionCssPath = "/__card-reveal-production__.css";
+const conversation = "00000000-0000-4000-8000-000000000001";
+const historyText = "Historical fixture reply stays still";
+const replyText = "Fresh fixture reply reserves its complete layout before the visual text is painted and remains readable when its content wraps at narrow widths.";
+const humanText = "Fresh fixture human message appears from the accepted send before its matching live event arrives.";
+const systemText = "Fresh fixture Consilium note shows the complete local status while its visual text writes into place.";
+const activityDetail = "Long activity detail " + "UnbrokenFixtureTrace".repeat(12);
+const activityFixtures = [
+  { id: "gpt", name: "ChatGPT", kind: "reading", label: "Inspecting the viewport", color: "#38bdf8", completed: 1 },
+  { id: "claude", name: "Claude", kind: "coding", label: "Editing the layout", color: "#34d399", completed: 3 },
+];
+const event = {
+  id: "1b044564-3bdd-4eed-8994-de11e917fc02",
+  conversation,
+  seq: 99991,
+  sender: "claude",
+  kind: "message",
+  requests: [],
+  add_ai: [],
+  to: [],
+  text: [
+    replyText, "", "\x60\x60\x60powershell",
+    "Write-Output 'fixture first line'",
+    "  Write-Output 'fixture second line'",
+    "\x60\x60\x60", "", "\x60\x60\x60material",
+    JSON.stringify({ version: 1, title: "Fixture module", format: "text", content: "Inert local fixture" }),
+    "\x60\x60\x60",
+  ].join("\n"),
+};
+
+const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel="stylesheet" href="' + productionCssPath
+  + '"><div id="root"></div><script type="module">' + [
+  'import React from "react";',
+  'import { createRoot } from "react-dom/client";',
+  'import { api } from "/src/api";',
+  'import App from "/src/App";',
+  'import { CARD_WRITING_STEP_MS } from "/src/card-writing";',
+  "const event = " + JSON.stringify(event) + ";",
+  "const replyText = " + JSON.stringify(replyText) + ";",
+  "const historyText = " + JSON.stringify(historyText) + ";",
+  "const systemText = " + JSON.stringify(systemText) + ";",
+  "const activityDetail = " + JSON.stringify(activityDetail) + ";",
+  "const activityFixtures = " + JSON.stringify(activityFixtures) + ";",
+  'const load = api.load;',
+  'api.load = async (...args) => {',
+  '  const history = await load(...args);',
+  '  return args[0] === event.conversation ? [...history, { ...event, id: "c6c61cbb-56e9-41f8-a79a-c4f2dc586240", seq: 99990, ts: Date.now() - 10000, text: historyText }] : history;',
+  '};',
+  'const fixture = window.cardRevealFixture = { callback: null, frames: [], observed: [], finished: false, step: CARD_WRITING_STEP_MS, noteFrames: {} };',
+  'api.send = async (conversation, text, to) => {',
+  '  fixture.ack = { ...event, id: "eb7cfe20-9017-4dbd-ba09-a18a6ededd70", seq: 99992, conversation, text, to, sender: "human", ts: Date.now() };',
+  '  return fixture.ack;',
+  '};',
+  'fixture.emitSystem = () => fixture.callback({ ...event, id: "78b4af9f-4bdd-4b56-9923-88b2c3db6b66", seq: 99993, kind: "system", sender: "consilium", text: systemText, ts: Date.now() });',
+  'if (new URLSearchParams(location.search).has("bounds")) {',
+  '  const stamp = Date.now();',
+  '  api.running = async () => [event.conversation];',
+  '  api.liveTurn = async conversation => ({',
+  '    turn: { conversation, state: "running", agent: "gpt", agents: ["gpt", "claude"], round: 1, rounds: 2 },',
+  '    activities: activityFixtures.map(({ id, kind, label, completed }) => ({',
+  '      agent: id, kind, label, detail: activityDetail, conversation, started_at: stamp, updated_at: stamp,',
+  '      progress: { completed, total: 4, current_task: "Reported task " + activityDetail },',
+  '    })),',
+  '  });',
+  '}',
+  'fixture.article = text => Array.from(document.querySelectorAll("article.msg")).find(node => node.textContent.includes(text));',
+  'const getParts = node => Array.from(node.querySelectorAll(".card-writing")).map(cell => ({',
+  '  full: cell.querySelector(".card-writing-reserve")?.textContent, shown: cell.querySelector(".card-writing-overlay")?.textContent,',
+  '  code: !!cell.closest("pre"), hidden: cell.querySelector(".card-writing-overlay")?.getAttribute("aria-hidden"),',
+  '}));',
+  'fixture.watchNotes = notes => {',
+  '  const observer = new MutationObserver(() => {',
+  '    for (const [speaker, text] of Object.entries(notes)) {',
+  '      const card = Array.from(document.querySelectorAll("[data-reveal-speaker=" + speaker + "]")).find(node => node.textContent.includes(text));',
+  '      if (!card) continue;',
+  '      const frames = fixture.noteFrames[speaker] ??= [];',
+  '      const next = { active: card.dataset.revealActive === "true", parts: getParts(card) };',
+  '      if (JSON.stringify(frames.at(-1)) !== JSON.stringify(next)) frames.push(next);',
+  '    }',
+  '  });',
+  '  observer.observe(document.querySelector(".messages"), { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["data-reveal-active"] });',
+  '  fixture.stopNotes = () => observer.disconnect();',
+  '};',
+  'fixture.emit = (observe = true) => {',
+  '  if (!observe) { fixture.callback({ ...event, ts: Date.now() }); return; }',
+  '  let lastParts = "";',
+  '  function record(article) {',
+  '    fixture.frames.push([article, ...article.querySelectorAll("[data-reveal]")].map(node => {',
+  '      const aperture = node.querySelector(":scope > .reveal-decoration > .reveal-aperture");',
+  '      const anchor = node.querySelector(":scope > .reveal-decoration > .reveal-anchor");',
+  '      return { kind: node.dataset.reveal, active: node.dataset.revealActive === "true", width: node.offsetWidth, height: node.offsetHeight,',
+  '        anchor: getComputedStyle(anchor).animationName, anchorDelay: getComputedStyle(anchor).animationDelay,',
+  '        aperture: getComputedStyle(aperture).animationName, apertureDelay: getComputedStyle(aperture).animationDelay,',
+  '        apertureDuration: getComputedStyle(aperture).animationDuration };',
+  '    }));',
+  '  }',
+  '  const observer = new MutationObserver(() => {',
+  '    const article = fixture.article(replyText);',
+  '    if (!article) return;',
+  '    if (!fixture.frames.length) record(article);',
+  '    const parts = getParts(article);',
+  '    const key = JSON.stringify(parts);',
+  '    if (key !== lastParts) fixture.observed.push(parts);',
+  '    lastParts = key;',
+  '  });',
+  '  observer.observe(document.querySelector(".messages"), { subtree: true, childList: true, characterData: true });',
+  '  fixture.callback({ ...event, ts: Date.now() });',
+  '  function sample() {',
+  '    const article = fixture.article(replyText);',
+  '    if (article) {',
+  '      record(article);',
+  '      if (fixture.frames.length > 1 && fixture.frames.at(-1).every(card => !card.active)) {',
+  '        observer.disconnect();',
+  '        fixture.finished = true;',
+  '        return;',
+  '      }',
+  '    }',
+  '    requestAnimationFrame(sample);',
+  '  }',
+  '  requestAnimationFrame(sample);',
+  '};',
+  'createRoot(document.getElementById("root")).render(React.createElement(App));',
+].join("\n") + "</script></html>";
+
+const ms = value => {
+  const first = value.split(",")[0].trim();
+  return Number.parseFloat(first) * (first.endsWith("ms") ? 1 : 1000);
+};
+const geometry = frame => frame.map(({ kind, width, height }) => ({ kind, width, height }));
+
+async function checkQuickHints(page) {
+  const reply = page.locator("article.msg").filter({ hasText: replyText })
+    .getByRole("button", { name: "Reply to Claude" });
+  const tooltip = page.getByRole("tooltip").filter({ hasText: "Quote this message in the prompt box" });
+  const describedBy = async () => (await reply.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
+  const initial = await describedBy();
+
+  async function checkShownAndDismiss() {
+    await tooltip.waitFor({ state: "visible" });
+    const id = await tooltip.getAttribute("id");
+    assert.ok(id && (await describedBy()).includes(id), "the Reply button points to the visible tooltip");
+    await page.keyboard.press("Escape");
+    await tooltip.waitFor({ state: "detached" });
+    assert.deepEqual(await describedBy(), initial, "Escape removes only the tooltip description");
+  }
+
+  await reply.hover();
+  await checkShownAndDismiss();
+  await page.mouse.move(0, 0);
+  // Establish keyboard modality before focusing the control under test. The OS sets tab order.
+  await page.keyboard.press("Tab");
+  await reply.focus();
+  const keyboardFocused = () => reply.evaluate(node => node === document.activeElement && node.matches(":focus-visible"));
+  assert.equal(await keyboardFocused(), true, "the actual Reply button receives visible keyboard focus");
+  await checkShownAndDismiss();
+  assert.equal(await keyboardFocused(), true, "Escape preserves keyboard focus");
+}
+
+async function checkNewHumanAndSystemNotes(page) {
+  await page.evaluate(notes => window.cardRevealFixture.watchNotes(notes), { human: humanText, system: systemText });
+  const composer = page.getByPlaceholder(/Message the council/);
+  await composer.fill(humanText);
+  await composer.press("Enter");
+  await page.waitForFunction(text => window.cardRevealFixture.ack?.text === text, humanText);
+  assert.equal(await composer.inputValue(), "", "the actual composer accepted and cleared the draft");
+  await page.evaluate(() => window.cardRevealFixture.emitSystem());
+  await page.waitForFunction(() => {
+    const { human, system } = window.cardRevealFixture.noteFrames;
+    return [human, system].every(frames => frames?.some(frame => frame.active) && !frames.at(-1).active);
+  });
+  const observed = await page.evaluate(() => window.cardRevealFixture.noteFrames);
+  for (const [speaker, text] of Object.entries({ human: humanText, system: systemText })) {
+    assert.ok(observed[speaker].some(frame => frame.active && frame.parts.some(part => part.full === text
+      && part.shown && part.shown !== text)), speaker + " reveal includes visual typing");
+  }
+  const activeCount = observed.human.filter(frame => frame.active).length;
+  await page.evaluate(() => {
+    const fixture = window.cardRevealFixture;
+    fixture.callback(fixture.ack);
+    return new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+  });
+  assert.equal(await page.locator('[data-reveal-speaker="human"]').filter({ hasText: humanText }).count(), 1);
+  assert.equal(await page.evaluate(() => window.cardRevealFixture.noteFrames.human.filter(frame => frame.active).length),
+    activeCount, "the later matching event does not restart the human reveal");
+  await page.evaluate(() => window.cardRevealFixture.stopNotes());
+}
+
+async function checkExplainabilityBounds(page) {
+  await page.waitForFunction(detail => {
+    const tasks = Array.from(document.querySelectorAll(".main.has-wallpaper .thinking-slot.has-workers .activity-task"));
+    return tasks.length === 2 && tasks.every(task => task.textContent.endsWith(detail))
+      && document.querySelectorAll(".agent-progress-item").length === 2;
+  }, activityDetail);
+  const explainability = await page.evaluate(expected => {
+    const region = document.querySelector(".thinking-text");
+    function paint(row, color) {
+      const sample = document.createElement("span");
+      sample.hidden = true;
+      sample.style.color = color;
+      row.appendChild(sample);
+      const computed = getComputedStyle(sample).color;
+      sample.remove();
+      return computed;
+    }
+    const rows = Array.from(region.querySelectorAll(".activity-line"), (row, index) => {
+      const agent = row.querySelector(".activity-agent");
+      const task = row.querySelector(".activity-task");
+      const entry = expected[index];
+      return {
+        text: row.textContent,
+        agent: agent.textContent,
+        task: task.textContent,
+        agentColor: getComputedStyle(agent).color,
+        taskColor: getComputedStyle(task.querySelector(".typed") ?? task).color,
+        expectedAgentColor: paint(row, "var(--c-" + entry.id + ")"),
+        expectedTaskColor: paint(row, "color-mix(in srgb, " + entry.color + " 55%, var(--text))"),
+      };
+    });
+    return { rows, text: region.textContent, chips: region.querySelectorAll(".activity-chip").length };
+  }, activityFixtures);
+  assert.equal(explainability.chips, 0, "Explainability uses text rows without pills");
+  assert.equal(explainability.rows.length, activityFixtures.length);
+  for (const [index, { name, label }] of activityFixtures.entries()) {
+    const row = explainability.rows[index];
+    assert.equal(row.agent, name);
+    assert.equal(row.task, label + " · " + activityDetail);
+    assert.equal(row.text, name + " · " + row.task);
+    assert.equal(explainability.text.split(name).length - 1, 1, "each AI name occurs once");
+    assert.equal(explainability.text.split(label).length - 1, 1, "each activity occurs once");
+    assert.equal(row.agentColor, row.expectedAgentColor, "name uses its AI identity color");
+    assert.equal(row.taskColor, row.expectedTaskColor, "description uses its activity color");
+    assert.notEqual(row.agentColor, row.taskColor, "identity and activity remain visibly distinct");
+  }
+  assert.equal(explainability.text.split(activityDetail).length - 1, activityFixtures.length);
+  const bounds = await page.evaluate(() => {
+    const main = document.querySelector(".main").getBoundingClientRect();
+    const nodes = Array.from(document.querySelectorAll(".thinking-slot, .thinking, .thinking-text, .activity-lines, .agent-progress"));
+    const cardBoxes = nodes.map(node => {
+      const { left, right } = node.getBoundingClientRect();
+      return { name: node.className, left, right, scroll: node.scrollWidth - node.clientWidth };
+    });
+    const textBoxes = Array.from(document.querySelectorAll(".thinking-text .activity-line, .thinking-text .typed"), node => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      return Array.from(range.getClientRects(), ({ left, right }) => ({ name: node.className, left, right, scroll: 0 }));
+    }).flat();
+    return { left: main.left, right: Math.min(main.right, window.innerWidth), boxes: [...cardBoxes, ...textBoxes],
+      progress: Array.from(document.querySelectorAll(".agent-progress-value"), row => row.textContent) };
+  });
+  assert.deepEqual(bounds.progress, ["25%", "75%"], "both running members report measurable task progress");
+  for (const box of bounds.boxes) {
+    assert.ok(box.left >= bounds.left - 1 && box.right <= bounds.right + 1 && box.scroll <= 1,
+      box.name + " stays inside .main " + JSON.stringify({ box, left: bounds.left, right: bounds.right }));
+  }
+  return { ...bounds, rows: explainability.rows };
+}
+
+async function runCase(origin, theme, reduced, width = 1240) {
+  const name = [theme, reduced ? "reduced" : "normal", width].join("-");
+  const context = await browser.newContext({
+    reducedMotion: reduced ? "reduce" : "no-preference",
+    viewport: { width, height: 900 },
+    serviceWorkers: "block",
+  });
+  try {
+    await context.route("**/*", route => {
+      const url = route.request().url();
+      return url.startsWith(origin + "/") || /^(data|blob|about):/.test(url) ? route.continue() : route.abort();
+    });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const boundsCase = theme === "netrunner" && !reduced;
+    await page.goto(origin + fixturePath + "?theme=" + theme + "&step=5" + (boundsCase ? "&wallpaper=1&bounds=1" : ""));
+    await page.waitForFunction(text => !!window.cardRevealFixture?.callback && !!window.cardRevealFixture.article(text), historyText);
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), theme);
+    assert.equal(await page.evaluate(text => {
+      const old = window.cardRevealFixture.article(text);
+      return old.dataset.revealActive === "true" || !!old.querySelector("[data-reveal-active=true], .card-writing");
+    }, historyText), false, "loaded history remains static");
+
+    await page.evaluate(() => window.cardRevealFixture.emit());
+    await page.waitForFunction(() => window.cardRevealFixture.finished, null, { timeout: 20000 });
+    const { frames, observed, step } = await page.evaluate(() => ({
+      frames: window.cardRevealFixture.frames,
+      observed: window.cardRevealFixture.observed,
+      step: window.cardRevealFixture.step,
+    }));
+    assert.ok(frames.length > 1, "recorded the live browser throughout reveal");
+    const initial = frames[0];
+    const final = frames.at(-1);
+    assert.deepEqual(initial.map(card => card.kind), ["message", "command", "module"]);
+    for (const frame of frames) assert.deepEqual(geometry(frame), geometry(initial), "card geometry stays fixed");
+    assert.ok(final.every(card => !card.active), "the one-shot reveal retires");
+    const active = frames.find(frame => frame.every(card => card.active));
+    assert.ok(active, "new parent and nested surfaces get a reveal");
+
+    if (reduced) {
+      assert.ok(active.every(card => card.anchor === "none" && card.aperture === "none"), "reduced motion removes opening movement");
+    } else {
+      const [parent, child] = active;
+      assert.match(parent.anchor, /card-anchor-extend/);
+      const duration = { netrunner: 190, retro84: 220, glass: 260 }[theme];
+      assert.ok(active.every(card => Math.abs(ms(card.apertureDuration) - duration) <= 1),
+        "the parent and nested boxes use the theme's expansion duration");
+      assert.ok(Math.abs(ms(child.anchorDelay) - ms(parent.apertureDelay) - 90) <= 2, "child starts 90 ms after the parent aperture");
+    }
+
+    const typing = !reduced && theme !== "glass";
+    if (typing) {
+      assert.equal(step, 31);
+      for (const code of [false, true]) {
+        const parts = observed.flat().filter(part => part.code === code);
+        assert.ok(parts.some(part => part.shown && part.shown !== part.full), "visual text passes through a partial prefix");
+        assert.ok(parts.every(part => part.hidden === "true"), "the animated overlay always stays hidden from assistive technologies");
+        const prefixes = new Set(parts.map(part => part.shown).filter(Boolean));
+        assert.ok(prefixes.size <= 18, "typing stays within the capped frame count");
+      }
+      assert.ok(observed.flat().some(part => part.code && /\n {2}Write-Output/.test(part.full)), "layout reserve keeps complete multiline PowerShell");
+      const finalText = await page.evaluate(text => {
+        const article = window.cardRevealFixture.article(text);
+        return { reply: article.textContent, command: article.querySelector(".command-box pre code")?.textContent };
+      }, replyText);
+      assert.ok(finalText.reply.includes(replyText), "the complete reply is visible once the reveal retires");
+      assert.equal(finalText.command, "Write-Output 'fixture first line'\n  Write-Output 'fixture second line'");
+    } else {
+      assert.ok(observed.every(parts => parts.length === 0), "Glass and reduced motion show static text");
+    }
+
+    await page.evaluate(() => {
+      window.cardRevealFixture.emit(false);
+      return new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    });
+    const repeated = await page.evaluate(text => {
+      const matching = Array.from(document.querySelectorAll("article.msg")).filter(node => node.textContent.includes(text));
+      return { count: matching.length, active: matching[0]?.dataset.revealActive === "true" };
+    }, replyText);
+    assert.deepEqual(repeated, { count: 1, active: false }, "duplicate live receipt does not replay the reveal");
+    const quickHints = theme === "glass" && !reduced;
+    if (quickHints) await checkQuickHints(page);
+    const freshHumanAndSystem = boundsCase && width === 1920;
+    if (freshHumanAndSystem) await checkNewHumanAndSystemNotes(page);
+    const explainabilityBounds = boundsCase ? await checkExplainabilityBounds(page) : null;
+    assert.deepEqual(errors, [], "no unhandled JavaScript errors");
+    return { name, geometry: geometry(initial), frames: frames.length, typing, quickHints, freshHumanAndSystem, explainabilityBounds };
+  } finally {
+    await context.close();
+  }
+}
+
+try {
+  if (modulePath && !isAbsolute(modulePath)) throw Error("CONSILIUM_PLAYWRIGHT_MODULE must be an absolute module path.");
+  const { webkit } = modulePath ? await import(pathToFileURL(modulePath).href) : await import("playwright");
+  const { build, createServer } = await import(pathToFileURL(join(root, "node_modules/vite/dist/node/index.js")).href);
+  cachePrefix = join(await realpath(tmpdir()), "consilium-card-webkit-");
+  cache = await mkdtemp(cachePrefix);
+  const config = { root, configFile: join(root, "vite.config.ts"), configLoader: "native", cacheDir: cache, logLevel: "error" };
+  const bundles = await build({ ...config, build: { write: false } });
+  const assets = [bundles].flat().flatMap(bundle => bundle.output).filter(file => file.type === "asset");
+  const html = assets.find(file => file.fileName === "index.html");
+  assert.ok(html, "the production build emitted its entry HTML");
+  const stylesheets = [...String(html.source).matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?([^"]+\.css)"/g)];
+  assert.ok(stylesheets.length, "the production HTML references a compiled stylesheet");
+  const productionCss = stylesheets.map(([, name]) => {
+    const stylesheet = assets.find(file => file.fileName === name);
+    assert.ok(stylesheet, "the production build emitted " + name);
+    return String(stylesheet.source);
+  }).join("\n");
+  server = await createServer({
+    ...config,
+    server: { host: "127.0.0.1", port: 0, watch: null, ws: false },
+    plugins: [{
+      name: "card-reveal-webkit-fixture",
+      enforce: "pre",
+      transform(source, id) {
+        if (!id.replaceAll("\\", "/").endsWith("/src/api.ts")) return;
+        const signature = "export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {";
+        assert.ok(source.includes(signature), "the app exposes the actual event subscription");
+        return source.replace(signature, signature + "\n  const fixture = (window as any).cardRevealFixture;\n  if (fixture) { fixture.callback = fn; return Promise.resolve(() => { if (fixture.callback === fn) fixture.callback = null; }); }\n");
+      },
+      configureServer(vite) {
+        vite.middlewares.use(async (request, response, next) => {
+          const pathname = request.url?.split("?")[0];
+          if (pathname === productionCssPath) {
+            response.setHeader("Content-Type", "text/css");
+            response.end(productionCss);
+            return;
+          }
+          if (pathname !== fixturePath) return next();
+          try {
+            response.setHeader("Content-Type", "text/html");
+            response.end(await vite.transformIndexHtml(request.url, fixture));
+          } catch (error) { next(error); }
+        });
+      },
+    }],
+  });
+  await server.listen();
+  const origin = "http://127.0.0.1:" + server.httpServer.address().port;
+  browser = await webkit.launch({ headless: true });
+  const cases = ["glass", "netrunner", "retro84"].flatMap(theme => [[theme, false, theme === "netrunner" ? 1920 : 1240], [theme, true]]);
+  cases.push(["netrunner", false, 650]);
+  for (const [theme, reduced, width] of cases) {
+    try {
+      const result = await runCase(origin, theme, reduced, width);
+      results.push({ ...result, passed: true });
+      console.log("PASS " + result.name);
+    } catch (error) {
+      const name = [theme, reduced ? "reduced" : "normal", width ?? 1240].join("-");
+      results.push({ name, passed: false, error: error.stack });
+      console.error("FAIL " + name + " " + error.message);
+    }
+  }
+} catch (error) {
+  results.push({ name: "WebKit setup", passed: false, error: error.stack });
+  console.error(error.stack);
+} finally {
+  await browser?.close();
+  await server?.close();
+  if (cache?.startsWith(cachePrefix)) await rm(cache, { recursive: true, force: true });
+  const passed = results.length > 0 && results.every(result => result.passed);
+  if (report) {
+    await mkdir(dirname(resolve(report)), { recursive: true });
+    await writeFile(report, JSON.stringify({ browser: "webkit", platform: process.platform, passed, results }, null, 2) + "\n");
+  }
+  if (!passed) process.exitCode = 1;
+}
