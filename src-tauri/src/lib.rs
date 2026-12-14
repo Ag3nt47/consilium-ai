@@ -172,7 +172,6 @@ struct AppState {
     live: Arc<live_turns::LiveTurns>,
 }
 
-/// Whether the pinned local Whisper model is ready (and model-download progress, if any).
 /// `None` while the startup inbox replay runs; afterwards the conversations it added to. The
 /// window asks once its listener is registered, in case the completion signal came first.
 #[tauri::command]
@@ -180,6 +179,7 @@ fn inbox_replay_result() -> Option<Vec<String>> {
     peer_sync::inbox_replay_result()
 }
 
+/// Whether the pinned local Whisper model is ready (and model-download progress, if any).
 #[tauri::command]
 async fn transcription_status(state: State<'_, AppState>) -> Result<transcription::Status, String> {
     state.transcription.status().await

@@ -2142,13 +2142,30 @@ impl Link {
     }
 
     /// Keeps only the inbox packets `keep` accepts, so filed ones aren't re-read at every start.
-    /// Runs under the inbox writer's lock, so a packet stored meanwhile isn't lost.
+    /// Runs under the inbox writer's lock and leaves the file intact on read or decode errors.
     pub fn retain_inbox(&self, keep: impl Fn(&PeerPacket) -> bool) -> Result<usize, String> {
         let _writing = self.0.inbox_write.lock().unwrap();
+        // Unlike replay's best-effort read, compaction must account for every record before
+        // replacing the only local copy of packets the peer considers delivered.
+        let text = match std::fs::read_to_string(&self.0.inbox_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(format!("could not read peer inbox: {error}")),
+        };
+        let mut seen = std::collections::HashSet::new();
         let mut kept = Vec::new();
         let mut n = 0;
-        for p in self.inbox().into_iter().filter(|p| keep(p)) {
-            kept.extend(serde_json::to_vec(&p).map_err(|e| e.to_string())?);
+        for (index, line) in text.lines().enumerate() {
+            // Replay skips blank lines too; they hold no packet and must not block compaction.
+            if line.trim().is_empty() {
+                continue;
+            }
+            let packet: PeerPacket = serde_json::from_str(line)
+                .map_err(|error| format!("invalid peer inbox record at line {}: {error}", index + 1))?;
+            if !seen.insert(packet.id.clone()) || !keep(&packet) {
+                continue;
+            }
+            kept.extend(serde_json::to_vec(&packet).map_err(|e| e.to_string())?);
             kept.push(b'\n');
             n += 1;
         }
@@ -4116,6 +4133,53 @@ mod tests {
         assert_eq!(link.inbox(), vec![second, first], "appending still works after a trim");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn retain_inbox_preserves_malformed_records_and_invalid_utf8() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let dir = temp.join(format!("link-retain-invalid-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        assert_eq!(dir.parent(), Some(temp.as_path()));
+        let (link, _) = node(&dir, "retain-invalid");
+        let packet =
+            PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, 1, json!({"text": "one"}), &[9; 32])
+                .unwrap();
+        link.append_inbox(&packet).unwrap();
+        let path = &link.0.inbox_path;
+        let valid = std::fs::read(path).unwrap();
+        for (invalid, expected_error) in [
+            (b"{\"invalid\"}\n".as_slice(), "invalid peer inbox record at line 2"),
+            (b"\xff\n".as_slice(), "could not read peer inbox"),
+        ] {
+            let mut original = valid.clone();
+            original.extend_from_slice(invalid);
+            std::fs::write(path, &original).unwrap();
+            assert!(link.retain_inbox(|_| false).unwrap_err().contains(expected_error));
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retain_inbox_skips_blank_lines() {
+        use std::io::Write as _;
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let dir = temp.join(format!("link-retain-blank-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let (link, _) = node(&dir, "retain-blank");
+        let packet =
+            PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, 1, json!({"text": "one"}), &[9; 32])
+                .unwrap();
+        link.append_inbox(&packet).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap().write_all(b"\n  \n").unwrap();
+        assert_eq!(link.retain_inbox(|_| true).unwrap(), 1, "blank lines do not block compaction");
+        assert_eq!(link.inbox(), vec![packet]);
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     pub(super) fn node(dir: &Path, name: &str) -> (Link, Arc<Mutex<Vec<PeerPacket>>>) {
         let got = Arc::new(Mutex::new(Vec::new()));
         let sink = got.clone();

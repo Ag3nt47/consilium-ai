@@ -2608,7 +2608,10 @@ fn replay_inbox() {
         }
         // Everything offered is filed (or had nothing to file): keep only failures and late arrivals.
         let offered: HashSet<String> = replayed.into_iter().map(|p| p.id).collect();
-        let _ = link.retain_inbox(|p| failed.contains(&p.id) || !offered.contains(&p.id));
+        if let Err(error) = link.retain_inbox(|p| failed.contains(&p.id) || !offered.contains(&p.id)) {
+            // The inbox is left intact; report it so a damaged record does not go unnoticed.
+            eprintln!("peer inbox compaction skipped: {error}");
+        }
     }
 }
 
