@@ -552,6 +552,9 @@ pub struct PeerView {
     pub rtt_ms: Option<u64>,
     pub last_seen_ms: Option<u64>,
     pub queued: usize,
+    pub rejected: u64,
+    pub last_rejection: Option<String>,
+    pub peer_clock_gap_ms: Option<i64>,
     /// What the AIs on that computer are answering right now, e.g. "Claude in Plans".
     pub activity: Vec<String>,
     /// Conversation-scoped live task/plan progress from the peer's current heartbeat.
@@ -721,9 +724,27 @@ struct PeerState {
     /// Authenticated packets received on the current session, used to verify a route switch.
     packets_in: u64,
     route_updates: u64,
+    /// Frames that failed `validate` (clock, version, MAC...), kept so the failure is visible.
+    rejected: u64,
+    last_reject: Option<String>,
+    reject_generation: u64,
+    /// Peer packet timestamp minus our clock at the last rejection; positive means the peer is ahead.
+    clock_gap_ms: Option<i64>,
+    /// Acks removed packets since the last save; the heartbeat tick saves at most once per beat.
+    outbox_dirty: bool,
 }
 
 impl PeerState {
+    /// Returns true the first time this reason is seen in this session, so the caller logs it once.
+    fn record_rejection(&mut self, generation: u64, reason: &str, gap_ms: i64) -> bool {
+        if self.generation != generation { return false; }
+        self.rejected = self.rejected.saturating_add(1);
+        self.clock_gap_ms = Some(gap_ms);
+        let first = self.reject_generation != generation || self.last_reject.as_deref() != Some(reason);
+        self.reject_generation = generation;
+        self.last_reject = Some(reason.to_string());
+        first
+    }
     fn record_work_activities(&mut self, generation: u64, activities: Vec<crate::engine::AgentActivity>, received: Instant) {
         if self.generation != generation || self.tx.is_none() { return; }
         self.work_activities = activities;
@@ -1378,7 +1399,7 @@ impl Link {
                         route_evidence: s.filter(|s| s.tx.is_some()).and_then(|s| s.route_evidence.clone()),
                         rtt_ms: s.filter(|s| s.tx.is_some()).and_then(|s| s.rtt_ms),
                         last_seen_ms: s.map(|s| s.last_seen_ms).filter(|&t| t > 0),
-                        queued: s.map_or(0, |s| s.outbox.len()),
+                        queued: s.map_or(0, |s| s.outbox.len()), rejected: s.map_or(0, |s| s.rejected), last_rejection: s.and_then(|s| s.last_reject.clone()), peer_clock_gap_ms: s.and_then(|s| s.clock_gap_ms),
                         // Only while connected: an old heartbeat's activity would be stale.
                         activity: s.filter(|s| s.tx.is_some()).map(|s| s.activity.clone()).unwrap_or_default(),
                         work_activities: s.map(|s| s.visible_work_activities(Instant::now())).unwrap_or_default(),
@@ -2172,6 +2193,16 @@ impl Link {
         write_private_whole(&self.0.inbox_path, &kept)?;
         Ok(n)
     }
+    /// Saves the outbox if acks changed it since the last save; keeps it dirty on failure so the next beat retries.
+    fn flush_outbox(&self, node_id: &str) {
+        let mut states = self.0.peers.lock().unwrap();
+        if states.get_mut(node_id).is_some_and(|s| std::mem::take(&mut s.outbox_dirty)) && self.persist_outbox(&states).is_err() {
+            if let Some(s) = states.get_mut(node_id) {
+                s.outbox_dirty = true;
+            }
+        }
+    }
+
     fn persist_outbox(&self, states: &HashMap<String, PeerState>) -> Result<(), String> {
         let q: HashMap<&String, Vec<&PeerPacket>> =
             states.iter().filter(|(_, s)| !s.outbox.is_empty()).map(|(id, s)| (id, s.outbox.iter().collect())).collect();
@@ -2727,14 +2758,14 @@ impl Link {
                 }
             }
         });
-        let (heartbeat_tx, mut heartbeat_rx) = mpsc::channel(1);
+        let (heartbeat_tx, mut heartbeat_rx) = mpsc::channel(1); let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<String>();
         // Keep polling incoming frames while a partial write waits for the peer to read.
         // The writer must retain its position across those reads.
         let writer = async {
             loop {
                 let line = tokio::select! {
                     biased;
-                    line = heartbeat_rx.recv() => line,
+                    line = heartbeat_rx.recv() => line, line = ack_rx.recv() => line,
                     line = rx.recv() => line,
                 };
                 let Some(line) = line else { break };
@@ -2753,11 +2784,11 @@ impl Link {
                     let Some(Ok(Wire::Sealed { from, n, c })) = frame else { break };
                     if from != peer.node_id { break; }
                     let Ok(packet) = open(&from, &key, &n, &c) else { break };
-                    if packet.validate(&peer.node_id, &key, now_ms()).is_err() { continue; }
+                    if let Err(reason) = packet.validate(&peer.node_id, &key, now_ms()) { let gap = packet.timestamp_ms as i64 - now_ms() as i64; let first = self.0.peers.lock().unwrap().get_mut(&peer.node_id).is_some_and(|s| s.record_rejection(generation, &reason, gap)); if first { eprintln!("link: rejected a packet from {}: {reason} (peer clock {gap:+} ms vs ours)", peer.node_id); } continue; }
                     let active = self.0.peers.lock().unwrap().get_mut(&peer.node_id)
                         .is_some_and(|state| state.record_packet(generation, now_ms()));
                     if !active { break; }
-                    self.receive(&me, &key, &peer.node_id, generation, packet, &tx);
+                    self.receive(&me, &key, &peer.node_id, generation, packet, &ack_tx);
                 }
                 _ = beat.tick() => {
                     if !current(self) { break; }
@@ -2768,6 +2799,7 @@ impl Link {
                     let native_active = read_progress.as_ref().is_some_and(|progress|
                         progress.recent(Instant::now()) || !in_rx.is_empty());
                     if silent > DEAD_AFTER_MS && !native_active { break; }
+                    self.flush_outbox(&peer.node_id);
                     let ai = local_ai_report(&peer.node_id);
                     let ping = PeerPacket::signed(
                         &me,
@@ -2845,9 +2877,7 @@ impl Link {
                     if let Some(s) = states.get_mut(from) {
                         let before = s.outbox.len();
                         s.outbox.retain(|p| p.id != id);
-                        if s.outbox.len() != before {
-                            let _ = self.persist_outbox(&states);
-                        }
+                        if s.outbox.len() != before { s.outbox_dirty = true; }
                     }
                 }
             }
@@ -5183,5 +5213,33 @@ mod tests {
         host.stop();
         joiner.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+
+    #[test]
+    fn rejections_are_counted_and_logged_once_per_reason_per_session() {
+        let mut s = PeerState::default();
+        s.generation = 7;
+        assert!(s.record_rejection(7, "peer packet timestamp is too far in the future", 60_000));
+        assert!(!s.record_rejection(7, "peer packet timestamp is too far in the future", 60_001));
+        assert!(s.record_rejection(7, "peer packet authentication failed", 0));
+        assert_eq!(s.rejected, 3);
+        assert_eq!(s.clock_gap_ms, Some(0));
+        s.generation = 8;
+        assert!(s.record_rejection(8, "peer packet authentication failed", 5), "a new session logs again");
+        assert_eq!(s.rejected, 4);
+    }
+
+    #[test]
+    fn a_stale_session_cannot_record_rejections() {
+        let mut s = PeerState::default();
+        s.generation = 2;
+        assert!(!s.record_rejection(1, "peer packet is outside the freshness window", -400_000));
+        assert_eq!(s.rejected, 0);
+        assert_eq!(s.clock_gap_ms, None);
     }
 }
