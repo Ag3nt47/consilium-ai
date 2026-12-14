@@ -2464,6 +2464,9 @@ pub fn run() {
                     let _ = handle.emit("consilium://inbox-replayed", conversations);
                 });
             }));
+            // Only now: a message the replay files and then deletes must reach the deletion
+            // handler registered above, which stops its turn and clears its unfinished tasks.
+            peer_sync::start_inbox_replay();
             let emitter = app.handle().clone();
             peer_sync::set_focus_notifier(Box::new(move |focus| {
                 let handle = emitter.clone();

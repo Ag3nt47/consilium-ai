@@ -3371,7 +3371,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// refused, `path` keeps its old contents and the temporary file is removed. The inbox needs
 /// this: compaction runs on a background thread at startup, and a quit in the middle of an
 /// in-place rewrite could lose packets the sender already counts as delivered.
-fn write_private_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let written = (|| {
         let mut f = open_private(&tmp, false)?;

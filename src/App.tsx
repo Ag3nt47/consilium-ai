@@ -1843,6 +1843,21 @@ export default function App() {
   const [decidingRequests, setDecidingRequests] = useState<Set<string>>(() => new Set());
   const [requestFloor, setRequestFloor] = useState<number | null>(null);
   const currentRef = useRef<string | null>(null);
+  // Transcript reads per conversation, so a slower older read (the first load) can't overwrite
+  // a newer one (the reload after the startup inbox replay) and bring back a deleted message.
+  const transcriptReadsRef = useRef(new Map<string, { issued: number; applied: number }>());
+  const beginTranscriptRead = useCallback((conversation: string) => {
+    const reads = transcriptReadsRef.current;
+    const record = reads.get(conversation) ?? { issued: 0, applied: 0 };
+    reads.set(conversation, record);
+    const generation = ++record.issued;
+    // True when this read is the newest applied so far; it then becomes the floor.
+    return () => {
+      if (generation < record.applied) return false;
+      record.applied = generation;
+      return true;
+    };
+  }, []);
   /** Turn updates received for the open conversation, to tell a snapshot from a newer update. */
   const turnUpdatesRef = useRef(0);
   const agentRefreshRef = useRef<Promise<void> | null>(null);
@@ -2365,14 +2380,15 @@ export default function App() {
       if (!open || !conversations?.includes(open)) return;
       const read = { conversation: open, received: new Map<string, ChatEvent>() };
       replayReads.add(read);
+      const newest = beginTranscriptRead(open);
       api.load(open)
         .then((loaded) => {
-          if (disposed || currentRef.current !== open) return;
+          if (disposed || currentRef.current !== open || !newest()) return;
           loaded = orderConversationEvents(loaded);
-          const newest = loaded.reduce((max, event) => Math.max(max, event.seq), 0);
+          const newestSeq = loaded.reduce((max, event) => Math.max(max, event.seq), 0);
           const received = [...read.received.values()];
           setEvents((previous) => mergeConversationEvents(
-            mergeConversationEvents(loaded, previous.filter((event) => event.conversation === open && event.seq > newest)),
+            mergeConversationEvents(loaded, previous.filter((event) => event.conversation === open && event.seq > newestSeq)),
             received));
         })
         .catch(() => undefined)
@@ -2504,7 +2520,7 @@ export default function App() {
       un5.then((f) => f());
       window.removeEventListener("focus", onFocus);
     };
-  }, [refreshAgents, refreshList, restoreTurn]);
+  }, [refreshAgents, refreshList, restoreTurn, beginTranscriptRead]);
 
   // Checks GitHub at launch and every 30 minutes (5 while a pushed version awaits its release); a newer release is downloaded and staged, and
   // with automatic install on (Settings → Updates) Consilium installs it and restarts by itself.
@@ -2552,12 +2568,16 @@ export default function App() {
     setTurnStartTime(null);
     setActivities({});
     setRequestFloor(null);
+    const newest = beginTranscriptRead(current);
     api.load(current)
       .then((loaded) => {
         if (disposed || currentRef.current !== current) return;
         loaded = orderConversationEvents(loaded);
-        setEvents((previous) => mergeConversationEvents(loaded,
-          previous.filter((event) => event.conversation === current)));
+        // A newer read (the replay reload) already applied: keep it, it honours deletions.
+        if (newest()) {
+          setEvents((previous) => mergeConversationEvents(loaded,
+            previous.filter((event) => event.conversation === current)));
+        }
         setPendingSnapshotWindow(current);
         setRequestFloor(initializeRequestFloor(current, loaded));
       })
@@ -2566,7 +2586,7 @@ export default function App() {
       });
     restoreTurn(current);
     return () => { disposed = true; };
-  }, [current, restoreTurn]);
+  }, [current, restoreTurn, beginTranscriptRead]);
 
   useLayoutEffect(() => {
     if (!current || pendingSnapshotWindow !== current) return;

@@ -772,7 +772,7 @@ export function buildCompare(b: Build, mine: Build): "newer" | "older" | "same" 
 const appApi = {
   agents: () => invoke<AgentInfo[]>("agents_status"),
   /** null while the startup inbox replay runs; afterwards the conversations it added to. */
-  inboxReplayResult: () => IN_APP ? invoke<string[] | null>("inbox_replay_result") : Promise.resolve([] as string[]),
+  inboxReplayResult: () => invoke<string[] | null>("inbox_replay_result"),
   /** Keys (`eventId#index`) of command boxes running on this computer, including auto-run ones. */
   runningCommands: () => invoke<string[]>("running_commands"),
   /** Remaining plan usage per council member id; members that don't report it are absent. */
@@ -1046,6 +1046,7 @@ export interface UpdateDownloadStatus {
 export const api: typeof appApi = IN_APP ? appApi : ({
   ...demoApi,
   conversationSyncStatus: async () => ({}),
+  inboxReplayResult: async () => [] as string[],
 } as unknown as typeof appApi);
 
 export function onConversationSyncChanged(fn: () => void): Promise<UnlistenFn> {
