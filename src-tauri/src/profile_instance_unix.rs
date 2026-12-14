@@ -21,9 +21,8 @@ const LOCK_NAME: &str = "gui-instance.lock";
 pub struct ProfileInstance {
     profile: PathBuf,
     activation: Option<Activation>,
-    // Drop the activation socket before releasing admission, so a new owner cannot bind and then
-    // have this process unlink its live socket.
-    _lock: File,
+    lock: File,
+    creator_pid: u32,
 }
 
 #[derive(Debug)]
@@ -70,7 +69,12 @@ impl ProfileInstance {
                 } else {
                     None
                 };
-                Ok(Acquisition::Acquired(Self { profile, activation, _lock: lock }))
+                Ok(Acquisition::Acquired(Self {
+                    profile,
+                    activation,
+                    lock,
+                    creator_pid: std::process::id(),
+                }))
             }
             Err(TryLockError::WouldBlock) => {
                 if activate {
@@ -90,6 +94,18 @@ impl ProfileInstance {
         match self.activation.as_mut() {
             Some(activation) => activation.listen(callback),
             None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ProfileInstance {
+    fn drop(&mut self) {
+        if self.creator_pid == std::process::id() {
+            // Close our activation socket before admitting a new GUI. Its path is shared.
+            drop(self.activation.take());
+            // A concurrent fork may still hold a copy of this descriptor after we close ours.
+            // Only the original process may release its lease explicitly.
+            let _ = self.lock.unlock();
         }
     }
 }
@@ -263,6 +279,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn dropping_the_owner_unlocks_even_when_an_inherited_descriptor_is_still_open() {
+        let scratch = Scratch::new();
+        let owner = match ProfileInstance::acquire(&scratch.0).unwrap() {
+            Acquisition::Acquired(owner) => owner,
+            Acquisition::Busy { .. } => panic!("new profile was unexpectedly busy"),
+        };
+        let inherited = owner.lock.try_clone().unwrap();
+        drop(owner);
+        let next = match ProfileInstance::acquire(&scratch.0).unwrap() {
+            Acquisition::Acquired(owner) => owner,
+            Acquisition::Busy { .. } => panic!("released profile still busy while a duplicate descriptor is open"),
+        };
+        drop(inherited);
+        assert!(matches!(
+            ProfileInstance::acquire(&scratch.0).unwrap(),
+            Acquisition::Busy { .. }
+        ));
+        drop(next);
     }
 
     #[test]
