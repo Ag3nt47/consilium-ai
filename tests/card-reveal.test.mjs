@@ -15,9 +15,9 @@ test("the shared reveal changes paint without resizing the card or squishing tex
 });
 
 test("the same pipeline uses distinct theme timing and respects motion settings", () => {
-  assert.match(skins, /\[data-theme="netrunner"\][\s\S]*?--rv-anchor-duration: 85ms;[\s\S]*?--rv-box-duration: 150ms;/);
-  assert.match(skins, /\[data-theme="retro84"\][\s\S]*?--rv-anchor-duration: 110ms;[\s\S]*?--rv-box-duration: 180ms;/);
-  assert.match(skins, /\[data-theme="glass"\][\s\S]*?--rv-anchor-duration: 100ms;[\s\S]*?--rv-box-duration: 220ms;/);
+  assert.match(skins, /\[data-theme="netrunner"\][\s\S]*?--rv-anchor-duration: 85ms;[\s\S]*?--rv-box-duration: 190ms;/);
+  assert.match(skins, /\[data-theme="retro84"\][\s\S]*?--rv-anchor-duration: 110ms;[\s\S]*?--rv-box-duration: 220ms;/);
+  assert.match(skins, /\[data-theme="glass"\][\s\S]*?--rv-anchor-duration: 100ms;[\s\S]*?--rv-box-duration: 260ms;/);
   assert.match(core, /prefers-reduced-motion: reduce[\s\S]*?card-content-fade 120ms/);
   assert.match(core, /\[data-effects="off"\][\s\S]*?animation: none;/);
 });

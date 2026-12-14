@@ -103,7 +103,8 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '      const anchor = node.querySelector(":scope > .reveal-decoration > .reveal-anchor");',
   '      return { kind: node.dataset.reveal, active: node.dataset.revealActive === "true", width: node.offsetWidth, height: node.offsetHeight,',
   '        anchor: getComputedStyle(anchor).animationName, anchorDelay: getComputedStyle(anchor).animationDelay,',
-  '        aperture: getComputedStyle(aperture).animationName, apertureDelay: getComputedStyle(aperture).animationDelay };',
+  '        aperture: getComputedStyle(aperture).animationName, apertureDelay: getComputedStyle(aperture).animationDelay,',
+  '        apertureDuration: getComputedStyle(aperture).animationDuration };',
   '    }));',
   '  }',
   '  const observer = new MutationObserver(() => {',
@@ -312,6 +313,9 @@ async function runCase(origin, theme, reduced, width = 1240) {
     } else {
       const [parent, child] = active;
       assert.match(parent.anchor, /card-anchor-extend/);
+      const duration = { netrunner: 190, retro84: 220, glass: 260 }[theme];
+      assert.ok(active.every(card => Math.abs(ms(card.apertureDuration) - duration) <= 1),
+        "the parent and nested boxes use the theme's expansion duration");
       assert.ok(Math.abs(ms(child.anchorDelay) - ms(parent.apertureDelay) - 90) <= 2, "child starts 90 ms after the parent aperture");
     }
 

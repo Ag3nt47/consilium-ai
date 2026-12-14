@@ -3,7 +3,7 @@
   --rv-reveal-offset: 0ms;
   --rv-anchor-duration: 110ms;
   --rv-box-delay: 90ms;
-  --rv-box-duration: 210ms;
+  --rv-box-duration: 250ms;
   --rv-content-delay: 160ms;
   --rv-content-duration: 160ms;
   --rv-ease: cubic-bezier(.16, 1, .3, 1);

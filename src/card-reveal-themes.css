@@ -6,7 +6,7 @@
     repeating-linear-gradient(0deg, transparent 0 11px, rgb(0 240 255 / 3%) 11px 12px),
     repeating-linear-gradient(90deg, transparent 0 11px, rgb(0 240 255 / 3%) 11px 12px);
   --rv-anchor-duration: 85ms;
-  --rv-box-duration: 150ms;
+  --rv-box-duration: 190ms;
   --rv-box-delay: var(--rv-anchor-duration);
   --rv-content-delay: 160ms;
   --rv-ease: cubic-bezier(.2, .9, .3, 1);
@@ -93,7 +93,7 @@
   --rv-signal: #ff2a85;
   --rv-scanlines: repeating-linear-gradient(0deg, rgb(255 222 255 / 3%) 0 2px, transparent 2px 4px);
   --rv-anchor-duration: 110ms;
-  --rv-box-duration: 180ms;
+  --rv-box-duration: 220ms;
   --rv-box-delay: var(--rv-anchor-duration);
   --rv-content-delay: 160ms;
   --rv-ease: cubic-bezier(.22, 1.15, .36, 1);
@@ -128,7 +128,7 @@
 [data-theme="glass"] [data-reveal] {
   --rv-signal: #007aff;
   --rv-anchor-duration: 100ms;
-  --rv-box-duration: 220ms;
+  --rv-box-duration: 260ms;
   --rv-box-delay: var(--rv-anchor-duration);
   --rv-content-delay: 160ms;
   --rv-ease: cubic-bezier(.16, 1, .3, 1);
