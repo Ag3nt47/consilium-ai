@@ -368,23 +368,31 @@ impl<'a> WindowsStartup<'a> {
 #[cfg(any(windows, test))]
 fn windows_startup_functions(data: &Path) -> String {
     #[cfg(windows)]
-    let profile_mutex = crate::profile_instance::mutex_name(data)
-        .ok()
-        .map(|name| ps_quote(Path::new(&name)))
-        .unwrap_or_else(|| "$null".into());
+    let (profile_mutex, profile_mutex_error) = match crate::profile_instance::mutex_name(data) {
+        Ok(name) => (ps_quote(Path::new(&name)), "$null".to_string()),
+        Err(error) => (
+            "$null".to_string(),
+            ps_quote(Path::new(&format!("profile mutex name unavailable: {error}"))),
+        ),
+    };
     #[cfg(not(windows))]
-    let profile_mutex = {
+    let (profile_mutex, profile_mutex_error) = {
         use sha2::{Digest, Sha256};
         let key: String = Sha256::digest(data.as_os_str().as_encoded_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        ps_quote(Path::new(&format!("Global\\Consilium.Profile.v1.test.{key}.mutex")))
+        (
+            ps_quote(Path::new(&format!("Global\\Consilium.Profile.v1.test.{key}.mutex"))),
+            "$null".to_string(),
+        )
     };
     let data = ps_quote(data);
     format!(
         "$profileData = {data}\n\
          $profileMutexName = {profile_mutex}\n\
+         $profileMutexError = {profile_mutex_error}\n\
+         if ($null -ne $profileMutexError) {{ Log $profileMutexError }}\n\
          function Claim-Profile {{\n\
              if ($null -eq $profileMutexName) {{ return $null }}\n\
              $mutex = $null\n\
@@ -534,7 +542,11 @@ fn windows_control_script(pid: u32, staged: &Path, startup: &WindowsStartup<'_>)
              $helperProcess = [Diagnostics.Process]::GetCurrentProcess()\n\
              $readyBinding = [ordered]@{{ nonce = {nonce}; helper_pid = [uint32]$PID; helper_started_ticks = [int64]$helperProcess.StartTime.ToUniversalTime().Ticks; parent_pid = [uint32]{pid}; parent_started_ticks = [int64]{parent_ticks} }}\n\
              [void][IO.Directory]::CreateDirectory({directory})\n\
-             [IO.File]::WriteAllText({ready}, ($readyBinding | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))\n\
+             $temporaryReady = Join-Path {directory} ([Guid]::NewGuid().ToString('N') + '.pending')\n\
+             $readyBytes = [Text.UTF8Encoding]::new($false).GetBytes(($readyBinding | ConvertTo-Json -Compress))\n\
+             $readyOutput = [IO.File]::Open($temporaryReady, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)\n\
+             try {{ $readyOutput.Write($readyBytes, 0, $readyBytes.Length); $readyOutput.Flush($true) }} finally {{ $readyOutput.Dispose() }}\n\
+             [IO.File]::Move($temporaryReady, {ready})\n\
          }} catch {{ Log ('helper ready record unavailable; app remains open: ' + $_); exit 1 }}\n\
          $armed = $false\n\
          $handoffClock = [Diagnostics.Stopwatch]::StartNew()\n\

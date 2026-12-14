@@ -553,6 +553,8 @@ pub(crate) fn launch_appimage(data: &Path, image: &Path, build: &Build) -> Launc
 
 #[cfg(target_os = "linux")]
 fn process_group_has_members(group: u32) -> Result<bool, String> {
+    // AppImage runtimes normally keep descendants in this group. A descendant that deliberately
+    // calls setsid escapes our ownership proof; never signal a GUI accepted by a startup receipt.
     let group = i32::try_from(group).map_err(|_| "the AppImage process group is invalid")?;
     if unsafe { libc::kill(-group, 0) } == 0 {
         return Ok(true);
@@ -1092,7 +1094,14 @@ mod tests {
         ));
         std::fs::create_dir(&data).unwrap();
         let image = data.join("slow-child.AppImage");
-        std::fs::write(&image, b"#!/bin/sh\n(sleep 1) &\nexit 0\n").unwrap();
+        let wrapper_marker = data.join("wrapper-pid");
+        let child_marker = data.join("child-pid");
+        let quote = |value: &Path| format!("'{}'", value.to_string_lossy().replace('\'', "'\\''"));
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' $$ > {}\nsleep 3 &\nchild=$!\nprintf '%s\\n' \"$child\" > {}\nexit 0\n",
+            quote(&wrapper_marker), quote(&child_marker)
+        );
+        std::fs::write(&image, script).unwrap();
         std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let outcome = launch_appimage_configured(
@@ -1106,8 +1115,54 @@ mod tests {
             matches!(outcome, LaunchOutcome::Unknown(ref reason) if reason.contains("owned launch was still running")),
             "{outcome:?}"
         );
+        let wrapper_pid: u32 = std::fs::read_to_string(wrapper_marker)
+            .unwrap().trim().parse().unwrap();
+        let child_pid: u32 = std::fs::read_to_string(child_marker)
+            .unwrap().trim().parse().unwrap();
+        assert!(capture(wrapper_pid).unwrap().is_none(), "the wrapper must be reaped");
+        assert!(capture(child_pid).unwrap().is_some(), "the child must still be alive");
         assert!(profile_is_free(&data).unwrap(), "the child has not claimed the profile");
-        std::thread::sleep(Duration::from_secs(1));
+        unsafe { libc::kill(-(wrapper_pid as i32), libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_group_has_members(wrapper_pid).unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!process_group_has_members(wrapper_pid).unwrap());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_appimage_timeout_with_a_live_wrapper_keeps_ownership_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = std::env::temp_dir().join(format!(
+            "consilium-image-live-wrapper-{}", uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&data).unwrap();
+        let image = data.join("live-wrapper.AppImage");
+        let wrapper_marker = data.join("wrapper-pid");
+        let quoted = format!("'{}'", wrapper_marker.to_string_lossy().replace('\'', "'\\''"));
+        std::fs::write(
+            &image,
+            format!("#!/bin/sh\nprintf '%s\\n' $$ > {quoted}\nexec sleep 3\n"),
+        ).unwrap();
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outcome = launch_appimage_configured(
+            &data, &image, &Build::this(), |_| {}, Duration::from_millis(100),
+        );
+        assert!(
+            matches!(outcome, LaunchOutcome::Unknown(ref reason) if reason.contains("owned launch was still running")),
+            "{outcome:?}"
+        );
+        let wrapper_pid: u32 = std::fs::read_to_string(wrapper_marker)
+            .unwrap().trim().parse().unwrap();
+        assert!(capture(wrapper_pid).unwrap().is_some(), "the wrapper must still be alive");
+        assert!(profile_is_free(&data).unwrap(), "the wrapper has not claimed the profile");
+        unsafe { libc::kill(-(wrapper_pid as i32), libc::SIGTERM) };
+        let mut status = 0;
+        unsafe { libc::waitpid(wrapper_pid as i32, &mut status, 0) };
+        assert!(!process_group_has_members(wrapper_pid).unwrap());
         std::fs::remove_dir_all(data).unwrap();
     }
 

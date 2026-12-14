@@ -376,11 +376,18 @@ fn copy_executable(source: &Path, destination: &Path) -> Result<(), String> {
         .map_err(|e| format!("sync prepared Linux executable: {e}"))
 }
 
+#[cfg(unix)]
 fn sync_parent(path: &Path) -> Result<(), String> {
     let parent = path.parent().ok_or("the Linux executable has no parent directory")?;
     std::fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|e| format!("sync Linux executable directory: {e}"))
+}
+
+// Windows only compiles this transaction for its portable unit test fixtures.
+#[cfg(all(test, not(unix)))]
+fn sync_parent(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 fn preserve_executable(source: &Path, destination: &Path, expected: &str) -> Result<(), String> {
