@@ -1092,11 +1092,11 @@ pub(super) fn receive(
     sync: &Sync, packet: &PeerPacket, computer: &str, session: u64,
     send: impl FnMut(Value) -> Result<(), String>,
 ) -> Result<Option<Event>, String> {
-    receive_with_history(sync, packet, computer, session, send, publish_history)
+    receive_with_history(sync, packet, computer, session, crate::store::now_ms(), send, publish_history)
 }
 
 fn receive_with_history(
-    sync: &Sync, packet: &PeerPacket, computer: &str, session: u64,
+    sync: &Sync, packet: &PeerPacket, computer: &str, session: u64, now: u64,
     mut send: impl FnMut(Value) -> Result<(), String>,
     history: impl FnMut(Vec<Event>),
 ) -> Result<Option<Event>, String> {
@@ -1114,7 +1114,7 @@ fn receive_with_history(
         || frame.retracted.len() > MAX_RETRACTED
         || frame.retracted.iter().any(|source| !source.starts_with("ev:") || source.len() > 300)
     { return Err("invalid chat reconciliation frame".into()); }
-    if frame.events.iter().any(|item| item.source_order.as_ref().is_some_and(|order| !order.valid())) {
+    if frame.events.iter().any(|item| item.source_order.as_ref().is_some_and(|order| !order.well_formed())) {
         return Err("invalid chat reconciliation source order".into());
     }
     if frame.events.iter().filter(|item| !item.attachments.is_empty()).count() > 1 {
@@ -1228,11 +1228,12 @@ fn receive_with_history(
                     changed();
                     return Ok(last);
                 }
+                let time_limit = now.saturating_add(24 * 60 * 60 * 1000);
                 if frame.after != checkpoint || frame.through < frame.after || frame.through > frame.target
                     || frame.complete != (frame.through == frame.target)
                     || frame.events.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
                     || frame.events.iter().any(|item| item.seq <= frame.after || item.seq > frame.through
-                        || item.ts.is_some_and(|ts| ts > crate::store::now_ms().saturating_add(24 * 60 * 60 * 1000))
+                        || item.ts.is_some_and(|ts| ts > time_limit)
                         || !known_sender(&item.sender) || item.id.len() > 128
                         || item.source_event.as_ref().is_some_and(|source| !source.starts_with("ev:") || source.len() > 300))
                 { return Err("out-of-order chat reconciliation page".into()); }
@@ -1259,7 +1260,13 @@ fn receive_with_history(
                 let mut matches = Vec::new();
                 let mut seen_sources = Vec::new();
                 let mut order_repairs = Vec::new();
+                let mut deferred_order = false;
                 for item in &frame.events {
+                    let mut order = item.source_order.as_ref().filter(|_| revision.is_some());
+                    if order.is_some_and(|order| !order.within_time_limit(time_limit)) {
+                        deferred_order = true;
+                        order = None;
+                    }
                     let transport = format!("ev:{node}/{}", item.id);
                     let source = item.source_event.clone().unwrap_or_else(|| transport.clone());
                     let digest = fingerprint(&item.sender, &item.text);
@@ -1281,9 +1288,8 @@ fn receive_with_history(
                                 repaired
                             } else { saved }
                         } else {
-                            let order = if revision.is_some() { item.source_order.clone() } else { None };
                             match sync.store.import_with_order(&local, &item.sender, "message", item.to.clone(),
-                                &item.text, via, &source, Some(&me), item.ts, order, || take_page_files(sync, node, &local, &item.attachments))?
+                                &item.text, via, &source, Some(&me), item.ts, order.cloned(), || take_page_files(sync, node, &local, &item.attachments))?
                             {
                                 crate::store::ImportResult::Inserted(saved) => {
                                     history.push(saved.clone());
@@ -1305,7 +1311,7 @@ fn receive_with_history(
                             }
                         }
                     };
-                    if let Some(order) = item.source_order.as_ref().filter(|_| revision.is_some()) {
+                    if let Some(order) = order {
                         order_repairs.push((saved.clone(), order.clone()));
                     }
                     sources.insert(source.clone(), (digest, saved));
@@ -1315,7 +1321,7 @@ fn receive_with_history(
                 for repaired in sync.store.repair_ordering(&local, order_repairs)? {
                     history.push(repaired);
                 }
-                if revision.is_some() { cursor.ordering_through = frame.through; }
+                if revision.is_some() && !deferred_order { cursor.ordering_through = frame.through; }
                 cursor.through = cursor.through.max(frame.through);
                 cursor.local_seq = sync.store.last_seq(&local);
                 cursor.high_water = high_water.max(frame.target);
@@ -1331,6 +1337,13 @@ fn receive_with_history(
                     mirrors.chat_legacy_matches.extend(matches);
                     mirrors.chat_cursors.insert(key, cursor.clone());
                     sync.save(&mirrors)?;
+                }
+                // The owner's next periodic probe will retry the deferred order on this session.
+                // The message checkpoint and the history notifications are already durable.
+                if deferred_order {
+                    drop(_receiving);
+                    changed();
+                    return Ok(last);
                 }
                 let mut response = Frame::new(if frame.complete { "chat_sync_ack" } else { "chat_sync_request" },
                     sync.store.meta(&local)?, frame.request.clone(), frame.target);
@@ -1587,7 +1600,7 @@ mod tests {
                 receiver.file(&packet(sender, value), name)?;
                 continue;
             }
-            receive_with_history(receiver, &packet(sender, value), name, 1, |response| {
+            receive_with_history(receiver, &packet(sender, value), name, 1, crate::store::now_ms(), |response| {
                 assert!(receiver.mirrors.try_lock().is_ok(), "network dispatch must not hold mirrors");
                 sent.push(response.clone());
                 pending.push_back((!to_mirror, response));
@@ -1667,7 +1680,7 @@ mod tests {
         let mut replies = Vec::new();
         let mut published = Vec::new();
         let result = receive_with_history(
-            &mirror, &packet("owner-node", page), "Mac", 1,
+            &mirror, &packet("owner-node", page), "Mac", 1, crate::store::now_ms(),
             |response| {
                 replies.push(response);
                 Ok(())
@@ -1784,14 +1797,14 @@ mod tests {
         }).unwrap();
         let (page, _) = owner_page(&owner, request.unwrap()).unwrap();
         let mut observed = Vec::new();
-        let failed = receive_with_history(&mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1,
+        let failed = receive_with_history(&mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1, crate::store::now_ms(),
             |_| Err("transport disconnected".into()), |events| observed.extend(events));
         assert!(failed.is_err());
         assert_eq!(observed.len(), 1);
         assert_eq!(observed[0].text, "Committed before disconnect");
         assert_eq!(mirror.store.load(&observed[0].conversation).unwrap(), observed);
         let mut replayed = Vec::new();
-        receive_with_history(&mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1,
+        receive_with_history(&mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1, crate::store::now_ms(),
             |_| Ok(()), |events| replayed.extend(events)).unwrap();
         assert!(replayed.is_empty(), "a retried ACK cannot duplicate committed UI events");
         std::fs::remove_dir_all(root).unwrap();
@@ -2378,7 +2391,7 @@ mod tests {
             let mut observed = Vec::new();
             let mut batches = 0;
             let error = receive_with_history(
-                &mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1,
+                &mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1, crate::store::now_ms(),
                 |_| Ok(()),
                 |events| {
                     assert!(mirror.reconciliation.receiving.try_lock().is_ok(),
@@ -2631,6 +2644,100 @@ mod tests {
         assert_eq!(request["target"], 3, "no new message was added at the relay");
         assert_eq!(ordered(), ["A", "Z", "B"]);
         assert_eq!(std::fs::read(mirror_file).unwrap(), bytes, "repair updates existing IDs only");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_future_zero_anchor_defers_order_without_delaying_other_messages() {
+        let (root, relay, mirror, conversation) = setup();
+        let relay_now = crate::store::now_ms();
+        let mirror_now = relay_now - 60_000;
+        let anchor_time = relay_now + 24 * 60 * 60 * 1000 - 30_000;
+        let import = |text, source, time| {
+            match relay.store.import_once_at(&conversation, "human", "message", vec![], text,
+                Some("Origin".into()), source, None, Some(time), || Ok(vec![])).unwrap()
+            {
+                crate::store::ImportResult::Inserted(event) => event,
+                _ => panic!("test event must be new"),
+            }
+        };
+        import("A", "ev:origin/a", relay_now - 300);
+        let zero = import("Z", "ev:origin/z", 0);
+        import("B", "ev:origin/b", relay_now - 100);
+        assert_eq!(zero.ts, 0);
+        repair(&relay, &mirror, &conversation);
+        let key = format!("owner-node/{conversation}");
+        let local = mirror.mirrors.lock().unwrap().map[&key].clone();
+        let transcript = |store: &Store| {
+            let mut events = store.load(&local).unwrap();
+            crate::store::order_chronologically(&mut events);
+            events
+        };
+        let ids = |events: &[Event]| events.iter().map(|event| event.id.clone()).collect::<HashSet<_>>();
+        let words = |events: &[Event]| events.iter().map(|event| event.text.clone()).collect::<Vec<_>>();
+        let prior = transcript(&mirror.store);
+        assert_eq!(words(&prior), ["A", "Z", "B"]);
+        let zero_id = prior[1].id.clone();
+
+        // The original anchor can be absent from a relay's visible journal (for example, retracted).
+        let anchor = crate::store::OrderAnchor { source: "ev:origin/historical-anchor".into(), time: anchor_time };
+        let order = SourceOrder { time: 0, anchor: Some(anchor), run: 1 };
+        assert!(order.valid());
+        relay.store.repair_ordering(&conversation, vec![(zero, order.clone())]).unwrap();
+        import("missed", "ev:origin/missed", relay_now);
+
+        let round_trip = |clock, request_id: &str, visible: &mut Vec<Event>| {
+            let mut probe = Frame::new("chat_sync_probe", relay.store.meta(&conversation).unwrap(),
+                request_id.into(), relay.store.last_seq(&conversation));
+            probe.ordering_revision = Some(relay.store.ordering(&conversation).unwrap().len() as u64);
+            let session = 7;
+            progress(&relay, &conversation, "mirror-node", &probe, session, false, relay.reconciliation.epoch(&conversation));
+            let mut request = None;
+            receive_with_history(&mirror, &packet("owner-node", probe.value().unwrap()), "Mac", session,
+                clock, |payload| { request = Some(payload); Ok(()) }, |_| {}).unwrap();
+            let mut page = None;
+            receive(&relay, &packet("mirror-node", request.unwrap()), "PC", session,
+                |payload| { page = Some(payload); Ok(()) }).unwrap();
+            let mut ack = None;
+            receive_with_history(&mirror, &packet("owner-node", page.unwrap()), "Mac", session,
+                clock, |payload| { ack = Some(payload); Ok(()) }, |events| visible.extend(events)).unwrap();
+            if let Some(payload) = &ack {
+                receive(&relay, &packet("mirror-node", payload.clone()), "PC", session, |_| Ok(())).unwrap();
+            }
+            ack
+        };
+
+        let mut visible = Vec::new();
+        assert!(round_trip(mirror_now, "before-clock-correction", &mut visible).is_none());
+        assert_eq!(words(&visible), ["missed"]);
+        let stored = Store::new(mirror.store.dir().to_path_buf()).unwrap();
+        let saved = transcript(&stored);
+        assert_eq!(words(&saved), ["A", "Z", "B", "missed"]);
+        let first_ids = ids(&saved);
+        assert!(ids(&prior).is_subset(&first_ids));
+        assert_eq!(saved[1].id, zero_id);
+        assert!(saved[1].source_order.is_none());
+        let reopened = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].through, 4);
+        assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 0);
+        assert!(!relay.reconciliation.progress.lock().unwrap()[&(conversation.clone(), "mirror-node".into())].verified);
+
+        visible.clear();
+        let ack = round_trip(relay_now, "after-clock-correction", &mut visible).unwrap();
+        assert_eq!(ack["kind"], "chat_sync_ack");
+        assert_eq!(ack["complete"], true);
+        assert_eq!(ack["ordering_v1_revision"], 1);
+        assert_eq!(ack["through"], 4);
+        assert_eq!(words(&visible), ["Z"]);
+        assert_eq!(visible[0].id, zero_id);
+        assert_eq!(visible[0].source_order.as_ref(), Some(&order));
+        let saved = transcript(&stored);
+        assert_eq!(words(&saved), ["A", "B", "missed", "Z"]);
+        assert_eq!(ids(&saved), first_ids);
+        assert_eq!(saved[3], visible[0]);
+        let reopened = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 4);
+        assert!(relay.reconciliation.progress.lock().unwrap()[&(conversation, "mirror-node".into())].verified);
         std::fs::remove_dir_all(root).unwrap();
     }
 

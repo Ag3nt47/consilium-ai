@@ -163,16 +163,23 @@ pub(crate) struct OrderAnchor {
 }
 
 impl SourceOrder {
-    pub(crate) fn valid(&self) -> bool {
-        let limit = now_ms().saturating_add(24 * 60 * 60 * 1000);
+    pub(crate) fn well_formed(&self) -> bool {
         if self.time > 0 {
-            return self.time <= limit && self.anchor.is_none() && self.run == 0;
+            return self.anchor.is_none() && self.run == 0;
         }
         self.run > 0 && self.run < (1 << 53) && self.anchor.as_ref().is_none_or(|anchor| {
-            anchor.time > 0 && anchor.time <= limit && anchor.source.len() <= 300
+            anchor.time > 0 && anchor.source.len() <= 300
                 && anchor.source.strip_prefix("ev:").and_then(|source| source.split_once('/'))
                     .is_some_and(|(node, id)| !node.is_empty() && !id.is_empty())
         })
+    }
+
+    pub(crate) fn within_time_limit(&self, limit: u64) -> bool {
+        self.time <= limit && self.anchor.as_ref().is_none_or(|anchor| anchor.time <= limit)
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.well_formed() && self.within_time_limit(now_ms().saturating_add(24 * 60 * 60 * 1000))
     }
 }
 
