@@ -1885,9 +1885,10 @@ export default function App() {
       [],
       false,
       members.filter(isExhausted).map((member) => member.id),
+      members.filter(isLocalOffline).map((member) => member.id),
     );
     if (!recipients.length) {
-      setFeatureRequestError("Every council member is out of usage. Try again after one becomes available.");
+      setFeatureRequestError("Every council member is out of usage or switched off. Try again after one becomes available.");
       return;
     }
     setFeatureRequestBusy(true);
@@ -2864,6 +2865,32 @@ export default function App() {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exhaustedKey]);
+  // A local model that is switched off in its council card must also be switched off under Ask.
+  // Remember only selections removed by this effect, so turning the model back on restores its
+  // chip without overriding a chip the human had already switched off themselves.
+  const autoLocalOff = useRef<Set<string>>(new Set());
+  const localOfflineIds = members.filter(isLocalOffline).map((member) => member.id);
+  const localOfflineKey = localOfflineIds.slice().sort().join(",");
+  useEffect(() => {
+    const offline = new Set(localOfflineKey ? localOfflineKey.split(",") : []);
+    setTargets((selected) => {
+      let next = selected;
+      for (const id of offline) {
+        if (next.includes(id)) {
+          next = next.filter((candidate) => candidate !== id);
+          autoLocalOff.current.add(id);
+        }
+      }
+      for (const id of [...autoLocalOff.current]) {
+        if (offline.has(id)) continue;
+        autoLocalOff.current.delete(id);
+        if (members.some((member) => member.id === id) && !next.includes(id)) next = [...next, id];
+      }
+      return next;
+    });
+    // localOfflineKey captures the power state; members is intentionally read from this render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localOfflineKey]);
   // The AI chips above the chat box are always visible, so the chosen chips always decide who answers.
   // Compact mode still hides Discuss, so a hidden Discuss state can't turn a message into a debate.
   const composerTargets = () => composerTargetIds(
@@ -2871,6 +2898,7 @@ export default function App() {
     targets,
     true,
     members.filter(isExhausted).map((member) => member.id),
+    localOfflineIds,
   );
   const composerRounds = () => composerRoundCount(prefs.showComposerTools, discuss, rounds);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
@@ -4688,17 +4716,25 @@ export default function App() {
             {/* The AI chips stay visible even with the advanced controls hidden. */}
             <>
                 <span className="section-label">Ask</span>
-                {members.map((a) => (
-                  <label
-                    key={a.id}
-                    className={`chip chip-${a.id} ${targets.includes(a.id) ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}`}
-                    title={isExhausted(a) ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.` : undefined}
-                  >
-                    <input type="checkbox" checked={targets.includes(a.id)} onChange={() => toggleTarget(a.id)} />
-                    {a.name}
-                    {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
-                  </label>
-                ))}
+                {members.map((a) => {
+                  const localOffline = isLocalOffline(a);
+                  return (
+                    <label
+                      key={a.id}
+                      className={`chip chip-${a.id} ${targets.includes(a.id) && !localOffline ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}${localOffline ? " chip-local-off" : ""}`}
+                      title={localOffline
+                        ? `${a.name} is switched off in the Council. Turn it on there before asking it.`
+                        : isExhausted(a)
+                          ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.`
+                          : undefined}
+                      aria-disabled={localOffline}
+                    >
+                      <input type="checkbox" checked={targets.includes(a.id) && !localOffline} disabled={localOffline} onChange={() => toggleTarget(a.id)} />
+                      {a.name}
+                      {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
+                    </label>
+                  );
+                })}
             </>
             <span className="spacer" />
             {(prefs.showComposerTools || totalUnanswered > 0) && (

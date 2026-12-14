@@ -17,6 +17,19 @@ test("advanced mode honors only visible council selections", () => {
   );
 });
 
+test("a switched-off local model is never a composer target", () => {
+  assert.deepEqual(
+    composerTargetIds(["gpt", "qwen"], ["gpt", "qwen"], true, [], ["qwen"]),
+    ["gpt"],
+    "a stale selected chip cannot route a prompt to an offline local model",
+  );
+  assert.deepEqual(
+    composerTargetIds(["gpt", "qwen"], [], false, [], ["qwen"]),
+    ["gpt"],
+    "compact routing also excludes offline local models",
+  );
+});
+
 test("compact mode always sends one round", () => {
   assert.equal(composerRoundCount(false, true, 5), 1);
   assert.equal(composerRoundCount(true, true, 5), 5);
