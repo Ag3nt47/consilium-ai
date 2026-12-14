@@ -1,4 +1,4 @@
-//! Report-only crypto-miner check for the startup report, on Windows, macOS and Linux.
+//! Report-only crypto-miner scanner with fixtures for Windows, macOS and Linux.
 //!
 //! It looks in four places: running processes (program names and command lines), established
 //! connections to common mining-pool ports, startup entries (launch agents, systemd units, cron,
@@ -48,7 +48,6 @@ const TEXT_TOOLS: &[&str] = &[
 
 // Cooperative budget between OS operations; an already blocked OS call
 // cannot be interrupted by these checks.
-const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_ENTRIES: usize = 4000;
@@ -765,11 +764,6 @@ fn summarize(mut findings: Vec<Finding>, unread: &[&str]) -> Vec<Line> {
         lines.push(Line { mark: Mark::Info, text: format!("Crypto-miner scan couldn't check: {}.", unread.join(", ")) });
     }
     lines
-}
-
-/// Runs the whole scan. Blocking; call it off the async runtime.
-pub fn lines() -> Vec<Line> {
-    lines_until(Instant::now() + SCAN_TIMEOUT)
 }
 
 fn lines_until(deadline: Instant) -> Vec<Line> {
