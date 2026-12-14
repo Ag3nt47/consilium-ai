@@ -3217,8 +3217,8 @@ fn interactive_prompt(output: &str) -> Option<String> {
 }
 
 /// The reply from Antigravity's stream-json output: the final `result` event's response, or the
-/// streamed text if that is empty. A run that ended without text because a tool it reached for was
-/// blocked is reported as such, rather than as an empty answer.
+/// streamed text if that is empty. A successful final response is still usable when an earlier,
+/// optional tool was denied; a run that stopped at the denial is reported as such.
 /// Antigravity allow-rules for an access level, or None when no file tools are wanted (Chat),
 /// the person's own settings decide (Own), or the bypass switch already covers them.
 fn antigravity_allow_rules(access: Access) -> Option<Vec<&'static str>> {
@@ -3267,14 +3267,19 @@ fn antigravity_reply(stdout: &str, succeeded: bool) -> Result<String, String> {
         }
         return Ok(streamed);
     };
-    if r["denied_actions"].as_array().is_some_and(|actions| !actions.is_empty()) {
+    let denied = r["denied_actions"].as_array().is_some_and(|actions| !actions.is_empty());
+    let response = r["response"].as_str().filter(|text| !text.trim().is_empty());
+    // Antigravity keeps denied_actions in the final result even when Gemini handles an optional
+    // refusal (for example, a protected /plan artifact) and finishes with an inline answer. Trust
+    // only an explicit response on SUCCESS: streamed text can be an unfinished pre-denial draft.
+    if denied && (r["status"] != "SUCCESS" || response.is_none()) {
         return Err(ANTIGRAVITY_TOOL_DENIED.into());
     }
     if r["status"] != "SUCCESS" {
         let why = r["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("no response");
         return Err(tail(&format!("{} ({})", why, r["status"].as_str().unwrap_or("ERROR"))));
     }
-    let text = r["response"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string).unwrap_or(streamed);
+    let text = response.map(str::to_string).unwrap_or(streamed);
     if text.trim().is_empty() {
         return if succeeded {
             Err(antigravity_empty_reply(last_step.as_deref(), model_error))
@@ -3855,13 +3860,25 @@ mod plan_tests {
     }
 
     #[test]
-    fn antigravity_reply_falls_back_to_streamed_text_and_explains_blocked_tools() {
+    fn antigravity_reply_preserves_completed_answers_after_blocked_tools() {
         let streamed = r#"{"event":"step_update","step_update":{"text_delta":"Hello "}}
 {"event":"step_update","step_update":{"text_delta":"council"}}
 {"event":"result","result":{"status":"SUCCESS","response":""}}"#;
         assert_eq!(antigravity_reply(streamed, true).unwrap(), "Hello council");
         let blocked = r#"{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#;
         assert_eq!(antigravity_reply(blocked, true).unwrap_err(), ANTIGRAVITY_TOOL_DENIED);
+        let inline_fallback = r#"{"event":"result","result":{"status":"SUCCESS","response":"The artifact write was denied, so here is the plan inline.","denied_actions":[{"action":"write_file","display_name":"WriteFile"}]}}"#;
+        assert_eq!(
+            antigravity_reply(inline_fallback, true).unwrap(),
+            "The artifact write was denied, so here is the plan inline."
+        );
+        let streamed_before_denial = r#"{"event":"step_update","step_update":{"text_delta":"unfinished draft"}}
+{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"write_file"}]}}"#;
+        assert_eq!(
+            antigravity_reply(streamed_before_denial, true).unwrap_err(),
+            ANTIGRAVITY_TOOL_DENIED,
+            "pre-denial stream text is not a completed answer"
+        );
         let partial = r#"{"event":"step_update","step_update":{"text_delta":"Partial command content"}}
 {"event":"result","result":{"status":"ERROR","response":"Unfinished response","error":"NOT_FOUND (code 404): Requested entity was not found","denied_actions":[{"action":"command"}]}}"#;
         assert_eq!(antigravity_reply(partial, true).unwrap_err(), ANTIGRAVITY_TOOL_DENIED);
@@ -5085,6 +5102,14 @@ echo '{"event":"init","init":{"cwd":"x"}}'
 echo '{"event":"result","result":{"status":"SUCCESS","response":"hello from gemini","error":""}}'"#,
         );
         assert_eq!(go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap(), "hello from gemini");
+        let p = fake(
+            r#"cat >/dev/null
+echo '{"event":"result","result":{"status":"SUCCESS","response":"inline plan","error":"","denied_actions":[{"action":"write_file"}]}}'"#,
+        );
+        assert_eq!(
+            go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap(),
+            "inline plan"
+        );
         let p = fake(
             r#"cat >/dev/null
 echo '{"event":"result","result":{"status":"ERROR","response":"","error":"authentication failed or timed out"}}'
