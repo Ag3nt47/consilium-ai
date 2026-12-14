@@ -2747,14 +2747,14 @@ mod tests {
         let mut visible = Vec::new();
         assert!(round_trip(&mirror, 7, mirror_now, "before-restart", &mut visible).is_none());
         assert_eq!(words(&visible), ["missed"]);
-        let stored = Store::new(mirror.store.dir().to_path_buf()).unwrap();
+        let stored = Arc::new(Store::new(mirror.store.dir().to_path_buf()).unwrap());
         let saved = transcript(&stored);
         assert_eq!(words(&saved), ["Z", "A", "B", "missed"]);
         let first_ids = ids(&saved);
         assert!(ids(&prior).is_subset(&first_ids));
         assert_eq!(saved[0].id, zero_id);
         assert!(saved[0].source_order.is_none());
-        let reopened = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        let reopened = Sync::new(stored.clone(), &root.join("mirror"));
         *reopened.me.lock().unwrap() = "mirror-node".into();
         assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].through, 4);
         assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 0);
@@ -2777,7 +2777,7 @@ mod tests {
         assert_eq!(words(&saved), ["A", "B", "missed", "Z"]);
         assert_eq!(ids(&saved), first_ids);
         assert_eq!(saved[3], visible[0]);
-        let reopened = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        let reopened = Sync::new(stored.clone(), &root.join("mirror"));
         assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 4);
         assert!(relay.reconciliation.progress.lock().unwrap()[&(conversation, "mirror-node".into())].verified);
         std::fs::remove_dir_all(root).unwrap();
