@@ -2451,7 +2451,6 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         .collect();
                     connected.sort();
                     let _ = s.poll_board_sync(link);
-                    reconcile::poll_reconnect_status(s, link);
                     let models = crate::customai::local_model_capabilities();
                     if model_capabilities_need_advertisement(
                         &connected,
@@ -2485,8 +2484,9 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
             if let (Some(sync), Some(link)) = (SYNC.get(), crate::link_handle()) {
                 if link.enabled() && link.has_peers() {
                     let _ = sync.poll_board_sync(link);
-                    reconcile::poll_reconnect_status(sync, link);
                 }
+                // One worker publishes lifecycle changes in order, including a disconnect.
+                reconcile::poll_reconnect_status(sync, link);
             }
             tokio::time::sleep(BOARD_POLL_EVERY).await;
         }

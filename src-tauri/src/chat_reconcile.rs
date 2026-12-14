@@ -156,7 +156,7 @@ pub struct ReconnectFocus {
 pub struct ReconnectSyncStatus {
     pub node: String,
     pub peer: String,
-    /// `syncing`, `complete`, or `failed`.
+    /// `syncing`, `waiting`, `complete`, or `failed`.
     pub phase: String,
     pub detail: String,
 }
@@ -166,6 +166,28 @@ struct ReconnectSession {
     peer: String,
     phase: String,
     started: Instant,
+}
+
+fn remove_disconnected_reconnects(
+    sessions: &mut HashMap<String, ReconnectSession>,
+    connected: &HashSet<String>,
+) -> Vec<ReconnectSyncStatus> {
+    let mut interrupted = Vec::new();
+    sessions.retain(|node, session| {
+        if connected.contains(node) {
+            return true;
+        }
+        if session.phase == "syncing" {
+            interrupted.push(ReconnectSyncStatus {
+                node: node.clone(),
+                peer: session.peer.clone(),
+                phase: "waiting".into(),
+                detail: "Sync paused because the linked computer disconnected.".into(),
+            });
+        }
+        false
+    });
+    interrupted
 }
 
 /// A completed reconnect lifecycle is final for its authenticated transport generation. Routine
@@ -621,21 +643,23 @@ fn reconnect_task_note(sync: &Sync, node: &str, generation: u64, peer: &str) -> 
 }
 
 pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
-    let peers: Vec<_> = link
-        .status()
-        .peers
-        .into_iter()
-        .filter(|peer| peer.connected)
-        .filter_map(|peer| {
-            link.session_generation(&peer.node_id)
-                .map(|generation| (peer.node_id, peer.name, generation))
-        })
-        .collect();
+    let peers: Vec<_> = if link.enabled() && link.has_peers() {
+        link.status()
+            .peers
+            .into_iter()
+            .filter(|peer| peer.connected)
+            .filter_map(|peer| {
+                link.session_generation(&peer.node_id)
+                    .map(|generation| (peer.node_id, peer.name, generation))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let connected: HashSet<_> = peers.iter().map(|(node, _, _)| node.clone()).collect();
-    let mut notices = Vec::new();
     let mut notes = Vec::new();
     let mut sessions = sync.reconciliation.reconnect_sessions.lock().unwrap();
-    sessions.retain(|node, _| connected.contains(node));
+    let mut notices = remove_disconnected_reconnects(&mut sessions, &connected);
     for (node, peer, generation) in peers {
         let fresh = sessions
             .get(&node)
@@ -1345,6 +1369,30 @@ mod tests {
             Some(("complete", String::new())),
             "a failed attempt may still recover once both peers confirm convergence",
         );
+    }
+
+    #[test]
+    fn disconnect_replaces_a_spinning_reconnect_without_overwriting_terminal_statuses() {
+        let session = |phase: &str| ReconnectSession {
+            generation: 7,
+            peer: "Linked computer".into(),
+            phase: phase.into(),
+            started: Instant::now(),
+        };
+        let mut sessions = HashMap::from([
+            ("lost".into(), session("syncing")),
+            ("live".into(), session("syncing")),
+            ("finished".into(), session("complete")),
+            ("failed".into(), session("failed")),
+        ]);
+        let connected = HashSet::from(["live".into()]);
+
+        let notices = remove_disconnected_reconnects(&mut sessions, &connected);
+        assert_eq!(notices.len(), 1);
+        assert_eq!((&notices[0].node[..], &notices[0].phase[..]), ("lost", "waiting"));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions["live"].phase, "syncing");
+        assert!(remove_disconnected_reconnects(&mut sessions, &connected).is_empty());
     }
 
     #[test]
