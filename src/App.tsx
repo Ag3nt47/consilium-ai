@@ -2368,8 +2368,8 @@ export default function App() {
     }).catch((e) => setError(`Couldn't load your conversations: ${e}. Sending a message will try again.`));
     // Open-chat re-reads after the startup inbox replay. Events that arrive while one is
     // reading (an attachment repair keeps its sequence number) are kept and merged over the
-    // snapshot, so the older disk read can't hide them; deletions stay out via markDeleted.
-    const replayReads = new Set<{ conversation: string; received: Map<string, ChatEvent> }>();
+    // snapshot, so the disk read can't hide them; a deletion during the read removes them.
+    const replayReads = new Set<{ conversation: string; received: Map<string, ChatEvent>; deleted: Set<string> }>();
     const noteDuringReplayRead = (event: ChatEvent) => {
       for (const read of replayReads) {
         if (read.conversation === event.conversation) read.received.set(event.id, event);
@@ -2378,18 +2378,20 @@ export default function App() {
     const reloadAfterReplay = (conversations: string[] | null) => {
       const open = currentRef.current;
       if (!open || !conversations?.includes(open)) return;
-      const read = { conversation: open, received: new Map<string, ChatEvent>() };
+      const read = { conversation: open, received: new Map<string, ChatEvent>(), deleted: new Set<string>() };
       replayReads.add(read);
       const newest = beginTranscriptRead(open);
       api.load(open)
         .then((loaded) => {
           if (disposed || currentRef.current !== open || !newest()) return;
-          loaded = orderConversationEvents(loaded);
-          const newestSeq = loaded.reduce((max, event) => Math.max(max, event.seq), 0);
+          // The refreshed transcript is the baseline: live packets wait for the replay, so
+          // anything newer on screen arrived during this read and is in `received`. An event
+          // shown before and missing from disk now was deleted, even if its notice was missed.
           const received = [...read.received.values()];
-          setEvents((previous) => mergeConversationEvents(
-            mergeConversationEvents(loaded, previous.filter((event) => event.conversation === open && event.seq > newestSeq)),
-            received));
+          setEvents(mergeConversationEvents(orderConversationEvents(loaded), received)
+            .filter((event) => !read.deleted.has(event.id)));
+          // Draw only the newest part, as a normal load does; the replay may add thousands.
+          setPendingSnapshotWindow(open);
         })
         .catch(() => undefined)
         .finally(() => replayReads.delete(read));
@@ -2421,6 +2423,11 @@ export default function App() {
       }),
       // A deletion from a linked computer leaves the open chat now, not on reopen.
       onRetracted((deleted) => {
+        for (const read of replayReads) {
+          if (read.conversation !== deleted.conversation) continue;
+          read.received.delete(deleted.id);
+          read.deleted.add(deleted.id);
+        }
         if (deleted.conversation === currentRef.current) {
           setEvents((previous) => previous.filter((event) => event.id !== deleted.id));
         }

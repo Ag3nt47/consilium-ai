@@ -50,56 +50,6 @@ pub use reconcile::{
     ConversationSyncStatus,
 };
 
-static REPLAY_NOTIFIER: OnceLock<Box<dyn Fn(Vec<String>) + Send + std::marker::Sync>> = OnceLock::new();
-
-/// Called once when the startup inbox replay has filed something, with the ids of the
-/// conversations it added to (never the events themselves, so a large recovery stays small).
-/// The window re-reads an affected open chat from disk, which also honours any retraction
-/// filed during the replay.
-pub fn set_replay_notifier(notify: Box<dyn Fn(Vec<String>) + Send + std::marker::Sync>) {
-    let _ = REPLAY_NOTIFIER.set(notify);
-}
-
-/// The conversations the startup replay touched, once it has finished. A window whose listener
-/// was registered after the completion signal reads this instead, so it can't miss the refresh.
-static REPLAY_DONE: OnceLock<Vec<String>> = OnceLock::new();
-
-/// `None` while the startup inbox replay is still running; afterwards the ids it added to.
-pub fn inbox_replay_result() -> Option<Vec<String>> {
-    REPLAY_DONE.get().cloned()
-}
-
-/// While the startup replay runs: the conversations it (or a deletion meanwhile) has changed.
-static REPLAYING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-
-/// Records that `conversation` changed while the startup replay runs, whether by a filed
-/// message or a deletion, so the window re-reads it afterwards.
-fn note_replayed(conversation: &str) {
-    if let Some(touched) = REPLAYING.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-        touched.insert(conversation.to_string());
-    }
-}
-
-/// Publishes the conversations a replay touched when it drops, including after a panic.
-struct ReplayedChats;
-
-impl Drop for ReplayedChats {
-    fn drop(&mut self) {
-        let touched = REPLAYING.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default();
-        let mut ids: Vec<String> = touched.into_iter().collect();
-        ids.sort();
-        // Record completion before signalling, so a window that checks after missing the
-        // signal always sees the result.
-        let _ = REPLAY_DONE.set(ids.clone());
-        if ids.is_empty() {
-            return;
-        }
-        if let Some(notify) = REPLAY_NOTIFIER.get() {
-            notify(ids);
-        }
-    }
-}
-
 /// How many recently shared event ids are remembered, so an event shown twice is sent once.
 const RECENT: usize = 4096;
 /// Most messages accepted from one computer in any minute (by the time it sent them).
@@ -261,13 +211,6 @@ pub struct Sync {
     recent: Mutex<(HashSet<String>, VecDeque<String>)>,
     /// Per computer: send times of recently accepted messages, and when it was last paused.
     rate: Mutex<HashMap<String, (VecDeque<u64>, u64)>>,
-    /// Retractions that arrived before the message they delete (keyed `node/conversation` as the
-    /// owner names it, valued by canonical source ids). Applied when that message is filed, so a
-    /// live retraction overtaking a startup replay can't leave the deleted message showing.
-    /// Saved in `pending-retractions.json` beside the mirrors, so a deletion whose packet is
-    /// already marked handled survives a restart before its message arrives.
-    pending_retractions: Mutex<HashMap<String, HashSet<String>>>,
-    pending_path: PathBuf,
     /// This computer's node id, to pick out replies meant for it.
     me: Mutex<String>,
     /// Messages typed in a mirror here, as (mirror, text): already shown, so the owner's copy
@@ -442,10 +385,6 @@ impl Sync {
             mirror_origins: RwLock::new(mirror_origins),
             recent: Mutex::new((HashSet::new(), VecDeque::new())),
             rate: Mutex::new(HashMap::new()),
-            pending_retractions: Mutex::new(
-                std::fs::read(link_dir.join("pending-retractions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
-            ),
-            pending_path: link_dir.join("pending-retractions.json"),
             me: Mutex::new(String::new()),
             sent: Mutex::new(Vec::new()),
             relay: OnceLock::new(),
@@ -723,22 +662,6 @@ impl Sync {
             if completed { return Err("completed linked reply is missing from its journal".into()); }
         }
         if !recovering && self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept {
-            return Ok(None);
-        }
-        // The mirror's human deleted this message before it reached its owner: never record it
-        // or start its turn here.
-        let key = format!("{}/{}", packet.node_id, shared.conversation);
-        let deleted_first = self.pending_retractions.lock().unwrap_or_else(|p| p.into_inner())
-            .get(&key).is_some_and(|waiting| waiting.contains(&source));
-        if deleted_first {
-            let mut mirrors = self.mirrors.lock().unwrap();
-            mirrors.filed.insert(packet.id.clone());
-            mirrors.filed.insert(source.clone());
-            mirrors.filed.remove(&pending);
-            self.save(&mirrors)?;
-            drop(mirrors);
-            self.discard_attachments(&packet.node_id, &shared.attachments);
-            self.forget_retraction(&key, &source);
             return Ok(None);
         }
         {
@@ -1495,37 +1418,23 @@ impl Sync {
             return Ok(None);
         }
         let me = self.me.lock().unwrap().clone();
-        let key = format!("{}/{}", packet.node_id, shared.conversation);
         let local = match &r.owner {
-            Some(owner) if owner == &me && self.store.meta(&shared.conversation).is_ok() => Some(shared.conversation.clone()),
+            Some(owner) if owner == &me && self.store.meta(&shared.conversation).is_ok() => shared.conversation.clone(),
             Some(_) => return Ok(None),
             None => {
                 let m = self.mirrors.lock().unwrap();
-                match m.map.get(&key) {
-                    Some(id) if self.store.meta(id).is_ok() => Some(id.clone()),
-                    // A deleted mirror is a tombstone: nothing there to retract.
-                    Some(_) => return Ok(None),
-                    None => None,
-                }
+                let key = format!("{}/{}", packet.node_id, shared.conversation);
+                let Some(local) = m.map.get(&key).filter(|id| self.store.meta(id).is_ok()).cloned() else { return Ok(None) };
+                local
             }
         };
-        // Saved before the packet is marked handled, so a restart can't lose it, and before the
-        // check, so a message filed meanwhile settles it either here or in `file`.
-        self.defer_retraction(&key, &r.source);
         if !self.take_control_once(packet)? {
-            if let Some(local) = &local {
-                if self.settle_retraction(local, &r.source).is_some() {
-                    self.forget_retraction(&key, &r.source);
-                }
-            }
             return Ok(None);
         }
-        let Some(local) = local else { return Ok(None) };
-        let Some(gone) = self.settle_retraction(&local, &r.source) else { return Ok(None) };
-        self.forget_retraction(&key, &r.source);
+        let gone = self.apply_retractions(&local, std::slice::from_ref(&r.source))?;
         if r.owner.is_some() {
             if let Some(link) = crate::link_handle().filter(|l| l.enabled() && l.has_peers()) {
-                for e in gone.iter() {
+                for e in &gone {
                     if let Some(p) = self.retraction_packet(&local, e) {
                         let _ = link.send(PacketKind::Chat, p);
                     }
@@ -1563,112 +1472,6 @@ impl Sync {
     /// stops/drops/notes for each through the `on_retracted` handler. Copies already deleted,
     /// unknown ids and anything that isn't one of the human's messages are skipped, so replays
     /// and repeated reconnects are harmless. Returns what was deleted now.
-    /// Settles one retraction in `local`: `None` while its message hasn't been filed there yet,
-    /// otherwise `Some` with the event deleted now (none if it was already deleted, or isn't one
-    /// of the human's messages and so is refused rather than retried).
-    fn settle_retraction(&self, local: &str, source: &str) -> Option<Option<Event>> {
-        let me = self.me.lock().unwrap().clone();
-        let matches = |e: &Event| {
-            e.source_event.as_deref() == Some(source) || (!me.is_empty() && source == format!("ev:{me}/{}", e.id))
-        };
-        if self.store.retracted_events(local).iter().any(matches) {
-            return Some(None);
-        }
-        let events = self.store.load(local).ok()?;
-        let found = events.iter().find(|e| matches(e))?;
-        let Ok(event) = self.store.retract(local, &found.id) else { return Some(None) };
-        self.retracted_now(local, std::slice::from_ref(&event));
-        Some(Some(event))
-    }
-
-    /// Keeps a retraction whose message hasn't been filed yet, bounded so a peer can't grow it.
-    fn defer_retraction(&self, key: &str, source: &str) {
-        const MAX: usize = 4096;
-        let mut pending = self.pending_retractions.lock().unwrap_or_else(|p| p.into_inner());
-        if pending.get(key).is_some_and(|s| s.contains(source)) || pending.values().map(HashSet::len).sum::<usize>() >= MAX {
-            return;
-        }
-        pending.entry(key.to_string()).or_default().insert(source.to_string());
-        self.save_pending(&pending);
-    }
-
-    fn forget_retraction(&self, key: &str, source: &str) {
-        let mut pending = self.pending_retractions.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(waiting) = pending.get_mut(key) else { return };
-        if !waiting.remove(source) {
-            return;
-        }
-        if waiting.is_empty() {
-            pending.remove(key);
-        }
-        self.save_pending(&pending);
-    }
-
-    fn save_pending(&self, pending: &HashMap<String, HashSet<String>>) {
-        let Ok(bytes) = serde_json::to_vec(pending) else { return };
-        if let Err(e) = crate::link::write_private_whole(&self.pending_path, &bytes) {
-            eprintln!("peer sync: couldn't save pending retractions: {e}");
-        }
-    }
-
-    /// Whether a retraction is waiting for `event`, just filed in `local` from `key`. If so it is
-    /// applied now, before the message can wake any AI here.
-    fn retract_on_arrival(&self, key: &str, local: &str, event: &Event) -> bool {
-        let Some(source) = event.source_event.clone() else { return false };
-        let waiting = {
-            let pending = self.pending_retractions.lock().unwrap_or_else(|p| p.into_inner());
-            pending.get(key).is_some_and(|s| s.contains(&source))
-        };
-        if !waiting || self.settle_retraction(local, &source).is_none() {
-            return false;
-        }
-        self.forget_retraction(key, &source);
-        true
-    }
-
-    /// After a packet for `node/conversation` is filed, applies any retraction that overtook it.
-    fn settle_deferred_retractions(&self, packet: &PeerPacket) {
-        let Some(conversation) = packet.payload.get("conversation").and_then(Value::as_str) else { return };
-        let key = format!("{}/{}", packet.node_id, conversation);
-        let sources: Vec<String> = {
-            let pending = self.pending_retractions.lock().unwrap_or_else(|p| p.into_inner());
-            match pending.get(&key) {
-                Some(sources) if !sources.is_empty() => sources.iter().cloned().collect(),
-                _ => return,
-            }
-        };
-        // A mirror of the sender's conversation, or (for a mirror's deletion sent to its owner)
-        // this computer's own conversation.
-        let local = {
-            let m = self.mirrors.lock().unwrap();
-            match m.map.get(&key) {
-                Some(id) => Some(id.clone()).filter(|id| self.store.meta(id).is_ok()),
-                None => Some(conversation.to_string()).filter(|c| !self.is_mirror(c) && self.store.meta(c).is_ok()),
-            }
-        };
-        let Some(local) = local else { return };
-        for source in sources {
-            if self.settle_retraction(&local, &source).is_some() {
-                self.forget_retraction(&key, &source);
-            }
-        }
-    }
-
-    /// Bookkeeping for events just deleted from `local`: reconciliation, the startup-replay
-    /// record, and the `on_retracted` handler.
-    fn retracted_now(&self, local: &str, gone: &[Event]) {
-        if gone.is_empty() {
-            return;
-        }
-        self.reconciliation.changed(local);
-        note_replayed(local);
-        if let Some(handler) = RETRACTED.get() {
-            for e in gone {
-                handler(local, e);
-            }
-        }
-    }
-
     pub(crate) fn apply_retractions(&self, local: &str, sources: &[String]) -> Result<Vec<Event>, String> {
         if sources.is_empty() {
             return Ok(vec![]);
@@ -1684,7 +1487,15 @@ impl Sync {
                 gone.push(event);
             }
         }
-        self.retracted_now(local, &gone);
+        if !gone.is_empty() {
+            self.reconciliation.changed(local);
+            note_replayed(local);
+            if let Some(handler) = RETRACTED.get() {
+                for e in &gone {
+                    handler(local, e);
+                }
+            }
+        }
         Ok(gone)
     }
 
@@ -2169,14 +1980,6 @@ impl Sync {
     /// Files a received chat packet in its mirror conversation. Returns the new event, if any.
     /// `computer` is the sending computer's name.
     pub fn file(&self, packet: &PeerPacket, computer: &str) -> Result<Option<Event>, String> {
-        let filed = self.file_packet(packet, computer);
-        if filed.is_ok() && packet.kind == PacketKind::Chat {
-            self.settle_deferred_retractions(packet);
-        }
-        filed
-    }
-
-    fn file_packet(&self, packet: &PeerPacket, computer: &str) -> Result<Option<Event>, String> {
         if packet.kind != PacketKind::Chat {
             return Ok(None);
         }
@@ -2386,10 +2189,6 @@ impl Sync {
         drop(m);
         if let Some(event) = &event {
             self.reconciliation.changed(&local);
-            // A deletion that overtook this message is applied before anything can answer it.
-            if self.retract_on_arrival(&format!("{}/{}", packet.node_id, shared.conversation), &local, event) {
-                return Ok(None);
-            }
             // Only a newly appended message wakes this computer's AIs.
             self.notify(&local, event);
         }
@@ -2692,13 +2491,90 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
             tokio::time::sleep(BOARD_POLL_EVERY).await;
         }
     }));
+    // Closed before `SYNC` is set, so no live packet can be filed ahead of the replay.
+    *REPLAY_GATE.0.lock().unwrap_or_else(|p| p.into_inner()) = ReplayState::Running;
+    *REPLAYING.lock().unwrap_or_else(|p| p.into_inner()) = Some(HashSet::new());
     let _ = SYNC.set(s);
     // Files anything saved in the inbox but not filed before the last quit or crash. `init` runs
     // in the app's setup on the window's main thread, and a long-lived inbox can hold hundreds of
     // megabytes (422 MB froze the Windows window for five minutes after the 0.3.77 update), so
-    // the replay runs on its own thread. Filing is idempotent (filed ids are saved with the
-    // mirrors), so a live packet filed meanwhile isn't filed twice.
-    // `start_inbox_replay` starts it once the app has registered its deletion handler.
+    // the replay runs on its own thread, started by `start_inbox_replay` once the app has
+    // registered its deletion handler.
+}
+
+/// The startup replay's progress. While it runs, `receive` waits: live packets queue on the
+/// delivery worker (already saved in the inbox) and are filed after it, in arrival order. So a
+/// live deletion can't overtake the replayed message it deletes, and the replay never races a
+/// live filing in the same conversation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayState {
+    NotStarted,
+    Running,
+    Done,
+}
+
+static REPLAY_GATE: (Mutex<ReplayState>, std::sync::Condvar) =
+    (Mutex::new(ReplayState::NotStarted), std::sync::Condvar::new());
+
+/// Whether the startup replay is still running. The stall watchdog doesn't count packets queued
+/// behind it as a stuck delivery worker.
+pub fn inbox_replay_running() -> bool {
+    *REPLAY_GATE.0.lock().unwrap_or_else(|p| p.into_inner()) == ReplayState::Running
+}
+
+fn wait_for_replay() {
+    let mut state = REPLAY_GATE.0.lock().unwrap_or_else(|p| p.into_inner());
+    while *state == ReplayState::Running {
+        state = REPLAY_GATE.1.wait(state).unwrap_or_else(|p| p.into_inner());
+    }
+}
+
+static REPLAY_NOTIFIER: OnceLock<Box<dyn Fn(Vec<String>) + Send + std::marker::Sync>> = OnceLock::new();
+
+/// Called once when the startup replay has changed something, with the ids of the conversations
+/// it changed (never the events, so a large recovery stays small on the window's main thread).
+/// The window re-reads an affected open chat from disk.
+pub fn set_replay_notifier(notify: Box<dyn Fn(Vec<String>) + Send + std::marker::Sync>) {
+    let _ = REPLAY_NOTIFIER.set(notify);
+}
+
+/// The conversations the startup replay changed, once it has finished.
+static REPLAY_DONE: OnceLock<Vec<String>> = OnceLock::new();
+
+/// `None` while the startup replay is still running; afterwards the ids it changed. A window
+/// whose listener was registered after the completion signal reads this instead.
+pub fn inbox_replay_result() -> Option<Vec<String>> {
+    REPLAY_DONE.get().cloned()
+}
+
+/// While the startup replay runs: the conversations it has changed (filed or deleted).
+static REPLAYING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn note_replayed(conversation: &str) {
+    if let Some(touched) = REPLAYING.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        touched.insert(conversation.to_string());
+    }
+}
+
+/// Ends the replay when dropped, including after a panic: records the result, signals the
+/// window, then lets the queued live packets through.
+struct ReplayFinished;
+
+impl Drop for ReplayFinished {
+    fn drop(&mut self) {
+        let touched = REPLAYING.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default();
+        let mut ids: Vec<String> = touched.into_iter().collect();
+        ids.sort();
+        // Recorded before signalling, so a window that checks after missing the signal sees it.
+        let _ = REPLAY_DONE.set(ids.clone());
+        if !ids.is_empty() {
+            if let Some(notify) = REPLAY_NOTIFIER.get() {
+                notify(ids);
+            }
+        }
+        *REPLAY_GATE.0.lock().unwrap_or_else(|p| p.into_inner()) = ReplayState::Done;
+        REPLAY_GATE.1.notify_all();
+    }
 }
 
 /// Starts the startup inbox replay. Called after `on_retracted`, so a message the replay files
@@ -2716,13 +2592,7 @@ pub fn start_inbox_replay() {
 }
 
 fn replay_inbox() {
-    // The window may already have loaded a chat this replay adds to. Only the ids of the
-    // touched conversations go out when the replay ends, and the window re-reads an open one
-    // from disk: no uncapped event batch is serialized on its main thread, and a message
-    // retracted during the replay stays gone. Created first, so completion is recorded even
-    // when there is nothing to replay.
-    *REPLAYING.lock().unwrap_or_else(|p| p.into_inner()) = Some(HashSet::new());
-    let recovered = ReplayedChats;
+    let _finished = ReplayFinished;
     if let Some((s, link)) = SYNC.get().zip(crate::link_handle()) {
         let replayed = link.inbox();
         let mut failed = HashSet::new();
@@ -2740,7 +2610,6 @@ fn replay_inbox() {
         let offered: HashSet<String> = replayed.into_iter().map(|p| p.id).collect();
         let _ = link.retain_inbox(|p| failed.contains(&p.id) || !offered.contains(&p.id));
     }
-    drop(recovered);
 }
 
 /// Whether `conversation` is a copy of another computer's. Signal leaves those alone: the
@@ -2927,6 +2796,7 @@ pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
 /// Files a packet that just arrived from a paired computer.
 pub fn receive(packet: &PeerPacket) -> Option<Event> {
     let (s, link) = SYNC.get().zip(crate::link_handle())?;
+    wait_for_replay();
     s.file(packet, &link.peer_name(&packet.node_id)).ok().flatten()
 }
 
@@ -3756,43 +3626,20 @@ mod tests {
     }
 
     #[test]
-    fn a_retraction_that_overtakes_its_message_still_deletes_it() {
-        let root = std::env::temp_dir().join(format!("peer-sync-overtake-{}", uuid::Uuid::new_v4()));
-        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
-        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
-        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
-        *a.me.lock().unwrap() = "node-a".into();
-        *b.me.lock().unwrap() = "node-b".into();
-
-        // No mirror yet: the retraction arrives first, then the message it deletes.
-        let conv = a.store.create("Plans").unwrap();
-        let first = a.store.append(&conv.id, "human", "message", vec![], "delete me").unwrap();
-        a.mirrors.lock().unwrap().shared_with.entry(conv.id.clone()).or_default();
-        let early = a.retraction_packet(&conv.id, &first).unwrap();
-        assert!(b.file(&packet("node-a", "r1", early), "Mac").unwrap().is_none());
-        // The held deletion survives a restart before its message arrives.
-        let b = Sync::new(b.store.clone(), &b_dir);
-        *b.me.lock().unwrap() = "node-b".into();
-        assert_eq!(b.pending_retractions.lock().unwrap().values().map(HashSet::len).sum::<usize>(), 1);
-        // It is applied as the message is filed, so the message never wakes anything here.
-        assert!(b.file(&packet("node-a", "m1", a.outgoing(&first).unwrap()), "Mac").unwrap().is_none());
-        let mirror = b.mirrors.lock().unwrap().map.get(&format!("node-a/{}", conv.id)).cloned().unwrap();
-        assert!(b.store.load(&mirror).unwrap().iter().all(|e| e.text != "delete me"), "deleted once it arrives");
-
-        // Existing mirror: a second message's retraction overtakes it too.
-        let kept = a.store.append(&conv.id, "human", "message", vec![], "keep me").unwrap();
-        b.file(&packet("node-a", "m2", a.outgoing(&kept).unwrap()), "Mac").unwrap().unwrap();
-        let second = a.store.append(&conv.id, "human", "message", vec![], "delete me too").unwrap();
-        let early = a.retraction_packet(&conv.id, &second).unwrap();
-        assert!(b.file(&packet("node-a", "r2", early), "Mac").unwrap().is_none());
-        assert!(b.file(&packet("node-a", "m3", a.outgoing(&second).unwrap()), "Mac").unwrap().is_none());
-        let events = b.store.load(&mirror).unwrap();
-        assert!(events.iter().all(|e| e.text != "delete me too"), "the overtaken message is deleted");
-        assert!(events.iter().any(|e| e.text == "keep me"), "other messages stay");
-        assert!(b.pending_retractions.lock().unwrap().is_empty(), "settled retractions are forgotten");
-        let reopened = Sync::new(b.store.clone(), &b_dir);
-        assert!(reopened.pending_retractions.lock().unwrap().is_empty(), "and forgotten on disk too");
-        let _ = std::fs::remove_dir_all(&root);
+    fn live_packets_wait_for_the_startup_replay() {
+        *REPLAY_GATE.0.lock().unwrap() = ReplayState::Running;
+        assert!(inbox_replay_running(), "the stall watchdog sees the replay");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            wait_for_replay();
+            done_tx.send(()).unwrap();
+        });
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "held while replaying");
+        drop(ReplayFinished);
+        done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("released when the replay ends");
+        waiter.join().unwrap();
+        assert!(!inbox_replay_running());
+        assert!(inbox_replay_result().is_some(), "completion is recorded for a late window");
     }
 
     #[test]
