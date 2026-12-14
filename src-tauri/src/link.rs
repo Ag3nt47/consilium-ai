@@ -870,6 +870,9 @@ struct Inner {
     cfg: Mutex<LinkConfig>,
     ledger: ReplayLedger,
     inbox_write: Mutex<()>,
+    /// Held from `ledger.begin` through dispatch. Without it, a route that won P1's commit could
+    /// still be about to dispatch it while an overlapping route commits and dispatches P2 first.
+    receive_order: Mutex<()>,
     pending: Mutex<Option<Pending>>,
     peers: Mutex<HashMap<String, PeerState>>,
     delivery: std::sync::mpsc::Sender<PeerPacket>,
@@ -1024,6 +1027,7 @@ impl Link {
             inbox_path: dir.join("inbox.jsonl"),
             ledger: ReplayLedger::new(dir.join("sync_ledger.jsonl")),
             inbox_write: Mutex::new(()),
+            receive_order: Mutex::new(()),
             cfg_path,
             cfg: Mutex::new(cfg),
             pending: Mutex::new(None),
@@ -2817,6 +2821,9 @@ impl Link {
                 }
             }
             _ => {
+                // Released only after dispatch, so the commit winner hands P1 to the delivery worker
+                // before an overlapping route can commit and dispatch the next packet.
+                let ordered = self.0.receive_order.lock().unwrap_or_else(|p| p.into_inner());
                 let deliver = match self.0.ledger.begin(&packet) {
                     Ok(ReplayDisposition::Duplicate) => false,
                     Ok(_) => true,
@@ -2836,6 +2843,7 @@ impl Link {
                         Err(_) => return,
                     }
                 }
+                drop(ordered);
                 let ack = PeerPacket::signed(me, now_ms(), PacketKind::Acknowledgement, self.0.seq.fetch_add(1, Ordering::SeqCst), json!({ "ack": packet.id }), key);
                 if let Ok(line) = ack.and_then(|p| seal(me, key, &p)) {
                     let _ = tx.send(line);
@@ -4600,6 +4608,39 @@ mod tests {
         std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap().write_all(b"{\"cut_off\"").unwrap();
         link.append_inbox(&second).unwrap();
         assert_eq!(link.inbox(), vec![first, second]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_routes_dispatch_each_packet_once_in_send_order() {
+        let dir = std::env::temp_dir().join(format!("link-order-{}", uuid::Uuid::new_v4()));
+        let (link, got) = node(&dir, "order");
+        let key = [9u8; 32];
+        let packets: Vec<PeerPacket> = (1..=200u64)
+            .map(|seq| PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, seq, json!({ "text": seq }), &key).unwrap())
+            .collect();
+        // Two live routes (say Ethernet and Wi-Fi) deliver the same stream at the same time.
+        let routes: Vec<_> = (0..2)
+            .map(|_| {
+                let (link, packets) = (link.clone(), packets.clone());
+                std::thread::spawn(move || {
+                    let (tx, _rx) = mpsc::unbounded_channel();
+                    for p in packets {
+                        link.receive("node-me", &key, "node-peer", 1, p, &tx);
+                    }
+                })
+            })
+            .collect();
+        for route in routes {
+            route.join().unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while got.lock().unwrap().len() < packets.len() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let seqs: Vec<u64> = got.lock().unwrap().iter().map(|p| p.seq).collect();
+        assert_eq!(seqs, (1..=200u64).collect::<Vec<_>>(), "each packet reaches the handler once, in send order");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
