@@ -438,6 +438,7 @@ export const demoApi = {
   previewAttachment: async () => { throw new Error("Attachment previews are not available in the browser demo"); },
   openApp: async () => undefined,
   runCommand: async () => { throw new Error("Run works in the app, not the demo"); },
+  runEditedPowerShell: async () => { throw new Error("Run edited works in the app, not the demo"); },
   pickFiles: async () => [],
   setResetForecast: async () => undefined,
   setAutoContinue: async () => undefined,

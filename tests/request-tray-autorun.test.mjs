@@ -25,6 +25,14 @@ test("the tray leaves out boxes auto-run is running but keeps ones the human sta
   assert.match(app, /running: busyCommands,/);
 });
 
+test("the same editor handles pending local PowerShell boxes in chat and the tray", () => {
+  assert.match(app, /fence\.closed && shellName\(fence\.lang\) === "PowerShell" && runsOn\(fence\.lang, OS\)/);
+  assert.match(app, /!running && canEditPowerShell\(fence\)[\s\S]*?actions\.edit\(event\.id, index, fence\.code,/);
+  assert.match(app, /!commands\.running\.has\(item\.key\) && !commands\.handled\.has\(item\.key\) && canEditPowerShell\(item\.fence\)[\s\S]*?commands\.edit\(item\.event\.id, item\.index, item\.fence\.code,/);
+  assert.match(app, /api\.runCommand\(current, eventId, index\)/);
+  assert.match(app, /api\.runEditedPowerShell\(\s*activeCommandEdit\.conversation, activeCommandEdit\.eventId, activeCommandEdit\.index, code,/);
+});
+
 test("auto-continue notes never mark human-only, install, or elevation requests as approved in the UI", () => {
   assert.match(app, /function requiresHumanApproval\(request: string\): boolean/);
   assert.match(app, /\^\\s\*\\\[HUMAN_ONLY\\\]/);

@@ -836,6 +836,8 @@ const appApi = {
   linkLanNotes: () => invoke<LanNote[]>("link_lan_notes"),
   linkSendLanNote: (nodeId: string, text: string) => invoke<string>("link_send_lan_note", { nodeId, text }),
   runCommand: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_command", { id, eventId, index }),
+  runEditedPowerShell: (id: string, eventId: string, index: number, editedCode: string) =>
+    invoke<ChatEvent | null>("run_edited_powershell", { id, eventId, index, editedCode }),
   /** Shows the system file picker; returns the chosen files. */
   pickFiles: async (): Promise<string[]> => {
     const r = await openDialog({ multiple: true, directory: false, title: "Attach files" });
