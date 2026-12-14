@@ -1,6 +1,6 @@
 // Builds Consilium and stages it for the app's Update Now button, on macOS, Windows and Linux.
 // The staged build appears with one rename, so Update Now never offers a half-copied build.
-//   macOS:   <data>/update/Consilium.app           (app bundle only, no DMG window)
+//   macOS:   <data>/update/Consilium.staged        (bundle contents, no Launch Services app)
 //   Windows: <data>/update/next/consilium.exe + VERSION
 //   Linux:   <data>/update/next/consilium + Consilium.AppImage + VERSION
 // Usage: npm run update:stage   (from the consilium-ai folder)
@@ -116,7 +116,8 @@ function signStably(app) {
   try {
     pass = ensureSigningKeychain();
   } catch (e) {
-    console.warn(`Couldn't set up stable signing (${why(e)}); keeping the ad-hoc signature.`);
+    console.warn(`Couldn't set up stable signing (${why(e)}); signing ad-hoc.`);
+    execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", app], { stdio: "inherit" });
     return;
   }
   let added = false;
@@ -146,29 +147,30 @@ function signStably(app) {
 
 mkdirSync(UPDATE, { recursive: true });
 
-// Never replace a staged build with an older one: that is how an update gets overridden.
+// Mac publication rechecks the current stage after the build while holding its native lease.
 const STAMP = join(UPDATE, "BUILD.json");
-try {
-  const staged = JSON.parse(readFileSync(STAMP, "utf8"));
-  const there = existsSync(join(UPDATE, OS === "darwin" ? "Consilium.app" : "next"));
-  if (there && !newer(BUILD, staged) && !process.env.CONSILIUM_FORCE_STAGE) {
-    fail(`A newer or equal build (${label(staged)}) is already staged; not replacing it with ${label(BUILD)}. Set CONSILIUM_FORCE_STAGE=1 to replace it anyway.`);
+if (OS !== "darwin") {
+  try {
+    const staged = JSON.parse(readFileSync(STAMP, "utf8"));
+    if (existsSync(join(UPDATE, "next")) && !newer(BUILD, staged) && !process.env.CONSILIUM_FORCE_STAGE) {
+      fail(`A newer or equal build (${label(staged)}) is already staged; not replacing it with ${label(BUILD)}. Set CONSILIUM_FORCE_STAGE=1 to replace it anyway.`);
+    }
+  } catch {
+    /* nothing staged, or no stamp */
   }
-} catch {
-  /* nothing staged, or no stamp */
+  rmSync(STAMP, { force: true });
 }
-rmSync(STAMP, { force: true });
 
 if (OS === "darwin") {
   build("--bundles app");
   const app = join(RELEASE, "bundle", "macos", "Consilium.app");
   if (!fresh(join(app, "Contents", "MacOS", "consilium"))) fail("The build produced no new app.");
   signStably(app);
-  const tmp = join(UPDATE, "Consilium.app.tmp");
-  rmSync(tmp, { recursive: true, force: true });
-  execFileSync("ditto", [app, tmp]);
-  rmSync(join(UPDATE, "Consilium.app"), { recursive: true, force: true });
-  renameSync(tmp, join(UPDATE, "Consilium.app"));
+  // The executable proves its own build identity and commits the bundle plus its stamp under
+  // the same OS-file lease used by release downloads and installation reservation.
+  execFileSync(join(app, "Contents", "MacOS", "consilium"), [
+    "--publish-macos-stage", DATA, app, JSON.stringify(BUILD), process.env.CONSILIUM_FORCE_STAGE ? "1" : "0",
+  ], { stdio: "inherit", env: process.env });
 } else {
   const exe = join(RELEASE, OS === "win32" ? "consilium.exe" : "consilium");
   let appimage = null;
@@ -191,6 +193,6 @@ if (OS === "darwin") {
   renameSync(tmp, join(UPDATE, "next"));
 }
 
-// Written last, once the build is in place.
-writeFileSync(STAMP, `${JSON.stringify(BUILD)}\n`);
+// The Mac worker publishes its stamp under the native lease, never as a later JavaScript write.
+if (OS !== "darwin") writeFileSync(STAMP, `${JSON.stringify(BUILD)}\n`);
 console.log(`Staged ${label(BUILD)} for ${OS}. Click Update Now in Consilium.`);

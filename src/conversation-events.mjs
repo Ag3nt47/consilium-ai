@@ -39,18 +39,41 @@ function sourceKey(event) {
   return source.slice(source.lastIndexOf("/") + 1) || event.id;
 }
 
-/** Stable chronological order shared by the owner and every reconnected copy. */
+const journalTime = (event) => Number.isFinite(event.ts) && event.ts > 0 ? event.ts : 0;
+const bySequence = (left, right) => (left.seq ?? 0) - (right.seq ?? 0);
+
+function byTime(left, right) {
+  const time = journalTime(left) - journalTime(right);
+  if (time) return time;
+  const leftKey = sourceKey(left);
+  const rightKey = sourceKey(right);
+  if (leftKey !== rightKey) return leftKey < rightKey ? -1 : 1;
+  return bySequence(left, right);
+}
+
+/** Keep the browser's live and catch-up merges in the same order as the stored transcript. */
 export function orderConversationEvents(events) {
-  return events.slice().sort((left, right) => {
-    const leftTime = Number.isFinite(left.ts) ? left.ts : 0;
-    const rightTime = Number.isFinite(right.ts) ? right.ts : 0;
-    if (leftTime && rightTime && leftTime !== rightTime) return leftTime - rightTime;
-    if (!leftTime || !rightTime) {
-      const sequence = (left.seq ?? 0) - (right.seq ?? 0);
-      if (sequence) return sequence;
+  if (events.every(journalTime)) return events.slice().sort(byTime);
+
+  // A zero time belongs to its nearest timestamped predecessor in journal sequence. Assign
+  // anchor and run positions before sorting, so every comparison uses the same total order.
+  let anchor = null;
+  let run = 0;
+  const ranked = events.slice().sort(bySequence).map((event) => {
+    if (journalTime(event)) {
+      anchor = event;
+      run = 0;
+    } else {
+      run += 1;
     }
-    return sourceKey(left).localeCompare(sourceKey(right));
+    return { event, anchor, run };
   });
+  ranked.sort((left, right) => {
+    let anchorOrder = Number(!!left.anchor) - Number(!!right.anchor);
+    if (left.anchor && right.anchor) anchorOrder = byTime(left.anchor, right.anchor);
+    return anchorOrder || left.run - right.run || bySequence(left.event, right.event);
+  });
+  return ranked.map(({ event }) => event);
 }
 
 /** Recovered files update the existing message without adding it again or replacing its actions. */

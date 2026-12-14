@@ -42,6 +42,30 @@
         },
         {
           "url": "https://github.com/AsamK/signal-cli/*"
+        },
+        {
+          "url": "https://anonrouter.ai"
+        },
+        {
+          "url": "https://github.com/interplains/Zero-Breach-Toolkit"
+        },
+        {
+          "url": "https://github.com/morluto/rea"
+        },
+        {
+          "url": "https://github.com/NationalSecurityAgency/ghidra"
+        },
+        {
+          "url": "https://github.com/skylot/jadx"
+        },
+        {
+          "url": "https://github.com/Niko1221/Strata/releases/latest"
+        },
+        {
+          "url": "https://github.com/LizardByte/Sunshine"
+        },
+        {
+          "url": "https://github.com/VirtualDrivers/Virtual-Display-Driver"
         }
       ]
     },

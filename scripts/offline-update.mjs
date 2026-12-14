@@ -112,8 +112,18 @@ export function upsertCandidate(ledger, candidate) {
     ? ledger.candidates.filter(validCandidate)
     : [];
   const at = current.findIndex((item) => item.commit.toLowerCase() === candidate.commit.toLowerCase());
-  if (at >= 0) current[at] = candidate;
-  else current.push(candidate);
+  if (at >= 0) {
+    // The same commit is still the same PR, even after rebuilding it from another worktree.
+    current[at] = {
+      ...current[at],
+      repo: candidate.repo,
+      remote: candidate.remote,
+      local_branch: candidate.local_branch,
+      checks: candidate.checks,
+    };
+  } else {
+    current.push(candidate);
+  }
   return { version: LEDGER_VERSION, candidates: current.slice(-MAX_CANDIDATES) };
 }
 
@@ -216,7 +226,7 @@ function prepare() {
     queued_at_ms: queuedAtMs,
     checks,
     state: "pending",
-    detail: "Built, tested, and staged locally; waiting to reconnect to GitHub.",
+    detail: "Built, tested, and staged locally; waiting for this build to start.",
   };
   if (!validCandidate(candidate)) fail("The completed build did not produce a valid offline-update record.");
   const unlock = acquireLock();
@@ -227,7 +237,7 @@ function prepare() {
   }
   console.log(`\nStaged ${version} from ${commit.slice(0, 12)} and queued ${candidate.publish_branch}.`);
   console.log("Consilium will install it using the existing Update Now/automatic-install setting.");
-  console.log("After reconnection, Consilium will push this exact commit and open a PR targeting main.");
+  console.log("After this build starts and GitHub is reachable, Consilium will publish its exact commit through a PR targeting main.");
 }
 
 function status() {
