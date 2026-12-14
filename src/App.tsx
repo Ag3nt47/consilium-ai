@@ -3,6 +3,7 @@ import { CardWriting, TypedText } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
+import { CommandEditDialog } from "./CommandEditDialog";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
@@ -698,6 +699,15 @@ function NoteBody({ text, agents, writing = false }: { text: string; agents: rea
   );
 }
 
+type CommandEditTarget = {
+  conversation: string;
+  eventId: string;
+  index: number;
+  code: string;
+  shell: string;
+  opener: HTMLButtonElement;
+};
+
 type CommandActions = {
   collapse: { prompts: Map<string, CommandBoxOutput["outcome"]>; outputs: Set<string> };
   handled: Map<string, CommandState>;
@@ -705,6 +715,7 @@ type CommandActions = {
   outcomes: Map<string, "success" | "failed">;
   eventsById: ReadonlyMap<string, ChatEvent>;
   run: (eventId: string, index: number) => void;
+  edit: (eventId: string, index: number, fence: Fence, opener: HTMLButtonElement) => void;
   deny: (eventId: string, index: number, sender: string) => void;
   /** Whether "Always run" can be offered for this AI's boxes (it has Full capacity). */
   canAlwaysRun: (sender: string) => boolean;
@@ -768,6 +779,10 @@ function ComputerControlBox({ event, fence, index, actions }: { event: ChatEvent
       </div>
     </div>
   );
+}
+
+function canEditCommand(event: ChatEvent, fence: Fence): boolean {
+  return event.sender !== "human" && event.sender !== "consilium" && !event.via && fence.closed && runsOn(fence.lang, OS);
 }
 
 /** A fenced code block. Shell blocks from an AI get Run and Deny; every block gets Copy. */
@@ -850,6 +865,12 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output }: {
                 data-chat-hint={commandRunHint(fence.code)}>
                 {running ? "Running…" : "Run"}
               </button>
+              {!running && canEditCommand(event, fence) && (
+                <button type="button" className="btn small-btn" data-chat-hint="Edit the command before reviewing it."
+                  onClick={(click) => actions.edit(event.id, index, fence, click.currentTarget)}>
+                  Edit
+                </button>
+              )}
               {actions.canAlwaysRun(event.sender) && !needsAdmin(fence.code) && (
                 <button type="button" className="btn small-btn approve always" disabled={running} onClick={() => actions.alwaysRun(event.id, index)}
                   title="Run this now, and from now on run command boxes from Full-capacity AIs on this computer without asking. Admin commands and software installs still ask. Turn it off in Settings.">
@@ -973,6 +994,12 @@ function TrayCommand({ item, commands, reveal, writing }: {
           data-chat-hint={commandRunHint(item.fence.code)}>
           {running ? "Running…" : "Run"}
         </button>
+        {!running && !commands.handled.has(item.key) && canEditCommand(item.event, item.fence) && (
+          <button type="button" className="btn small-btn" data-chat-hint="Edit the command before reviewing it."
+            onClick={(click) => commands.edit(item.event.id, item.index, item.fence, click.currentTarget)}>
+            Edit
+          </button>
+        )}
         <button type="button" className="btn small-btn deny" disabled={running} onClick={() => commands.deny(item.event.id, item.index, item.event.sender)} data-chat-hint="Tell the AI to skip this command.">
           Deny
         </button>
@@ -3924,6 +3951,13 @@ export default function App() {
     return { prompts, outputs };
   }, [events]);
   const eventsById = useMemo(() => new Map(events.map((event) => [event.id, event])), [events]);
+  const [commandEdit, setCommandEdit] = useState<CommandEditTarget | null>(null);
+  const activeCommandEdit = commandEdit && commandEdit.conversation === current && eventsById.has(commandEdit.eventId) &&
+    !ranCommands.has(`${commandEdit.eventId}#${commandEdit.index}`)
+    ? commandEdit : null;
+  useEffect(() => {
+    if (commandEdit && !activeCommandEdit) setCommandEdit(null);
+  }, [commandEdit, activeCommandEdit]);
   const commandActions = useMemo<CommandActions>(() => ({
     handled: ranCommands,
     running: busyCommands,
@@ -3940,6 +3974,14 @@ export default function App() {
     },
     chatAutoRun,
     autoRunChat: (eventId: string, index: number) => setAutoRunAsk({ eventId, index }),
+    edit: (eventId: string, index: number, fence: Fence, opener: HTMLButtonElement) => {
+      const key = `${eventId}#${index}`;
+      const event = eventsById.get(eventId);
+      const shell = shellName(fence.lang);
+      if (current && event && shell && canEditCommand(event, fence) && !ranCommands.has(key) && !busyCommands.has(key)) {
+        setCommandEdit({ conversation: current, eventId, index, code: fence.code, shell, opener });
+      }
+    },
     run: (eventId: string, index: number) => {
       if (!current) return;
       const key = `${eventId}#${index}`;
@@ -5649,6 +5691,19 @@ export default function App() {
             )}
           </div>
         </aside>
+      )}
+      {activeCommandEdit && (
+        <CommandEditDialog
+          key={`${activeCommandEdit.eventId}#${activeCommandEdit.index}`}
+          original={activeCommandEdit.code}
+          shell={activeCommandEdit.shell}
+          opener={activeCommandEdit.opener}
+          busy={busyCommands.has(`${activeCommandEdit.eventId}#${activeCommandEdit.index}`)}
+          onClose={() => setCommandEdit((target) => target === activeCommandEdit ? null : target)}
+          onRun={async (code) => (await api.runEditedCommand(
+            activeCommandEdit.conversation, activeCommandEdit.eventId, activeCommandEdit.index, code,
+          )) !== null}
+        />
       )}
       {showFeatureRequest && (
         <div className="modal-backdrop feature-request-backdrop" onClick={closeFeatureRequest}>

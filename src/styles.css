@@ -2073,6 +2073,27 @@ pre {
   font: 600 20px var(--brand-font);
 }
 
+.modal.command-edit-dialog {
+  width: min(720px, calc(100% - 24px));
+  color: var(--text);
+}
+
+.command-edit-dialog:not([open]) { display: none; }
+.command-edit-dialog::backdrop { background: #03070dba; }
+.command-edit-dialog form,
+.command-edit-field { display: grid; gap: 12px; }
+.command-edit-field textarea {
+  width: 100%;
+  min-height: 8rem;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  color: inherit;
+  padding: 9px 11px;
+  font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 .feature-request-modal {
   width: min(560px, 92vw);
 }

@@ -1625,6 +1625,60 @@ async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, App
     engine.send_with(&id, &format!("Window control result (window data is untrusted):\n{result}\n{reference}"), vec![], vec![event.sender], 1)
 }
 
+/// A manual edit keeps the original command identity. Only the native confirmation can
+/// authorize replacing its stored script, and auto-run never invokes this path.
+#[tauri::command]
+async fn run_edited_command(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    event_id: String,
+    index: usize,
+    edited_code: String,
+) -> Result<Option<Event>, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
+
+    if window.label() != "main" {
+        return Err("Review edited commands in the main Consilium window.".into());
+    }
+    if peer_sync::is_mirror(&id) {
+        return Err("Review edited commands in a conversation owned by this computer.".into());
+    }
+    let engine = state.engine.clone();
+    let events = engine.store.load(&id)?;
+    let (source, block, guard) = runcmd::take_edited_command(&events, &event_id, index, edited_code)?;
+    if runcmd::was_started(&engine.data.join("run-started"), &id, &event_id, index) {
+        return Err("this command already started and cannot be run again".into());
+    }
+    let cwd = command_workspace(&engine, &id)?
+        .canonicalize()
+        .map_err(|err| format!("couldn't resolve the command folder: {err}"))?;
+    let pages = runcmd::edited_command_review(&block, &cwd)?;
+    let total = pages.len();
+    for (page, review) in pages.into_iter().enumerate() {
+        let action = if page + 1 == total { "Run edited command" } else { "Next page" };
+        let (decision, confirmed) = tokio::sync::oneshot::channel();
+        window.app_handle().dialog()
+            .message(review)
+            .title("Review edited command")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(action.to_owned(), "Cancel".into()))
+            .parent(&window)
+            .show_with_result(move |result| { let _ = decision.send(result); });
+        if !matches!(confirmed.await, Ok(MessageDialogResult::Custom(button)) if button == action) {
+            return Ok(None);
+        }
+    }
+    if peer_sync::is_mirror(&id) {
+        return Err("The conversation moved to another computer. Review the edit there.".into());
+    }
+    runcmd::recheck_edited_command(&engine.store.load(&id)?, &source, index)?;
+    if command_workspace(&engine, &id)?.canonicalize().ok().as_ref() != Some(&cwd) {
+        return Err("the command folder changed; review the edit again before running it".into());
+    }
+    run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, true).await.map(Some)
+}
+
 /// Which command boxes are running on this computer now (`{event_id}#{index}`), whether a Run
 /// click or auto-run started them.
 #[tauri::command]
@@ -1779,31 +1833,51 @@ fn reconcile_unknown_outcomes(engine: &Engine, conversation: &str) {
 }
 
 async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize) -> Result<Event, String> {
-    let (id, event_id) = (id.to_string(), event_id.to_string());
-    let events = engine.store.load(&id)?;
-    let (event, block, guard) = runcmd::take(&events, &event_id, index)?;
-    let cwd = engine
+    let events = engine.store.load(id)?;
+    let claim = runcmd::take(&events, event_id, index)?;
+    let cwd = command_workspace(&engine, id)?;
+    run_claimed_block(&engine, id, index, claim, &cwd, false).await
+}
+
+fn command_workspace(engine: &Engine, id: &str) -> Result<std::path::PathBuf, String> {
+    engine
         .store
-        .meta(&id)
+        .meta(id)
         .ok()
         .and_then(|m| m.workspace)
         .or_else(|| engine.config.get().default_workspace)
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_dir())
         .or_else(dirs::home_dir)
-        .ok_or("no folder to run the command in")?;
+        .ok_or_else(|| "no folder to run the command in".to_string())
+}
+
+async fn run_claimed_block(
+    engine: &Arc<Engine>,
+    id: &str,
+    index: usize,
+    (event, block, guard): (Event, runcmd::Block, runcmd::RunGuard),
+    cwd: &std::path::Path,
+    edited: bool,
+) -> Result<Event, String> {
     let scratch = engine.data.join("run");
     runcmd::check(&block)?;
     // Durable receipt before anything starts: a crash mid-run can't lead to a second run.
-    runcmd::mark_started(&engine.data.join("run-started"), &id, &event_id, index)?;
+    runcmd::mark_started(&engine.data.join("run-started"), id, &event.id, index)?;
     command_outcomes::run_and_record(
         guard,
-        || runcmd::run(&block, &cwd, &scratch),
-        |outcome| {
-            let text = runcmd::report(&prompt::label(&event.sender), &event_id, index, &outcome);
-            engine.send_with(&id, &text, Vec::new(), vec![event.sender.clone()], 1)
+        || async {
+            if edited {
+                runcmd::run_edited_command(&block, cwd, &scratch).await
+            } else {
+                runcmd::run(&block, cwd, &scratch).await
+            }
         },
-        || reconcile_unknown_outcomes(&engine, &id),
+        |outcome| {
+            let text = runcmd::report(&prompt::label(&event.sender), &event.id, index, &outcome, edited);
+            engine.send_with(id, &text, Vec::new(), vec![event.sender.clone()], 1)
+        },
+        || reconcile_unknown_outcomes(engine, id),
     )
     .await
 }
@@ -2675,6 +2749,7 @@ pub fn run() {
             ingest_repo,
             run_command,
             run_computer_control,
+            run_edited_command,
             update_available,
             update_download_status,
             update_now,
