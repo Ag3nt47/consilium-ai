@@ -75,7 +75,6 @@ import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
 import { LinkIndicator, LinkSettings } from "./link";
 import { ConversationList } from "./ConversationList";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
-import { SecurityScanSettings } from "./security";
 import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
 import { ChatAttachments } from "./ChatAttachments";
@@ -1204,6 +1203,7 @@ function AgentDot({
 }) {
   const state = agentState(agent);
   const localOffline = isLocalOffline(agent);
+  const exhausted = isExhausted(agent);
   const dotClass = isFrozen
     ? "dot-frozen"
     : isWorking
@@ -1221,13 +1221,13 @@ function AgentDot({
     : agent.hint || `${agent.tool} ${agent.version ?? ""}`;
   return (
     <div
-      className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
+      className={`agent agent-${agent.id}${exhausted ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
     >
       <span className={`dot ${dotClass}`} />
       <span className="agent-name">
         {agent.name}
-        {isExhausted(agent) && (
+        {exhausted && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
             Exhausted
           </em>
@@ -3125,12 +3125,12 @@ export default function App() {
   async function focusProjects(picks: ProjectPick[]) {
     if (!current || !members.length) throw new Error("Open a conversation with council members first.");
     const root = council?.default_workspace ?? meta?.workspace ?? null;
-    if (!root) throw new Error("Choose a default project folder in Settings first.");
+    const local = picks.flatMap((pick) => pick.path ? [{ ...pick, path: pick.path }] : []);
     let target = current;
-    if (!picks.every((pick) => folderContains(meta?.workspace, pick.path))) {
+    if (root && !local.every((pick) => folderContains(meta?.workspace, pick.path))) {
       // This conversation can't reach a chosen project: focus in a new one scoped to the picks.
       const fresh = await api.create();
-      await api.setWorkspace(fresh.id, focusScope(picks, root));
+      await api.setWorkspace(fresh.id, focusScope(local, root));
       await refreshList();
       setCurrent(fresh.id);
       target = fresh.id;
@@ -3142,13 +3142,11 @@ export default function App() {
 
   async function updateAllProjects() {
     if (!current || !members.length) throw new Error("Open a conversation with council members first.");
-    // The whole project folder, not the one repository this conversation may be focused on.
     const root = council?.default_workspace ?? meta?.workspace ?? null;
-    if (!root) throw new Error("Choose a default project folder in Settings first.");
-    const projects = await api.githubProjects(root);
-    if (!projects.length) throw new Error(`No GitHub projects found in ${root}.`);
+    const projects = await api.githubAccountProjects(root);
+    if (!projects.length) throw new Error("Your GitHub account has no repositories.");
     let target = current;
-    if (!folderContains(meta?.workspace, root)) {
+    if (root && projects.some((project) => project.path && !folderContains(meta?.workspace, project.path))) {
       // This conversation can't reach the other projects: review them in a new one over the root.
       const fresh = await api.create();
       await api.setWorkspace(fresh.id, root);
@@ -4850,6 +4848,7 @@ export default function App() {
             </button>
             <UpdateMenu
               workspace={meta?.workspace ?? council?.default_workspace ?? null}
+              accountWorkspace={council?.default_workspace ?? meta?.workspace ?? null}
               canAsk={Boolean(current && members.length)}
               onFocusProjects={focusProjects}
               onRequestConsiliumUpdate={() => void requestUpdate()}
@@ -5435,8 +5434,6 @@ export default function App() {
             <VoiceSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
             <div className="section-label">Multi-Computer Sync (Mac &amp; Windows)</div>
             <LinkSettings />
-            <div className="section-label">Security scans</div>
-            <SecurityScanSettings />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-application">
                 <h3 id="settings-application">App and updates</h3>

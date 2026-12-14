@@ -46,7 +46,8 @@ test("a failed request leaves dots unknown and retries next time", async () => {
 
 test("published rows in the chooser carry a CI dot", () => {
   const src = readFileSync(new URL("../src/UpdateMenu.tsx", import.meta.url), "utf8");
-  assert.match(src, /e\.github && <CiDot status=\{ci\.get\(e\.path\)\} \/>/);
+  assert.match(src, /e\.github && <CiDot status=\{ci\.get\(e\.path\)\} onDemand=\{e\.branch !== undefined\} \/>/);
+  assert.match(src, /api\.githubProjectCi\(key, entry\.branch\)/);
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
   assert.match(css, /\.folder-ci\.ci-pass \{ background: #22c55e/);
   assert.match(css, /\.folder-ci\.ci-fail \{ background: #ef4444/);
@@ -80,5 +81,5 @@ test("clearing the workspace lookup asks GitHub again even inside the two-minute
 
 test("the update menu re-reads folders and GitHub checks every time it opens", () => {
   const src = readFileSync(new URL("../src/UpdateMenu.tsx", import.meta.url), "utf8");
-  assert.match(src, /if \(!open\) return;\s*listings\.clear\(\);\s*ciFor\.clear\(\);\s*\}, \[open\]\);/);
+  assert.match(src, /if \(!open\) return;\s*listings\.clear\(\);\s*ciFor\.clear\(\);\s*accountChecks\.clear\(\);\s*\}, \[open\]\);/);
 });

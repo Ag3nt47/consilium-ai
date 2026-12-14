@@ -71,13 +71,13 @@ mod signal_watchdog;
 #[cfg(windows)]
 mod signal_watchdog_host;
 mod signal_setup;
+#[cfg(test)]
 mod miner_scan;
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 mod miner_scan_registry;
 mod startup_check;
 mod safety;
 mod searchpath;
-mod security_scan;
 mod store;
 mod strata;
 mod tasks;
@@ -167,7 +167,6 @@ fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 struct AppState {
     engine: Arc<Engine>,
-    security: Arc<security_scan::Scanner>,
     transcription: Arc<transcription::Transcriber>,
     /// What the window was last told about each running turn (see `live_turn`).
     live: Arc<live_turns::LiveTurns>,
@@ -450,7 +449,7 @@ fn save_approval(state: State<AppState>, request: String) -> Result<config::Coun
 /// Settings → Tools: the catalog of not-bundled tools, with install state and pinned commands.
 #[tauri::command]
 fn tool_catalog() -> Vec<toolbox::CatalogEntry> {
-    toolbox::catalog(data_dir().as_deref())
+    toolbox::catalog()
 }
 
 /// Settings → Tools → Network displays: the human's saved TVs, monitors and other screens.
@@ -1809,6 +1808,24 @@ async fn github_projects(root: String) -> Result<Vec<project_tree::GithubProject
         .map_err(|e| e.to_string())?
 }
 
+/// All repositories owned by the signed-in GitHub user, with any matching local workspaces.
+#[tauri::command]
+async fn github_account_projects(
+    state: State<'_, AppState>,
+    workspace: Option<std::path::PathBuf>,
+) -> Result<Vec<project_tree::GithubAccountProject>, String> {
+    project_tree::github_account_projects(&state.engine.data, workspace).await
+}
+
+#[tauri::command]
+async fn github_project_ci(
+    state: State<'_, AppState>,
+    github: String,
+    branch: String,
+) -> Result<ci::CiStatus, String> {
+    ci::github_project_status(&state.engine.data, &github, &branch).await
+}
+
 /// GitHub checks for the active projects in this folder: passing, failing or still running.
 #[tauri::command]
 async fn ci_status(workspace: Option<String>) -> Vec<ci::CiStatus> {
@@ -1902,26 +1919,6 @@ fn system_pressure() -> pressure::SystemPressure {
 #[tauri::command]
 async fn wifi_status() -> Result<wifi::WifiStatus, String> {
     tokio::task::spawn_blocking(wifi::sample).await.map_err(|e| e.to_string())
-}
-
-/// Read-only spyware scan scheduling. The external scanner is installed only after a separate,
-/// exact human approval; these commands merely configure and observe the adapter.
-#[tauri::command]
-fn security_scan_status(state: State<AppState>) -> security_scan::ScanStatus {
-    state.security.status()
-}
-
-#[tauri::command]
-fn security_scan_save(
-    state: State<AppState>,
-    settings: security_scan::ScanSettings,
-) -> Result<security_scan::ScanStatus, String> {
-    state.security.save_settings(settings)
-}
-
-#[tauri::command]
-fn security_scan_run(state: State<AppState>) -> Result<security_scan::ScanStatus, String> {
-    state.security.request_run()
 }
 
 /// Fetches the Bing wallpaper from `index` days ago (0 or omitted = today) and caches it locally,
@@ -2365,7 +2362,6 @@ pub fn run() {
                 tauri::async_runtime::spawn(task);
             });
             let engine = Arc::new(Engine::open(&data, ui, spawn)?);
-            let security = security_scan::Scanner::open(&data);
             let transcription = Arc::new(transcription::Transcriber::open(&data));
             announce_update(&engine, &data);
             // End AI turns orphaned by a force-quit or freeze, then resume them. Off the setup
@@ -2380,7 +2376,6 @@ pub fn run() {
             }
             // Keeps the window in step with the terminal command.
             tauri::async_runtime::spawn(engine.clone().watch(true));
-            tauri::async_runtime::spawn(security.clone().watch(engine.clone()));
             // Reads each active project's GitHub checks and posts a note when they finish.
             tauri::async_runtime::spawn(ci::watch(engine.clone()));
             // Carries the newest conversation to and from Signal once setup is verified.
@@ -2401,7 +2396,7 @@ pub fn run() {
                     }
                 });
             }
-            app.manage(AppState { engine, security, transcription, live });
+            app.manage(AppState { engine, transcription, live });
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
             let history_emitter = emitter.clone();
@@ -2579,9 +2574,6 @@ pub fn run() {
             set_local_model_host,
             system_pressure,
             wifi_status,
-            security_scan_status,
-            security_scan_save,
-            security_scan_run,
             messaging_status,
             signal_relay_status,
             messaging_config,
@@ -2593,6 +2585,8 @@ pub fn run() {
             project_versions,
             project_tree,
             github_projects,
+            github_account_projects,
+            github_project_ci,
             ci_status,
             ci_status_of,
             ingest_repo,

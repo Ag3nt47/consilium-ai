@@ -21,15 +21,29 @@ export function validateModuleFiles(paths, rule) {
     : null;
 }
 
+/** Return the official release page for a built-in status card. */
+export function builtinModuleReleaseUrl(id) {
+  switch (id) {
+    case "angerona-mini-scanner":
+      return "https://github.com/Ag3nt47/Angerona-Mini-Scanner/releases/latest";
+    case "optimus-status":
+      return "https://github.com/Ag3nt47/Optimus/releases/latest";
+    default:
+      return null;
+  }
+}
+
 /** Wrap a local workflow prompt in stable provenance before sending it to the council. */
 export function moduleLaunchPrompt(module, action) {
   const lines = [
     `MODULE: ${module.name} (${module.id}@${module.version})`,
     `ACTION: ${action.name} (${action.id})`,
-    "This workflow came from a locally installed Consilium module. Follow normal permissions and approval gates.",
+    module.builtin
+      ? "Consilium supplies this built-in workflow. Follow normal permissions and approval gates."
+      : "This workflow came from a locally installed Consilium module. Follow normal permissions and approval gates.",
   ];
   if (module.connector) {
-    const state = ["running", "installed", "not_installed"].includes(module.connector.state)
+    const state = ["running", "installed", "portable_ready", "not_installed"].includes(module.connector.state)
       ? module.connector.state
       : "unknown";
     const evidence = {

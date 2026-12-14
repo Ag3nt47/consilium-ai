@@ -30,6 +30,12 @@ export interface GithubProject {
   github: string;
 }
 
+export interface GithubAccountProject {
+  github: string;
+  branch: string;
+  path: string | null;
+}
+
 export interface ProjectEntry {
   name: string;
   path: string;
@@ -52,7 +58,7 @@ export interface ModuleAction {
 
 export interface ModuleConnectorStatus {
   adapter: string;
-  state: "not_installed" | "installed" | "running";
+  state: "not_installed" | "installed" | "portable_ready" | "running";
   installed: boolean;
   running: boolean;
   version: string | null;
@@ -122,6 +128,7 @@ export interface InstalledModule {
   description: string;
   connector?: ModuleConnectorStatus | null;
   package?: InstalledModulePackage | null;
+  builtin?: boolean;
   actions: ModuleAction[];
 }
 
@@ -495,22 +502,6 @@ export type PeerResourceReport = {
   model_capabilities?: { agent: string; model: string; runner: string }[];
 };
 
-export interface SecurityScanStatus {
-  installed: boolean;
-  verified: boolean;
-  tool_path: string;
-  enabled: boolean;
-  interval_hours: number;
-  auto_remove_malicious_extensions: boolean;
-  running: boolean;
-  last_started_ms: number;
-  last_finished_ms: number;
-  last_exit_code: number | null;
-  last_summary: string;
-  last_report: string | null;
-  paused_reason: string;
-}
-
 export interface TokenUsage {
   input_tokens: number;
   output_tokens: number;
@@ -873,6 +864,10 @@ const appApi = {
   /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
   githubProjects: (root: string) => invoke<GithubProject[]>("github_projects", { root }),
+  githubAccountProjects: (workspace: string | null) =>
+    invoke<GithubAccountProject[]>("github_account_projects", { workspace }),
+  githubProjectCi: (github: string, branch: string) =>
+    invoke<CiStatus>("github_project_ci", { github, branch }),
   /** GitHub checks for the chooser's project rows (their status dots). */
   ciStatusOf: (workspace: string, paths: string[]) => invoke<CiStatus[]>("ci_status_of", { workspace, paths }),
   /** Restarts Consilium on this computer, targeted linked computers, or all computers. */
@@ -976,13 +971,6 @@ const appApi = {
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
   peerResources: () => invoke<Record<string, PeerResourceReport>>("get_peer_resources"),
-  securityScanStatus: () => invoke<SecurityScanStatus>("security_scan_status"),
-  securityScanSave: (settings: {
-    enabled: boolean;
-    interval_hours: number;
-    auto_remove_malicious_extensions?: boolean;
-  }) => invoke<SecurityScanStatus>("security_scan_save", { settings }),
-  securityScanRun: () => invoke<SecurityScanStatus>("security_scan_run"),
   messagingStatus: () => invoke<ConnectorStatus[]>("messaging_status"),
   signalRelayStatus: () => invoke<SignalRelayStatus>("signal_relay_status"),
   /** Messaging settings, phone number masked. */

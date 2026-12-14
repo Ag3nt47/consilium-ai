@@ -5,13 +5,24 @@
 //! permissions and approval gates still decide whether anything is run.
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use sysinfo::System;
 
 const ANGERONA: &str = "angerona";
+pub(crate) const ANGERONA_MINI_SCANNER: &str = "angerona-mini-scanner";
+const MINI_SCANNER_WINDOWS_ASSET: &str = "Angerona-Mini-Scanner-windows-x64.exe";
+// Published by Ag3nt47/Angerona-Mini-Scanner in mini-scanner-v1.1.3 (GitHub asset 876055458).
+const MINI_SCANNER_WINDOWS_VERSION: &str = "1.1.3";
+const MINI_SCANNER_WINDOWS_BYTES: u64 = 47_387_012;
+const MINI_SCANNER_WINDOWS_SHA256: [u8; 32] = [
+    0x19, 0x67, 0xa9, 0x95, 0x6f, 0x83, 0x8b, 0x6b, 0x1a, 0x33, 0x4c, 0xeb, 0x9e, 0xdb, 0x68, 0xb8,
+    0x0c, 0x60, 0x57, 0x82, 0x3d, 0xa4, 0xe7, 0xbc, 0xd1, 0x24, 0x3e, 0x6e, 0x56, 0x05, 0x89, 0x8c,
+];
 const JARVIS: &str = "jarvis";
 const FIXED_JARVIS_WINDOWS_ENTRY: &str = r"D:\J.A.R.V.I.S\App\JARVIS.exe";
 const OPTIMUS: &str = "optimus";
@@ -55,16 +66,90 @@ struct JarvisInstallation {
 }
 
 pub fn known(adapter: &str) -> bool {
-    matches!(adapter, ANGERONA | JARVIS | OPTIMUS)
+    matches!(adapter, ANGERONA | ANGERONA_MINI_SCANNER | JARVIS | OPTIMUS)
 }
 
 pub fn status(adapter: &str) -> Result<ConnectorStatus, String> {
     match adapter {
         ANGERONA => Ok(angerona_status()),
+        ANGERONA_MINI_SCANNER => Ok(mini_scanner_status()),
         JARVIS => Ok(jarvis_status()),
         OPTIMUS => Ok(optimus_status()),
         _ => Err(format!("unsupported module connector adapter `{adapter}`")),
     }
+}
+
+fn mini_scanner_status() -> ConnectorStatus {
+    let platform = std::env::consts::OS;
+    let staged = if platform == "windows" {
+        std::env::var_os("LOCALAPPDATA").map(|base| {
+            PathBuf::from(base)
+                .join("Consilium")
+                .join("tools")
+                .join(ANGERONA_MINI_SCANNER)
+                .join(MINI_SCANNER_WINDOWS_ASSET)
+        })
+    } else {
+        None
+    };
+    let verified = staged.as_ref().filter(|path| {
+        verified_portable_file(path, MINI_SCANNER_WINDOWS_BYTES, &MINI_SCANNER_WINDOWS_SHA256)
+    });
+    let running = verified.is_some_and(|entry| {
+        process_inventory(None).iter().any(|process| {
+            process.executable.as_ref().is_some_and(|path| same_path(path, entry))
+        })
+    });
+    let (state, note) = if verified.is_some() {
+        (
+            if running { "running" } else { "portable_ready" },
+            "The staged Windows portable release matches the GitHub asset checksum.",
+        )
+    } else if staged.as_ref().is_some_and(|path| path.exists()) {
+        ("not_installed", "The staged Windows file does not match the v1.1.3 GitHub release.")
+    } else if platform == "windows" {
+        (
+            "not_installed",
+            r"To detect it, save the v1.1.3 Windows x64 EXE in %LOCALAPPDATA%\Consilium\tools\angerona-mini-scanner.",
+        )
+    } else {
+        ("not_installed", "Open GitHub releases for this platform. Local detection is available on Windows.")
+    };
+    ConnectorStatus {
+        adapter: ANGERONA_MINI_SCANNER.into(),
+        state: state.into(),
+        installed: verified.is_some(),
+        running,
+        version: verified.map(|_| MINI_SCANNER_WINDOWS_VERSION.into()),
+        executable: verified.map(|entry| entry.display().to_string()),
+        supported_controls: vec!["inspect-status".into()],
+        supported_updates: vec!["Official Angerona Mini Scanner GitHub releases".into()],
+        note: note.into(),
+    }
+}
+
+fn verified_portable_file(path: &Path, expected_size: u64, expected_digest: &[u8]) -> bool {
+    if !ordinary_file(path)
+        || !std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == expected_size)
+    {
+        return false;
+    }
+    let Ok(file) = File::open(path) else { return false };
+    let mut bytes = file.take(expected_size + 1);
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut length = 0;
+    loop {
+        match bytes.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                digest.update(&buffer[..count]);
+                length += count as u64;
+            }
+            Err(_) => return false,
+        }
+    }
+    length == expected_size && &digest.finalize()[..] == expected_digest
 }
 
 fn angerona_status() -> ConnectorStatus {
@@ -1046,6 +1131,24 @@ mod tests {
             "consilium-optimus-connector-{}",
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[test]
+    fn mini_scanner_requires_the_exact_release_bytes() {
+        let directory = temp_directory();
+        std::fs::create_dir_all(&directory).unwrap();
+        let asset = directory.join(MINI_SCANNER_WINDOWS_ASSET);
+        let contents = b"test portable release";
+        let digest = Sha256::digest(contents);
+        std::fs::write(&asset, contents).unwrap();
+        assert!(verified_portable_file(&asset, contents.len() as u64, &digest[..]));
+        assert!(!verified_portable_file(&asset, contents.len() as u64 + 1, &digest[..]));
+        assert!(!verified_portable_file(
+            &asset,
+            contents.len() as u64,
+            &MINI_SCANNER_WINDOWS_SHA256,
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     fn packaged(root: &Path, version: &str) -> PathBuf {

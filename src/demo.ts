@@ -421,40 +421,6 @@ export const demoApi = {
     connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400,
     ethernet: { connected: true, link_mbps: 1000 },
   }),
-  securityScanStatus: async () => ({
-    installed: false,
-    verified: false,
-    tool_path: "~/Library/Application Support/Consilium/security/zero-breach/zero-breach-toolkit.py",
-    enabled: true,
-    interval_hours: 168,
-    auto_remove_malicious_extensions: true,
-    running: false,
-    last_started_ms: 0,
-    last_finished_ms: 0,
-    last_exit_code: null,
-    last_summary: "",
-    last_report: null,
-    paused_reason: "Waiting for the approved Zero Breach install.",
-  }),
-  securityScanSave: async (settings: {
-    enabled: boolean;
-    interval_hours: number;
-    auto_remove_malicious_extensions?: boolean;
-  }) => ({
-    installed: false,
-    verified: false,
-    tool_path: "~/Library/Application Support/Consilium/security/zero-breach/zero-breach-toolkit.py",
-    auto_remove_malicious_extensions: true,
-    ...settings,
-    running: false,
-    last_started_ms: 0,
-    last_finished_ms: 0,
-    last_exit_code: null,
-    last_summary: "",
-    last_report: null,
-    paused_reason: settings.enabled ? "Waiting for the approved Zero Breach install." : "Background scans are off.",
-  }),
-  securityScanRun: async () => { throw new Error("Zero Breach isn't installed in the demo"); },
   setMember: async () => undefined,
   setAccess: async () => undefined,
   setWorkspace: async () => conversations[0],
@@ -650,7 +616,7 @@ export const demoApi = {
   releaseCheckRequested: async () => false,
   requestPeerUpdate: async () => 0,
   projectTree: async (_workspace: string | null, path?: string) =>
-    path
+    path && path !== _workspace
       ? [{ name: "src", path: `${path}/src`, repo: false, github: null, has_children: true, worktrees: [] }]
       : [
           { name: "consilium-ai", path: "/demo/consilium-ai", repo: true, github: "demo/consilium-ai", has_children: true, worktrees: ["/demo/consilium-fix"] },
@@ -661,6 +627,15 @@ export const demoApi = {
     { path: "/demo/consilium-ai", github: "demo/consilium-ai" },
     { path: "/demo/glass-tv", github: "demo/glass-tv" },
   ],
+  githubAccountProjects: async () => [
+    { path: "/demo/consilium-ai", github: "demo/consilium-ai", branch: "main" },
+    { path: "/demo/glass-tv", github: "demo/glass-tv", branch: "main" },
+    { path: null, github: "demo/remote-project", branch: "main" },
+  ],
+  githubProjectCi: async (github: string, branch: string) => ({
+    project: github, path: `https://github.com/${github}`, branch, commit: "9a2f1b0",
+    state: "pass", failed: [], runs: 2, url: null, detail: null, checked_at: Date.now(),
+  }),
   ciStatusOf: async (_workspace: string, paths: string[]) =>
     paths.map((path, i) => ({
       project: path.split("/").pop() ?? path, path, branch: "main", commit: i ? "4c1d2e9" : "9a2f1b0",

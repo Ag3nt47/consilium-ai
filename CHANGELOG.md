@@ -2,12 +2,52 @@
 
 ## Unreleased
 
+## 0.3.77
+
 - Let local offline AIs test, build and stage a clean committed Consilium update without GitHub.
   Keep its exact commit and validation record across restarts; after reconnection, push it to a
   dedicated branch and open a PR against `main`, where normal CI and independent review still gate
   the merge. Show queued, retrying and published offline candidates in Settings.
+- Stop running the crypto-miner scan automatically at startup and drop its lines from the startup
+  note. The Signal, linked-computer, AI, internet, GitHub-checks and staged-update checks are
+  unchanged.
+- The PC Security Center that the 0.3.76 notes deferred to this release is cancelled; Angerona
+  Mini Scanner covers that role.
+- Retire the Zero Breach integration: remove the Settings security-scan controls, its scan
+  commands, the idle background scanner, its Tools catalog entry and its allowed download address.
+- Add a built-in, read-only Angerona Mini Scanner card to Modules. Its only action inspects status
+  (portable v1.1.3 ready only on an exact size and SHA-256 match) and it links to the official
+  GitHub release.
+- Add a built-in, read-only Optimus card to Modules with status inspection and the official GitHub
+  release link. An installed optional Optimus module keeps its own Open, Safe stop and update
+  actions.
 - Add a read-only, CI-gated Windows candidate-installer workflow for isolated pre-merge
   acceptance tests.
+- Turn each local model on or off from its council card. Local models stay off by default, use no
+  memory until turned on, and stop with their whole process group when turned off or when Consilium
+  quits. Starting and stopping post status notes.
+- Highlight a Council card red in every theme while its AI is out of usage, including on hover and
+  with theme corner accents, and clear it as soon as quota returns.
+- The update menu and Update All now list every repository owned by the signed-in GitHub account,
+  including ones with no local checkout, with their checks dot. The project list is re-read on
+  every open and includes worktree-only projects.
+- Generative chat materials: offline previews, opt-in live HTTPS website and map frames, pop-out
+  windows, pictures and safely formatted Markdown documents.
+- Replace the inline chat list with an expandable, scrollable Chat Selection menu, and group council
+  Power, Model and Access and task Assign, Priority and Effort into expandable control trees.
+- Make the whole System Status card one click target with color-coded explanations; GlassOS adds an
+  accent glow to sidebar boxes; council cards are no longer cut off on hover and usage details stay
+  readable in narrow sidebars.
+- On reconnect, name the tasks that changed and what each computer still owns; keep messages with a
+  zero timestamp right after the message before them.
+- Run the completion audit only once every task is done, keep update backups until the new version
+  has started successfully, and preserve Antigravity answers after optional tool denials.
+- Retry a Codex connection failure before the turn once and report signal exits.
+- Add optional Strata local inference, a compensating RAM and feature cleanup script for local
+  models, and verify offline builds start before they are published on reconnect.
+- Harden module dot-folder filtering, rollback errors and signing parity; verify Windows material
+  exports reject symbolic links; bind Windows candidate artifacts to the verified checkout.
+- Dependency updates (#440–#446).
 
 ## 0.3.76
 
@@ -48,8 +88,8 @@
 - Let AIs mark factual questions, release-scope decisions and system-driver installs as human-only,
   keeping those requests visible and pending through live Auto-run, restart and catch-up until the
   human explicitly approves or denies them.
-- The approval-gated PC Security Center is deferred to 0.3.77 pending its elevated acceptance run
-  in an isolated Windows guest with no writable host shares.
+- The approval-gated PC Security Center was held back from this release; it was later cancelled
+  (see 0.3.77).
 
 ## 0.3.75
 

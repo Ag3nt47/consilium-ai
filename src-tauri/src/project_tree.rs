@@ -158,6 +158,65 @@ pub struct GithubProject {
     pub github: String,
 }
 
+/// A repository owned by the signed-in GitHub user. A checkout is optional.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GithubAccountProject {
+    pub github: String,
+    pub branch: String,
+    pub path: Option<String>,
+}
+
+pub async fn github_account_projects(
+    data: &Path,
+    workspace: Option<PathBuf>,
+) -> Result<Vec<GithubAccountProject>, String> {
+    let slugs = crate::ci::github_output(data, &[
+        "api", "--hostname", "github.com", "--paginate",
+        "/user/repos?affiliation=owner&per_page=100", "--jq", ".[] | [.full_name, .default_branch] | @tsv",
+    ]).await?;
+    let local = tokio::task::spawn_blocking(move || {
+        let Some(root) = workspace.and_then(|path| std::fs::canonicalize(path).ok()) else {
+            return Vec::new();
+        };
+        let mut projects = github_projects(&root).unwrap_or_default();
+        if let Some(github) = github_of(&worktree_main(&root).unwrap_or_else(|| root.join(".git"))) {
+            projects.push(GithubProject { github, path: root.to_string_lossy().into_owned() });
+        }
+        projects
+    })
+    .await
+    .map_err(|_| "Could not look up local project folders.")?;
+    Ok(account_projects(&slugs, local))
+}
+
+pub(crate) fn valid_slug(github: &str) -> bool {
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    };
+    github.split_once('/').is_some_and(|(owner, name)| valid(owner) && valid(name))
+}
+
+fn account_projects(slugs: &str, local: Vec<GithubProject>) -> Vec<GithubAccountProject> {
+    let paths: std::collections::HashMap<_, _> =
+        local.into_iter().map(|entry| (entry.github.to_ascii_lowercase(), entry.path)).collect();
+    let mut projects = std::collections::BTreeMap::new();
+    for (github, branch) in slugs.lines().filter_map(|line| line.split_once('\t')) {
+        if !valid_slug(github) {
+            continue;
+        }
+        let key = github.to_ascii_lowercase();
+        projects.entry(key.clone()).or_insert_with(|| GithubAccountProject {
+            github: github.to_string(),
+            branch: branch.to_string(),
+            path: paths.get(&key).cloned(),
+        });
+    }
+    projects.into_values().collect()
+}
+
 /// Folder levels below the root searched for projects (root's children are level 1).
 const INVENTORY_DEPTH: usize = 2;
 /// Directory entries examined in total, and projects listed, at most (more is an error).
@@ -268,6 +327,23 @@ pub fn github_projects(root: &Path) -> Result<Vec<GithubProject>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_projects_include_repositories_without_a_checkout() {
+        let local = vec![
+            GithubProject { path: "/work/app".into(), github: "owner/App".into() },
+            GithubProject { path: "/work/external".into(), github: "other/External".into() },
+        ];
+        let projects = account_projects(
+            "Owner/App\tmain\nowner/app\tmain\nOwner/.github\tdefault\nOwner/Remote\ttrunk\ninvalid/../path\tmain\n",
+            local,
+        );
+        assert_eq!(projects, vec![
+            GithubAccountProject { github: "Owner/.github".into(), branch: "default".into(), path: None },
+            GithubAccountProject { github: "Owner/App".into(), branch: "main".into(), path: Some("/work/app".into()) },
+            GithubAccountProject { github: "Owner/Remote".into(), branch: "trunk".into(), path: None },
+        ]);
+    }
 
     #[test]
     fn reads_github_slugs_from_origin_only() {
