@@ -79,15 +79,13 @@ fn run(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn quiet_command(program: &Path) -> Command {
-    let command = Command::new(program);
+    let mut command = Command::new(program);
+    command.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut command = command;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        return command;
     }
-    #[cfg(not(windows))]
     command
 }
 
@@ -100,7 +98,6 @@ fn run_with_timeout(program: &Path, dir: &Path, args: &[&str], timeout: Duration
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -134,7 +131,6 @@ pub(crate) async fn github_output(data: &Path, args: &[&str]) -> Result<String, 
         .current_dir(data)
         .args(args)
         .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null())
         .kill_on_drop(true);
     let output = tokio::time::timeout(GH_TIMEOUT, command.output())
         .await
