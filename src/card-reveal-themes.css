@@ -296,8 +296,8 @@
 }
 
 @keyframes card-reveal-trace-tip {
-  from { inset-inline-start: 0; opacity: 1; }
-  to { inset-inline-start: calc(100% - 4px); opacity: 1; }
+  from { left: 0; opacity: 1; }
+  to { left: calc(100% - 4px); opacity: 1; }
 }
 
 @keyframes card-reveal-module-flash {
