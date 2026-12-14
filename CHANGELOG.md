@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.3.78
+
+- Show working AI names and activities as color-coded text in Explainability. Hide Ask chips for
+  local models while they are off or starting and restore them when the models are ready.
+- Glow on hover across the System Status card and expand it to show PC pressure, Wi-Fi and
+  Ethernet details together.
+- Keep receiving PeerLink messages while an outgoing write stalls and preserve their delivery
+  order when routes overlap.
+- Stop the Syncing indicator when a linked computer disconnects, and group repeated reconnect
+  notices during brief connection drops.
+
 ## 0.3.77
 
 - Let local offline AIs test, build and stage a clean committed Consilium update without GitHub.
