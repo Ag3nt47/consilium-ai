@@ -9,7 +9,7 @@ test("council member boxes get the shared hover glow, but not while a control in
 });
 
 test("council member boxes animate the glow like other boxes and respect reduced motion", () => {
-  assert.match(css, /\.thinking, \.request, \.agent, \.system-status, textarea, select,\s+input:not/);
+  assert.match(css, /\.agent \{ transition: box-shadow 0\.15s ease; \}/);
   assert.match(css, /prefers-reduced-motion: reduce\) \{\s+:is\([^)]*\.agent[^)]*\) \{\s+transition: none;/);
 });
 test("the whole System Status box glows on hover like the council boxes", () => {

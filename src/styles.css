@@ -810,7 +810,7 @@ code {
   color: #f2b84b;
 }
 
-/* An AI with no usage left: red outline and a small italic "Exhausted" beside its name. */
+/* Exhausted and offline cards share an outline. Quota exhaustion also tints the surface. */
 .agent.agent-exhausted {
   border-color: var(--danger);
   box-shadow: 0 0 0 1px var(--danger) inset;
@@ -821,7 +821,7 @@ code {
   font-size: 10px;
   font-weight: 400;
   font-style: italic;
-  color: var(--danger);
+  color: var(--agent-exhausted-text, var(--danger));
 }
 
 /* A local offline model that is switched off: the same red outline, and its own Turn On switch. */
@@ -4782,7 +4782,7 @@ button.attachment {
    outline and glow; the negative margin keeps the cards where they were. */
 .sidebar .agent-list { padding: 4px; margin: -4px; }
 .sidebar .agent-list.scrolls { padding-right: 7px; }
-.sidebar .agent:hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) { box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent), 0 0 4px color-mix(in srgb, var(--accent) 45%, transparent); }
+.sidebar .agent:hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) { box-shadow: 0 0 0 1px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 70%, transparent), 0 0 4px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 45%, transparent); }
 .conversations { min-height: min(56px, 8vh); }
 @media (max-height: 820px) {
   .sidebar { gap: 8px; padding-top: 10px; padding-bottom: 10px; }
@@ -5267,10 +5267,11 @@ button.attachment {
 /* Hover glow: the box, council member or button under the pointer gets a glowing outline in the theme's accent
    colour. A box that contains a hovered button or chip stays quiet, so only the item under the
    pointer glows. Disabled buttons don't glow. */
-:is(.btn, .chip, .pv-tab, .task-pill, .conv, .msg, .note, .thinking, .request, .agent, .system-status, textarea, select,
+:is(.btn, .chip, .pv-tab, .task-pill, .conv, .msg, .note, .thinking, .request, .system-status, textarea, select,
     input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])) {
   transition: box-shadow 0.15s ease, border-color 0.15s ease, background 0.15s, transform 0.05s;
 }
+.agent { transition: box-shadow 0.15s ease; }
 :is(.btn, .chip, .pv-tab, .task-pill, .conv, .system-status, textarea, select,
     input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])):hover:not(:disabled),
 :is(.msg, .note, .thinking, .request, .agent):hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) {
@@ -5627,18 +5628,18 @@ button.attachment {
 
 [data-theme="glass"] .agent {
   padding: 10px 12px;
-  transition: border-color 220ms ease, box-shadow 220ms ease;
+  transition: box-shadow 220ms ease;
 }
 
 /* No lift on hover: a translated glass card inside the council's clipping scroller was torn by
    WebKit (right edge and lower half cut off while the pointer was over it), and its 44px drop
    shadow was clipped anyway. The glow stays small enough to fit the list's padding. */
 [data-theme="glass"] .sidebar .agent:hover:not(:has(:is(button, input, select, a):hover)) {
-  border-color: rgba(255, 255, 255, 0.28);
+  border-color: var(--agent-exhausted-border, rgba(255, 255, 255, 0.28));
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.25),
-    0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent),
-    0 0 6px color-mix(in srgb, var(--accent) 35%, transparent);
+    0 0 0 1px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 55%, transparent),
+    0 0 6px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 35%, transparent);
 }
 
 [data-theme="glass"] :is(.brand-version, .tokens-tag, .usage-label, .usage-forecast, .pc-pressure-val, .pc-pressure-sub, .wifi-strength, .when, .agent-load, .task-chip-count, .ci-badge, .pv-tab) {
@@ -5772,15 +5773,17 @@ button.attachment {
 
 [data-theme="netrunner"] :is(.agent, .msg, .thinking, .agent-progress, .system-status, .modal, .settings-pane, .task-pop, .command-box) {
   --hud-cut: 10px;
+  --hud-top-line: var(--agent-exhausted-border, var(--accent));
+  --hud-bottom-line: var(--agent-exhausted-border, #2eff7b);
   position: relative;
   border-radius: 0;
   border-color: #294047;
   background-color: rgba(12, 18, 22, 0.96);
   background-image:
-    linear-gradient(var(--accent), var(--accent)),
-    linear-gradient(var(--accent), var(--accent)),
-    linear-gradient(#2eff7b, #2eff7b),
-    linear-gradient(#2eff7b, #2eff7b);
+    linear-gradient(var(--hud-top-line), var(--hud-top-line)),
+    linear-gradient(var(--hud-top-line), var(--hud-top-line)),
+    linear-gradient(var(--hud-bottom-line), var(--hud-bottom-line)),
+    linear-gradient(var(--hud-bottom-line), var(--hud-bottom-line));
   background-repeat: no-repeat;
   background-position: left top, left top, right bottom, right bottom;
   background-size: 13px 1px, 1px 13px, 13px 1px, 1px 13px;
@@ -5861,7 +5864,7 @@ button.attachment {
   box-shadow: inset 3px 0 0 #ffb000, 0 0 14px rgba(255, 176, 0, 0.14);
 }
 
-[data-theme="netrunner"] .agent-exhausted,
+[data-theme="netrunner"] .agent-local-off,
 [data-theme="netrunner"] .agent-frozen {
   border-color: #ff2a6d;
   background-color: #1a0c13;
@@ -5981,8 +5984,8 @@ button.attachment {
   content: "";
   position: absolute;
   inset: 0;
-  border-top: 1px solid rgba(0, 245, 212, 0.75);
-  border-bottom: 1px solid rgba(255, 42, 133, 0.74);
+  border-top: 1px solid var(--agent-exhausted-border, rgba(0, 245, 212, 0.75));
+  border-bottom: 1px solid var(--agent-exhausted-border, rgba(255, 42, 133, 0.74));
   border-radius: inherit;
   pointer-events: none;
   opacity: 0.72;
@@ -6040,6 +6043,17 @@ button.attachment {
   color: #ffd166;
   border-color: #ffd166;
   text-shadow: 0 0 7px rgba(255, 209, 102, 0.72);
+}
+
+.agent.agent-exhausted:not(.agent-local-off) {
+  --agent-exhausted-border: #ff7575;
+  --agent-exhausted-text: #ffc1c1;
+  border-color: var(--agent-exhausted-border);
+  background-color: #40191f;
+}
+
+.sidebar .agent.agent-exhausted:not(.agent-local-off):hover {
+  border-color: var(--agent-exhausted-border);
 }
 
 [data-theme="retro84"] :is(.usage-track, .pc-pressure-track, .task-progress) {
