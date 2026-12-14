@@ -29,7 +29,7 @@
       "additionalProperties": false,
       "required": ["adapter"],
       "properties": {
-        "adapter": { "enum": ["angerona", "jarvis", "optimus"] }
+        "adapter": { "enum": ["angerona", "angerona-mini-scanner", "jarvis", "optimus"] }
       }
     },
     "action": {

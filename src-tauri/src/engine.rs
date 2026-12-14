@@ -1710,7 +1710,7 @@ impl council::Host for RealHost {
         let handoff = self.store.handoff_path(conv);
         let mut elevated_commands = prompt::elevated_command_grants(&events, agent.id);
         // The Tools page's Install button: one pinned catalog install for the AI it was sent to.
-        if let Some(command) = prompt::catalog_install_grant(&events, agent.id, &self.data) {
+        if let Some(command) = prompt::catalog_install_grant(&events, agent.id) {
             elevated_commands.push(format!("{}{command}", prompt::INSTALL_GRANT_PREFIX));
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.

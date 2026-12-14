@@ -16,6 +16,15 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_MODULES: usize = 128;
 const MAX_ACTIONS: usize = 16;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
+const MINI_SCANNER_MANIFEST: &[u8] =
+    include_bytes!("../../examples/modules/angerona-mini-scanner/module.json");
+const OPTIMUS_STATUS_ID: &str = "optimus-status";
+const OPTIMUS_STATUS_MANIFEST: &[u8] =
+    include_bytes!("../builtin-modules/optimus-status.json");
+const BUILTIN_MODULES: [(&str, &[u8]); 2] = [
+    (crate::module_connectors::ANGERONA_MINI_SCANNER, MINI_SCANNER_MANIFEST),
+    (OPTIMUS_STATUS_ID, OPTIMUS_STATUS_MANIFEST),
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +74,7 @@ pub struct InstalledModule {
     pub name: String,
     pub version: String,
     pub description: String,
+    pub builtin: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connector: Option<crate::module_connectors::ConnectorStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,8 +101,43 @@ pub(crate) fn directory() -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-pub fn modules_catalog() -> Result<ModuleCatalog, String> {
-    catalog_in(&directory()?)
+pub async fn modules_catalog() -> Result<ModuleCatalog, String> {
+    let directory = directory()?;
+    tokio::task::spawn_blocking(move || catalog_in(&directory).map(with_builtin_modules))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+pub(crate) fn with_builtin_modules(mut catalog: ModuleCatalog) -> ModuleCatalog {
+    for (id, manifest) in BUILTIN_MODULES {
+        if catalog.modules.iter().any(|module| module.id == id) {
+            continue;
+        }
+        match parse_manifest_bytes(manifest, true) {
+            Ok(mut module) => {
+                module.builtin = true;
+                if id == OPTIMUS_STATUS_ID {
+                    if let Some(status) = &mut module.connector {
+                        status.note = if status.installed {
+                            "Consilium reads the local Optimus status."
+                        } else {
+                            "See GitHub releases for this platform."
+                        }.into();
+                        status.supported_controls = vec!["inspect-status".into()];
+                        status.supported_updates = vec!["Official Optimus GitHub releases".into()];
+                    }
+                }
+                catalog.modules.push(module);
+            }
+            Err(error) => catalog.issues.push(format!("{id}: {error}")),
+        }
+    }
+    catalog.modules.sort_by(|left, right| left.id.cmp(&right.id));
+    catalog
+}
+
+fn reserved_builtin_id(id: &str) -> bool {
+    BUILTIN_MODULES.iter().any(|(module_id, _)| *module_id == id)
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -212,6 +257,7 @@ fn validate(mut manifest: Manifest, folder: &str) -> Result<InstalledModule, Str
         name: manifest.name,
         version: manifest.version,
         description: manifest.description,
+        builtin: false,
         connector,
         package: None,
         actions: manifest.actions,
@@ -219,11 +265,18 @@ fn validate(mut manifest: Manifest, folder: &str) -> Result<InstalledModule, Str
 }
 
 pub(crate) fn validate_manifest_bytes(bytes: &[u8]) -> Result<InstalledModule, String> {
+    parse_manifest_bytes(bytes, false)
+}
+
+fn parse_manifest_bytes(bytes: &[u8], builtin: bool) -> Result<InstalledModule, String> {
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(format!("{MANIFEST} exceeds {MAX_MANIFEST_BYTES} bytes"));
     }
     let manifest = serde_json::from_slice::<Manifest>(bytes).map_err(|error| error.to_string())?;
     let folder = manifest.id.clone();
+    if !builtin && reserved_builtin_id(&folder) {
+        return Err(format!("Module id {folder} is reserved for a built-in module."));
+    }
     validate(manifest, &folder)
 }
 
@@ -289,6 +342,10 @@ pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
                 .push(format!("Ignored invalid module folder `{folder}`."));
             continue;
         }
+        if reserved_builtin_id(folder) {
+            catalog.issues.push(format!("Ignored {folder}: this module id is reserved."));
+            continue;
+        }
         match read_manifest(&entry.path().join(MANIFEST), folder) {
             Ok(mut module) => {
                 match crate::module_packages::verified_installed_metadata(
@@ -318,6 +375,42 @@ mod tests {
 
     fn temp_directory() -> PathBuf {
         std::env::temp_dir().join(format!("consilium-modules-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn app_catalog_preserves_local_optimus_and_adds_read_only_builtins() {
+        let directory = temp_directory();
+        for (id, manifest) in BUILTIN_MODULES {
+            let shadow = directory.join(id);
+            fs::create_dir_all(&shadow).unwrap();
+            fs::write(shadow.join(MANIFEST), manifest).unwrap();
+            assert!(validate_manifest_bytes(manifest).unwrap_err().contains("reserved"));
+        }
+        let local = directory.join("optimus");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(
+            local.join(MANIFEST),
+            include_bytes!("../../examples/modules/optimus/module.json"),
+        ).unwrap();
+
+        let catalog = with_builtin_modules(catalog_in(&directory).unwrap());
+        assert_eq!(catalog.modules.len(), 3);
+        assert_eq!(catalog.issues.iter().filter(|issue| issue.contains("reserved")).count(), 2);
+        let local = catalog.modules.iter().find(|module| module.id == "optimus").unwrap();
+        assert!(!local.builtin);
+        assert!(local.actions.iter().any(|action| action.id == "open"));
+        for (id, _) in BUILTIN_MODULES {
+            let module = catalog.modules.iter().find(|module| module.id == id).unwrap();
+            assert!(module.builtin);
+            assert_eq!(module.actions.len(), 1);
+            assert_eq!(module.actions[0].id, "inspect-status");
+            let status = module.connector.as_ref().unwrap();
+            assert_eq!(status.supported_controls, ["inspect-status"]);
+            assert_eq!(status.adapter, if id == OPTIMUS_STATUS_ID { "optimus" } else { id });
+            assert!(directory.join(id).join(MANIFEST).is_file());
+        }
+        assert_eq!(with_builtin_modules(catalog).modules.len(), 3);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     fn manifest(id: &str) -> String {

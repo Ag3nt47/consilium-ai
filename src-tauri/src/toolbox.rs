@@ -24,8 +24,7 @@ fn known_tools(os: &str) -> &'static [&'static str] {
 /// downloaded until the human approves the exact install command.
 struct CatalogTool {
     name: &'static str,
-    /// What to look for to tell whether it is installed: programs on the search path (any of
-    /// several, separated by `|`), or a file under Consilium's data folder (prefixed `data:`).
+    /// A program name (or several separated by `|`), or a host-specific detector.
     /// Empty when it can't be detected cheaply.
     detect: &'static str,
     source: &'static str,
@@ -41,13 +40,6 @@ const CATALOG: &[CatalogTool] = &[
 use it when the human wants AI traffic kept private. Python SDK: PyPI `anonrouter-confidential` (published \
 by AnonRouter, source github.com/anonrouter/anonrouter-sdk); needs Python 3.10 or newer; its `anonrouter-verify` command shows where it is installed (it may live in a \
 standalone Python rather than the system one). Never send keys or the human's details to it without approval",
-    },
-    CatalogTool {
-        name: "Zero Breach Toolkit",
-        detect: "data:security/zero-breach/zero-breach-toolkit.py",
-        source: "https://github.com/interplains/Zero-Breach-Toolkit",
-        about: "offline spyware and compromise scanner for macOS, Windows and Linux; Consilium's Security scans \
-run its pinned v3.0.2 standalone script only when the computer is idle",
     },
     CatalogTool {
         name: "REA (Reverse Engineer Anything)",
@@ -91,7 +83,7 @@ task needs native analysis",
 
 /// The exact, pinned install command for a catalog tool on `os`, when one is known. Tools without
 /// one are installed by asking an AI to find the right command and REQUEST it.
-fn install_for(name: &str, os: &str, data: Option<&Path>) -> Option<String> {
+fn install_for(name: &str, os: &str) -> Option<String> {
     let windows = os == "windows";
     match name {
         "AnonRouter" => Some(format!(
@@ -105,18 +97,6 @@ fn install_for(name: &str, os: &str, data: Option<&Path>) -> Option<String> {
         "Virtual Display Driver" if windows => Some(
             "winget install --id VirtualDrivers.Virtual-Display-Driver --exact --version 25.7.23 --source winget".into(),
         ),
-        "Zero Breach Toolkit" => {
-            let target = data?.join("security").join("zero-breach").join("zero-breach-toolkit.py");
-            let target = target.to_str()?;
-            if target.contains('"') {
-                return None;
-            }
-            Some(format!(
-                "{} -fL --create-dirs -o \"{target}\" \
-https://github.com/interplains/Zero-Breach-Toolkit/releases/download/v3.0.2/zero-breach-toolkit.py",
-                if windows { "curl.exe" } else { "curl" }
-            ))
-        }
         _ => None,
     }
 }
@@ -134,18 +114,17 @@ pub struct CatalogEntry {
     pub install_command: Option<String>,
 }
 
-fn detect(tool: &CatalogTool, dirs_: &[PathBuf], data: Option<&Path>) -> Option<PathBuf> {
-    match tool.detect.strip_prefix("data:") {
-        Some(rel) => data.map(|d| d.join(rel)).filter(|p| p.is_file()),
-        None if tool.detect == "special:sunshine" => crate::network_displays::find_sunshine(),
-        None if tool.detect == "special:virtual-display" => crate::network_displays::virtual_display_settings(),
-        None if tool.detect.is_empty() => None,
-        None => tool.detect.split('|').find_map(|name| present(name, dirs_)),
+fn detect(tool: &CatalogTool, dirs_: &[PathBuf]) -> Option<PathBuf> {
+    match tool.detect {
+        "special:sunshine" => crate::network_displays::find_sunshine(),
+        "special:virtual-display" => crate::network_displays::virtual_display_settings(),
+        "" => None,
+        names => names.split('|').find_map(|name| present(name, dirs_)),
     }
 }
 
 /// Every catalog tool with its install state and pinned install command on this computer.
-pub fn catalog(data: Option<&Path>) -> Vec<CatalogEntry> {
+pub fn catalog() -> Vec<CatalogEntry> {
     let dirs_ = search_dirs();
     let os = std::env::consts::OS;
     CATALOG
@@ -154,9 +133,9 @@ pub fn catalog(data: Option<&Path>) -> Vec<CatalogEntry> {
             name: tool.name.into(),
             source: tool.source.into(),
             about: tool.about.into(),
-            installed: detect(tool, &dirs_, data).map(|p| p.display().to_string()),
+            installed: detect(tool, &dirs_).map(|p| p.display().to_string()),
             detectable: !tool.detect.is_empty(),
-            install_command: install_for(tool.name, os, data),
+            install_command: install_for(tool.name, os),
         })
         .collect()
 }
@@ -167,27 +146,27 @@ pub fn catalog(data: Option<&Path>) -> Vec<CatalogEntry> {
 pub const CATALOG_INSTALL_PREFIX: &str = "Install from the tool catalog:";
 
 /// The install grant a human catalog-install message gives, if its command is a catalog command.
-pub fn catalog_install_grant(text: &str, data: Option<&Path>) -> Option<String> {
+pub fn catalog_install_grant(text: &str) -> Option<String> {
     let rest = text.trim().strip_prefix(CATALOG_INSTALL_PREFIX)?;
     let (_, encoded) = rest.rsplit_once(INSTALL_COMMAND_MARKER)?;
     let command: String = serde_json::from_str(encoded.trim()).ok()?;
-    catalog(data)
+    catalog()
         .into_iter()
         .any(|entry| entry.install_command.as_deref() == Some(command.as_str()))
         .then_some(command)
 }
 
-fn catalog_note(dirs_: &[PathBuf], data: Option<&Path>) -> String {
+fn catalog_note(dirs_: &[PathBuf]) -> String {
     let os = std::env::consts::OS;
     let lines: Vec<String> = CATALOG
         .iter()
         .map(|tool| {
-            let state = match detect(tool, dirs_, data) {
+            let state = match detect(tool, dirs_) {
                 Some(path) => format!("installed at {}", path.display()),
                 None if tool.detect.is_empty() => "install state unknown".to_string(),
                 None => "not installed".to_string(),
             };
-            let install = install_for(tool.name, os, data)
+            let install = install_for(tool.name, os)
                 .map(|c| format!(" Install command: `{c}`."))
                 .unwrap_or_default();
             format!("- {} ({}, {state}): {}.{install}", tool.name, tool.source, tool.about)
@@ -306,7 +285,7 @@ scripts. Consilium blocks an unapproved install and lets the approved command ru
 human's `Approved:`. After installing, verify the tool runs and record it with a REMEMBER: line (name, source, \
 path). If an install needs administrator rights, use the elevated-command request instead.\n\
 Package managers and tools on this {os} host: {have}.{missing}{catalog}",
-        catalog = catalog_note(dirs_, crate::data_dir().as_deref())
+        catalog = catalog_note(dirs_)
     )
 }
 
@@ -738,16 +717,12 @@ mod tests {
 
     #[test]
     fn catalog_install_grants_only_the_pinned_command() {
-        let data = PathBuf::from("/tmp/consilium-data");
         let rea = "npm install --global --ignore-scripts rea-agents@6.9.0";
         let msg = |c: &str| format!("{CATALOG_INSTALL_PREFIX} REA. {INSTALL_COMMAND_MARKER} {}", serde_json::to_string(c).unwrap());
-        assert_eq!(catalog_install_grant(&msg(rea), Some(&data)).as_deref(), Some(rea));
-        assert!(catalog_install_grant(&msg("npm install --global rea-agents"), Some(&data)).is_none());
-        assert!(catalog_install_grant(&format!("please {}", msg(rea)), Some(&data)).is_none());
-        let zb = catalog(Some(&data)).into_iter().find(|e| e.name == "Zero Breach Toolkit").unwrap();
-        let cmd = zb.install_command.unwrap();
-        assert!(cmd.contains("v3.0.2/zero-breach-toolkit.py") && cmd.contains("zero-breach-toolkit.py\""));
-        assert!(!zb.detectable || zb.installed.is_none());
+        assert_eq!(catalog_install_grant(&msg(rea)).as_deref(), Some(rea));
+        assert!(catalog_install_grant(&msg("npm install --global rea-agents")).is_none());
+        assert!(catalog_install_grant(&format!("please {}", msg(rea))).is_none());
+        assert!(catalog().iter().all(|entry| entry.name != "Zero Breach Toolkit"));
     }
 
     #[test]
@@ -761,14 +736,14 @@ mod tests {
         std::fs::write(bin.join(exe("anonrouter-verify")), "").unwrap();
         std::fs::write(opt.join("ghidra_12.2_PUBLIC").join(exe("ghidraRun")), "").unwrap();
         let dirs_: Vec<PathBuf> = subdirs(&opt).into_iter().flat_map(|d| [d.join("bin"), d]).collect();
-        let find = |name: &str| detect(CATALOG.iter().find(|t| t.name == name).unwrap(), &dirs_, None);
+        let find = |name: &str| detect(CATALOG.iter().find(|t| t.name == name).unwrap(), &dirs_);
         assert_eq!(find("AnonRouter"), Some(bin.join(exe("anonrouter-verify"))));
         assert_eq!(find("Ghidra"), Some(opt.join("ghidra_12.2_PUBLIC").join(exe("ghidraRun"))));
         assert_eq!(find("JADX"), None);
         let launcher = root.join("bin");
         std::fs::create_dir_all(&launcher).unwrap();
         std::fs::write(launcher.join(exe("analyzeHeadless")), "").unwrap();
-        assert_eq!(detect(CATALOG.iter().find(|t| t.name == "Ghidra").unwrap(), std::slice::from_ref(&launcher), None), Some(launcher.join(exe("analyzeHeadless"))));
+        assert_eq!(detect(CATALOG.iter().find(|t| t.name == "Ghidra").unwrap(), std::slice::from_ref(&launcher)), Some(launcher.join(exe("analyzeHeadless"))));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
