@@ -2841,10 +2841,11 @@ export default function App() {
     knownMembers.current = ids;
   }, [agents, members]);
 
-  // An AI that runs out of usage is switched off under Ask, and switched back on when its limit
-  // resets, unless the human changed that chip themselves in the meantime.
+  // An AI that runs out of usage, or a local model switched off in the council list, is switched
+  // off under Ask, and switched back on when its limit resets or the model is turned on again,
+  // unless the human changed that chip themselves in the meantime.
   const autoOff = useRef<Set<string>>(new Set());
-  const exhaustedKey = members.filter(isExhausted).map((m) => m.id).sort().join(",");
+  const exhaustedKey = members.filter((m) => isExhausted(m) || isLocalOffline(m)).map((m) => m.id).sort().join(",");
   useEffect(() => {
     const out = new Set(exhaustedKey ? exhaustedKey.split(",") : []);
     setTargets((t) => {
@@ -2870,7 +2871,7 @@ export default function App() {
     members.map((member) => member.id),
     targets,
     true,
-    members.filter(isExhausted).map((member) => member.id),
+    members.filter((member) => isExhausted(member) || isLocalOffline(member)).map((member) => member.id),
   );
   const composerRounds = () => composerRoundCount(prefs.showComposerTools, discuss, rounds);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
@@ -4691,10 +4692,12 @@ export default function App() {
                 {members.map((a) => (
                   <label
                     key={a.id}
-                    className={`chip chip-${a.id} ${targets.includes(a.id) ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}`}
-                    title={isExhausted(a) ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.` : undefined}
+                    className={`chip chip-${a.id} ${targets.includes(a.id) ? "on" : ""}${isExhausted(a) || isLocalOffline(a) ? " chip-exhausted" : ""}`}
+                    title={isLocalOffline(a)
+                      ? `${a.name} is switched off in the council list, so its chip is off too. Turn the model on there to ask it.`
+                      : isExhausted(a) ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.` : undefined}
                   >
-                    <input type="checkbox" checked={targets.includes(a.id)} onChange={() => toggleTarget(a.id)} />
+                    <input type="checkbox" checked={targets.includes(a.id)} disabled={isLocalOffline(a)} onChange={() => toggleTarget(a.id)} />
                     {a.name}
                     {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
                   </label>
