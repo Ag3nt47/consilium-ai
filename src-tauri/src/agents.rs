@@ -1724,7 +1724,7 @@ async fn execute(
     let model = reply_model(kind, &stdout);
     let reply = match kind {
         Kind::Codex => std::fs::read_to_string(reply_file).unwrap_or_default(),
-        Kind::ClaudeCode => claude_reply(&stdout, &stderr, succeeded)?,
+        Kind::ClaudeCode => claude_reply(&stdout, &stderr, succeeded, access)?,
         Kind::GeminiCli => match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
             Ok(v) => {
                 if let Some(msg) = v["error"]["message"].as_str() {
@@ -3303,12 +3303,33 @@ fn antigravity_reply(stdout: &str, succeeded: bool) -> Result<String, String> {
     Ok(text)
 }
 
-fn claude_reply(stdout: &str, stderr: &str, succeeded: bool) -> Result<String, String> {
+fn claude_denial_message(access: Access, denials: &[serde_json::Value]) -> String {
+    const KNOWN_TOOLS: &[&str] = &["Bash", "Edit", "Glob", "Grep", "PowerShell", "Read", "TodoWrite", "Write"];
+    let mode = match access {
+        Access::Chat => "Chat",
+        Access::Read => "Read",
+        Access::Edit => "Edit",
+        Access::Own => "Own",
+        Access::Unrestricted => "Unrestricted",
+    };
+    // Only fixed display names may reach the conversation. Tool names and denial payloads are untrusted.
+    let tools: std::collections::BTreeSet<_> = denials
+        .iter()
+        .map(|denial| {
+            let name = denial["tool_name"].as_str();
+            KNOWN_TOOLS.iter().copied().find(|&tool| name == Some(tool)).unwrap_or("unknown tool")
+        })
+        .collect();
+    let tools = tools.into_iter().collect::<Vec<_>>().join(", ");
+    format!("{CLAUDE_TOOL_DENIED} Access mode is {mode}. Denied tools include {tools}.")
+}
+
+fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> Result<String, String> {
     let Some(result) = claude_result(stdout) else {
         return Ok(String::new());
     };
-    if result["permission_denials"].as_array().is_some_and(|actions| !actions.is_empty()) {
-        return Err(CLAUDE_TOOL_DENIED.into());
+    if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
+        return Err(claude_denial_message(access, denials));
     }
     let text = result["result"].as_str().unwrap_or_default().to_string();
     if result["is_error"].as_bool() == Some(true) {
@@ -3873,6 +3894,40 @@ mod plan_tests {
     }
 
     #[test]
+    fn claude_denials_report_only_effective_access_and_recognized_tools() {
+        for (access, mode) in [
+            (Access::Chat, "Chat"),
+            (Access::Read, "Read"),
+            (Access::Edit, "Edit"),
+            (Access::Own, "Own"),
+            (Access::Unrestricted, "Unrestricted"),
+        ] {
+            for is_error in [false, true] {
+                let denied = serde_json::json!({
+                    "type": "result",
+                    "is_error": is_error,
+                    "result": "Partial command content",
+                    "permission_denials": [
+                        {"tool_name": "Read", "tool_input": {"file_path": "private path"}},
+                        {"tool_name": "Bash", "tool_input": {"command": "private command"}},
+                        {"tool_name": "Bash"},
+                        {"tool_name": "private custom name", "reason": "private reason"},
+                        {"tool_name": 42},
+                        null
+                    ],
+                }).to_string();
+                let streamed = format!("{{\"type\":\"assistant\",\"message\":{{}}}}\n{denied}");
+                for stdout in [&denied, &streamed] {
+                    assert_eq!(
+                        claude_reply(stdout, "private stderr", !is_error, access).unwrap_err(),
+                        format!("{CLAUDE_TOOL_DENIED} Access mode is {mode}. Denied tools include Bash, Read, unknown tool.")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn antigravity_reply_preserves_completed_answers_after_blocked_tools() {
         let streamed = r#"{"event":"step_update","step_update":{"text_delta":"Hello "}}
 {"event":"step_update","step_update":{"text_delta":"council"}}
@@ -3897,15 +3952,6 @@ mod plan_tests {
         let partial = r#"{"event":"step_update","step_update":{"text_delta":"Partial command content"}}
 {"event":"result","result":{"status":"ERROR","response":"Unfinished response","error":"NOT_FOUND (code 404): Requested entity was not found","denied_actions":[{"action":"command"}]}}"#;
         assert_eq!(antigravity_reply(partial, true).unwrap_err(), ANTIGRAVITY_TOOL_DENIED);
-        for is_error in [false, true] {
-            let denied = serde_json::json!({
-                "type": "result",
-                "is_error": is_error,
-                "result": "Partial command content",
-                "permission_denials": [{"tool_name":"Bash"}],
-            }).to_string();
-            assert_eq!(claude_reply(&denied, "", !is_error).unwrap_err(), CLAUDE_TOOL_DENIED);
-        }
         let failed = r#"{"event":"result","result":{"status":"ERROR","response":"","error":"authentication failed or timed out"}}"#;
         assert_eq!(antigravity_reply(failed, false).unwrap_err(), "authentication failed or timed out (ERROR)");
         let failed_after_text = r#"{"event":"step_update","step_update":{"text_delta":"Partial"}}
@@ -5099,6 +5145,11 @@ printf 'done' > "$out""#
         assert_eq!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.unwrap(), "hello from claude");
         let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":true,"result":"Not logged in"}'"#);
         assert_eq!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.unwrap_err(), "Not logged in");
+        let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":false,"result":"Partial reply","permission_denials":[{"tool_name":"Write"}]}'"#);
+        assert_eq!(
+            go(&p, Kind::ClaudeCode, Access::Edit, None, "s").await.unwrap_err(),
+            "Claude Code denied a tool call. Access mode is Chat. Denied tools include Write.",
+        );
     }
 
     #[tokio::test]
@@ -5178,9 +5229,9 @@ exit 7"#,
             ),
             (
                 Kind::ClaudeCode,
-                Access::Chat,
+                Access::Edit,
                 r#"{"type":"result","is_error":false,"result":"Partial command content","permission_denials":[{"tool_name":"Bash"}]}"#,
-                CLAUDE_TOOL_DENIED,
+                "Claude Code denied a tool call. Access mode is Edit. Denied tools include Bash.",
             ),
             (
                 Kind::Antigravity,
