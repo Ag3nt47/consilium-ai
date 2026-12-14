@@ -130,6 +130,14 @@ pub(super) fn probe() -> Option<EthernetStatus> {
 
 #[cfg(any(target_os = "macos", test))]
 fn parse_macos_ifconfig(output: &str) -> Option<EthernetStatus> {
+    /// Apple Virtualization (Docker Desktop, UTM), bridges and Apple Silicon's internal `anpi`
+    /// links can report an Ethernet type without being a wired port.
+    fn virtual_interface(name: &str) -> bool {
+        ["vmenet", "bridge", "anpi"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    }
+
     fn interface_header(line: &str) -> bool {
         !line.starts_with(char::is_whitespace)
             && line
@@ -140,7 +148,8 @@ fn parse_macos_ifconfig(output: &str) -> Option<EthernetStatus> {
     let mut lines = output.lines().peekable();
     let mut has_types = false;
     let mut links = Vec::new();
-    while lines.find(|line| interface_header(line)).is_some() {
+    while let Some(header) = lines.find(|line| interface_header(line)) {
+        let name = header.split_once(':').map_or("", |(name, _)| name);
         let mut kind = None;
         let mut status = None;
         let mut media = None;
@@ -157,7 +166,7 @@ fn parse_macos_ifconfig(output: &str) -> Option<EthernetStatus> {
             }
         }
         has_types |= kind.is_some();
-        if matches!(kind, Some("Ethernet" | "USB Ethernet")) {
+        if matches!(kind, Some("Ethernet" | "USB Ethernet")) && !virtual_interface(name) {
             let link = match status {
                 Some("active") => Some(EthernetStatus {
                     connected: true,
@@ -198,12 +207,21 @@ pub(super) fn probe() -> Option<EthernetStatus> {
 
     let mut links = Vec::new();
     for entry in fs::read_dir("/sys/class/net").ok()? {
-        let path = entry.ok()?.path().canonicalize().ok()?;
+        // Docker and Kubernetes add and remove veth links constantly, so one interface that
+        // vanishes mid-scan is skipped rather than hiding every other link's status.
+        let Some(path) = entry
+            .ok()
+            .and_then(|entry| entry.path().canonicalize().ok())
+        else {
+            continue;
+        };
         // Resolve class links before excluding interfaces such as bridges, veth, and VPNs.
         if !path.starts_with("/sys/devices") || path.starts_with("/sys/devices/virtual") {
             continue;
         }
-        let kind: u16 = attribute(&path, "type")?.parse().ok()?;
+        let Some(kind) = attribute(&path, "type").and_then(|kind| kind.parse::<u16>().ok()) else {
+            continue;
+        };
         if kind != libc::ARPHRD_ETHER
             || path.join("phy80211").exists()
             || path.join("wireless").exists()
@@ -299,6 +317,15 @@ mod tests {
         assert_eq!(
             parse_macos_ifconfig("en3: flags=8822\n\tstatus: active\n"),
             None
+        );
+        // Virtual Ethernet-typed links never count as a wired connection.
+        assert_eq!(
+            parse_macos_ifconfig(
+                "vmenet0: flags=8863\n\tstatus: active\n\ttype: Ethernet\n\
+                 anpi0: flags=8863\n\tstatus: active\n\ttype: Ethernet\n\
+                 en0: flags=8863\n\tstatus: active\n\ttype: Wi-Fi\n"
+            ),
+            Some(DISCONNECTED)
         );
         assert_eq!(
             macos_link_speed("autoselect (10Gbase-T <full-duplex>)"),

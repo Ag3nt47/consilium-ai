@@ -26,14 +26,17 @@ test("the whole System Status box is one hover and click target", () => {
   assert.doesNotMatch(box, /<button[^>]*className="pc-pressure"/, "PC pressure is no longer a separate button");
   assert.match(css, /\.system-status:hover \{/);
   assert.match(css, /:is\(\.btn, \.chip, \.pv-tab, \.task-pill, \.conv, \.system-status, textarea/, "hover glow covers the whole box");
-  assert.match(css, /^\.sidebar \.system-status\[aria-expanded="true"\],/m,
+  assert.match(css, /^\.sidebar \.system-status\[data-active="true"\],/m,
     "the expanded glow overrides theme frame styles while reading the details");
 });
 
 test("pointer hover opens a scrollable readout without opening the dialog or moving focus", () => {
   const preview = box.slice(box.indexOf("{!open && preview && createPortal("), box.indexOf("{open && createPortal("));
-  assert.match(box, /onPointerEnter=\{\(event\) => \{\s*if \(event\.pointerType !== "mouse" \|\| open\) return;\s*keepPreview\(\);\s*positionPreview\(\);/);
-  assert.match(box, /aria-expanded=\{open \|\| previewOpen\}/);
+  assert.match(box, /onPointerEnter=\{\(event\) => \{\s*if \(event\.pointerType !== "mouse" \|\| open\) return;\s*keepPreview\(\);[\s\S]*?enterTimer\.current = window\.setTimeout\(positionPreview, HOVER_OPEN_DELAY_MS\);/);
+  assert.match(box, /onPointerLeave=\{\(event\) => \{[\s\S]*?if \(event\.pointerType === "mouse"\) leavePreview\(\);/,
+    "leaving the card always starts the close timer, even before React re-renders");
+  assert.match(box, /aria-expanded=\{open\}/, "hover preview is not announced as an expanded dialog");
+  assert.match(box, /data-active=\{open \|\| previewOpen \? "true" : undefined\}/);
   assert.match(preview, /role="region"[\s\S]*onPointerEnter=\{keepPreview\}[\s\S]*onPointerLeave=\{leavePreview\}/);
   assert.doesNotMatch(preview, /aria-modal|autoFocus|modal-backdrop/);
   assert.match(css, /\.folder-panel\.system-status-preview \{[^}]*overflow-y: auto/);

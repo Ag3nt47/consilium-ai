@@ -5290,7 +5290,7 @@ button.attachment {
 }
 :is(.btn, .chip, .pv-tab, .task-pill, .conv, .system-status, textarea, select,
     input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])):hover:not(:disabled),
-.sidebar .system-status[aria-expanded="true"],
+.sidebar .system-status[data-active="true"],
 :is(.msg, .note, .thinking, .request, .agent):hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent),
@@ -5727,7 +5727,7 @@ button.attachment {
 }
 
 [data-theme="glass"] .sidebar :is(.system-status, .conv, .chat-select-btn, .btn, .btn.primary, .btn.on, .task-summary, .task-item, .task-current):hover:not(:disabled),
-[data-theme="glass"] .sidebar .system-status[aria-expanded="true"],
+[data-theme="glass"] .sidebar .system-status[data-active="true"],
 [data-theme="glass"] .chat-select-panel .conv:hover {
   border-color: color-mix(in srgb, var(--accent) 55%, rgba(255, 255, 255, 0.28));
   box-shadow:
@@ -5737,7 +5737,7 @@ button.attachment {
 }
 
 [data-theme="glass"] .sidebar .system-status:hover,
-[data-theme="glass"] .sidebar .system-status[aria-expanded="true"] {
+[data-theme="glass"] .sidebar .system-status[data-active="true"] {
   background:
     linear-gradient(145deg, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.03) 42%),
     var(--panel);

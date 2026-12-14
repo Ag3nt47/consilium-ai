@@ -1503,6 +1503,8 @@ function EthernetDetail({ ethernet }: { ethernet: WifiStatus["ethernet"] }) {
   );
 }
 
+const HOVER_OPEN_DELAY_MS = 150;
+
 /** Hover reveals the live readout without taking focus. Click or keyboard activation opens its dialog. */
 function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
   const [open, setOpen] = useState(false);
@@ -1510,16 +1512,19 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
   const trigger = useRef<HTMLButtonElement>(null);
   const previewPanel = useRef<HTMLDivElement>(null);
   const leaveTimer = useRef<number | undefined>(undefined);
+  const enterTimer = useRef<number | undefined>(undefined);
   const detailId = useId();
   const previewOpen = preview !== null;
 
   const keepPreview = () => window.clearTimeout(leaveTimer.current);
   const hidePreview = useCallback(() => {
     window.clearTimeout(leaveTimer.current);
+    window.clearTimeout(enterTimer.current);
     setPreview(null);
   }, []);
   const leavePreview = () => {
     keepPreview();
+    window.clearTimeout(enterTimer.current);
     // Leave enough time to cross the gap from the card to the floating readout.
     leaveTimer.current = window.setTimeout(hidePreview, 260);
   };
@@ -1583,6 +1588,10 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
       window.removeEventListener("pointerdown", onDown);
     };
   }, [open, previewOpen, close, hidePreview]);
+  useEffect(() => () => {
+    window.clearTimeout(leaveTimer.current);
+    window.clearTimeout(enterTimer.current);
+  }, []);
   if (!pressure && !wifi) return null;
   const pct = pressure ? Math.min(100, Math.max(0, pressure.percent)) : 0;
   const color = pressureColor(pct);
@@ -1659,16 +1668,20 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
         type="button"
         className="system-status"
         aria-haspopup="dialog"
-        aria-expanded={open || previewOpen}
+        aria-expanded={open}
         aria-controls={open || previewOpen ? detailId : undefined}
+        data-active={open || previewOpen ? "true" : undefined}
         aria-labelledby="system-status-title"
         onPointerEnter={(event) => {
           if (event.pointerType !== "mouse" || open) return;
           keepPreview();
-          positionPreview();
+          // A short hover delay keeps a pointer sweeping past the sidebar from flashing the readout.
+          window.clearTimeout(enterTimer.current);
+          enterTimer.current = window.setTimeout(positionPreview, HOVER_OPEN_DELAY_MS);
         }}
         onPointerLeave={(event) => {
-          if (event.pointerType === "mouse" && previewOpen) leavePreview();
+          // No previewOpen guard: a fast flick can leave before React re-renders, and closing is harmless.
+          if (event.pointerType === "mouse") leavePreview();
         }}
         onClick={() => { hidePreview(); setOpen(true); }}
       >
