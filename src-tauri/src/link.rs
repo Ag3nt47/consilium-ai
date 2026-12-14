@@ -2148,7 +2148,7 @@ impl Link {
             kept.push(b'\n');
             n += 1;
         }
-        write_private(&self.0.inbox_path, &kept)?;
+        write_private_whole(&self.0.inbox_path, &kept)?;
         Ok(n)
     }
     fn persist_outbox(&self, states: &HashMap<String, PeerState>) -> Result<(), String> {
@@ -3365,6 +3365,24 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
     drop(f);
     crate::store::replace_file(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Like `write_private`, but only ever renames the finished file into place. If the rename is
+/// refused, `path` keeps its old contents and the temporary file is removed. The inbox needs
+/// this: compaction runs on a background thread at startup, and a quit in the middle of an
+/// in-place rewrite could lose packets the sender already counts as delivered.
+fn write_private_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let written = (|| {
+        let mut f = open_private(&tmp, false)?;
+        f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
+        drop(f);
+        crate::store::rename_into_place(&tmp, path).map_err(|e| e.to_string())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 fn open_with_retry(options: &std::fs::OpenOptions, path: &Path) -> Result<std::fs::File, String> {

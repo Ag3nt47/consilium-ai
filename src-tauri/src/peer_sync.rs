@@ -50,6 +50,32 @@ pub use reconcile::{
     ConversationSyncStatus,
 };
 
+static REPLAY_NOTIFIER: OnceLock<Box<dyn Fn(Vec<String>) + Send + std::marker::Sync>> = OnceLock::new();
+
+/// Called once when the startup inbox replay has filed something, with the ids of the
+/// conversations it added to (never the events themselves, so a large recovery stays small).
+/// The window re-reads an affected open chat from disk, which also honours any retraction
+/// filed during the replay.
+pub fn set_replay_notifier(notify: Box<dyn Fn(Vec<String>) + Send + std::marker::Sync>) {
+    let _ = REPLAY_NOTIFIER.set(notify);
+}
+
+/// Publishes the conversations a replay touched when it drops, including after a panic.
+struct ReplayedChats(HashSet<String>);
+
+impl Drop for ReplayedChats {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut ids: Vec<String> = std::mem::take(&mut self.0).into_iter().collect();
+        ids.sort();
+        if let Some(notify) = REPLAY_NOTIFIER.get() {
+            notify(ids);
+        }
+    }
+}
+
 /// How many recently shared event ids are remembered, so an event shown twice is sent once.
 const RECENT: usize = 4096;
 /// Most messages accepted from one computer in any minute (by the time it sent them).
@@ -2507,15 +2533,17 @@ fn replay_inbox() {
     if let Some((s, link)) = SYNC.get().zip(crate::link_handle()) {
         let replayed = link.inbox();
         let mut failed = HashSet::new();
-        // The window may already have loaded a chat this replay adds to, so recovered messages go
-        // out on the history channel: it merges them into the open transcript and refreshes the
-        // chat list, without live-message speech. The batch publishes when it drops, including
-        // if a later packet panics.
-        let mut recovered = reconcile::HistoryBatch::new(reconcile::publish_history);
+        // The window may already have loaded a chat this replay adds to. Only the ids of the
+        // touched conversations go out when the replay ends, and the window re-reads an open one
+        // from disk: no uncapped event batch is serialized on its main thread, and a message
+        // retracted during the replay stays gone.
+        let mut recovered = ReplayedChats(HashSet::new());
         for p in &replayed {
             let name = link.peer_name(&p.node_id);
             match s.file(p, &name) {
-                Ok(Some(event)) => recovered.push(event),
+                Ok(Some(event)) => {
+                    recovered.0.insert(event.conversation);
+                }
                 Ok(None) => {}
                 Err(_) => {
                     failed.insert(p.id.clone());

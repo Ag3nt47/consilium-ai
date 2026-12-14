@@ -25,6 +25,7 @@ import {
   onActivity,
   onEvent,
   onHistory,
+  onInboxReplayed,
   onRetracted,
   onReconnectFocus,
   onReconnectSync,
@@ -2379,7 +2380,25 @@ export default function App() {
           setEvents((previous) => previous.filter((event) => event.id !== deleted.id));
         }
       }),
-    ]).then(([history, retracted]) => () => { history(); retracted(); });
+      // The startup inbox replay runs in the background and may file messages into the chat
+      // that is already open. Re-read it from disk rather than merging an event batch, so a
+      // message retracted during the replay stays gone; keep only live events newer than the
+      // file read.
+      onInboxReplayed((conversations) => {
+        void refreshAfterEvent();
+        const open = currentRef.current;
+        if (!open || !conversations.includes(open)) return;
+        api.load(open)
+          .then((loaded) => {
+            if (currentRef.current !== open) return;
+            loaded = orderConversationEvents(loaded);
+            const newest = loaded.reduce((max, event) => Math.max(max, event.seq), 0);
+            setEvents((previous) => mergeConversationEvents(loaded,
+              previous.filter((event) => event.conversation === open && event.seq > newest)));
+          })
+          .catch(() => undefined);
+      }),
+    ]).then(([history, retracted, replayed]) => () => { history(); retracted(); replayed(); });
     const un2 = onTurn((t) => {
       if (t.conversation === currentRef.current) {
         turnUpdatesRef.current += 1;

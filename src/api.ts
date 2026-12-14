@@ -1051,6 +1051,12 @@ export function onConversationSyncChanged(fn: () => void): Promise<UnlistenFn> {
   return listen("conversation-sync-changed", fn);
 }
 
+/** The startup inbox replay finished; payload is the ids of the conversations it added to. */
+export function onInboxReplayed(fn: (conversations: string[]) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<string[]>("consilium://inbox-replayed", (msg) => fn(msg.payload));
+}
+
 export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen<ChatEvent[]>("consilium://history", (msg) => fn(msg.payload));
