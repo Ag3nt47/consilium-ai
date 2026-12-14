@@ -2491,7 +2491,19 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
         }
     }));
     let _ = SYNC.set(s);
-    // Files anything saved in the inbox but not filed before the last quit or crash.
+    // Files anything saved in the inbox but not filed before the last quit or crash. `init` runs
+    // in the app's setup on the window's main thread, and a long-lived inbox can hold hundreds of
+    // megabytes (422 MB froze the Windows window for five minutes after the 0.3.77 update), so
+    // the replay runs on its own thread. Filing is idempotent (filed ids are saved with the
+    // mirrors), so a live packet filed meanwhile isn't filed twice.
+    let replay = std::thread::Builder::new().name("peer-inbox-replay".into()).spawn(replay_inbox);
+    if let Err(e) = replay {
+        eprintln!("peer sync: couldn't start the inbox replay thread ({e}); replaying inline");
+        replay_inbox();
+    }
+}
+
+fn replay_inbox() {
     if let Some((s, link)) = SYNC.get().zip(crate::link_handle()) {
         let replayed = link.inbox();
         let mut failed = HashSet::new();
