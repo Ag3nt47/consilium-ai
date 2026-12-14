@@ -512,6 +512,7 @@ fn windows_file_digest(path: &Path) -> std::io::Result<String> {
 
 #[cfg(any(windows, test))]
 fn windows_control_script(pid: u32, staged: &Path, startup: &WindowsStartup<'_>) -> String {
+    // The canonical profile may be verbatim. Keep its ready-record paths in System.IO.
     let dir = startup.data.join("watchdog").join(format!("startup-{}", startup.new_nonce));
     let directory = ps_quote(&dir);
     let ready = ps_quote(&dir.join("update-helper-ready.json"));
@@ -542,7 +543,7 @@ fn windows_control_script(pid: u32, staged: &Path, startup: &WindowsStartup<'_>)
              $helperProcess = [Diagnostics.Process]::GetCurrentProcess()\n\
              $readyBinding = [ordered]@{{ nonce = {nonce}; helper_pid = [uint32]$PID; helper_started_ticks = [int64]$helperProcess.StartTime.ToUniversalTime().Ticks; parent_pid = [uint32]{pid}; parent_started_ticks = [int64]{parent_ticks} }}\n\
              [void][IO.Directory]::CreateDirectory({directory})\n\
-             $temporaryReady = Join-Path {directory} ([Guid]::NewGuid().ToString('N') + '.pending')\n\
+             $temporaryReady = [IO.Path]::Combine({directory}, ([Guid]::NewGuid().ToString('N') + '.pending'))\n\
              $readyBytes = [Text.UTF8Encoding]::new($false).GetBytes(($readyBinding | ConvertTo-Json -Compress))\n\
              $readyOutput = [IO.File]::Open($temporaryReady, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)\n\
              try {{ $readyOutput.Write($readyBytes, 0, $readyBytes.Length); $readyOutput.Flush($true) }} finally {{ $readyOutput.Dispose() }}\n\
@@ -2590,6 +2591,31 @@ mod tests {
             fn diagnostics(&self) -> String {
                 std::fs::read_to_string(&self.log).unwrap_or_default()
             }
+        }
+
+        #[test]
+        fn a_verbatim_profile_publishes_a_bound_ready_record() {
+            let fixture = Fixture::new();
+            let (mut parent, _) = dummy_parent(&fixture);
+            let mut files = ControlFiles::new(&fixture);
+            files.data = std::fs::canonicalize(fixture.profile("profile O'Neil")).unwrap();
+            assert!(files.data.to_string_lossy().starts_with(r"\\?\"));
+            files.ready = windows::ready_path(&files.data, &files.nonce);
+
+            let mut helper = files.spawn(&fixture, &parent, Duration::from_secs(2));
+            fixture.wait_for(&files.ready, &mut helper);
+            files.binding(&parent, &helper);
+            let names: Vec<_> = std::fs::read_dir(files.ready.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names, [files.ready.file_name().unwrap().to_os_string()]);
+
+            let output = helper.finish();
+            assert!(!output.status.success(), "unarmed helper unexpectedly succeeded");
+            assert!(files.diagnostics().contains("was not armed"), "{}", files.diagnostics());
+            assert!(parent.0.as_mut().unwrap().try_wait().unwrap().is_none());
+            files.assert_preserved(b"stage");
         }
 
         #[test]
