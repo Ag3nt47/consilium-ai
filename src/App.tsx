@@ -25,6 +25,7 @@ import {
   onActivity,
   onEvent,
   onHistory,
+  onInboxReplayed,
   onRetracted,
   onReconnectFocus,
   onReconnectSync,
@@ -1842,6 +1843,21 @@ export default function App() {
   const [decidingRequests, setDecidingRequests] = useState<Set<string>>(() => new Set());
   const [requestFloor, setRequestFloor] = useState<number | null>(null);
   const currentRef = useRef<string | null>(null);
+  // Transcript reads per conversation, so a slower older read (the first load) can't overwrite
+  // a newer one (the reload after the startup inbox replay) and bring back a deleted message.
+  const transcriptReadsRef = useRef(new Map<string, { issued: number; applied: number }>());
+  const beginTranscriptRead = useCallback((conversation: string) => {
+    const reads = transcriptReadsRef.current;
+    const record = reads.get(conversation) ?? { issued: 0, applied: 0 };
+    reads.set(conversation, record);
+    const generation = ++record.issued;
+    // True when this read is the newest applied so far; it then becomes the floor.
+    return () => {
+      if (generation < record.applied) return false;
+      record.applied = generation;
+      return true;
+    };
+  }, []);
   /** Turn updates received for the open conversation, to tell a snapshot from a newer update. */
   const turnUpdatesRef = useRef(0);
   const agentRefreshRef = useRef<Promise<void> | null>(null);
@@ -2351,7 +2367,38 @@ export default function App() {
       if (!list.length) await refreshList();
       setCurrent(first.id);
     }).catch((e) => setError(`Couldn't load your conversations: ${e}. Sending a message will try again.`));
+    // Open-chat re-reads after the startup inbox replay. Events that arrive while one is
+    // reading (an attachment repair keeps its sequence number) are kept and merged over the
+    // snapshot, so the disk read can't hide them; a deletion during the read removes them.
+    const replayReads = new Set<{ conversation: string; received: Map<string, ChatEvent>; deleted: Set<string> }>();
+    const noteDuringReplayRead = (event: ChatEvent) => {
+      for (const read of replayReads) {
+        if (read.conversation === event.conversation) read.received.set(event.id, event);
+      }
+    };
+    const reloadAfterReplay = (conversations: string[] | null) => {
+      const open = currentRef.current;
+      if (!open || !conversations?.includes(open)) return;
+      const read = { conversation: open, received: new Map<string, ChatEvent>(), deleted: new Set<string>() };
+      replayReads.add(read);
+      const newest = beginTranscriptRead(open);
+      api.load(open)
+        .then((loaded) => {
+          if (disposed || currentRef.current !== open || !newest()) return;
+          // The refreshed transcript is the baseline: live packets wait for the replay, so
+          // anything newer on screen arrived during this read and is in `received`. An event
+          // shown before and missing from disk now was deleted, even if its notice was missed.
+          const received = [...read.received.values()];
+          setEvents(mergeConversationEvents(orderConversationEvents(loaded), received)
+            .filter((event) => !read.deleted.has(event.id)));
+          // Draw only the newest part, as a normal load does; the replay may add thousands.
+          setPendingSnapshotWindow(open);
+        })
+        .catch(() => undefined)
+        .finally(() => replayReads.delete(read));
+    };
     const un1 = onEvent((e) => {
+      noteDuringReplayRead(e);
       if (e.conversation === currentRef.current) {
         setEvents((prev) => mergeConversationEvent(prev, e));
         // In voice chat, AI replies are read aloud as they arrive.
@@ -2370,17 +2417,41 @@ export default function App() {
     });
     const unHistory = Promise.all([
       onHistory((batch) => {
+        batch.forEach(noteDuringReplayRead);
         const recovered = batch.filter((event) => event.conversation === currentRef.current);
         if (recovered.length) setEvents((previous) => mergeConversationEvents(previous, recovered));
         void refreshAfterEvent();
       }),
       // A deletion from a linked computer leaves the open chat now, not on reopen.
       onRetracted((deleted) => {
+        for (const read of replayReads) {
+          if (read.conversation !== deleted.conversation) continue;
+          read.received.delete(deleted.id);
+          read.deleted.add(deleted.id);
+        }
         if (deleted.conversation === currentRef.current) {
           setEvents((previous) => previous.filter((event) => event.id !== deleted.id));
         }
       }),
-    ]).then(([history, retracted]) => () => { history(); retracted(); });
+      // The startup inbox replay runs in the background and may file messages into the chat
+      // that is already open. Re-read it from disk rather than merging an event batch, so a
+      // message retracted during the replay stays gone.
+      onInboxReplayed((conversations) => {
+        void refreshAfterEvent();
+        reloadAfterReplay(conversations);
+      }),
+    ]).then(([history, retracted, replayed]) => {
+      // The replay may have finished before these listeners existed; ask once, now that a
+      // later signal can't be missed. Re-reading twice is harmless.
+      api.inboxReplayResult()
+        .then((conversations) => {
+          if (disposed || !conversations?.length) return;
+          void refreshAfterEvent();
+          reloadAfterReplay(conversations);
+        })
+        .catch(() => undefined);
+      return () => { history(); retracted(); replayed(); };
+    });
     const un2 = onTurn((t) => {
       if (t.conversation === currentRef.current) {
         turnUpdatesRef.current += 1;
@@ -2457,7 +2528,7 @@ export default function App() {
       un5.then((f) => f());
       window.removeEventListener("focus", onFocus);
     };
-  }, [refreshAgents, refreshList, restoreTurn]);
+  }, [refreshAgents, refreshList, restoreTurn, beginTranscriptRead]);
 
   // Checks GitHub at launch and every 30 minutes (5 while a pushed version awaits its release); a newer release is downloaded and staged, and
   // with automatic install on (Settings → Updates) Consilium installs it and restarts by itself.
@@ -2505,12 +2576,16 @@ export default function App() {
     setTurnStartTime(null);
     setActivities({});
     setRequestFloor(null);
+    const newest = beginTranscriptRead(current);
     api.load(current)
       .then((loaded) => {
         if (disposed || currentRef.current !== current) return;
         loaded = orderConversationEvents(loaded);
-        setEvents((previous) => mergeConversationEvents(loaded,
-          previous.filter((event) => event.conversation === current)));
+        // A newer read (the replay reload) already applied: keep it, it honours deletions.
+        if (newest()) {
+          setEvents((previous) => mergeConversationEvents(loaded,
+            previous.filter((event) => event.conversation === current)));
+        }
         setPendingSnapshotWindow(current);
         setRequestFloor(initializeRequestFloor(current, loaded));
       })
@@ -2519,7 +2594,7 @@ export default function App() {
       });
     restoreTurn(current);
     return () => { disposed = true; };
-  }, [current, restoreTurn]);
+  }, [current, restoreTurn, beginTranscriptRead]);
 
   useLayoutEffect(() => {
     if (!current || pendingSnapshotWindow !== current) return;
