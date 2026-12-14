@@ -2781,45 +2781,32 @@ export default function App() {
   const busy = turn?.state === "running" && turn.conversation === current;
   // Every AI answers at the same time, so several can be thinking at once.
   const thinkingIds = busy ? (turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : []) : [];
-  const thinkingNames = thinkingIds.map((id) => senderName(id, agents));
+  const localProgress = getProgressEntries(current, turn, activities);
   const progressPeers = linkStatus?.enabled ? linkStatus.peers : [];
   const peerProgress = getPeerProgressEntries(current, progressPeers);
   const hasProgress = busy || peerProgress.length > 0;
-  const hasReportedProgress = getProgressEntries(current, turn, activities).some((entry) => entry.percent !== null)
+  const hasReportedProgress = localProgress.some((entry) => entry.percent !== null)
     || peerProgress.some((entry) => entry.percent !== null);
   useExplainabilitySlotStability(thinkingSlotRef, hasProgress || hasReportedProgress, current);
-  const nativeActivity = [...thinkingIds
-    .map((id) => {
-      const activity = activities[id];
-      if (!activity || activity.conversation !== current) return null;
-      const name = senderName(id, agents);
-      return `${name}: ${activity.label}${activity.detail ? ` · ${activity.detail}` : ""}`;
-    })
-    .filter((line): line is string => Boolean(line)),
-    ...peerProgress.map(({ id, computer, activity }) => `${senderName(id, agents)} (${computer}): ${activity?.label || "Working"}${activity?.detail ? ` · ${activity.detail}` : ""}`),
-  ];
-  // Color-coded chips, one per working AI: the dot and tint show what kind of work it is doing.
-  const activityChips = [
-    ...thinkingIds.map((id) => {
-      const activity = activities[id];
-      const live = activity && activity.conversation === current ? activity : null;
-      return { key: id, name: senderName(id, agents), kind: live?.kind ?? "thinking", label: live?.label ?? "Thinking" };
-    }),
-    ...peerProgress.map(({ id, computer, activity }) => ({
-      key: `${id}@${computer}`,
+  const activityLines = [
+    ...localProgress.map(({ id, activity }) => ({
+      key: id,
+      name: senderName(id, agents),
+      nameColor: participantColor(id, agents),
+      kind: activity?.kind ?? "thinking",
+      label: activity?.label || "Thinking",
+      detail: activity?.detail,
+    })),
+    ...peerProgress.map(({ id, node, computer, activity }) => ({
+      key: `${id}@${node}`,
       name: `${senderName(id, agents)} (${computer})`,
+      nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "working",
       label: activity?.label || "Working",
+      detail: activity?.detail,
     })),
-  ].map((chip) => ({ ...chip, group: activityColorGroup(chip.kind, chip.label) }));
-  const leadActivityColor = activityChips[0]?.group.color;
-  const thinking = nativeActivity.length
-    ? nativeActivity.join("  •  ")
-    : thinkingNames.length
-    ? thinkingNames.length === 1
-      ? `${thinkingNames[0]} is thinking`
-      : `${thinkingNames.slice(0, -1).join(", ")} and ${thinkingNames[thinkingNames.length - 1]} are thinking`
-    : null;
+  ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.label) }));
+  const leadActivityColor = activityLines[0]?.group.color;
   const seenByMessage = useMemo(() => receiptsByMessage(events), [events]);
   const latestHumanMessage = useMemo(
     () => events.slice().reverse().find((event) => event.kind === "message" && event.sender === "human") ?? null,
@@ -4749,22 +4736,24 @@ export default function App() {
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
                 <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
-                {activityChips.length > 0 && (
-                  <div className="activity-chips">
-                    {activityChips.map((chip) => (
-                      <span key={chip.key} className={`activity-chip activity-${chip.group.id}`}
-                        style={{ "--activity": chip.group.color } as CSSProperties}
-                        title={`${chip.name}: ${chip.group.label}`}>
-                        <span className="activity-dot" aria-hidden="true" />
-                        {chip.name} · {chip.label}
-                      </span>
+                {activityLines.length > 0 ? (
+                  <div className="activity-lines">
+                    {activityLines.map((activity) => (
+                      <div key={activity.key} className="activity-line"
+                        style={{ "--activity": activity.group.color } as CSSProperties}
+                        title={`${activity.name}: ${activity.group.label}`}>
+                        <span className="activity-agent" style={{ color: activity.nameColor }}>{activity.name}</span>
+                        {" · "}
+                        <span className="activity-task">
+                          <TypedText text={activity.detail ? `${activity.label} · ${activity.detail}` : activity.label} enabled />
+                        </span>
+                      </div>
                     ))}
                   </div>
+                ) : <div className="activity-line">Working</div>}
+                {turn && turn.rounds > 1 && (
+                  <div className="activity-round muted">round {turn.round} of {turn.rounds}</div>
                 )}
-                {/* Every theme types the Explainability line out at Netrunner's pace (reduced motion turns it off). */}
-                <TypedText text={thinking ?? "Working"} enabled />
-                {turn && turn.rounds > 1 ? ` · round ${turn.round} of ${turn.rounds}` : ""}
-                <span className="cursor" aria-hidden="true">▍</span>
               </div>
             </div>
           )}

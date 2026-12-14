@@ -17,9 +17,13 @@ test("every reported activity kind has its own color group", () => {
   assert.match(activityLegendText(), /Running commands/);
 });
 
-test("Explainability shows a colored chip per working AI", () => {
-  assert.match(app, /className=\{`activity-chip activity-\$\{chip\.group\.id\}`\}/);
+test("Explainability shows each working AI once with separate name and activity colors", () => {
+  assert.match(app, /nameColor: participantColor\(id, agents\)/);
+  assert.match(app, /className="activity-agent" style=\{\{ color: activity\.nameColor \}\}/);
+  assert.match(app, /style=\{\{ "--activity": activity\.group\.color \} as CSSProperties\}/);
   assert.match(app, /"--activity": leadActivityColor/);
-  assert.match(css, /\.activity-chip \{[^}]*var\(--activity\)/);
+  assert.match(css, /\.activity-task \{[^}]*var\(--activity\)/);
   assert.match(css, /\.thinking \.pulse \{ background: var\(--activity/);
+  assert.doesNotMatch(app + css, /activity-chip/);
+  assert.doesNotMatch(app, /nativeActivity\.join/);
 });
