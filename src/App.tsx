@@ -3435,7 +3435,11 @@ export default function App() {
     if (autoApprovalWoken.current.get(current) === autoApprovalWakeKey) return;
     autoApprovalWoken.current.set(current, autoApprovalWakeKey);
     // The backend delays the check like every other auto-approval, leaving time for a human Deny.
-    api.recheckChatAutoRun(current).catch((err) => setError(`Couldn't resume Auto-run approvals: ${err}`));
+    api.recheckChatAutoRun(current).catch((err) => {
+      if (autoApprovalWoken.current.get(current) !== autoApprovalWakeKey) return;
+      autoApprovalWoken.current.delete(current);
+      setError(`Couldn't resume Auto-run approvals: ${err}`);
+    });
   }, [current, autoApprovalWakeKey]);
   const [trayExpiryTick, setTrayExpiryTick] = useState(0);
   const pendingItems = useMemo<PendingItem[]>(() => {
