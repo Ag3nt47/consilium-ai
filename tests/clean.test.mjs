@@ -1,10 +1,11 @@
 // Tests for scripts/clean.mjs: verify safe detection and removal of temporary files and workspaces.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { findCleanableTargets, runClean } from "../scripts/clean.mjs";
+import { dirname, join } from "node:path";
+import { findCleanableTargets, runClean, runScheduledPostUpdate } from "../scripts/clean.mjs";
+import { runGit } from "../scripts/clean-worktrees.mjs";
 
 test("identifies Consilium temporary artifacts while preserving unrelated files", () => {
   const fakeTmp = mkdtempSync(join(tmpdir(), "consilium-test-clean-tmp-"));
@@ -239,4 +240,160 @@ test("detects a real stage process without matching future shell text", () => {
     rmSync(fakeData, { recursive: true, force: true });
     rmSync(fakeRoot, { recursive: true, force: true });
   }
+});
+
+function postUpdateFixture(t) {
+  const temp = realpathSync.native(tmpdir());
+  const home = realpathSync.native(mkdtempSync(join(temp, "consilium-test-post-update-")));
+  assert.equal(dirname(home).toLowerCase(), temp.toLowerCase());
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const root = join(home, "checkout");
+  const data = join(home, "profile");
+  const scratch = join(home, "system-tmp");
+  for (const dir of [root, data, scratch]) mkdirSync(dir);
+  runGit(root, ["init", "--quiet"]);
+  writeFileSync(join(root, ".gitignore"), "/dist/\n/.build-tmp/\n/test-artifacts/\n/node_modules/\n");
+  const nowMs = Date.now();
+  function put(base, relative, fresh = false) {
+    const path = join(base, relative);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, "fixture");
+    if (!fresh) {
+      const old = (nowMs - 2 * 60 * 60 * 1000) / 1000;
+      for (let current = path; current !== base; current = dirname(current)) {
+        utimesSync(current, old, old);
+      }
+    }
+    return path;
+  }
+  const opts = {
+    customRootDir: root,
+    customDataDir: data,
+    customTmpDirs: [scratch],
+    customProcessList: "",
+    nowMs,
+  };
+  return { root, data, scratch, opts, put };
+}
+
+test("post-update cleanup only removes idle generated output in its own checkout", (t) => {
+  const { root, data, scratch, opts, put } = postUpdateFixture(t);
+  const obsolete = [
+    put(root, "dist/index.html"),
+    put(root, ".build-tmp/browser-progress/result.json"),
+    put(root, "node_modules/.vite/cache.js"),
+  ];
+  const protectedFiles = [
+    put(root, "test-artifacts/latest.log", true),
+    put(root, "evidence/latest.log"),
+    put(data, "update/next/VERSION"),
+    put(data, "update/next.tmp/download"),
+    put(scratch, "stage-old.log"),
+  ];
+  const preview = runClean({ ...opts, postUpdate: true, dryRun: true });
+  assert.deepEqual(preview.targets.map((item) => item.postUpdateOutput), ["dist", ".build-tmp", "node_modules/.vite"]);
+  assert.ok(obsolete.every(existsSync));
+  const result = runClean({ ...opts, postUpdate: true });
+  assert.equal(result.count, 3);
+  assert.ok(obsolete.every((file) => !existsSync(file)));
+  assert.ok(protectedFiles.every(existsSync));
+});
+
+test("post-update cleanup defers while a build or a test is active", (t) => {
+  const { root, opts, put } = postUpdateFixture(t);
+  put(root, "test-artifacts/guardian.log");
+  for (const customProcessList of [
+    null,
+    "cargo.exe cargo build",
+    'node.exe "C:\\Program Files\\nodejs\\node.exe" "C:\\src\\node_modules\\vite\\bin\\vite.js"',
+    "vite /checkout/node_modules/.bin/vite",
+    "node.exe node --test tests/clean.test.mjs",
+    "node node scripts/check-bluetooth-pairing-ui.mjs",
+    "powershell.exe powershell -NoProfile -File scripts/windows-crash-guardian-smoke.ps1",
+  ]) {
+    assert.deepEqual(findCleanableTargets({ ...opts, postUpdate: true, customProcessList }), []);
+  }
+  let checks = 0;
+  const result = runClean({
+    ...opts,
+    postUpdate: true,
+    customProcessList: () => checks++ === 0 ? "" : "node node --test",
+  });
+  assert.equal(result.targets.length, 1);
+  assert.equal(result.count, 0);
+  assert.ok(existsSync(join(root, "test-artifacts", "guardian.log")));
+});
+
+test("post-update cleanup preserves tracked files and linked output", (t) => {
+  const { root, data, opts, put } = postUpdateFixture(t);
+  const trackedRelative = `${process.platform === "win32" ? "DIST" : "dist"}/hand-maintained.txt`;
+  const tracked = put(root, trackedRelative);
+  runGit(root, ["add", "--force", "--", trackedRelative]);
+  const external = put(data, "external/keep.txt");
+  symlinkSync(dirname(external), join(root, ".build-tmp"), "junction");
+  const nested = put(root, "test-artifacts/run.log");
+  symlinkSync(dirname(external), join(root, "test-artifacts", "linked"), "junction");
+  const later = opts.nowMs + 2 * 60 * 60 * 1000;
+  const result = runClean({ ...opts, nowMs: later, postUpdate: true });
+  assert.equal(result.count, 0);
+  assert.ok([tracked, external, nested].every(existsSync));
+});
+
+test("scheduled post-update cleanup catches a version change and retries fresh output", (t) => {
+  const { root, data, opts, put } = postUpdateFixture(t);
+  const installed = join(data, "last-version.txt");
+  const seen = join(data, "clean-observed-version.txt");
+  const started = [];
+  opts.onCleanup = (version) => started.push(version);
+  const artifact = put(root, "dist/index.html");
+  const fresh = put(root, "test-artifacts/latest.log", true);
+
+  writeFileSync(installed, "0.3.77");
+  assert.deepEqual(runScheduledPostUpdate(data, opts), { result: null, skipCheckoutOutputs: false });
+  assert.equal(readFileSync(seen, "utf8"), "0.3.77\n");
+  assert.ok(existsSync(artifact), "establishing the baseline does not clean");
+  writeFileSync(installed, "0.3.77");
+  assert.deepEqual(runScheduledPostUpdate(data, opts), { result: null, skipCheckoutOutputs: false }, "the same version may rewrite the marker at startup");
+
+  writeFileSync(installed, "0.3.78");
+  assert.deepEqual(runScheduledPostUpdate(data, { ...opts, customProcessList: "cargo cargo build" }), { result: null, skipCheckoutOutputs: true });
+  assert.equal(runScheduledPostUpdate(data, { ...opts, dryRun: true }).result.count, 1);
+  assert.ok(existsSync(artifact));
+  assert.equal(runScheduledPostUpdate(data, opts).result.count, 1);
+  assert.ok(!existsSync(artifact));
+  assert.ok(existsSync(fresh));
+  assert.equal(readFileSync(seen, "utf8"), "0.3.77\n");
+
+  const later = { ...opts, nowMs: opts.nowMs + 2 * 60 * 60 * 1000 };
+  assert.equal(runScheduledPostUpdate(data, later).result.count, 1);
+  assert.ok(!existsSync(fresh));
+  assert.equal(readFileSync(seen, "utf8"), "0.3.78\n");
+  assert.deepEqual(runScheduledPostUpdate(data, later), { result: null, skipCheckoutOutputs: false });
+  assert.deepEqual(started, ["0.3.78", "0.3.78", "0.3.78"]);
+});
+
+test("the regular scheduled pass preserves overlapping output during a post-update transition", (t) => {
+  const { root, data, scratch, opts, put } = postUpdateFixture(t);
+  const installed = join(data, "last-version.txt");
+  writeFileSync(installed, "0.3.77");
+  runScheduledPostUpdate(data, opts);
+  writeFileSync(installed, "0.3.78");
+
+  const fresh = put(root, "dist/refreshing.html", true);
+  const tracked = put(root, "node_modules/.vite/keep.txt");
+  runGit(root, ["add", "--force", "--", "node_modules/.vite/keep.txt"]);
+  const temporary = put(scratch, "stage-old.log");
+  const busy = runScheduledPostUpdate(data, { ...opts, customProcessList: "cargo cargo build" });
+  const regular = runClean({ ...opts, skipCheckoutOutputs: busy.skipCheckoutOutputs });
+  assert.equal(regular.count, 1, "unrelated due maintenance can still run when the build ends");
+  assert.ok(!existsSync(temporary));
+  assert.ok(existsSync(fresh));
+  assert.ok(existsSync(tracked));
+
+  const idle = runScheduledPostUpdate(data, opts);
+  assert.equal(idle.result.count, 0);
+  const stillDue = runClean({ ...opts, skipCheckoutOutputs: idle.skipCheckoutOutputs });
+  assert.equal(stillDue.count, 0);
+  assert.ok(existsSync(fresh));
+  assert.ok(existsSync(tracked));
 });
