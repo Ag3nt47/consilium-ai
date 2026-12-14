@@ -18,8 +18,10 @@ pub(crate) const ANGERONA_MINI_SCANNER: &str = "angerona-mini-scanner";
 const MINI_SCANNER_WINDOWS_ASSET: &str = "Angerona-Mini-Scanner-windows-x64.exe";
 // Published by Ag3nt47/Angerona-Mini-Scanner in mini-scanner-v1.1.3 (GitHub asset 876055458).
 const MINI_SCANNER_WINDOWS_BYTES: u64 = 47_387_012;
-const MINI_SCANNER_WINDOWS_SHA256: &str =
-    "1967a9956f838b6b1a334ceb9edb68b80c6057823da4e7bcd1243e6e5605898c";
+const MINI_SCANNER_WINDOWS_SHA256: [u8; 32] = [
+    0x19, 0x67, 0xa9, 0x95, 0x6f, 0x83, 0x8b, 0x6b, 0x1a, 0x33, 0x4c, 0xeb, 0x9e, 0xdb, 0x68, 0xb8,
+    0x0c, 0x60, 0x57, 0x82, 0x3d, 0xa4, 0xe7, 0xbc, 0xd1, 0x24, 0x3e, 0x6e, 0x56, 0x05, 0x89, 0x8c,
+];
 const JARVIS: &str = "jarvis";
 const FIXED_JARVIS_WINDOWS_ENTRY: &str = r"D:\J.A.R.V.I.S\App\JARVIS.exe";
 const OPTIMUS: &str = "optimus";
@@ -90,7 +92,7 @@ fn mini_scanner_status() -> ConnectorStatus {
         None
     };
     let verified = staged.as_ref().filter(|path| {
-        verified_portable_file(path, MINI_SCANNER_WINDOWS_BYTES, MINI_SCANNER_WINDOWS_SHA256)
+        verified_portable_file(path, MINI_SCANNER_WINDOWS_BYTES, &MINI_SCANNER_WINDOWS_SHA256)
     });
     let running = verified.is_some_and(|entry| {
         process_inventory(None).iter().any(|process| {
@@ -122,7 +124,7 @@ fn mini_scanner_status() -> ConnectorStatus {
     }
 }
 
-fn verified_portable_file(path: &Path, expected_size: u64, expected_digest: &str) -> bool {
+fn verified_portable_file(path: &Path, expected_size: u64, expected_digest: &[u8]) -> bool {
     if !ordinary_file(path)
         || !std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == expected_size)
     {
@@ -143,7 +145,7 @@ fn verified_portable_file(path: &Path, expected_size: u64, expected_digest: &str
             Err(_) => return false,
         }
     }
-    length == expected_size && format!("{:x}", digest.finalize()) == expected_digest
+    length == expected_size && &digest.finalize()[..] == expected_digest
 }
 
 fn angerona_status() -> ConnectorStatus {
@@ -1133,14 +1135,14 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let asset = directory.join(MINI_SCANNER_WINDOWS_ASSET);
         let contents = b"test portable release";
-        let digest = format!("{:x}", Sha256::digest(contents));
+        let digest = Sha256::digest(contents);
         std::fs::write(&asset, contents).unwrap();
-        assert!(verified_portable_file(&asset, contents.len() as u64, &digest));
-        assert!(!verified_portable_file(&asset, contents.len() as u64 + 1, &digest));
+        assert!(verified_portable_file(&asset, contents.len() as u64, &digest[..]));
+        assert!(!verified_portable_file(&asset, contents.len() as u64 + 1, &digest[..]));
         assert!(!verified_portable_file(
             &asset,
             contents.len() as u64,
-            MINI_SCANNER_WINDOWS_SHA256,
+            &MINI_SCANNER_WINDOWS_SHA256,
         ));
         std::fs::remove_dir_all(directory).unwrap();
     }
