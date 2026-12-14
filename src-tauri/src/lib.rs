@@ -2145,6 +2145,9 @@ fn register_quick_summon(app: &AppHandle) -> bool {
 #[cfg(windows)]
 impl tauri::Resource for profile_instance::Instance {}
 
+#[cfg(not(windows))]
+impl tauri::Resource for profile_instance::ProfileInstance {}
+
 fn activate_main_window(handle: &AppHandle) {
     let app = handle.clone();
     let _ = handle.run_on_main_thread(move || {
@@ -2200,12 +2203,12 @@ pub fn run() {
     // Unix does not have the Windows activation mutex. Hold a file lock for the complete GUI
     // lifetime so an updater can prove the old process stopped before replacing its executable.
     #[cfg(not(windows))]
-    let _profile_instance = {
+    let mut profile_instance = {
         let Some(selected) = data_dir() else {
             eprintln!("Couldn't locate Consilium's profile");
             return;
         };
-        match profile_instance::ProfileInstance::acquire(&selected) {
+        match profile_instance::ProfileInstance::acquire_for_gui(&selected) {
             Ok(profile_instance::Acquisition::Acquired(instance)) => instance,
             Ok(profile_instance::Acquisition::Busy { profile }) => {
                 eprintln!(
@@ -2222,7 +2225,7 @@ pub fn run() {
     };
     #[cfg(not(windows))]
     if GUI_DATA
-        .set(_profile_instance.profile().to_path_buf())
+        .set(profile_instance.profile().to_path_buf())
         .is_err()
     {
         eprintln!("Consilium's GUI profile was already selected for this process");
@@ -2309,6 +2312,12 @@ pub fn run() {
                 let handle = app.handle().clone();
                 profile_instance.on_activation(move || activate_main_window(&handle))?;
                 // Cleanup stops the waiter before closing handles or releasing admission.
+                app.resources_table().add(profile_instance);
+            }
+            #[cfg(not(windows))]
+            {
+                let handle = app.handle().clone();
+                profile_instance.on_activation(move || activate_main_window(&handle))?;
                 app.resources_table().add(profile_instance);
             }
             bluetooth::initialize(app.handle().clone());
