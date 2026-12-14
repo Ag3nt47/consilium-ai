@@ -87,6 +87,8 @@ struct Progress {
     request: String,
     through: u64,
     ordering_revision: Option<u64>,
+    /// A single probe can read past a deferred hint without advancing the durable checkpoint.
+    deferred_order_through: Option<u64>,
     title: String,
     title_version: Option<TitleVersion>,
     session: u64,
@@ -726,7 +728,7 @@ pub(super) fn is_packet(value: &Value) -> bool {
 fn progress(sync: &Sync, local: &str, peer: &str, frame: &Frame, session: u64, verified: bool, epoch: u64) {
     sync.reconciliation.progress.lock().unwrap().insert((local.into(), peer.into()), Progress {
         request: frame.request.clone(), through: frame.target, ordering_revision: frame.ordering_revision, title: frame.title.clone(),
-        title_version: frame.title_version.clone(), session, epoch, verified, at: Instant::now(),
+        deferred_order_through: None, title_version: frame.title_version.clone(), session, epoch, verified, at: Instant::now(),
     });
 }
 
@@ -1167,8 +1169,9 @@ fn receive_with_history(
             let mut cursor = sync.mirrors.lock().unwrap().chat_cursors.get(&key).cloned().unwrap_or_default();
             let high_water = cursor.high_water.max(cursor.through);
             let regressed = frame.target < high_water;
+            let progress_key = (local.clone(), node.clone());
             let fresh_session = sync.reconciliation.progress.lock().unwrap()
-                .get(&(local.clone(), node.clone())).is_none_or(|prior| prior.session != session);
+                .get(&progress_key).is_none_or(|prior| prior.session != session);
             // Old text-only checkpoints and reconnects with files must verify manifests again.
             let reset_files = cursor.attachment_version != ATTACHMENT_VERSION || (cursor.has_attachments && fresh_session);
             if reset_files {
@@ -1203,16 +1206,22 @@ fn receive_with_history(
                 drop(_receiving);
                 send(request.value()?)?;
             } else {
-                let prior = sync.reconciliation.progress.lock().unwrap().get(&(local.clone(), node.clone())).cloned();
+                let prior = sync.reconciliation.progress.lock().unwrap().get(&progress_key).cloned();
                 if prior.as_ref().is_none_or(|prior| prior.request != frame.request || prior.session != session
                     || revision.is_some() && prior.ordering_revision != revision) { return Ok(None); }
                 if revision.is_some() && cursor.ordering_revision != revision { return Ok(None); }
-                let checkpoint = cursor.checkpoint(revision);
+                let deferred_through = revision.and_then(|_| prior.as_ref().and_then(|state| state.deferred_order_through));
+                let checkpoint = deferred_through.unwrap_or_else(|| cursor.checkpoint(revision));
                 // A durable response can be replayed after its page was applied. Re-send the
                 // current checkpoint rather than treating a harmless duplicate as a broken stream.
                 if frame.after < checkpoint && frame.through <= checkpoint {
                     last = repair_replayed_files(sync, node, &local, &frame, &mut history)?;
                     let complete = checkpoint == frame.target;
+                    if complete && deferred_through.is_some() {
+                        drop(_receiving);
+                        changed();
+                        return Ok(last);
+                    }
                     let mut response = Frame::new(if complete { "chat_sync_ack" } else { "chat_sync_request" },
                         sync.store.meta(&local)?, frame.request.clone(), frame.target);
                     response.conversation = frame.conversation;
@@ -1260,7 +1269,7 @@ fn receive_with_history(
                 let mut matches = Vec::new();
                 let mut seen_sources = Vec::new();
                 let mut order_repairs = Vec::new();
-                let mut deferred_order = false;
+                let mut deferred_order = deferred_through.is_some();
                 for item in &frame.events {
                     let mut order = item.source_order.as_ref().filter(|_| revision.is_some());
                     if order.is_some_and(|order| !order.within_time_limit(time_limit)) {
@@ -1338,17 +1347,22 @@ fn receive_with_history(
                     mirrors.chat_cursors.insert(key, cursor.clone());
                     sync.save(&mirrors)?;
                 }
-                // The owner's next periodic probe will retry the deferred order on this session.
-                // The message checkpoint and the history notifications are already durable.
                 if deferred_order {
-                    drop(_receiving);
-                    changed();
-                    return Ok(last);
+                    // Continue retrieving messages for this request, but leave the ordering
+                    // checkpoint before the deferred page so the next probe can try it again.
+                    if let Some(state) = sync.reconciliation.progress.lock().unwrap().get_mut(&progress_key) {
+                        state.deferred_order_through = Some(frame.through);
+                    }
+                    if frame.complete {
+                        drop(_receiving);
+                        changed();
+                        return Ok(last);
+                    }
                 }
                 let mut response = Frame::new(if frame.complete { "chat_sync_ack" } else { "chat_sync_request" },
                     sync.store.meta(&local)?, frame.request.clone(), frame.target);
                 response.conversation = frame.conversation.clone();
-                response.after = cursor.checkpoint(revision);
+                response.after = if deferred_order { frame.through } else { cursor.checkpoint(revision) };
                 response.through = response.after;
                 response.ordering_revision = revision;
                 response.complete = frame.complete;
@@ -1359,7 +1373,7 @@ fn receive_with_history(
                 let focus = verified.then(|| (frame.conversation.clone(), frame.updated));
                 drop(_receiving);
                 send(response.value()?)?;
-                progress(sync, &local, node, &response, session, verified, epoch);
+                if !deferred_order { progress(sync, &local, node, &response, session, verified, epoch); }
                 if let Some((remote, updated)) = focus {
                     notify_reconnect_focus(sync, node, session, &local, &remote, updated);
                 }
@@ -2648,7 +2662,7 @@ mod tests {
     }
 
     #[test]
-    fn a_future_zero_anchor_defers_order_without_delaying_other_messages() {
+    fn a_future_zero_anchor_keeps_reading_pages_without_acknowledging_order() {
         let (root, relay, mirror, conversation) = setup();
         let relay_now = crate::store::now_ms();
         let mirror_now = relay_now - 60_000;
@@ -2661,8 +2675,12 @@ mod tests {
                 _ => panic!("test event must be new"),
             }
         };
+        let file = crate::attach::save(&relay.store.files_dir(&conversation), "zero.txt", b"Force a page boundary").unwrap();
+        let crate::store::ImportResult::Inserted(zero) = relay.store.import_once_at(
+            &conversation, "human", "message", vec![], "Z", Some("Origin".into()),
+            "ev:origin/z", None, Some(0), || Ok(vec![file]),
+        ).unwrap() else { panic!("test event must be new") };
         import("A", "ev:origin/a", relay_now - 300);
-        let zero = import("Z", "ev:origin/z", 0);
         import("B", "ev:origin/b", relay_now - 100);
         assert_eq!(zero.ts, 0);
         repair(&relay, &mirror, &conversation);
@@ -2676,8 +2694,8 @@ mod tests {
         let ids = |events: &[Event]| events.iter().map(|event| event.id.clone()).collect::<HashSet<_>>();
         let words = |events: &[Event]| events.iter().map(|event| event.text.clone()).collect::<Vec<_>>();
         let prior = transcript(&mirror.store);
-        assert_eq!(words(&prior), ["A", "Z", "B"]);
-        let zero_id = prior[1].id.clone();
+        assert_eq!(words(&prior), ["Z", "A", "B"]);
+        let zero_id = prior[0].id.clone();
 
         // The original anchor can be absent from a relay's visible journal (for example, retracted).
         let anchor = crate::store::OrderAnchor { source: "ev:origin/historical-anchor".into(), time: anchor_time };
@@ -2686,44 +2704,68 @@ mod tests {
         relay.store.repair_ordering(&conversation, vec![(zero, order.clone())]).unwrap();
         import("missed", "ev:origin/missed", relay_now);
 
-        let round_trip = |clock, request_id: &str, visible: &mut Vec<Event>| {
+        let round_trip = |receiver: &Sync, session, clock, request_id: &str, visible: &mut Vec<Event>| {
             let mut probe = Frame::new("chat_sync_probe", relay.store.meta(&conversation).unwrap(),
                 request_id.into(), relay.store.last_seq(&conversation));
             probe.ordering_revision = Some(relay.store.ordering(&conversation).unwrap().len() as u64);
-            let session = 7;
             progress(&relay, &conversation, "mirror-node", &probe, session, false, relay.reconciliation.epoch(&conversation));
-            let mut request = None;
-            receive_with_history(&mirror, &packet("owner-node", probe.value().unwrap()), "Mac", session,
-                clock, |payload| { request = Some(payload); Ok(()) }, |_| {}).unwrap();
-            let mut page = None;
-            receive(&relay, &packet("mirror-node", request.unwrap()), "PC", session,
-                |payload| { page = Some(payload); Ok(()) }).unwrap();
+            let mut to_mirror = VecDeque::from([probe.value().unwrap()]);
+            let mut pages = Vec::new();
             let mut ack = None;
-            receive_with_history(&mirror, &packet("owner-node", page.unwrap()), "Mac", session,
-                clock, |payload| { ack = Some(payload); Ok(()) }, |events| visible.extend(events)).unwrap();
-            if let Some(payload) = &ack {
-                receive(&relay, &packet("mirror-node", payload.clone()), "PC", session, |_| Ok(())).unwrap();
+            while let Some(payload) = to_mirror.pop_front() {
+                if payload["kind"] == "attachment_chunk" {
+                    receiver.file(&packet("owner-node", payload), "Mac").unwrap();
+                    continue;
+                }
+                if payload["kind"] == "chat_sync_page" { pages.push(payload.clone()); }
+                receive_with_history(receiver, &packet("owner-node", payload), "Mac", session,
+                    clock, |response| {
+                        if response["kind"] == "chat_sync_ack" { ack = Some(response.clone()); }
+                        if response["kind"] == "chat_sync_request" && pages.is_empty() {
+                            assert_eq!(response["after"], 0, "retry starts at the durable ordering checkpoint");
+                        }
+                        receive(&relay, &packet("mirror-node", response), "PC", session, |payload| {
+                            to_mirror.push_back(payload);
+                            Ok(())
+                        })?;
+                        Ok(())
+                    }, |events| visible.extend(events)).unwrap();
+                assert!(pages.len() <= 2, "must finish the paginated request");
+            }
+            assert_eq!(pages.len(), 2);
+            assert_eq!(pages[0]["events"][0]["text"], "Z");
+            assert_eq!(pages[0]["events"][0]["source_order"]["anchor"]["time"], anchor_time);
+            assert!(pages[1]["events"].as_array().unwrap().iter().any(|item| item["text"] == "missed"));
+            if ack.is_none() {
+                // A replay of the final clean page cannot acknowledge the early deferred hint.
+                receive_with_history(receiver, &packet("owner-node", pages.pop().unwrap()), "Mac", session,
+                    clock, |_| panic!("a deferred revision must not be acknowledged"), |events| visible.extend(events)).unwrap();
             }
             ack
         };
 
         let mut visible = Vec::new();
-        assert!(round_trip(mirror_now, "before-clock-correction", &mut visible).is_none());
+        assert!(round_trip(&mirror, 7, mirror_now, "before-restart", &mut visible).is_none());
         assert_eq!(words(&visible), ["missed"]);
         let stored = Store::new(mirror.store.dir().to_path_buf()).unwrap();
         let saved = transcript(&stored);
-        assert_eq!(words(&saved), ["A", "Z", "B", "missed"]);
+        assert_eq!(words(&saved), ["Z", "A", "B", "missed"]);
         let first_ids = ids(&saved);
         assert!(ids(&prior).is_subset(&first_ids));
-        assert_eq!(saved[1].id, zero_id);
-        assert!(saved[1].source_order.is_none());
+        assert_eq!(saved[0].id, zero_id);
+        assert!(saved[0].source_order.is_none());
         let reopened = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *reopened.me.lock().unwrap() = "mirror-node".into();
         assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].through, 4);
         assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 0);
         assert!(!relay.reconciliation.progress.lock().unwrap()[&(conversation.clone(), "mirror-node".into())].verified);
 
         visible.clear();
-        let ack = round_trip(relay_now, "after-clock-correction", &mut visible).unwrap();
+        assert!(round_trip(&reopened, 8, mirror_now, "after-restart", &mut visible).is_none());
+        assert!(visible.is_empty(), "a restarted retry cannot append the missed message again");
+        assert_eq!(transcript(&stored), saved);
+        assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 0);
+        let ack = round_trip(&reopened, 8, relay_now, "after-clock-correction", &mut visible).unwrap();
         assert_eq!(ack["kind"], "chat_sync_ack");
         assert_eq!(ack["complete"], true);
         assert_eq!(ack["ordering_v1_revision"], 1);
