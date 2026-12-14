@@ -15,13 +15,13 @@ const percentage = weekly.querySelector(".usage-value");
 const list = root.querySelector(".agent-list");
 check(innerWidth === 1260, "Expected 1260px viewport, got " + innerWidth);
 check(document.querySelector(".agent-claude .usage-value").innerText === "0%", "Reported zero percentage");
-for (const width of [230, 231]) {
+for (const width of [220, 230, 231]) {
   root.style.width = width + "px";
   check(root.getBoundingClientRect().width === width, "Council fixture width " + width);
   check([reset, provider, label].every(element => element.scrollWidth <= element.clientWidth + 1), "Text fits at " + width);
   check(reset.innerText.startsWith("resets ") && value.innerText === "Unavailable", "Mixed usage values are visible");
-  if (width === 230) check(reset.getBoundingClientRect().top > percentage.getBoundingClientRect().top, "Reset moved to its own line");
-  results.push("Usage fits at " + width + "px");
+  if (width <= 230) check(reset.getBoundingClientRect().top > percentage.getBoundingClientRect().top, "Reset moved to its own line");
+  results.push("Usage fits at " + width + "px Council width, card " + card.getBoundingClientRect().width + "px");
 }
 const visible = () => Array.from(document.querySelectorAll(".hover-tip.show"), el => el.textContent);
 const move = (to, from = null) => to.dispatchEvent(new MouseEvent("mouseover", {bubbles: true, relatedTarget: from}));

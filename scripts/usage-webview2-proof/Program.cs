@@ -62,7 +62,7 @@ static class UsageProof
                 var native = await Eval(core, "(async () => { " + File.ReadAllText(fixture) + "\n })()");
                 Console.WriteLine(native.GetString());
 
-                foreach (var width in new[] { 230, 231 })
+                foreach (var width in new[] { 220, 230, 231 })
                 {
                     await Navigate(core, $"https://consilium-test.invalid/index.html?pointer={width}");
                     form.Activate();
