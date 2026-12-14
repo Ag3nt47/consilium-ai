@@ -730,6 +730,8 @@ struct PeerState {
     reject_generation: u64,
     /// Peer packet timestamp minus our clock at the last rejection; positive means the peer is ahead.
     clock_gap_ms: Option<i64>,
+    /// Acks removed packets since the last save; the heartbeat tick saves at most once per beat.
+    outbox_dirty: bool,
 }
 
 impl PeerState {
@@ -2786,7 +2788,7 @@ impl Link {
                     // before declaring the native reader silent.
                     let native_active = read_progress.as_ref().is_some_and(|progress|
                         progress.recent(Instant::now()) || !in_rx.is_empty());
-                    if silent > DEAD_AFTER_MS && !native_active { break; }
+                    if silent > DEAD_AFTER_MS && !native_active { break; } { let mut states = self.0.peers.lock().unwrap(); if states.get_mut(&peer.node_id).is_some_and(|s| std::mem::take(&mut s.outbox_dirty)) && self.persist_outbox(&states).is_err() { if let Some(s) = states.get_mut(&peer.node_id) { s.outbox_dirty = true; } } }
                     let ai = local_ai_report(&peer.node_id);
                     let ping = PeerPacket::signed(
                         &me,
@@ -2864,9 +2866,7 @@ impl Link {
                     if let Some(s) = states.get_mut(from) {
                         let before = s.outbox.len();
                         s.outbox.retain(|p| p.id != id);
-                        if s.outbox.len() != before {
-                            let _ = self.persist_outbox(&states);
-                        }
+                        if s.outbox.len() != before { s.outbox_dirty = true; }
                     }
                 }
             }
