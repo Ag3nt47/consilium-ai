@@ -3294,7 +3294,7 @@ fn antigravity_reply(stdout: &str, succeeded: bool) -> Result<String, String> {
     }
     if denials.is_some() {
         return Ok(format!(
-            "Antigravity denied a file write or edit; no file change was made.\n\n{text}"
+            "Antigravity denied a file write or edit.\n\n{text}"
         ));
     }
     Ok(text)
@@ -3880,7 +3880,7 @@ mod plan_tests {
         let inline_fallback = r#"{"event":"result","result":{"status":"SUCCESS","response":"The artifact write was denied, so here is the plan inline.","denied_actions":[{"action":"write_file","display_name":"WriteFile"}]}}"#;
         assert_eq!(
             antigravity_reply(inline_fallback, true).unwrap(),
-            "Antigravity denied a file write or edit; no file change was made.\n\nThe artifact write was denied, so here is the plan inline."
+            "Antigravity denied a file write or edit.\n\nThe artifact write was denied, so here is the plan inline."
         );
         let mixed_denials = r#"{"event":"result","result":{"status":"SUCCESS","response":"The command worked.","denied_actions":[{"action":"edit_file"},{"action":"command"}]}}"#;
         assert_eq!(antigravity_reply(mixed_denials, true).unwrap_err(), ANTIGRAVITY_TOOL_DENIED);
@@ -5120,7 +5120,7 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"inline plan","e
         );
         assert_eq!(
             go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap(),
-            "Antigravity denied a file write or edit; no file change was made.\n\ninline plan"
+            "Antigravity denied a file write or edit.\n\ninline plan"
         );
         let p = fake(
             r#"cat >/dev/null
