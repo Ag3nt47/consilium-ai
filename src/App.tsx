@@ -1204,6 +1204,7 @@ function AgentDot({
 }) {
   const state = agentState(agent);
   const localOffline = isLocalOffline(agent);
+  const exhausted = isExhausted(agent);
   const dotClass = isFrozen
     ? "dot-frozen"
     : isWorking
@@ -1221,13 +1222,13 @@ function AgentDot({
     : agent.hint || `${agent.tool} ${agent.version ?? ""}`;
   return (
     <div
-      className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
+      className={`agent agent-${agent.id}${exhausted ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
     >
       <span className={`dot ${dotClass}`} />
       <span className="agent-name">
         {agent.name}
-        {isExhausted(agent) && (
+        {exhausted && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
             Exhausted
           </em>
