@@ -396,6 +396,7 @@ mod tests {
 
     fn peer(name: &str, connected: bool, queued: usize) -> PeerView {
         PeerView {
+            rejected: 0, last_rejection: None, peer_clock_gap_ms: None,
             node_id: format!("node-{name}"),
             name: name.into(),
             connected,
