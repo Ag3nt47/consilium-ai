@@ -3,7 +3,7 @@
   "id": "angerona-mini-scanner",
   "name": "Angerona Mini Scanner",
   "version": "0.1.0",
-  "description": "Connect to the standalone Angerona Mini Scanner from GitHub. Inspect the verified Windows portable app or open its desktop interface.",
+  "description": "Find the standalone Angerona Mini Scanner on GitHub and inspect the status of its verified Windows portable release.",
   "connector": {
     "adapter": "angerona-mini-scanner"
   },
@@ -13,12 +13,6 @@
       "name": "Inspect status",
       "description": "Report whether the verified Windows portable app is available or running.",
       "prompt": "Read the Angerona Mini Scanner connector status supplied by Consilium. Report the staged release version, executable path if verified, and whether it is running. If the executable is unavailable, point to the official GitHub releases for Ag3nt47/Angerona-Mini-Scanner. Keep inspection read-only and leave the scanner unopened."
-    },
-    {
-      "id": "open",
-      "name": "Open Mini Scanner",
-      "description": "Open the verified portable app to its desktop interface.",
-      "prompt": "Open the Angerona Mini Scanner desktop interface through the ordinary Council approval workflow. Use only the exact verified executable path supplied by the connector, and recheck its SHA-256 against the matching official GitHub release asset before opening. Open without command-line arguments. If the verified portable executable is unavailable, report that and point to the official releases page. Leave scan selection and execution to the person at the Mini Scanner interface."
     }
   ]
 }

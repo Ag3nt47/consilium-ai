@@ -70,7 +70,7 @@ Rules enforced by the app:
 ### Built-in connector adapters
 
 A manifest may select a built-in read-only connector with a `connector` object. The supported schema-v1
-adapters are `angerona`, `jarvis`, and `optimus`. Consilium, not the manifest, owns their bounded installation and
+adapters are `angerona`, `angerona-mini-scanner`, `jarvis`, and `optimus`. Consilium, not the manifest, owns their bounded installation and
 process detection. A manifest cannot supply an executable, arguments, environment, shell command, or
 update URL.
 
@@ -78,6 +78,12 @@ Connector status appears above that module's actions. Actions are still ordinary
 council: opening, safe stopping, reviewing updates, or continuing saved-approved updates uses the same
 permissions and exact approval gates as any other message. Detection is evidence, not authority to install
 software or broaden the application's saved scope.
+
+Consilium includes the Angerona Mini Scanner card in Modules. It shows local Windows status and opens the
+official GitHub releases page. To make the Windows portable release detectable, save the
+[official v1.1.3 x64 EXE](https://github.com/Ag3nt47/Angerona-Mini-Scanner/releases/tag/mini-scanner-v1.1.3)
+as `%LOCALAPPDATA%\Consilium\tools\angerona-mini-scanner\Angerona-Mini-Scanner-windows-x64.exe`.
+Consilium verifies the checksum before reporting the file as ready. On other platforms, the card links to GitHub.
 
 The repository includes five copy-ready examples:
 

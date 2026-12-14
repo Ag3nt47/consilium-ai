@@ -94,8 +94,11 @@ pub(crate) fn directory() -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-pub fn modules_catalog() -> Result<ModuleCatalog, String> {
-    catalog_in(&directory()?).map(with_builtin_module)
+pub async fn modules_catalog() -> Result<ModuleCatalog, String> {
+    let directory = directory()?;
+    tokio::task::spawn_blocking(move || catalog_in(&directory).map(with_builtin_module))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 pub(crate) fn with_builtin_module(mut catalog: ModuleCatalog) -> ModuleCatalog {
@@ -104,7 +107,7 @@ pub(crate) fn with_builtin_module(mut catalog: ModuleCatalog) -> ModuleCatalog {
         .iter()
         .any(|module| module.id == crate::module_connectors::ANGERONA_MINI_SCANNER)
     {
-        match validate_manifest_bytes(MINI_SCANNER_MANIFEST) {
+        match parse_manifest_bytes(MINI_SCANNER_MANIFEST, true) {
             Ok(mut module) => {
                 module.builtin = true;
                 catalog.modules.push(module);
@@ -241,11 +244,18 @@ fn validate(mut manifest: Manifest, folder: &str) -> Result<InstalledModule, Str
 }
 
 pub(crate) fn validate_manifest_bytes(bytes: &[u8]) -> Result<InstalledModule, String> {
+    parse_manifest_bytes(bytes, false)
+}
+
+fn parse_manifest_bytes(bytes: &[u8], builtin: bool) -> Result<InstalledModule, String> {
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(format!("{MANIFEST} exceeds {MAX_MANIFEST_BYTES} bytes"));
     }
     let manifest = serde_json::from_slice::<Manifest>(bytes).map_err(|error| error.to_string())?;
     let folder = manifest.id.clone();
+    if !builtin && folder == crate::module_connectors::ANGERONA_MINI_SCANNER {
+        return Err(format!("Module id {folder} is reserved for the built-in Angerona Mini Scanner."));
+    }
     validate(manifest, &folder)
 }
 
@@ -311,6 +321,10 @@ pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
                 .push(format!("Ignored invalid module folder `{folder}`."));
             continue;
         }
+        if folder == crate::module_connectors::ANGERONA_MINI_SCANNER {
+            catalog.issues.push(format!("Ignored {folder}: this module id is reserved."));
+            continue;
+        }
         match read_manifest(&entry.path().join(MANIFEST), folder) {
             Ok(mut module) => {
                 match crate::module_packages::verified_installed_metadata(
@@ -346,8 +360,14 @@ mod tests {
     fn app_catalog_includes_one_builtin_mini_scanner() {
         let id = crate::module_connectors::ANGERONA_MINI_SCANNER;
         let directory = temp_directory();
+        let shadow = directory.join(id);
+        fs::create_dir_all(&shadow).unwrap();
+        fs::write(shadow.join(MANIFEST), MINI_SCANNER_MANIFEST).unwrap();
+        assert!(validate_manifest_bytes(MINI_SCANNER_MANIFEST).unwrap_err().contains("reserved"));
+
         let catalog = with_builtin_module(catalog_in(&directory).unwrap());
         assert_eq!(catalog.modules.len(), 1);
+        assert!(catalog.issues.iter().any(|issue| issue.contains("reserved")));
         let module = &catalog.modules[0];
         assert_eq!(module.id, id);
         assert!(module.builtin);
@@ -355,6 +375,8 @@ mod tests {
 
         let catalog = with_builtin_module(catalog);
         assert_eq!(catalog.modules.len(), 1);
+        assert!(shadow.join(MANIFEST).is_file());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     fn manifest(id: &str) -> String {

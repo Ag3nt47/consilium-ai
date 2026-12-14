@@ -17,6 +17,7 @@ const ANGERONA: &str = "angerona";
 pub(crate) const ANGERONA_MINI_SCANNER: &str = "angerona-mini-scanner";
 const MINI_SCANNER_WINDOWS_ASSET: &str = "Angerona-Mini-Scanner-windows-x64.exe";
 // Published by Ag3nt47/Angerona-Mini-Scanner in mini-scanner-v1.1.3 (GitHub asset 876055458).
+const MINI_SCANNER_WINDOWS_VERSION: &str = "1.1.3";
 const MINI_SCANNER_WINDOWS_BYTES: u64 = 47_387_012;
 const MINI_SCANNER_WINDOWS_SHA256: [u8; 32] = [
     0x19, 0x67, 0xa9, 0x95, 0x6f, 0x83, 0x8b, 0x6b, 0x1a, 0x33, 0x4c, 0xeb, 0x9e, 0xdb, 0x68, 0xb8,
@@ -105,9 +106,12 @@ fn mini_scanner_status() -> ConnectorStatus {
             "The staged Windows portable release matches the GitHub asset checksum.",
         )
     } else if staged.as_ref().is_some_and(|path| path.exists()) {
-        ("not_installed", "The staged Windows file does not match the supported GitHub release.")
+        ("not_installed", "The staged Windows file does not match the v1.1.3 GitHub release.")
     } else if platform == "windows" {
-        ("not_installed", "No verified Windows portable release is staged.")
+        (
+            "not_installed",
+            r"To detect it, save the v1.1.3 Windows x64 EXE in %LOCALAPPDATA%\Consilium\tools\angerona-mini-scanner.",
+        )
     } else {
         ("not_installed", "Open GitHub releases for this platform. Local detection is available on Windows.")
     };
@@ -116,9 +120,9 @@ fn mini_scanner_status() -> ConnectorStatus {
         state: state.into(),
         installed: verified.is_some(),
         running,
-        version: verified.map(|_| "1.1.3".into()),
+        version: verified.map(|_| MINI_SCANNER_WINDOWS_VERSION.into()),
         executable: verified.map(|entry| entry.display().to_string()),
-        supported_controls: vec!["inspect-status".into(), "open".into()],
+        supported_controls: vec!["inspect-status".into()],
         supported_updates: vec!["Official Angerona Mini Scanner GitHub releases".into()],
         note: note.into(),
     }
