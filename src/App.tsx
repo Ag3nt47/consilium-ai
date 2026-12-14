@@ -2897,8 +2897,7 @@ export default function App() {
     .filter((line): line is string => Boolean(line)),
     ...peerProgress.map(({ id, computer, activity }) => `${senderName(id, agents)} (${computer}): ${activity?.label || "Working"}${activity?.detail ? ` · ${activity.detail}` : ""}`),
   ];
-  // Color-coded chips, one per working AI: the dot and tint show what kind of work it is doing.
-  const activityChips = [
+  const activityLines = [
     ...thinkingIds.map((id) => {
       const activity = activities[id];
       const live = activity && activity.conversation === current ? activity : null;
@@ -2910,8 +2909,8 @@ export default function App() {
       kind: activity?.kind ?? "working",
       label: activity?.label || "Working",
     })),
-  ].map((chip) => ({ ...chip, group: activityColorGroup(chip.kind, chip.label) }));
-  const leadActivityColor = activityChips[0]?.group.color;
+  ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.label) }));
+  const leadActivityColor = activityLines[0]?.group.color;
   const thinking = nativeActivity.length
     ? nativeActivity.join("  •  ")
     : thinkingNames.length
@@ -3090,8 +3089,7 @@ export default function App() {
     // These keys capture the power and selection state; members is read from this render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localOfflineKey, targetSelectionKey]);
-  // The AI chips above the chat box are always visible, so the chosen chips always decide who answers.
-  // Compact mode still hides Discuss, so a hidden Discuss state can't turn a message into a debate.
+  // Exclude offline local models even before their saved selection has been reconciled.
   const composerTargets = () => composerTargetIds(
     members.map((member) => member.id),
     targets,
@@ -4867,14 +4865,16 @@ export default function App() {
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
                 <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
-                {activityChips.length > 0 && (
-                  <div className="activity-chips">
-                    {activityChips.map((chip) => (
-                      <span key={chip.key} className={`activity-chip activity-${chip.group.id}`}
-                        style={{ "--activity": chip.group.color } as CSSProperties}
-                        title={`${chip.name}: ${chip.group.label}`}>
-                        <span className="activity-dot" aria-hidden="true" />
-                        {chip.name} · {chip.label}
+                {activityLines.length > 0 && (
+                  <div className="activity-lines">
+                    {activityLines.map((activity) => (
+                      <span
+                        key={activity.key}
+                        className="activity-line"
+                        style={{ "--activity": activity.group.color } as CSSProperties}
+                        title={`${activity.name}: ${activity.group.label}`}
+                      >
+                        {activity.name} · {activity.label}
                       </span>
                     ))}
                   </div>
@@ -4912,29 +4912,20 @@ export default function App() {
             />
           )}
           <div className="composer-controls collapsible-ask composer-feature-bar">
-            {/* The AI chips stay visible even with the advanced controls hidden. */}
-            <>
-                <span className="section-label">Ask</span>
-                {members.map((a) => {
-                  const localOffline = isLocalOffline(a);
-                  return (
-                    <label
-                      key={a.id}
-                      className={`chip chip-${a.id} ${targets.includes(a.id) && !localOffline ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}${localOffline ? " chip-local-off" : ""}`}
-                      title={localOffline
-                        ? `${a.name} is switched off in the Council. Turn it on there before asking it.`
-                        : isExhausted(a)
-                          ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.`
-                          : undefined}
-                      aria-disabled={localOffline}
-                    >
-                      <input type="checkbox" checked={targets.includes(a.id) && !localOffline} disabled={localOffline} onChange={() => toggleTarget(a.id)} />
-                      {a.name}
-                      {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
-                    </label>
-                  );
-                })}
-            </>
+            <span className="section-label">Ask</span>
+            {members.filter((a) => !isLocalOffline(a)).map((a) => (
+              <label
+                key={a.id}
+                className={`chip chip-${a.id} ${targets.includes(a.id) ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}`}
+                title={isExhausted(a)
+                  ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.`
+                  : undefined}
+              >
+                <input type="checkbox" checked={targets.includes(a.id)} onChange={() => toggleTarget(a.id)} />
+                {a.name}
+                {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
+              </label>
+            ))}
             <span className="spacer" />
             {(prefs.showComposerTools || totalUnanswered > 0) && (
               <button
