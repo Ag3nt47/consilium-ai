@@ -3293,7 +3293,9 @@ fn antigravity_reply(stdout: &str, succeeded: bool) -> Result<String, String> {
         };
     }
     if denials.is_some() {
-        return Ok(format!("Antigravity denied a file write or edit.\n\n{text}"));
+        return Ok(format!(
+            "Antigravity denied a file write or edit.\n\n{text}"
+        ));
     }
     Ok(text)
 }
