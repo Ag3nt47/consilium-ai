@@ -79,12 +79,15 @@ fn run(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn quiet_command(program: &Path) -> Command {
-    let mut command = Command::new(program);
+    let command = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut command = command;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        return command;
     }
+    #[cfg(not(windows))]
     command
 }
 
