@@ -75,7 +75,6 @@ import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
 import { LinkIndicator, LinkSettings } from "./link";
 import { ConversationList } from "./ConversationList";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
-import { SecurityScanSettings } from "./security";
 import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
 import { ChatAttachments } from "./ChatAttachments";
@@ -5314,8 +5313,6 @@ export default function App() {
             <VoiceSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
             <div className="section-label">Multi-Computer Sync (Mac &amp; Windows)</div>
             <LinkSettings />
-            <div className="section-label">Security scans</div>
-            <SecurityScanSettings />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-application">
                 <h3 id="settings-application">App and updates</h3>

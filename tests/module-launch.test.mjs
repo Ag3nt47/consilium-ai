@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "../src/module-launch.mjs";
+import { builtinModuleReleaseUrl, moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "../src/module-launch.mjs";
 
 test("module file rules cover required, single and extension-constrained inputs", () => {
   const rule = { required: true, multiple: false, extensions: ["pdf", "zip"] };
@@ -50,4 +50,24 @@ test("connector launch prompts carry bounded evidence without executable authori
   assert.match(prompt, /Revalidate the target and current state before execution\./);
   assert.doesNotMatch(prompt, /free-form note/);
   assert.match(prompt, /Use the supported safe stop\.$/);
+});
+
+
+test("Mini Scanner portable evidence stays readable in the council prompt", () => {
+  const module = {
+    id: "angerona-mini-scanner",
+    name: "Angerona Mini Scanner",
+    version: "0.1.0",
+    connector: { adapter: "angerona-mini-scanner", state: "portable_ready" },
+  };
+  const action = { id: "inspect-status", name: "Inspect status", prompt: "Report the status." };
+  const prompt = moduleLaunchPrompt(module, action);
+  const line = prompt.split("\n").find((line) => line.startsWith("CONNECTOR EVIDENCE: "));
+  assert.equal(JSON.parse(line.slice("CONNECTOR EVIDENCE: ".length)).state, "portable_ready");
+});
+
+test("only the built-in Optimus status card has a first-party releases link", () => {
+  assert.equal(builtinModuleReleaseUrl("optimus-status"), "https://github.com/Ag3nt47/Optimus/releases/latest");
+  assert.equal(builtinModuleReleaseUrl("optimus"), null);
+  assert.equal(builtinModuleReleaseUrl("constructor"), null);
 });

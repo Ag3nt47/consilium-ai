@@ -1,24 +1,61 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
+  IN_APP,
   type Attachment,
   type InstalledModule,
   type ModuleAction,
   type ModuleCatalog,
+  type ModuleConnectorStatus,
   type ModulePackageInspection,
   type TrustedPublisher,
 } from "./api";
-import { moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "./module-launch.mjs";
+import { builtinModuleReleaseUrl, moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "./module-launch.mjs";
 
 type Launch = (prompt: string, attachments: Attachment[]) => Promise<void>;
+
+function ModuleReleaseLink({ module, setError }: {
+  module: InstalledModule;
+  setError: (error: string | null) => void;
+}) {
+  const url = module.builtin ? builtinModuleReleaseUrl(module.id) : null;
+  if (!url) return null;
+
+  async function openReleases(event: MouseEvent<HTMLAnchorElement>, releaseUrl: string) {
+    if (!IN_APP) return;
+    event.preventDefault();
+    setError(null);
+    try {
+      await openUrl(releaseUrl);
+    } catch (error) {
+      setError(`Couldn't open ${module.name} releases: ${error}`);
+    }
+  }
+
+  return (
+    <div className="module-card-controls">
+      <a
+        className="btn ghost small-btn"
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        onClick={(event) => void openReleases(event, url)}
+      >
+        View GitHub releases
+      </a>
+    </div>
+  );
+}
 
 function actionKey(module: InstalledModule, action: ModuleAction): string {
   return `${module.id}/${action.id}`;
 }
 
-function connectorLabel(state: string): string {
+function connectorLabel(state: ModuleConnectorStatus["state"]): string {
   if (state === "running") return "Running";
   if (state === "installed") return "Detected";
+  if (state === "portable_ready") return "Portable ready";
   return "Not detected";
 }
 
@@ -370,52 +407,59 @@ export default function ModulesPanel({ conversation, launch, close }: {
               <div>
                 <h3 id={`module-${module.id}`}>{module.name}</h3>
                 <span className="module-id">{module.id} · v{module.version}</span>
-                <span
-                  className={`module-badge ${module.package ? "signed" : "local"}`}
-                  title={module.package ? `Key ${module.package.key_id} · ${module.package.manifest_sha256}` : "Manually placed local module.json"}
-                >
-                  {module.package ? `Signed · ${module.package.publisher_id}` : "Local folder"}
-                </span>
-              </div>
-              <div className="module-card-controls">
-                <button
-                  type="button"
-                  className="btn ghost small-btn"
-                  disabled={busy}
-                  onClick={() => void pickAndInspect(module.id)}
-                >
-                  Update…
-                </button>
-                {confirmRemoveId === module.id ? (
-                  <>
-                    <button
-                      type="button"
-                      className="btn danger small-btn"
-                      disabled={busy}
-                      onClick={() => void removeInstalled(module)}
-                    >
-                      Confirm remove
-                    </button>
-                    <button
-                      type="button"
-                      className="btn ghost small-btn"
-                      disabled={busy}
-                      onClick={() => setConfirmRemoveId(null)}
-                    >
-                      Cancel
-                    </button>
-                  </>
+                {module.builtin ? (
+                  <span className="module-badge">Built in</span>
                 ) : (
+                  <span
+                    className={`module-badge ${module.package ? "signed" : "local"}`}
+                    title={module.package ? `Key ${module.package.key_id} · ${module.package.manifest_sha256}` : "Manually placed local module.json"}
+                  >
+                    {module.package ? `Signed · ${module.package.publisher_id}` : "Local folder"}
+                  </span>
+                )}
+              </div>
+              <ModuleReleaseLink module={module} setError={setActionError} />
+              {!module.builtin && (
+                <div className="module-card-controls">
                   <button
                     type="button"
                     className="btn ghost small-btn"
                     disabled={busy}
-                    onClick={() => setConfirmRemoveId(module.id)}
+                    onClick={() => void pickAndInspect(module.id)}
                   >
-                    Remove
+                    Update…
                   </button>
-                )}
-              </div>
+                  {confirmRemoveId === module.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn danger small-btn"
+                        disabled={busy}
+                        onClick={() => void removeInstalled(module)}
+                      >
+                        Confirm remove
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost small-btn"
+                        disabled={busy}
+                        onClick={() => setConfirmRemoveId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn ghost small-btn"
+                      disabled={busy}
+                      onClick={() => setConfirmRemoveId(module.id)}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              )}
             </header>
             <p>{module.description}</p>
             {module.connector && (
