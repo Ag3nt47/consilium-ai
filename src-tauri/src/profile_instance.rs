@@ -36,6 +36,19 @@ pub enum Claim {
     Secondary,
 }
 
+/// Adapter used by the cross-platform update tests. The Windows GUI itself keeps using
+/// `Instance` directly so it can publish and activate its HWND.
+#[cfg(test)]
+pub struct ProfileInstance {
+    inner: Instance,
+}
+
+#[cfg(test)]
+pub enum Acquisition {
+    Acquired(ProfileInstance),
+    Busy { profile: PathBuf },
+}
+
 /// Closing the final mutex handle releases the admission lock. It is not thread-owned.
 /// Keep the directory open too, so its identity cannot be deleted and reused while we run.
 pub struct Instance {
@@ -180,16 +193,29 @@ fn folder_key(directory: &File) -> io::Result<String> {
     ))
 }
 
-/// Called before assets or the engine touch a profile. Errors never admit an unguarded GUI.
-pub fn claim(profile: &Path) -> io::Result<Claim> {
+fn profile_directory(profile: &Path) -> io::Result<(PathBuf, File)> {
     fs::create_dir_all(profile)?;
     let profile = fs::canonicalize(profile)?;
     let directory = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        // Deny deletion of the profile root while its identity owns the lock.
+        // Deny deletion while this handle is live so the identity cannot change underneath us.
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(&profile)?;
+    Ok((profile, directory))
+}
+
+/// The exact lifetime-mutex name used by the desktop GUI for this physical profile folder.
+/// Update helpers derive it while the desktop still pins the folder, then use the same name for
+/// both their read-only ownership probes and their mutation critical sections.
+pub(crate) fn mutex_name(profile: &Path) -> io::Result<String> {
+    let (_, directory) = profile_directory(profile)?;
+    Ok(format!("{}.mutex", folder_key(&directory)?))
+}
+
+/// Called before assets or the engine touch a profile. Errors never admit an unguarded GUI.
+pub fn claim(profile: &Path) -> io::Result<Claim> {
+    let (profile, directory) = profile_directory(profile)?;
     let key = folder_key(&directory)?;
     // Open the activation event before the mutex. Concurrent cold launches then share an
     // event even if the eventual primary has not started its listener yet.
@@ -226,6 +252,47 @@ pub fn claim(profile: &Path) -> io::Result<Claim> {
         window_property,
         window: None,
     }))
+}
+
+#[cfg(test)]
+impl ProfileInstance {
+    pub fn acquire(profile: &Path) -> io::Result<Acquisition> {
+        match claim(profile)? {
+            Claim::Primary(inner) => Ok(Acquisition::Acquired(Self { inner })),
+            Claim::Secondary => Ok(Acquisition::Busy {
+                profile: fs::canonicalize(profile)?,
+            }),
+        }
+    }
+
+    pub fn profile(&self) -> &Path {
+        self.inner.profile()
+    }
+}
+
+/// Convert canonical verbatim paths to spellings understood by Windows PowerShell 5.1.
+pub(crate) fn windows_path(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    let mut result = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:\\", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut result = PathBuf::from(r"\\");
+            result.push(server);
+            result.push(share);
+            result
+        }
+        _ => return path.to_path_buf(),
+    };
+    for component in components {
+        if component != Component::RootDir {
+            result.push(component.as_os_str());
+        }
+    }
+    result
 }
 
 impl Instance {
@@ -452,6 +519,7 @@ mod tests {
         ];
         for alias in aliases {
             assert!(first.matches_existing_folder(&alias).unwrap());
+            assert_eq!(mutex_name(&alias).unwrap(), first.mutex_name());
             assert!(
                 matches!(claim(&alias).unwrap(), Claim::Secondary),
                 "{}",
