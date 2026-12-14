@@ -833,7 +833,11 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<(Frame, Vec<Value>), St
     page.complete = true;
     if target == 0 { return Ok((page, vec![])); }
     let repairs = sync.store.attachment_repairs(&request.conversation)?;
-    let ordering = sync.store.ordering(&request.conversation)?;
+    let ordering = if page.ordering_revision.is_some() {
+        sync.store.ordering(&request.conversation)?
+    } else {
+        HashMap::new()
+    };
     let me = sync.me.lock().unwrap().clone();
     // A message the human deleted is not handed to a linked computer's history either.
     let retracted = sync.store.retracted(&request.conversation);
@@ -2471,6 +2475,22 @@ mod tests {
 
         let reopened = Sync::new(mirror.store.clone(), &root.join("mirror"));
         *reopened.me.lock().unwrap() = "mirror-node".into();
+        reopened.store.fail_next_ordering_write();
+        let mut acknowledged_failed_write = false;
+        let failure = repair_with_history(&owner, &reopened, &conversation, |frame| {
+            if frame["kind"] == "chat_sync_probe" { frame["ordering_v1_revision"] = 0.into(); }
+            if frame["kind"] == "chat_sync_ack" { acknowledged_failed_write = true; }
+            true
+        }, |_| {}).unwrap_err();
+        assert!(failure.contains("source-order write failed"));
+        assert!(!acknowledged_failed_write);
+        assert!(reopened.store.ordering(&local).unwrap().is_empty());
+        {
+            let state = reopened.mirrors.lock().unwrap();
+            assert_eq!(state.chat_cursors[&key].through, 4);
+            assert_eq!(state.chat_cursors[&key].ordering_through, 0);
+        }
+
         let mut announced = Vec::new();
         let mut dropped_ack = false;
         let sent = repair_with_history(&owner, &reopened, &conversation, |frame| {
@@ -2513,6 +2533,57 @@ mod tests {
         assert_eq!(ordered(&restarted), ["B", "A", "Z1", "Z2"]);
         assert_eq!(ids(&restarted), before_ids);
         assert_eq!(std::fs::read(&journal_path).unwrap(), bytes);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_mirror_can_acknowledge_an_upgraded_owners_probe() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "legacy").unwrap();
+        let mut probe = Frame::new("chat_sync_probe", owner.store.meta(&conversation).unwrap(), "mixed".into(), 1);
+        probe.ordering_revision = Some(0);
+        progress(&owner, &conversation, "mirror-node", &probe, 1, false, owner.reconciliation.epoch(&conversation));
+
+        let mut old_wire = probe.value().unwrap();
+        old_wire.as_object_mut().unwrap().remove("ordering_v1_revision");
+        let pass = |receiver: &Sync, sender: &str, value: Value| {
+            let mut response = None;
+            receive(receiver, &packet(sender, value), sender, 1, |frame| {
+                response = Some(frame);
+                Ok(())
+            }).unwrap();
+            response
+        };
+        let request = pass(&mirror, "owner-node", old_wire).unwrap();
+        assert!(request.get("ordering_v1_revision").is_none());
+        let page = pass(&owner, "mirror-node", request).unwrap();
+        assert!(page.get("ordering_v1_revision").is_none());
+        let ack = pass(&mirror, "owner-node", page).unwrap();
+        assert!(ack.get("ordering_v1_revision").is_none());
+        assert!(ack["complete"].as_bool().unwrap());
+        assert!(pass(&owner, "mirror-node", ack).is_none());
+        assert!(owner.reconciliation.progress.lock().unwrap().get(&(conversation, "mirror-node".into())).unwrap().verified);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_owner_ordering_does_not_block_legacy_catch_up() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "legacy").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let key = format!("owner-node/{conversation}");
+        let local = mirror.mirrors.lock().unwrap().map[&key].clone();
+        std::fs::write(owner.store.dir().join(format!("{conversation}.source-order.json")), b"invalid JSON").unwrap();
+        owner.store.append(&conversation, "human", "message", vec![], "missed").unwrap();
+
+        let sent = repair(&owner, &mirror, &conversation);
+        assert!(sent.iter().all(|frame| frame.get("ordering_v1_revision").is_none()));
+        let events = mirror.store.load(&local).unwrap();
+        assert_eq!(events.iter().map(|event| event.text.as_str()).collect::<Vec<_>>(), ["legacy", "missed"]);
+        let state = mirror.mirrors.lock().unwrap();
+        assert_eq!(state.chat_cursors[&key].through, 2);
+        assert_eq!(state.chat_cursors[&key].ordering_through, 0);
+        drop(state);
         std::fs::remove_dir_all(root).unwrap();
     }
 

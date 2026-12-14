@@ -302,6 +302,8 @@ pub fn add_ai_in(text: &str) -> Vec<String> {
 
 pub struct Store {
     dir: PathBuf,
+    #[cfg(test)]
+    fail_ordering_write: std::sync::atomic::AtomicBool,
 }
 
 enum TurnProbe {
@@ -326,7 +328,11 @@ pub(crate) enum ImportResult {
 impl Store {
     pub fn new(dir: PathBuf) -> std::io::Result<Self> {
         fs::create_dir_all(&dir)?;
-        Ok(Store { dir })
+        Ok(Store {
+            dir,
+            #[cfg(test)]
+            fail_ordering_write: false.into(),
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -744,11 +750,20 @@ impl Store {
             changed.push(event);
         }
         if !changed.is_empty() {
+            #[cfg(test)]
+            if self.fail_ordering_write.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                return Err("test source-order write failed".into());
+            }
             let bytes = serde_json::to_vec(&ordering).map_err(|error| error.to_string())?;
             write_atomic_with(&self.ordering_path(id), &bytes, |from, to| fs::rename(from, to))
                 .map_err(|error| error.to_string())?;
         }
         Ok(changed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_ordering_write(&self) {
+        self.fail_ordering_write.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn retracted_path(&self, id: &str) -> PathBuf {

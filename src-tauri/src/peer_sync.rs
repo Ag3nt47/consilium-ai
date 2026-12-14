@@ -610,6 +610,17 @@ impl Sync {
 
     /// Hands a reply typed on `computer` to this computer's own conversation.
     fn take_reply(&self, packet: &PeerPacket, shared: Shared, computer: &str) -> Result<Option<Event>, String> {
+        self.take_reply_with_history(packet, shared, computer, reconcile::publish_history)
+    }
+
+    fn take_reply_with_history(
+        &self,
+        packet: &PeerPacket,
+        shared: Shared,
+        computer: &str,
+        publish: impl FnMut(Vec<Event>),
+    ) -> Result<Option<Event>, String> {
+        let mut history = reconcile::HistoryBatch::new(publish);
         // Serialize duplicate attempts without holding the UI's mirror/state locks across the
         // engine, its journal append, or a window callback.
         let _filing = self.reply_filing.lock().unwrap();
@@ -655,6 +666,7 @@ impl Sync {
                     Some(order) => self.store.repair_ordering(&shared.conversation, vec![(repaired.clone().unwrap_or(event), order)])?,
                     None => Vec::new(),
                 };
+                for event in order_repair { history.push(event); }
                 let mut mirrors = self.mirrors.lock().unwrap();
                 mirrors.filed.insert(packet.id.clone());
                 mirrors.filed.insert(source.clone());
@@ -663,7 +675,6 @@ impl Sync {
                 self.save(&mirrors)?;
                 drop(mirrors);
                 self.discard_attachments(&packet.node_id, &shared.attachments);
-                if !order_repair.is_empty() { reconcile::publish_history(order_repair); }
                 return Ok(repaired);
             }
             if completed { return Err("completed linked reply is missing from its journal".into()); }
@@ -690,6 +701,7 @@ impl Sync {
             Some(order) => self.store.repair_ordering(&shared.conversation, vec![(event.clone(), order)])?,
             None => Vec::new(),
         };
+        for event in order_repair { history.push(event); }
         let mut mirrors = self.mirrors.lock().unwrap();
         mirrors.filed.insert(packet.id.clone());
         mirrors.filed.insert(source.clone());
@@ -697,7 +709,6 @@ impl Sync {
         mirrors.chat_relayed.insert(source);
         self.save(&mirrors)?;
         drop(mirrors);
-        if !order_repair.is_empty() { reconcile::publish_history(order_repair); }
         Ok(Some(event))
     }
 
@@ -3092,6 +3103,40 @@ mod tests {
             assert_eq!(mirror.store.load(&first.conversation).unwrap().len(), 2);
             assert_eq!(mirror.sent.lock().unwrap().len(), 1);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_durable_reply_order_is_published_when_the_mirror_save_fails() {
+        let root = std::env::temp_dir().join(format!("linked-order-receipt-{}", uuid::Uuid::new_v4()));
+        let owner = Sync::new(Arc::new(Store::new(root.join("conversations")).unwrap()), &root);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        let local = owner.store.create("Test chat").unwrap().id;
+        let appended = owner.store.import_once_at(&local, "human", "message", vec![], "old reply",
+            Some("PC".into()), "ev:mirror-node/reply", None, Some(400), || Ok(vec![])).unwrap();
+        let crate::store::ImportResult::Inserted(original) = appended else { panic!("missing fixture event") };
+        let reply = packet("mirror-node", "retry-receipt", serde_json::json!({
+            "conversation": local, "title": "", "id": "reply", "sender": "human",
+            "kind": "message", "text": "old reply", "owner": "owner-node",
+            "source_order": { "time": 100 }
+        }));
+        let blocked = owner.path.with_extension("json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let mut visible = Vec::new();
+        let shared = serde_json::from_value(reply.payload.clone()).unwrap();
+        assert!(owner.take_reply_with_history(&reply, shared, "PC", |batch| visible.extend(batch)).is_err());
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, original.id);
+        assert_eq!(visible[0].source_order.as_ref().unwrap().time, 100);
+        let saved = owner.store.load(&local).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].source_order, visible[0].source_order);
+
+        std::fs::remove_dir(&blocked).unwrap();
+        let shared = serde_json::from_value(reply.payload.clone()).unwrap();
+        assert!(owner.take_reply_with_history(&reply, shared, "PC", |batch| visible.extend(batch)).unwrap().is_none());
+        assert_eq!(visible.len(), 1, "retry must not notify the same correction twice");
+        assert_eq!(owner.store.load(&local).unwrap().len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 
