@@ -36,12 +36,14 @@ pub enum Claim {
     Secondary,
 }
 
-/// Adapter used by update helpers. The GUI itself keeps using `Instance` directly so it can
-/// publish and activate its HWND; helpers need only the same kernel admission guarantee.
+/// Adapter used by the cross-platform update tests. The Windows GUI itself keeps using
+/// `Instance` directly so it can publish and activate its HWND.
+#[cfg(test)]
 pub struct ProfileInstance {
     inner: Instance,
 }
 
+#[cfg(test)]
 pub enum Acquisition {
     Acquired(ProfileInstance),
     Busy { profile: PathBuf },
@@ -252,6 +254,7 @@ pub fn claim(profile: &Path) -> io::Result<Claim> {
     }))
 }
 
+#[cfg(test)]
 impl ProfileInstance {
     pub fn acquire(profile: &Path) -> io::Result<Acquisition> {
         match claim(profile)? {
