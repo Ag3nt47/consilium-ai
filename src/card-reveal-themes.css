@@ -16,7 +16,7 @@
   --rv-anchor-paint: linear-gradient(90deg, #00c4d2, #92f8ff);
   --rv-anchor-shadow: 0 0 8px rgb(0 240 255 / 72%);
   --rv-surface: var(--rv-grid), rgba(12, 18, 20, .86);
-  --rv-border: color-mix(in srgb, var(--rv-signal) 40%, #25393d);
+  --rv-border: #377372;
   --rv-radius: 2px;
   --rv-shadow: inset 0 0 0 1px rgb(0 240 255 / 6%), 0 6px 22px rgb(0 0 0 / 38%);
   --rv-backdrop: blur(12px);
@@ -103,7 +103,7 @@
   --rv-anchor-paint: linear-gradient(90deg, #ff2a85, #9d4edd 54%, #00f5d4);
   --rv-anchor-shadow: 0 0 8px rgb(255 42 133 / 55%), 0 0 12px rgb(0 245 212 / 24%);
   --rv-surface: var(--rv-scanlines), rgba(22, 11, 42, .90);
-  --rv-border: color-mix(in srgb, var(--rv-signal) 55%, #47225e);
+  --rv-border: #a72e79;
   --rv-radius: 3px;
   --rv-shadow: inset 0 0 12px rgb(157 78 221 / 18%), 0 0 13px rgb(255 42 133 / 27%);
   --rv-backdrop: none;
@@ -115,7 +115,7 @@
 
 [data-theme="retro84"] [data-reveal="command"] {
   --rv-surface: var(--rv-scanlines), rgba(12, 6, 26, .95);
-  --rv-border: color-mix(in srgb, #00f5d4 65%, #2d1745);
+  --rv-border: #259f9f;
   --rv-shadow: inset 0 0 16px rgb(0 245 212 / 13%), 0 0 9px rgb(0 245 212 / 22%);
 }
 
@@ -135,10 +135,11 @@
   --rv-anchor-height: 4px;
   --rv-anchor-radius: 999px;
   --rv-anchor-origin: left center;
-  --rv-anchor-paint: linear-gradient(90deg, rgb(179 207 248 / 42%), rgb(248 252 255 / 93%), color-mix(in srgb, var(--rv-signal) 38%, #eaf4ff));
+  --rv-glass-tip: #a9cbf4;
+  --rv-anchor-paint: linear-gradient(90deg, rgb(179 207 248 / 42%), rgb(248 252 255 / 93%), var(--rv-glass-tip));
   --rv-anchor-shadow: inset 0 1px rgb(255 255 255 / 67%), 0 0 9px rgb(204 228 255 / 35%);
   --rv-surface: linear-gradient(143deg, rgb(255 255 255 / 13%), rgb(255 255 255 / 2%) 45%, rgb(136 159 207 / 6%)), rgba(30, 32, 38, .66);
-  --rv-border: color-mix(in srgb, var(--rv-signal) 23%, rgba(255, 255, 255, .25));
+  --rv-border: rgba(157, 198, 255, .32);
   --rv-radius: 18px;
   --rv-shadow: inset 0 1px 0 rgb(255 255 255 / 21%), inset 1px 0 0 rgb(255 255 255 / 8%), 0 12px 32px rgb(0 0 0 / 27%);
   --rv-backdrop: blur(26px) saturate(185%);
@@ -148,8 +149,12 @@
 [data-theme="glass"] [data-reveal][data-reveal-speaker="human"] { --rv-signal: #34c759; }
 [data-theme="glass"] [data-reveal][data-reveal-speaker="system"] { --rv-signal: #5856d6; }
 
+[data-theme="netrunner"] [data-reveal] > .reveal-decoration > .reveal-aperture > .reveal-surface {
+  -webkit-backdrop-filter: blur(12px);
+}
+
 [data-theme="glass"] [data-reveal] > .reveal-decoration > .reveal-aperture > .reveal-surface {
-  -webkit-backdrop-filter: var(--rv-backdrop);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
 }
 
 [data-theme="glass"] [data-reveal] > .reveal-decoration > .reveal-aperture > .reveal-surface::before {
@@ -175,6 +180,26 @@
 [data-theme] [data-reveal][data-reveal-speaker="human"] { --rv-anchor-origin: right center; }
 [data-theme] [data-reveal="module"] { --rv-anchor-origin: center; }
 
+/* Gate custom-property values so older WebKit retains usable rails and borders. */
+@supports (color: color-mix(in srgb, white, black)) {
+  [data-theme="netrunner"] [data-reveal] {
+    --rv-border: color-mix(in srgb, var(--rv-signal) 40%, #25393d);
+  }
+
+  [data-theme="retro84"] [data-reveal] {
+    --rv-border: color-mix(in srgb, var(--rv-signal) 55%, #47225e);
+  }
+
+  [data-theme="retro84"] [data-reveal="command"] {
+    --rv-border: color-mix(in srgb, #00f5d4 65%, #2d1745);
+  }
+
+  [data-theme="glass"] [data-reveal] {
+    --rv-glass-tip: color-mix(in srgb, var(--rv-signal) 38%, #eaf4ff);
+    --rv-border: color-mix(in srgb, var(--rv-signal) 23%, rgba(255, 255, 255, .25));
+  }
+}
+
 @media (prefers-color-scheme: light) {
   [data-theme="glass"] [data-reveal]:not([data-reveal="command"]) {
     --text: #111c2b;
@@ -185,12 +210,19 @@
     --panel: rgb(250 252 255 / 78%);
     --panel-raised: #f6f9ff;
     --bg-2: #e9f0fa;
-    --sender: color-mix(in srgb, var(--rv-signal) 40%, #172539);
+    --sender: #243b56;
     --rv-surface: linear-gradient(146deg, rgb(255 255 255 / 29%), transparent 55%), rgba(255, 255, 255, .68);
-    --rv-border: color-mix(in srgb, var(--rv-signal) 32%, rgb(255 255 255 / 68%));
+    --rv-border: #97b1d4;
     --rv-shadow: inset 0 1px rgb(255 255 255 / 63%), 0 10px 28px rgb(0 14 37 / 17%);
     color: var(--text);
     color-scheme: light;
+  }
+
+  @supports (color: color-mix(in srgb, white, black)) {
+    [data-theme="glass"] [data-reveal]:not([data-reveal="command"]) {
+      --sender: color-mix(in srgb, var(--rv-signal) 40%, #172539);
+      --rv-border: color-mix(in srgb, var(--rv-signal) 32%, rgb(255 255 255 / 68%));
+    }
   }
 
   [data-theme="glass"] [data-reveal="command"] {
@@ -331,6 +363,7 @@
 
 [data-theme="netrunner"] .thinking-slot > .thinking {
   background-color: rgba(12, 18, 20, .86);
+  border-color: #377372;
   border-color: color-mix(in srgb, var(--activity, #2dd4bf) 65%, #25393d);
   border-radius: 8px;
   box-shadow: inset 2px 0 var(--activity, #2dd4bf), 0 5px 18px rgb(0 0 0 / 36%);
@@ -340,6 +373,7 @@
   background:
     repeating-linear-gradient(0deg, rgb(255 222 255 / 3%) 0 2px, transparent 2px 4px),
     rgba(22, 11, 42, .90);
+  border-color: #a72e79;
   border-color: color-mix(in srgb, var(--activity, #ff2a85) 63%, #47225e);
   border-radius: 10px;
   box-shadow: inset 0 0 10px rgb(157 78 221 / 17%), 0 0 9px rgb(255 42 133 / 25%);
@@ -349,6 +383,7 @@
   background: linear-gradient(142deg, rgb(255 255 255 / 12%), transparent 65%), rgba(30, 32, 38, .66);
   backdrop-filter: blur(26px) saturate(185%);
   -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border-color: rgba(157, 198, 255, .32);
   border-color: color-mix(in srgb, var(--activity, #007aff) 30%, rgba(255, 255, 255, .25));
   border-radius: 18px;
   box-shadow: inset 0 1px rgb(255 255 255 / 23%), 0 7px 23px rgb(1 9 22 / 31%);

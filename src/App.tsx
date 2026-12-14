@@ -79,6 +79,7 @@ import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
 import { CardReveal, RevealOnArrival, commandRevealOutcomes, commandRevealReceipt, createCardArrivals, nestedRevealStyle, type CardArrivals, type CommandRevealState } from "./CardReveal";
 import { ChatAttachments } from "./ChatAttachments";
+import { ChatQuickHints } from "./ChatQuickHints";
 import { isMaterialLanguage } from "./materials.mjs";
 import { CiBadge, ProjectVersions } from "./projects";
 import { TaskBoardPanel } from "./tasks";
@@ -615,10 +616,10 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
 }
 
 /** System note text with Tasks: board updates and @mentions color-coded. */
-function NoteBody({ text, agents }: { text: string; agents: readonly AgentInfo[] }) {
+function NoteBody({ text, agents, writing = false }: { text: string; agents: readonly AgentInfo[]; writing?: boolean }) {
   const tasksNote = parseTasksNote(text, agents);
   if (!tasksNote) {
-    return <Inline text={text} agents={agents} />;
+    return <Inline text={text} agents={agents} writingDelay={writing ? 160 : undefined} />;
   }
   return (
     <span className="note-tasks">
@@ -681,6 +682,12 @@ function commandRevealState(key: string, actions?: CommandActions): CommandRevea
   const handled = actions?.handled.get(key);
   if (handled === "ran") return actions?.outcomes.get(key) ?? "unknown";
   return handled ?? "pending";
+}
+
+function commandRunHint(code: string): string {
+  return needsAdmin(code)
+    ? "Your computer shows its own administrator prompt. Consilium never sees your password. Output goes back to the AI that suggested the command."
+    : "Run this now in the project folder. The output goes back to the AI that suggested it.";
 }
 
 /** A fenced code block. Shell blocks from an AI get Run and Deny; every block gets Copy. */
@@ -760,7 +767,7 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output }: {
           ) : (
             <>
               <button type="button" className="btn small-btn approve" disabled={running} onClick={() => actions.run(event.id, index)}
-                title={needsAdmin(fence.code) ? "Run this now. Your computer asks for your password itself; Consilium never sees it. The output goes back to the AI that suggested it." : "Run this now in the project folder. The output goes back to the AI that suggested it."}>
+                data-chat-hint={commandRunHint(fence.code)}>
                 {running ? "Running…" : "Run"}
               </button>
               {actions.canAlwaysRun(event.sender) && !needsAdmin(fence.code) && (
@@ -775,12 +782,13 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output }: {
                   Auto-run this chat
                 </button>
               )}
-              <button type="button" className="btn small-btn deny" disabled={running} onClick={() => actions.deny(event.id, index, event.sender)} title="Don't run it, and tell the AI that suggested it">
+              <button type="button" className="btn small-btn deny" disabled={running} onClick={() => actions.deny(event.id, index, event.sender)} data-chat-hint="Tell the AI to skip this command.">
                 Deny
               </button>
             </>
           ))}
-          <button type="button" className="btn small-btn copy" onClick={copy} title="Copy the command to paste into your own terminal">
+          <button type="button" className="btn small-btn copy" onClick={copy}
+            data-chat-hint={output ? "Copy this command output." : shell ? "Copy the command to paste into your own terminal" : "Copy this code block."}>
             {copied ? "✓ Copied" : "Copy"}
           </button>
         </span>
@@ -881,10 +889,10 @@ function TrayCommand({ item, commands, reveal, writing }: {
         : item.fence.code}</code></pre>
       <span className="request-actions">
         <button type="button" className="btn small-btn approve" disabled={running} onClick={() => commands.run(item.event.id, item.index)}
-          title={needsAdmin(item.fence.code) ? "Run this now. Your computer asks for your password itself; Consilium never sees it." : "Run this now in the project folder. The output goes back to the AI that suggested it."}>
+          data-chat-hint={commandRunHint(item.fence.code)}>
           {running ? "Running…" : "Run"}
         </button>
-        <button type="button" className="btn small-btn deny" disabled={running} onClick={() => commands.deny(item.event.id, item.index, item.event.sender)} title="Don't run it, and tell the AI that suggested it">
+        <button type="button" className="btn small-btn deny" disabled={running} onClick={() => commands.deny(item.event.id, item.index, item.event.sender)} data-chat-hint="Tell the AI to skip this command.">
           Deny
         </button>
       </span>
@@ -1812,6 +1820,7 @@ export default function App() {
   const [events, setEvents] = useState<ChatEvent[]>([]);
   const cardArrivals = useMemo(createCardArrivals, [current]);
   const cardArrivalsRef = useRef(cardArrivals);
+  const pendingSentReveal = useRef<{ conversation: string; id: string; acceptedAt: number } | null>(null);
   // The chat draws only the events from this index on (transcript-window.mjs). A council that ran
   // for days has thousands of messages, and drawing them all made the window stop responding.
   const [storedWindowStart, setWindowStart] = useState(0);
@@ -2465,7 +2474,7 @@ export default function App() {
       onHistory((batch) => {
         const recovered = batch.filter((event) => event.conversation === currentRef.current);
         if (recovered.length) {
-          cardArrivalsRef.current.remember(recovered);
+          cardArrivalsRef.current.receiveBatch(recovered);
           setEvents((previous) => mergeConversationEvents(previous, recovered));
         }
         void refreshAfterEvent();
@@ -2605,6 +2614,13 @@ export default function App() {
       .then((loaded) => {
         if (disposed || currentRef.current !== current) return;
         loaded = orderConversationEvents(loaded);
+        const sent = pendingSentReveal.current;
+        if (sent?.conversation === current) {
+          pendingSentReveal.current = null;
+          if (Date.now() - sent.acceptedAt <= 2_000 && loaded.some((event) => event.id === sent.id)) {
+            cardArrivals.arrive(sent.id);
+          }
+        }
         cardArrivals.remember(loaded);
         setEvents((previous) => mergeConversationEvents(loaded,
           previous.filter((event) => event.conversation === current)));
@@ -2960,6 +2976,17 @@ export default function App() {
   const composerRounds = () => composerRoundCount(prefs.showComposerTools, discuss, rounds);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
 
+  // The backend broadcasts the sent message too. Merge its receipt in case it arrives first.
+  function showSentMessage(event: ChatEvent) {
+    if (!event?.id || event.sender !== "human" || event.kind !== "message") return;
+    if (event.conversation !== currentRef.current) {
+      if (!currentRef.current) pendingSentReveal.current = { conversation: event.conversation, id: event.id, acceptedAt: Date.now() };
+      return;
+    }
+    cardArrivalsRef.current.arrive(event.id);
+    setEvents((previous) => mergeConversationEvent(previous, event));
+  }
+
   // Sending while the AIs are answering doesn't interrupt them: they read it and carry on. Stop interrupts.
   async function send(budgetChecked = false) {
     const text = draftBox.current?.get() ?? "";
@@ -3010,7 +3037,8 @@ export default function App() {
     try {
       const to = composerTargets();
       ownSendRef.current = true;
-      await api.send(id, withPersona(text, prefs.showComposerTools ? persona : ""), to, composerRounds(), false, files);
+      const message = await api.send(id, withPersona(text, prefs.showComposerTools ? persona : ""), to, composerRounds(), false, files);
+      showSentMessage(message);
       setError((e) => (e?.startsWith("Your message is taking") ? null : e));
     } catch (e) {
       ownSendRef.current = false;
@@ -3247,7 +3275,7 @@ export default function App() {
     setHeard("");
     const to = composerTargets();
     ownSendRef.current = true;
-    api.send(current, text, to, composerRounds()).catch((e) => setError(String(e)));
+    api.send(current, text, to, composerRounds()).then(showSentMessage).catch((e) => setError(String(e)));
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
@@ -4051,6 +4079,7 @@ export default function App() {
 
   return (
     <div className="app" data-backdrop={prefs.backdrop.enabled ? prefs.backdrop.mode : undefined}>
+      <ChatQuickHints key={current ?? ""} />
       {prefs.backdrop.enabled && prefs.backdrop.mode !== "stealth" && (
         <Suspense fallback={null}>
           <TelemetryBackdrop prefs={prefs.backdrop} agents={agents} workers={thinkingIds} events={events} meshPeers={meshPeers}
@@ -4646,7 +4675,7 @@ export default function App() {
                       <button
                         type="button"
                         className="msg-reply"
-                        title={`Reply to ${senderName(e.sender, agents, e.via)}: quotes this message in the prompt box`}
+                        data-chat-hint={`Quote this message in the prompt box and address the reply to ${senderName(e.sender, agents, e.via)}.`}
                         aria-label={`Reply to ${senderName(e.sender, agents, e.via)}`}
                         onClick={() => replyTo(e)}
                       >
@@ -4656,9 +4685,9 @@ export default function App() {
                         <button
                           type="button"
                           className={`msg-delete${armedDelete === e.id ? " armed" : ""}`}
-                          title={armedDelete === e.id
+                          data-chat-hint={armedDelete === e.id
                             ? "Click again to delete. The AIs will disregard this message and drop the unfinished tasks it started."
-                            : "Delete this message: the AIs disregard it and drop the unfinished tasks it started"}
+                            : "Delete this message. The AIs will disregard it and drop the unfinished tasks it started."}
                           aria-label={armedDelete === e.id ? "Confirm deleting this message" : "Delete this message"}
                           onClick={() => {
                             if (armedDelete !== e.id) { setArmedDelete(e.id); return; }
@@ -4712,7 +4741,7 @@ export default function App() {
                   <CardReveal>
                     {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
                       <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} reveal={active} writing={active && cardWriting} />
-                    ) : <NoteBody text={e.text} agents={agents} />}
+                    ) : <NoteBody text={e.text} agents={agents} writing={active && cardWriting} />}
                   </CardReveal>
                 </div>
               )}
