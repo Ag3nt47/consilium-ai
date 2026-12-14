@@ -160,11 +160,11 @@ async function checkQuickHints(page) {
   await reply.hover();
   await checkShownAndDismiss();
   await page.mouse.move(0, 0);
-  await reply.focus();
-  await page.keyboard.press("Shift+Tab");
+  // Establish keyboard modality before focusing the control under test. The OS sets tab order.
   await page.keyboard.press("Tab");
+  await reply.focus();
   const keyboardFocused = () => reply.evaluate(node => node === document.activeElement && node.matches(":focus-visible"));
-  assert.equal(await keyboardFocused(), true, "keyboard focus reaches the actual Reply button");
+  assert.equal(await keyboardFocused(), true, "the actual Reply button receives visible keyboard focus");
   await checkShownAndDismiss();
   assert.equal(await keyboardFocused(), true, "Escape preserves keyboard focus");
 }
