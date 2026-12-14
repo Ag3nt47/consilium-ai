@@ -1,4 +1,6 @@
 /* Consilium themes: Netrunner, visionOS Glass and Retro '84. No remote fonts are loaded. */
+@import "./card-reveal.css";
+@import "./card-reveal-themes.css";
 
 :root {
   --bg: #120f24;
