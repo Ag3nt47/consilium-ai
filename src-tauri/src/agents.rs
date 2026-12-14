@@ -1498,6 +1498,9 @@ async fn execute(
     activity: Option<ActivitySink>,
     mut elevated_commands: Vec<String>,
 ) -> Result<AgentReply, String> {
+    if kind == Kind::ClaudeCode && plan.input.is_empty() {
+        return Err(format!("{} received an empty prompt", tool_name(kind)));
+    }
     let spare = if kind == Kind::Antigravity { take_spare(path, dir, &plan.args) } else { None };
     let mut child = match spare {
         Some(c) => c,
@@ -1509,6 +1512,9 @@ async fn execute(
     };
     let pid = child.id();
     let _registered = crate::reaper::Registered::new(pid);
+    let mut watchdog = RunDeadline::new(std::time::Instant::now(), timeout);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
@@ -1524,14 +1530,22 @@ async fn execute(
     } else {
         0
     };
-    if kind == Kind::ClaudeCode && prefix_len == 0 {
-        return Err(format!("{} received an empty prompt", tool_name(kind)));
-    }
     if prefix_len != 0 {
-        stdin
-            .write_all(&input[..prefix_len])
-            .await
-            .map_err(|e| format!("couldn't send the prompt to {}: {e}", tool_name(kind)))?;
+        let prefix_result = {
+            let write = stdin.write_all(&input[..prefix_len]);
+            tokio::pin!(write);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err("stopped".to_string()),
+                _ = &mut deadline => Err(watchdog.message(std::time::Instant::now())),
+                result = &mut write => result
+                    .map_err(|e| format!("couldn't send the prompt to {}: {e}", tool_name(kind))),
+            }
+        };
+        if let Err(why) = prefix_result {
+            kill_tree(pid, &mut child).await;
+            return Err(why);
+        }
     }
     let writer = tokio::spawn(async move {
         let _ = stdin.write_all(&input[prefix_len..]).await;
@@ -1544,9 +1558,6 @@ async fn execute(
     let (out_buf, out_task) = drain(stdout, chunk_tx.clone(), OutputPipe::Stdout);
     let (err_buf, err_task) = drain(stderr, chunk_tx.clone(), OutputPipe::Stderr);
     drop(chunk_tx);
-    let mut watchdog = RunDeadline::new(std::time::Instant::now(), timeout);
-    let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
     let mut recent_output = String::new();
     let mut activity_output = String::new();
     let mut watch_output = true;
