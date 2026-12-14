@@ -6052,6 +6052,10 @@ button.attachment {
   background-color: #40191f;
 }
 
+.sidebar .agent.agent-exhausted:not(.agent-local-off):hover {
+  border-color: var(--agent-exhausted-border);
+}
+
 [data-theme="retro84"] :is(.usage-track, .pc-pressure-track, .task-progress) {
   background: rgba(4, 3, 14, 0.76);
   border: 1px solid rgba(0, 245, 212, 0.24);
