@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type CatalogTool } from "./api";
 
 /** The exact message the Install button sends; the engine grants that one pinned install. */
@@ -143,6 +144,14 @@ export function ToolsSettings({
                 )}
               </div>
               <div className="muted small">{tool.about}</div>
+              <button
+                type="button"
+                className="link small"
+                title={`Open the official source for ${tool.name}`}
+                onClick={() => void openUrl(tool.source).catch((e) => setNote(`Couldn't open ${tool.name}: ${e}`))}
+              >
+                {tool.source.includes("/releases") ? "Open download" : "Official source"}
+              </button>
               {tool.install_command && <code className="tool-cmd">{tool.install_command}</code>}
             </li>
           ))}
