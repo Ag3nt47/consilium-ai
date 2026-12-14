@@ -2193,6 +2193,16 @@ impl Link {
         write_private_whole(&self.0.inbox_path, &kept)?;
         Ok(n)
     }
+    /// Saves the outbox if acks changed it since the last save; keeps it dirty on failure so the next beat retries.
+    fn flush_outbox(&self, node_id: &str) {
+        let mut states = self.0.peers.lock().unwrap();
+        if states.get_mut(node_id).is_some_and(|s| std::mem::take(&mut s.outbox_dirty)) && self.persist_outbox(&states).is_err() {
+            if let Some(s) = states.get_mut(node_id) {
+                s.outbox_dirty = true;
+            }
+        }
+    }
+
     fn persist_outbox(&self, states: &HashMap<String, PeerState>) -> Result<(), String> {
         let q: HashMap<&String, Vec<&PeerPacket>> =
             states.iter().filter(|(_, s)| !s.outbox.is_empty()).map(|(id, s)| (id, s.outbox.iter().collect())).collect();
@@ -2788,7 +2798,8 @@ impl Link {
                     // before declaring the native reader silent.
                     let native_active = read_progress.as_ref().is_some_and(|progress|
                         progress.recent(Instant::now()) || !in_rx.is_empty());
-                    if silent > DEAD_AFTER_MS && !native_active { break; } { let mut states = self.0.peers.lock().unwrap(); if states.get_mut(&peer.node_id).is_some_and(|s| std::mem::take(&mut s.outbox_dirty)) && self.persist_outbox(&states).is_err() { if let Some(s) = states.get_mut(&peer.node_id) { s.outbox_dirty = true; } } }
+                    if silent > DEAD_AFTER_MS && !native_active { break; }
+                    self.flush_outbox(&peer.node_id);
                     let ai = local_ai_report(&peer.node_id);
                     let ping = PeerPacket::signed(
                         &me,
