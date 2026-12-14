@@ -13,6 +13,14 @@
   unchanged.
 - The PC Security Center that the 0.3.76 notes deferred to this release is cancelled; Angerona
   Mini Scanner covers that role.
+- Retire the Zero Breach integration: remove the Settings security-scan controls, its scan
+  commands, the idle background scanner, its Tools catalog entry and its allowed download address.
+- Add a built-in, read-only Angerona Mini Scanner card to Modules. Its only action inspects status
+  (portable v1.1.3 ready only on an exact size and SHA-256 match) and it links to the official
+  GitHub release.
+- Add a built-in, read-only Optimus card to Modules with status inspection and the official GitHub
+  release link. An installed optional Optimus module keeps its own Open, Safe stop and update
+  actions.
 - Add a read-only, CI-gated Windows candidate-installer workflow for isolated pre-merge
   acceptance tests.
 - Turn each local model on or off from its council card. Local models stay off by default, use no
