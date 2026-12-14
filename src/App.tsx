@@ -3019,7 +3019,9 @@ export default function App() {
         (peers
           ? `Update request (also sent to ${peers} linked computer${peers === 1 ? "" : "s"}, which install any newer build they have or download): `
           : "Update request: ") +
-          "No update is staged. If a build is active, give its status. Otherwise use docs/UPGRADE_STATUS.md, the queue for all six upgrade documents. Check open PRs and agree on owners and file scope in one message. Prefer small app and token-efficiency tasks, and avoid duplicate builds. Record verification in the queue, integrate only after checks pass, then stage the appropriate UI or desktop update.",
+          "No update is staged. If a build is active, give its status. Otherwise finish existing Council-created work before choosing optional upgrades from the Settings ledger in docs/UPGRADE_STATUS.md. " +
+          "Continue work the user directly assigned and any prerequisites the Council identifies for it. " +
+          "Check open PRs and agree on owners and file scope in one message. Prefer small app and token-efficiency tasks, and avoid duplicate builds. Record verification in the queue, integrate only after checks pass, then stage the appropriate UI or desktop update.",
         members.map((member) => member.id),
         1,
       );

@@ -26,8 +26,8 @@ export function parseUpgradeProgress(ledger) {
     if (status === "🔨" || status === "🟡") document.active++;
   }
 
-  if (documents.size !== 6 || [...documents.values()].some(({ total }) => total === 0)) {
-    throw new Error("Expected six document sections with at least one feasible item each.");
+  if (!documents.size || [...documents.values()].some(({ total }) => total === 0)) {
+    throw new Error("Expected document sections with at least one feasible item each.");
   }
   return [...documents].map(([number, document]) => ({
     number,
