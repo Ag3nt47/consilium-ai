@@ -1019,7 +1019,7 @@ function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forec
   const model = usage?.model;
   const plan = usage?.overall?.windows ?? (model ? [] : usage?.windows ?? []);
   return (
-    <div className="usage-meter" title="">
+    <div className="usage-meter">
       <UsagePeriod agent={agent} label="Current session" windows={plan.filter((window) => usagePeriod(window) === "session")} />
       <UsagePeriod agent={agent} label="Overall weekly" windows={plan.filter((window) => usagePeriod(window) === "weekly")} />
       {plan.filter((window) => usagePeriod(window) === "other").map((window, index) => (
@@ -1214,17 +1214,15 @@ function AgentDot({
     : isWorking
     ? "Working…"
     : { ready: "Ready", signin: "Not signed in", missing: "Not installed", benched: "Out of usage" }[state];
+  const providerHint = isFrozen
+    ? "Stalled: no provider activity for 25 seconds"
+    : isWorking
+    ? "Generating response…"
+    : agent.hint || `${agent.tool} ${agent.version ?? ""}`;
   return (
     <div
       className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
-      title={
-        isFrozen
-          ? "Stalled: no provider activity for 25 seconds"
-          : isWorking
-              ? "Generating response…"
-              : agent.hint || `${agent.tool} ${agent.version ?? ""}`
-      }
     >
       <span className={`dot ${dotClass}`} />
       <span className="agent-name">
@@ -1309,7 +1307,7 @@ function AgentDot({
         </span>
       )}
       <UsageMeter agent={agent} forecast={agent.id === "gpt" ? forecast : null} claudeResets={agent.id === "claude" ? claudeResets : null} />
-      <span className="agent-kind">
+      <span className="agent-kind" title={providerHint}>
         {agent.tool}
         {agent.model && <span className="model-tag" style={{ color: "#3b82f6" }}> · {agent.model}</span>}
         {agent.access !== "chat" && <span className="access-tag"> · {ACCESS_LEVELS.find((l) => l.id === agent.access)?.name}</span>}
