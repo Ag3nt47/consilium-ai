@@ -1,10 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
+  IN_APP,
   type Attachment,
   type InstalledModule,
   type ModuleAction,
   type ModuleCatalog,
+  type ModuleConnectorStatus,
   type ModulePackageInspection,
   type TrustedPublisher,
 } from "./api";
@@ -12,13 +15,17 @@ import { moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "./modul
 
 type Launch = (prompt: string, attachments: Attachment[]) => Promise<void>;
 
+const MINI_SCANNER_ID = "angerona-mini-scanner";
+const MINI_SCANNER_RELEASES = "https://github.com/Ag3nt47/Angerona-Mini-Scanner/releases/latest";
+
 function actionKey(module: InstalledModule, action: ModuleAction): string {
   return `${module.id}/${action.id}`;
 }
 
-function connectorLabel(state: string): string {
+function connectorLabel(state: ModuleConnectorStatus["state"]): string {
   if (state === "running") return "Running";
   if (state === "installed") return "Detected";
+  if (state === "portable_ready") return "Portable ready";
   return "Not detected";
 }
 
@@ -123,6 +130,17 @@ export default function ModulesPanel({ conversation, launch, close }: {
       setActionError(`Couldn't install module package: ${error}`);
     } finally {
       setBusyPackage(false);
+    }
+  }
+
+  async function openMiniScannerReleases(event: MouseEvent<HTMLAnchorElement>) {
+    if (!IN_APP) return;
+    event.preventDefault();
+    setActionError(null);
+    try {
+      await openUrl(MINI_SCANNER_RELEASES);
+    } catch (error) {
+      setActionError(`Couldn't open Angerona Mini Scanner releases: ${error}`);
     }
   }
 
@@ -370,52 +388,71 @@ export default function ModulesPanel({ conversation, launch, close }: {
               <div>
                 <h3 id={`module-${module.id}`}>{module.name}</h3>
                 <span className="module-id">{module.id} · v{module.version}</span>
-                <span
-                  className={`module-badge ${module.package ? "signed" : "local"}`}
-                  title={module.package ? `Key ${module.package.key_id} · ${module.package.manifest_sha256}` : "Manually placed local module.json"}
-                >
-                  {module.package ? `Signed · ${module.package.publisher_id}` : "Local folder"}
-                </span>
-              </div>
-              <div className="module-card-controls">
-                <button
-                  type="button"
-                  className="btn ghost small-btn"
-                  disabled={busy}
-                  onClick={() => void pickAndInspect(module.id)}
-                >
-                  Update…
-                </button>
-                {confirmRemoveId === module.id ? (
-                  <>
-                    <button
-                      type="button"
-                      className="btn danger small-btn"
-                      disabled={busy}
-                      onClick={() => void removeInstalled(module)}
-                    >
-                      Confirm remove
-                    </button>
-                    <button
-                      type="button"
-                      className="btn ghost small-btn"
-                      disabled={busy}
-                      onClick={() => setConfirmRemoveId(null)}
-                    >
-                      Cancel
-                    </button>
-                  </>
+                {module.builtin ? (
+                  <span className="module-badge">Built in</span>
                 ) : (
+                  <span
+                    className={`module-badge ${module.package ? "signed" : "local"}`}
+                    title={module.package ? `Key ${module.package.key_id} · ${module.package.manifest_sha256}` : "Manually placed local module.json"}
+                  >
+                    {module.package ? `Signed · ${module.package.publisher_id}` : "Local folder"}
+                  </span>
+                )}
+              </div>
+              {module.builtin && module.id === MINI_SCANNER_ID && (
+                <div className="module-card-controls">
+                  <a
+                    className="btn ghost small-btn"
+                    href={MINI_SCANNER_RELEASES}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={(event) => void openMiniScannerReleases(event)}
+                  >
+                    View GitHub releases
+                  </a>
+                </div>
+              )}
+              {!module.builtin && (
+                <div className="module-card-controls">
                   <button
                     type="button"
                     className="btn ghost small-btn"
                     disabled={busy}
-                    onClick={() => setConfirmRemoveId(module.id)}
+                    onClick={() => void pickAndInspect(module.id)}
                   >
-                    Remove
+                    Update…
                   </button>
-                )}
-              </div>
+                  {confirmRemoveId === module.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn danger small-btn"
+                        disabled={busy}
+                        onClick={() => void removeInstalled(module)}
+                      >
+                        Confirm remove
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost small-btn"
+                        disabled={busy}
+                        onClick={() => setConfirmRemoveId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn ghost small-btn"
+                      disabled={busy}
+                      onClick={() => setConfirmRemoveId(module.id)}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              )}
             </header>
             <p>{module.description}</p>
             {module.connector && (

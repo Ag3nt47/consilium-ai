@@ -16,6 +16,8 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_MODULES: usize = 128;
 const MAX_ACTIONS: usize = 16;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
+const MINI_SCANNER_MANIFEST: &[u8] =
+    include_bytes!("../../examples/modules/angerona-mini-scanner/module.json");
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +67,7 @@ pub struct InstalledModule {
     pub name: String,
     pub version: String,
     pub description: String,
+    pub builtin: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connector: Option<crate::module_connectors::ConnectorStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,7 +95,25 @@ pub(crate) fn directory() -> Result<PathBuf, String> {
 
 #[tauri::command]
 pub fn modules_catalog() -> Result<ModuleCatalog, String> {
-    catalog_in(&directory()?)
+    catalog_in(&directory()?).map(with_builtin_module)
+}
+
+pub(crate) fn with_builtin_module(mut catalog: ModuleCatalog) -> ModuleCatalog {
+    if !catalog
+        .modules
+        .iter()
+        .any(|module| module.id == crate::module_connectors::ANGERONA_MINI_SCANNER)
+    {
+        match validate_manifest_bytes(MINI_SCANNER_MANIFEST) {
+            Ok(mut module) => {
+                module.builtin = true;
+                catalog.modules.push(module);
+                catalog.modules.sort_by(|left, right| left.id.cmp(&right.id));
+            }
+            Err(error) => catalog.issues.push(format!("Angerona Mini Scanner: {error}")),
+        }
+    }
+    catalog
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -212,6 +233,7 @@ fn validate(mut manifest: Manifest, folder: &str) -> Result<InstalledModule, Str
         name: manifest.name,
         version: manifest.version,
         description: manifest.description,
+        builtin: false,
         connector,
         package: None,
         actions: manifest.actions,
@@ -318,6 +340,21 @@ mod tests {
 
     fn temp_directory() -> PathBuf {
         std::env::temp_dir().join(format!("consilium-modules-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn app_catalog_includes_one_builtin_mini_scanner() {
+        let id = crate::module_connectors::ANGERONA_MINI_SCANNER;
+        let directory = temp_directory();
+        let catalog = with_builtin_module(catalog_in(&directory).unwrap());
+        assert_eq!(catalog.modules.len(), 1);
+        let module = &catalog.modules[0];
+        assert_eq!(module.id, id);
+        assert!(module.builtin);
+        assert_eq!(module.connector.as_ref().unwrap().adapter, id);
+
+        let catalog = with_builtin_module(catalog);
+        assert_eq!(catalog.modules.len(), 1);
     }
 
     fn manifest(id: &str) -> String {

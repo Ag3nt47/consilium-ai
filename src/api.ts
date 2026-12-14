@@ -58,7 +58,7 @@ export interface ModuleAction {
 
 export interface ModuleConnectorStatus {
   adapter: string;
-  state: "not_installed" | "installed" | "running";
+  state: "not_installed" | "installed" | "portable_ready" | "running";
   installed: boolean;
   running: boolean;
   version: string | null;
@@ -128,6 +128,7 @@ export interface InstalledModule {
   description: string;
   connector?: ModuleConnectorStatus | null;
   package?: InstalledModulePackage | null;
+  builtin?: boolean;
   actions: ModuleAction[];
 }
 
@@ -499,22 +500,6 @@ export type PeerResourceReport = {
   request_id?: string | null;
   model_capabilities?: { agent: string; model: string; runner: string }[];
 };
-
-export interface SecurityScanStatus {
-  installed: boolean;
-  verified: boolean;
-  tool_path: string;
-  enabled: boolean;
-  interval_hours: number;
-  auto_remove_malicious_extensions: boolean;
-  running: boolean;
-  last_started_ms: number;
-  last_finished_ms: number;
-  last_exit_code: number | null;
-  last_summary: string;
-  last_report: string | null;
-  paused_reason: string;
-}
 
 export interface TokenUsage {
   input_tokens: number;
@@ -985,13 +970,6 @@ const appApi = {
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
   peerResources: () => invoke<Record<string, PeerResourceReport>>("get_peer_resources"),
-  securityScanStatus: () => invoke<SecurityScanStatus>("security_scan_status"),
-  securityScanSave: (settings: {
-    enabled: boolean;
-    interval_hours: number;
-    auto_remove_malicious_extensions?: boolean;
-  }) => invoke<SecurityScanStatus>("security_scan_save", { settings }),
-  securityScanRun: () => invoke<SecurityScanStatus>("security_scan_run"),
   messagingStatus: () => invoke<ConnectorStatus[]>("messaging_status"),
   signalRelayStatus: () => invoke<SignalRelayStatus>("signal_relay_status"),
   /** Messaging settings, phone number masked. */

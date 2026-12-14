@@ -1839,7 +1839,8 @@ pre {
   background: color-mix(in srgb, var(--panel) 70%, transparent);
 }
 .module-connector.running { border-left-color: var(--task-done); }
-.module-connector.installed { border-left-color: var(--accent); }
+.module-connector.installed,
+.module-connector.portable_ready { border-left-color: var(--accent); }
 .module-connector.not_installed { border-left-color: var(--task-blocked); }
 .module-connector-heading { display: flex; justify-content: space-between; gap: 10px; }
 .module-connector-heading span { color: var(--accent); font: 11px/1.4 var(--mono); }

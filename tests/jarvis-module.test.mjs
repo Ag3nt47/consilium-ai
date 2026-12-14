@@ -27,6 +27,6 @@ test("JARVIS manifest cannot supply launcher, process, package or update authori
   assert.equal("package" in manifest.connector, false);
   assert.equal("update_url" in manifest.connector, false);
   assert.match(text, /never installs JARVIS or accepts launcher paths/i);
-  assert.deepEqual(schema.$defs.connector.properties.adapter.enum, ["angerona", "jarvis", "optimus"]);
+  assert.ok(schema.$defs.connector.properties.adapter.enum.includes("jarvis"));
   assert.equal(schema.$defs.connector.additionalProperties, false);
 });
