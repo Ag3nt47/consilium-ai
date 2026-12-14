@@ -1512,9 +1512,29 @@ async fn execute(
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
-    let input = plan.input;
+    let input = plan.input.into_bytes();
+    // Claude Code 2.1.326 gives a piped launcher only three seconds to produce its first byte.
+    // Starting the whole write in a detached runtime task made that first byte vulnerable to
+    // scheduler stalls during restart/catch-up. Put a small prefix in the fresh OS pipe here,
+    // before spawning readers or entering the event loop; the remainder can still stream in the
+    // background so a multi-megabyte council transcript cannot deadlock against provider output.
+    const STDIN_KICKSTART: usize = 4 * 1024;
+    let prefix_len = if kind == Kind::ClaudeCode {
+        input.len().min(STDIN_KICKSTART)
+    } else {
+        0
+    };
+    if kind == Kind::ClaudeCode && prefix_len == 0 {
+        return Err(format!("{} received an empty prompt", tool_name(kind)));
+    }
+    if prefix_len != 0 {
+        stdin
+            .write_all(&input[..prefix_len])
+            .await
+            .map_err(|e| format!("couldn't send the prompt to {}: {e}", tool_name(kind)))?;
+    }
     let writer = tokio::spawn(async move {
-        let _ = stdin.write_all(input.as_bytes()).await;
+        let _ = stdin.write_all(&input[prefix_len..]).await;
         let _ = stdin.shutdown().await;
     });
     // Both readers report chunks to the watchdog as soon as they arrive. Structured provider
