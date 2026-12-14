@@ -8,6 +8,11 @@
   Keep its exact commit and validation record across restarts; after reconnection, push it to a
   dedicated branch and open a PR against `main`, where normal CI and independent review still gate
   the merge. Show queued, retrying and published offline candidates in Settings.
+- Stop running the crypto-miner scan automatically at startup and drop its lines from the startup
+  note. The Signal, linked-computer, AI, internet, GitHub-checks and staged-update checks are
+  unchanged.
+- The PC Security Center that the 0.3.76 notes deferred to this release is cancelled; Angerona
+  Mini Scanner covers that role.
 - Add a read-only, CI-gated Windows candidate-installer workflow for isolated pre-merge
   acceptance tests.
 - Turn each local model on or off from its council card. Local models stay off by default, use no
