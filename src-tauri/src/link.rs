@@ -4635,7 +4635,7 @@ mod tests {
     fn overlapping_route_waits_for_the_commit_winner_to_dispatch() {
         let dir = std::env::temp_dir().join(format!("link-pause-{}", uuid::Uuid::new_v4()));
         let (link, got) = node(&dir, "pause");
-        let key = [9u8; 32];
+        let key = random_test_key();
         let packet = |seq: u64| PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, seq, json!({ "text": seq }), &key).unwrap();
         let (p1, p2) = (packet(1), packet(2));
         let (reached_tx, reached_rx) = std::sync::mpsc::channel();
@@ -4643,7 +4643,7 @@ mod tests {
         *RECEIVE_PAUSE.lock().unwrap() = Some((&*link.0 as *const _ as usize, reached_tx, release_rx));
         // Route A wins P1's commit and is held just before dispatch.
         let route_a = {
-            let (link, p1) = (link.clone(), p1.clone());
+            let (link, p1, key) = (link.clone(), p1.clone(), key.clone());
             std::thread::spawn(move || {
                 let (tx, _rx) = mpsc::unbounded_channel();
                 link.receive("node-me", &key, "node-peer", 1, p1, &tx);
@@ -4654,7 +4654,7 @@ mod tests {
         let held = matches!(link.0.receive_order.try_lock(), Err(std::sync::TryLockError::WouldBlock));
         // Route B delivers P1 (now a duplicate) and then P2 while route A is still held.
         let route_b = {
-            let link = link.clone();
+            let (link, key) = (link.clone(), key.clone());
             std::thread::spawn(move || {
                 let (tx, _rx) = mpsc::unbounded_channel();
                 link.receive("node-me", &key, "node-peer", 1, p1, &tx);
@@ -4680,14 +4680,14 @@ mod tests {
     fn overlapping_routes_dispatch_each_packet_once_in_send_order() {
         let dir = std::env::temp_dir().join(format!("link-order-{}", uuid::Uuid::new_v4()));
         let (link, got) = node(&dir, "order");
-        let key = [9u8; 32];
+        let key = random_test_key();
         let packets: Vec<PeerPacket> = (1..=200u64)
             .map(|seq| PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, seq, json!({ "text": seq }), &key).unwrap())
             .collect();
         // Two live routes (say Ethernet and Wi-Fi) deliver the same stream at the same time.
         let routes: Vec<_> = (0..2)
             .map(|_| {
-                let (link, packets) = (link.clone(), packets.clone());
+                let (link, packets, key) = (link.clone(), packets.clone(), key.clone());
                 std::thread::spawn(move || {
                     let (tx, _rx) = mpsc::unbounded_channel();
                     for p in packets {
