@@ -152,7 +152,7 @@ try {
         $destination = Join-Path $root $filename
         $setting = & powershell.exe -NoProfile -NonInteractive -STA -File $uia -Window $dialog.ToInt64() -ConsiliumPid $gui.Id -Action 'destination' -Destination $destination
         if ($LASTEXITCODE -ne 0 -or -not ($setting | ConvertFrom-Json).set) {
-            throw 'Could not verify the path in the Save dialog.'
+            throw "Could not verify the path in the Save dialog: $setting"
         }
         Write-Host "Set the dialog's filename to the isolated output path."
         $posted = if ($action -eq 'Escape') { [MaterialSaveProbe]::Escape($dialog, $gui.Id) }

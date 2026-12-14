@@ -29,20 +29,31 @@ function Invoke-Button($Button) {
 }
 
 if ($Action -eq 'destination') {
-    $pattern = $null
-    $filename = $root.FindFirst($scope, [System.Windows.Automation.PropertyCondition]::new($name, 'File name:'))
-    if ($filename) {
-        if (-not $filename.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
-            $editType = [System.Windows.Automation.PropertyCondition]::new($type, [System.Windows.Automation.ControlType]::Edit)
-            $edit = $filename.FindFirst($scope, $editType)
-            if ($edit) { $null = $edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern) }
+    $valueProperty = [System.Windows.Automation.AutomationElement]::IsValuePatternAvailableProperty
+    $hasValue = [System.Windows.Automation.PropertyCondition]::new($valueProperty, $true)
+    $candidates = @($root.FindAll($scope, $hasValue))
+    $observed = @()
+    $file = [IO.Path]::GetFileName($Destination)
+    $stem = [IO.Path]::GetFileNameWithoutExtension($Destination)
+    foreach ($element in $candidates) {
+        $pattern = $null
+        if (-not $element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+            continue
+        }
+        $label = $element.Current.Name
+        $value = $pattern.Current.Value
+        $observed += @{name=$label; hasFixtureName=($value -eq $file -or $value -eq $stem); readOnly=$pattern.Current.IsReadOnly}
+        if ($pattern.Current.IsReadOnly -or (
+                $value -ne $file -and $value -ne $stem -and $label -notmatch '^File\s*name:?$')) {
+            continue
+        }
+        $pattern.SetValue($Destination)
+        if ($pattern.Current.Value -ceq $Destination) {
+            @{set=$true} | ConvertTo-Json -Compress
+            exit 0
         }
     }
-    if ($null -eq $pattern -or $pattern.Current.IsReadOnly) {
-        throw 'The Save dialog did not expose an editable File name control.'
-    }
-    $pattern.SetValue($Destination)
-    @{set=($pattern.Current.Value -ceq $Destination)} | ConvertTo-Json -Compress
+    @{set=$false; controls=$observed} | ConvertTo-Json -Compress -Depth 4
     exit 0
 }
 
