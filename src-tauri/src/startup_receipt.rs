@@ -361,7 +361,7 @@ pub(crate) fn confirm(data: &Path) -> Result<(), String> {
     if std::fs::canonicalize(data).map_err(|e| e.to_string())? != expected.data {
         return Err("frontend acknowledgement belongs to a different profile".into());
     }
-    let current = current_receipt(&expected)?;
+    let current = current_receipt(expected)?;
     let starting: Receipt = read_json(&expected.dir().join("starting.json"))?;
     if !expected.accepts(&starting, &current.process) {
         return Err("frontend acknowledgement does not belong to this starting GUI".into());
@@ -605,9 +605,15 @@ fn launch_appimage_configured(
             }
         }
         if Instant::now() >= deadline {
-            return LaunchOutcome::Unknown(
-                "AppImage frontend confirmation timed out; no unowned process was signalled".into(),
-            );
+            return match profile_is_free(data) {
+                Ok(true) => LaunchOutcome::Failed(
+                    "AppImage frontend confirmation timed out without a profile owner".into(),
+                ),
+                Ok(false) => LaunchOutcome::Unknown(
+                    "AppImage frontend confirmation timed out while an unidentified GUI owned the profile; no process was signalled".into(),
+                ),
+                Err(error) => LaunchOutcome::Unknown(error),
+            };
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1020,6 +1026,29 @@ mod tests {
         while !profile_is_free(&data).unwrap() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(profile_is_free(&data).unwrap());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_appimage_timeout_without_a_profile_owner_allows_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+        let data =
+            std::env::temp_dir().join(format!("consilium-image-timeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&data).unwrap();
+        let image = data.join("silent.AppImage");
+        std::fs::write(&image, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outcome = launch_appimage_configured(
+            &data,
+            &image,
+            &Build::this(),
+            |_| {},
+            Duration::from_millis(100),
+        );
+        assert!(matches!(outcome, LaunchOutcome::Failed(_)), "{outcome:?}");
         assert!(profile_is_free(&data).unwrap());
         std::fs::remove_dir_all(data).unwrap();
     }

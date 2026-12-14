@@ -191,16 +191,29 @@ fn folder_key(directory: &File) -> io::Result<String> {
     ))
 }
 
-/// Called before assets or the engine touch a profile. Errors never admit an unguarded GUI.
-pub fn claim(profile: &Path) -> io::Result<Claim> {
+fn profile_directory(profile: &Path) -> io::Result<(PathBuf, File)> {
     fs::create_dir_all(profile)?;
     let profile = fs::canonicalize(profile)?;
     let directory = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        // Deny deletion of the profile root while its identity owns the lock.
+        // Deny deletion while this handle is live so the identity cannot change underneath us.
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(&profile)?;
+    Ok((profile, directory))
+}
+
+/// The exact lifetime-mutex name used by the desktop GUI for this physical profile folder.
+/// Update helpers derive it while the desktop still pins the folder, then use the same name for
+/// both their read-only ownership probes and their mutation critical sections.
+pub(crate) fn mutex_name(profile: &Path) -> io::Result<String> {
+    let (_, directory) = profile_directory(profile)?;
+    Ok(format!("{}.mutex", folder_key(&directory)?))
+}
+
+/// Called before assets or the engine touch a profile. Errors never admit an unguarded GUI.
+pub fn claim(profile: &Path) -> io::Result<Claim> {
+    let (profile, directory) = profile_directory(profile)?;
     let key = folder_key(&directory)?;
     // Open the activation event before the mutex. Concurrent cold launches then share an
     // event even if the eventual primary has not started its listener yet.
@@ -503,6 +516,7 @@ mod tests {
         ];
         for alias in aliases {
             assert!(first.matches_existing_folder(&alias).unwrap());
+            assert_eq!(mutex_name(&alias).unwrap(), first.mutex_name());
             assert!(
                 matches!(claim(&alias).unwrap(), Claim::Secondary),
                 "{}",

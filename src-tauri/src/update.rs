@@ -367,22 +367,35 @@ impl<'a> WindowsStartup<'a> {
 
 #[cfg(any(windows, test))]
 fn windows_startup_functions(data: &Path) -> String {
+    #[cfg(windows)]
+    let profile_mutex = crate::profile_instance::mutex_name(data)
+        .ok()
+        .map(|name| ps_quote(Path::new(&name)))
+        .unwrap_or_else(|| "$null".into());
+    #[cfg(not(windows))]
+    let profile_mutex = {
+        use sha2::{Digest, Sha256};
+        let key: String = Sha256::digest(data.as_os_str().as_encoded_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        ps_quote(Path::new(&format!("Global\\Consilium.Profile.v1.test.{key}.mutex")))
+    };
     let data = ps_quote(data);
     format!(
         "$profileData = {data}\n\
-         $profileLock = Join-Path $profileData 'gui-instance.lock'\n\
+         $profileMutexName = {profile_mutex}\n\
          function Claim-Profile {{\n\
-             $stream = $null\n\
+             if ($null -eq $profileMutexName) {{ return $null }}\n\
+             $mutex = $null\n\
+             $created = $false\n\
              try {{\n\
-                 $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete\n\
-                 $stream = [IO.File]::Open($profileLock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, $share)\n\
-                 $stream.Lock(0, 1)\n\
-                 return $stream\n\
-             }} catch {{ if ($null -ne $stream) {{ $stream.Dispose() }}; return $null }}\n\
+                 $mutex = [Threading.Mutex]::new($false, $profileMutexName, [ref]$created)\n\
+                 if (-not $created) {{ $mutex.Dispose(); return $null }}\n\
+                 return $mutex\n\
+             }} catch {{ if ($null -ne $mutex) {{ $mutex.Dispose() }}; return $null }}\n\
          }}\n\
-         function Release-Profile($stream) {{\n\
-             try {{ $stream.Unlock(0, 1) }} finally {{ $stream.Dispose() }}\n\
-         }}\n\
+         function Release-Profile($mutex) {{ $mutex.Dispose() }}\n\
          function Profile-IsFree {{\n\
              $stream = Claim-Profile\n\
              if ($null -eq $stream) {{ return $false }}\n\
@@ -2212,7 +2225,10 @@ mod tests {
         assert!(s.contains("$receipt.nonce -eq $nonce"));
         assert!(s.contains("$receipt.process.pid -eq [uint32]$child.Id"));
         assert!(s.contains("function Profile-IsFree"));
-        assert!(s.contains("$stream.Lock(0, 1)"));
+        assert!(s.contains("$profileMutexName = "));
+        assert!(s.contains("[Threading.Mutex]::new($false, $profileMutexName, [ref]$created)"));
+        assert!(!s.contains("gui-instance.lock"));
+        assert!(!s.contains(".Lock(0, 1)"));
         assert!(s.contains("function Startup-FailureState"));
         assert!(s.contains("State = (Startup-FailureState)"));
         assert!(s.contains("function Start-Confirmed"));
@@ -2663,9 +2679,7 @@ mod tests {
         }
 
         #[test]
-        fn owned_or_unreadable_profile_preserves_all_recovery_files() {
-            use std::os::windows::fs::OpenOptionsExt;
-
+        fn owned_profile_preserves_all_recovery_files() {
             let fixture = Fixture::new();
             let profile = fixture.profile("profile");
             let target = fixture.file("installed.exe", b"new");
@@ -2688,12 +2702,6 @@ mod tests {
             fixture.run(&script);
             assert_preserved();
             drop(owner);
-            let unreadable = std::fs::OpenOptions::new().read(true).write(true)
-                .share_mode(0).open(profile.join("gui-instance.lock")).unwrap();
-            assert!(ProfileInstance::acquire(&profile).is_err());
-            fixture.run(&script);
-            assert_preserved();
-            drop(unreadable);
         }
 
         #[test]

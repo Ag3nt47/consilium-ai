@@ -376,16 +376,53 @@ fn copy_executable(source: &Path, destination: &Path) -> Result<(), String> {
         .map_err(|e| format!("sync prepared Linux executable: {e}"))
 }
 
-fn finish_ready(data: &Path, request: &Request) -> Result<(), String> {
-    if request.backup.exists() {
-        std::fs::remove_file(&request.backup)
-            .map_err(|e| format!("retire confirmed Linux backup: {e}"))?;
+fn sync_parent(path: &Path) -> Result<(), String> {
+    let parent = path.parent().ok_or("the Linux executable has no parent directory")?;
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|e| format!("sync Linux executable directory: {e}"))
+}
+
+fn preserve_executable(source: &Path, destination: &Path, expected: &str) -> Result<(), String> {
+    if destination.exists() {
+        return Err(format!("Linux recovery path already exists: {}", destination.display()));
     }
-    std::fs::remove_dir_all(&request.reserved)
-        .map_err(|e| format!("retire confirmed Linux installer: {e}"))?;
+    if let Err(link_error) = std::fs::hard_link(source, destination) {
+        copy_executable(source, destination).map_err(|copy_error| {
+            format!("preserve Linux executable (hard link: {link_error}; copy: {copy_error})")
+        })?;
+    }
+    if digest(destination)? != expected {
+        return Err("preserved Linux executable failed its digest check".into());
+    }
+    sync_parent(destination)
+}
+
+fn finish_ready(data: &Path, request: &Request) -> Result<(), String> {
+    let mut warnings = Vec::new();
+    if let Err(error) = std::fs::remove_file(&request.backup) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            warnings.push(format!("retire confirmed Linux backup: {error}"));
+        }
+    } else if let Err(error) = sync_parent(&request.backup) {
+        warnings.push(error);
+    }
+    if let Err(error) = std::fs::remove_dir_all(&request.reserved) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            warnings.push(format!("retire confirmed Linux installer: {error}"));
+        }
+    }
     log(
         data,
-        &format!("Linux update {} frontend confirmed", request.id),
+        &format!(
+            "Linux update {} frontend confirmed{}",
+            request.id,
+            if warnings.is_empty() {
+                String::new()
+            } else {
+                format!("; cleanup deferred: {}", warnings.join("; "))
+            }
+        ),
     );
     Ok(())
 }
@@ -455,14 +492,12 @@ fn transact_portable_with(
         // The parent may have taken time to exit after readiness. Do not back up or replace
         // bytes changed by an external installer while the helper was waiting or copying.
         verify_previous(request)?;
-        rename(&request.target, &request.backup)
-            .map_err(|e| format!("preserve previous Linux executable: {e}"))?;
-        if let Err(error) = rename(&incoming, &request.target) {
-            let restored = rename(&request.backup, &request.target);
-            return Err(format!(
-                "publish Linux executable: {error}; restored previous executable: {restored:?}"
-            ));
-        }
+        // Preserve the old inode (or a verified copy) first, then atomically replace the live
+        // name in one rename. A crash can therefore never leave the install path empty.
+        preserve_executable(&request.target, &request.backup, &request.previous_digest)?;
+        rename(&incoming, &request.target)
+            .map_err(|e| format!("publish Linux executable atomically: {e}"))?;
+        sync_parent(&request.target)?;
         Ok(())
     })();
     drop(guard);
@@ -489,10 +524,10 @@ fn transact_portable_with(
                     "{error}; Linux rollback files changed; every copy retained"
                 ));
             }
-            rename(&request.target, &request.failed)
-                .map_err(|e| format!("preserve failed Linux executable: {e}"))?;
+            preserve_executable(&request.target, &request.failed, &request.staged_digest)?;
             rename(&request.backup, &request.target)
-                .map_err(|e| format!("restore previous Linux executable: {e}"))?;
+                .map_err(|e| format!("restore previous Linux executable atomically: {e}"))?;
+            sync_parent(&request.target)?;
             drop(guard);
             log(
                 data,
@@ -834,16 +869,16 @@ mod tests {
         );
         assert!(launcher.0.is_empty());
         assert_eq!(std::fs::read(&request.target).unwrap(), b"old");
+        assert_eq!(std::fs::read(&request.backup).unwrap(), b"old");
         assert_eq!(std::fs::read(incoming).unwrap(), b"new");
         assert!(request.reserved.exists());
     }
 
     #[test]
-    fn failed_publication_and_compensation_preserve_both_files_without_launching() {
+    fn failed_atomic_rollback_keeps_both_builds_without_launching_unverified_bytes() {
         let (data, request) = fixture();
         let installation = installation(&data, &request);
-        let incoming = sibling(&request.target, "incoming", &request.id).unwrap();
-        let mut launcher = Script([].into());
+        let mut launcher = Script([LaunchOutcome::Failed("new GUI failed".into())].into());
         let error = transact_portable_with(
             &data.0,
             &request,
@@ -851,20 +886,19 @@ mod tests {
             &installation,
             copy_executable,
             |from, to| {
-                if to == request.target {
-                    Err(std::io::Error::other(
-                        "injected publication and restore failure",
-                    ))
+                if from == request.backup && to == request.target {
+                    Err(std::io::Error::other("injected atomic rollback failure"))
                 } else {
                     std::fs::rename(from, to)
                 }
             },
         )
         .unwrap_err();
-        assert!(error.contains("no old-build launch attempted"), "{error}");
-        assert!(!request.target.exists());
+        assert!(error.contains("atomic rollback failure"), "{error}");
+        assert!(launcher.0.is_empty());
+        assert_eq!(std::fs::read(&request.target).unwrap(), b"new");
         assert_eq!(std::fs::read(&request.backup).unwrap(), b"old");
-        assert_eq!(std::fs::read(incoming).unwrap(), b"new");
+        assert_eq!(std::fs::read(&request.failed).unwrap(), b"new");
         assert!(request.reserved.exists());
     }
 

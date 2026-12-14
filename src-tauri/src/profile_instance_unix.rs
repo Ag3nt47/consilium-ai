@@ -6,7 +6,7 @@
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +56,20 @@ impl ProfileInstance {
             .open(profile.join(LOCK_NAME))?;
         match lock.try_lock() {
             Ok(()) => {
-                let activation = activate.then(|| Activation::bind(&profile)).transpose()?;
+                let activation = if activate {
+                    match Activation::bind(&profile) {
+                        Ok(activation) => Some(activation),
+                        Err(error) => {
+                            // Admission protects the store; focusing a duplicate is convenience.
+                            // A hostile or broken runtime socket must never prevent the GUI from
+                            // starting after it has safely acquired the profile.
+                            eprintln!("Consilium duplicate-launch focus unavailable: {error}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 Ok(Acquisition::Acquired(Self { profile, activation, _lock: lock }))
             }
             Err(TryLockError::WouldBlock) => {
@@ -74,10 +87,10 @@ impl ProfileInstance {
     }
 
     pub fn on_activation(&mut self, callback: impl Fn() + Send + 'static) -> io::Result<()> {
-        self.activation
-            .as_mut()
-            .ok_or_else(|| io::Error::other("this profile lock has no GUI activation channel"))?
-            .listen(callback)
+        match self.activation.as_mut() {
+            Some(activation) => activation.listen(callback),
+            None => Ok(()),
+        }
     }
 }
 
@@ -90,16 +103,59 @@ struct Activation {
 }
 
 impl Activation {
-    fn path(profile: &Path) -> PathBuf {
+    fn private_runtime_dir() -> io::Result<PathBuf> {
+        #[cfg(target_os = "linux")]
+        let preferred = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        #[cfg(target_os = "macos")]
+        let preferred = std::env::var_os("TMPDIR").map(PathBuf::from);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let preferred: Option<PathBuf> = None;
+
+        let owner = unsafe { libc::geteuid() };
+        let private = |path: &Path| {
+            let metadata = std::fs::symlink_metadata(path)?;
+            if !metadata.file_type().is_dir()
+                || metadata.uid() != owner
+                || metadata.mode() & 0o077 != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("runtime directory is not private to this user: {}", path.display()),
+                ));
+            }
+            Ok(path.to_path_buf())
+        };
+        if let Some(preferred) = preferred {
+            if let Ok(path) = private(&preferred) {
+                return Ok(path);
+            }
+        }
+
+        let fallback = PathBuf::from(format!("/tmp/consilium-runtime-{owner}"));
+        match std::fs::create_dir(&fallback) {
+            Ok(()) => std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700))?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        private(&fallback)
+    }
+
+    fn path(profile: &Path) -> io::Result<PathBuf> {
         let digest = Sha256::digest(profile.as_os_str().as_encoded_bytes());
         let key: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        // AF_UNIX paths are only 104 bytes on macOS. `/tmp` keeps the fixed, profile-derived name
-        // below that limit even when CONSILIUM_DATA itself is deeply nested.
-        PathBuf::from(format!("/tmp/consilium-gui-{key}.sock"))
+        let path = Self::private_runtime_dir()?.join(format!("consilium-{}.sock", &key[..16]));
+        // sockaddr_un.sun_path is 104 bytes on macOS, including the trailing NUL.
+        if path.as_os_str().as_encoded_bytes().len() >= 104 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("GUI activation path is too long: {}", path.display()),
+            ));
+        }
+        Ok(path)
     }
 
     fn bind(profile: &Path) -> io::Result<Self> {
-        let path = Self::path(profile);
+        let path = Self::path(profile)?;
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(&path)?,
             Ok(_) => {
@@ -123,7 +179,7 @@ impl Activation {
     }
 
     fn notify(profile: &Path) {
-        let path = Self::path(profile);
+        let Ok(path) = Self::path(profile) else { return };
         // A concurrent primary may hold the file lock just before binding its socket. Give that
         // narrow startup window a bounded chance to finish; failure still closes this duplicate.
         for _ in 0..20 {
@@ -263,5 +319,26 @@ mod tests {
             Acquisition::Busy { .. }
         ));
         assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_blocked_focus_socket_never_blocks_profile_admission() {
+        let scratch = Scratch::new();
+        let profile = std::fs::canonicalize(&scratch.0).unwrap();
+        let socket = Activation::path(&profile).unwrap();
+        std::fs::write(&socket, b"occupied by a non-socket").unwrap();
+
+        let mut owner = match ProfileInstance::acquire_for_gui(&profile).unwrap() {
+            Acquisition::Acquired(owner) => owner,
+            Acquisition::Busy { .. } => panic!("new profile was unexpectedly busy"),
+        };
+        owner.on_activation(|| panic!("no listener should exist")).unwrap();
+        assert!(matches!(
+            ProfileInstance::acquire(&profile).unwrap(),
+            Acquisition::Busy { .. }
+        ));
+
+        drop(owner);
+        std::fs::remove_file(socket).unwrap();
     }
 }
