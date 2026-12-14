@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][long]$Window,
     [Parameter(Mandatory)][int]$ConsiliumPid,
-    [Parameter(Mandatory)][ValidateSet('probe', 'export')][string]$Action
+    [Parameter(Mandatory)][ValidateSet('probe', 'export', 'destination')][string]$Action,
+    [string]$Destination
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
@@ -15,7 +16,8 @@ $type = [System.Windows.Automation.AutomationElement]::ControlTypeProperty
 $buttonType = [System.Windows.Automation.ControlType]::Button
 
 function Find-Button([string]$Label) {
-    $matchesName = [System.Windows.Automation.PropertyCondition]::new($name, $Label)
+    $matchesName = [System.Windows.Automation.PropertyCondition]::new(
+        $name, $Label, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
     $isButton = [System.Windows.Automation.PropertyCondition]::new($type, $buttonType)
     $condition = [System.Windows.Automation.AndCondition]::new($matchesName, $isButton)
     return $root.FindFirst($scope, $condition)
@@ -24,6 +26,24 @@ function Find-Button([string]$Label) {
 function Invoke-Button($Button) {
     $invokePattern = $Button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     $invokePattern.Invoke()
+}
+
+if ($Action -eq 'destination') {
+    $pattern = $null
+    $filename = $root.FindFirst($scope, [System.Windows.Automation.PropertyCondition]::new($name, 'File name:'))
+    if ($filename) {
+        if (-not $filename.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+            $editType = [System.Windows.Automation.PropertyCondition]::new($type, [System.Windows.Automation.ControlType]::Edit)
+            $edit = $filename.FindFirst($scope, $editType)
+            if ($edit) { $null = $edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern) }
+        }
+    }
+    if ($null -eq $pattern -or $pattern.Current.IsReadOnly) {
+        throw 'The Save dialog did not expose an editable File name control.'
+    }
+    $pattern.SetValue($Destination)
+    @{set=($pattern.Current.Value -ceq $Destination)} | ConvertTo-Json -Compress
+    exit 0
 }
 
 $cardTitle = 'Hosted Windows Save Probe'
@@ -49,8 +69,9 @@ if ($null -eq $export -or $null -eq $copy) {
     @{ready=$false; names=($names | Select-Object -First 45)} | ConvertTo-Json -Compress -Depth 3
     exit 0
 }
-if ($Action -eq 'export') {
+$enabled = $export.Current.IsEnabled
+if ($Action -eq 'export' -and $enabled) {
     Invoke-Button $export
 }
 $status = @($names | Where-Object { $_ -match "^Saved consilium-material-cancel-hosted|^Couldn't export:" })
-@{ready=$export.Current.IsEnabled; status=($status -join '; ')} | ConvertTo-Json -Compress
+@{ready=$enabled; status=($status -join '; ')} | ConvertTo-Json -Compress

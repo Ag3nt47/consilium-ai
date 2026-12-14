@@ -20,6 +20,7 @@ public static class MaterialSaveProbe {
     [DllImport("user32.dll")] static extern bool EnumWindows(Finder callback, IntPtr raw);
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr window, Finder callback, IntPtr raw);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr window);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int count);
@@ -148,11 +149,17 @@ try {
             if ($value -ne [IntPtr]::Zero) { $value }
         } 'The process did not open a native Save dialog.'
         Write-Host "Opened owned Windows Save dialog: Export $title (class #32770)."
+        $destination = Join-Path $root $filename
+        $setting = & powershell.exe -NoProfile -NonInteractive -STA -File $uia -Window $dialog.ToInt64() -ConsiliumPid $gui.Id -Action 'destination' -Destination $destination
+        if ($LASTEXITCODE -ne 0 -or -not ($setting | ConvertFrom-Json).set) {
+            throw 'Could not verify the path in the Save dialog.'
+        }
+        Write-Host "Set the dialog's filename to the isolated output path."
         $posted = if ($action -eq 'Escape') { [MaterialSaveProbe]::Escape($dialog, $gui.Id) }
         else { [MaterialSaveProbe]::Cancel($dialog, $gui.Id) }
         if (-not $posted) { throw "Could not send $action to the verified Save dialog." }
         $null = Wait-Until {
-            [MaterialSaveProbe]::FindOwned($gui.Id, ('Export ' + $title), '#32770') -eq [IntPtr]::Zero
+            -not [MaterialSaveProbe]::IsWindow($dialog)
         } "The real Save dialog remained open after $action."
         $state = Wait-Until { $value = Read-Card 'probe'; if ($value.ready) { $value } } 'The card became unresponsive.'
         if ($state.status) { throw "Unexpected export status after ${action}: $($state.status)" }
