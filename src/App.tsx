@@ -930,9 +930,9 @@ function UsageBar({ label, percent, windows, aria, note }: { label: string; perc
     <div className="usage-row" title={note ? `${note}\n${details}` : details}>
       <div className="usage-label">
         <span className="usage-name">{label}</span>
-        <span>
+        <span className="usage-value">
           <b>{remaining}%</b>
-          {reset && <small> · resets {resetTime(reset)}</small>}
+          {reset && <small className="usage-reset">· resets {resetTime(reset)}</small>}
         </span>
       </div>
       <div
@@ -1212,17 +1212,13 @@ function AgentDot({
     : isWorking
     ? "Working…"
     : { ready: "Ready", signin: "Not signed in", missing: "Not installed", benched: "Out of usage" }[state];
+  // The card's general note lives on its status label, not the whole card, so hovering a usage
+  // row shows only that row's limit details (#180).
+  const statusTip = isWorking ? "Generating response…" : agent.hint || `${agent.tool} ${agent.version ?? ""}`.trim();
   return (
     <div
       className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
-      title={
-        isFrozen
-          ? "Stalled: no provider activity for 25 seconds"
-          : isWorking
-              ? "Generating response…"
-              : agent.hint || `${agent.tool} ${agent.version ?? ""}`
-      }
     >
       <span className={`dot ${dotClass}`} />
       <span className="agent-name">
@@ -1265,15 +1261,15 @@ function AgentDot({
         {load !== undefined ? `▣ ${load}%` : ""}
       </span>
       {agent.local_power && !isWorking && !isFrozen ? (
-        <span className="agent-state local-power-state">
+        <span className="agent-state local-power-state" title={statusTip}>
           <LocalPowerButton agent={agent} conversation={conversation} onChanged={onPowerChanged ?? (() => {})} onError={onError ?? (() => {})} />
         </span>
       ) : isFrozen ? (
         <span className="agent-state" style={{ color: "var(--danger)" }} title="No output for a while; it may be stuck. Stop and resend if it doesn't recover.">Stalled</span>
       ) : isWorking ? (
-        <span className="agent-state" style={{ color: "var(--accent)" }}>Working…</span>
+        <span className="agent-state" style={{ color: "var(--accent)" }} title={statusTip}>Working…</span>
       ) : state === "ready" ? (
-        <span className="agent-state">{label}</span>
+        <span className="agent-state" title={statusTip}>{label}</span>
       ) : state === "benched" ? (
         <span className="agent-state benched" title="It ran out of usage. The council carries on without it until its limit resets.">
           <span className="agent-reset" title={agent.reset_known && agent.benched_until ? `Out of usage · back ${resetTime(agent.benched_until)}` : "Out of usage"}>

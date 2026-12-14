@@ -620,8 +620,11 @@ code {
   grid-column: 2;
   min-width: 0;
   font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+}
+
+/* Tags beside the name wrap as whole words rather than cutting the provider name off. */
+.agent-name > * {
   white-space: nowrap;
 }
 
@@ -672,14 +675,25 @@ code {
   line-height: 1.25;
 }
 
+/* Percentage, then reset time; in a narrow sidebar the reset time wraps below the percentage
+   instead of being cut off (#180). */
 .usage-label > :last-child {
   min-width: 0;
-  max-width: 65%;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+.usage-value {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: baseline;
+  column-gap: 3px;
+}
+
+.usage-value > *,
+.usage-reset {
+  white-space: nowrap;
 }
 
 .usage-label b {
@@ -716,9 +730,7 @@ code {
 
 .usage-name {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .usage-label small {

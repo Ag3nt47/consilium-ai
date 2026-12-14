@@ -1,7 +1,9 @@
 // Quick hover explanations for every control. Any element with a `title` (or
 // `data-tip`) gets a styled bubble after a short pause, instead of the slow
 // native tooltip. The title is moved into `data-tip` while hovering so the
-// native one doesn't also appear, and put back afterwards.
+// native one doesn't also appear, and put back afterwards. Titles on the hovered element's
+// ancestors are parked too: otherwise the browser shows a parent card's native tooltip on top of
+// the child's bubble, so one hover would open two tooltips.
 
 const DELAY_MS = 350;
 
@@ -13,6 +15,7 @@ export function installHoverTips(): () => void {
 
   let target: HTMLElement | null = null;
   let timer: number | undefined;
+  let parked: HTMLElement[] = [];
 
   const tipOf = (el: HTMLElement) => el.getAttribute("data-tip") ?? "";
 
@@ -25,6 +28,22 @@ export function installHoverTips(): () => void {
       target.removeAttribute("data-tip-from-title");
     }
     target = null;
+    for (const el of parked) {
+      const title = el.getAttribute("data-tip-parked");
+      if (title !== null) el.setAttribute("title", title);
+      el.removeAttribute("data-tip-parked");
+    }
+    parked = [];
+  }
+
+  function parkAncestorTitles(el: HTMLElement) {
+    for (let up = el.parentElement; up; up = up.parentElement) {
+      const title = up.getAttribute("title");
+      if (title === null) continue;
+      up.setAttribute("data-tip-parked", title);
+      up.removeAttribute("title");
+      parked.push(up);
+    }
   }
 
   function place(el: HTMLElement) {
@@ -44,6 +63,7 @@ export function installHoverTips(): () => void {
     if (el === target) return;
     hide();
     if (!el) return;
+    parkAncestorTitles(el);
     const title = el.getAttribute("title");
     if (title) {
       el.setAttribute("data-tip", title);
