@@ -53,7 +53,24 @@ if ($Action -eq 'destination') {
             exit 0
         }
     }
-    @{set=$false; controls=$observed} | ConvertTo-Json -Compress -Depth 4
+    $address = @($root.FindAll($scope, [System.Windows.Automation.Condition]::TrueCondition) |
+        ForEach-Object { $_.Current.Name } | Where-Object { $_ -match '^Address:\s*.+$' } |
+        Select-Object -First 1)
+    $folder = ''
+    if ($address.Count -eq 1) {
+        $displayPath = ($address[0] -replace '^Address:\s*', '').Trim()
+        if ([IO.Path]::IsPathRooted($displayPath) -and (Test-Path -LiteralPath $displayPath -PathType Container)) {
+            $folder = $displayPath
+        } elseif ($displayPath -eq 'Documents') {
+            $folder = [Environment]::GetFolderPath('MyDocuments')
+        } elseif ($displayPath -eq 'Desktop') {
+            $folder = [Environment]::GetFolderPath('Desktop')
+        } elseif ($displayPath -eq 'Downloads') {
+            $folder = Join-Path $env:USERPROFILE 'Downloads'
+        }
+    }
+    @{set=$false; folder=$folder; address=($address -join ''); controls=$observed} |
+        ConvertTo-Json -Compress -Depth 4
     exit 0
 }
 

@@ -141,6 +141,7 @@ try {
     } 'The released app never opened its main window.'
     Write-Host "Found the released app's genuine main window."
     $null = Wait-Until { $state = Read-Card 'probe'; if ($state.ready) { $state } } 'Material card did not expose its Export and Copy source controls.' 45
+    $unverifiedPaths = 0
     foreach ($action in @('Escape','Cancel')) {
         $state = Read-Card 'export'
         if (-not $state.ready) { throw 'Could not open the real Save dialog.' }
@@ -151,10 +152,22 @@ try {
         Write-Host "Opened owned Windows Save dialog: Export $title (class #32770)."
         $destination = Join-Path $root $filename
         $setting = & powershell.exe -NoProfile -NonInteractive -STA -File $uia -Window $dialog.ToInt64() -ConsiliumPid $gui.Id -Action 'destination' -Destination $destination
-        if ($LASTEXITCODE -ne 0 -or -not ($setting | ConvertFrom-Json).set) {
-            throw "Could not verify the path in the Save dialog: $setting"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the verified Save dialog.' }
+        $location = $setting | ConvertFrom-Json
+        $expectedFile = if ($location.set) {
+            Write-Host "Set the dialog's filename to the isolated output path."
+            $destination
+        } elseif ($location.folder) {
+            Write-Host "Read the Save dialog's destination: $($location.address)"
+            Join-Path $location.folder $filename
+        } else {
+            Write-Host "Save dialog destination could not be mapped: $($location.address)"
+            $unverifiedPaths++
+            $null
         }
-        Write-Host "Set the dialog's filename to the isolated output path."
+        if ($expectedFile -and (Test-Path -LiteralPath $expectedFile)) {
+            throw 'The unique fixture output already existed before cancellation.'
+        }
         $posted = if ($action -eq 'Escape') { [MaterialSaveProbe]::Escape($dialog, $gui.Id) }
         else { [MaterialSaveProbe]::Cancel($dialog, $gui.Id) }
         if (-not $posted) { throw "Could not send $action to the verified Save dialog." }
@@ -164,9 +177,14 @@ try {
         $state = Wait-Until { $value = Read-Card 'probe'; if ($value.ready) { $value } } 'The card became unresponsive.'
         if ($state.status) { throw "Unexpected export status after ${action}: $($state.status)" }
         if ([MaterialSaveProbe]::FindOwned($gui.Id, 'Consilium', $null) -ne $main) { throw 'The app was unresponsive after dismissal.' }
+        if ($expectedFile -and (Test-Path -LiteralPath $expectedFile)) {
+            throw 'The cancelled export created a file at the verified dialog destination.'
+        }
         Test-NoFile
-        Write-Host "PASS: $action closed the native Windows Save dialog, the card and app remained responsive, and no file or export status appeared."
+        Write-Host "Observed: $action destroyed the native Windows Save dialog, the card and app remained responsive, and no file or export status appeared."
     }
+    if ($unverifiedPaths) { throw 'The dialog actions worked but the exact output folder was not verified for both.' }
+    Write-Host 'PASS: Both cancellations kept the verified output path empty.'
 }
 catch {
     if ($script:LastCardProbe) { Write-Host "Latest isolated UI Automation probe: $script:LastCardProbe" }
