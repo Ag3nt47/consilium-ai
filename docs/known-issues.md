@@ -11,10 +11,10 @@ library on every start, so it is replaced on update. Add new findings to
   Cause: in print mode (`agy -p`), `--dangerously-skip-permissions` makes Antigravity refuse shell
   commands and reads outside the workspace (`denied_actions`). Fix (0.3.49): Unrestricted passes
   explicit `--settings` allow rules (`read_file(*)`, `write_file(*)`, `edit_file(*)`,
-  `run_command(*)`) on every OS. A response-less refusal remains a visible error and is never
-  retried. A completed inline answer after denied file writes is preserved with a visible warning;
-  command, read, unknown and mixed denials remain errors so reply text cannot imply that a refused
-  action ran. Code: `agents.rs` `antigravity_allow_rules`, `antigravity_reply`.
+  `run_command(*)`) on every OS. A completed inline answer after only file-write or edit refusals
+  is shown with a refusal notice. Command and read refusals, unknown refusals, and refusals without
+  a completed answer remain errors without a retry. Code: `agents.rs` `antigravity_allow_rules`,
+  `antigravity_reply`.
   Also check Gemini's access level on *that* computer: the Mac had it on Edit, which has no shell.
 - **Gemini's first answer is slow / Antigravity "restarts every prompt".** Print mode runs one
   prompt per process and startup takes about 3-4 s. Since 0.3.49 the next process is started
