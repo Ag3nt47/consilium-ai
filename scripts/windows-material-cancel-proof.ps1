@@ -42,7 +42,7 @@ public static class MaterialSaveProbe {
             if (pid != app || !IsWindowVisible(window) || IsHungAppWindow(window) || Title(window) != title) return true;
             var buffer = new StringBuilder(64);
             GetClassName(window, buffer, buffer.Capacity);
-            if (className != null && buffer.ToString() != className) return true;
+            if (!String.IsNullOrEmpty(className) && buffer.ToString() != className) return true;
             result = window;
             return false;
         }, IntPtr.Zero);
