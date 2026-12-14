@@ -49,3 +49,40 @@ test("an auto-run chat rechecks a newly visible local ordinary request", () => {
   assert.match(backend, /fn recheck_chat_auto_run\(state: State<AppState>, conversation: String\)/);
   assert.match(backend, /chat_auto_run,\s+recheck_chat_auto_run,\s+switched_off,/);
 });
+
+test("a failed Auto-run recheck can retry on revisit without clearing a newer wake", async () => {
+  const wakeState = app.slice(app.indexOf("const autoApprovalWoken = useRef"));
+  const effect = wakeState.match(/useEffect\(\(\) => \{[\s\S]*?\}, \[current, autoApprovalWakeKey\]\);/)?.[0];
+  assert.ok(effect);
+  const applyEffect = new Function(
+    "useEffect", "current", "autoApprovalWakeKey", "autoApprovalWoken", "api", "setError", effect,
+  );
+  const cache = { current: new Map() };
+  const errors = [];
+  const calls = [];
+  const bridge = {
+    recheckChatAutoRun(chat) {
+      return new Promise((resolve, reject) => calls.push({ chat, resolve, reject }));
+    },
+  };
+  const visit = (key) => applyEffect((run) => run(), "sample-chat", key, cache, bridge, (error) => errors.push(error));
+
+  visit("first-request");
+  visit("first-request");
+  assert.equal(calls.length, 1);
+  calls[0].reject(new Error("temporary bridge failure"));
+  await Promise.resolve();
+  visit("first-request");
+  assert.equal(calls.length, 2);
+  assert.match(errors[0], /temporary bridge failure/);
+
+  visit("second-request");
+  assert.equal(calls.length, 3);
+  calls[1].reject(new Error("stale bridge failure"));
+  calls[2].resolve();
+  await Promise.resolve();
+  visit("second-request");
+  assert.equal(calls.length, 3);
+  assert.equal(errors.length, 1);
+  assert.ok(calls.every(({ chat }) => chat === "sample-chat"));
+});
