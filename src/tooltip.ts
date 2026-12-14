@@ -1,8 +1,8 @@
 // Quick hover explanations for every control. Any element with a `title` (or
 // `data-tip`) gets a styled bubble after a short pause, instead of the slow
 // native tooltip. The title is moved into `data-tip` while hovering so the
-// native one doesn't also appear, and put back afterwards. Rows can opt into
-// keyboard focus with data-tip-focus on their focusable control.
+// native tooltip is suppressed while the bubble is active, including inherited titles.
+// Rows can opt into keyboard focus with data-tip-focus on their focusable control.
 
 const DELAY_MS = 350;
 
@@ -15,6 +15,7 @@ export function installHoverTips(): () => void {
   let target: HTMLElement | null = null;
   let timer: number | undefined;
   let focused: HTMLElement | null = null;
+  const parkedTitles = new Map<HTMLElement, string>();
 
   const tipOf = (el: HTMLElement) => el.getAttribute("data-tip") ?? "";
 
@@ -22,12 +23,26 @@ export function installHoverTips(): () => void {
     window.clearTimeout(timer);
     bubble.classList.remove("show");
     if (target?.hasAttribute("data-tip-from-title")) {
-      target.setAttribute("title", tipOf(target));
       target.removeAttribute("data-tip");
       target.removeAttribute("data-tip-from-title");
     }
+    for (const [element, title] of parkedTitles) {
+      if (element.getAttribute("title") === "") element.setAttribute("title", title);
+      element.removeAttribute("data-tip-parked");
+    }
+    parkedTitles.clear();
     target = null;
     focused = null;
+  }
+
+  function parkTitles(el: HTMLElement) {
+    for (let element: HTMLElement | null = el; element; element = element.parentElement) {
+      const title = element.getAttribute("title");
+      if (!title) continue;
+      parkedTitles.set(element, title);
+      element.setAttribute("title", "");
+      element.setAttribute("data-tip-parked", "");
+    }
   }
 
   function place(el: HTMLElement) {
@@ -43,7 +58,9 @@ export function installHoverTips(): () => void {
   }
 
   function nearestTip(node: EventTarget | null) {
-    return node instanceof Element ? node.closest<HTMLElement>("[title],[data-tip]") : null;
+    return node instanceof Element
+      ? node.closest<HTMLElement>("[title]:not([title='']),[data-tip],[data-tip-parked]")
+      : null;
   }
 
   function show(el: HTMLElement, focusTarget: HTMLElement | null = null) {
@@ -53,9 +70,9 @@ export function installHoverTips(): () => void {
       if (title && !el.hasAttribute("data-tip")) {
         el.setAttribute("data-tip", title);
         el.setAttribute("data-tip-from-title", "");
-        el.removeAttribute("title");
       }
       if (!tipOf(el).trim()) return;
+      parkTitles(el);
       target = el;
     }
 
