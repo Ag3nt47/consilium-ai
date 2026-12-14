@@ -80,6 +80,29 @@ static class UsageProof
                     CaptureDesktop(webView, $"usage-during-hover-{width}.png");
                     Console.WriteLine($"At {width}px, a desktop pointer movement showed one tooltip: {popup.GetString()}");
                 }
+                await core.CallDevToolsProtocolMethodAsync(
+                    "Emulation.setDeviceMetricsOverride",
+                    """{"width":780,"height":760,"deviceScaleFactor":1,"mobile":false}""");
+                await Navigate(core, "https://consilium-test.invalid/index.html?minimum=190");
+                Cursor.Position = webView.PointToScreen(new Point(400, 50));
+                var minimumLayout = await Eval(core, MinimumLayout);
+                Console.WriteLine("Minimum sidebar layout: " + minimumLayout.GetRawText());
+                foreach (var (name, selector) in new[] {
+                    ("usage", ".agent-gpt .usage-track"),
+                    ("forecast", ".agent-gpt .usage-forecast button"),
+                })
+                {
+                    Cursor.Position = webView.PointToScreen(new Point(400, 50));
+                    var target = await LocateMinimumTarget(core, selector);
+                    CaptureDesktop(webView, $"usage-before-hover-minimum-{name}.png");
+                    Cursor.Position = webView.PointToScreen(new Point(
+                        target.GetProperty("x").GetInt32(), target.GetProperty("y").GetInt32()));
+                    var popup = await VerifyMinimumTooltip(core, selector, target.GetProperty("expected").GetString()!);
+                    CaptureDesktop(webView, $"usage-during-hover-minimum-{name}.png");
+                    Cursor.Position = webView.PointToScreen(new Point(400, 50));
+                    await VerifyMinimumRestoration(core, selector, target.GetProperty("originalTitles"));
+                    Console.WriteLine($"At the 190px sidebar minimum, {name} displayed one tooltip: {popup.GetString()}");
+                }
                 result = 0;
             }
             catch (Exception error)
@@ -134,6 +157,87 @@ static class UsageProof
     return tips[0].textContent;
 })()
 """);
+    }
+
+    private const string MinimumLayout = """
+(async () => {
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    for (let i = 0; i < 100 && !document.querySelector(".agent-gpt .usage-forecast button"); i++) await sleep(100);
+    const sidebar = document.querySelector(".sidebar");
+    const cards = [...sidebar.querySelectorAll(".agent-gpt, .agent-claude, .agent-gemini")];
+    if (innerWidth !== 780 || sidebar.getBoundingClientRect().width !== 190 || cards.length !== 3)
+        throw Error("Expected the actual 190px sidebar at a 780px viewport.");
+    const text = [...sidebar.querySelectorAll(".agent-kind, .usage-name, .usage-reset, .usage-value, .usage-unavailable")];
+    for (const el of text) {
+        if (!el.getClientRects().length || el.scrollWidth > el.clientWidth + 1)
+            throw Error("Text does not fit: " + el.textContent + " (" + el.scrollWidth + "/" + el.clientWidth + ")");
+    }
+    const displayed = text.map(el => el.textContent.trim());
+    for (const expected of ["Codex CLI", "Claude Code CLI", "Antigravity CLI", "Gemini 4 Hydrogen · model limit", "Unavailable", "0%"]) {
+        if (!displayed.some(value => value === expected || value.startsWith(expected + " ·")))
+            throw Error("Missing text: " + expected + "; " + displayed.join(", "));
+    }
+    const reset = cards[0].querySelector(".usage-reset");
+    if (!/^resets [A-Z][a-z]{2} \d{1,2}:\d{2} [AP]M$/.test(reset.textContent.trim()))
+        throw Error("Expected a full reset day and time: " + reset.textContent);
+    return { viewport: innerWidth, sidebar: sidebar.getBoundingClientRect().width,
+        cards: cards.map(card => card.getBoundingClientRect().width), text: displayed };
+})()
+""";
+
+    private static Task<JsonElement> LocateMinimumTarget(CoreWebView2 core, string selector)
+    {
+        return Eval(core, """
+(async selector => {
+    const target = document.querySelector(selector);
+    if (!target) throw Error("Missing pointer target " + selector);
+    target.scrollIntoView({block: "nearest"});
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const box = target.getBoundingClientRect();
+    const x = Math.round(box.left + box.width / 2);
+    const y = Math.round(box.top + box.height / 2);
+    if (!target.contains(document.elementFromPoint(x, y))) throw Error("Pointer target is covered " + selector);
+    if (document.querySelectorAll(".hover-tip.show").length) throw Error("Prior tooltip is still visible");
+    const originalTitles = [];
+    for (let item = target; item; item = item.parentElement) originalTitles.push(item.getAttribute("title"));
+    const expected = target.closest("[title], [data-tip]").getAttribute("title");
+    if (!expected || (target.matches("button") && !originalTitles[1])) throw Error("Expected a nested native title for " + selector);
+    return { x, y, expected, originalTitles };
+})(
+""" + JsonSerializer.Serialize(selector) + ")");
+    }
+
+    private static Task<JsonElement> VerifyMinimumTooltip(CoreWebView2 core, string selector, string expected)
+    {
+        return Eval(core, """
+(async (selector, expected) => {
+    await new Promise(resolve => setTimeout(resolve, 1850));
+    const target = document.querySelector(selector);
+    const tips = [...document.querySelectorAll(".hover-tip.show")];
+    if (tips.length !== 1 || tips[0].textContent !== expected) throw Error("Expected one tooltip for " + selector);
+    for (let item = target; item; item = item.parentElement) {
+        if (item.getAttribute("title")) throw Error("A native title can compete for " + selector);
+    }
+    const bubble = tips[0].getBoundingClientRect();
+    if (bubble.top < 0 || bubble.bottom > innerHeight || bubble.left < 0 || bubble.right > innerWidth)
+        throw Error("Tooltip is outside the visible WebView2 viewport");
+    return tips[0].textContent;
+})(
+""" + JsonSerializer.Serialize(selector) + ", " + JsonSerializer.Serialize(expected) + ")");
+    }
+
+    private static Task<JsonElement> VerifyMinimumRestoration(CoreWebView2 core, string selector, JsonElement originalTitles)
+    {
+        return Eval(core, """
+(async (selector, original) => {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const after = [];
+    for (let item = document.querySelector(selector); item; item = item.parentElement) after.push(item.getAttribute("title"));
+    if (JSON.stringify(after) !== JSON.stringify(original))
+        throw Error("Pointer departure did not restore native titles for " + selector);
+    return true;
+})(
+""" + JsonSerializer.Serialize(selector) + ", " + originalTitles.GetRawText() + ")");
     }
 
     [DllImport("user32.dll")]

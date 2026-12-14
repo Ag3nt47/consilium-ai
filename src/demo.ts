@@ -53,7 +53,16 @@ const agents: AgentInfo[] = [
     signed_in: !demoAddAi,
     version: demoAddAi ? "Gemini CLI" : "agy",
     path: demoAddAi ? "gemini" : "agy",
-    usage: demoAddAi ? null : { remaining_percent: 72, windows: [{ label: "Five Hour Limit", remaining_percent: 72 }, { label: "Weekly Limit", remaining_percent: 82 }] },
+    usage: demoAddAi ? null : {
+      remaining_percent: 72,
+      windows: [{ label: "Five Hour Limit", remaining_percent: 72 }, { label: "Weekly Limit", remaining_percent: 82 }],
+      model: {
+        label: "Gemini 4 Hydrogen",
+        remaining_percent: 74,
+        shared: false,
+        windows: [{ label: "Weekly limit", remaining_percent: 74, resets_at: Date.UTC(2026, 11, 20, 1, 35) }],
+      },
+    },
     hint: demoAddAi ? "Run `gemini` in a terminal, choose Sign in with Google, then type /quit." : "",
   },
 ];
@@ -461,7 +470,14 @@ export const demoApi = {
   setDefaultWorkspace: async () => "/projects",
   getMemory: async () => "- The human prefers short, direct answers (Claude, 2026-11-14)\n- Thumbnails are immutable per image id (ChatGPT, 2026-11-14)\n",
   setMemory: async () => undefined,
-  resetForecast: async () => null,
+  resetForecast: async () => ({
+    chance_24h: 25,
+    chance_48h: 47,
+    confidence: "moderate",
+    last_reset_at: T0,
+    official: null,
+    fetched_at: T0,
+  }),
   claudeResetHistory: async () => null,
   attachFiles: async () => [],
   attachData: async (_id: string, name: string) => ({ name, path: name, kind: "image", size: 1 }),
