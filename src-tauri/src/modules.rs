@@ -18,6 +18,13 @@ const MAX_ACTIONS: usize = 16;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MINI_SCANNER_MANIFEST: &[u8] =
     include_bytes!("../../examples/modules/angerona-mini-scanner/module.json");
+const OPTIMUS_STATUS_ID: &str = "optimus-status";
+const OPTIMUS_STATUS_MANIFEST: &[u8] =
+    include_bytes!("../builtin-modules/optimus-status.json");
+const BUILTIN_MODULES: [(&str, &[u8]); 2] = [
+    (crate::module_connectors::ANGERONA_MINI_SCANNER, MINI_SCANNER_MANIFEST),
+    (OPTIMUS_STATUS_ID, OPTIMUS_STATUS_MANIFEST),
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -96,27 +103,41 @@ pub(crate) fn directory() -> Result<PathBuf, String> {
 #[tauri::command]
 pub async fn modules_catalog() -> Result<ModuleCatalog, String> {
     let directory = directory()?;
-    tokio::task::spawn_blocking(move || catalog_in(&directory).map(with_builtin_module))
+    tokio::task::spawn_blocking(move || catalog_in(&directory).map(with_builtin_modules))
         .await
         .map_err(|error| error.to_string())?
 }
 
-pub(crate) fn with_builtin_module(mut catalog: ModuleCatalog) -> ModuleCatalog {
-    if !catalog
-        .modules
-        .iter()
-        .any(|module| module.id == crate::module_connectors::ANGERONA_MINI_SCANNER)
-    {
-        match parse_manifest_bytes(MINI_SCANNER_MANIFEST, true) {
+pub(crate) fn with_builtin_modules(mut catalog: ModuleCatalog) -> ModuleCatalog {
+    for (id, manifest) in BUILTIN_MODULES {
+        if catalog.modules.iter().any(|module| module.id == id) {
+            continue;
+        }
+        match parse_manifest_bytes(manifest, true) {
             Ok(mut module) => {
                 module.builtin = true;
+                if id == OPTIMUS_STATUS_ID {
+                    if let Some(status) = &mut module.connector {
+                        status.note = if status.installed {
+                            "Consilium reads the local Optimus status."
+                        } else {
+                            "See GitHub releases for this platform."
+                        }.into();
+                        status.supported_controls = vec!["inspect-status".into()];
+                        status.supported_updates = vec!["Official Optimus GitHub releases".into()];
+                    }
+                }
                 catalog.modules.push(module);
-                catalog.modules.sort_by(|left, right| left.id.cmp(&right.id));
             }
-            Err(error) => catalog.issues.push(format!("Angerona Mini Scanner: {error}")),
+            Err(error) => catalog.issues.push(format!("{id}: {error}")),
         }
     }
+    catalog.modules.sort_by(|left, right| left.id.cmp(&right.id));
     catalog
+}
+
+fn reserved_builtin_id(id: &str) -> bool {
+    BUILTIN_MODULES.iter().any(|(module_id, _)| *module_id == id)
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -253,8 +274,8 @@ fn parse_manifest_bytes(bytes: &[u8], builtin: bool) -> Result<InstalledModule, 
     }
     let manifest = serde_json::from_slice::<Manifest>(bytes).map_err(|error| error.to_string())?;
     let folder = manifest.id.clone();
-    if !builtin && folder == crate::module_connectors::ANGERONA_MINI_SCANNER {
-        return Err(format!("Module id {folder} is reserved for the built-in Angerona Mini Scanner."));
+    if !builtin && reserved_builtin_id(&folder) {
+        return Err(format!("Module id {folder} is reserved for a built-in module."));
     }
     validate(manifest, &folder)
 }
@@ -321,7 +342,7 @@ pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
                 .push(format!("Ignored invalid module folder `{folder}`."));
             continue;
         }
-        if folder == crate::module_connectors::ANGERONA_MINI_SCANNER {
+        if reserved_builtin_id(folder) {
             catalog.issues.push(format!("Ignored {folder}: this module id is reserved."));
             continue;
         }
@@ -357,25 +378,38 @@ mod tests {
     }
 
     #[test]
-    fn app_catalog_includes_one_builtin_mini_scanner() {
-        let id = crate::module_connectors::ANGERONA_MINI_SCANNER;
+    fn app_catalog_preserves_local_optimus_and_adds_read_only_builtins() {
         let directory = temp_directory();
-        let shadow = directory.join(id);
-        fs::create_dir_all(&shadow).unwrap();
-        fs::write(shadow.join(MANIFEST), MINI_SCANNER_MANIFEST).unwrap();
-        assert!(validate_manifest_bytes(MINI_SCANNER_MANIFEST).unwrap_err().contains("reserved"));
+        for (id, manifest) in BUILTIN_MODULES {
+            let shadow = directory.join(id);
+            fs::create_dir_all(&shadow).unwrap();
+            fs::write(shadow.join(MANIFEST), manifest).unwrap();
+            assert!(validate_manifest_bytes(manifest).unwrap_err().contains("reserved"));
+        }
+        let local = directory.join("optimus");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(
+            local.join(MANIFEST),
+            include_bytes!("../../examples/modules/optimus/module.json"),
+        ).unwrap();
 
-        let catalog = with_builtin_module(catalog_in(&directory).unwrap());
-        assert_eq!(catalog.modules.len(), 1);
-        assert!(catalog.issues.iter().any(|issue| issue.contains("reserved")));
-        let module = &catalog.modules[0];
-        assert_eq!(module.id, id);
-        assert!(module.builtin);
-        assert_eq!(module.connector.as_ref().unwrap().adapter, id);
-
-        let catalog = with_builtin_module(catalog);
-        assert_eq!(catalog.modules.len(), 1);
-        assert!(shadow.join(MANIFEST).is_file());
+        let catalog = with_builtin_modules(catalog_in(&directory).unwrap());
+        assert_eq!(catalog.modules.len(), 3);
+        assert_eq!(catalog.issues.iter().filter(|issue| issue.contains("reserved")).count(), 2);
+        let local = catalog.modules.iter().find(|module| module.id == "optimus").unwrap();
+        assert!(!local.builtin);
+        assert!(local.actions.iter().any(|action| action.id == "open"));
+        for (id, _) in BUILTIN_MODULES {
+            let module = catalog.modules.iter().find(|module| module.id == id).unwrap();
+            assert!(module.builtin);
+            assert_eq!(module.actions.len(), 1);
+            assert_eq!(module.actions[0].id, "inspect-status");
+            let status = module.connector.as_ref().unwrap();
+            assert_eq!(status.supported_controls, ["inspect-status"]);
+            assert_eq!(status.adapter, if id == OPTIMUS_STATUS_ID { "optimus" } else { id });
+            assert!(directory.join(id).join(MANIFEST).is_file());
+        }
+        assert_eq!(with_builtin_modules(catalog).modules.len(), 3);
         fs::remove_dir_all(directory).unwrap();
     }
 

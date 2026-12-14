@@ -85,6 +85,10 @@ official GitHub releases page. To make the Windows portable release detectable, 
 as `%LOCALAPPDATA%\Consilium\tools\angerona-mini-scanner\Angerona-Mini-Scanner-windows-x64.exe`.
 Consilium verifies the checksum before reporting the file as ready. On other platforms, the card links to GitHub.
 
+The built-in Optimus card reports the detected installation and running state, and links to the
+official GitHub releases. Its module ID is `optimus-status`. Installed optional Optimus modules
+keep their existing `optimus` ID and workflows.
+
 The repository includes five copy-ready examples:
 
 - [`examples/modules/release-readiness/module.json`](../examples/modules/release-readiness/module.json)

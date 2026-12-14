@@ -11,12 +11,42 @@ import {
   type ModulePackageInspection,
   type TrustedPublisher,
 } from "./api";
-import { moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "./module-launch.mjs";
+import { builtinModuleReleaseUrl, moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "./module-launch.mjs";
 
 type Launch = (prompt: string, attachments: Attachment[]) => Promise<void>;
 
-const MINI_SCANNER_ID = "angerona-mini-scanner";
-const MINI_SCANNER_RELEASES = "https://github.com/Ag3nt47/Angerona-Mini-Scanner/releases/latest";
+function ModuleReleaseLink({ module, setError }: {
+  module: InstalledModule;
+  setError: (error: string | null) => void;
+}) {
+  const url = module.builtin ? builtinModuleReleaseUrl(module.id) : null;
+  if (!url) return null;
+
+  async function openReleases(event: MouseEvent<HTMLAnchorElement>, releaseUrl: string) {
+    if (!IN_APP) return;
+    event.preventDefault();
+    setError(null);
+    try {
+      await openUrl(releaseUrl);
+    } catch (error) {
+      setError(`Couldn't open ${module.name} releases: ${error}`);
+    }
+  }
+
+  return (
+    <div className="module-card-controls">
+      <a
+        className="btn ghost small-btn"
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        onClick={(event) => void openReleases(event, url)}
+      >
+        View GitHub releases
+      </a>
+    </div>
+  );
+}
 
 function actionKey(module: InstalledModule, action: ModuleAction): string {
   return `${module.id}/${action.id}`;
@@ -130,17 +160,6 @@ export default function ModulesPanel({ conversation, launch, close }: {
       setActionError(`Couldn't install module package: ${error}`);
     } finally {
       setBusyPackage(false);
-    }
-  }
-
-  async function openMiniScannerReleases(event: MouseEvent<HTMLAnchorElement>) {
-    if (!IN_APP) return;
-    event.preventDefault();
-    setActionError(null);
-    try {
-      await openUrl(MINI_SCANNER_RELEASES);
-    } catch (error) {
-      setActionError(`Couldn't open Angerona Mini Scanner releases: ${error}`);
     }
   }
 
@@ -399,19 +418,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
                   </span>
                 )}
               </div>
-              {module.builtin && module.id === MINI_SCANNER_ID && (
-                <div className="module-card-controls">
-                  <a
-                    className="btn ghost small-btn"
-                    href={MINI_SCANNER_RELEASES}
-                    target="_blank"
-                    rel="noreferrer"
-                    onClick={(event) => void openMiniScannerReleases(event)}
-                  >
-                    View GitHub releases
-                  </a>
-                </div>
-              )}
+              <ModuleReleaseLink module={module} setError={setActionError} />
               {!module.builtin && (
                 <div className="module-card-controls">
                   <button

@@ -158,13 +158,13 @@ pub fn install_module_package(
         allow_replace,
         &expected,
     )
-    .map(modules::with_builtin_module)
+    .map(modules::with_builtin_modules)
 }
 
 #[tauri::command]
 pub fn remove_module(id: String) -> Result<ModuleCatalog, String> {
     let dir = modules::directory()?;
-    remove_module_in(&dir, &id).map(modules::with_builtin_module)
+    remove_module_in(&dir, &id).map(modules::with_builtin_modules)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
