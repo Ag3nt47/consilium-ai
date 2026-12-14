@@ -411,6 +411,28 @@ function requestText(line: string): string | null {
   return /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim() ?? null;
 }
 
+/**
+ * Stable identity of the ordinary local requests that should wake an already-enabled Auto-run
+ * chat. Depending on the request keys, rather than only whether one exists, also wakes when one
+ * request is resolved and another appears in the same event snapshot.
+ */
+function localAutoApprovalSignature(events: ChatEvent[], unanswered: readonly string[], autoApproves: boolean): string {
+  if (!autoApproves || !unanswered.length) return "";
+  const pending = new Set(unanswered);
+  const keys: string[] = [];
+  for (const event of events) {
+    // A linked computer approves its own AI requests. Rechecking those here would create two
+    // competing approval receipts when Auto-run is enabled at both ends.
+    if (event.sender === "human" || event.via) continue;
+    for (const [index, line] of event.text.split(/\r?\n/).entries()) {
+      const request = requestText(line);
+      const key = requestKey(event.id, index);
+      if (request && pending.has(key) && !requiresHumanApproval(request)) keys.push(key);
+    }
+  }
+  return keys.join("\n");
+}
+
 function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   const out = new Map<string, RequestResolution>();
   const waiting = new Map<string, string[]>();
@@ -3396,24 +3418,15 @@ export default function App() {
 
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
-  const hasLocalAutoApproval = useMemo(() => {
-    if (!autoApproves || !unanswered.length) return false;
-    const pending = new Set(unanswered);
-    return events.some((event) => {
-      // A linked computer approves its own AI requests. Rechecking those here would create two
-      // competing approval receipts when Auto-run is enabled at both ends.
-      if (event.sender === "human" || event.via) return false;
-      return event.text.split(/\r?\n/).some((line, index) => {
-        const request = requestText(line);
-        return !!request && pending.has(requestKey(event.id, index)) && !requiresHumanApproval(request);
-      });
-    });
-  }, [autoApproves, events, unanswered]);
+  const autoApprovalWakeKey = useMemo(
+    () => localAutoApprovalSignature(events, unanswered, autoApproves),
+    [autoApproves, events, unanswered],
+  );
   useEffect(() => {
-    if (!current || !hasLocalAutoApproval) return;
+    if (!current || !autoApprovalWakeKey) return;
     // The backend delays the check like every other auto-approval, leaving time for a human Deny.
     api.recheckChatAutoRun(current).catch((err) => setError(`Couldn't resume Auto-run approvals: ${err}`));
-  }, [current, hasLocalAutoApproval]);
+  }, [current, autoApprovalWakeKey]);
   const [trayExpiryTick, setTrayExpiryTick] = useState(0);
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);
