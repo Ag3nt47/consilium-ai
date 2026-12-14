@@ -73,18 +73,35 @@ fn shorten(line: &str, max: usize) -> String {
     if chars.next().is_some() { format!("{shown}…") } else { shown }
 }
 
-/// `text` cut to about `max` characters: its start and end, the notable lines from the middle,
-/// and where the full text is (`saved`), or `text` unchanged when it already fits.
-pub fn compact(text: &str, max: usize, saved: Option<&Path>) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
+enum FullText<'a> {
+    Saved(&'a Path, &'static str),
+    InChat,
+    Missing,
+}
+
+/// `text` cut to about `max` characters. Callers provide the already-counted Unicode length so
+/// even a huge pasted log is scanned once and never copied into a full-size `Vec<char>`.
+fn compact_counted(text: &str, max: usize, chars: usize, full: FullText<'_>) -> String {
+    if chars <= max {
         return text.to_string();
     }
     let head_len = max * 2 / 5;
     let tail_len = max * 2 / 5;
-    let head: String = chars[..head_len].iter().collect();
-    let middle: String = chars[head_len..chars.len() - tail_len].iter().collect();
-    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    let tail_char = chars - tail_len;
+    let mut head_end = text.len();
+    let mut tail_start = text.len();
+    for (index, (byte, _)) in text.char_indices().enumerate() {
+        if index == head_len {
+            head_end = byte;
+        }
+        if index == tail_char {
+            tail_start = byte;
+            break;
+        }
+    }
+    let head = &text[..head_end];
+    let middle = &text[head_end..tail_start];
+    let tail = &text[tail_start..];
     let lines = text.lines().count();
     let errors: Vec<String> = middle
         .lines()
@@ -93,11 +110,15 @@ pub fn compact(text: &str, max: usize, saved: Option<&Path>) -> String {
         .take(MAX_ERROR_LINES)
         .map(|l| format!("  {}", shorten(l, MAX_ERROR_LINE_CHARS)))
         .collect();
-    let left_out = chars.len() - head_len - tail_len;
-    let mut note = format!("\n… [{left_out} of {} characters ({lines} lines) left out", chars.len());
-    match saved {
-        Some(p) => note.push_str(&format!("; the full text is in {} — read the part you need with a command box", p.display())),
-        None => note.push_str("; the full text couldn't be saved"),
+    let left_out = chars - head_len - tail_len;
+    let mut note = format!("\n… [{left_out} of {chars} characters ({lines} lines) left out");
+    match full {
+        FullText::Saved(path, read_with) => note.push_str(&format!(
+            "; the full text is in {} — read the part you need {read_with}",
+            path.display()
+        )),
+        FullText::InChat => note.push_str("; the full text remains in the chat"),
+        FullText::Missing => note.push_str("; the full text couldn't be saved"),
     }
     note.push(']');
     if !errors.is_empty() {
@@ -110,11 +131,36 @@ pub fn compact(text: &str, max: usize, saved: Option<&Path>) -> String {
 
 /// Offloads `text` when it's longer than `max` and returns what the prompt should carry.
 pub fn offload(data: Option<&Path>, text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    let chars = text.chars().count();
+    if chars <= max {
         return text.to_string();
     }
     let saved = data.and_then(|d| store(d, text));
-    compact(text, max, saved.as_deref())
+    let full = saved
+        .as_deref()
+        .map_or(FullText::Missing, |path| FullText::Saved(path, "with a command box"));
+    compact_counted(text, max, chars, full)
+}
+
+/// Offloads a long cloud-CLI message to a stable file that the CLI can inspect with its native
+/// file or shell tools. Unlike [`compact_in_chat`], the omitted middle is actually recoverable
+/// from the prompt the CLI receives.
+pub fn offload_for_tools(data: &Path, text: &str, max: usize) -> String {
+    let chars = text.chars().count();
+    if chars <= max {
+        return text.to_string();
+    }
+    let saved = store(data, text);
+    let full = saved
+        .as_deref()
+        .map_or(FullText::Missing, |path| FullText::Saved(path, "with your file or shell tools"));
+    compact_counted(text, max, chars, full)
+}
+
+/// Compacts only the copy sent to a cloud model. The authoritative text remains in the chat, so
+/// don't describe it as lost merely because no separate offload file was needed.
+pub fn compact_in_chat(text: &str, max: usize) -> String {
+    compact_counted(text, max, text.chars().count(), FullText::InChat)
 }
 
 #[cfg(test)]
@@ -171,5 +217,26 @@ mod tests {
         let out = offload(None, &text, 500);
         assert!(out.chars().count() < 800);
         assert!(out.contains("couldn't be saved"));
+    }
+
+    #[test]
+    fn cloud_prompt_compaction_points_back_to_the_chat() {
+        let text = "log line\n".repeat(1_000);
+        let out = compact_in_chat(&text, 500);
+        assert!(out.chars().count() < 800);
+        assert!(out.contains("full text remains in the chat"));
+        assert!(!out.contains("couldn't be saved"));
+    }
+
+    #[test]
+    fn cloud_cli_compaction_saves_recoverable_text_for_native_tools() {
+        let d = temp();
+        let text = "log line\n".repeat(1_000);
+        let out = offload_for_tools(&d, &text, 500);
+        let saved = store(&d, &text).unwrap();
+        assert!(out.contains(&saved.display().to_string()));
+        assert!(out.contains("with your file or shell tools"));
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), text);
+        let _ = std::fs::remove_dir_all(d);
     }
 }

@@ -18,3 +18,12 @@ export function resetAnnouncement(value, depth = 0) {
   }
   return null;
 }
+
+/**
+ * "1 Reset Available" / "3 Resets Available" when the AI's own CLI reports unused usage resets,
+ * otherwise null so the reset-chance forecast shows instead.
+ */
+export function resetsAvailableLabel(usage) {
+  const n = usage && Number.isInteger(usage.resets_available) ? usage.resets_available : 0;
+  return n > 0 ? `${n} Reset${n === 1 ? "" : "s"} Available` : null;
+}

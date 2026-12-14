@@ -7,9 +7,21 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const BING_API_URL: &str =
-    "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=1&mkt=en-US";
 pub const BING_BASE_URL: &str = "https://www.bing.com";
+/// Bing's archive serves today's image (index 0) and the seven days before it.
+pub const BING_MAX_INDEX: u8 = 7;
+/// Cached images kept on disk: one per archive day Bing still serves.
+const CACHE_KEEP: usize = BING_MAX_INDEX as usize + 1;
+
+/// Archive request for the image `idx` days before today, clamped to what Bing serves.
+pub fn bing_api_url(idx: u8) -> String {
+    archive_url(BING_BASE_URL, idx)
+}
+
+fn archive_url(base: &str, idx: u8) -> String {
+    let idx = idx.min(BING_MAX_INDEX);
+    format!("{base}/HPImageArchive.aspx?format=js&idx={idx}&n=1&mkt=en-US")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DailyWallpaper {
@@ -17,6 +29,9 @@ pub struct DailyWallpaper {
     pub title: Option<String>,
     pub copyright: Option<String>,
     pub date: String,
+    /// Days before today (0 = today's image).
+    #[serde(default)]
+    pub index: u8,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,16 +85,51 @@ pub fn to_base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Fetches today's Bing wallpaper metadata, downloads the image if missing, and caches it.
-/// Prunes older `bing_*.jpg` files from the wallpaper directory to conserve disk space.
-pub async fn fetch_and_cache_daily_wallpaper(
+/// Deletes all but the newest `keep` cached `bing_*.jpg` files.
+pub fn prune_cache(dir: &Path, keep: usize) {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("bing_") && n.ends_with(".jpg"))
+        })
+        .collect();
+    files.sort();
+    let excess = files.len().saturating_sub(keep);
+    for old in files.into_iter().take(excess) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+/// Fetches the Bing wallpaper from `idx` days ago (0 = today), downloads the image if missing,
+/// and caches it. Keeps only the eight newest cached images, so browsing back through the
+/// archive doesn't grow the folder without bound.
+///
+/// Every failure is an error: this never substitutes another cached day, because the caller
+/// would label that picture as day `idx`. Only today's request may fall back (in the caller).
+pub async fn fetch_and_cache_wallpaper(
     client: &reqwest::Client,
     dir: &Path,
+    idx: u8,
+) -> Result<DailyWallpaper, String> {
+    fetch_from(client, dir, idx, BING_BASE_URL).await
+}
+
+async fn fetch_from(
+    client: &reqwest::Client,
+    dir: &Path,
+    idx: u8,
+    base: &str,
 ) -> Result<DailyWallpaper, String> {
     let _ = std::fs::create_dir_all(dir);
+    let idx = idx.min(BING_MAX_INDEX);
 
     let resp = client
-        .get(BING_API_URL)
+        .get(archive_url(base, idx))
         .header(reqwest::header::USER_AGENT, "ConsiliumDesktopApp/1.0")
         .timeout(std::time::Duration::from_secs(5))
         .send()
@@ -87,8 +137,7 @@ pub async fn fetch_and_cache_daily_wallpaper(
         .map_err(|e| format!("Bing API request failed: {e}"))?;
 
     if !resp.status().is_success() {
-        return get_fallback_wallpaper(dir)
-            .ok_or_else(|| format!("Bing API returned status {}", resp.status()));
+        return Err(format!("Bing API returned status {}", resp.status()));
     }
 
     let bing_data = resp
@@ -114,7 +163,7 @@ pub async fn fetch_and_cache_daily_wallpaper(
         let img_url = if info.url.starts_with("http://") || info.url.starts_with("https://") {
             info.url.clone()
         } else {
-            format!("{BING_BASE_URL}{}", info.url)
+            format!("{base}{}", info.url)
         };
 
         let img_resp = client
@@ -126,8 +175,7 @@ pub async fn fetch_and_cache_daily_wallpaper(
             .map_err(|e| format!("failed to download Bing wallpaper image: {e}"))?;
 
         if !img_resp.status().is_success() {
-            return get_fallback_wallpaper(dir)
-                .ok_or_else(|| format!("failed to download image: HTTP {}", img_resp.status()));
+            return Err(format!("failed to download image: HTTP {}", img_resp.status()));
         }
 
         let bytes = img_resp
@@ -145,17 +193,7 @@ pub async fn fetch_and_cache_daily_wallpaper(
             .and_then(|()| crate::store::replace_file(&temporary, &target_file))
             .is_ok()
         {
-            // Remove older cached bing_*.jpg files to save disk space
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        if name.starts_with("bing_") && name.ends_with(".jpg") && name < target_name.as_str() {
-                            let _ = std::fs::remove_file(p);
-                        }
-                    }
-                }
-            }
+            prune_cache(dir, CACHE_KEEP);
         } else {
             let _ = std::fs::remove_file(&temporary);
         }
@@ -166,6 +204,7 @@ pub async fn fetch_and_cache_daily_wallpaper(
             title: info.title.clone(),
             copyright: info.copyright.clone(),
             date: start_date,
+            index: idx,
         });
     }
 
@@ -181,6 +220,7 @@ pub async fn fetch_and_cache_daily_wallpaper(
         title: info.title.clone(),
         copyright: info.copyright.clone(),
         date: start_date,
+        index: idx,
     })
 }
 
@@ -211,6 +251,7 @@ pub fn get_fallback_wallpaper(dir: &Path) -> Option<DailyWallpaper> {
         title: None,
         copyright: None,
         date,
+        index: 0,
     })
 }
 
@@ -242,6 +283,87 @@ mod tests {
             fallback.data_url,
             format!("data:image/jpeg;base64,{}", to_base64(b"newer"))
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Serves `responses` in order (one per connection) on a local port and returns its base URL.
+    fn serve(responses: Vec<String>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for body in responses {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+        base
+    }
+
+    fn reply(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn cache_with_newest_day() -> PathBuf {
+        let tmp = std::env::temp_dir().join(format!("consilium-wp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("bing_20261212.jpg"), b"newest").unwrap();
+        tmp
+    }
+
+    #[tokio::test]
+    async fn older_day_api_failure_never_returns_another_cached_day() {
+        let tmp = cache_with_newest_day();
+        let base = serve(vec![reply("503 Service Unavailable", "")]);
+        let result = fetch_from(&reqwest::Client::new(), &tmp, 3, &base).await;
+        assert!(result.is_err(), "expected an error, got {result:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn older_day_image_failure_never_returns_another_cached_day() {
+        let tmp = cache_with_newest_day();
+        let meta = r#"{"images":[{"url":"/img/old.jpg","startdate":"20261209","title":"Old","copyright":"c"}]}"#;
+        let base = serve(vec![reply("200 OK", meta), reply("404 Not Found", "")]);
+        let result = fetch_from(&reqwest::Client::new(), &tmp, 3, &base).await;
+        assert!(result.is_err(), "expected an error, got {result:?}");
+        assert!(!tmp.join("bing_20261209.jpg").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn archive_url_clamps_to_served_days() {
+        assert!(bing_api_url(0).contains("idx=0&n=1"));
+        assert!(bing_api_url(3).contains("idx=3&n=1"));
+        assert!(bing_api_url(200).contains("idx=7&n=1"));
+    }
+
+    #[test]
+    fn prune_keeps_newest_cached_images_only() {
+        let tmp = std::env::temp_dir().join(format!("consilium-wp-prune-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for day in 1..=10 {
+            std::fs::write(tmp.join(format!("bing_202612{day:02}.jpg")), b"x").unwrap();
+        }
+        std::fs::write(tmp.join("other.txt"), b"kept").unwrap();
+
+        prune_cache(&tmp, 8);
+
+        let mut left: Vec<String> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 9);
+        assert_eq!(left[0], "bing_20261203.jpg");
+        assert!(left.contains(&"other.txt".to_string()));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

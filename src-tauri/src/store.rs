@@ -10,7 +10,7 @@
 //! `try_turn_lock`).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -134,10 +134,19 @@ pub struct Event {
     pub source_event: Option<String>,
 }
 
+/// A title edit's deterministic order, independent of messages and conversation sorting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TitleVersion {
+    pub at: u64,
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConversationMeta {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_version: Option<TitleVersion>,
     pub created: u64,
     pub updated: u64,
     /// Project folder the AIs may work in (subject to each AI's access level), if any.
@@ -147,6 +156,61 @@ pub struct ConversationMeta {
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn source_order_key(event: &Event) -> &str {
+    event
+        .source_event
+        .as_deref()
+        .and_then(|source| source.rsplit('/').next())
+        .filter(|source| !source.is_empty())
+        .unwrap_or(event.id.as_str())
+}
+
+/// Orders an in-memory transcript by the messages' original journal times. Reconnect imports are
+/// appended to the local crash-safe log, so their local sequence numbers describe arrival order;
+/// `ts` and the stable source identity describe the conversation order shared by both computers.
+pub fn order_chronologically(events: &mut [Event]) {
+    use std::cmp::Ordering;
+    let by_time = |a: &Event, b: &Event| {
+        a.ts.cmp(&b.ts)
+            .then_with(|| source_order_key(a).cmp(source_order_key(b)))
+            .then_with(|| a.seq.cmp(&b.seq))
+    };
+    if events.iter().all(|e| e.ts > 0) {
+        events.sort_by(by_time);
+        return;
+    }
+    // A zero `ts` (a clock before 1970 in `now_ms`, or an explicit "ts":0 in a journal) is anchored
+    // to the nearest earlier timestamped event in log order and sorts directly after it, ahead of
+    // any other event with the same time. Zeros with no such event sort first, in log order.
+    // Comparing `ts` for some pairs and `seq` for others is not a total order (300, 0, 100 cycles).
+    let mut by_seq: Vec<usize> = (0..events.len()).collect();
+    by_seq.sort_by_key(|&i| events[i].seq);
+    let mut anchor = vec![(None::<usize>, 0u64); events.len()];
+    let (mut last, mut run) = (None::<usize>, 0u64);
+    for i in by_seq {
+        if events[i].ts > 0 {
+            last = Some(i);
+            run = 0;
+        } else {
+            run += 1;
+        }
+        anchor[i] = (last, run);
+    }
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ((anchor_a, run_a), (anchor_b, run_b)) = (anchor[a], anchor[b]);
+        let lead = match (anchor_a, anchor_b) {
+            (Some(x), Some(y)) => by_time(&events[x], &events[y]),
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        lead.then(run_a.cmp(&run_b)).then_with(|| events[a].seq.cmp(&events[b].seq))
+    });
+    let sorted: Vec<Event> = order.iter().map(|&i| events[i].clone()).collect();
+    events.clone_from_slice(&sorted);
 }
 
 /// Conversation ids are UUIDs we generate; anything else is refused so an id can never name a path.
@@ -208,6 +272,13 @@ enum TurnProbe {
 /// file is closed, so a quit or crash can never leave a conversation locked.
 pub struct TurnLock {
     _file: fs::File,
+}
+
+#[derive(Debug)]
+pub(crate) enum ImportResult {
+    Inserted(Event),
+    Existing(Event),
+    Deleted,
 }
 
 impl Store {
@@ -361,7 +432,7 @@ impl Store {
             .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&format!("{id}.json")) && n.ends_with(".tmp")))
             .filter_map(|e| serde_json::from_slice::<ConversationMeta>(&fs::read(e.path()).ok()?).ok())
             .filter(|m| m.id == id)
-            .max_by_key(|m| m.updated);
+            .max_by(|a, b| a.updated.cmp(&b.updated).then(a.title_version.cmp(&b.title_version)));
         let file_time = || {
             fs::metadata(&log).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
         };
@@ -378,6 +449,7 @@ impl Store {
                     .find(|e| e.sender == "human" && e.kind == "message")
                     .map(|e| clean_title(&e.text))
                     .unwrap_or_else(|| "Recovered conversation".into()),
+                title_version: None,
                 created: events.first().map(|e| e.ts).unwrap_or_else(file_time),
                 updated: last,
                 workspace: None,
@@ -392,6 +464,7 @@ impl Store {
         let meta = ConversationMeta {
             id: uuid::Uuid::new_v4().to_string(),
             title: clean_title(title),
+            title_version: None,
             created: t,
             updated: t,
             workspace: None,
@@ -417,14 +490,68 @@ impl Store {
     }
 
     pub fn rename(&self, id: &str, title: &str) -> Result<ConversationMeta, String> {
+        let _lock = self.lock_metadata(id)?;
         let mut meta = self.meta(id)?;
-        meta.title = clean_title(title);
+        let title = clean_title(title);
+        if meta.title == title {
+            return Ok(meta);
+        }
+        let at = match &meta.title_version {
+            Some(previous) => now_ms().max(previous.at.checked_add(1).ok_or("title revision exhausted")?),
+            None => now_ms(),
+        };
+        meta.title = title;
+        meta.title_version = Some(TitleVersion { at, id: uuid::Uuid::new_v4().to_string() });
         self.write_meta(&meta)?;
         Ok(meta)
     }
 
+    /// Merges a peer title without moving the conversation in the recent-chat list. A legacy
+    /// owner may normalize another legacy copy, but cannot overwrite an explicit title edit.
+    pub fn merge_title(
+        &self,
+        id: &str,
+        title: &str,
+        version: Option<TitleVersion>,
+        authoritative: bool,
+    ) -> Result<bool, String> {
+        let _lock = self.lock_metadata(id)?;
+        let mut meta = self.meta(id)?;
+        let newer = match (&version, &meta.title_version) {
+            (Some(incoming), Some(local)) => incoming > local,
+            (Some(_), None) => true,
+            (None, None) => authoritative,
+            (None, Some(_)) => false,
+        };
+        if !newer {
+            return Ok(false);
+        }
+        let title = clean_title(title);
+        if meta.title == title && meta.title_version == version {
+            return Ok(false);
+        }
+        meta.title = title;
+        meta.title_version = version;
+        self.write_meta(&meta)?;
+        Ok(true)
+    }
+
+    /// Serializes metadata rewrites with message appends, including writers in other processes.
+    fn lock_metadata(&self, id: &str) -> Result<fs::File, String> {
+        Self::check(id)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.append_lock_path(id))
+            .map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        Ok(lock)
+    }
+
     /// Sets or clears the project folder. Only existing folders are accepted.
     pub fn set_workspace(&self, id: &str, folder: Option<&str>) -> Result<ConversationMeta, String> {
+        let _lock = self.lock_metadata(id)?;
         let mut meta = self.meta(id)?;
         meta.workspace = match folder {
             None => None,
@@ -442,6 +569,9 @@ impl Store {
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
         Self::check(id)?;
+        // Task work belongs to the user's network, not to this conversation. Import every legacy
+        // per-conversation board before any one of those files can be removed.
+        crate::tasks::migrate(&self.dir)?;
         // A surviving log is rediscovered by list(), so do not hide it by deleting metadata after
         // its removal failed. Missing files are harmless: either half may already have been lost
         // or removed, and deleting the remaining half should still complete the cleanup.
@@ -458,6 +588,8 @@ impl Store {
         let _ = fs::remove_dir_all(self.files_dir(id));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks.json")));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks-reassignment.json")));
+        let _ = fs::remove_file(self.attachment_repairs_path(id));
+        let _ = fs::remove_file(self.retracted_path(id));
         let _ = crate::waiting::clear_conversation(&self.dir, id);
         if let Some(path) = self.handoff_path(id) {
             let _ = fs::remove_file(path);
@@ -482,8 +614,117 @@ impl Store {
     }
 
     pub fn load(&self, id: &str) -> Result<Vec<Event>, String> {
+        let mut events = self.load_including_retracted(id)?;
+        let retracted = self.retracted(id);
+        events.retain(|event| !retracted.contains(&event.id));
+        Ok(events)
+    }
+
+    /// Identity lookup for peer recovery only; deleted records must never reach a transcript.
+    pub(crate) fn load_including_retracted(&self, id: &str) -> Result<Vec<Event>, String> {
         Self::check(id)?;
-        Ok(read_events(&self.log_path(id)))
+        let mut events = read_events(&self.log_path(id));
+        let repairs = self.attachment_repairs(id)?;
+        for event in &mut events {
+            if let Some(attachments) = repairs.get(&event.id) {
+                event.attachments = attachments.clone();
+            }
+        }
+        Ok(events)
+    }
+
+    fn retracted_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.retracted.json"))
+    }
+
+    /// Ids of the human messages deleted from this conversation. The log itself stays
+    /// append-only; `load` leaves these out, so neither the window nor any AI's transcript has them.
+    pub fn retracted(&self, id: &str) -> HashSet<String> {
+        fs::read(self.retracted_path(id)).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// The human's deleted messages, as they were written, oldest first. Linked computers are
+    /// told about these again on every reconnect, so a deletion made while one was offline (or
+    /// with the link switched off) still reaches it.
+    pub fn retracted_events(&self, id: &str) -> Vec<Event> {
+        let retracted = self.retracted(id);
+        if retracted.is_empty() || Self::check(id).is_err() {
+            return vec![];
+        }
+        read_events(&self.log_path(id)).into_iter().filter(|event| retracted.contains(&event.id)).collect()
+    }
+
+    /// Deletes one of the human's own messages and returns it. Only the human's messages can be
+    /// deleted: an AI reply or a Consilium note is part of the shared record.
+    pub fn retract(&self, id: &str, event_id: &str) -> Result<Event, String> {
+        Self::check(id)?;
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        let event = self.load(id)?.into_iter().find(|event| event.id == event_id)
+            .ok_or("That message is already deleted or no longer exists.")?;
+        if event.sender != "human" || event.kind != "message" {
+            return Err("Only your own messages can be deleted.".into());
+        }
+        let mut retracted = self.retracted(id);
+        retracted.insert(event.id.clone());
+        let bytes = serde_json::to_vec(&retracted).map_err(|error| error.to_string())?;
+        write_atomic(&self.retracted_path(id), &bytes).map_err(|error| error.to_string())?;
+        Ok(event)
+    }
+
+    fn attachment_repairs_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.attachment-repairs.json"))
+    }
+
+    /// Reconnected peers can supply files omitted by an older history import. Keep these
+    /// repairs separate so neither the original event log nor its immutable IDs are rewritten.
+    pub(crate) fn attachment_repairs(&self, id: &str) -> Result<HashMap<String, Vec<crate::attach::Attachment>>, String> {
+        Self::check(id)?;
+        match fs::read(self.attachment_repairs_path(id)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| format!("Could not read linked file repairs: {error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(error) => Err(format!("Could not read linked file repairs: {error}")),
+        }
+    }
+
+    pub(crate) fn repair_attachments(
+        &self, id: &str, event_id: &str,
+        take: impl FnOnce(&Event) -> Result<Option<Vec<crate::attach::Attachment>>, String>,
+    ) -> Result<Option<Event>, String> {
+        Self::check(id)?;
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        if self.retracted(id).contains(event_id) { return Ok(None); }
+        let mut event = self.load(id)?.into_iter().find(|event| event.id == event_id)
+            .ok_or("The linked message to repair is missing")?;
+        // The callback saves files only after deletion has been excluded under the append lock.
+        let Some(attachments) = take(&event)? else { return Ok(None) };
+        if attachments.is_empty() || attachments.iter().any(|attachment| {
+            !crate::attach::belongs(&self.files_dir(id), attachment) || !Path::new(&attachment.path).is_file()
+        }) {
+            return Err("Linked file repairs must reference saved conversation files".into());
+        }
+        if event.attachments != attachments {
+            let mut repairs = self.attachment_repairs(id)?;
+            repairs.insert(event.id.clone(), attachments.clone());
+            let bytes = serde_json::to_vec(&repairs).map_err(|error| error.to_string())?;
+            write_atomic(&self.attachment_repairs_path(id), &bytes).map_err(|error| error.to_string())?;
+            event.attachments = attachments;
+        }
+        Ok(Some(event))
+    }
+
+    /// The sequence number of the conversation's newest entry, or 0 when it has none. Read from
+    /// the end of the log, so asking costs the same however long the conversation is.
+    pub fn last_seq(&self, id: &str) -> u64 {
+        if Self::check(id).is_err() {
+            return 0;
+        }
+        last_seq(&self.log_path(id))
     }
 
     pub fn token_usage_report(&self, id: &str, day_start: u64) -> Result<TokenUsageReport, String> {
@@ -531,7 +772,41 @@ impl Store {
         attachments: Vec<crate::attach::Attachment>,
         via: Option<&str>,
     ) -> Result<Event, String> {
-        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, None)
+        self.append_with_attachments_via_source(id, to, text, attachments, via, None)
+    }
+
+    /// Records a relayed human message's stable source in the same journal write as its text.
+    /// The engine may publish the returned event immediately, so this cannot be a later edit.
+    pub fn append_with_attachments_via_source(
+        &self,
+        id: &str,
+        to: Vec<String>,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        via: Option<&str>,
+        source_event: Option<&str>,
+    ) -> Result<Event, String> {
+        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, source_event.map(String::from), None)
+    }
+
+    /// A Consilium note written for the turn answering the human messages `about` (their event
+    /// ids), so later actions on those messages (deleting one) can find what the turn did even
+    /// when newer messages arrived before the note.
+    pub fn append_note_about(&self, id: &str, sender: &str, text: &str, about: Vec<String>) -> Result<Event, String> {
+        self.append_full(
+            id,
+            sender,
+            "system",
+            vec![],
+            text,
+            None,
+            vec![],
+            about,
+            None,
+            false,
+            None,
+            None,
+        )
     }
 
     pub fn append_with_usage(
@@ -543,7 +818,7 @@ impl Store {
         text: &str,
         usage: Option<TokenUsage>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None)
+        self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None, None)
     }
 
     /// A message copied from a linked computer. Its REQUEST lines get no buttons here: the
@@ -559,42 +834,66 @@ impl Store {
         via: Option<String>,
         source_event: Option<String>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, None, vec![], vec![], via, true, source_event)
+        self.append_full(id, sender, kind, to, text, None, vec![], vec![], via, true, source_event, None)
     }
 
-    /// A message copied from a linked computer together with files that were copied into this
-    /// conversation's files folder. Imported messages remain inert here just like
-    /// `append_imported`: their REQUEST and ADD_AI lines never gain local authority.
-    #[allow(clippy::too_many_arguments)]
-    pub fn append_imported_with_attachments(
-        &self,
-        id: &str,
-        sender: &str,
-        kind: &str,
-        to: Vec<String>,
-        text: &str,
-        attachments: Vec<crate::attach::Attachment>,
-        via: Option<String>,
-        source_event: Option<String>,
-    ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, None, attachments, vec![], via, true, source_event)
-    }
 
     /// A provider error scoped to the human message in the request's transcript.
     pub fn append_request_error(&self, id: &str, sender: &str, text: &str, context: Vec<String>) -> Result<Event, String> {
-        self.append_full(id, sender, "error", vec![], text, None, vec![], context, None, false, None)
+        self.append_full(id, sender, "error", vec![], text, None, vec![], context, None, false, None, None)
     }
 
     /// Records the messages that were handed to an AI in one compact, hidden receipt event.
     pub fn append_seen(&self, id: &str, sender: &str, seen: Vec<String>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None)
+        self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None, None)
     }
 
     /// Records the provider usage for a deliberately hidden reply such as `WAIT:`. Reusing the
     /// hidden receipt kind keeps it out of the UI and AI transcript while usage reports still sum
     /// it. An empty `seen` list distinguishes it from a read receipt.
     pub fn append_hidden_usage(&self, id: &str, sender: &str, usage: Option<TokenUsage>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None)
+        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None, None)
+    }
+
+    /// Source lookup and append share the deletion lock. Files are copied only for a new source.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_once(
+        &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
+        via: Option<String>, source: &str, local_node: Option<&str>,
+        take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
+    ) -> Result<ImportResult, String> {
+        self.import_once_at(id, sender, kind, to, text, via, source, local_node, None, take)
+    }
+
+    /// Historical imports retain their original time under the same deletion lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_once_at(
+        &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
+        via: Option<String>, source: &str, local_node: Option<&str>, timestamp: Option<u64>,
+        take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
+    ) -> Result<ImportResult, String> {
+        Self::check(id)?;
+        let text = crate::redact::scrub(text);
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        if let Some(mut event) = read_events(&self.log_path(id)).into_iter()
+            .find(|event| event.source_event.as_deref() == Some(source)
+                || local_node.is_some_and(|node| !node.is_empty() && event.source_event.is_none()
+                    && source == format!("ev:{node}/{}", event.id)))
+        {
+            if event.sender != sender || event.text.trim() != text.trim() {
+                return Err("chat source identity changed its message".into());
+            }
+            if self.retracted(id).contains(&event.id) { return Ok(ImportResult::Deleted); }
+            if let Some(attachments) = self.attachment_repairs(id)?.remove(&event.id) {
+                event.attachments = attachments;
+            }
+            return Ok(ImportResult::Existing(event));
+        }
+        let attachments = take()?;
+        self.append_full_locked(id, sender, kind, to, &text, None, attachments, vec![],
+            via, true, Some(source.to_string()), timestamp).map(ImportResult::Inserted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -611,6 +910,7 @@ impl Store {
         via: Option<String>,
         foreign: bool,
         source_event: Option<String>,
+        timestamp: Option<u64>,
     ) -> Result<Event, String> {
         Self::check(id)?;
         // Everything in a conversation is sent to every AI's provider, so secrets are masked first.
@@ -624,6 +924,26 @@ impl Store {
             .open(self.append_lock_path(id))
             .map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
+        self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp)
+    }
+
+    // The caller already holds append_lock_path(id); never acquire it again here.
+    #[allow(clippy::too_many_arguments)]
+    fn append_full_locked(
+        &self,
+        id: &str,
+        sender: &str,
+        kind: &str,
+        to: Vec<String>,
+        text: &str,
+        usage: Option<TokenUsage>,
+        attachments: Vec<crate::attach::Attachment>,
+        seen: Vec<String>,
+        via: Option<String>,
+        foreign: bool,
+        source_event: Option<String>,
+        timestamp: Option<u64>,
+    ) -> Result<Event, String> {
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -631,11 +951,11 @@ impl Store {
             .map_err(|e| e.to_string())?;
         // Another process may have appended since this one last looked, so the last sequence
         // number is read under the lock, from the file itself.
-        let last = read_events(&self.log_path(id)).last().map_or(0, |e| e.seq);
+        let last = last_seq(&self.log_path(id));
         let event = Event {
             id: uuid::Uuid::new_v4().to_string(),
             seq: last + 1,
-            ts: now_ms(),
+            ts: timestamp.unwrap_or_else(now_ms),
             conversation: id.to_string(),
             sender: sender.to_string(),
             kind: kind.to_string(),
@@ -656,9 +976,8 @@ impl Store {
         f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_data().map_err(|e| e.to_string())?;
         drop(f);
-        drop(lock);
         if let Ok(mut meta) = self.meta(id) {
-            meta.updated = event.ts;
+            meta.updated = meta.updated.max(event.ts);
             if meta.title == "New conversation" && sender == "human" {
                 meta.title = clean_title(text);
             }
@@ -699,9 +1018,226 @@ fn read_events(path: &Path) -> Vec<Event> {
         .collect()
 }
 
+/// How much of the end of a log is read first to find its last entry. Entries are a few kilobytes
+/// at most in practice; a longer one is found by reading further back.
+const TAIL_WINDOW: u64 = 64 * 1024;
+
+/// The sequence number of the last complete entry in the log at `path`, or 0 for a log without one.
+///
+/// Every append needs this number. Reading the whole log for it made each message cost more as a
+/// conversation grew: after days of council work a 15 MB log was parsed in full, under the
+/// conversation's lock, for every message, read receipt and note. Only the end is read here.
+fn last_seq(path: &Path) -> u64 {
+    last_seq_within(path, TAIL_WINDOW)
+}
+
+fn last_seq_within(path: &Path, first_window: u64) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else { return 0 };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return 0 };
+    let mut window = first_window.max(1);
+    loop {
+        let start = len.saturating_sub(window);
+        let mut tail = Vec::new();
+        if file.seek(SeekFrom::Start(start)).is_err() || Read::by_ref(&mut file).take(len - start).read_to_end(&mut tail).is_err() {
+            return read_events(path).last().map_or(0, |e| e.seq);
+        }
+        // Only newline-terminated lines are complete; a trailing partial line is ignored.
+        let complete = match tail.iter().rposition(|&b| b == b'\n') {
+            Some(i) => &tail[..=i],
+            None => &tail[..0],
+        };
+        // Unless the window reaches the start of the file, its first line may be cut off.
+        let whole = if start == 0 {
+            complete
+        } else {
+            match complete.iter().position(|&b| b == b'\n') {
+                Some(i) => &complete[i + 1..],
+                None => &complete[..0],
+            }
+        };
+        // As in `read_events`, a line that is not an event is skipped.
+        let newest = whole
+            .split(|&b| b == b'\n')
+            .rev()
+            .filter(|line| !line.is_empty())
+            .find_map(|line| serde_json::from_slice::<Event>(line).ok());
+        if let Some(event) = newest {
+            return event.seq;
+        }
+        if start == 0 {
+            return 0;
+        }
+        window = window.saturating_mul(4);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_wins_over_stale_import_and_attachment_repair() {
+        let (store, dir) = temp_store();
+        let c = store.create("deleted import").unwrap().id;
+        let source = "ev:other/stable";
+        let event = store.append_imported(&c, "human", "message", vec![], "Gone",
+            Some("Other computer".into()), Some(source.into())).unwrap();
+        let stale = store.load_including_retracted(&c).unwrap();
+        store.retract(&c, &event.id).unwrap();
+        let before = fs::read(store.log_path(&c)).unwrap();
+        let result = store.import_once(&c, "human", "message", vec![], "Gone",
+            Some("Other computer".into()), source, None, || panic!("deleted files must not be saved")).unwrap();
+        assert!(matches!(result, ImportResult::Deleted));
+        assert!(store.repair_attachments(&c, &stale[0].id,
+            |_| panic!("deleted files must not be repaired")).unwrap().is_none());
+        assert_eq!(fs::read(store.log_path(&c)).unwrap(), before);
+        assert!(store.load(&c).unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deletion_wins_over_an_owner_source_created_after_the_snapshot() {
+        let (store, dir) = temp_store();
+        let c = store.create("owner source race").unwrap().id;
+        let snapshot = store.load_including_retracted(&c).unwrap();
+        assert!(snapshot.is_empty());
+        let writer = Store::new(dir.clone()).unwrap();
+        let original = writer.append(&c, "human", "message", vec![], "Owner message").unwrap();
+        assert!(original.source_event.is_none());
+        let source = format!("ev:owner-node/{}", original.id);
+        let existing = store.import_once(&c, "human", "history", vec![], "Owner message",
+            None, &source, Some("owner-node"), || panic!("existing source must not save files")).unwrap();
+        assert!(matches!(existing, ImportResult::Existing(ref event) if event.id == original.id));
+        writer.retract(&c, &original.id).unwrap();
+        let before = fs::read(store.log_path(&c)).unwrap();
+        let result = store.import_once(&c, "human", "message", vec![], "Owner message",
+            None, &source, Some("owner-node"), || panic!("deleted owner source must not save files")).unwrap();
+        assert!(matches!(result, ImportResult::Deleted));
+        assert_eq!(fs::read(store.log_path(&c)).unwrap(), before);
+        assert!(store.load(&c).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reconnect_transcripts_use_original_time_instead_of_arrival_sequence() {
+        let (store, dir) = temp_store();
+        let c = store.create("Offline edits").unwrap().id;
+        for (source, text, timestamp) in [
+            ("ev:pc/c", "arrived first", 300),
+            ("ev:pc/a", "arrived second", 100),
+            ("ev:pc/b", "arrived third", 200),
+        ] {
+            let result = store.import_once_at(&c, "human", "message", vec![], text,
+                Some("PC".into()), source, None, Some(timestamp), || Ok(vec![])).unwrap();
+            assert!(matches!(result, ImportResult::Inserted(ref event) if event.ts == timestamp));
+        }
+        let mut events = store.load(&c).unwrap();
+        order_chronologically(&mut events);
+        assert_eq!(events.iter().map(|event| event.text.as_str()).collect::<Vec<_>>(),
+            vec!["arrived second", "arrived third", "arrived first"]);
+        let replay = store.import_once_at(&c, "human", "message", vec![], "arrived second",
+            Some("PC".into()), "ev:pc/a", None, Some(900),
+            || panic!("a replay must not copy files")).unwrap();
+        assert!(matches!(replay, ImportResult::Existing(ref event) if event.ts == 100));
+        store.retract(&c, &events[0].id).unwrap();
+        let before = fs::read(store.log_path(&c)).unwrap();
+        let deleted = store.import_once_at(&c, "human", "message", vec![], "arrived second",
+            Some("PC".into()), "ev:pc/a", None, Some(900),
+            || panic!("deleted files must not be copied")).unwrap();
+        assert!(matches!(deleted, ImportResult::Deleted));
+        assert_eq!(fs::read(store.log_path(&c)).unwrap(), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deletion_wins_import_check_is_atomic_across_store_handles() {
+        use std::sync::{Arc, Barrier, atomic::{AtomicUsize, Ordering}};
+        let (store, dir) = temp_store();
+        let c = store.create("concurrent import").unwrap().id;
+        let gate = Arc::new(Barrier::new(2));
+        let saves = Arc::new(AtomicUsize::new(0));
+        let import = || {
+            let other = Store::new(dir.clone()).unwrap();
+            gate.wait();
+            other.import_once(&c, "human", "message", vec![], "Once",
+                Some("Other computer".into()), "ev:other/once", None, || {
+                    saves.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![])
+                }).unwrap()
+        };
+        let results = std::thread::scope(|scope| {
+            let first = scope.spawn(&import);
+            let second = scope.spawn(&import);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|result| matches!(result, ImportResult::Inserted(_))).count(), 1);
+        assert_eq!(results.iter().filter(|result| matches!(result, ImportResult::Existing(_))).count(), 1);
+        assert_eq!(saves.load(Ordering::SeqCst), 1);
+        assert_eq!(store.load_including_retracted(&c).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_deleted_human_message_leaves_every_load_but_not_the_log() {
+        let (store, dir) = temp_store();
+        let c = store.create("retract").unwrap().id;
+        let kept = store.append(&c, "human", "message", vec![], "keep this").unwrap();
+        let gone = store.append(&c, "human", "message", vec![], "never mind this").unwrap();
+        let reply = store.append(&c, "claude", "message", vec![], "on it").unwrap();
+
+        assert!(store.retract(&c, &reply.id).is_err(), "an AI's reply is not the human's to delete");
+        assert_eq!(store.retract(&c, &gone.id).unwrap().text, "never mind this");
+        assert!(store.retract(&c, &gone.id).is_err(), "already deleted");
+
+        let ids: Vec<String> = store.load(&c).unwrap().into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![kept.id, reply.id]);
+        // The log stays append-only, and new entries keep counting from its real end.
+        assert_eq!(store.last_seq(&c), 3);
+        assert_eq!(store.append(&c, "human", "message", vec![], "next").unwrap().seq, 4);
+
+        store.delete(&c).unwrap();
+        assert!(!store.retracted_path(&c).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_next_sequence_number_comes_from_the_end_of_the_log() {
+        let (store, dir) = temp_store();
+        let c = store.create("long").unwrap().id;
+        assert_eq!(store.last_seq(&c), 0, "an empty conversation");
+        let path = store.log_path(&c);
+        // Longer than the first window, so the end is read without the start.
+        let filler = "x".repeat(900);
+        for n in 1..=200u64 {
+            let event = store.append(&c, "human", "message", vec![], &format!("{n} {filler}")).unwrap();
+            assert_eq!(event.seq, n);
+        }
+        assert!(fs::metadata(&path).unwrap().len() > TAIL_WINDOW * 2);
+        assert_eq!(store.last_seq(&c), 200);
+        assert_eq!(store.load(&c).unwrap().last().unwrap().seq, 200);
+
+        // Every window size gives the whole-log answer, including ones smaller than an entry.
+        for window in [1, 7, 512, 1024, 4096, u64::MAX] {
+            assert_eq!(last_seq_within(&path, window), 200, "window {window}");
+        }
+
+        // An entry far longer than the window is still found.
+        let huge = "y".repeat((TAIL_WINDOW * 3) as usize);
+        assert_eq!(store.append(&c, "gpt", "message", vec![], &huge).unwrap().seq, 201);
+        assert_eq!(store.last_seq(&c), 201);
+
+        // A half-written last line and a line that is not an event are both skipped.
+        let mut log = OpenOptions::new().append(true).open(&path).unwrap();
+        log.write_all(b"not an event\n{\"id\":\"cut").unwrap();
+        drop(log);
+        assert_eq!(store.last_seq(&c), 201);
+        assert_eq!(last_seq_within(&path, 3), 201);
+        assert_eq!(store.load(&c).unwrap().last().unwrap().seq, 201);
+
+        assert_eq!(store.last_seq("../outside"), 0, "an id that could name a path");
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn replace_file_overwrites_and_removes_the_temporary_file() {
@@ -737,6 +1273,125 @@ mod tests {
         assert_eq!(s.meta(&m.id).unwrap().title, "Named by the human");
         // A title file with no log is not invented into a conversation.
         assert!(s.meta("0b1c2d3e-0000-4000-8000-000000000000").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn title_renames_advance_the_revision_without_reordering_the_chat() {
+        let (s, dir) = temp_store();
+        let created = s.create("Plans").unwrap();
+        assert!(created.title_version.is_none());
+        assert!(serde_json::to_value(&created).unwrap().get("title_version").is_none());
+        assert_eq!(s.rename(&created.id, " Plans ").unwrap(), created, "a normalized no-op creates no revision");
+
+        let prior = TitleVersion { at: u64::MAX - 2, id: "earlier-edit".into() };
+        assert!(s.merge_title(&created.id, "From another computer", Some(prior.clone()), false).unwrap());
+        let renamed = s.rename(&created.id, "Next plan").unwrap();
+        let version = renamed.title_version.as_ref().unwrap();
+        assert_eq!(version.at, prior.at + 1, "a future peer clock cannot make the next edit older");
+        assert!(uuid::Uuid::parse_str(&version.id).is_ok());
+        assert_eq!(renamed.updated, created.updated);
+        assert_eq!(s.rename(&created.id, "Next plan").unwrap(), renamed);
+
+        let exhausted = TitleVersion { at: u64::MAX, id: "last-edit".into() };
+        assert!(s.merge_title(&created.id, "Last plan", Some(exhausted), false).unwrap());
+        assert!(s.rename(&created.id, "Cannot wrap around").is_err());
+        assert_eq!(s.meta(&created.id).unwrap().title, "Last plan");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn offline_title_conflicts_converge_independent_of_delivery_order() {
+        let (s, dir) = temp_store();
+        let a = s.create("Initial A").unwrap();
+        let b = s.create("Initial B").unwrap();
+        let first = TitleVersion { at: 42, id: "edit-a".into() };
+        let winner = TitleVersion { at: 42, id: "edit-b".into() };
+        assert!(s.merge_title(&a.id, "Title A", Some(first.clone()), false).unwrap());
+        assert!(s.merge_title(&a.id, "Title B", Some(winner.clone()), false).unwrap());
+        assert!(s.merge_title(&b.id, "Title B", Some(winner.clone()), false).unwrap());
+        assert!(!s.merge_title(&b.id, "Title A", Some(first), true).unwrap());
+        assert!(!s.merge_title(&a.id, "Different text for the same edit", Some(winner.clone()), true).unwrap());
+        for id in [&a.id, &b.id] {
+            let meta = s.meta(id).unwrap();
+            assert_eq!(meta.title, "Title B");
+            assert_eq!(meta.title_version.as_ref(), Some(&winner));
+            assert!(!s.merge_title(id, "Old owner title", None, true).unwrap());
+        }
+        assert_eq!(s.meta(&a.id).unwrap().updated, a.updated);
+        assert_eq!(s.meta(&b.id).unwrap().updated, b.updated);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_an_authoritative_legacy_title_can_normalize_an_unversioned_copy() {
+        let (s, dir) = temp_store();
+        let copy = s.create("Plans (Old computer name)").unwrap();
+        assert!(!s.merge_title(&copy.id, "Untrusted legacy title", None, false).unwrap());
+        assert!(s.merge_title(&copy.id, "Plans", None, true).unwrap());
+        assert!(!s.merge_title(&copy.id, "Plans", None, true).unwrap());
+        let normalized = s.meta(&copy.id).unwrap();
+        assert_eq!(normalized.title, "Plans");
+        assert!(normalized.title_version.is_none());
+        assert_eq!(normalized.updated, copy.updated);
+
+        let revision = TitleVersion { at: 1, id: "first-versioned-edit".into() };
+        assert!(s.merge_title(&copy.id, "Plans", Some(revision.clone()), false).unwrap(), "an unchanged title still records a newer receipt");
+        assert!(!s.merge_title(&copy.id, "Plans", Some(revision), false).unwrap());
+        assert!(!s.merge_title(&copy.id, "Legacy replay", None, true).unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metadata_recovery_keeps_the_newest_title_receipt_when_chat_times_tie() {
+        let (s, dir) = temp_store();
+        let c = s.create("Plans").unwrap();
+        for (at, title) in [(2, "Newest title"), (1, "Stale title")] {
+            let mut candidate = c.clone();
+            candidate.title = title.into();
+            candidate.title_version = Some(TitleVersion { at, id: format!("edit-{at}") });
+            fs::write(
+                dir.join(format!("{}.json-{at}.tmp", c.id)),
+                serde_json::to_vec(&candidate).unwrap(),
+            ).unwrap();
+        }
+        fs::remove_file(s.meta_path(&c.id)).unwrap();
+        let recovered = s.meta(&c.id).unwrap();
+        assert_eq!(recovered.title, "Newest title");
+        assert_eq!(recovered.title_version, Some(TitleVersion { at: 2, id: "edit-2".into() }));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn title_receipts_survive_concurrent_message_and_workspace_metadata_updates() {
+        let (s, dir) = temp_store();
+        let c = s.create("Plans").unwrap();
+        let s = std::sync::Arc::new(s);
+        let threads: Vec<_> = (0..8)
+            .map(|worker| {
+                let (s, id) = (s.clone(), c.id.clone());
+                std::thread::spawn(move || {
+                    for step in 0..12 {
+                        let edit = worker * 12 + step + 1;
+                        s.append(&id, "human", "message", vec![], "A concurrent message").unwrap();
+                        s.merge_title(
+                            &id,
+                            &format!("Plan {edit}"),
+                            Some(TitleVersion { at: edit, id: format!("edit-{edit}") }),
+                            false,
+                        ).unwrap();
+                        s.set_workspace(&id, None).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let final_meta = s.meta(&c.id).unwrap();
+        assert_eq!(final_meta.title, "Plan 96");
+        assert_eq!(final_meta.title_version, Some(TitleVersion { at: 96, id: "edit-96".into() }));
+        assert_eq!(s.last_seq(&c.id), 96);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -922,7 +1577,11 @@ mod tests {
         store.append(&two.id, "human", "message", vec![], "second").unwrap();
         fs::create_dir_all(store.files_dir(&one.id)).unwrap();
         fs::write(store.files_dir(&one.id).join("attachment.txt"), "kept until confirmed").unwrap();
-        fs::write(store.dir.join(format!("{}.tasks.json", one.id)), "{}").unwrap();
+        fs::write(
+            store.dir.join(format!("{}.tasks.json", one.id)),
+            r#"{"tasks":[{"id":7,"title":"Survive deletion","status":"doing","owner":"gpt","by":"gpt","updated":1}],"next":7}"#,
+        )
+        .unwrap();
         fs::write(store.handoff_path(&one.id).unwrap(), "handoff").unwrap();
         crate::waiting::set_ci(store.dir(), &one.id, "gpt", "abcdef1").unwrap();
         let ids = vec![one.id.clone(), two.id.clone()];
@@ -937,6 +1596,11 @@ mod tests {
         assert!(store.list().is_empty());
         assert!(!store.files_dir(&one.id).exists());
         assert!(!store.dir.join(format!("{}.tasks.json", one.id)).exists());
+        assert!(store.dir.join("network.tasks.json").exists());
+        assert_eq!(
+            crate::tasks::load(store.dir(), &two.id).tasks[0].title,
+            "Survive deletion"
+        );
         assert!(!store.handoff_path(&one.id).unwrap().exists());
         assert!(!store.is_waiting(&one.id, "gpt"));
         fs::remove_dir_all(dir).unwrap();
@@ -971,6 +1635,22 @@ mod tests {
         assert_eq!(e.text, "Found [REDACTED GitHub token] in .env");
         let raw = fs::read_to_string(s.log_path(&c.id)).unwrap();
         assert!(!raw.contains(&key));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_relayed_human_source_is_present_in_the_first_durable_event() {
+        let (store, dir) = temp_store();
+        let conversation = store.create("Shared plans").unwrap().id;
+        let source = "ev:remote-node/remote-human-message";
+        let event = store.append_with_attachments_via_source(
+            &conversation, vec!["claude".into()], "A linked reply", vec![], Some("PC"), Some(source),
+        ).unwrap();
+        assert_eq!(event.source_event.as_deref(), Some(source));
+        assert_eq!(event.via.as_deref(), Some("PC"));
+        assert_eq!(event.sender, "human");
+        let reopened = Store::new(dir.clone()).unwrap();
+        assert_eq!(reopened.load(&conversation).unwrap(), vec![event]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1068,10 +1748,81 @@ mod tests {
     }
 
     #[test]
+    fn linked_file_repairs_survive_restart_without_rewriting_history_or_sequence() {
+        let (store, dir) = temp_store();
+        let chat = store.create("Linked file repair").unwrap();
+        let event = store.append_imported(&chat.id, "human", "message", vec![], "A historical document",
+            Some("Mac".into()), Some("ev:owner/document".into())).unwrap();
+        let original = fs::read(store.log_path(&chat.id)).unwrap();
+        let attachment = crate::attach::save(&store.files_dir(&chat.id), "recovered.txt", b"kept document").unwrap();
+        let repaired = store.repair_attachments(&chat.id, &event.id, |_| Ok(Some(vec![attachment.clone()]))).unwrap().unwrap();
+        assert_eq!(repaired.id, event.id);
+        assert_eq!(repaired.source_event, event.source_event);
+        assert_eq!(fs::read(store.log_path(&chat.id)).unwrap(), original);
+        let restarted = Store::new(dir.clone()).unwrap();
+        let loaded = restarted.load(&chat.id).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].attachments, vec![attachment]);
+        let next = restarted.append(&chat.id, "human", "message", vec![], "After repair").unwrap();
+        assert_eq!(next.seq, event.seq + 1);
+        assert!(restarted.load(&chat.id).unwrap()[1].attachments.is_empty());
+        restarted.delete(&chat.id).unwrap();
+        assert!(!restarted.attachment_repairs_path(&chat.id).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn linked_file_repairs_reject_foreign_paths_and_corruption_is_not_silently_ignored() {
+        let (store, dir) = temp_store();
+        let chat = store.create("Repair validation").unwrap();
+        let event = store.append(&chat.id, "human", "message", vec![], "Keep my files").unwrap();
+        let other = store.create("Other chat").unwrap();
+        let foreign = crate::attach::save(&store.files_dir(&other.id), "foreign.txt", b"elsewhere").unwrap();
+        assert!(store.repair_attachments(&chat.id, &event.id, |_| Ok(Some(vec![foreign]))).is_err());
+        assert!(!store.attachment_repairs_path(&chat.id).exists());
+        fs::write(store.attachment_repairs_path(&chat.id), b"incomplete repair metadata").unwrap();
+        assert!(store.load(&chat.id).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn request_lines_are_parsed() {
         assert_eq!(
             requests_in("a\n  request: one\nREQUEST:\nREQUEST: two "),
             vec!["one".to_string(), "two".to_string()]
         );
     }
+    #[test]
+    fn zero_timestamps_keep_a_total_order_after_their_predecessor() {
+        let event = |seq: u64, ts: u64| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("e{seq}"), "seq": seq, "ts": ts, "conversation": "c",
+                "sender": "human", "kind": "message", "text": format!("{seq}"),
+            }))
+            .unwrap()
+        };
+        let seqs = |events: &[Event]| events.iter().map(|e| e.seq).collect::<Vec<u64>>();
+        let mut events = vec![event(1, 300), event(2, 0), event(3, 100)];
+        order_chronologically(&mut events);
+        assert_eq!(seqs(&events), vec![3, 1, 2], "a zero ts follows the event logged before it");
+        let mut events = vec![event(1, 300), event(2, 0), event(3, 300)];
+        order_chronologically(&mut events);
+        assert_eq!(seqs(&events), vec![1, 2, 3], "a zero ts sits right after its predecessor, before equal times");
+        // Same 300/0/300 run with the source IDs swapped: the anchor's ID now sorts after its
+        // same-time sibling, and the zero run must still follow the anchor rather than the sibling.
+        let named = |id: &str, seq: u64, ts: u64| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "seq": seq, "ts": ts, "conversation": "c",
+                "sender": "human", "kind": "message", "text": format!("{seq}"),
+            }))
+            .unwrap()
+        };
+        let mut events = vec![named("b", 1, 300), named("z", 2, 0), named("a", 3, 300)];
+        order_chronologically(&mut events);
+        assert_eq!(seqs(&events), vec![3, 1, 2], "a zero ts stays with its anchor when sibling IDs reverse");
+        let mut events = vec![event(1, 0), event(2, 0), event(3, 50), event(4, 0), event(5, 20)];
+        order_chronologically(&mut events);
+        assert_eq!(seqs(&events), vec![1, 2, 5, 3, 4], "leading zeros stay first, in log order");
+    }
 }
+

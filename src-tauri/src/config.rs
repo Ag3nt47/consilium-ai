@@ -30,6 +30,10 @@ pub enum Access {
 pub struct Council {
     /// Agent ids in the council, in answering order.
     pub members: Vec<String>,
+    /// Local models already added to the council once (they join powered off; see
+    /// `localpower`). A model the person later removes from the council isn't added back.
+    #[serde(default)]
+    pub local_joined: Vec<String>,
     #[serde(default)]
     pub access: HashMap<String, Access>,
     /// Model per AI, chosen in its council box (#29). An AI without one uses its CLI's default.
@@ -74,6 +78,7 @@ impl Default for Council {
     fn default() -> Self {
         Council {
             members: vec!["gpt".into(), "claude".into()],
+            local_joined: Vec::new(),
             access: HashMap::new(),
             models: HashMap::new(),
             default_workspace: None,
@@ -183,6 +188,27 @@ impl Config {
         Ok(next)
     }
 
+    /// Adds each local model to the council the first time it is seen. They join switched off,
+    /// so they take no resources and are never asked until the person turns them on.
+    pub fn join_local_models(&self, ids: &[String]) -> Result<(), String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        for id in ids {
+            if next.local_joined.contains(id) {
+                continue;
+            }
+            next.local_joined.push(id.clone());
+            if !next.members.contains(id) {
+                next.members.push(id.clone());
+            }
+        }
+        if next != *c {
+            self.save(&next)?;
+            *c = next;
+        }
+        Ok(())
+    }
+
     pub fn is_member(&self, agent: &str) -> bool {
         self.current().members.iter().any(|m| m == agent)
     }
@@ -287,6 +313,28 @@ impl Config {
         self.save(&next)?;
         *c = next.clone();
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod local_join_tests {
+    use super::*;
+
+    #[test]
+    fn local_models_join_once_and_stay_out_after_removal() {
+        let dir = std::env::temp_dir().join(format!("consilium-localjoin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("council.json");
+        let _ = std::fs::remove_file(&p);
+        let c = Config::load(p.clone());
+        // Unknown ids are dropped on read, so the test uses ids that are always known.
+        c.join_local_models(&["grok".into()]).unwrap();
+        assert!(c.is_member("grok"));
+        assert_eq!(c.get().local_joined, vec!["grok".to_string()]);
+        c.set_member("grok", false).unwrap();
+        c.join_local_models(&["grok".into()]).unwrap();
+        assert!(!c.is_member("grok"), "a model the person removed isn't added back");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

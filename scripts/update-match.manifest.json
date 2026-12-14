@@ -1,0 +1,158 @@
+{
+  "version": 1,
+  "description": "Cross-OS parity manifest for Consilium. Every OS-specific gate in shared frontend/backend code must be registered here with a platform reason so new features cannot ship on one OS without matching support on the others.",
+  "requiredWorkflowOses": {
+    "ci.yml": [
+      "ubuntu-22.04",
+      "macos-15-intel",
+      "windows-latest"
+    ],
+    "release.yml": [
+      "macos-15-intel",
+      "windows-latest",
+      "ubuntu-22.04"
+    ]
+  },
+  "pendingPorts": {
+    "frontend": {},
+    "backend": {}
+  },
+  "frontend": {
+    "src/App.tsx": {
+      "maxMatches": 1,
+      "reason": "Global quick-summon shortcut label (Command+Option+Space vs Ctrl+Alt+Space)."
+    },
+    "src/NativeBluetooth.tsx": {
+      "maxMatches": 1,
+      "reason": "Windows initiates RFCOMM pairing; macOS confirms the pairing prompt."
+    },
+    "src/azure-speech.ts": {
+      "maxMatches": 1,
+      "reason": "Azure Speech TTS helper is enabled on Windows."
+    },
+    "src/link.tsx": {
+      "maxMatches": 1,
+      "reason": "RFCOMM pairing initiator control is shown on Windows."
+    },
+    "src/platform.ts": {
+      "maxMatches": 7,
+      "reason": "Host OS detection and platform-native shortcut/terminal/dictation labels."
+    },
+    "src/updates.ts": {
+      "maxMatches": 5,
+      "reason": "Selects per-OS GitHub release installer asset (.dmg, -setup.exe, .deb/.rpm/.AppImage)."
+    },
+    "src/visualizer.tsx": {
+      "maxMatches": 1,
+      "reason": "Process-only WASAPI audio visualizer capture is Windows-specific."
+    },
+    "src/voicesettings.tsx": {
+      "maxMatches": 2,
+      "reason": "Platform speech-voice installation guidance text."
+    }
+  },
+  "backend": {
+    "maxChecks": {
+      "src-tauri/src/agent_pool.rs": 1,
+      "src-tauri/src/agents.rs": 20,
+      "src-tauri/src/apiagent.rs": 2,
+      "src-tauri/src/autocontinue.rs": 1,
+      "src-tauri/src/azure_speech.rs": 3,
+      "src-tauri/src/bluetooth/controller.rs": 5,
+      "src-tauri/src/bluetooth/mod.rs": 28,
+      "src-tauri/src/bluetooth/pairing.rs": 24,
+      "src-tauri/src/bridge.rs": 19,
+      "src-tauri/src/ci.rs": 2,
+      "src-tauri/src/claude_resets.rs": 1,
+      "src-tauri/src/cli.rs": 10,
+      "src-tauri/src/command_outcomes.rs": 1,
+      "src-tauri/src/follow.rs": 28,
+      "src-tauri/src/lib.rs": 29,
+      "src-tauri/src/link.rs": 2,
+      "src-tauri/src/liveui.rs": 1,
+      "src-tauri/src/materials.rs": 3,
+      "src-tauri/src/miner_scan.rs": 18,
+      "src-tauri/src/module_connectors.rs": 13,
+      "src-tauri/src/network_displays.rs": 7,
+      "src-tauri/src/offline_update.rs": 3,
+      "src-tauri/src/peer_protocol.rs": 2,
+      "src-tauri/src/process_audio/mod.rs": 18,
+      "src-tauri/src/process_audio/native.rs": 3,
+      "src-tauri/src/localpower.rs": 11,
+      "src-tauri/src/projects.rs": 1,
+      "src-tauri/src/prompt.rs": 3,
+      "src-tauri/src/reaper.rs": 11,
+      "src-tauri/src/repo.rs": 1,
+      "src-tauri/src/restart.rs": 7,
+      "src-tauri/src/runcmd.rs": 11,
+      "src-tauri/src/safety.rs": 1,
+      "src-tauri/src/searchpath.rs": 10,
+      "src-tauri/src/security_scan.rs": 9,
+      "src-tauri/src/setup.rs": 12,
+      "src-tauri/src/signal_chat.rs": 4,
+      "src-tauri/src/signal_setup.rs": 10,
+      "src-tauri/src/signal_watchdog.rs": 7,
+      "src-tauri/src/signal_watchdog_inbox.rs": 5,
+      "src-tauri/src/skills.rs": 1,
+      "src-tauri/src/toolbox.rs": 4,
+      "src-tauri/src/update.rs": 41,
+      "src-tauri/src/usage.rs": 1,
+      "src-tauri/src/watchdog.rs": 9,
+      "src-tauri/src/watchdog_power.rs": 3,
+      "src-tauri/src/watchdog_sleep.rs": 10,
+      "src-tauri/src/wifi.rs": 7,
+      "src-tauri/src/worktree.rs": 3
+    },
+    "osFiles": {
+      "src-tauri/src/agent_pool.rs": "OS process-group isolation.",
+      "src-tauri/src/agents.rs": "Per-OS CLI binary discovery, PATH handling, shell wrappers, and Unix signal names in exit labels (Windows processes always report an exit code).",
+      "src-tauri/src/apiagent.rs": "Platform TLS/proxy root handling.",
+      "src-tauri/src/autocontinue.rs": "Platform shell fixture selects the native command fence tag during tests.",
+      "src-tauri/src/azure_speech.rs": "Windows Azure Speech backend with cross-platform stub.",
+      "src-tauri/src/bluetooth/controller.rs": "Bluetooth adapter with cross-platform support.",
+      "src-tauri/src/bluetooth/mod.rs": "Bluetooth status/control across Windows and macOS.",
+      "src-tauri/src/bluetooth/pairing.rs": "Windows RFCOMM pairing with cross-platform stub.",
+      "src-tauri/src/bridge.rs": "Per-OS Signal CLI / Java setup instructions and process spawn.",
+      "src-tauri/src/ci.rs": "Platform git/gh subprocess handling.",
+      "src-tauri/src/claude_resets.rs": "Platform subprocess handling.",
+      "src-tauri/src/cli.rs": "OS shell quoting and terminal path handling.",
+      "src-tauri/src/command_outcomes.rs": "Command outcome tests select a harmless command for the local shell.",
+      "src-tauri/src/follow.rs": "Peer build matching: macOS release check, Windows installer download, Linux source build.",
+      "src-tauri/src/lib.rs": "OS startup modules, single-instance guard, global shortcut modifier, and window close/reopen.",
+      "src-tauri/src/link.rs": "Platform socket/TLS transport helpers.",
+      "src-tauri/src/liveui.rs": "Unix fixture covers the platform-specific live UI filesystem behavior.",
+      "src-tauri/src/materials.rs": "Windows and Unix test adapters create real file symbolic links before exercising the same native export check.",
+      "src-tauri/src/miner_scan.rs": "Per-OS crypto-miner process/network inspection.",
+      "src-tauri/src/module_connectors.rs": "Per-OS module install/executable paths.",
+      "src-tauri/src/network_displays.rs": "Sunshine/Virtual Display Driver platform discovery.",
+      "src-tauri/src/offline_update.rs": "Cross-platform reconnect publisher with Unix ledger permissions and Windows background-process handling.",
+      "src-tauri/src/peer_protocol.rs": "Platform socket options.",
+      "src-tauri/src/process_audio/mod.rs": "Windows WASAPI loopback audio capture with cross-platform stub.",
+      "src-tauri/src/process_audio/native.rs": "Native Windows WASAPI implementation.",
+      "src-tauri/src/localpower.rs": "Local model server start/stop: process groups and launcher ownership checks on Unix, process trees on Windows.",
+      "src-tauri/src/projects.rs": "Platform subprocess flags.",
+      "src-tauri/src/prompt.rs": "OS shell tag and elevation capability prompt.",
+      "src-tauri/src/reaper.rs": "Per-OS child process reaping.",
+      "src-tauri/src/repo.rs": "Platform subprocess flags.",
+      "src-tauri/src/restart.rs": "OS-native relaunch helper.",
+      "src-tauri/src/runcmd.rs": "OS shell execution and process-tree guards.",
+      "src-tauri/src/safety.rs": "OS home/path normalization.",
+      "src-tauri/src/searchpath.rs": "OS PATH resolution (Registry on Windows, login shell on Unix).",
+      "src-tauri/src/security_scan.rs": "Per-OS Zero Breach / browser extension / persistence scanning.",
+      "src-tauri/src/setup.rs": "Per-OS tool install helpers.",
+      "src-tauri/src/signal_chat.rs": "Platform subprocess flags.",
+      "src-tauri/src/signal_setup.rs": "Per-OS Signal setup paths.",
+      "src-tauri/src/signal_watchdog.rs": "Platform watchdog process launch.",
+      "src-tauri/src/signal_watchdog_inbox.rs": "Windows signal watchdog inbox helper.",
+      "src-tauri/src/skills.rs": "OS skill-root path discovery.",
+      "src-tauri/src/toolbox.rs": "OS executable suffix and tool discovery.",
+      "src-tauri/src/update.rs": "Per-OS release staging (.app DMG, Windows setup.exe, Linux AppImage/deb/rpm).",
+      "src-tauri/src/usage.rs": "Platform subprocess flags.",
+      "src-tauri/src/watchdog.rs": "OS sleep/power/process watchdog.",
+      "src-tauri/src/watchdog_power.rs": "Windows power notification handling.",
+      "src-tauri/src/watchdog_sleep.rs": "OS sleep inhibition (caffeinate, SetThreadExecutionState, systemd-inhibit).",
+      "src-tauri/src/wifi.rs": "OS Wi-Fi RSSI adapter (macOS, Windows, Linux).",
+      "src-tauri/src/worktree.rs": "OS path normalization for git worktrees."
+    }
+  }
+}

@@ -29,7 +29,7 @@
       "additionalProperties": false,
       "required": ["adapter"],
       "properties": {
-        "adapter": { "enum": ["angerona", "optimus"] }
+        "adapter": { "enum": ["angerona", "jarvis", "optimus"] }
       }
     },
     "action": {

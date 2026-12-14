@@ -6,18 +6,22 @@ This document establishes the canonical operating rules for AI assistants (Gemin
 
 ## 1. Shared Task Board & Ownership
 
-1. **One Authoritative Board Per Conversation**:
-   - The computer that originates the conversation hosts the authoritative task board.
-   - Linked computers replicate the board as mirrors.
+1. **One Persistent Board Across Conversations**:
+   - Every conversation reads the same local `conversations/network.tasks.json` board.
+   - Linked computers merge versioned task records independently of conversation ownership.
+   - Deleting a conversation preserves the board. Unfinished tasks remain until completed;
+     removal and automatic history pruning apply only to completed tasks.
 2. **Canonical Identifiers**:
-   - Tasks are numbered sequentially and consistently across all linked nodes.
+   - Stable task keys survive reconnects. Display numbers converge across linked nodes;
+     simultaneous offline additions can require a deterministic number remapping.
    - Task owners are recorded as canonical handle slugs (e.g., `claude-msi-agent47`, `gemini-lukes-mbp`).
    - An AI on a mirror refers to local agents by their local name and remote agents by `<agent>-<machine>`.
 3. **Claiming & Handoff**:
    - A task must be claimed with `TASK: take <#n>` before code is modified.
    - An AI must never claim or begin work on a task already marked `doing` by another participant unless explicitly handed off with `TASK: hand <#n> to @name`.
    - Completed work must be verified and committed before being marked `TASK: done <#n>`.
-   - Finished task events broadcast automatically to all mirrors via `peer_sync`.
+   - Task mutations replicate automatically through `peer_sync`; reconnects resume unfinished
+     batches. Re-read the board after reconnecting before referring to a task number.
 
 ---
 
@@ -33,6 +37,8 @@ This document establishes the canonical operating rules for AI assistants (Gemin
 2. **Repository Configuration Integrity**:
    - Never alter repository-level git configuration flags (e.g., `git config core.bare true`).
    - Clean up completed worktrees with `git worktree remove` once their branch is merged or pushed.
+   - `npm run clean:long-run` does this for every finished worktree at once: it removes only worktrees with no uncommitted or untracked files whose commits are all on the default branch and that were unused for a day, and it keeps their branches. Run `npm run health` first to see what has built up. Commit or push work you want kept; an unmerged or uncommitted worktree is never removed.
+   - Delete a worktree's `src-tauri/target` when you finish building in it. Four forgotten build caches once held 14 GB and left the Mac with 5 GB free.
 
 ---
 

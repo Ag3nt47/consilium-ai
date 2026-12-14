@@ -3,7 +3,11 @@ import react from "@vitejs/plugin-react";
 import { readFileSync } from "node:fs";
 
 // Tauri serves the built files itself; the dev server is only used by `tauri dev`.
+const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as { version: string };
+
 export default defineConfig({
+  // The app's own version, shown next to the Consilium name in the sidebar.
+  define: { __APP_VERSION__: JSON.stringify(version) },
   plugins: [
     react(),
     {

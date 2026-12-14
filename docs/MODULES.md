@@ -70,7 +70,7 @@ Rules enforced by the app:
 ### Built-in connector adapters
 
 A manifest may select a built-in read-only connector with a `connector` object. The supported schema-v1
-adapters are `angerona` and `optimus`. Consilium, not the manifest, owns their bounded installation and
+adapters are `angerona`, `jarvis`, and `optimus`. Consilium, not the manifest, owns their bounded installation and
 process detection. A manifest cannot supply an executable, arguments, environment, shell command, or
 update URL.
 
@@ -79,7 +79,7 @@ council: opening, safe stopping, reviewing updates, or continuing saved-approved
 permissions and exact approval gates as any other message. Detection is evidence, not authority to install
 software or broaden the application's saved scope.
 
-The repository includes four copy-ready examples:
+The repository includes five copy-ready examples:
 
 - [`examples/modules/release-readiness/module.json`](../examples/modules/release-readiness/module.json)
   reviews release evidence.
@@ -90,6 +90,9 @@ The repository includes four copy-ready examples:
 - [`examples/modules/angerona/module.json`](../examples/modules/angerona/module.json) detects a supported
   Angerona installation and provides council workflows for status, open, safe stop, and read-only update
   review. Angerona's own STOP, package custody, rollback, and activation safeguards remain authoritative.
+- [`examples/modules/jarvis/module.json`](../examples/modules/jarvis/module.json) detects an existing
+  JARVIS Local installation and provides council workflows for status, open, safe stop, and read-only update
+  review. JARVIS retains its own local-only binding, action approval queue, and shutdown cleanup.
 - [`examples/modules/optimus/module.json`](../examples/modules/optimus/module.json) detects an existing
   Optimus installation and provides council workflows for status, open, safe stop, and only the app/driver
   updates already approved inside Optimus. It does not install Optimus or run cleanup/debloat.

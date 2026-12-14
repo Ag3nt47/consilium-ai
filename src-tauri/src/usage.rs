@@ -291,6 +291,11 @@ pub fn for_prompt(s: &Snapshot, members: &[String], me: &str, now: u64) -> Optio
         if let Some(o) = &u.overall {
             parts.push(format!("overall: {}", describe(o, now)));
         }
+        match u.resets_available {
+            Some(1) => parts.push("1 usage reset available to redeem".into()),
+            Some(n) if n > 1 => parts.push(format!("{n} usage resets available to redeem")),
+            _ => {}
+        }
         if !parts.is_empty() {
             lines.push(format!("- {who}: {}", parts.join("; ")));
         }
@@ -422,6 +427,7 @@ mod tests {
                 windows: vec![],
                 model: Some(meter("Fable", 0, Some(1_794_942_000_000), false)),
                 overall: Some(meter("Claude", 41, None, false)),
+                resets_available: None,
             },
         );
         s.agents.insert(
@@ -431,11 +437,14 @@ mod tests {
                 windows: vec![],
                 model: Some(meter("GPT-6.1-Sol", 14, None, true)),
                 overall: Some(meter("ChatGPT", 14, None, false)),
+                resets_available: Some(2),
             },
         );
         let members = vec!["gpt".to_string(), "claude".to_string()];
         let text = for_prompt(&s, &members, "claude", now).unwrap();
         assert!(text.contains("(2 min ago)"), "{text}");
+        assert!(text.contains("2 usage resets available to redeem"), "{text}");
+        assert_eq!(text.matches("available to redeem").count(), 1, "only ChatGPT has resets: {text}");
         assert!(text.contains("- ChatGPT: current model GPT-6.1-Sol has no separate limit"), "{text}");
         assert!(text.contains("- Claude (you): current model Fable: 0% left (weekly limit 0% left, resets Tue 2026-11-17 19:00 UTC (in 1 h 0 min))"), "{text}");
         assert!(text.contains("overall: 41% left"), "{text}");
@@ -473,5 +482,108 @@ mod tests {
         assert_eq!(official_text(&serde_json::json!({"summary": "Reset soon"})).as_deref(), Some("Reset soon"));
         assert_eq!(official_text(&serde_json::json!({"kind": "signal"})), None);
         assert_eq!(official_text(&serde_json::json!("x".repeat(300))).unwrap().chars().count(), 100);
+    }
+}
+
+
+/// Measured allowance for the configured model and its plan. Unknown readings never become 100%.
+pub fn capacity(snapshot: &Snapshot, agent: &str, now: u64) -> Option<u8> {
+    if snapshot.at == 0 || snapshot.at > now || now - snapshot.at >= STALE_MS
+        || agents::is_local_id(agent) {
+        return None;
+    }
+    let usage = snapshot.agents.get(agent)?;
+    let mut meters = Vec::new();
+    if let Some(overall) = &usage.overall { meters.push(overall); }
+    if let Some(model) = &usage.model {
+        if !model.shared || meters.is_empty() { meters.push(model); }
+    }
+    let (mut remaining, mut crossed_reset) = (100, false);
+    if meters.is_empty() {
+        remaining = usage.remaining_percent.min(100);
+        for window in &usage.windows {
+            remaining = remaining.min(window.remaining_percent);
+            crossed_reset |= window.resets_at.is_some_and(|at| snapshot.at < at && at <= now);
+        }
+    } else {
+        for meter in meters {
+            remaining = remaining.min(meter.remaining_percent);
+            for window in &meter.windows {
+                remaining = remaining.min(window.remaining_percent);
+                crossed_reset |= window.resets_at.is_some_and(|at| snapshot.at < at && at <= now);
+            }
+        }
+    }
+    // Credits, forecasts and a clock crossing a reset do not prove quota was replenished.
+    if remaining > 0 && crossed_reset { None } else { Some(remaining) }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use crate::agents::{UsageMeter, UsageStatus, UsageWindow};
+    const NOW: u64 = 2_000_000;
+
+    fn meter(remaining: u8, shared: bool) -> UsageMeter {
+        UsageMeter { label: "test".into(), remaining_percent: remaining, windows: vec![], shared }
+    }
+    fn sample() -> Snapshot {
+        Snapshot { at: NOW - 1, agents: HashMap::from([("gpt".into(), UsageStatus {
+            remaining_percent: 20, windows: vec![], overall: Some(meter(80, false)),
+            model: Some(meter(20, false)), resets_available: None,
+        })]), ..Snapshot::default() }
+    }
+    #[test]
+    fn fresh_selected_model_and_plan_limits_both_apply() {
+        let mut snapshot = sample();
+        assert_eq!(capacity(&snapshot, "gpt", NOW), Some(20));
+        snapshot.agents.get_mut("gpt").unwrap().model.as_mut().unwrap().remaining_percent = 0;
+        assert_eq!(capacity(&snapshot, "gpt", NOW), Some(0));
+        let usage = snapshot.agents.get_mut("gpt").unwrap();
+        usage.model = Some(meter(100, true));
+        usage.overall.as_mut().unwrap().windows.push(UsageWindow {
+            label: "short".into(), remaining_percent: 0, resets_at: Some(NOW + 1),
+        });
+        assert_eq!(capacity(&snapshot, "gpt", NOW), Some(0));
+    }
+    #[test]
+    fn missing_future_and_stale_samples_are_unknown() {
+        let mut snapshot = sample();
+        assert_eq!(capacity(&snapshot, "claude", NOW), None);
+        for at in [0, NOW + 1, NOW - STALE_MS] {
+            snapshot.at = at;
+            assert_eq!(capacity(&snapshot, "gpt", NOW), None);
+        }
+        snapshot.at = NOW - STALE_MS + 1;
+        assert_eq!(capacity(&snapshot, "gpt", NOW), Some(20));
+    }
+    #[test]
+    fn credits_forecasts_and_elapsed_reset_dates_do_not_replenish_zero() {
+        let mut snapshot = sample();
+        let usage = snapshot.agents.get_mut("gpt").unwrap();
+        usage.model = None;
+        usage.overall = Some(meter(0, false));
+        usage.resets_available = Some(5);
+        usage.overall.as_mut().unwrap().windows.push(UsageWindow {
+            label: "weekly".into(), remaining_percent: 0, resets_at: Some(NOW),
+        });
+        snapshot.forecast = Some(Forecast { chance_24h: Some(100), ..Forecast::default() });
+        assert_eq!(capacity(&snapshot, "gpt", NOW), Some(0));
+        snapshot.at = NOW;
+        let usage = snapshot.agents.get_mut("gpt").unwrap();
+        usage.overall.as_mut().unwrap().remaining_percent = 70;
+        usage.overall.as_mut().unwrap().windows[0].remaining_percent = 70;
+        assert_eq!(capacity(&snapshot, "gpt", NOW), Some(70));
+    }
+    #[test]
+    fn legacy_limits_and_positive_readings_crossing_reset_are_handled() {
+        let mut snapshot = sample();
+        let usage = snapshot.agents.get_mut("gpt").unwrap();
+        usage.model = None;
+        usage.overall = None;
+        usage.windows = vec![UsageWindow { label: "legacy".into(), remaining_percent: 10, resets_at: None }];
+        assert_eq!(capacity(&snapshot, "gpt", NOW), Some(10));
+        snapshot.agents.get_mut("gpt").unwrap().windows[0].resets_at = Some(NOW);
+        assert_eq!(capacity(&snapshot, "gpt", NOW), None);
     }
 }

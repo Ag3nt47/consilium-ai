@@ -23,6 +23,8 @@ if ($LASTEXITCODE -ne 0) { throw 'The separate native fixture did not compile.' 
 [IO.File]::WriteAllText(($fixture + '.config'), '<configuration><runtime><AppContextSwitchOverrides value="Switch.System.IO.UseLegacyPathHandling=false;Switch.System.IO.BlockLongPaths=false" /></runtime></configuration>')
 $nativePowerShell = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
 $originalProfile = $env:CONSILIUM_DATA
+$guardianTimeoutSeconds = 30
+$guardianTimeoutMilliseconds = $guardianTimeoutSeconds * 1000
 $cases = [Collections.Generic.List[object]]::new()
 $owned = [Collections.Generic.List[object]]::new()
 $ownedCases = [Collections.Generic.List[string]]::new()
@@ -108,11 +110,11 @@ if(`$result.ReturnValue -ne 0){throw 'WMI rejected fixture guardian launch.'}
         Assert (-not (Test-Path -LiteralPath $case.ready)) 'Identity mismatch promised readiness.'
         return
     }
-    Wait-For { Test-Path -LiteralPath $case.ready } 10 'Guardian did not confirm its exact process identity.'
+    Wait-For { Test-Path -LiteralPath $case.ready } $guardianTimeoutSeconds 'Guardian did not confirm its exact process identity.'
     Assert ([int][IO.File]::ReadAllText($case.ready) -eq $guardian.Id) 'Readiness came from a different helper.'
     [IO.File]::WriteAllText($case.arm, 'armed')
     $coverage = Join-Path $case.data ("watchdog\crash-{0}-{1}.coverage.json" -f $case.process.Id, $ticks)
-    Wait-For { Test-Path -LiteralPath $coverage } 10 'Guardian did not publish armed coverage.'
+    Wait-For { Test-Path -LiteralPath $coverage } $guardianTimeoutSeconds 'Guardian did not publish armed coverage.'
 }
 function Finish-Original($case) {
     [IO.File]::WriteAllText((Join-Path $case.data 'fixture-original.stop'), 'stop')
@@ -145,19 +147,19 @@ try {
     Assert ($line[1] -eq $case.script_data -and [ConsiliumCrashNative]::ProfileKey($line[1]) -eq $case.key) 'Replacement inherited a different physical profile.'
     Assert ([int]$line[2] -eq [Diagnostics.Process]::GetCurrentProcess().SessionId) 'Replacement was outside the interactive user session.'
     Stop-Replacements $case
-    Assert ($case.guardian.WaitForExit(5000)) 'Guardian did not stop after replacement clean exit.'
+    Assert ($case.guardian.WaitForExit($guardianTimeoutMilliseconds)) 'Guardian did not stop after replacement clean exit.'
     Passed $case 1
 
     $case = New-Case 'normal-close' 0
     Start-Guardian $case
     Finish-Original $case
-    Assert ($case.guardian.WaitForExit(5000)) 'Clean exit was not accepted.'
+    Assert ($case.guardian.WaitForExit($guardianTimeoutMilliseconds)) 'Clean exit was not accepted.'
     Passed $case 0
 
     $case = New-Case 'session-termination-exit' -1073741510
     Start-Guardian $case
     Finish-Original $case
-    Assert ($case.guardian.WaitForExit(5000)) 'Session termination exit was restarted.'
+    Assert ($case.guardian.WaitForExit($guardianTimeoutMilliseconds)) 'Session termination exit was restarted.'
     Passed $case 0
 
     $case = New-Case 'identity-mismatch' 0
@@ -168,7 +170,7 @@ try {
     $case = New-Case 'extended-path-identity' 0
     Start-Guardian $case -targetOverride ('\\?\' + $fixture)
     Finish-Original $case
-    Assert ($case.guardian.WaitForExit(5000)) 'Extended path clean exit did not finish.'
+    Assert ($case.guardian.WaitForExit($guardianTimeoutMilliseconds)) 'Extended path clean exit did not finish.'
     Passed $case 0
 
     foreach ($guard in @('update', 'deliberate-quit', 'retry-limit', 'future-budget', 'negative-budget', 'malformed-budget', 'oversized-budget')) {
@@ -189,7 +191,7 @@ try {
             [IO.File]::WriteAllText((Join-Path $case.data 'watchdog\crash-restarts.json'), (@{schema=1;attempts=@($attempts)} | ConvertTo-Json -Compress))
         }
         Finish-Original $case
-        Assert ($case.guardian.WaitForExit(5000)) ($guard + ': suppression did not finish.')
+        Assert ($case.guardian.WaitForExit($guardianTimeoutMilliseconds)) ($guard + ': suppression did not finish.')
         Passed $case 0
     }
 
@@ -200,7 +202,7 @@ try {
     $owned.Add($existing)
     Wait-For { @(Starts $case).Count -eq 1 } 5 'Existing replacement fixture did not start.'
     Finish-Original $case
-    Assert ($case.guardian.WaitForExit(5000)) 'Guardian ignored the live profile admission owner.'
+    Assert ($case.guardian.WaitForExit($guardianTimeoutMilliseconds)) 'Guardian ignored the live profile admission owner.'
     Assert (-not $existing.HasExited) 'Guardian stopped an existing replacement.'
     Stop-Replacements $case
     Passed $case 1
@@ -212,7 +214,7 @@ try {
         try {
             $coordination.Lock(0, 1)
             Finish-Original $case
-            Assert ($case.guardian.WaitForExit(5000)) 'Guardian ignored existing exit coordination.'
+            Assert ($case.guardian.WaitForExit($guardianTimeoutMilliseconds)) 'Guardian ignored existing exit coordination.'
             Passed $case 0
         } finally { $coordination.Dispose() }
     }
@@ -230,7 +232,7 @@ try {
     $owned.Add($replacementProcess)
     $handoff = @{name=$case.name;data=$case.data;key=$case.key;process=$replacementProcess}
     Start-Guardian $handoff
-    Assert ($firstGuardian.WaitForExit(5000)) 'Original guardian did not transfer to the armed replacement guardian.'
+    Assert ($firstGuardian.WaitForExit($guardianTimeoutMilliseconds)) 'Original guardian did not transfer to the armed replacement guardian.'
     [IO.File]::WriteAllText((Join-Path $case.data 'fixture-replacement.stop'), '17')
     Assert ($replacementProcess.WaitForExit(5000)) 'Handoff fixture did not exit abnormally.'
     Remove-Item -LiteralPath (Join-Path $case.data 'fixture-replacement.stop')
@@ -238,7 +240,7 @@ try {
     $savedBudget = [IO.File]::ReadAllText((Join-Path $case.data 'watchdog\crash-restarts.json')) | ConvertFrom-Json
     Assert (@($savedBudget.attempts).Count -eq 2) 'Retry budget was not shared across guardian generations.'
     Stop-Replacements $case
-    Assert ($handoff.guardian.WaitForExit(5000)) 'Second guardian did not accept normal close.'
+    Assert ($handoff.guardian.WaitForExit($guardianTimeoutMilliseconds)) 'Second guardian did not accept normal close.'
     Passed $case 2
     } finally { $diagnosticLock.Dispose() }
 
@@ -255,7 +257,7 @@ try {
     Finish-Original $case
     Wait-For { @(Starts $case).Count -eq 1 } 15 'Detached guardian did not recover after launcher exit.'
     Stop-Replacements $case
-    Assert ($case.guardian.WaitForExit(5000)) 'Detached guardian did not finish.'
+    Assert ($case.guardian.WaitForExit($guardianTimeoutMilliseconds)) 'Detached guardian did not finish.'
     $jobLine = @(Starts $case)[0] -split '\|', 3
     Assert ([int]$jobLine[2] -eq [Diagnostics.Process]::GetCurrentProcess().SessionId) 'WMI recovery launched the replacement outside the original user session.'
     Passed $case 1

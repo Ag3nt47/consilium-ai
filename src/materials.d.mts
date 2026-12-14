@@ -1,4 +1,4 @@
-export type MaterialFormat = "html" | "svg" | "markdown" | "json" | "text";
+export type MaterialFormat = "html" | "svg" | "markdown" | "json" | "text" | "link";
 
 export interface MaterialDocument {
   version: 1;

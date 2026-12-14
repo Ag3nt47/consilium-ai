@@ -1,10 +1,14 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
-import { TypedText, TYPED_THEMES } from "./typed";
+import { TypedText } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
+import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
+import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
-import { resetAnnouncement } from "./reset-forecast.mjs";
+import { resetAnnouncement, resetsAvailableLabel } from "./reset-forecast.mjs";
+import { BING_MAX_INDEX, formatBingDate, stepWallpaperIndex, wallpaperDayLabel } from "./wallpaper-nav.mjs";
+import { wifiColor, wifiDetail, wifiLabel } from "./wifi-strength.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
@@ -20,6 +24,10 @@ import {
   IN_APP,
   onActivity,
   onEvent,
+  onHistory,
+  onRetracted,
+  onReconnectFocus,
+  onReconnectSync,
   onTurn,
   onQuickSummon,
   senderName,
@@ -36,6 +44,7 @@ import {
   type ResetForecast,
   type ClaudeResetHistory,
   type SystemPressure,
+  type WifiStatus,
   type StagedUpdate,
   type TokenUsageReport,
   type TurnState,
@@ -43,22 +52,33 @@ import {
   type UsageWindow,
   type ModelChoice,
   type LinkStatus,
+  type ReconnectSyncStatus,
+  type OfflineUpdateStatus,
 } from "./api";
+import { LocalPowerButton, isLocalOffline } from "./localpower";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
+import { UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
+import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
+import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
 import { installHoverTips } from "./tooltip";
+import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX, wrappedFocusIndex } from "./feature-request.mjs";
+import { composerRoundCount, composerTargetIds } from "./composer-routing.mjs";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
+import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
 import { LinkIndicator, LinkSettings } from "./link";
+import { ConversationList } from "./ConversationList";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
 import { SecurityScanSettings } from "./security";
 import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
+import { ChatAttachments } from "./ChatAttachments";
 import { isMaterialLanguage } from "./materials.mjs";
 import { CiBadge, ProjectVersions } from "./projects";
 import { TaskBoardPanel } from "./tasks";
@@ -67,6 +87,7 @@ import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
 import { AgentProgress } from "./AgentProgress";
+import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
@@ -84,9 +105,9 @@ const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
 const ModulesPanel = lazy(() => import("./ModulesPanel"));
 
 const THEMES = [
-  { id: "glass", name: "visionOS Glass", note: "Frosted translucent glass, ambient glow" },
-  { id: "retro84", name: "Retro '84", note: "Neon grid, scanlines, glow" },
-  { id: "netrunner", name: "Netrunner", note: "Black, neon green, cyberpunk (default)" },
+  { id: "glass", name: "GlassOS", note: "Translucent spatial panes, soft depth and liquid highlights" },
+  { id: "retro84", name: "Retro '84", note: "Synthwave CRT, neon frames and terminal readouts" },
+  { id: "netrunner", name: "Netrunner", note: "Tactical cyberdeck HUD, chamfers and dense telemetry (default)" },
 ] as const;
 
 /** Official account/key and plan portals used by the approval-gated Add AI wizard. */
@@ -113,16 +134,13 @@ const backdropModes = { rain: "Matrix code rain", static: "Static glass", stealt
 const defaultBackdrop: BackdropPrefs = { enabled: false, mode: "rain", filter: "all", opacity: 22, speed: 100, fps: 30 };
 const nextBackdrop = (mode: BackdropMode): BackdropMode => mode === "rain" ? "static" : mode === "static" ? "stealth" : "rain";
 
-type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs };
+type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; autoApplyUi: boolean; showComposerTools: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs };
 const PREFS_KEY = "consilium.prefs";
-/** macOS shows one update button in the main window: no banner, no separate Request / Apply /
- *  Update Now buttons and no sidebar emblem. Updates there come from GitHub's releases. */
-const ONE_UPDATE_CONTROL = OS === "mac";
 const REQUEST_FLOOR_KEY = "consilium.request-floor.v2";
 
 function loadPrefs(): Prefs {
   // New installs start in Netrunner; anyone who has already picked a theme keeps it.
-  const defaults: Prefs = { theme: "netrunner", effects: true, autoUpdate: true, bingWallpaper: true, dailyTokenWarning: 0, backdrop: defaultBackdrop };
+  const defaults: Prefs = { theme: "netrunner", effects: true, autoUpdate: true, autoApplyUi: true, showComposerTools: false, bingWallpaper: true, dailyTokenWarning: 0, backdrop: defaultBackdrop };
   // Demo mode (README screenshots) uses Netrunner unless ?theme= says otherwise.
   if (!IN_APP) return { ...defaults, theme: knownTheme(demoTheme) ? demoTheme! : "netrunner", autoUpdate: false };
   try {
@@ -134,6 +152,10 @@ function loadPrefs(): Prefs {
     return defaults;
   }
 }
+
+// Where the human was before a screen update reloaded the page (read once, at load). It stays
+// saved until this screen confirms it started, so a rolled-back swap still restores it.
+const RESUME = IN_APP ? peekResume(sessionStorage) : null;
 
 function savePrefs(p: Prefs) {
   try {
@@ -381,20 +403,53 @@ function withdraws(withdrawal: string, request: string): boolean {
 }
 
 function requiresHumanApproval(request: string): boolean {
-  return /(?:INSTALL_COMMAND_JSON|ELEVATED_COMMAND_JSON):/i.test(request);
+  return /^\s*\[HUMAN_ONLY\](?:\s|$)/i.test(request)
+    || /(?:INSTALL_COMMAND_JSON|ELEVATED_COMMAND_JSON):/i.test(request);
+}
+
+function requestText(line: string): string | null {
+  return /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim() ?? null;
 }
 
 function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   const out = new Map<string, RequestResolution>();
   const waiting = new Map<string, string[]>();
+  const waitingByRef = new Map<string, { key: string; request: string; sender: string }>();
   // Who asked each waiting request (sender and computer), so an AI only withdraws its own.
   const asker = new Map<string, string>();
   for (const e of events) {
     // In an auto-run chat, Consilium approves waiting requests on the human's behalf, one
     // "Approved: <request>" line each in an auto-continue note (src-tauri/src/autocontinue.rs).
-    // Install and elevation requests still require a real human approval.
+    // Explicit human-only, install, and elevation requests still require a real human approval.
     if (e.sender === "consilium" && e.text.startsWith("Auto-continue")) {
-      for (const line of e.text.split("\n")) {
+      const prefix = "Auto-approval request refs: ";
+      const refsLine = e.text.split(/\r?\n/).find((line) => line.startsWith(prefix));
+      if (refsLine !== undefined) {
+        let refs: unknown;
+        try {
+          refs = JSON.parse(refsLine.slice(prefix.length));
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(refs)) continue;
+        for (const ref of refs) {
+          if (!Array.isArray(ref) || ref.length !== 2) continue;
+          const [eventId, index] = ref;
+          if (typeof eventId !== "string" || !Number.isSafeInteger(index) || index < 0) continue;
+          const entry = waitingByRef.get(requestKey(eventId, index));
+          if (!entry || requiresHumanApproval(entry.request)) continue;
+          if (e.to.length && !e.to.includes(entry.sender)) continue;
+          const keys = waiting.get(entry.request);
+          if (!keys) continue;
+          const position = keys.indexOf(entry.key);
+          if (position < 0) continue;
+          keys.splice(position, 1);
+          if (!keys.length) waiting.delete(entry.request);
+          out.set(entry.key, "approved");
+        }
+        continue;
+      }
+      for (const line of e.text.split(/\r?\n/)) {
         const request = /^Approved:\s*(.+)$/.exec(line.trim())?.[1].trim();
         if (!request || requiresHumanApproval(request)) continue;
         const key = waiting.get(request)?.shift();
@@ -407,7 +462,8 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
     if (e.kind !== "message" && e.kind !== "error") continue;
     if (e.sender !== "human") {
       const me = `${e.sender}|${e.via ?? ""}`;
-      for (const [line, text] of e.text.split("\n").entries()) {
+      let requestIndex = 0;
+      for (const [line, text] of e.text.split(/\r?\n/).entries()) {
         const withdrawal = /^\s*WITHDRAW:\s*(.+)$/i.exec(text)?.[1].trim();
         if (withdrawal) {
           for (const [request, keys] of [...waiting]) {
@@ -422,9 +478,11 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
           }
           continue;
         }
-        const request = /^\s*REQUEST:\s*(.+)$/i.exec(text)?.[1].trim();
+        const request = requestText(text);
         if (!request) continue;
         const key = requestKey(e.id, line);
+        waitingByRef.set(requestKey(e.id, requestIndex), { key, request, sender: e.sender });
+        requestIndex++;
         asker.set(key, me);
         waiting.set(request, [...(waiting.get(request) ?? []), key]);
       }
@@ -448,11 +506,14 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
 /** Requests from the AIs that haven't been approved or denied yet, oldest first. */
 function pendingRequests(events: ChatEvent[], answered: Map<string, RequestResolution>, afterSeq: number | null): string[] {
   if (afterSeq === null) return [];
+  const freshAfter = Date.now() - STALE_AFTER_MS;
   const out: string[] = [];
   for (const e of events) {
-    if (e.seq <= afterSeq || (e.kind !== "message" && e.kind !== "error") || e.sender === "human") continue;
-    for (const [line, text] of e.text.split("\n").entries()) {
-      if (!/^\s*REQUEST:\s*\S/i.test(text)) continue;
+    if ((e.seq <= afterSeq && e.ts < freshAfter) || (e.kind !== "message" && e.kind !== "error") || e.sender === "human") continue;
+    for (const [line, text] of e.text.split(/\r?\n/).entries()) {
+      const request = requestText(text);
+      if (!request) continue;
+      if (e.seq <= afterSeq && !requiresHumanApproval(request)) continue;
       const key = requestKey(e.id, line);
       if (!answered.has(key)) out.push(key);
     }
@@ -826,6 +887,7 @@ function agentState(a: AgentInfo): "ready" | "signin" | "missing" | "benched" {
 /** Out of usage: benched by Consilium, or its whole-plan allowance reads 0%. A model at 0%
  *  whose plan still has room isn't exhausted, since the AI can switch model. */
 function isExhausted(a: AgentInfo): boolean {
+  if (isLocalOffline(a)) return false;
   if (agentState(a) === "benched") return true;
   const u = a.usage;
   if (!u) return false;
@@ -955,7 +1017,7 @@ function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forec
   const model = usage?.model;
   const plan = usage?.overall?.windows ?? (model ? [] : usage?.windows ?? []);
   return (
-    <div className="usage-meter" title="How much of this AI's plan allowance is left, and when each limit resets">
+    <div className="usage-meter">
       <UsagePeriod agent={agent} label="Current session" windows={plan.filter((window) => usagePeriod(window) === "session")} />
       <UsagePeriod agent={agent} label="Overall weekly" windows={plan.filter((window) => usagePeriod(window) === "weekly")} />
       {plan.filter((window) => usagePeriod(window) === "other").map((window, index) => (
@@ -970,7 +1032,12 @@ function UsageMeter({ agent, forecast, claudeResets }: { agent: AgentInfo; forec
           aria={`${model.label} usage remaining`}
         />
       )}
-      {forecast && (
+      {resetsAvailableLabel(usage) && (
+        <div className="usage-forecast usage-resets-available" title="Usage resets granted to this account that haven't been used yet, as reported by its own CLI">
+          <span className="usage-forecast-summary">{resetsAvailableLabel(usage)}</span>
+        </div>
+      )}
+      {forecast && !resetsAvailableLabel(usage) && (
         <div className="usage-forecast" title={`Unofficial estimate${forecast.confidence ? `, ${forecast.confidence} confidence` : ""}. Not affiliated with OpenAI.`}>
           <span className="usage-forecast-summary" title={announcement ?? undefined}>
             {announcement
@@ -1007,6 +1074,96 @@ function resetTime(ts: number): string {
   return d.toDateString() === new Date().toDateString() ? time : `${day(d)} ${time}`;
 }
 
+/** One compact folder button expands the three controls that used to crowd each council card. */
+function CouncilControlTree({ agent, children, onClose }: { agent: AgentInfo; children: React.ReactNode; onClose: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => {
+    setOpen(false);
+    onClose();
+  }, [onClose]);
+
+  const place = useCallback(() => {
+    const rect = trigger.current?.getBoundingClientRect();
+    if (!rect) return;
+    const width = Math.min(244, window.innerWidth - 24);
+    const height = panel.current?.getBoundingClientRect().height ?? 170;
+    const left = rect.right + 8 + width <= window.innerWidth - 10
+      ? rect.right + 8
+      : Math.max(10, rect.left - width - 8);
+    const top = Math.max(10, Math.min(rect.top - 4, window.innerHeight - height - 10));
+    setPosition({ left, top });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [open, place]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (target instanceof Element && target.closest(".picker-popover")) return;
+      if (!trigger.current?.contains(target) && !panel.current?.contains(target)) close();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        close();
+        trigger.current?.focus();
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open, close]);
+
+  return (
+    <div className="council-box-controls">
+      <button
+        ref={trigger}
+        type="button"
+        className="council-control-trigger"
+        aria-label={`Open actions for ${agent.name}`}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        title={`Open ${agent.name} controls`}
+        onClick={() => {
+          if (open) close();
+          else setOpen(true);
+        }}
+      >
+        <span className="council-control-folder" aria-hidden="true">▣</span>
+        <span className="council-control-chevron" aria-hidden="true">‹</span>
+      </button>
+      {open && position && createPortal(
+        <div
+          ref={panel}
+          className="council-control-panel folder-panel"
+          style={{ position: "fixed", left: position.left, top: position.top, zIndex: 70 }}
+        >
+          <div className="folder-panel-head">{agent.name} controls</div>
+          <div className="council-control-list" role="menu" aria-label={`${agent.name} controls`}>
+            {children}
+          </div>
+        </div>,
+        document.body,
+      )}
+    </div>
+  );
+}
+
 function AgentDot({
   agent,
   onSetup,
@@ -1018,10 +1175,19 @@ function AgentDot({
   isFrozen,
   load,
   controls,
+  onPowerChanged,
+  onError,
+  conversation,
+  onControlsClose,
 }: {
   agent: AgentInfo;
   onSetup: (a: AgentInfo) => void;
   onRetry: (a: AgentInfo) => void;
+  /** Refresh after a local model is turned on or off. */
+  onPowerChanged?: () => void;
+  /** The open conversation, for local-model status notes. */
+  conversation?: string | null;
+  onError?: (message: string) => void;
   check?: CheckResult | "running";
   forecast?: ResetForecast | null;
   claudeResets?: ClaudeResetHistory | null;
@@ -1031,8 +1197,11 @@ function AgentDot({
   load?: number;
   /** Stop/start, model and access buttons, drawn inside the card's right edge. */
   controls?: React.ReactNode;
+  /** Clears any nested picker state when the card's control tree closes. */
+  onControlsClose?: () => void;
 }) {
   const state = agentState(agent);
+  const localOffline = isLocalOffline(agent);
   const dotClass = isFrozen
     ? "dot-frozen"
     : isWorking
@@ -1045,7 +1214,8 @@ function AgentDot({
     : { ready: "Ready", signin: "Not signed in", missing: "Not installed", benched: "Out of usage" }[state];
   return (
     <div
-      className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${controls ? " has-controls" : ""}`}
+      className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
+      data-hud-node={agent.id.toUpperCase()}
       title={
         isFrozen
           ? "Stalled: no provider activity for 25 seconds"
@@ -1062,7 +1232,16 @@ function AgentDot({
             Exhausted
           </em>
         )}
-        {agent.id === "gpt" && forecast && forecast.chance_24h != null && (
+        {localOffline && (
+          <em className="agent-exhausted-tag agent-local-off-tag" title="This local model is switched off. It uses no memory or CPU and isn't asked until you turn it on.">
+            Local Model Offline
+          </em>
+        )}
+        {resetsAvailableLabel(agent.usage) ? (
+          <span className="forecast-pill resets-available-pill" title="Usage resets granted to this account that haven't been used yet, as reported by its own CLI">
+            {resetsAvailableLabel(agent.usage)}
+          </span>
+        ) : agent.id === "gpt" && forecast && forecast.chance_24h != null && (
           <span
             className="forecast-pill"
             title={`codex-reset.com forecast: ${forecast.chance_24h}% chance in 24h, ${forecast.chance_48h ?? "?"}% in 48h (${forecast.confidence ?? "low"} confidence)`}
@@ -1085,7 +1264,11 @@ function AgentDot({
       >
         {load !== undefined ? `▣ ${load}%` : ""}
       </span>
-      {isFrozen ? (
+      {agent.local_power && !isWorking && !isFrozen ? (
+        <span className="agent-state local-power-state">
+          <LocalPowerButton agent={agent} conversation={conversation} onChanged={onPowerChanged ?? (() => {})} onError={onError ?? (() => {})} />
+        </span>
+      ) : isFrozen ? (
         <span className="agent-state" style={{ color: "var(--danger)" }} title="No output for a while; it may be stuck. Stop and resend if it doesn't recover.">Stalled</span>
       ) : isWorking ? (
         <span className="agent-state" style={{ color: "var(--accent)" }}>Working…</span>
@@ -1097,7 +1280,9 @@ function AgentDot({
             {agent.reset_known && agent.benched_until
               ? <>Out of usage · back {resetTime(agent.benched_until)}</>
               : <>Out of usage</>}
-            {agent.id === "gpt" && forecast && forecast.chance_24h != null && (
+            {resetsAvailableLabel(agent.usage) ? (
+              <span className="forecast-chance resets-available">{" "}· {resetsAvailableLabel(agent.usage)}</span>
+            ) : agent.id === "gpt" && forecast && forecast.chance_24h != null && (
               <span className="forecast-chance" title={`codex-reset.com forecast: ${forecast.chance_24h}% chance in 24h, ${forecast.chance_48h ?? "?"}% in 48h`}>
                 {" "}· {forecast.chance_24h}% reset chance
               </span>
@@ -1127,7 +1312,7 @@ function AgentDot({
         {agent.model && <span className="model-tag" style={{ color: "#3b82f6" }}> · {agent.model}</span>}
         {agent.access !== "chat" && <span className="access-tag"> · {ACCESS_LEVELS.find((l) => l.id === agent.access)?.name}</span>}
       </span>
-      {controls && <div className="council-box-controls">{controls}</div>}
+      {controls && <CouncilControlTree agent={agent} onClose={onControlsClose ?? (() => undefined)}>{controls}</CouncilControlTree>}
     </div>
   );
 }
@@ -1256,22 +1441,80 @@ const ADAPTIVE_MODE_HELP: Record<SystemPressure["adaptive_mode"], string> = {
   full: "Full: every effect on and the most AIs at once, because this PC has room to spare.",
 };
 
-/** PC pressure in the sidebar. Click it (or press Enter) for the detailed summary. */
-function ResourcePressureGauge({ pressure, names }: { pressure: SystemPressure | null; names: Record<string, string> }) {
+/** Minimal Wi-Fi strength bar inside the System Status box, under PC pressure: 0-100% link quality from signal strength, red to green. */
+function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
+  if (!wifi) return null;
+  const pct = wifi.connected ? Math.min(100, Math.max(0, Math.round(wifi.percent))) : 0;
+  const color = wifiColor(pct);
+  return (
+    <div className="wifi-strength" role="meter" aria-label="Wi-Fi strength" aria-valuemin={0} aria-valuemax={100}
+      aria-valuenow={pct} aria-valuetext={wifi.connected ? `${pct}%, ${wifiLabel(pct)}` : "Off"} title={wifiDetail(wifi)}>
+      <div className="pc-pressure-header">
+        <span className="pc-pressure-title">Wi-Fi</span>
+        {wifi.connected
+          ? <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
+          : <span className="pc-pressure-val muted">Off</span>}
+      </div>
+      <div className="pc-pressure-track">
+        {wifi.connected && (
+          <div className="pc-pressure-bar" style={{ width: `${pct}%`, backgroundColor: color, boxShadow: `0 0 6px ${color}` }} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Wi-Fi section of the System Status dialog: connection, link quality, signal and link rate. */
+function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
+  if (!wifi) return <p className="muted small">Wi-Fi status isn't available on this computer.</p>;
+  if (!wifi.connected) return <p className="muted small">Wi-Fi is off or not connected (a wired connection may still be in use).</p>;
+  const pct = Math.min(100, Math.max(0, Math.round(wifi.percent)));
+  const color = wifiColor(pct);
+  return (
+    <>
+      <div className="pc-detail-meter">
+        <div className="pc-detail-meter-head">
+          <span>Link quality</span>
+          <span style={{ color }}>{pct}% · {wifiLabel(pct)}</span>
+        </div>
+        <div className="pc-pressure-track">
+          <div className="pc-pressure-bar" style={{ width: `${pct}%`, backgroundColor: color }} />
+        </div>
+      </div>
+      <dl className="pc-detail-grid">
+        <dt>Status</dt><dd style={{ color }}>Connected</dd>
+        <dt>Signal</dt><dd>{typeof wifi.rssi_dbm === "number" ? `${wifi.rssi_dbm} dBm` : "not reported"}</dd>
+        <dt>Link rate</dt><dd>{typeof wifi.link_mbps === "number" ? `${Math.round(wifi.link_mbps)} Mbps` : "not reported"}</dd>
+      </dl>
+      <p className="muted small">Link quality comes from signal strength: above about -50 dBm is excellent, below about -80 dBm is poor.</p>
+    </>
+  );
+}
+
+/**
+ * The sidebar's System Status box. The whole box is one button: hovering highlights all of it,
+ * and clicking (or Enter) opens one live summary with PC pressure and Wi-Fi.
+ */
+function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
   const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => {
+    setOpen(false);
+    trigger.current?.focus();
+  }, []);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
-  if (!pressure) return null;
-  const pct = Math.min(100, Math.max(0, pressure.percent));
+  }, [open, close]);
+  if (!pressure && !wifi) return null;
+  const pct = pressure ? Math.min(100, Math.max(0, pressure.percent)) : 0;
   const color = pressureColor(pct);
-  const total = pressure.total_memory_mb;
-  const available = pressure.available_memory_mb ?? total * (1 - pressure.memory_percent / 100);
+  const total = pressure?.total_memory_mb ?? 0;
+  const available = pressure ? pressure.available_memory_mb ?? total * (1 - pressure.memory_percent / 100) : 0;
   const used = Math.max(0, total - available);
-  const shares = Object.entries(pressure.agents ?? {}).sort((a, b) => b[1] - a[1]);
+  const shares = Object.entries(pressure?.agents ?? {}).sort((a, b) => b[1] - a[1]);
   const shareSum = shares.reduce((sum, [, v]) => sum + v, 0);
   const meter = (label: string, value: number, detail: string) => {
     const v = Math.min(100, Math.max(0, value));
@@ -1291,70 +1534,81 @@ function ResourcePressureGauge({ pressure, names }: { pressure: SystemPressure |
   return (
     <>
       <button
+        ref={trigger}
         type="button"
-        className="pc-pressure"
+        className="system-status"
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-labelledby="system-status-title"
         onClick={() => setOpen(true)}
-        title="Show the detailed PC pressure summary"
+        title="Show PC pressure and Wi-Fi details"
       >
-        <div className="pc-pressure-header">
-          <span className="pc-pressure-title">PC Pressure</span>
-          <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
-        </div>
-        <div className="pc-pressure-track">
-          <div
-            className="pc-pressure-bar"
-            style={{
-              width: `${pct}%`,
-              backgroundColor: color,
-              boxShadow: `0 0 8px ${color}`,
-            }}
-          />
-        </div>
-        <div className="pc-pressure-sub muted small">
-          <span>CPU {pressure.cpu_percent}%</span>
-          <span>RAM {pressure.memory_percent}%</span>
-          <span className="pc-pressure-status" style={{ color }}>{pressure.label}</span>
-        </div>
-        <div className="pc-pressure-sub muted small">
-          <span>Auto {pressure.adaptive_mode}</span>
-          <span>max {pressure.recommended_parallel_agents} AI{pressure.recommended_parallel_agents === 1 ? "" : "s"}</span>
-        </div>
+        <div id="system-status-title" className="system-status-title">System Status</div>
+        {pressure && (
+          <div className="pc-pressure">
+            <div className="pc-pressure-header">
+              <span className="pc-pressure-title">PC Pressure</span>
+              <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
+            </div>
+            <div className="pc-pressure-track">
+              <div className="pc-pressure-bar" style={{ width: `${pct}%`, backgroundColor: color, boxShadow: `0 0 8px ${color}` }} />
+            </div>
+            <div className="pc-pressure-sub muted small">
+              <span>CPU {pressure.cpu_percent}%</span>
+              <span>RAM {pressure.memory_percent}%</span>
+              <span className="pc-pressure-status" style={{ color }}>{pressure.label}</span>
+            </div>
+            <div className="pc-pressure-sub muted small">
+              <span>Auto {pressure.adaptive_mode}</span>
+              <span>max {pressure.recommended_parallel_agents} AI{pressure.recommended_parallel_agents === 1 ? "" : "s"}</span>
+            </div>
+          </div>
+        )}
+        <WifiStrengthBar wifi={wifi} />
       </button>
       {open && createPortal(
-        <div className="modal-backdrop" onClick={() => setOpen(false)}>
+        <div className="modal-backdrop" onClick={close}>
           <div className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby="pc-detail-title"
             onClick={(e) => e.stopPropagation()}>
-            <h2 id="pc-detail-title">
-              PC pressure <span style={{ color }}>{pct}%</span>{" "}
-              <span className="pc-detail-label" style={{ color }}>{pressure.label}</span>
-            </h2>
-            <p className="muted small">Live: updates while this window is open. The overall figure combines CPU and memory load.</p>
-            {meter("CPU", pressure.cpu_percent, `${pressure.cores} logical core${pressure.cores === 1 ? "" : "s"}`)}
-            {meter("Memory", pressure.memory_percent, `${gib(used)} used of ${gib(total)} · ${gib(available)} free`)}
-            <div className="section-label">How Consilium is adapting</div>
-            <dl className="pc-detail-grid">
-              <dt>Hardware profile</dt><dd>{pressure.hardware_profile}</dd>
-              <dt>Adaptive mode</dt><dd>{ADAPTIVE_MODE_HELP[pressure.adaptive_mode] ?? pressure.adaptive_mode}</dd>
-              <dt>AIs at once</dt><dd>at most {pressure.recommended_parallel_agents}</dd>
-            </dl>
-            <div className="section-label">Share of this PC by AI</div>
-            {shares.length ? (
-              <dl className="pc-detail-grid">
-                {shares.map(([id, v]) => (
-                  <Fragment key={id}>
-                    <dt>{names[id] ?? id}</dt>
-                    <dd style={{ color: pressureColor(v) }}>{v}%</dd>
-                  </Fragment>
-                ))}
-                <dt>All AIs together</dt><dd>{Math.round(shareSum)}%</dd>
-              </dl>
+            <h2 id="pc-detail-title">System Status</h2>
+            <p className="muted small">Live: updates while this window is open.</p>
+            {pressure ? (
+              <>
+                <div className="section-label">
+                  PC pressure <span style={{ color }}>{pct}%</span>{" "}
+                  <span className="pc-detail-label" style={{ color }}>{pressure.label}</span>
+                </div>
+                <p className="muted small">The overall figure combines CPU and memory load.</p>
+                {meter("CPU", pressure.cpu_percent, `${pressure.cores} logical core${pressure.cores === 1 ? "" : "s"}`)}
+                {meter("Memory", pressure.memory_percent, `${gib(used)} used of ${gib(total)} · ${gib(available)} free`)}
+                <div className="section-label">How Consilium is adapting</div>
+                <dl className="pc-detail-grid">
+                  <dt>Hardware profile</dt><dd>{pressure.hardware_profile}</dd>
+                  <dt>Adaptive mode</dt><dd>{ADAPTIVE_MODE_HELP[pressure.adaptive_mode] ?? pressure.adaptive_mode}</dd>
+                  <dt>AIs at once</dt><dd>at most {pressure.recommended_parallel_agents}</dd>
+                </dl>
+                <div className="section-label">Share of this PC by AI</div>
+                {shares.length ? (
+                  <dl className="pc-detail-grid">
+                    {shares.map(([id, v]) => (
+                      <Fragment key={id}>
+                        <dt>{names[id] ?? id}</dt>
+                        <dd style={{ color: pressureColor(v) }}>{v}%</dd>
+                      </Fragment>
+                    ))}
+                    <dt>All AIs together</dt><dd>{Math.round(shareSum)}%</dd>
+                  </dl>
+                ) : (
+                  <p className="muted small">No AI process is running right now.</p>
+                )}
+              </>
             ) : (
-              <p className="muted small">No AI process is running right now.</p>
+              <p className="muted small">PC pressure isn't available yet.</p>
             )}
+            <div className="section-label">Wi-Fi</div>
+            <WifiDetail wifi={wifi} />
             <div className="confirm-actions">
-              <button className="btn" onClick={() => setOpen(false)} autoFocus>Close</button>
+              <button className="btn" onClick={close} autoFocus>Close</button>
             </div>
           </div>
         </div>,
@@ -1401,6 +1655,7 @@ const DraftBox = memo(
               onPasteFiles(files);
             }
           }}
+          data-draft=""
           placeholder="Message the council…  (Enter to send, Shift+Enter for a new line; drop or paste files to attach)"
           onChange={(e) => update(e.target.value)}
           onKeyDown={(e) => {
@@ -1467,10 +1722,19 @@ export default function App() {
   const conversationReads = useRef({ issued: 0, applied: 0, list: [] as Conversation[] });
   const [current, setCurrent] = useState<string | null>(null);
   const [events, setEvents] = useState<ChatEvent[]>([]);
+  // The chat draws only the events from this index on (transcript-window.mjs). A council that ran
+  // for days has thousands of messages, and drawing them all made the window stop responding.
+  const [storedWindowStart, setWindowStart] = useState(0);
+  const [pendingSnapshotWindow, setPendingSnapshotWindow] = useState<string | null>(null);
+  // Bound the first snapshot render before the effect persists its window.
+  const windowStart = pendingSnapshotWindow === current
+    ? initialStart(events.length)
+    : storedWindowStart;
+  const visibleEvents = useMemo(() => (windowStart > 0 ? events.slice(windowStart) : events), [events, windowStart]);
   const [turn, setTurn] = useState<TurnState | null>(null);
   const [activities, setActivities] = useState<Record<string, AgentActivity>>({});
   const draftBox = useRef<DraftHandle>(null);
-  const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? "" : demoDraft).trim());
+  const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? RESUME?.draft ?? "" : demoDraft).trim());
   const setDraft = useCallback((text: string) => draftBox.current?.set(text), []);
   // The reply arrow on a message: addresses its sender (an AI on this computer) and quotes it in
   // the prompt box, keeping whatever was already typed below the quote.
@@ -1487,6 +1751,13 @@ export default function App() {
     box.set([quote, `${mention}${existing}`].filter(Boolean).join("\n"));
     box.focus();
   }, []);
+  // Deleting one of your messages takes two clicks: the first arms the button for a few seconds.
+  const [armedDelete, setArmedDelete] = useState<string | null>(null);
+  useEffect(() => {
+    if (!armedDelete) return;
+    const timer = window.setTimeout(() => setArmedDelete(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [armedDelete]);
   /** Files waiting to go with the next message. */
   const [pending, setPending] = useState<Attachment[]>([]);
   const [dropping, setDropping] = useState(false);
@@ -1499,6 +1770,11 @@ export default function App() {
   const [branchesOpen, setBranchesOpen] = useState(false);
   const [wallpaper, setWallpaper] = useState<DailyWallpaper | null>(null);
   const [wallpaperRefresh, setWallpaperRefresh] = useState(0);
+  /** Which Bing archive day is shown: 0 = today, up to 7 days back. */
+  const [wallpaperIndex, setWallpaperIndex] = useState(0);
+  /** The side preview card shown after Previous/Next, with the day it is waiting for. */
+  const [wallpaperPeek, setWallpaperPeek] = useState<{ index: number; status: "loading" | "ready" | "failed" } | null>(null);
+  const wallpaperPeekTimer = useRef<number | undefined>(undefined);
   const setPersona = (id: string) => {
     setPersonaState(id);
     savePersona(id);
@@ -1507,6 +1783,12 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
   const [showModules, setShowModules] = useState(false);
+  const [showFeatureRequest, setShowFeatureRequest] = useState(false);
+  const [featureName, setFeatureName] = useState("");
+  const [featureDescription, setFeatureDescription] = useState("");
+  const [featureRequestError, setFeatureRequestError] = useState("");
+  const [featureRequestBusy, setFeatureRequestBusy] = useState(false);
+  const featureRequestTrigger = useRef<HTMLButtonElement>(null);
   const [quickSummonAvailable, setQuickSummonAvailable] = useState(false);
   const [addPanel, setAddPanel] = useState<"choose" | "ai" | "device" | null>(!IN_APP && demoAddAi ? "ai" : null);
   const addTrigger = useRef<HTMLButtonElement>(null);
@@ -1555,6 +1837,7 @@ export default function App() {
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [updateNote, setUpdateNote] = useState<string>("");
   const [toast, setToast] = useState<string | null>(null);
+  const [reconnectSync, setReconnectSync] = useState<Record<string, ReconnectSyncStatus>>({});
   const [agentsRefreshing, setAgentsRefreshing] = useState(false);
   const [decidingRequests, setDecidingRequests] = useState<Set<string>>(() => new Set());
   const [requestFloor, setRequestFloor] = useState<number | null>(null);
@@ -1566,6 +1849,7 @@ export default function App() {
   const [forecast, setForecast] = useState<ResetForecast | null>(null);
   const [claudeResets, setClaudeResets] = useState<ClaudeResetHistory | null>(null);
   const [pressure, setPressure] = useState<SystemPressure | null>(null);
+  const [wifi, setWifi] = useState<WifiStatus | null>(null);
   const [staged, setStaged] = useState<StagedUpdate | null>(null);
   const [downloadStatus, setDownloadStatus] = useState<UpdateDownloadStatus>({ active: false, version: "" });
   const [updating, setUpdating] = useState(false);
@@ -1575,6 +1859,54 @@ export default function App() {
   const [downloadError, setDownloadError] = useState("");
   const [requestingInstallers, setRequestingInstallers] = useState(false);
   const [installerRequest, setInstallerRequest] = useState<{ message: string; url?: string } | null>(null);
+  const [offlineUpdates, setOfflineUpdates] = useState<OfflineUpdateStatus | null>(null);
+
+  function closeFeatureRequest() {
+    if (featureRequestBusy) return;
+    setShowFeatureRequest(false);
+    setFeatureRequestError("");
+    requestAnimationFrame(() => featureRequestTrigger.current?.focus());
+  }
+
+  async function submitFeatureRequest() {
+    if (!current || !members.length) {
+      setFeatureRequestError("Open a conversation with at least one AI first.");
+      return;
+    }
+    let prompt: string;
+    try {
+      prompt = buildFeatureRequest(featureName, featureDescription);
+    } catch (error) {
+      setFeatureRequestError(String(error instanceof Error ? error.message : error));
+      return;
+    }
+    const recipients = composerTargetIds(
+      members.map((member) => member.id),
+      [],
+      false,
+      members.filter(isExhausted).map((member) => member.id),
+    );
+    if (!recipients.length) {
+      setFeatureRequestError("Every council member is out of usage. Try again after one becomes available.");
+      return;
+    }
+    setFeatureRequestBusy(true);
+    setFeatureRequestError("");
+    ownSendRef.current = true;
+    try {
+      await api.send(current, prompt, recipients, 1);
+      setShowFeatureRequest(false);
+      setFeatureName("");
+      setFeatureDescription("");
+      setToast("Feature request sent to the council");
+      setTimeout(() => setToast(null), 3500);
+    } catch (error) {
+      ownSendRef.current = false;
+      setFeatureRequestError(`Couldn't send the feature request: ${error}`);
+    } finally {
+      setFeatureRequestBusy(false);
+    }
+  }
 
   async function buildInstallers() {
     setRequestingInstallers(true);
@@ -1625,7 +1957,14 @@ export default function App() {
 
   // Confirms this page started, so an instantly applied screen update isn't rolled back.
   useEffect(() => {
-    api.uiLoaded().catch(() => undefined);
+    api.uiLoaded()
+      .then((version) => {
+        if (!RESUME) return;
+        clearResume(sessionStorage);
+        setToast(`Screen updated${version ?? RESUME.version ? ` to ${version ?? RESUME.version}` : ""}, no restart needed`);
+        setTimeout(() => setToast(null), 4000);
+      })
+      .catch(() => undefined);
   }, []);
 
   // A staged build is a file check, so checking it is cheap. Check every few
@@ -1634,6 +1973,7 @@ export default function App() {
   const pollStaged = useCallback(() => {
     api.updateAvailable().then(setStaged).catch(() => undefined);
     api.uiUpdateAvailable().then(setStagedUi).catch(() => undefined);
+    if (IN_APP) api.offlineUpdateStatus().then(setOfflineUpdates).catch(() => undefined);
     // A linked computer is installing an update: look for the release now, so this one follows.
     api.releaseCheckRequested()
       .then((now) => (now ? checkForUpdate(true, updateHooks).then(setUpdate) : undefined))
@@ -1661,16 +2001,64 @@ export default function App() {
   }, [downloadingUpdate]);
 
   // Screen-only update: swap the page in place; the AIs' work carries on untouched.
-  const applyUi = async () => {
+  // The resume point is saved before the swap, so the new screen can reopen the same
+  // conversation and draft; it's removed again if the swap fails.
+  const autoApplySkipped = useRef<string | null>(null);
+  const applyUi = async (automatic = false) => {
+    const draft = draftBox.current?.get() ?? "";
+    const version = stagedUi?.version ?? null;
+    const saved = saveResume(sessionStorage, { conversation: currentRef.current, draft, version });
+    const go = mayReload({ saved, draft, automatic });
+    if (go === "no") {
+      // Don't retry every second: wait for the human to apply this version by hand.
+      autoApplySkipped.current = version ?? "";
+      return;
+    }
+    if (go === "ask" && !confirm("Your unsent message couldn't be saved and will be lost when the screen reloads. Update anyway?")) return;
     setUpdating(true);
     try {
       await api.uiUpdateApply();
       window.location.reload();
     } catch (e) {
+      clearResume(sessionStorage);
       setUpdating(false);
       alert(`Screen update failed: ${e}`);
     }
   };
+
+  // Screen-only updates apply by themselves (Settings → Updates) once the human has paused for a
+  // moment, with no dialog open and nothing half-typed outside the draft. The open conversation
+  // and the draft come back after the reload.
+  const lastActivity = useRef(Date.now());
+  const autoApply = useRef<() => void>(() => undefined);
+  autoApply.current = () => {
+    const active = document.activeElement as HTMLElement | null;
+    const editable = active && (active.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName));
+    const ready = readyToApply({
+      enabled: prefs.autoApplyUi,
+      staged: Boolean(stagedUi) && !staged,
+      updating,
+      dialogOpen: Boolean(document.querySelector('[aria-modal="true"]')),
+      editingOther: Boolean(editable && !active!.hasAttribute("data-draft")),
+      reading: !followRef.current,
+      attachments: pending.length,
+      capturing: voiceRef.current || Boolean(heard) || speakingAgent !== null,
+      idleMs: Date.now() - lastActivity.current,
+    });
+    if (!ready || autoApplySkipped.current === (stagedUi?.version ?? "")) return;
+    void applyUi(true);
+  };
+  useEffect(() => {
+    if (!IN_APP || !prefs.autoApplyUi || !stagedUi || staged) return;
+    const touch = () => { lastActivity.current = Date.now(); };
+    const events = ["keydown", "pointerdown", "pointermove", "wheel"] as const;
+    events.forEach((e) => window.addEventListener(e, touch, { passive: true }));
+    const t = window.setInterval(() => autoApply.current(), 1000);
+    return () => {
+      window.clearInterval(t);
+      events.forEach((e) => window.removeEventListener(e, touch));
+    };
+  }, [prefs.autoApplyUi, stagedUi, staged]);
 
   const updateNow = async () => {
     setUpdating(true);
@@ -1720,6 +2108,25 @@ export default function App() {
   }, [adaptiveMode]);
 
   useEffect(() => {
+    let mounted = true;
+    const poll = async () => {
+      if (document.hidden) return;
+      try {
+        const w = await api.wifiStatus();
+        if (mounted) setWifi(w);
+      } catch {
+        // Older backends have no Wi-Fi probe; leave the bar hidden.
+      }
+    };
+    poll();
+    const interval = setInterval(poll, adaptiveMode === "eco" ? 10000 : 5000);
+    return () => {
+      mounted = false;
+      clearInterval(interval);
+    };
+  }, [adaptiveMode]);
+
+  useEffect(() => {
     document.documentElement.dataset.theme = prefs.theme;
     document.documentElement.dataset.effects = prefs.effects ? "on" : "off";
     savePrefs(prefs);
@@ -1747,9 +2154,14 @@ export default function App() {
       lastDay = day;
       lastAttempt = now.getTime();
       pending = true;
-      api.getDailyWallpaper().then((next) => {
-        if (!disposed && next) setWallpaper(next);
-      }).catch(() => undefined).finally(() => { pending = false; });
+      const index = wallpaperIndex;
+      const settle = (status: "ready" | "failed") =>
+        setWallpaperPeek((peek) => (peek && peek.index === index ? { ...peek, status } : peek));
+      api.getDailyWallpaper(index).then((next) => {
+        if (disposed) return;
+        if (next) setWallpaper(next);
+        settle(next ? "ready" : "failed");
+      }).catch(() => { if (!disposed) settle("failed"); }).finally(() => { pending = false; });
     };
     refresh();
     const timer = window.setInterval(refresh, 60_000);
@@ -1761,7 +2173,23 @@ export default function App() {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [prefs.bingWallpaper, wallpaperRefresh]);
+  }, [prefs.bingWallpaper, wallpaperRefresh, wallpaperIndex]);
+
+  /** Previous/Next in Settings: load the neighbouring archive day and show it in the side card. */
+  const stepWallpaper = (direction: "prev" | "next") => {
+    const index = stepWallpaperIndex(wallpaperIndex, direction);
+    if (index === wallpaperIndex) return;
+    window.clearTimeout(wallpaperPeekTimer.current);
+    setWallpaperIndex(index);
+    setWallpaperPeek({ index, status: "loading" });
+  };
+
+  // The side card closes by itself a few seconds after its picture has loaded (or failed).
+  useEffect(() => {
+    if (!wallpaperPeek || wallpaperPeek.status === "loading") return;
+    wallpaperPeekTimer.current = window.setTimeout(() => setWallpaperPeek(null), 5000);
+    return () => window.clearTimeout(wallpaperPeekTimer.current);
+  }, [wallpaperPeek]);
 
   /** Shows who is answering in `id` and what each AI is doing, as the app knows it now. Turn and
    *  activity updates are sent once, when they happen: a window that was still loading (after a
@@ -1917,13 +2345,14 @@ export default function App() {
     refreshAgents();
     refreshList().then(async (list) => {
       void azureSpeechRegion();
-      const first = list[0] ?? (await api.create());
+      // After a screen update, reopen the conversation the human had open.
+      const first = list.find((c) => c.id === RESUME?.conversation) ?? list[0] ?? (await api.create());
       if (!list.length) await refreshList();
       setCurrent(first.id);
     }).catch((e) => setError(`Couldn't load your conversations: ${e}. Sending a message will try again.`));
     const un1 = onEvent((e) => {
       if (e.conversation === currentRef.current) {
-        setEvents((prev) => (prev.some((p) => p.id === e.id) ? prev : [...prev, e]));
+        setEvents((prev) => mergeConversationEvent(prev, e));
         // In voice chat, AI replies are read aloud as they arrive.
         if (voiceRef.current && e.kind === "message" && e.sender !== "human") {
           speakerRef.current?.say(e.sender, senderName(e.sender, agentsRef.current), e.text);
@@ -1938,6 +2367,19 @@ export default function App() {
         if (currentRef.current) api.switchedOff(currentRef.current).then(setOffHere).catch(() => setOffHere([]));
       }
     });
+    const unHistory = Promise.all([
+      onHistory((batch) => {
+        const recovered = batch.filter((event) => event.conversation === currentRef.current);
+        if (recovered.length) setEvents((previous) => mergeConversationEvents(previous, recovered));
+        void refreshAfterEvent();
+      }),
+      // A deletion from a linked computer leaves the open chat now, not on reopen.
+      onRetracted((deleted) => {
+        if (deleted.conversation === currentRef.current) {
+          setEvents((previous) => previous.filter((event) => event.id !== deleted.id));
+        }
+      }),
+    ]).then(([history, retracted]) => () => { history(); retracted(); });
     const un2 = onTurn((t) => {
       if (t.conversation === currentRef.current) {
         turnUpdatesRef.current += 1;
@@ -1958,6 +2400,38 @@ export default function App() {
       if (activity.conversation !== currentRef.current) return;
       setActivities((previous) => mergeActivitySnapshot(activity.conversation, previous, [activity]));
     });
+    const un4 = onReconnectFocus(async (focus) => {
+      const list = await refreshList().catch(() => [] as Conversation[]);
+      if (disposed || !list.some((conversation) => conversation.id === focus.conversation)) return;
+      if (currentRef.current !== focus.conversation) {
+        setCurrent(focus.conversation);
+        setToast("Reconnected and opened the newest synced chat.");
+      }
+    });
+    const un5 = onReconnectSync((status) => {
+      if (disposed) return;
+      setReconnectSync((previous) => ({ ...previous, [status.node]: status }));
+      if (status.phase === "syncing") {
+        setToast(`${status.peer} reconnected.`);
+        window.setTimeout(() => setToast(null), 3500);
+        if (document.visibilityState !== "visible" && "Notification" in window && Notification.permission === "granted") {
+          new Notification("Device reconnected", { body: `${status.peer} is syncing chats and tasks.` });
+        }
+      } else {
+        setToast(status.detail);
+        window.setTimeout(() => setToast(null), status.phase === "failed" ? 6500 : 4000);
+      }
+      if (status.phase === "complete") {
+        window.setTimeout(() => {
+          setReconnectSync((previous) => {
+            if (previous[status.node]?.phase !== "complete") return previous;
+            const next = { ...previous };
+            delete next[status.node];
+            return next;
+          });
+        }, 5000);
+      }
+    });
     // Updates sent before these listeners were ready are gone, so ask once more what is running.
     void Promise.all([un2, un3]).then(() => {
       if (!disposed && currentRef.current) restoreTurn(currentRef.current);
@@ -1975,8 +2449,11 @@ export default function App() {
     return () => {
       disposed = true;
       un1.then((f) => f());
+      unHistory.then((f) => f());
       un2.then((f) => f());
       un3.then((f) => f());
+      un4.then((f) => f());
+      un5.then((f) => f());
       window.removeEventListener("focus", onFocus);
     };
   }, [refreshAgents, refreshList, restoreTurn]);
@@ -2020,18 +2497,34 @@ export default function App() {
 
   useEffect(() => {
     if (!current) return;
+    let disposed = false;
+    setPendingSnapshotWindow(null);
+    setEvents([]);
     setTurn(null);
     setTurnStartTime(null);
     setActivities({});
     setRequestFloor(null);
     api.load(current)
       .then((loaded) => {
-        setEvents(loaded);
+        if (disposed || currentRef.current !== current) return;
+        loaded = orderConversationEvents(loaded);
+        setEvents((previous) => mergeConversationEvents(loaded,
+          previous.filter((event) => event.conversation === current)));
+        setPendingSnapshotWindow(current);
         setRequestFloor(initializeRequestFloor(current, loaded));
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => {
+        if (!disposed && currentRef.current === current) setError(String(e));
+      });
     restoreTurn(current);
+    return () => { disposed = true; };
   }, [current, restoreTurn]);
+
+  useLayoutEffect(() => {
+    if (!current || pendingSnapshotWindow !== current) return;
+    setWindowStart(initialStart(events.length));
+    setPendingSnapshotWindow(null);
+  }, [current, events.length, pendingSnapshotWindow]);
 
   useEffect(() => {
     followRef.current = true;
@@ -2055,7 +2548,28 @@ export default function App() {
     } else if (shown > 0) {
       setUnseen((n) => n + shown);
     }
+    // While following the newest message, the oldest drawn ones are dropped so the chat stays the
+    // same size however long the council runs. A reader who scrolled up keeps what they see.
+    setWindowStart((start) => advanceStart(start, events.length, followRef.current));
   }, [events, prefs.effects]);
+
+  // "Show earlier messages" draws more above the view. The view keeps its distance from the end
+  // of the list, so the message being read stays where it was.
+  const earlierAnchorRef = useRef<number | null>(null);
+  function showEarlier() {
+    const el = messagesRef.current;
+    earlierAnchorRef.current = el ? el.scrollHeight - el.scrollTop : null;
+    followRef.current = false;
+    setWindowStart((start) => earlierStart(start));
+  }
+  useLayoutEffect(() => {
+    const el = messagesRef.current;
+    const fromEnd = earlierAnchorRef.current;
+    earlierAnchorRef.current = null;
+    if (!el || fromEnd === null) return;
+    el.scrollTop = el.scrollHeight - fromEnd;
+    lastScrollTopRef.current = el.scrollTop;
+  }, [windowStart]);
 
   // Shows the floating jump-to-latest button whenever the chat is scrolled off the bottom.
   const [awayFromLatest, setAwayFromLatest] = useState(false);
@@ -2186,6 +2700,21 @@ export default function App() {
     .filter((line): line is string => Boolean(line)),
     ...peerProgress.map(({ id, computer, activity }) => `${senderName(id, agents)} (${computer}): ${activity?.label || "Working"}${activity?.detail ? ` · ${activity.detail}` : ""}`),
   ];
+  // Color-coded chips, one per working AI: the dot and tint show what kind of work it is doing.
+  const activityChips = [
+    ...thinkingIds.map((id) => {
+      const activity = activities[id];
+      const live = activity && activity.conversation === current ? activity : null;
+      return { key: id, name: senderName(id, agents), kind: live?.kind ?? "thinking", label: live?.label ?? "Thinking" };
+    }),
+    ...peerProgress.map(({ id, computer, activity }) => ({
+      key: `${id}@${computer}`,
+      name: `${senderName(id, agents)} (${computer})`,
+      kind: activity?.kind ?? "working",
+      label: activity?.label || "Working",
+    })),
+  ].map((chip) => ({ ...chip, group: activityColorGroup(chip.kind, chip.label) }));
+  const leadActivityColor = activityChips[0]?.group.color;
   const thinking = nativeActivity.length
     ? nativeActivity.join("  •  ")
     : thinkingNames.length
@@ -2335,6 +2864,15 @@ export default function App() {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exhaustedKey]);
+  // The AI chips above the chat box are always visible, so the chosen chips always decide who answers.
+  // Compact mode still hides Discuss, so a hidden Discuss state can't turn a message into a debate.
+  const composerTargets = () => composerTargetIds(
+    members.map((member) => member.id),
+    targets,
+    true,
+    members.filter(isExhausted).map((member) => member.id),
+  );
+  const composerRounds = () => composerRoundCount(prefs.showComposerTools, discuss, rounds);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
 
   // Sending while the AIs are answering doesn't interrupt them: they read it and carry on. Stop interrupts.
@@ -2342,7 +2880,7 @@ export default function App() {
     const text = draftBox.current?.get() ?? "";
     if (budgetCheck.current || (!budgetChecked && budgetWarning) || (!text.trim() && !pending.length)) return;
     const limit = prefs.dailyTokenWarning;
-    if (!budgetChecked && current && discuss && !busy && Number.isSafeInteger(limit) && limit > 0) {
+    if (!budgetChecked && current && prefs.showComposerTools && discuss && !busy && Number.isSafeInteger(limit) && limit > 0) {
       budgetCheck.current = true;
       let message = "";
       try {
@@ -2385,9 +2923,9 @@ export default function App() {
     // If the app's engine doesn't answer, say so instead of leaving the box empty and silent.
     const slow = window.setTimeout(() => setError("Your message is taking unusually long to send. It will appear here once Consilium accepts it."), 15000);
     try {
-      const to = targets.filter((t) => members.some((m) => m.id === t));
+      const to = composerTargets();
       ownSendRef.current = true;
-      await api.send(id, withPersona(text, persona), to, discuss ? rounds : 1, false, files);
+      await api.send(id, withPersona(text, prefs.showComposerTools ? persona : ""), to, composerRounds(), false, files);
       setError((e) => (e?.startsWith("Your message is taking") ? null : e));
     } catch (e) {
       ownSendRef.current = false;
@@ -2401,10 +2939,10 @@ export default function App() {
 
   async function launchModule(prompt: string, attachments: Attachment[]) {
     if (!current) throw new Error("open a conversation first");
-    const to = targets.filter((target) => members.some((member) => member.id === target));
+    const to = composerTargets();
     ownSendRef.current = true;
     try {
-      await api.send(current, prompt, to, discuss ? rounds : 1, false, attachments);
+      await api.send(current, prompt, to, composerRounds(), false, attachments);
     } catch (error) {
       ownSendRef.current = false;
       throw error;
@@ -2459,6 +2997,47 @@ export default function App() {
     } finally {
       setRequestingUpdate(false);
     }
+  }
+
+  // The update button's hover menu: focus on chosen projects, or review every GitHub project.
+  // Each resolves only once the council has the message; failures reject so the menu shows them.
+  async function focusProjects(picks: ProjectPick[]) {
+    if (!current || !members.length) throw new Error("Open a conversation with council members first.");
+    const root = council?.default_workspace ?? meta?.workspace ?? null;
+    if (!root) throw new Error("Choose a default project folder in Settings first.");
+    let target = current;
+    if (!picks.every((pick) => folderContains(meta?.workspace, pick.path))) {
+      // This conversation can't reach a chosen project: focus in a new one scoped to the picks.
+      const fresh = await api.create();
+      await api.setWorkspace(fresh.id, focusScope(picks, root));
+      await refreshList();
+      setCurrent(fresh.id);
+      target = fresh.id;
+    }
+    await api.send(target, focusPrompt(picks), members.map((member) => member.id), 1);
+    setToast(picks.length === 1 ? `Council focused on ${picks[0].label}` : `Council focused on ${picks.length} projects`);
+    setTimeout(() => setToast(null), 3000);
+  }
+
+  async function updateAllProjects() {
+    if (!current || !members.length) throw new Error("Open a conversation with council members first.");
+    // The whole project folder, not the one repository this conversation may be focused on.
+    const root = council?.default_workspace ?? meta?.workspace ?? null;
+    if (!root) throw new Error("Choose a default project folder in Settings first.");
+    const projects = await api.githubProjects(root);
+    if (!projects.length) throw new Error(`No GitHub projects found in ${root}.`);
+    let target = current;
+    if (!folderContains(meta?.workspace, root)) {
+      // This conversation can't reach the other projects: review them in a new one over the root.
+      const fresh = await api.create();
+      await api.setWorkspace(fresh.id, root);
+      await refreshList();
+      setCurrent(fresh.id);
+      target = fresh.id;
+    }
+    await api.send(target, updateAllPrompt(root, projects), members.map((member) => member.id), 1);
+    setToast(`Council asked to review ${projects.length} GitHub project${projects.length === 1 ? "" : "s"}`);
+    setTimeout(() => setToast(null), 3000);
   }
 
   async function attachPaths(paths: string[]) {
@@ -2583,9 +3162,9 @@ export default function App() {
   sendTextRef.current = (text: string) => {
     if (!current) return;
     setHeard("");
-    const to = targets.filter((t) => members.some((m) => m.id === t));
+    const to = composerTargets();
     ownSendRef.current = true;
-    api.send(current, text, to, discuss ? rounds : 1).catch((e) => setError(String(e)));
+    api.send(current, text, to, composerRounds()).catch((e) => setError(String(e)));
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
@@ -2682,9 +3261,9 @@ export default function App() {
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
       if (always) setCouncil(await api.saveApproval(request));
-      const selected = targets.filter((t) => members.some((m) => m.id === t));
+      const selected = composerTargets();
       const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, decisionText(request, approved), to, discuss ? rounds : 1);
+      await api.send(current, decisionText(request, approved), to, composerRounds());
     } catch (e) {
       setError(String(e));
     } finally {
@@ -2703,9 +3282,9 @@ export default function App() {
     setError(null);
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
-      const selected = targets.filter((t) => members.some((m) => m.id === t));
+      const selected = composerTargets();
       const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, responseText(request, response), to, discuss ? rounds : 1);
+      await api.send(current, responseText(request, response), to, composerRounds());
     } catch (e) {
       setError(String(e));
       throw e;
@@ -2814,10 +3393,10 @@ export default function App() {
   const answered = useMemo(() => answeredRequests(events), [events]);
   const unanswered = useMemo(() => pendingRequests(events, answered, requestFloor), [events, answered, requestFloor]);
   const unansweredCmds = useMemo(() => pendingCommands(events, ranCommands, requestFloor, OS), [events, ranCommands, requestFloor]);
-  const typedActivity = TYPED_THEMES.has(prefs.theme);
 
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
+  const [trayExpiryTick, setTrayExpiryTick] = useState(0);
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);
     const cmd = new Set(unansweredCmds);
@@ -2827,24 +3406,32 @@ export default function App() {
     // the tray, so the tray holds what still matters.
     const freshAfter = Date.now() - STALE_AFTER_MS;
     for (const e of events) {
-      if (e.sender === "human" || (requestFloor !== null && e.seq <= requestFloor) || e.ts < freshAfter) continue;
+      if (e.sender === "human" || e.ts < freshAfter) continue;
       const found: [number, PendingItem][] = [];
-      for (const [line, text] of e.text.split("\n").entries()) {
+      for (const [line, text] of e.text.split(/\r?\n/).entries()) {
         const key = requestKey(e.id, line);
         // In an auto-run chat Consilium approves ordinary requests itself when the turn ends
-        // (autocontinue.rs), so they don't wait for the human. Install and administrator
-        // requests still need the human's own click, so they stay.
-        if (autoApproves && !/(INSTALL|ELEVATED)_COMMAND_JSON:/.test(text)) continue;
-        if (req.has(key)) found.push([line, { kind: "request", key, event: e, text: /^\s*REQUEST:\s*(.*)$/i.exec(text)?.[1] ?? text }]);
+        // (autocontinue.rs), so they don't wait for the human. Explicit human-only, install,
+        // and administrator requests still need the human's own click, so they stay.
+        const request = requestText(text) ?? text;
+        if (autoApproves && !requiresHumanApproval(request)) continue;
+        if (req.has(key)) found.push([line, { kind: "request", key, event: e, text: request }]);
       }
       fencedBlocks(e.text).forEach((fence, index) => {
+        if (requestFloor !== null && e.seq <= requestFloor) return;
         const key = `${e.id}#${index}`;
         if (cmd.has(key) && !hiddenFromTray(key, backendRunning, runningCommands)) found.push([fence.start, { kind: "command", key, event: e, index, fence }]);
       });
       found.sort((a, b) => a[0] - b[0]).forEach(([, item]) => out.push(item));
     }
     return out;
-  }, [events, unanswered, unansweredCmds, requestFloor, autoApproves, backendRunning, runningCommands]);
+  }, [events, unanswered, unansweredCmds, requestFloor, autoApproves, backendRunning, runningCommands, trayExpiryTick]);
+  const hasPendingTrayItems = pendingItems.length > 0;
+  useEffect(() => {
+    if (!hasPendingTrayItems) return;
+    const timer = window.setInterval(() => setTrayExpiryTick((tick) => tick + 1), 60_000);
+    return () => window.clearInterval(timer);
+  }, [hasPendingTrayItems]);
   const totalUnanswered = pendingItems.length;
 
   // The tray shows one item at a time. When the shown one is answered, the next one slides in.
@@ -2854,6 +3441,14 @@ export default function App() {
     return at >= 0 ? at : Math.min(trayFocus.index, Math.max(pendingItems.length - 1, 0));
   })();
   const lastJumpRef = useRef<string | null>(null);
+  // A waiting item the human asked to see while it was outside the drawn part of the chat.
+  const undrawnJumpRef = useRef<PendingItem | null>(null);
+  useEffect(() => {
+    const item = undrawnJumpRef.current;
+    undrawnJumpRef.current = null;
+    if (item) showInChat(item);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [windowStart]);
 
   function focusTray(index: number) {
     const n = pendingItems.length;
@@ -2866,7 +3461,18 @@ export default function App() {
   // scrolls back down, so a new message doesn't yank them away.
   function showInChat(item: PendingItem) {
     const el = document.getElementById(item.kind === "request" ? requestElementId(item.key) : commandElementId(item.key));
-    if (!el) return;
+    if (!el) {
+      // The item is in the part of the conversation that isn't drawn: draw from there, then
+      // come back once it is on the page.
+      const at = events.findIndex((e) => e.id === item.event.id);
+      const start = startForIndex(windowStart, at);
+      if (start !== windowStart) {
+        followRef.current = false;
+        undrawnJumpRef.current = item;
+        setWindowStart(start);
+      }
+      return;
+    }
     followRef.current = false;
     lastJumpRef.current = item.key;
     el.scrollIntoView({ behavior: prefs.effects ? "smooth" : "auto", block: "center" });
@@ -3031,7 +3637,7 @@ export default function App() {
     return note;
   }
 
-  // The one update button (macOS): what it shows now, and what a click does.
+  // The unified update button across all OSes: what it shows now, and what a click does.
   const oneUpdate = updateControl({
     updating,
     staged: staged?.version ?? null,
@@ -3289,9 +3895,9 @@ export default function App() {
     },
     { id: "full-capacity", name: "Full Capacity Mode", hint: "Enable unrestricted file & shell access", run: () => fullCapacity() },
     { id: "discuss", name: discuss ? "Disable Discuss Mode" : "Enable Discuss Mode", hint: "Multi-round debate", run: () => toggleDiscuss(!discuss) },
-    { id: "theme-glass", name: "Theme: visionOS Glass", hint: "Frosted translucent glass", run: () => setPrefs((p) => ({ ...p, theme: "glass" })) },
-    { id: "theme-retro84", name: "Theme: Retro '84", hint: "Neon grid, scanlines, glow", run: () => setPrefs((p) => ({ ...p, theme: "retro84" })) },
-    { id: "theme-netrunner", name: "Theme: Netrunner", hint: "Black, neon green, cyberpunk", run: () => setPrefs((p) => ({ ...p, theme: "netrunner" })) },
+    { id: "theme-glass", name: "Theme: GlassOS", hint: "Translucent spatial panes and liquid glass", run: () => setPrefs((p) => ({ ...p, theme: "glass" })) },
+    { id: "theme-retro84", name: "Theme: Retro '84", hint: "Synthwave CRT, neon frames and terminal readouts", run: () => setPrefs((p) => ({ ...p, theme: "retro84" })) },
+    { id: "theme-netrunner", name: "Theme: Netrunner", hint: "Tactical cyberdeck HUD and dense telemetry", run: () => setPrefs((p) => ({ ...p, theme: "netrunner" })) },
   ], [current, discuss, members, openUsage, requestingStatus]);
 
   // Spoken commands: "Consilium, open settings", "Computer, open Safari", "Consilium, stop".
@@ -3369,10 +3975,12 @@ export default function App() {
         <div className="brand">
           <img src="/icon.png" alt="" className="brand-icon" />
           <div>
-            <div className="brand-name">Consilium</div>
+            <div className="brand-name">
+              Consilium
+              <span className="brand-version" title={`Consilium version ${__APP_VERSION__}`}>v{__APP_VERSION__}</span>
+            </div>
             <div className="brand-tagline">A council of minds</div>
           </div>
-          {updatePhase && !ONE_UPDATE_CONTROL && <UpdateEmblem phase={updatePhase} version={downloadingVersion} className="brand-update" />}
           {downloadingUpdate && (
             <span className="visually-hidden" role="status">
               {updateEmblemLabel("downloading", downloadingVersion)}
@@ -3382,18 +3990,7 @@ export default function App() {
         <button title="Start a new, empty conversation with the council" className="btn primary wide" onClick={newConversation}>
           + New conversation
         </button>
-        <nav className="conversations">
-          {conversations.map((c) => (
-            <button
-              key={c.id}
-              className={`conv ${c.id === current ? "active" : ""}`}
-              onClick={() => setCurrent(c.id)}
-              title={c.title}
-            >
-              {c.title}
-            </button>
-          ))}
-        </nav>
+        <ConversationList conversations={conversations} current={current} onSelect={setCurrent} onSyncChanged={refreshList} />
         <button
           type="button"
           className="link danger-link delete-all-conversations"
@@ -3450,45 +4047,68 @@ export default function App() {
                   agent={a}
                   onSetup={setupAgent}
                   onRetry={retryAgent}
+                  onPowerChanged={refreshAgents}
+                  conversation={current}
+                  onError={(e) => setError(e)}
                   check={checks[a.id]}
                   forecast={forecast}
                   claudeResets={claudeResets}
                   isWorking={isWorking}
                   isFrozen={isFrozen}
                   load={agentLoad}
+                  onControlsClose={() => {
+                    setOpenModelPicker(null);
+                    setOpenAccessPicker(null);
+                    setPickerAnchorRect(null);
+                  }}
                   controls={<>
                   <button
                     type="button"
-                    className="link"
+                    role="menuitem"
+                    className="council-control-action power"
                     disabled={!current}
                     onClick={() => void toggleOn(a.id)}
                     title={off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat: it won't be asked here, even when @mentioned or by auto-continue`}
                     aria-label={off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat`}
-                    style={{ color: off ? "#2e9d4f" : "#d64545", fontSize: 11, lineHeight: 1, padding: "1px 4px", flex: "none" }}
+                    style={{ color: off ? "#2e9d4f" : "#d64545" }}
                   >
-                    {off ? "\u25B6" : "\u25A0"}
+                    <span className="council-control-icon" aria-hidden="true">{off ? "\u25B6" : "\u25A0"}</span>
+                    <span className="council-control-text">
+                      <b>{off ? "Start in this chat" : "Stop in this chat"}</b>
+                      <small>{off ? "Include this AI again" : "Pause without removing it"}</small>
+                    </span>
                   </button>
 
                   <button
                     type="button"
-                    className="link model-picker-btn"
+                    role="menuitem"
+                    className="council-control-action model-picker-btn"
                     onClick={(e) => toggleModelPicker(a.id, e.currentTarget)}
                     title={`Model: ${a.model || "Default"} (click to choose model)`}
                     aria-label={`Model picker for ${a.name}`}
-                    style={{ color: "#3b82f6", fontSize: 10, lineHeight: 1, padding: "1px 4px", flex: "none" }}
                   >
-                    {"\u25C6"}
+                    <span className="council-control-icon model" aria-hidden="true">{"\u25C6"}</span>
+                    <span className="council-control-text">
+                      <b>Model</b>
+                      <small>{a.model || "Default model"}</small>
+                    </span>
+                    <span className="council-control-caret" aria-hidden="true">‹</span>
                   </button>
 
                   <button
                     type="button"
-                    className="link access-picker-btn"
+                    role="menuitem"
+                    className="council-control-action access-picker-btn"
                     onClick={(e) => toggleAccessPicker(a.id, e.currentTarget)}
                     title={`Access: ${ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access} (click to choose access level)`}
                     aria-label={`Access picker for ${a.name}`}
-                    style={{ color: "#22c55e", fontSize: 10, lineHeight: 1, padding: "1px 4px", flex: "none" }}
                   >
-                    {"\u25CF"}
+                    <span className="council-control-icon access" aria-hidden="true">{"\u25CF"}</span>
+                    <span className="council-control-text">
+                      <b>Access</b>
+                      <small>{ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access}</small>
+                    </span>
+                    <span className="council-control-caret" aria-hidden="true">‹</span>
                   </button>
 
                   {openModelPicker === a.id && pickerAnchorRect &&
@@ -3643,7 +4263,7 @@ export default function App() {
           </div>
         </div>
         <div className="sidebar-foot">
-        <ResourcePressureGauge pressure={pressure} names={agentNames} />
+        <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} />
         {prefs.backdrop.enabled && (
           <button type="button" className="btn ghost small-btn" title="Cycle the performance backdrop (Ctrl+Shift+M)"
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>
@@ -3682,17 +4302,6 @@ export default function App() {
         className={`main ${wallpaper && prefs.bingWallpaper && !prefs.backdrop.enabled ? "has-wallpaper" : ""}`}
         style={wallpaper && prefs.bingWallpaper ? ({ "--bing-wallpaper": `url(${wallpaper.data_url})` } as React.CSSProperties) : undefined}
       >
-        {update && !ONE_UPDATE_CONTROL && (
-          <div className="banner">
-            Consilium {update.latest} {update.unreleased ? "is on GitHub, with no installer yet" : "is available"} (you have {update.current}).
-            <button title="Open the new version on GitHub" className="link" onClick={() => openUrl(update.url)}>
-              {update.unreleased ? "View on GitHub" : "View release"}
-            </button>
-            <button title="Hide this notice until the next check" className="link" onClick={() => setUpdate(null)}>
-              Later
-            </button>
-          </div>
-        )}
         <header className="topbar">
           <div className="title-block">
             {meta
@@ -3719,12 +4328,24 @@ export default function App() {
                   + Add project folder
                 </button>
               )}
-              <ProjectVersions workspace={meta?.workspace ?? council?.default_workspace ?? null} />
+              <ProjectVersions workspace={council?.default_workspace ?? meta?.workspace ?? null} />
               <CiBadge workspace={meta?.workspace ?? council?.default_workspace ?? null} />
             </div>
           </div>
           <div className="topbar-actions">
             <div className="topbar-status">
+              {Object.values(reconnectSync).map((status) => (
+                <span
+                  key={status.node}
+                  className={`reconnect-sync reconnect-sync-${status.phase}`}
+                  title={status.detail}
+                  role="status"
+                >
+                  <span className="reconnect-sync-icon" aria-hidden="true">{status.phase === "failed" ? "!" : "↻"}</span>
+                  <span>{status.peer}: {status.phase === "syncing" ? "Syncing…" : status.phase === "complete" ? "Sync complete" : "Sync failed"}</span>
+                </span>
+              ))}
+              <ReleaseBuildBadge onFinished={() => void checkForUpdate(true, updateHooks).then(setUpdate).catch(() => undefined)} />
               <MessagingIndicator />
               <LinkIndicator onConnectedCount={prefs.backdrop.enabled && prefs.backdrop.mode === "rain" ? setMeshPeers : undefined} onStatus={setLinkStatus} />
               {wallpaper && prefs.bingWallpaper && wallpaper.title && (
@@ -3840,7 +4461,6 @@ export default function App() {
           <TaskBoardPanel
             key={current}
             conversation={current}
-            changeKey={events.length}
             people={[{ id: "human", name: "You" }, ...members.map((m) => ({ id: m.id, name: m.name }))]}
           />
         </div>
@@ -3860,7 +4480,7 @@ export default function App() {
               <p>
                 Anything that reaches this chat can propose a command, such as a pasted log or a web page an AI
                 reads, and it will run without you seeing it first. Only this chat is affected: every new chat
-                starts with auto-run off. Turn it off any time with the red Auto-run button next to Request App Update.
+                starts with auto-run off. Turn it off any time with the red Auto-run button above the message box.
               </p>
               <div className="autorun-buttons">
                 <button type="button" className="btn deny" onClick={() => setAutoRunAsk(null)}>Cancel</button>
@@ -3900,9 +4520,22 @@ export default function App() {
               )}
             </div>
           )}
-          {events.map((e) =>
+          {windowStart > 0 && (
+            <div className="earlier-messages">
+              <button
+                type="button"
+                className="btn small-btn"
+                onClick={showEarlier}
+                title="Long conversations open on their newest messages so the window stays fast. Nothing is deleted."
+              >
+                Show earlier messages
+              </button>
+              <span className="muted small">{num(windowStart)} earlier {windowStart === 1 ? "entry is" : "entries are"} not drawn</span>
+            </div>
+          )}
+          {visibleEvents.map((e) =>
             e.kind === "message" ? (
-              <article key={e.id} className={`msg from-${e.sender}`}>
+              <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}>
                 <div className="msg-head">
                   <span className="who">{senderName(e.sender, agents, e.via)}</span>
                   {e.to.length > 0 && e.sender === "human" && (
@@ -3928,6 +4561,26 @@ export default function App() {
                   >
                     ↩
                   </button>
+                  {e.sender === "human" && current && (
+                    <button
+                      type="button"
+                      className={`msg-delete${armedDelete === e.id ? " armed" : ""}`}
+                      title={armedDelete === e.id
+                        ? "Click again to delete. The AIs will disregard this message and drop the unfinished tasks it started."
+                        : "Delete this message: the AIs disregard it and drop the unfinished tasks it started"}
+                      aria-label={armedDelete === e.id ? "Confirm deleting this message" : "Delete this message"}
+                      onClick={() => {
+                        if (armedDelete !== e.id) { setArmedDelete(e.id); return; }
+                        setArmedDelete(null);
+                        const conversation = current;
+                        api.removeMessage(conversation, e.id)
+                          .then(() => { markDeleted(e.id); setEvents((prev) => prev.filter((item) => item.id !== e.id)); })
+                          .catch((err) => setError(String(err)));
+                      }}
+                    >
+                      {armedDelete === e.id ? "Delete?" : "🗑"}
+                    </button>
+                  )}
                   {e.usage && e.usage.total_tokens > 0 && (
                     <span
                       className="tokens-tag"
@@ -3940,13 +4593,7 @@ export default function App() {
                   )}
                 </div>
                 {e.attachments && e.attachments.length > 0 && (
-                  <div className="attachments">
-                    {e.attachments.map((a) => (
-                      <button key={a.path} className="attachment" title={`Open ${a.name}`} onClick={() => current && api.openAttachment(current, a).catch((err) => setError(String(err)))}>
-                        {attachmentIcon(a.kind)} {a.name} <small>{fileSize(a.size)}</small>
-                      </button>
-                    ))}
-                  </div>
+                  current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
                 )}
                 <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} />
                 {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
@@ -3990,11 +4637,25 @@ export default function App() {
 
         <div ref={thinkingSlotRef} className={`thinking-slot${hasReportedProgress ? " has-workers" : ""}`}>
           {hasProgress && (
-            <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}>
+            <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}
+              style={leadActivityColor ? ({ "--activity": leadActivityColor } as CSSProperties) : undefined}>
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
-                <div className="thinking-title">Explainability</div>
-                <TypedText text={thinking ?? "Working"} enabled={typedActivity} />
+                <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
+                {activityChips.length > 0 && (
+                  <div className="activity-chips">
+                    {activityChips.map((chip) => (
+                      <span key={chip.key} className={`activity-chip activity-${chip.group.id}`}
+                        style={{ "--activity": chip.group.color } as CSSProperties}
+                        title={`${chip.name}: ${chip.group.label}`}>
+                        <span className="activity-dot" aria-hidden="true" />
+                        {chip.name} · {chip.label}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {/* Every theme types the Explainability line out at Netrunner's pace (reduced motion turns it off). */}
+                <TypedText text={thinking ?? "Working"} enabled />
                 {turn && turn.rounds > 1 ? ` · round ${turn.round} of ${turn.rounds}` : ""}
                 <span className="cursor" aria-hidden="true">▍</span>
               </div>
@@ -4025,79 +4686,65 @@ export default function App() {
               autoRun={!!council?.auto_run_commands || chatAutoRun}
             />
           )}
-          <div className="composer-controls collapsible-ask">
-            <span className="section-label">Ask</span>
-            {members.map((a) => (
-              <label
-                key={a.id}
-                className={`chip chip-${a.id} ${targets.includes(a.id) ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}`}
-                title={isExhausted(a) ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.` : undefined}
-              >
-                <input type="checkbox" checked={targets.includes(a.id)} onChange={() => toggleTarget(a.id)} />
-                {a.name}
-                {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
-              </label>
-            ))}
+          <div className="composer-controls collapsible-ask composer-feature-bar">
+            {/* The AI chips stay visible even with the advanced controls hidden. */}
+            <>
+                <span className="section-label">Ask</span>
+                {members.map((a) => (
+                  <label
+                    key={a.id}
+                    className={`chip chip-${a.id} ${targets.includes(a.id) ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}`}
+                    title={isExhausted(a) ? `${a.name} is out of usage, so it's switched off until its limit resets. Click to ask it anyway.` : undefined}
+                  >
+                    <input type="checkbox" checked={targets.includes(a.id)} onChange={() => toggleTarget(a.id)} />
+                    {a.name}
+                    {!readyIds.has(a.id) && <span className="chip-warn" title={a.hint}>!</span>}
+                  </label>
+                ))}
+            </>
             <span className="spacer" />
+            {(prefs.showComposerTools || totalUnanswered > 0) && (
+              <button
+                type="button"
+                className="btn small respond-request"
+                disabled={totalUnanswered === 0}
+                onClick={jumpToNextRequest}
+                title={totalUnanswered ? `Scroll to the next request or command waiting for you in the chat (${totalUnanswered} waiting); press again for the one after` : "No unanswered requests"}
+              >
+                Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
+              </button>
+            )}
+            <button
+              ref={featureRequestTrigger}
+              type="button"
+              className="btn small add-feature"
+              onClick={() => {
+                setFeatureRequestError("");
+                setShowFeatureRequest(true);
+              }}
+              title="Describe a new button or feature and send it to the council to build"
+              aria-haspopup="dialog"
+            >
+              <span aria-hidden="true">＋</span> Add Button/Feature
+            </button>
+            <UpdateMenu
+              workspace={meta?.workspace ?? council?.default_workspace ?? null}
+              canAsk={Boolean(current && members.length)}
+              onFocusProjects={focusProjects}
+              onRequestConsiliumUpdate={() => void requestUpdate()}
+              onUpdateAll={updateAllProjects}
+            >
             <button
               type="button"
-              className="btn small respond-request"
-              disabled={totalUnanswered === 0}
-              onClick={jumpToNextRequest}
-              title={totalUnanswered ? `Scroll to the next request or command waiting for you in the chat (${totalUnanswered} waiting); press again for the one after` : "No unanswered requests"}
+              className={`btn small update-control update-control-${oneUpdate.tone}`}
+              disabled={!oneUpdate.action || requestingUpdate}
+              onClick={() => void useOneUpdate()}
+              title={oneUpdate.title}
             >
-              Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
+              <UpdateEmblem phase={oneUpdate.emblem} version={downloadingVersion} />
+              <span>{oneUpdate.label}</span>
             </button>
-            {ONE_UPDATE_CONTROL ? (
-              <button
-                type="button"
-                className={`btn small update-control update-control-${oneUpdate.tone}`}
-                disabled={!oneUpdate.action || requestingUpdate}
-                onClick={() => void useOneUpdate()}
-                title={oneUpdate.title}
-              >
-                <UpdateEmblem phase={oneUpdate.emblem} version={downloadingVersion} />
-                <span>{oneUpdate.label}</span>
-              </button>
-            ) : (
-              <>
-              <button
-                type="button"
-                className="btn small request-update"
-                disabled={updating || requestingUpdate || (!staged && !stagedUi && (!current || !members.length))}
-                onClick={requestUpdate}
-                title={
-                  staged
-                    ? `Install ${staged.version} now (pauses the AIs and restarts; their work resumes after)`
-                    : stagedUi
-                      ? "Load the staged screen update in place, with no restart"
-                      : "Nothing is staged: ask the AIs to find, build and stage the next update"
-                }
-              >
-                {requestingUpdate ? "Requesting…" : "Request App Update"}
-              </button>
-              {stagedUi && !staged && (
-                <button
-                  className="btn small update-now"
-                  disabled={updating}
-                  onClick={applyUi}
-                  title="Load the new screen in place, with no restart. The AIs keep working; if the new screen doesn't start, the previous one comes back by itself."
-                >
-                  {updating ? "Applying…" : "Apply Now · instant"}
-                </button>
-              )}
-              {staged && (
-                <button
-                  className="btn small update-now"
-                  disabled={updating}
-                  onClick={updateNow}
-                  title={`Pause the AIs, install ${staged.version} (now ${staged.current}) and restart. Their work resumes after the restart.`}
-                >
-                  {updating ? "Updating…" : `Update Now · ${staged.version}`}
-                </button>
-              )}
-              </>
-            )}
+            </UpdateMenu>
             {current && chatAutoRun && (
               <button
                 type="button"
@@ -4122,29 +4769,35 @@ export default function App() {
                 Auto-run / auto-approve off · turn on
               </button>
             )}
-            <button
-              className={`btn small voice-toggle ${voice ? "on" : ""}`}
-              onClick={() => switchVoice(!voice)}
-              disabled={!current}
-              title={voice ? "Back to reading and typing; the AIs write normally again" : "Speak to the council and hear the AIs' replies read aloud; the AIs switch to short spoken answers"}
-            >
-              {voice ? "Switch to Text Chat" : "Switch to Voice Chat"}
-            </button>
-            <label className={`chip ${discuss ? "on" : ""}`} title="Let the AIs respond to each other for several rounds">
-              <input type="checkbox" checked={discuss} onChange={(e) => toggleDiscuss(e.target.checked)} />
-              Discuss
-            </label>
-            {discuss && (
-              <label className="rounds">
-                rounds
-                <input
-                  type="number"
-                  min={2}
-                  max={8}
-                  value={rounds}
-                  onChange={(e) => setRounds(Math.max(2, Math.min(8, Number(e.target.value) || 2)))}
-                />
-              </label>
+            {(prefs.showComposerTools || voice) && (
+              <button
+                className={`btn small voice-toggle ${voice ? "on" : ""}`}
+                onClick={() => switchVoice(!voice)}
+                disabled={!current}
+                title={voice ? "Back to reading and typing; the AIs write normally again" : "Speak to the council and hear the AIs' replies read aloud; the AIs switch to short spoken answers"}
+              >
+                {voice ? "Switch to Text Chat" : "Switch to Voice Chat"}
+              </button>
+            )}
+            {prefs.showComposerTools && (
+              <>
+                <label className={`chip ${discuss ? "on" : ""}`} title="Let the AIs respond to each other for several rounds">
+                  <input type="checkbox" checked={discuss} onChange={(e) => toggleDiscuss(e.target.checked)} />
+                  Discuss
+                </label>
+                {discuss && (
+                  <label className="rounds">
+                    rounds
+                    <input
+                      type="number"
+                      min={2}
+                      max={8}
+                      value={rounds}
+                      onChange={(e) => setRounds(Math.max(2, Math.min(8, Number(e.target.value) || 2)))}
+                    />
+                  </label>
+                )}
+              </>
             )}
           </div>
           {pending.length > 0 && (
@@ -4217,11 +4870,11 @@ export default function App() {
               </div>
             </div>
           )}
-          <PersonaChips value={persona} onChange={setPersona} />
+          {prefs.showComposerTools && <PersonaChips value={persona} onChange={setPersona} />}
           <div className="composer-row">
             <DraftBox
               ref={draftBox}
-              initial={IN_APP ? "" : demoDraft}
+              initial={IN_APP ? RESUME?.draft ?? "" : demoDraft}
               onEmptyChange={setDraftEmpty}
               onSend={() => sendRef.current()}
               onPasteFiles={(files) => attachPastedRef.current(files)}
@@ -4265,6 +4918,122 @@ export default function App() {
         </Suspense>
       )}
 
+      {wallpaperPeek && prefs.bingWallpaper && (
+        <aside
+          className={`wallpaper-peek ${wallpaperPeek.status}`}
+          role="status"
+          aria-live="polite"
+          onMouseEnter={() => window.clearTimeout(wallpaperPeekTimer.current)}
+          onMouseLeave={() => {
+            if (wallpaperPeek.status === "loading") return;
+            wallpaperPeekTimer.current = window.setTimeout(() => setWallpaperPeek(null), 2500);
+          }}
+        >
+          <button type="button" className="wallpaper-peek-close" aria-label="Close preview" onClick={() => setWallpaperPeek(null)}>
+            ×
+          </button>
+          <div className="wallpaper-peek-frame">
+            {wallpaperPeek.status === "ready" && wallpaper ? (
+              <img src={wallpaper.data_url} alt={wallpaper.title ?? "Current Bing wallpaper"} />
+            ) : (
+              <div className="wallpaper-peek-placeholder">
+                {wallpaperPeek.status === "failed" ? "Couldn't load this day's wallpaper" : "Loading…"}
+              </div>
+            )}
+          </div>
+          <div className="wallpaper-peek-meta">
+            <div className="wallpaper-peek-day">
+              {wallpaperDayLabel(wallpaperPeek.index)} · {wallpaperPeek.index + 1} of {BING_MAX_INDEX + 1}
+            </div>
+            {wallpaperPeek.status === "ready" && wallpaper && (
+              <>
+                <div className="wallpaper-peek-title">{wallpaper.title ?? formatBingDate(wallpaper.date)}</div>
+                <div className="wallpaper-peek-sub">
+                  {formatBingDate(wallpaper.date)}
+                  {wallpaper.copyright ? ` · ${wallpaper.copyright}` : ""}
+                </div>
+              </>
+            )}
+          </div>
+        </aside>
+      )}
+      {showFeatureRequest && (
+        <div className="modal-backdrop feature-request-backdrop" onClick={closeFeatureRequest}>
+          <form
+            className="modal feature-request-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="feature-request-title"
+            onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                closeFeatureRequest();
+                return;
+              }
+              if (event.key !== "Tab") return;
+              const focusable = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+                'input:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
+              )).filter((element) => !element.hasAttribute("hidden"));
+              const next = wrappedFocusIndex(
+                focusable.indexOf(document.activeElement as HTMLElement),
+                focusable.length,
+                event.shiftKey,
+              );
+              if (next >= 0) {
+                event.preventDefault();
+                focusable[next].focus();
+              }
+            }}
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitFeatureRequest();
+            }}
+          >
+            <h2 id="feature-request-title">Add Button/Feature</h2>
+            <p className="muted small">
+              Describe what should appear and how it should behave. Add sends the request to every council member with usage available.
+            </p>
+            <label className="feature-request-field">
+              <span>Name</span>
+              <input
+                autoFocus
+                value={featureName}
+                maxLength={FEATURE_NAME_MAX}
+                disabled={featureRequestBusy}
+                onChange={(event) => setFeatureName(event.target.value)}
+                placeholder="Example: Compare Branches"
+              />
+            </label>
+            <label className="feature-request-field">
+              <span>Description</span>
+              <textarea
+                value={featureDescription}
+                maxLength={FEATURE_DESCRIPTION_MAX}
+                disabled={featureRequestBusy}
+                onChange={(event) => setFeatureDescription(event.target.value)}
+                placeholder="What it should do, where it belongs, and any interaction or visual details…"
+                rows={6}
+              />
+            </label>
+            <div className="feature-request-count muted small">
+              {featureDescription.length.toLocaleString()} / {FEATURE_DESCRIPTION_MAX.toLocaleString()}
+            </div>
+            {featureRequestError && <p className="error small" role="alert">{featureRequestError}</p>}
+            <div className="row end">
+              <button type="button" className="btn ghost" disabled={featureRequestBusy} onClick={closeFeatureRequest}>Cancel</button>
+              <button
+                type="submit"
+                className="btn primary"
+                disabled={featureRequestBusy || !featureName.trim() || !featureDescription.trim()}
+              >
+                {featureRequestBusy ? "Sending…" : "Add"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
       {showSettings && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
@@ -4299,6 +5068,14 @@ export default function App() {
             <label className="toggle">
               <input
                 type="checkbox"
+                checked={prefs.showComposerTools}
+                onChange={(e) => setPrefs({ ...prefs, showComposerTools: e.target.checked })}
+              />
+              Show persona and advanced chat controls (voice and discussion)
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
                 checked={prefs.bingWallpaper}
                 onChange={(e) => setPrefs({ ...prefs, bingWallpaper: e.target.checked })}
               />
@@ -4310,10 +5087,34 @@ export default function App() {
                   type="button"
                   className="btn small-btn"
                   title="Download and apply today's wallpaper from Bing automatically"
-                  onClick={() => setWallpaperRefresh((request) => request + 1)}
+                  onClick={() => {
+                    setWallpaperIndex(0);
+                    setWallpaperRefresh((request) => request + 1);
+                  }}
                 >
                   🔄 Download & Apply Today's Wallpaper
                 </button>
+                <div className="wallpaper-nav" role="group" aria-label="Browse Bing wallpapers">
+                  <button
+                    type="button"
+                    className="btn small-btn"
+                    disabled={wallpaperIndex >= BING_MAX_INDEX}
+                    title="Show the previous day's Bing wallpaper"
+                    onClick={() => stepWallpaper("prev")}
+                  >
+                    ‹ Previous
+                  </button>
+                  <span className="muted small wallpaper-nav-day">{wallpaperDayLabel(wallpaperIndex)}</span>
+                  <button
+                    type="button"
+                    className="btn small-btn"
+                    disabled={wallpaperIndex <= 0}
+                    title="Show the next (newer) Bing wallpaper"
+                    onClick={() => stepWallpaper("next")}
+                  >
+                    Next ›
+                  </button>
+                </div>
                 {wallpaper && (
                   <span className="muted small">
                     {wallpaper.title ? `Active: ${wallpaper.title}` : `Active: ${wallpaper.date}`}
@@ -4536,6 +5337,14 @@ export default function App() {
             <label className="toggle">
               <input
                 type="checkbox"
+                checked={prefs.autoApplyUi}
+                onChange={(e) => setPrefs({ ...prefs, autoApplyUi: e.target.checked })}
+              />
+              Apply screen-only updates by themselves, with no restart (waits until you pause; your chat and draft stay)
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
                 checked={council?.auto_install_updates ?? true}
                 onChange={(e) => {
                   const on = e.target.checked;
@@ -4574,14 +5383,14 @@ export default function App() {
               </span>
             </div>
             {downloadError && <p className="error small" role="status">{downloadError}</p>}
-            {!ONE_UPDATE_CONTROL && <div className="row wrap">
+            <div className="row wrap">
               <button className="btn ghost" disabled={requestingInstallers} onClick={() => void buildInstallers()}>
                 {requestingInstallers ? "Requesting installer builds…" : "Build draft installers"}
               </button>
               <button className="link" onClick={() => openUrl("https://github.com/Ag3nt47/consilium-ai/actions/workflows/release.yml")}>
                 Installer builds
               </button>
-            </div>}
+            </div>
             {installerRequest && (
               <p className="muted small" role="status">
                 {installerRequest.message}{" "}
@@ -4596,6 +5405,27 @@ export default function App() {
                 ? "The app installs the update and restarts automatically after running commands finish."
                 : "Click Update Now when the installer is ready."}
             </p>
+            {offlineUpdates && (offlineUpdates.items.length > 0 || offlineUpdates.error) && (
+              <div className="settings-note" role="status">
+                <strong>Offline local-AI updates</strong>
+                {offlineUpdates.error ? (
+                  <p className="error small">{offlineUpdates.error}</p>
+                ) : (
+                  <>
+                    <p className="muted small">
+                      {offlineUpdates.pending + offlineUpdates.publishing + offlineUpdates.failed} waiting or retrying;{" "}
+                      {offlineUpdates.published} pushed as {offlineUpdates.published === 1 ? "a PR" : "PRs"}. Exact commits stay queued across restarts and reconnects.
+                    </p>
+                    {offlineUpdates.items.slice(-3).map((item) => (
+                      <p className="muted small" key={`${item.commit}-${item.branch}`}>
+                        <code>{item.commit}</code> · {item.state} · {item.detail}{" "}
+                        {item.pr_url && <button className="link" onClick={() => openUrl(item.pr_url!)}>Open PR</button>}
+                      </p>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
             <p className="muted small">
               Conversations stay on this computer. CLI agents use their provider's existing sign-in.
               Optional API-agent keys are stored locally.
@@ -4681,6 +5511,9 @@ export default function App() {
                       {a.company} · {a.tool}
                       {a.version ? ` · ${a.version}` : ""}
                     </span>
+                    {a.local_power && (
+                      <LocalPowerButton agent={a} compact conversation={current} onChanged={refreshAgents} onError={(e) => setError(e)} />
+                    )}
                     {a.custom && (
                       <button
                         title="Delete this AI you added, and its saved key"

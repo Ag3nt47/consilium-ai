@@ -42,14 +42,23 @@ test("valid materials get bounded display and export metadata", () => {
   assert.equal(exported.content, preview);
 });
 
-test("SVG, Markdown, JSON and text remain passive and export in their native formats", () => {
+test("SVG, Markdown, JSON, text and website links remain passive and export in their native formats", () => {
   const svg = parseMaterial(material({ format: "svg", content: '<svg xmlns="http://www.w3.org/2000/svg"><rect width="20" height="10"/></svg>' }));
   assert.equal(svg.ok, true);
   assert.equal(materialDownload(svg.material).mime, "image/svg+xml;charset=utf-8");
 
-  const markdown = parseMaterial(material({ format: "markdown", content: "# Safe\n\n- one" }));
+  const markdown = parseMaterial(material({
+    format: "markdown",
+    content: "# Safe <script>alert(1)</script>\n\n- **one**\n- two\n\n| Name | Value |\n| --- | ---: |\n| CPU | `42%` |\n\n> Quoted\n\n```js\nconst safe = true;\n```",
+  }));
   assert.equal(markdown.ok, true);
-  assert.match(materialPreviewDocument(markdown.material), /# Safe/);
+  const markdownPreview = materialPreviewDocument(markdown.material);
+  assert.match(markdownPreview, /<h1>Safe &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/h1>/);
+  assert.match(markdownPreview, /<ul><li><strong>one<\/strong><\/li><li>two<\/li><\/ul>/);
+  assert.match(markdownPreview, /<table><thead><tr><th>Name<\/th><th>Value<\/th>/);
+  assert.match(markdownPreview, /<blockquote>Quoted<\/blockquote>/);
+  assert.match(markdownPreview, /<pre class="markdown-code"><code data-language="js">const safe = true;/);
+  assert.doesNotMatch(markdownPreview, /<script>alert/);
 
   const json = parseMaterial(material({ format: "json", content: { labels: ["A"], values: [4] } }));
   assert.equal(json.ok, true);
@@ -58,6 +67,25 @@ test("SVG, Markdown, JSON and text remain passive and export in their native for
   const text = parseMaterial(material({ format: "text", content: "<b>shown literally</b>" }));
   assert.equal(text.ok, true);
   assert.match(materialPreviewDocument(text.material), /&lt;b&gt;shown literally&lt;\/b&gt;/);
+
+  const link = parseMaterial(material({ format: "link", content: "https://example.com/demo?q=1" }));
+  assert.equal(link.ok, true);
+  assert.equal(link.material.content, "https://example.com/demo?q=1");
+  assert.match(materialPreviewDocument(link.material), /https:\/\/example\.com\/demo\?q=1/);
+  assert.equal(materialDownload(link.material).mime, "text/plain;charset=utf-8");
+  for (const content of [
+    "http://example.com",
+    "javascript:alert(1)",
+    "https://user:pass@example.com/",
+    "https://localhost/admin",
+    "https://127.0.0.1/admin",
+    "https://[::1]/admin",
+    "https://router.local/admin",
+  ]) {
+    const rejected = parseMaterial(material({ format: "link", content }));
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.error, /public HTTPS URL/);
+  }
 });
 
 test("active code, navigation, network loads and malformed SVG are rejected", () => {
@@ -159,22 +187,57 @@ test("invalid envelopes and oversized content fail without partial rendering", (
 
 test("chat integration keeps preview explicit, sandboxed, persistent and exportable", async () => {
   const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
-  const [card, app, api, backend, prompt, capabilitySource] = await Promise.all([
+  const [card, app, api, backend, prompt, capabilitySource, tauriConfigSource] = await Promise.all([
     read("src/MaterialCard.tsx"),
     read("src/App.tsx"),
     read("src/api.ts"),
     read("src-tauri/src/lib.rs"),
     read("src-tauri/src/prompt.rs"),
     read("src-tauri/capabilities/default.json"),
+    read("src-tauri/tauri.conf.json"),
   ]);
   const capability = JSON.parse(capabilitySource);
+  const tauriConfig = JSON.parse(tauriConfigSource);
   assert.match(card, /useState\(false\)/);
   assert.match(card, /sandbox=""/);
   assert.match(card, /referrerPolicy="no-referrer"/);
+  assert.match(card, /Open window/);
+  assert.match(card, /Load live/);
+  assert.match(card, /Unload live/);
+  assert.match(card, /src=\{material\.content\}/);
+  assert.match(card, /LIVE_FRAME_SANDBOX/);
+  assert.match(card, /allow-scripts/);
+  assert.match(card, /referrerPolicy="no-referrer"/);
+  assert.match(card, /createPortal/);
+  assert.match(card, /api\.openExternalUrl\(material\.content\)/);
   assert.match(card, /api\.saveMaterial\(path, download\.content\)/);
   assert.match(app, /isMaterialLanguage\(fence\.lang\)/);
   assert.match(api, /invoke<void>\("save_material"/);
   assert.match(backend, /materials::save_material/);
+  assert.match(backend, /open_external_url/);
   assert.match(prompt, /one closed `material` fence/);
+  assert.match(prompt, /SVG for pictures, diagrams, and offline maps/);
+  assert.match(prompt, /external website or live map/);
+  assert.match(prompt, /explicitly clicks Load live/);
   assert.ok(capability.permissions.includes("dialog:allow-save"));
+  assert.match(tauriConfig.app.security.csp, /frame-src 'self' https:/);
+});
+
+test("generated and attached pictures and documents render inside chat with bounded previews", async () => {
+  const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
+  const [attachments, app, api, backend, attachBackend] = await Promise.all([
+    read("src/ChatAttachments.tsx"),
+    read("src/App.tsx"),
+    read("src/api.ts"),
+    read("src-tauri/src/lib.rs"),
+    read("src-tauri/src/attach.rs"),
+  ]);
+  assert.match(attachments, /IntersectionObserver/);
+  assert.match(attachments, /<img src=\{preview\.content\}/);
+  assert.match(attachments, /chat-document-preview/);
+  assert.match(app, /<ChatAttachments conversation=\{current\}/);
+  assert.match(api, /invoke<AttachmentPreview>\("preview_attachment"/);
+  assert.match(backend, /preview_attachment/);
+  assert.match(attachBackend, /MAX_PREVIEW_IMAGE_BYTES/);
+  assert.match(attachBackend, /that isn't one of this conversation's attachments/);
 });

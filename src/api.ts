@@ -1,4 +1,6 @@
+import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
+import type { CiStatus } from "./projects";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -20,6 +22,23 @@ export interface ModuleFiles {
   multiple: boolean;
   /** Lowercase extensions without a leading dot; empty accepts any file. */
   extensions: string[];
+}
+
+/** A folder in the workspace, as the update button's project chooser shows it. */
+export interface GithubProject {
+  path: string;
+  github: string;
+}
+
+export interface ProjectEntry {
+  name: string;
+  path: string;
+  repo: boolean;
+  /** `owner/name` when `origin` is on GitHub. */
+  github: string | null;
+  has_children: boolean;
+  /** For a main repository: its worktrees in the same folder. */
+  worktrees: string[];
 }
 
 /** A workflow a local module can launch through the ordinary council conversation. */
@@ -141,6 +160,7 @@ export interface LocalModelConfig {
 export const IN_APP = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export type TaskPriority = "high" | "normal" | "low";
+export type TaskEffort = "light" | "normal" | "heavy";
 
 /** One item on the conversation's shared task checklist. */
 export interface TaskItem {
@@ -149,6 +169,7 @@ export interface TaskItem {
   owner?: string | null;
   status: "todo" | "doing" | "blocked" | "done";
   priority?: TaskPriority;
+  effort?: TaskEffort;
   note?: string | null;
   by: string;
   updated: number;
@@ -169,6 +190,7 @@ export type TaskOp =
   | { op: "hand"; task: string; to: string }
   | { op: "reopen"; task: string }
   | { op: "priority"; task: string; priority: TaskPriority }
+  | { op: "effort"; task: string; effort: TaskEffort }
   | { op: "drop"; task: string };
 
 export type Sender = "human" | "gpt" | "claude" | string;
@@ -205,6 +227,13 @@ export interface Attachment {
   text_path?: string | null;
 }
 
+export interface AttachmentPreview {
+  kind: "image" | "text";
+  /** Data URL for an image, inert plain text for a document. */
+  content: string;
+  truncated: boolean;
+}
+
 export interface Conversation {
   id: string;
   title: string;
@@ -212,6 +241,27 @@ export interface Conversation {
   updated: number;
   /** Project folder the AIs may work in, subject to each AI's access level. */
   workspace: string | null;
+}
+
+/** Per-chat evidence from authenticated reconciliation, rather than transport connectivity alone. */
+export interface ConversationSyncStatus {
+  shared: boolean;
+  connected: boolean;
+  synced: boolean;
+}
+
+/** The canonical newest chat chosen after linked computers finish reconnect reconciliation. */
+export interface ReconnectFocus {
+  conversation: string;
+  updated: number;
+}
+
+/** Device reconnect and its bounded chat/task catch-up lifecycle. */
+export interface ReconnectSyncStatus {
+  node: string;
+  peer: string;
+  phase: "syncing" | "complete" | "failed";
+  detail: string;
 }
 
 /** How much an AI may do in a conversation's project folder. */
@@ -268,6 +318,19 @@ export interface AgentInfo {
   reset_known?: boolean;
   /** The model chosen in its council box (#29); null means the CLI's own default. */
   model?: string | null;
+  /** For a local model on this computer: "on", "off" (the default) or "starting". */
+  local_power?: "on" | "off" | "starting" | null;
+}
+
+export interface LocalPowerReport {
+  id: string;
+  state: "on" | "off" | "starting";
+  freed: string[];
+  need_mb: number;
+  available_mb: number;
+  short_by_mb: number | null;
+  top_apps: string[];
+  detail: string;
 }
 
 /** One model in an AI's council-box picker (#29). */
@@ -301,7 +364,10 @@ export interface UsageStatus {
   model?: UsageMeterInfo | null;
   /** The AI's whole plan, across its models. */
   overall?: UsageMeterInfo | null;
+  /** Usage resets granted to the account and not yet used, when its CLI reports them. */
+  resets_available?: number | null;
 }
+
 
 /** codex-reset.com's unofficial forecast of the next global Codex usage reset. */
 export interface ResetForecast {
@@ -399,6 +465,14 @@ export interface SystemPressure {
   recommended_parallel_agents: number;
   /** Per-AI share of the PC (0-100), keyed by agent id; only AIs with a running process appear. */
   agents?: Record<string, number>;
+}
+
+/** Wi-Fi link quality for the sidebar bar; percent is 0-100 (red below 25, green above 75). */
+export interface WifiStatus {
+  connected: boolean;
+  percent: number;
+  rssi_dbm?: number | null;
+  link_mbps?: number | null;
 }
 
 /** Authenticated capacity report from one linked computer. */
@@ -672,6 +746,21 @@ export type FollowStatus = {
   detail: string | null;
 };
 
+export type OfflineUpdateStatus = {
+  pending: number;
+  publishing: number;
+  published: number;
+  failed: number;
+  items: {
+    commit: string;
+    branch: string;
+    state: "pending" | "publishing" | "published" | "failed" | string;
+    detail: string;
+    pr_url: string | null;
+  }[];
+  error: string | null;
+};
+
 /** e.g. "0.3.37 #812 (76debf3a1b2c)", or the version alone when the rest is unknown. */
 export function buildLabel(b: Build): string {
   if (!b.number) return b.version;
@@ -703,8 +792,11 @@ const appApi = {
   rename: (id: string, title: string) => invoke<Conversation>("rename_conversation", { id, title }),
   remove: (id: string) => invoke<void>("delete_conversation", { id }),
   removeAll: () => invoke<number>("delete_all_conversations"),
+  /** Deletes one of the human's messages: the AIs stop seeing it and unfinished tasks it started are dropped. */
+  removeMessage: (id: string, event: string) => invoke<void>("delete_message", { id, event }),
   exportMarkdown: (id: string) => invoke<string>("export_markdown", { id }),
   saveMaterial: (path: string, content: string) => invoke<void>("save_material", { path, content }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
   send: (id: string, text: string, targets: string[], rounds: number, interrupt = false, attachments: Attachment[] = []) =>
@@ -715,11 +807,13 @@ const appApi = {
   attachData: (id: string, name: string, data: number[]) => invoke<Attachment>("attach_data", { id, name, data }),
   attachClipboardImage: (id: string) => invoke<Attachment>("attach_clipboard_image", { id }),
   openAttachment: (id: string, attachment: Attachment) => invoke<void>("open_attachment", { id, attachment }),
+  previewAttachment: (id: string, attachment: Attachment) => invoke<AttachmentPreview>("preview_attachment", { id, attachment }),
   /** Opens an installed app by name, after the human confirms a spoken "open <app>". */
   openApp: (name: string) => invoke<void>("open_app", { name }),
   /** Runs command box `index` of AI message `eventId` once; its output goes to that AI as your message. */
   linkDiscoverLan: (includeLegacy = true) => invoke<string[]>("link_discover_lan", { includeLegacy }),
   linkStatus: () => invoke<LinkStatus>("link_status"),
+  conversationSyncStatus: () => invoke<Record<string, ConversationSyncStatus>>("get_conversation_sync_status"),
   bluetoothStatus: () => invoke<BluetoothStatus>("bluetooth_status"),
   bluetoothSetEnabled: (enabled: boolean) => invoke<BluetoothStatus>("bluetooth_set_enabled", { enabled }),
   bluetoothPairingBegin: (nodeId: string) => invoke<BluetoothPairingStatus>("bluetooth_pairing_begin", { nodeId }),
@@ -772,7 +866,14 @@ const appApi = {
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),
+  /** Builds made and installed while offline, retained until their exact commits reach a PR. */
+  offlineUpdateStatus: () => invoke<OfflineUpdateStatus>("offline_update_status"),
   requestPeerUpdate: () => invoke<number>("request_peer_update"),
+  /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
+  projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
+  githubProjects: (root: string) => invoke<GithubProject[]>("github_projects", { root }),
+  /** GitHub checks for the chooser's project rows (their status dots). */
+  ciStatusOf: (workspace: string, paths: string[]) => invoke<CiStatus[]>("ci_status_of", { workspace, paths }),
   /** Restarts Consilium on this computer, targeted linked computers, or all computers. */
   restartApp: (targets: string[]) => invoke<void>("restart_app", { targets }),
   /** Moves the link onto each route in turn, verifies it, and posts the results in the chat. */
@@ -857,6 +958,10 @@ const appApi = {
   addCustomAi: (name: string, baseUrl: string, model: string, local: boolean, key: string) =>
     invoke<string>("add_custom_ai", { name, baseUrl, model, local, key }),
   removeCustomAi: (id: string) => invoke<void>("remove_custom_ai", { id }),
+  localPowerOn: (id: string, force: boolean, conversation?: string | null) =>
+    invoke<LocalPowerReport>("local_power_on", { id, force, conversation: conversation ?? null }),
+  localPowerOff: (id: string, conversation?: string | null) =>
+    invoke<LocalPowerReport>("local_power_off", { id, conversation: conversation ?? null }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
   probeStrata: (baseUrl?: string) => invoke<StrataModel[]>("probe_strata", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
@@ -866,6 +971,8 @@ const appApi = {
     invoke<void>("set_local_model_host", { id, host }),
   /** Samples host PC CPU and memory pressure (0-100%). */
   systemPressure: () => invoke<SystemPressure>("system_pressure"),
+  /** Samples Wi-Fi link quality (0-100%). */
+  wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
   peerResources: () => invoke<Record<string, PeerResourceReport>>("get_peer_resources"),
   securityScanStatus: () => invoke<SecurityScanStatus>("security_scan_status"),
@@ -905,8 +1012,8 @@ const appApi = {
   uiUpdateApply: () => invoke<string>("ui_update_apply"),
   /** Tells the app this page started, so it isn't rolled back. */
   uiLoaded: () => invoke<string | null>("ui_loaded"),
-  /** Fetches today's Bing wallpaper metadata and image data URL. */
-  getDailyWallpaper: () => invoke<DailyWallpaper | null>("get_daily_wallpaper"),
+  /** Fetches the Bing wallpaper from `index` days ago (0 = today): metadata and image data URL. */
+  getDailyWallpaper: (index = 0) => invoke<DailyWallpaper | null>("get_daily_wallpaper", { index }),
   /** Reads the most recent session safety snapshot ledger. */
   sessionSafetyStatus: () => invoke<SafetyLedger | null>("session_safety_status"),
   /** Restores a repository's session safety snapshot (merges tracked stash and restores untracked files). */
@@ -932,6 +1039,8 @@ export interface DailyWallpaper {
   title?: string;
   copyright?: string;
   date: string;
+  /** Days before today (0 = today). */
+  index?: number;
 }
 
 export interface StagedUpdate {
@@ -944,7 +1053,41 @@ export interface UpdateDownloadStatus {
   version: string;
 }
 
-export const api: typeof appApi = IN_APP ? appApi : (demoApi as unknown as typeof appApi);
+export const api: typeof appApi = IN_APP ? appApi : ({
+  ...demoApi,
+  conversationSyncStatus: async () => ({}),
+} as unknown as typeof appApi);
+
+export function onConversationSyncChanged(fn: () => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen("conversation-sync-changed", fn);
+}
+
+export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<ChatEvent[]>("consilium://history", (msg) => fn(msg.payload));
+}
+
+export type DeletedMessage = { conversation: string; id: string };
+
+/** A message deleted on a linked computer, so an open chat can drop it straight away. */
+export function onRetracted(fn: (deleted: DeletedMessage) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<DeletedMessage>("consilium://retracted", (msg) => {
+    markDeleted(msg.payload.id);
+    fn(msg.payload);
+  });
+}
+
+export function onReconnectFocus(fn: (focus: ReconnectFocus) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<ReconnectFocus>("consilium://reconnect-focus", (msg) => fn(msg.payload));
+}
+
+export function onReconnectSync(fn: (status: ReconnectSyncStatus) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<ReconnectSyncStatus>("consilium://reconnect-sync", (msg) => fn(msg.payload));
+}
 
 export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
@@ -959,6 +1102,12 @@ export function onTurn(fn: (t: TurnState) => void): Promise<UnlistenFn> {
 export function onActivity(fn: (activity: AgentActivity) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen<AgentActivity>("consilium://activity", (msg) => fn(msg.payload));
+}
+
+/** Any local or linked-computer mutation of the one network-wide task board. */
+export function onTaskBoardChanged(fn: () => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen("consilium://task-board-changed", fn);
 }
 
 export function senderName(sender: Sender, agents: AgentInfo[], via?: string | null): string {

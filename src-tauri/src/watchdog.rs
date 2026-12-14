@@ -354,11 +354,30 @@ fn validate_target(target: &Path) -> Result<(), String> {
 pub(crate) fn run_signal_worker(args: &[String]) -> i32 {
     #[cfg(windows)]
     {
+        if let [mode, target, attempt] = args {
+            if mode != "--coordinate" { return 2; }
+            let target = Path::new(target);
+            let result = validate_target(target).and_then(|_| {
+                let data = crate::data_dir().ok_or("couldn't find Consilium's data folder")?;
+                crate::signal_watchdog_host::coordinate(&data, target, attempt)
+            });
+            return match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Signal watchdog coordinator: {error}");
+                    1
+                }
+            };
+        }
         let [target] = args else { return 2 };
         let target = Path::new(target);
         let result = validate_target(target).and_then(|_| {
             let data = crate::data_dir().ok_or("couldn't find Consilium's data folder")?;
-            crate::signal_watchdog::run(&data, |action| signal_action(&data, target, action))
+            crate::signal_watchdog::run(
+                &data,
+                |action| signal_action(&data, target, action),
+                || crate::signal_watchdog_host::Registration::publish(&data, target),
+            )
         });
         match result {
             Ok(()) => 0,

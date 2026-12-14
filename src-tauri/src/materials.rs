@@ -77,6 +77,44 @@ pub(crate) fn save_material(path: String, content: String) -> Result<(), String>
     save_file(Path::new(&path), &content)
 }
 
+/// Validates the one external action a generated material may request. Preview documents stay
+/// offline; the returned HTTPS URL is opened only after a human click in the host UI.
+pub(crate) fn external_url(raw: &str) -> Result<String, String> {
+    if raw.len() > 2048 {
+        return Err("That web address is too long.".into());
+    }
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| "That isn't a valid web address.")?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(
+            "Generated website links must use HTTPS and cannot contain embedded credentials."
+                .into(),
+        );
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        // reqwest preserves brackets around IPv6 literals in `host_str()`, so
+        // parsing that string as `IpAddr` alone does not recognize them.
+        // A colon cannot occur in a DNS host name; reject it before accepting
+        // the URL as a public host name.
+        || host.contains(':')
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Err("Generated website links must use a public host name.".into());
+    }
+    Ok(parsed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,6 +142,29 @@ mod tests {
     }
 
     #[test]
+    fn generated_links_are_https_only_and_have_no_embedded_credentials() {
+        assert_eq!(
+            external_url("https://example.com/map?q=1").unwrap(),
+            "https://example.com/map?q=1"
+        );
+        for url in [
+            "http://example.com",
+            "javascript:alert(1)",
+            "https://user:pass@example.com/",
+            "https://localhost/admin",
+            "https://127.0.0.1/admin",
+            "https://[::1]/admin",
+            "https://[fd00::1]/admin",
+            "https://[fe80::1]/admin",
+            "https://[2606:4700:4700::1111]/admin",
+            "https://router.local/admin",
+            "not a url",
+        ] {
+            assert!(external_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
     fn failed_atomic_replace_preserves_the_existing_export() {
         let directory =
             std::env::temp_dir().join(format!("consilium-material-fail-{}", uuid::Uuid::new_v4()));
@@ -127,8 +188,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exports_reject_a_real_symbolic_link_without_changing_its_target() {
-        use std::os::unix::fs::symlink;
+        verify_symbolic_link_rejection(|target, link| std::os::unix::fs::symlink(target, link));
+    }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires permission to create a Windows file symbolic link"]
+    fn windows_exports_reject_a_real_symbolic_link_without_changing_its_target() {
+        verify_symbolic_link_rejection(|target, link| std::os::windows::fs::symlink_file(target, link));
+    }
+
+    #[cfg(any(unix, windows))]
+    fn verify_symbolic_link_rejection(
+        symlink: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) {
         let directory =
             std::env::temp_dir().join(format!("consilium-material-link-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();

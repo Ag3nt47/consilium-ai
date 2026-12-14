@@ -28,7 +28,19 @@ pub const MAX_PULLED_IN: usize = 2;
 pub const CONSILIUM: &str = "consilium";
 
 /// An AI's answer, with the token counts its provider reported for it, or why it couldn't answer.
-pub type Reply = Pin<Box<dyn Future<Output = Result<AgentReply, String>> + Send>>;
+pub type Reply = Pin<Box<dyn Future<Output = Result<CompletedReply, String>> + Send>>;
+
+/// Keeps successful work reserved until council has saved the reply and its task changes.
+pub struct CompletedReply {
+    pub reply: AgentReply,
+    pub workload: Option<crate::task_reservations::Lease>,
+}
+
+impl From<AgentReply> for CompletedReply {
+    fn from(reply: AgentReply) -> Self {
+        Self { reply, workload: None }
+    }
+}
 
 /// What a turn needs from the app; tests supply fake AIs.
 pub trait Host: Send + Sync + 'static {
@@ -682,7 +694,16 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             }
         }
         let request_context = policy_context(&events);
-        let result = s.host.ask(agent, n, rounds, events, mine).await;
+        // The human message this answer works from: tasks it adds belong to that message even if
+        // the human sends a newer one before the answer finishes.
+        let answering: Vec<String> = events.iter().rev()
+            .find(|e| e.sender == "human" && e.kind == "message")
+            .map(|e| vec![e.id.clone()])
+            .unwrap_or_default();
+        let (result, _workload) = match s.host.ask(agent, n, rounds, events, mine).await {
+            Ok(completed) => (Ok(completed.reply), completed.workload),
+            Err(error) => (Err(error), None),
+        };
         if result.is_ok() {
             if let Some(link) = crate::link_handle() {
                 for (computer, their_ai) in &heard_from {
@@ -776,11 +797,18 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     break;
                 };
                 s.host.event(&ev);
-                if let Some(note) = s.host.remember(agent, &reply.text) {
-                    note_as(&s, &id, &note);
-                }
-                if let Some(note) = s.host.tasks(agent, &reply.text) {
-                    note_as(&s, CONSILIUM, &note);
+                // A reply that finished after the turn was stopped (the human pressed Stop or
+                // deleted the message it answers) is kept as text, but its memory and TASK
+                // lines aren't acted on: a stop must win over work committed afterwards.
+                if !s.cancel.is_cancelled() {
+                    if let Some(note) = s.host.remember(agent, &reply.text) {
+                        note_as(&s, &id, &note);
+                    }
+                    if let Some(note) = s.host.tasks(agent, &reply.text) {
+                        if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, answering.clone()) {
+                            s.host.event(&e);
+                        }
+                    }
                 }
                 let mut start = Vec::new();
                 {
@@ -1065,7 +1093,7 @@ mod tests {
         fn ask(&self, agent: &'static Agent, answer: u32, _rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
             self.asked.lock().unwrap().push((agent.id.to_string(), answer));
             let usage = self.usage;
-            let r = (self.script)(agent.id, answer, &events).map(|text| AgentReply { text, usage, model: None });
+            let r = (self.script)(agent.id, answer, &events).map(|text| AgentReply { text, usage, model: None }).map(CompletedReply::from);
             let d = self.delay.get(agent.id).copied().unwrap_or(10);
             let gate = self.wait_for_gpt.clone().filter(|_| agent.id == "claude");
             let answer_gate = self.answer_gates.iter().find(|gate| gate.agent == agent.id && gate.answer == answer).cloned();
@@ -1157,6 +1185,113 @@ mod tests {
 
     fn said(events: &[Event]) -> Vec<(String, String)> {
         events.iter().filter(|e| e.kind == "message" && e.sender != "human").map(|e| (e.sender.clone(), e.text.clone())).collect()
+    }
+
+
+    #[tokio::test]
+    async fn workload_stays_reserved_until_reply_tasks_are_saved() {
+        struct LeasedHost {
+            inner: Fake,
+            store: Arc<Store>,
+            conversation: String,
+            dir: std::path::PathBuf,
+            key: String,
+            checked: Mutex<Vec<&'static str>>,
+        }
+
+        impl LeasedHost {
+            fn claim(&self) -> crate::task_reservations::Claim {
+                crate::task_reservations::Claim {
+                    task: Some(self.key.clone()), provider: "gpt".into(), effort: 2,
+                }
+            }
+
+            fn assert_reserved(&self) {
+                let error = crate::task_reservations::reserve(&self.dir, |_| Ok(vec![self.claim()]))
+                    .expect_err("a competing request must not claim this task");
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            }
+        }
+
+        impl Host for LeasedHost {
+            fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
+                let workload = crate::task_reservations::reserve(&self.dir, |_| Ok(vec![self.claim()]))
+                    .unwrap().unwrap();
+                let reply = self.inner.ask(agent, answer, rounds, events, cancel);
+                Box::pin(async move {
+                    let mut completed = reply.await?;
+                    completed.workload = Some(workload);
+                    Ok(completed)
+                })
+            }
+
+            fn event(&self, event: &Event) {
+                if event.sender == "gpt" && event.kind == "message" {
+                    assert!(self.store.load(&self.conversation).unwrap()
+                        .iter().any(|saved| saved.id == event.id));
+                    assert_eq!(
+                        crate::tasks::load(self.store.dir(), &self.conversation).tasks[0].status,
+                        crate::tasks::Status::Doing,
+                    );
+                    self.assert_reserved();
+                    self.checked.lock().unwrap().push("persisted");
+                }
+                self.inner.event(event);
+            }
+
+            fn tasks(&self, agent: &'static Agent, text: &str) -> Option<String> {
+                self.assert_reserved();
+                let note = crate::tasks::apply(
+                    self.store.dir(), &self.conversation, agent.id,
+                    &crate::tasks::task_lines(text),
+                ).unwrap();
+                assert_eq!(
+                    crate::tasks::load(self.store.dir(), &self.conversation).tasks[0].status,
+                    crate::tasks::Status::Done,
+                );
+                self.assert_reserved();
+                self.checked.lock().unwrap().push("tasks saved");
+                note
+            }
+
+            fn thinking(&self, agents: Vec<String>, round: u32) {
+                self.inner.thinking(agents, round);
+            }
+            fn installed(&self, agent: &'static Agent) -> bool {
+                self.inner.installed(agent)
+            }
+            fn remember(&self, agent: &'static Agent, text: &str) -> Option<String> {
+                self.inner.remember(agent, text)
+            }
+        }
+
+        let (store, conversation) = setup();
+        crate::tasks::apply(
+            store.dir(), &conversation, "gpt",
+            &crate::tasks::task_lines("TASK: take Persist leased answer"),
+        ).unwrap();
+        let (_, keys) = crate::tasks::load_dispatch_snapshot(store.dir()).unwrap();
+        let host = Arc::new(LeasedHost {
+            inner: fake(|_, _, _| Ok("TASK: done #1".into())),
+            store: store.clone(),
+            conversation: conversation.clone(),
+            dir: store.dir().join("task-reservations"),
+            key: keys[&1].clone(),
+            checked: Mutex::new(Vec::new()),
+        });
+        let turn = Turn {
+            conversation, targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt"]),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new()),
+        ).await.expect("the turn ends and drops its lease");
+
+        assert_eq!(*host.checked.lock().unwrap(), vec!["persisted", "tasks saved"]);
+        let next = crate::task_reservations::reserve(&host.dir, |_| Ok(vec![host.claim()]))
+            .unwrap().expect("processed reply released its lease");
+        drop(next);
+        std::fs::remove_dir_all(store.dir()).unwrap();
     }
 
     #[tokio::test]
@@ -1607,6 +1742,7 @@ mod tests {
             model: "test-local".into(),
             local: true,
             host: None,
+            launcher: None,
         });
         let candidates = [agents::by_id("gpt").unwrap(), agents::by_id("claude").unwrap(), local];
         let mut exhausted = HashSet::new();
@@ -1632,6 +1768,7 @@ mod tests {
             model: "test-local".into(),
             local: true,
             host: None,
+            launcher: None,
         });
         let mut host = fake(|id, _, events| match id {
             "claude" | "gpt" => Err("quota exceeded".into()),

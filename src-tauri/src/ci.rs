@@ -308,6 +308,64 @@ fn ago(ms: u64) -> String {
     if s < 90 { format!("{s} s ago") } else { format!("{} min ago", s / 60) }
 }
 
+/// The project chooser reads checks for any GitHub project it lists, not only active ones. Those
+/// reads live in their own cache so browsing doesn't add projects to the AIs' prompt or to the
+/// watcher's notes.
+static LOOKUP: Mutex<Option<HashMap<PathBuf, (Instant, CiStatus)>>> = Mutex::new(None);
+const LOOKUP_EVERY: Duration = Duration::from_secs(120);
+/// At most this many projects per request, so one wide folder can't start dozens of `gh` calls.
+pub const LOOKUP_MAX: usize = 24;
+
+fn fresh_in(cache: &Mutex<Option<HashMap<PathBuf, (Instant, CiStatus)>>>, dir: &Path, max: Duration) -> Option<CiStatus> {
+    cache
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|c| c.get(dir))
+        .filter(|(at, _)| at.elapsed() < max)
+        .map(|(_, s)| s.clone())
+}
+
+/// Checks for project folders the update menu's chooser shows. Folders outside `workspace` or
+/// without a GitHub `origin` are skipped. Uses the watcher's reading when it is fresh; otherwise
+/// asks GitHub, several projects at once.
+pub fn for_paths(workspace: &Path, paths: &[String]) -> Vec<CiStatus> {
+    let Ok(root) = workspace.canonicalize() else { return Vec::new() };
+    // (path as the chooser sent it, real folder): answers carry the chooser's path back.
+    let mut dirs: Vec<(&String, PathBuf)> = Vec::new();
+    for p in paths {
+        let Ok(dir) = Path::new(p).canonicalize() else { continue };
+        if dir.starts_with(&root) && dir.is_dir() && !dirs.iter().any(|(_, d)| *d == dir) {
+            dirs.push((p, dir));
+        }
+        if dirs.len() == LOOKUP_MAX {
+            break;
+        }
+    }
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = dirs
+            .iter()
+            .map(|(asked, dir)| {
+                scope.spawn(move || {
+                    let found = fresh_in(&CACHE, dir, REFRESH_EVERY).or_else(|| fresh_in(&LOOKUP, dir, LOOKUP_EVERY));
+                    let mut s = match found {
+                        Some(s) => s,
+                        None if !has_github_remote(dir) => return None,
+                        None => {
+                            let s = fetch(dir);
+                            LOOKUP.lock().unwrap().get_or_insert_with(HashMap::new).insert(dir.clone(), (Instant::now(), s.clone()));
+                            s
+                        }
+                    };
+                    s.path = (*asked).clone();
+                    Some(s)
+                })
+            })
+            .collect();
+        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
+    })
+}
+
 /// One line per project for the AIs' prompt, from the cache only. Empty when nothing is known.
 pub fn for_prompt(workspace: &Path) -> String {
     let list = cached_in(workspace);
@@ -509,6 +567,38 @@ mod tests {
         assert!(transition_note(Some(&last), &s).unwrap().contains("pass again"));
         s.state = "running".into();
         assert_eq!(transition_note(Some(&last), &s), None);
+    }
+
+    #[test]
+    fn chooser_lookups_stay_inside_the_workspace_and_out_of_the_prompt() {
+        let base = std::env::temp_dir().join(format!("ci-lookup-{}", std::process::id()));
+        let ws = base.join("ws");
+        let inside = ws.join("app");
+        let outside = base.join("elsewhere");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let s = CiStatus {
+            project: "app".into(), path: inside.display().to_string(), branch: "main".into(),
+            commit: Some("abc1234".into()), state: "pass".into(), failed: vec![], runs: 1,
+            url: None, detail: None, checked_at: now_ms(),
+        };
+        let out_s = CiStatus { project: "elsewhere".into(), path: outside.display().to_string(), ..s.clone() };
+        {
+            let mut l = LOOKUP.lock().unwrap();
+            let m = l.get_or_insert_with(HashMap::new);
+            m.insert(inside.canonicalize().unwrap(), (Instant::now(), s.clone()));
+            m.insert(outside.canonicalize().unwrap(), (Instant::now(), out_s));
+        }
+        let paths = vec![
+            inside.display().to_string(),
+            outside.display().to_string(),
+            ws.join("app/../app").display().to_string(),
+            ws.join("missing").display().to_string(),
+        ];
+        let got = for_paths(&ws, &paths);
+        assert_eq!(got, vec![s]);
+        assert!(!for_prompt(&ws).contains("abc1234"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
