@@ -2351,7 +2351,35 @@ export default function App() {
       if (!list.length) await refreshList();
       setCurrent(first.id);
     }).catch((e) => setError(`Couldn't load your conversations: ${e}. Sending a message will try again.`));
+    // Open-chat re-reads after the startup inbox replay. Events that arrive while one is
+    // reading (an attachment repair keeps its sequence number) are kept and merged over the
+    // snapshot, so the older disk read can't hide them; deletions stay out via markDeleted.
+    const replayReads = new Set<{ conversation: string; received: Map<string, ChatEvent> }>();
+    const noteDuringReplayRead = (event: ChatEvent) => {
+      for (const read of replayReads) {
+        if (read.conversation === event.conversation) read.received.set(event.id, event);
+      }
+    };
+    const reloadAfterReplay = (conversations: string[] | null) => {
+      const open = currentRef.current;
+      if (!open || !conversations?.includes(open)) return;
+      const read = { conversation: open, received: new Map<string, ChatEvent>() };
+      replayReads.add(read);
+      api.load(open)
+        .then((loaded) => {
+          if (disposed || currentRef.current !== open) return;
+          loaded = orderConversationEvents(loaded);
+          const newest = loaded.reduce((max, event) => Math.max(max, event.seq), 0);
+          const received = [...read.received.values()];
+          setEvents((previous) => mergeConversationEvents(
+            mergeConversationEvents(loaded, previous.filter((event) => event.conversation === open && event.seq > newest)),
+            received));
+        })
+        .catch(() => undefined)
+        .finally(() => replayReads.delete(read));
+    };
     const un1 = onEvent((e) => {
+      noteDuringReplayRead(e);
       if (e.conversation === currentRef.current) {
         setEvents((prev) => mergeConversationEvent(prev, e));
         // In voice chat, AI replies are read aloud as they arrive.
@@ -2370,6 +2398,7 @@ export default function App() {
     });
     const unHistory = Promise.all([
       onHistory((batch) => {
+        batch.forEach(noteDuringReplayRead);
         const recovered = batch.filter((event) => event.conversation === currentRef.current);
         if (recovered.length) setEvents((previous) => mergeConversationEvents(previous, recovered));
         void refreshAfterEvent();
@@ -2382,23 +2411,23 @@ export default function App() {
       }),
       // The startup inbox replay runs in the background and may file messages into the chat
       // that is already open. Re-read it from disk rather than merging an event batch, so a
-      // message retracted during the replay stays gone; keep only live events newer than the
-      // file read.
+      // message retracted during the replay stays gone.
       onInboxReplayed((conversations) => {
         void refreshAfterEvent();
-        const open = currentRef.current;
-        if (!open || !conversations.includes(open)) return;
-        api.load(open)
-          .then((loaded) => {
-            if (currentRef.current !== open) return;
-            loaded = orderConversationEvents(loaded);
-            const newest = loaded.reduce((max, event) => Math.max(max, event.seq), 0);
-            setEvents((previous) => mergeConversationEvents(loaded,
-              previous.filter((event) => event.conversation === open && event.seq > newest)));
-          })
-          .catch(() => undefined);
+        reloadAfterReplay(conversations);
       }),
-    ]).then(([history, retracted, replayed]) => () => { history(); retracted(); replayed(); });
+    ]).then(([history, retracted, replayed]) => {
+      // The replay may have finished before these listeners existed; ask once, now that a
+      // later signal can't be missed. Re-reading twice is harmless.
+      api.inboxReplayResult()
+        .then((conversations) => {
+          if (disposed || !conversations?.length) return;
+          void refreshAfterEvent();
+          reloadAfterReplay(conversations);
+        })
+        .catch(() => undefined);
+      return () => { history(); retracted(); replayed(); };
+    });
     const un2 = onTurn((t) => {
       if (t.conversation === currentRef.current) {
         turnUpdatesRef.current += 1;
