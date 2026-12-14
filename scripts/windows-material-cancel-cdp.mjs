@@ -5,8 +5,12 @@ url.pathname = "/json/list";
 const response = await fetch(url, { signal: AbortSignal.timeout(1500) });
 if (!response.ok) throw new Error("WebView2 did not return a target list");
 const targets = await response.json();
-const target = targets.find((item) => item.type === "page" && item.title === "Consilium");
-if (!target) throw new Error("Consilium is not ready");
+const target = targets.find((item) => item.type === "page" && (
+  item.title === "Consilium" || new URL(item.url).hostname === "tauri.localhost"
+));
+if (!target) {
+  throw new Error("No Consilium WebView2 target: " + targets.map((item) => item.type + ":" + item.title).join(", "));
+}
 const wsUrl = new URL(target.webSocketDebuggerUrl);
 if (wsUrl.hostname !== "127.0.0.1" && wsUrl.hostname !== "localhost") {
   throw new Error("Refusing a WebView2 connection outside loopback");
@@ -17,8 +21,11 @@ const snapshot = (mode) => {
   const card = cards.find((item) => item.querySelector(".material-title")?.textContent.trim() === "Hosted Windows Save Probe");
   const button = Array.from(card?.querySelectorAll("button") || []).find((item) => item.textContent.trim() === "Export");
   if (!button) {
+    const sameChat = Array.from(document.querySelectorAll("button")).find((item) =>
+      item.textContent.trim() === "Hosted Windows Save Probe");
+    if (mode === "probe" && sameChat) sameChat.click();
     return { ready: false, title: document.title, cardCount: cards.length,
-      body: document.body?.innerText.slice(0, 240) };
+      body: document.body?.innerText.slice(0, 600), sameChat: Boolean(sameChat) };
   }
   if (mode === "export") button.click();
   return { ready: !button.disabled, status: card.querySelector(".material-note")?.textContent || "" };

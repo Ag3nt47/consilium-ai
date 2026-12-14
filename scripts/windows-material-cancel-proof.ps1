@@ -112,9 +112,10 @@ if (-not (Get-ChildItem -LiteralPath (Join-Path $env:CONSILIUM_DATA 'conversatio
 
 $cdp = Join-Path $PSScriptRoot 'windows-material-cancel-cdp.mjs'
 function Read-Card([string]$Action) {
-    $result = & node $cdp $port $Action 2>$null
+    $result = & node $cdp $port $Action 2>&1
+    $script:LastCardProbe = ($result | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { return $null }
-    return ($result | ConvertFrom-Json)
+    return ($script:LastCardProbe | ConvertFrom-Json)
 }
 
 function Test-NoFile {
@@ -128,6 +129,13 @@ function Test-NoFile {
 
 $gui = Start-Process -FilePath $program -WorkingDirectory $root -PassThru
 try {
+    $main = Wait-Until {
+        $gui.Refresh()
+        if ($gui.HasExited) { throw "Consilium quit before showing a window ($($gui.ExitCode))." }
+        $value = [MaterialSaveProbe]::FindOwned($gui.Id, 'Consilium', $null)
+        if ($value -ne [IntPtr]::Zero) { $value }
+    } 'The released app never opened its main window.'
+    Write-Host "Found the released app's genuine main window."
     $null = Wait-Until { $state = Read-Card 'probe'; if ($state.ready) { $state } } 'Material card never appeared in the WebView2 test chat.' 45
     foreach ($action in @('Escape','Cancel')) {
         $state = Read-Card 'export'
@@ -136,6 +144,7 @@ try {
             $value = [MaterialSaveProbe]::FindOwned($gui.Id, ('Export ' + $title), '#32770')
             if ($value -ne [IntPtr]::Zero) { $value }
         } 'The process did not open a native Save dialog.'
+        Write-Host "Opened owned Windows Save dialog: Export $title (class #32770)."
         $posted = if ($action -eq 'Escape') { [MaterialSaveProbe]::Escape($dialog, $gui.Id) }
         else { [MaterialSaveProbe]::Cancel($dialog, $gui.Id) }
         if (-not $posted) { throw "Could not send $action to the verified Save dialog." }
@@ -149,6 +158,10 @@ try {
         Test-NoFile
         Write-Host "PASS: $action closed the native Windows Save dialog, the card and app remained responsive, and no file or export status appeared."
     }
+}
+catch {
+    if ($script:LastCardProbe) { Write-Host "Latest isolated WebView2 probe: $script:LastCardProbe" }
+    throw
 }
 finally {
     if (-not $gui.HasExited) { Stop-Process -Id $gui.Id }
