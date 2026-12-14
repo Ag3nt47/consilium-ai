@@ -1545,9 +1545,8 @@ pre {
 /* Explainability color codes: one color per kind of work (see src/activity-colors.mjs). */
 .thinking { border-top: 2px solid var(--activity, var(--border)); }
 .thinking .pulse { background: var(--activity, var(--accent)); }
-.activity-chips { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-bottom: 4px; }
-.activity-chip { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px; font-size: 11px; line-height: 16px; color: var(--text); border: 1px solid color-mix(in srgb, var(--activity) 55%, transparent); background: color-mix(in srgb, var(--activity) 14%, transparent); }
-.activity-dot { inline-size: 7px; block-size: 7px; border-radius: 50%; background: var(--activity); box-shadow: 0 0 5px var(--activity); flex: none; }
+.activity-lines { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 4px; }
+.activity-line { color: color-mix(in srgb, var(--activity) 55%, var(--text)); }
 .agent-progress { min-width: 0; min-height: 0; max-block-size: 197px; display: flex; flex-direction: column; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 8px 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
 .agent-progress-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .agent-progress-list:focus-visible,
@@ -4820,9 +4819,6 @@ button.attachment {
 
 /* An AI that is out of usage: its Ask chip is switched off and dimmed until its limit resets. */
 .chip.chip-exhausted { opacity: 0.5; text-decoration: line-through; }
-
-/* A local model switched off in the Council cannot be selected independently under Ask. */
-.chip.chip-local-off { opacity: 0.5; cursor: not-allowed; }
 
 /* AI Branches & Worktrees drawer */
 .branches-drawer {

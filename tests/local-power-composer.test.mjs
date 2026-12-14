@@ -3,18 +3,19 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
-test("local council power also controls the matching Ask chip", () => {
+test("Ask omits powered-off or starting local models and keeps the routing guard", () => {
+  const askStart = app.indexOf('<span className="section-label">Ask</span>');
+  const askRow = app.slice(askStart, app.indexOf('<span className="spacer" />', askStart));
+  assert.match(askRow, /members\.filter\(\(a\) => !isLocalOffline\(a\)\)\.map\(\(a\) =>/);
+  assert.match(askRow, /isExhausted\(a\) \? " chip-exhausted"/);
+  assert.match(askRow, /checked=\{targets\.includes\(a\.id\)\} onChange=\{\(\) => toggleTarget\(a\.id\)\}/);
   assert.match(app, /const localOfflineIds = members\.filter\(isLocalOffline\)/);
   assert.match(app, /composerTargetIds\([\s\S]*localOfflineIds,[\s\S]*\);/);
-  assert.match(app, /localOffline \? " chip-local-off"/);
-  assert.match(app, /checked=\{targets\.includes\(a\.id\) && !localOffline\} disabled=\{localOffline\}/);
-  assert.match(css, /\.chip\.chip-local-off \{[^}]*cursor:\s*not-allowed;/);
 });
 
 test("automatically removed local chips return only after their model turns on", () => {
-  const effect = app.slice(app.indexOf("const autoLocalOff"), app.indexOf("// The AI chips above the chat box"));
+  const effect = app.slice(app.indexOf("const autoLocalOff"), app.indexOf("const composerTargets"));
   assert.match(effect, /autoLocalOff\.current\.add\(id\)/);
   assert.match(effect, /if \(offline\.has\(id\)\) continue/);
   assert.match(effect, /autoLocalOff\.current\.delete\(id\)/);
