@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { observeSidebarFit } from "../src/sidebar-fit.mjs";
 
@@ -90,4 +91,14 @@ test("a scrolling sidebar stays bounded and unmount cancels pending work", () =>
   s.stop();
   assert.equal(s.frames.size, 0);
   assert.ok(s.observers().every((observer) => observer.disconnected));
+});
+
+test("council usage rows cannot inherit the provider tooltip", () => {
+  const source = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const card = source.slice(source.indexOf("function AgentDot("), source.indexOf("function pressureColor("));
+  const cardOpening = card.slice(card.indexOf("return ("), card.indexOf("<span"));
+  assert.match(cardOpening, /data-hud-node=/);
+  assert.doesNotMatch(cardOpening, /\btitle\s*=/);
+  assert.match(card, /<span className="agent-kind" title=\{providerHint\}>/);
+  assert.match(card, /<UsageMeter agent=\{agent\}/);
 });

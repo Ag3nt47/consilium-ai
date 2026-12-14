@@ -12,7 +12,7 @@ import { wifiColor, wifiDetail, wifiLabel } from "./wifi-strength.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
-import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -930,10 +930,8 @@ function UsageBar({ label, percent, windows, aria, note }: { label: string; perc
     <div className="usage-row" title={note ? `${note}\n${details}` : details}>
       <div className="usage-label">
         <span className="usage-name">{label}</span>
-        <span>
-          <b>{remaining}%</b>
-          {reset && <small> · resets {resetTime(reset)}</small>}
-        </span>
+        <b className="usage-value">{remaining}%</b>
+        {reset && <small className="usage-reset">resets {resetTime(reset)}</small>}
       </div>
       <div
         className="usage-track"
@@ -998,14 +996,18 @@ function usagePeriod(window: UsageWindow): "session" | "weekly" | "other" {
 }
 
 function UsagePeriod({ agent, label, windows }: { agent: AgentInfo; label: string; windows: UsageWindow[] }) {
+  const reasonId = useId();
+  const unavailableReason = agent.tool + " did not report this usage window";
   return windows.length ? (
     <UsageBar label={label} percent={Math.min(...windows.map((window) => window.remaining_percent))}
       windows={windows} aria={`${agent.name} ${label.toLowerCase()} usage remaining`} />
   ) : (
-    <div className="usage-row" title={`${agent.tool} did not report this usage window`}>
+    <div className="usage-row" data-tip={unavailableReason}>
       <div className="usage-label">
         <span className="usage-name">{label}</span>
-        <span className="usage-unavailable">Unavailable</span>
+        <span className="usage-value usage-unavailable" tabIndex={0}
+          aria-describedby={reasonId} data-tip-focus>Unavailable</span>
+        <span className="visually-hidden" id={reasonId}>{unavailableReason}</span>
       </div>
     </div>
   );
@@ -1212,17 +1214,15 @@ function AgentDot({
     : isWorking
     ? "Working…"
     : { ready: "Ready", signin: "Not signed in", missing: "Not installed", benched: "Out of usage" }[state];
+  const providerHint = isFrozen
+    ? "Stalled: no provider activity for 25 seconds"
+    : isWorking
+    ? "Generating response…"
+    : agent.hint || `${agent.tool} ${agent.version ?? ""}`;
   return (
     <div
       className={`agent agent-${agent.id}${isExhausted(agent) ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
-      title={
-        isFrozen
-          ? "Stalled: no provider activity for 25 seconds"
-          : isWorking
-              ? "Generating response…"
-              : agent.hint || `${agent.tool} ${agent.version ?? ""}`
-      }
     >
       <span className={`dot ${dotClass}`} />
       <span className="agent-name">
@@ -1307,7 +1307,7 @@ function AgentDot({
         </span>
       )}
       <UsageMeter agent={agent} forecast={agent.id === "gpt" ? forecast : null} claudeResets={agent.id === "claude" ? claudeResets : null} />
-      <span className="agent-kind">
+      <span className="agent-kind" title={providerHint}>
         {agent.tool}
         {agent.model && <span className="model-tag" style={{ color: "#3b82f6" }}> · {agent.model}</span>}
         {agent.access !== "chat" && <span className="access-tag"> · {ACCESS_LEVELS.find((l) => l.id === agent.access)?.name}</span>}
