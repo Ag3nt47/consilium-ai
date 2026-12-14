@@ -870,6 +870,9 @@ struct Inner {
     cfg: Mutex<LinkConfig>,
     ledger: ReplayLedger,
     inbox_write: Mutex<()>,
+    /// Held from `ledger.begin` through dispatch. Without it, a route that won P1's commit could
+    /// still be about to dispatch it while an overlapping route commits and dispatches P2 first.
+    receive_order: Mutex<()>,
     pending: Mutex<Option<Pending>>,
     peers: Mutex<HashMap<String, PeerState>>,
     delivery: std::sync::mpsc::Sender<PeerPacket>,
@@ -1024,6 +1027,7 @@ impl Link {
             inbox_path: dir.join("inbox.jsonl"),
             ledger: ReplayLedger::new(dir.join("sync_ledger.jsonl")),
             inbox_write: Mutex::new(()),
+            receive_order: Mutex::new(()),
             cfg_path,
             cfg: Mutex::new(cfg),
             pending: Mutex::new(None),
@@ -2831,6 +2835,9 @@ impl Link {
                 }
             }
             _ => {
+                // Released only after dispatch, so the commit winner hands P1 to the delivery worker
+                // before an overlapping route can commit and dispatch the next packet.
+                let ordered = self.0.receive_order.lock().unwrap_or_else(|p| p.into_inner());
                 let deliver = match self.0.ledger.begin(&packet) {
                     Ok(ReplayDisposition::Duplicate) => false,
                     Ok(_) => true,
@@ -2845,11 +2852,12 @@ impl Link {
                     match self.0.ledger.commit(&packet) {
                         // Two active routes can both reserve the same packet before either commits.
                         // The first successful commit owns the notification.
-                        Ok(true) => self.dispatch(packet.clone()),
+                        Ok(true) => { receive_pause(&*self.0 as *const _ as usize, &packet); self.dispatch(packet.clone()) }
                         Ok(false) => {}
                         Err(_) => return,
                     }
                 }
+                drop(ordered);
                 let ack = PeerPacket::signed(me, now_ms(), PacketKind::Acknowledgement, self.0.seq.fetch_add(1, Ordering::SeqCst), json!({ "ack": packet.id }), key);
                 if let Ok(line) = ack.and_then(|p| seal(me, key, &p)) {
                     let _ = tx.send(line);
@@ -2859,6 +2867,26 @@ impl Link {
     }
 }
 
+/// Test-only pause between `ledger.commit` and dispatch, so a test can hold the commit winner there.
+#[cfg(test)]
+static RECEIVE_PAUSE: std::sync::Mutex<Option<(usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn receive_pause(owner: usize, packet: &PeerPacket) {
+    let hook = {
+        let mut slot = RECEIVE_PAUSE.lock().unwrap_or_else(|p| p.into_inner());
+        if packet.seq == 1 && slot.as_ref().is_some_and(|(id, ..)| *id == owner) { slot.take() } else { None }
+    };
+    if let Some((_, reached, release)) = hook {
+        let _ = reached.send(());
+        let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn receive_pause(_: usize, _: &PeerPacket) {}
 async fn connect_with_source(endpoint: &str, source: Option<IpAddr>) -> std::io::Result<TcpStream> {
     let Some(source) = source else { return TcpStream::connect(endpoint).await };
     let target = tokio::net::lookup_host(endpoint).await?
@@ -4699,6 +4727,84 @@ mod tests {
         std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap().write_all(b"{\"cut_off\"").unwrap();
         link.append_inbox(&second).unwrap();
         assert_eq!(link.inbox(), vec![first, second]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_route_waits_for_the_commit_winner_to_dispatch() {
+        let dir = std::env::temp_dir().join(format!("link-pause-{}", uuid::Uuid::new_v4()));
+        let (link, got) = node(&dir, "pause");
+        let key = random_test_key();
+        let packet = |seq: u64| PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, seq, json!({ "text": seq }), &key).unwrap();
+        let (p1, p2) = (packet(1), packet(2));
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *RECEIVE_PAUSE.lock().unwrap() = Some((&*link.0 as *const _ as usize, reached_tx, release_rx));
+        // Route A wins P1's commit and is held just before dispatch.
+        let route_a = {
+            let (link, p1, key) = (link.clone(), p1.clone(), key.clone());
+            std::thread::spawn(move || {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                link.receive("node-me", &key, "node-peer", 1, p1, &tx);
+            })
+        };
+        reached_rx.recv_timeout(Duration::from_secs(10)).expect("route A reached the pause after committing P1");
+        // The commit winner must still hold the receive-order lock here.
+        let held = matches!(link.0.receive_order.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        // Route B delivers P1 (now a duplicate) and then P2 while route A is still held.
+        let route_b = {
+            let (link, key) = (link.clone(), key.clone());
+            std::thread::spawn(move || {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                link.receive("node-me", &key, "node-peer", 1, p1, &tx);
+                link.receive("node-me", &key, "node-peer", 1, p2, &tx);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = release_tx.send(());
+        route_a.join().unwrap();
+        route_b.join().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while got.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        *RECEIVE_PAUSE.lock().unwrap() = None;
+        assert!(held, "the commit winner must hold receive_order until it has dispatched");
+        let seqs: Vec<u64> = got.lock().unwrap().iter().map(|p| p.seq).collect();
+        assert_eq!(seqs, vec![1, 2], "an overlapping route must not dispatch P2 before the commit winner dispatches P1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn overlapping_routes_dispatch_each_packet_once_in_send_order() {
+        let dir = std::env::temp_dir().join(format!("link-order-{}", uuid::Uuid::new_v4()));
+        let (link, got) = node(&dir, "order");
+        let key = random_test_key();
+        let packets: Vec<PeerPacket> = (1..=200u64)
+            .map(|seq| PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, seq, json!({ "text": seq }), &key).unwrap())
+            .collect();
+        // Two live routes (say Ethernet and Wi-Fi) deliver the same stream at the same time.
+        let routes: Vec<_> = (0..2)
+            .map(|_| {
+                let (link, packets, key) = (link.clone(), packets.clone(), key.clone());
+                std::thread::spawn(move || {
+                    let (tx, _rx) = mpsc::unbounded_channel();
+                    for p in packets {
+                        link.receive("node-me", &key, "node-peer", 1, p, &tx);
+                    }
+                })
+            })
+            .collect();
+        for route in routes {
+            route.join().unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while got.lock().unwrap().len() < packets.len() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let seqs: Vec<u64> = got.lock().unwrap().iter().map(|p| p.seq).collect();
+        assert_eq!(seqs, (1..=200u64).collect::<Vec<_>>(), "each packet reaches the handler once, in send order");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
