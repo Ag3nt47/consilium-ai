@@ -10,6 +10,7 @@ import { resetAnnouncement, resetsAvailableLabel } from "./reset-forecast.mjs";
 import { BING_MAX_INDEX, formatBingDate, stepWallpaperIndex, wallpaperDayLabel } from "./wallpaper-nav.mjs";
 import { wifiColor, wifiDetail, wifiLabel } from "./wifi-strength.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
+import { expireReconnectStatus, shouldAnnounceReconnect } from "./reconnect-status";
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -2601,27 +2602,28 @@ export default function App() {
         setToast("Reconnected and opened the newest synced chat.");
       }
     });
+    const lastReconnectSeen = new Map<string, number>();
+    const showReconnectToast = (message: string, delay: number) => {
+      setToast(message);
+      window.setTimeout(() => {
+        if (!disposed) setToast((current) => current === message ? null : current);
+      }, delay);
+    };
     const un5 = onReconnectSync((status) => {
       if (disposed) return;
       setReconnectSync((previous) => ({ ...previous, [status.node]: status }));
       if (status.phase === "syncing") {
-        setToast(`${status.peer} reconnected.`);
-        window.setTimeout(() => setToast(null), 3500);
+        if (!shouldAnnounceReconnect(lastReconnectSeen, status.node, performance.now())) return;
+        showReconnectToast(`${status.peer} reconnected.`, 3500);
         if (document.visibilityState !== "visible" && "Notification" in window && Notification.permission === "granted") {
           new Notification("Device reconnected", { body: `${status.peer} is syncing chats and tasks.` });
         }
-      } else {
-        setToast(status.detail);
-        window.setTimeout(() => setToast(null), status.phase === "failed" ? 6500 : 4000);
+      } else if (status.phase === "failed") {
+        showReconnectToast(status.detail, 6500);
       }
-      if (status.phase === "complete") {
+      if (status.phase === "complete" || status.phase === "waiting") {
         window.setTimeout(() => {
-          setReconnectSync((previous) => {
-            if (previous[status.node]?.phase !== "complete") return previous;
-            const next = { ...previous };
-            delete next[status.node];
-            return next;
-          });
+          if (!disposed) setReconnectSync((previous) => expireReconnectStatus(previous, status));
         }, 5000);
       }
     });
@@ -4566,8 +4568,8 @@ export default function App() {
                   title={status.detail}
                   role="status"
                 >
-                  <span className="reconnect-sync-icon" aria-hidden="true">{status.phase === "failed" ? "!" : "↻"}</span>
-                  <span>{status.peer}: {status.phase === "syncing" ? "Syncing…" : status.phase === "complete" ? "Sync complete" : "Sync failed"}</span>
+                  <span className="reconnect-sync-icon" aria-hidden="true">{status.phase === "failed" ? "!" : status.phase === "waiting" ? "…" : "↻"}</span>
+                  <span>{status.peer}: {status.phase === "syncing" ? "Syncing…" : status.phase === "waiting" ? "Waiting to reconnect" : status.phase === "complete" ? "Sync complete" : "Sync failed"}</span>
                 </span>
               ))}
               <ReleaseBuildBadge onFinished={() => void checkForUpdate(true, updateHooks).then(setUpdate).catch(() => undefined)} />
