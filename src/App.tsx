@@ -3005,12 +3005,12 @@ export default function App() {
   async function focusProjects(picks: ProjectPick[]) {
     if (!current || !members.length) throw new Error("Open a conversation with council members first.");
     const root = council?.default_workspace ?? meta?.workspace ?? null;
-    if (!root) throw new Error("Choose a default project folder in Settings first.");
+    const local = picks.flatMap((pick) => pick.path ? [{ ...pick, path: pick.path }] : []);
     let target = current;
-    if (!picks.every((pick) => folderContains(meta?.workspace, pick.path))) {
+    if (root && !local.every((pick) => folderContains(meta?.workspace, pick.path))) {
       // This conversation can't reach a chosen project: focus in a new one scoped to the picks.
       const fresh = await api.create();
-      await api.setWorkspace(fresh.id, focusScope(picks, root));
+      await api.setWorkspace(fresh.id, focusScope(local, root));
       await refreshList();
       setCurrent(fresh.id);
       target = fresh.id;
@@ -3022,13 +3022,11 @@ export default function App() {
 
   async function updateAllProjects() {
     if (!current || !members.length) throw new Error("Open a conversation with council members first.");
-    // The whole project folder, not the one repository this conversation may be focused on.
     const root = council?.default_workspace ?? meta?.workspace ?? null;
-    if (!root) throw new Error("Choose a default project folder in Settings first.");
-    const projects = await api.githubProjects(root);
-    if (!projects.length) throw new Error(`No GitHub projects found in ${root}.`);
+    const projects = await api.githubAccountProjects(root);
+    if (!projects.length) throw new Error("Your GitHub account has no repositories.");
     let target = current;
-    if (!folderContains(meta?.workspace, root)) {
+    if (root && projects.some((project) => project.path && !folderContains(meta?.workspace, project.path))) {
       // This conversation can't reach the other projects: review them in a new one over the root.
       const fresh = await api.create();
       await api.setWorkspace(fresh.id, root);
@@ -4730,6 +4728,7 @@ export default function App() {
             </button>
             <UpdateMenu
               workspace={meta?.workspace ?? council?.default_workspace ?? null}
+              accountWorkspace={council?.default_workspace ?? meta?.workspace ?? null}
               canAsk={Boolean(current && members.length)}
               onFocusProjects={focusProjects}
               onRequestConsiliumUpdate={() => void requestUpdate()}

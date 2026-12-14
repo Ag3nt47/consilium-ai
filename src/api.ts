@@ -30,6 +30,12 @@ export interface GithubProject {
   github: string;
 }
 
+export interface GithubAccountProject {
+  github: string;
+  branch: string;
+  path: string | null;
+}
+
 export interface ProjectEntry {
   name: string;
   path: string;
@@ -872,6 +878,10 @@ const appApi = {
   /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
   githubProjects: (root: string) => invoke<GithubProject[]>("github_projects", { root }),
+  githubAccountProjects: (workspace: string | null) =>
+    invoke<GithubAccountProject[]>("github_account_projects", { workspace }),
+  githubProjectCi: (github: string, branch: string) =>
+    invoke<CiStatus>("github_project_ci", { github, branch }),
   /** GitHub checks for the chooser's project rows (their status dots). */
   ciStatusOf: (workspace: string, paths: string[]) => invoke<CiStatus[]>("ci_status_of", { workspace, paths }),
   /** Restarts Consilium on this computer, targeted linked computers, or all computers. */
