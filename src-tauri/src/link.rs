@@ -2748,14 +2748,14 @@ impl Link {
                 }
             }
         });
-        let (heartbeat_tx, mut heartbeat_rx) = mpsc::channel(1);
+        let (heartbeat_tx, mut heartbeat_rx) = mpsc::channel(1); let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<String>();
         // Keep polling incoming frames while a partial write waits for the peer to read.
         // The writer must retain its position across those reads.
         let writer = async {
             loop {
                 let line = tokio::select! {
                     biased;
-                    line = heartbeat_rx.recv() => line,
+                    line = heartbeat_rx.recv() => line, line = ack_rx.recv() => line,
                     line = rx.recv() => line,
                 };
                 let Some(line) = line else { break };
@@ -2778,7 +2778,7 @@ impl Link {
                     let active = self.0.peers.lock().unwrap().get_mut(&peer.node_id)
                         .is_some_and(|state| state.record_packet(generation, now_ms()));
                     if !active { break; }
-                    self.receive(&me, &key, &peer.node_id, generation, packet, &tx);
+                    self.receive(&me, &key, &peer.node_id, generation, packet, &ack_tx);
                 }
                 _ = beat.tick() => {
                     if !current(self) { break; }
