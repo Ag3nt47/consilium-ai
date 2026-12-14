@@ -97,27 +97,33 @@ function MaterialActions({ material, source, reveal, order }: { material: Materi
           <span className="material-title">{material.title}</span>
           <span className="material-format">{material.format}</span>
           <span className="material-actions">
-            <button type="button" className="btn small-btn" onClick={() => setPreview((shown) => !shown)}>
+            <button type="button" className="btn small-btn" onClick={() => setPreview((shown) => !shown)}
+              data-chat-hint={preview ? "Hide the preview in this chat." : isLink ? "Preview the link here without loading the site." : "Show a preview of this material here in chat."}>
               {preview ? "Hide preview" : isLink ? "Offline preview" : "Preview"}
             </button>
-            <button type="button" className="btn small-btn" onClick={() => setWindowOpen(true)}>
+            <button type="button" className="btn small-btn" onClick={() => setWindowOpen(true)}
+              data-chat-hint="Open this material in a larger preview window.">
               Open window
             </button>
             {isLink && <>
-              <button type="button" className="btn small-btn" onClick={() => {
-                setInlineLive((loaded) => !loaded);
-                setPreview(true);
-              }}>
+              <button type="button" className="btn small-btn"
+                data-chat-hint={inlineLive ? "Unload the live website from this preview." : "Load the live website in this preview."}
+                onClick={() => {
+                  setInlineLive((loaded) => !loaded);
+                  setPreview(true);
+                }}>
                 {inlineLive ? "Unload live" : "Load live"}
               </button>
-              <button type="button" className="btn small-btn" onClick={() => void api.openExternalUrl(material.content).catch((error) => setNote(`Couldn't open link: ${error}`))}>
+              <button type="button" className="btn small-btn"
+                data-chat-hint="Open the linked website in your browser."
+                onClick={() => void api.openExternalUrl(material.content).catch((error) => setNote(`Couldn't open link: ${error}`))}>
                 Open website
               </button>
             </>}
             <button type="button" className="btn small-btn" onClick={() => void exportMaterial()}>
               Export
             </button>
-            <button type="button" className="btn small-btn copy" onClick={() => void copy()}>
+            <button type="button" className="btn small-btn copy" onClick={() => void copy()} data-chat-hint="Copy the source of this material.">
               Copy source
             </button>
           </span>
@@ -204,7 +210,9 @@ export function MaterialCard({ source, reveal = false, order = 0 }: { source: st
       <CardReveal>
         <div className="material-head">
           <span className="material-title">Material couldn't be previewed</span>
-          <button type="button" className="btn small-btn copy" onClick={copy}>{copied ? "✓ Copied" : "Copy source"}</button>
+          <button type="button" className="btn small-btn copy" onClick={copy} data-chat-hint="Copy the source of this material.">
+            {copied ? "✓ Copied" : "Copy source"}
+          </button>
         </div>
         <div className="material-error" role="alert">{parsed.error}</div>
       </CardReveal>

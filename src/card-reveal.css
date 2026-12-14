@@ -153,6 +153,31 @@
   font-variant-numeric: tabular-nums;
 }
 
+[data-theme] [data-reveal="hint"].chat-quick-hint {
+  --rv-anchor-duration: 65ms;
+  --rv-box-delay: 55ms;
+  --rv-box-duration: 115ms;
+  --rv-content-delay: 90ms;
+  --rv-content-duration: 80ms;
+  position: fixed;
+  z-index: 9000;
+  inline-size: max-content;
+  max-inline-size: min(18rem, calc(100vw - 24px));
+  padding: 7px 10px;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  pointer-events: none;
+}
+
+[data-theme="glass"] [data-reveal="hint"].chat-quick-hint {
+  --rv-radius: 10px;
+}
+
+body:has(.chat-quick-hint) .hover-tip { display: none; }
+
 @media (prefers-reduced-motion: reduce) {
   [data-reveal-active="true"] > .reveal-decoration > :is(.reveal-anchor, .reveal-aperture) {
     animation: none;

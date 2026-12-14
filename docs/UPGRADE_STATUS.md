@@ -40,6 +40,7 @@ The [physical PeerLink trial](PEERLINK_PHYSICAL_TRIAL.md) records the Windows–
 | Wrapper generation, local skill vault, public index | 🕓 | After repo ingest |
 | visionOS glass theme | ✅ | |
 | Hover-to-expand controls | ✅ | Hover explanations ✅; collapsing toolbars ✅ (#4, PR #421) |
+| Council token and provider usage efficiency research | 🕓 | After the current work queue clears, measure prompt and output tokens, retries, and repeated tool calls on representative tasks. Compare bounded context reuse and model routing on the same tasks. Record token savings, result quality, and latency before proposing changes. |
 | Local vector RAG | 🕓 | |
 | MCP client layer | 🕓 | The CLIs already speak MCP themselves |
 | Live terminal watcher drawer | 🕓 | Live activity line above replies ✅ |
@@ -85,6 +86,7 @@ not complete the phase.
 |---|---|---|
 | Instant screen-only updates | ✅ | 0.3.5; hardened in 0.3.6 |
 | Faster update checks while a release is expected | 🟡 | `src/update-schedule.mjs` + `updates.ts` (Claude, 2026-12-04): automatic checks run every 30 minutes; when main's `package.json` carries a version newer than the latest release and this build (a release build is running), they run every 5 minutes so the installer is downloaded and auto-installed soon after it is published. Fast checks end only when the release arrives (a stalled release costs about 24 GitHub requests an hour). On macOS the minute-by-minute peer-follow pass (`follow.rs`) asks for a release check at most every 5 minutes, first one at once. Unit tests cover the schedule and the follow throttle; TypeScript check and all Node tests passed on macOS. Not yet seen in an installed app |
+| End-to-end release and desktop update speed research | 🕓 | After the current work queue clears, measure runner queue, build, publish, download, install, and relaunch times on Windows, macOS, and Linux. Compare approaches such as release build cache reuse and parallel platform work while retaining verification and rollback checks. |
 | Signal phone bridge, phone Approve/Deny | ✅ | `signal_chat.rs`: a "Consilium" group plus one group per AI, created on the linked account; the human's messages there (or in Note to Self) become their message in the newest conversation, Approve/Deny answers a single pending REQUEST, and AI replies and Consilium notes go back to the group they were asked from. Groups were created on the real account; the two-way loop hasn't been seen in the running app yet. Seen working 2026-11-16: the human's messages from the Signal groups reached the conversation; answering a REQUEST with Approve or Deny from the phone has not been tried yet |
 | Voice visualizer, bars + orb, cyan/violet | ✅ | 0.3.6. AI side is an animation: system speech has no audio samples |
 | Voice interrupt with 5-second resume; spoken "Consilium, …" commands, programs opened only after a click | 🟡 | 0.3.22. Not yet tried with a real microphone and speakers |

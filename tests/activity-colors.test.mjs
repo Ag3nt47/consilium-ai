@@ -17,10 +17,15 @@ test("every reported activity kind has its own color group", () => {
   assert.match(activityLegendText(), /Running commands/);
 });
 
-test("Explainability shows a colored name and activity as text for each working AI", () => {
-  assert.match(app, /className="activity-line"\s+style=\{\{ "--activity": activity\.group\.color \} as CSSProperties\}[\s\S]*?>\s*\{activity\.name\} · \{activity\.label\}/);
+test("Explainability has one row per working AI with separate name and task colors", () => {
+  assert.match(app, /\.\.\.localProgress\.map\(\(\{ id, activity \}\)/);
+  assert.match(app, /nameColor: participantColor\(id, agents\)/);
+  assert.match(app, /className="activity-line"\s+style=\{\{ "--activity": activity\.group\.color \} as CSSProperties\}/);
+  assert.match(app, /className="activity-agent" style=\{\{ color: activity\.nameColor \}\}>\{activity\.name\}/);
+  assert.match(app, /className="activity-task">\s*<TypedText text=\{activity\.detail \? `\$\{activity\.label\} · \$\{activity\.detail\}` : activity\.label\} enabled \/>/);
   assert.match(app, /"--activity": leadActivityColor/);
-  assert.match(css, /\.activity-line \{[^}]*color: [^}]*var\(--activity\)/);
+  assert.match(css, /\.activity-task \{[^}]*color: [^}]*var\(--activity\)/);
+  assert.doesNotMatch(app, /\bnativeActivity\b|\bthinkingNames\b|<TypedText text=\{thinking/);
   assert.doesNotMatch(app, /className=.*activity-(?:chips?|dot)\b/);
   assert.match(css, /\.thinking \.pulse \{ background: var\(--activity/);
 });

@@ -1,26 +1,41 @@
 import { useEffect, useLayoutEffect, useState, type CSSProperties, type ReactNode } from "react";
 
 type EventIdentity = { id: string };
+type RecentEvent = EventIdentity & { kind: string; ts: number };
 type FreshArrival = { expires: number; presented: Set<string> };
 const FRESH_MS = 1800;
+const RECENT_DELIVERY_MS = 30_000;
 const REVEAL_ACTIVE_MS = 1250;
 
 /** Tracks real arrivals independently of which transcript rows are mounted. */
 export function createCardArrivals() {
   const known = new Set<string>();
   const fresh = new Map<string, FreshArrival>();
+  const openedAt = Date.now();
+  function arrive(id: string) {
+    if (known.has(id)) return;
+    known.add(id);
+    const now = performance.now();
+    for (const [key, arrival] of fresh) {
+      if (arrival.expires <= now) fresh.delete(key);
+    }
+    fresh.set(id, { expires: now + FRESH_MS, presented: new Set() });
+  }
   return {
     remember(events: readonly EventIdentity[]) {
       for (const event of events) known.add(event.id);
     },
-    arrive(id: string) {
-      if (known.has(id)) return;
-      known.add(id);
-      const now = performance.now();
-      for (const [key, arrival] of fresh) {
-        if (arrival.expires <= now) fresh.delete(key);
+    arrive,
+    receiveBatch(events: readonly RecentEvent[]) {
+      const now = Date.now();
+      const recent = Math.max(openedAt, now - RECENT_DELIVERY_MS);
+      for (const event of events) {
+        if (event.kind !== "seen" && event.ts >= recent && event.ts <= now + RECENT_DELIVERY_MS) {
+          arrive(event.id);
+        } else {
+          known.add(event.id);
+        }
       }
-      fresh.set(id, { expires: now + FRESH_MS, presented: new Set() });
     },
     claim(id: string, surface: string) {
       const arrival = fresh.get(id);

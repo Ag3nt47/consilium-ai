@@ -21,3 +21,7 @@ test("the same pipeline uses distinct theme timing and respects motion settings"
   assert.match(core, /prefers-reduced-motion: reduce[\s\S]*?card-content-fade 120ms/);
   assert.match(core, /\[data-effects="off"\][\s\S]*?animation: none;/);
 });
+
+test("the moving trace keeps its horizontal offset inside the keyframes", () => {
+  assert.match(skins, /@keyframes card-reveal-trace-tip\s*\{\s*from \{ left: 0;[^}]*\}\s*to \{ left: calc\(100% - 4px\);/);
+});
