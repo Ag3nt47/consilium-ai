@@ -18,10 +18,11 @@ test("focus prompt names every chosen project", () => {
 });
 
 test("update-all prompt lists the concrete inventory", () => {
-  const text = updateAllPrompt("/p", [{ path: "/p/a", github: "o/a" }, { path: "/p/b", github: "o/b" }]);
-  assert.match(text, /each of these 2 GitHub projects in \/p/);
+  const text = updateAllPrompt("/p", [{ path: "/p/a", github: "o/a" }, { path: null, github: "o/b" }]);
+  assert.match(text, /each of these 2 GitHub projects from my account/);
   assert.match(text, /^- o\/a \(\/p\/a\)$/m);
-  assert.match(text, /^- o\/b \(\/p\/b\)$/m);
+  assert.match(text, /^- o\/b \(https:\/\/github\.com\/o\/b\)$/m);
+  assert.match(focusPrompt([{ path: null, label: "o/b" }]), /o\/b \(https:\/\/github\.com\/o\/b\)/);
 });
 
 test("focus scope is the project, the shared parent, or the root", () => {

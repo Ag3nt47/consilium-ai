@@ -647,7 +647,7 @@ export const demoApi = {
   releaseCheckRequested: async () => false,
   requestPeerUpdate: async () => 0,
   projectTree: async (_workspace: string | null, path?: string) =>
-    path
+    path && path !== _workspace
       ? [{ name: "src", path: `${path}/src`, repo: false, github: null, has_children: true, worktrees: [] }]
       : [
           { name: "consilium-ai", path: "/demo/consilium-ai", repo: true, github: "demo/consilium-ai", has_children: true, worktrees: ["/demo/consilium-fix"] },
@@ -658,6 +658,15 @@ export const demoApi = {
     { path: "/demo/consilium-ai", github: "demo/consilium-ai" },
     { path: "/demo/glass-tv", github: "demo/glass-tv" },
   ],
+  githubAccountProjects: async () => [
+    { path: "/demo/consilium-ai", github: "demo/consilium-ai", branch: "main" },
+    { path: "/demo/glass-tv", github: "demo/glass-tv", branch: "main" },
+    { path: null, github: "demo/remote-project", branch: "main" },
+  ],
+  githubProjectCi: async (github: string, branch: string) => ({
+    project: github, path: `https://github.com/${github}`, branch, commit: "9a2f1b0",
+    state: "pass", failed: [], runs: 2, url: null, detail: null, checked_at: Date.now(),
+  }),
   ciStatusOf: async (_workspace: string, paths: string[]) =>
     paths.map((path, i) => ({
       project: path.split("/").pop() ?? path, path, branch: "main", commit: i ? "4c1d2e9" : "9a2f1b0",

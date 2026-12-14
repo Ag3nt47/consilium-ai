@@ -1809,6 +1809,24 @@ async fn github_projects(root: String) -> Result<Vec<project_tree::GithubProject
         .map_err(|e| e.to_string())?
 }
 
+/// All repositories owned by the signed-in GitHub user, with any matching local workspaces.
+#[tauri::command]
+async fn github_account_projects(
+    state: State<'_, AppState>,
+    workspace: Option<std::path::PathBuf>,
+) -> Result<Vec<project_tree::GithubAccountProject>, String> {
+    project_tree::github_account_projects(&state.engine.data, workspace).await
+}
+
+#[tauri::command]
+async fn github_project_ci(
+    state: State<'_, AppState>,
+    github: String,
+    branch: String,
+) -> Result<ci::CiStatus, String> {
+    ci::github_project_status(&state.engine.data, &github, &branch).await
+}
+
 /// GitHub checks for the active projects in this folder: passing, failing or still running.
 #[tauri::command]
 async fn ci_status(workspace: Option<String>) -> Vec<ci::CiStatus> {
@@ -2593,6 +2611,8 @@ pub fn run() {
             project_versions,
             project_tree,
             github_projects,
+            github_account_projects,
+            github_project_ci,
             ci_status,
             ci_status_of,
             ingest_repo,
