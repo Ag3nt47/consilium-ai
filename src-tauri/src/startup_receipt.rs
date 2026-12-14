@@ -11,10 +11,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(any(unix, test))]
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 #[cfg(any(unix, test))]
 use std::time::{Duration, Instant};
 
 const NONCE_ENV: &str = "CONSILIUM_HANDOFF_NONCE";
+static STARTUP: OnceLock<Option<ExpectedStartup>> = OnceLock::new();
 
 #[cfg(windows)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -264,8 +266,12 @@ impl ExpectedStartup {
     }
 }
 
-fn from_environment(data: &Path) -> Result<Option<ExpectedStartup>, String> {
-    let Some(nonce) = std::env::var_os(NONCE_ENV) else {
+fn take_from_environment(data: &Path) -> Result<Option<ExpectedStartup>, String> {
+    let nonce = std::env::var_os(NONCE_ENV);
+    // This is a one-launch capability, not process configuration. Consume it before doing any
+    // fallible work so the watchdog, restart path and every other later child cannot inherit it.
+    std::env::remove_var(NONCE_ENV);
+    let Some(nonce) = nonce else {
         return Ok(None);
     };
     let nonce = nonce.to_str().ok_or("invalid startup nonce")?;
@@ -286,6 +292,28 @@ fn from_environment(data: &Path) -> Result<Option<ExpectedStartup>, String> {
         return Err("startup request belongs to a different attempt or profile".into());
     }
     Ok(Some(expected))
+}
+
+fn sweep_prior_attempts(data: &Path, keep: Option<&str>) -> usize {
+    let watchdog = data.join("watchdog");
+    let Ok(entries) = std::fs::read_dir(watchdog) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let nonce = name.strip_prefix("startup-")?;
+            if keep == Some(nonce)
+                || uuid::Uuid::parse_str(nonce).ok()?.to_string() != nonce
+                || !entry.file_type().ok()?.is_dir()
+            {
+                return None;
+            }
+            Some(entry.path())
+        })
+        .filter(|path| std::fs::remove_dir_all(path).is_ok())
+        .count()
 }
 
 fn current_receipt(expected: &ExpectedStartup) -> Result<Receipt, String> {
@@ -313,7 +341,12 @@ fn current_receipt(expected: &ExpectedStartup) -> Result<Receipt, String> {
 
 /// Call only after this GUI has acquired its profile guard, before opening its engine.
 pub(crate) fn record_starting(data: &Path) -> Result<(), String> {
-    let Some(expected) = from_environment(data)? else {
+    let expected = take_from_environment(data)?;
+    STARTUP
+        .set(expected.clone())
+        .map_err(|_| "startup identity was already captured".to_string())?;
+    let Some(expected) = expected else {
+        sweep_prior_attempts(data, None);
         return Ok(());
     };
     let receipt = current_receipt(&expected)?;
@@ -322,15 +355,22 @@ pub(crate) fn record_starting(data: &Path) -> Result<(), String> {
 
 /// Call from the frontend's `ui_loaded` acknowledgement. Does not delete any bundle.
 pub(crate) fn confirm(data: &Path) -> Result<(), String> {
-    let Some(expected) = from_environment(data)? else {
+    let Some(expected) = STARTUP.get().and_then(Option::as_ref) else {
         return Ok(());
     };
+    if std::fs::canonicalize(data).map_err(|e| e.to_string())? != expected.data {
+        return Err("frontend acknowledgement belongs to a different profile".into());
+    }
     let current = current_receipt(&expected)?;
     let starting: Receipt = read_json(&expected.dir().join("starting.json"))?;
     if !expected.accepts(&starting, &current.process) {
         return Err("frontend acknowledgement does not belong to this starting GUI".into());
     }
-    write_json(&expected.dir().join("ready.json"), &current)
+    write_json(&expected.dir().join("ready.json"), &current)?;
+    // The helper needs this attempt's ready receipt, but successful older attempts and failed
+    // handoffs no longer have a reader. Keeping one directory bounds this crash-safe history.
+    sweep_prior_attempts(data, Some(&expected.nonce));
+    Ok(())
 }
 
 #[cfg(any(unix, test))]
@@ -666,6 +706,30 @@ mod tests {
         assert!(!compatible(&expected, &actual));
     }
 
+    #[test]
+    fn completed_startup_attempts_are_bounded_without_following_lookalikes() {
+        let data =
+            std::env::temp_dir().join(format!("consilium-startup-sweep-{}", uuid::Uuid::new_v4()));
+        let watchdog = data.join("watchdog");
+        let keep = uuid::Uuid::new_v4().to_string();
+        let remove = uuid::Uuid::new_v4().to_string();
+        for name in [
+            format!("startup-{keep}"),
+            format!("startup-{remove}"),
+            "startup-not-a-uuid".into(),
+            "handoff-unrelated".into(),
+        ] {
+            std::fs::create_dir_all(watchdog.join(name)).unwrap();
+        }
+
+        assert_eq!(sweep_prior_attempts(&data, Some(&keep)), 1);
+        assert!(watchdog.join(format!("startup-{keep}")).is_dir());
+        assert!(!watchdog.join(format!("startup-{remove}")).exists());
+        assert!(watchdog.join("startup-not-a-uuid").is_dir());
+        assert!(watchdog.join("handoff-unrelated").is_dir());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     #[cfg(windows)]
     struct WindowsCaptureChild {
         child: std::process::Child,
@@ -975,6 +1039,23 @@ mod tests {
             Acquisition::Busy { .. } => panic!("fixture profile unexpectedly busy"),
         };
         record_starting(&data).unwrap();
+        assert!(
+            std::env::var_os(NONCE_ENV).is_none(),
+            "the admitted GUI must consume its one-launch nonce"
+        );
+        let module = module_path!().split_once("::").unwrap().1;
+        let selected = format!("{module}::nonce_inheritance_probe");
+        let inherited = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &selected, "--ignored", "--nocapture"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(
+            inherited.success(),
+            "a later child inherited the startup nonce"
+        );
         match mode.as_str() {
             "ready" | "image-ready" => {
                 if mode == "image-ready" {
@@ -998,5 +1079,11 @@ mod tests {
             "unready" => std::thread::sleep(Duration::from_secs(30)),
             _ => panic!("unknown selected-probe mode"),
         }
+    }
+
+    #[test]
+    #[ignore = "selected child fixture; verifies the parent consumed its startup nonce"]
+    fn nonce_inheritance_probe() {
+        assert!(std::env::var_os(NONCE_ENV).is_none());
     }
 }
