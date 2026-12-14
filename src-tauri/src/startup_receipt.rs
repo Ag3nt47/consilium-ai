@@ -552,6 +552,20 @@ pub(crate) fn launch_appimage(data: &Path, image: &Path, build: &Build) -> Launc
 }
 
 #[cfg(target_os = "linux")]
+fn process_group_has_members(group: u32) -> Result<bool, String> {
+    let group = i32::try_from(group).map_err(|_| "the AppImage process group is invalid")?;
+    if unsafe { libc::kill(-group, 0) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(false),
+        Some(libc::EPERM) => Ok(true),
+        _ => Err(format!("couldn't inspect the AppImage process group: {error}")),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn launch_appimage_configured(
     data: &Path,
     image: &Path,
@@ -586,15 +600,20 @@ fn launch_appimage_configured(
             return LaunchOutcome::Failed(format!("AppImage runtime failed to launch: {error}"))
         }
     };
+    let group = wrapper.id();
     let deadline = Instant::now() + limit;
     loop {
         // Reap the runtime if it exits; its status does not establish whether a GUI descendant
         // exists. No descendant is treated as an owned Child or sent a signal on this path.
-        if let Err(error) = wrapper.try_wait() {
-            return LaunchOutcome::Unknown(format!(
-                "couldn't inspect the AppImage runtime: {error}"
-            ));
-        }
+        let wrapper_exited = match wrapper.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => {
+                return LaunchOutcome::Unknown(format!(
+                    "couldn't inspect the AppImage runtime: {error}"
+                ))
+            }
+        };
         if let Ok(receipt) = read_json::<Receipt>(&expected.dir().join("ready.json")) {
             if expected.accepts(&receipt, &receipt.process) {
                 match capture(receipt.process.pid) {
@@ -605,9 +624,19 @@ fn launch_appimage_configured(
             }
         }
         if Instant::now() >= deadline {
+            let group_live = match process_group_has_members(group) {
+                Ok(live) => live,
+                Err(error) => return LaunchOutcome::Unknown(error),
+            };
+            if !wrapper_exited || group_live {
+                return LaunchOutcome::Unknown(
+                    "AppImage frontend confirmation timed out while its owned launch was still running; installed copy and backup retained"
+                        .into(),
+                );
+            }
             return match profile_is_free(data) {
                 Ok(true) => LaunchOutcome::Failed(
-                    "AppImage frontend confirmation timed out without a profile owner".into(),
+                    "AppImage frontend confirmation timed out after its owned launch ended without a profile owner".into(),
                 ),
                 Ok(false) => LaunchOutcome::Unknown(
                     "AppImage frontend confirmation timed out while an unidentified GUI owned the profile; no process was signalled".into(),
@@ -1050,6 +1079,35 @@ mod tests {
         );
         assert!(matches!(outcome, LaunchOutcome::Failed(_)), "{outcome:?}");
         assert!(profile_is_free(&data).unwrap());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_appimage_timeout_with_a_slow_pre_profile_child_keeps_ownership_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = std::env::temp_dir().join(format!(
+            "consilium-image-slow-child-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&data).unwrap();
+        let image = data.join("slow-child.AppImage");
+        std::fs::write(&image, b"#!/bin/sh\n(sleep 1) &\nexit 0\n").unwrap();
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outcome = launch_appimage_configured(
+            &data,
+            &image,
+            &Build::this(),
+            |_| {},
+            Duration::from_millis(100),
+        );
+        assert!(
+            matches!(outcome, LaunchOutcome::Unknown(ref reason) if reason.contains("owned launch was still running")),
+            "{outcome:?}"
+        );
+        assert!(profile_is_free(&data).unwrap(), "the child has not claimed the profile");
+        std::thread::sleep(Duration::from_secs(1));
         std::fs::remove_dir_all(data).unwrap();
     }
 

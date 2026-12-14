@@ -989,6 +989,33 @@ mod tests {
     }
 
     #[test]
+    fn a_gui_winning_the_post_failure_profile_race_prevents_rollback() {
+        struct RacingLauncher(Option<ProfileInstance>);
+        impl Launcher for RacingLauncher {
+            fn launch(
+                &mut self,
+                data: &Path,
+                _: &Path,
+                _: Mode,
+                _: &Build,
+            ) -> LaunchOutcome {
+                self.0 = Some(claim_profile(data).expect("the competing GUI wins the race"));
+                LaunchOutcome::Failed("candidate exited before confirmation".into())
+            }
+        }
+
+        let (data, request) = fixture();
+        let installation = installation(&data, &request);
+        let mut launcher = RacingLauncher(None);
+        let error = transact_portable(&data.0, &request, &mut launcher, &installation).unwrap_err();
+        assert!(error.contains("another GUI owns"), "{error}");
+        assert_eq!(std::fs::read(&request.target).unwrap(), b"new");
+        assert_eq!(std::fs::read(&request.backup).unwrap(), b"old");
+        assert!(!request.failed.exists());
+        assert!(request.reserved.exists());
+    }
+
+    #[test]
     fn unknown_frontend_ownership_preserves_installed_copy_backup_and_stage() {
         let (data, request) = fixture();
         let installation = installation(&data, &request);
