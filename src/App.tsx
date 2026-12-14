@@ -1,5 +1,5 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
-import { TypedText } from "./typed";
+import { CardWriting, TypedText } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { hiddenFromTray } from "./tray-filter.mjs";
@@ -79,6 +79,7 @@ import { ConversationList } from "./ConversationList";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
 import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
+import { CardReveal, RevealOnArrival, commandRevealOutcomes, commandRevealReceipt, createCardArrivals, nestedRevealStyle, type CardArrivals, type CommandRevealState } from "./CardReveal";
 import { ChatAttachments } from "./ChatAttachments";
 import { isMaterialLanguage } from "./materials.mjs";
 import { CiBadge, ProjectVersions } from "./projects";
@@ -344,8 +345,11 @@ function formatTokens(n: number): string {
 }
 
 /** A line of text with `inline code` spans and @participant mentions rendered cleanly. */
-function Inline({ text, agents = [] }: { text: string; agents?: readonly AgentInfo[] }) {
+function Inline({ text, agents = [], writingDelay }: { text: string; agents?: readonly AgentInfo[]; writingDelay?: number }) {
   const tokens = tokenizeInline(text, agents);
+  if (writingDelay !== undefined && tokens.length === 1 && tokens[0].type === "text") {
+    return <CardWriting text={tokens[0].text} enabled delay={writingDelay} />;
+  }
   return (
     <>
       {tokens.map((tok, i) => {
@@ -530,10 +534,22 @@ type Decide = (key: string, request: string, requester: string, approved: boolea
 type Respond = (key: string, request: string, requester: string, response: string) => Promise<void>;
 
 /** Message text with REQUEST:, ADD_AI:, TASK:, and directive lines highlighted, with decision controls when supplied. */
-function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions }) {
+function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, reveal = false, writing = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; reveal?: boolean; writing?: boolean }) {
   const text = event.text;
   const lines = text.split("\n");
   const fences = fencedBlocks(text);
+  const receipt = commandRevealReceipt(event);
+  const original = receipt ? commands?.eventsById.get(receipt.eventId) : undefined;
+  const originalFence = receipt && original && original.sender !== "human" &&
+    (original.kind === "message" || original.kind === "error")
+    ? fencedBlocks(original.text)[receipt.blockIndex]
+    : undefined;
+  const output = receipt ? {
+    outcome: receipt.outcome,
+    label: originalFence?.closed && shellName(originalFence.lang) === "PowerShell" ? "PowerShell" : "Command output",
+    exitCode: receipt.exitCode,
+    elapsedSeconds: receipt.elapsedSeconds,
+  } : undefined;
   const fenceAt = new Map(fences.map((f, index) => [f.start, index]));
   const inside = new Set(fences.flatMap((f) => Array.from({ length: f.end - f.start }, (_, k) => f.start + 1 + k)));
   return (
@@ -542,8 +558,10 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         const fi = fenceAt.get(i);
         if (fi !== undefined) {
           const fence = fences[fi];
-          if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} />;
-          return <CommandBox key={i} event={event} fence={fence} index={fi} actions={event.sender === "human" || !fence.closed ? undefined : commands} />;
+          if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} />;
+          return <CommandBox key={i} event={event} fence={fence} index={fi} reveal={reveal} writing={writing}
+            output={fence.closed && fence.lang === "text" ? output : undefined}
+            actions={event.sender === "human" || !fence.closed ? undefined : commands} />;
         }
         if (inside.has(i)) return null;
         if (/^\s*\(command ref [^\s#)]+#\d+\)\s*$/.test(line)) return null;
@@ -592,7 +610,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
             </div>
           );
         }
-        return <div key={i} className={line.trim() ? "line" : "gap"}><Inline text={line} agents={agents} /></div>;
+        return <div key={i} className={line.trim() ? "line" : "gap"}><Inline text={line} agents={agents} writingDelay={writing && line.trim() ? 160 + Math.min(i, 5) * 24 : undefined} /></div>;
       })}
     </div>
   );
@@ -648,6 +666,8 @@ function NoteBody({ text, agents }: { text: string; agents: readonly AgentInfo[]
 type CommandActions = {
   handled: Map<string, CommandState>;
   running: Set<string>;
+  outcomes: Map<string, "success" | "failed">;
+  eventsById: ReadonlyMap<string, ChatEvent>;
   run: (eventId: string, index: number) => void;
   deny: (eventId: string, index: number, sender: string) => void;
   /** Whether "Always run" can be offered for this AI's boxes (it has Full capacity). */
@@ -657,6 +677,13 @@ type CommandActions = {
   chatAutoRun?: boolean;
   autoRunChat?: (eventId: string, index: number) => void;
 };
+
+function commandRevealState(key: string, actions?: CommandActions): CommandRevealState {
+  if (actions?.running.has(key)) return "running";
+  const handled = actions?.handled.get(key);
+  if (handled === "ran") return actions?.outcomes.get(key) ?? "unknown";
+  return handled ?? "pending";
+}
 
 /** A fenced code block. Shell blocks from an AI get Run and Deny; every block gets Copy. */
 /** A small â†“ in the corner of a box whose content scrolls; jumps to its end, hides once there. */
@@ -689,7 +716,14 @@ function ScrollEndButton({ target }: { target: { current: HTMLElement | null } }
   );
 }
 
-function CommandBox({ event, fence, index, actions }: { event: ChatEvent; fence: Fence; index: number; actions?: CommandActions }) {
+type CommandBoxOutput = {
+  label: string;
+  outcome: "success" | "failed" | "unknown";
+  exitCode?: string;
+  elapsedSeconds?: string;
+};
+
+function CommandBox({ event, fence, index, actions, reveal, writing, output }: { event: ChatEvent; fence: Fence; index: number; actions?: CommandActions; reveal: boolean; writing: boolean; output?: CommandBoxOutput }) {
   const [copied, setCopied] = useState(false);
   const preRef = useRef<HTMLPreElement>(null);
   const shell = shellName(fence.lang);
@@ -699,20 +733,29 @@ function CommandBox({ event, fence, index, actions }: { event: ChatEvent; fence:
   const key = `${event.id}#${index}`;
   const state = actions?.handled.get(key);
   const running = actions?.running.has(key);
+  const terminal = shell === "PowerShell" || output !== undefined;
   const copy = () => {
     void navigator.clipboard.writeText(fence.code).then(() => {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     });
   };
-  return (
-    <div id={commandElementId(key)} className={`command-box${shell ? " shell" : ""}`}>
+  const content = (
+    <>
       <div className="command-head">
-        <span className="command-lang">
-          {shell ?? (fence.lang || "code")}
-          {shell && needsAdmin(fence.code) ? " · admin" : ""}
-          {elsewhere ? ` · for ${elsewhere}` : ""}
-        </span>
+        {output ? (
+          <span className="command-lang command-receipt-meta">
+            {output.label}
+            {output.exitCode !== undefined ? ` · exit ${output.exitCode}` : ""}
+            {output.elapsedSeconds !== undefined ? ` · ${output.elapsedSeconds}s` : ""}
+          </span>
+        ) : (
+          <span className="command-lang">
+            {shell ?? (fence.lang || "code")}
+            {shell && needsAdmin(fence.code) ? " · admin" : ""}
+            {elsewhere ? ` · for ${elsewhere}` : ""}
+          </span>
+        )}
         <span className="command-actions">
           {shell && !elsewhere && actions && (state ? (
             <span className={`request-answer ${state === "ran" ? "approved" : state === "denied" ? "denied" : "unknown"}`}>{state === "ran" ? "✓ Ran" : state === "denied" ? "✕ Denied" : "Outcome unknown"}</span>
@@ -744,8 +787,23 @@ function CommandBox({ event, fence, index, actions }: { event: ChatEvent; fence:
           </button>
         </span>
       </div>
-      <pre ref={preRef}><code>{fence.code}</code></pre>
+      <pre ref={preRef}><code>{terminal && writing && fence.closed
+        ? <CardWriting text={fence.code} enabled delay={340 + Math.min(index, 5) * 24} />
+        : fence.code}</code></pre>
       <ScrollEndButton target={preRef} />
+    </>
+  );
+  return (
+    <div
+      id={commandElementId(key)}
+      className={`command-box${shell ? " shell" : ""}`}
+      data-reveal={terminal ? "command" : undefined}
+      data-reveal-active={terminal && reveal ? "true" : undefined}
+      data-reveal-nested={terminal ? "true" : undefined}
+      data-reveal-command-state={terminal ? output?.outcome ?? commandRevealState(key, actions) : undefined}
+      style={terminal ? nestedRevealStyle(index) : undefined}
+    >
+      {terminal ? <CardReveal>{content}</CardReveal> : content}
     </div>
   );
 }
@@ -810,8 +868,44 @@ type PendingItem =
   | { kind: "request"; key: string; event: ChatEvent; text: string }
   | { kind: "command"; key: string; event: ChatEvent; index: number; fence: Fence };
 
+function TrayCommand({ item, commands, reveal, writing }: {
+  item: Extract<PendingItem, { kind: "command" }>;
+  commands: CommandActions;
+  reveal: boolean;
+  writing: boolean;
+}) {
+  const powerShell = shellName(item.fence.lang) === "PowerShell";
+  const running = commands.running.has(item.key);
+  const content = (
+    <>
+      <pre><code>{powerShell && writing && reveal
+        ? <CardWriting text={item.fence.code} enabled delay={160} />
+        : item.fence.code}</code></pre>
+      <span className="request-actions">
+        <button type="button" className="btn small-btn approve" disabled={running} onClick={() => commands.run(item.event.id, item.index)}
+          title={needsAdmin(item.fence.code) ? "Run this now. Your computer asks for your password itself; Consilium never sees it." : "Run this now in the project folder. The output goes back to the AI that suggested it."}>
+          {running ? "Running…" : "Run"}
+        </button>
+        <button type="button" className="btn small-btn deny" disabled={running} onClick={() => commands.deny(item.event.id, item.index, item.event.sender)} title="Don't run it, and tell the AI that suggested it">
+          Deny
+        </button>
+      </span>
+    </>
+  );
+  return (
+    <div
+      className="request-tray-body command-tray"
+      data-reveal={powerShell ? "command" : undefined}
+      data-reveal-active={powerShell && reveal ? "true" : undefined}
+      data-reveal-command-state={powerShell ? commandRevealState(item.key, commands) : undefined}
+    >
+      {powerShell ? <CardReveal>{content}</CardReveal> : content}
+    </div>
+  );
+}
+
 /** The waiting requests and commands, one at a time, pinned above the message box. */
-function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, onFocus, onShow, autoRun }: {
+function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, onFocus, onShow, autoRun, arrivals, reveal, writing }: {
   items: PendingItem[];
   index: number;
   agents: AgentInfo[];
@@ -824,6 +918,9 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   onShow: (item: PendingItem) => void;
   /** Auto-run is on (for every chat or this one): start minimized, since boxes run by themselves. */
   autoRun: boolean;
+  arrivals: CardArrivals;
+  reveal: boolean;
+  writing: boolean;
 }) {
   const [collapsed, setCollapsed] = useState(autoRun);
   // Follow auto-run when it is switched on or off; the ▴/▾ button still overrides it until then.
@@ -863,18 +960,9 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
         </div>
       )}
       {!collapsed && item.kind === "command" && (
-        <div className="request-tray-body command-tray">
-          <pre><code>{item.fence.code}</code></pre>
-          <span className="request-actions">
-            <button type="button" className="btn small-btn approve" disabled={commands.running.has(item.key)} onClick={() => commands.run(item.event.id, item.index)}
-              title={needsAdmin(item.fence.code) ? "Run this now. Your computer asks for your password itself; Consilium never sees it." : "Run this now in the project folder. The output goes back to the AI that suggested it."}>
-              {commands.running.has(item.key) ? "Running…" : "Run"}
-            </button>
-            <button type="button" className="btn small-btn deny" disabled={commands.running.has(item.key)} onClick={() => commands.deny(item.event.id, item.index, item.event.sender)} title="Don't run it, and tell the AI that suggested it">
-              Deny
-            </button>
-          </span>
-        </div>
+        <RevealOnArrival key={item.key} arrivals={arrivals} eventId={item.event.id} surface={`tray:${item.key}`} enabled={reveal}>
+          {(active) => <TrayCommand item={item} commands={commands} reveal={active} writing={writing} />}
+        </RevealOnArrival>
       )}
     </div>
   );
@@ -1845,6 +1933,8 @@ export default function App() {
   const conversationReads = useRef({ issued: 0, applied: 0, list: [] as Conversation[] });
   const [current, setCurrent] = useState<string | null>(null);
   const [events, setEvents] = useState<ChatEvent[]>([]);
+  const cardArrivals = useMemo(createCardArrivals, [current]);
+  const cardArrivalsRef = useRef(cardArrivals);
   // The chat draws only the events from this index on (transcript-window.mjs). A council that ran
   // for days has thousands of messages, and drawing them all made the window stop responding.
   const [storedWindowStart, setWindowStart] = useState(0);
@@ -2224,9 +2314,12 @@ export default function App() {
   const [unseen, setUnseen] = useState(0);
 
   currentRef.current = current;
+  cardArrivalsRef.current = cardArrivals;
   usageVisible.current = showUsage;
 
   const adaptiveMode = pressure?.adaptive_mode ?? "balanced";
+  const cardReveal = prefs.effects && adaptiveMode !== "eco";
+  const cardWriting = cardReveal && (prefs.theme === "netrunner" || prefs.theme === "retro84");
 
   useEffect(() => {
     let mounted = true;
@@ -2507,6 +2600,7 @@ export default function App() {
       api.load(open)
         .then((loaded) => {
           if (disposed || currentRef.current !== open || !newest()) return;
+          cardArrivalsRef.current.remember(loaded);
           // The refreshed transcript is the baseline: live packets wait for the replay, so
           // anything newer on screen arrived during this read and is in `received`. An event
           // shown before and missing from disk now was deleted, even if its notice was missed.
@@ -2522,6 +2616,7 @@ export default function App() {
     const un1 = onEvent((e) => {
       noteDuringReplayRead(e);
       if (e.conversation === currentRef.current) {
+        if (e.kind !== "seen") cardArrivalsRef.current.arrive(e.id);
         setEvents((prev) => mergeConversationEvent(prev, e));
         // In voice chat, AI replies are read aloud as they arrive.
         if (voiceRef.current && e.kind === "message" && e.sender !== "human") {
@@ -2541,7 +2636,10 @@ export default function App() {
       onHistory((batch) => {
         batch.forEach(noteDuringReplayRead);
         const recovered = batch.filter((event) => event.conversation === currentRef.current);
-        if (recovered.length) setEvents((previous) => mergeConversationEvents(previous, recovered));
+        if (recovered.length) {
+          cardArrivalsRef.current.remember(recovered);
+          setEvents((previous) => mergeConversationEvents(previous, recovered));
+        }
         void refreshAfterEvent();
       }),
       // A deletion from a linked computer leaves the open chat now, not on reopen.
@@ -2706,6 +2804,7 @@ export default function App() {
         loaded = orderConversationEvents(loaded);
         // A newer read (the replay reload) already applied: keep it, it honours deletions.
         if (newest()) {
+          cardArrivals.remember(loaded);
           setEvents((previous) => mergeConversationEvents(loaded,
             previous.filter((event) => event.conversation === current)));
         }
@@ -2717,7 +2816,7 @@ export default function App() {
       });
     restoreTurn(current);
     return () => { disposed = true; };
-  }, [current, restoreTurn, beginTranscriptRead]);
+  }, [current, restoreTurn, beginTranscriptRead, cardArrivals]);
 
   useLayoutEffect(() => {
     if (!current || pendingSnapshotWindow !== current) return;
@@ -3582,9 +3681,13 @@ export default function App() {
     [runningCommands, backendRunning],
   );
   const ranCommands = useMemo(() => handledCommands(events), [events]);
+  const commandOutcomes = useMemo(() => commandRevealOutcomes(events), [events]);
+  const eventsById = useMemo(() => new Map(events.map((event) => [event.id, event])), [events]);
   const commandActions = useMemo<CommandActions>(() => ({
     handled: ranCommands,
     running: busyCommands,
+    outcomes: commandOutcomes,
+    eventsById,
     canAlwaysRun: (sender: string) =>
       !council?.auto_run_commands && agents.some((a) => a.id === sender && a.access === "unrestricted"),
     alwaysRun: (eventId: string, index: number) => {
@@ -3614,7 +3717,7 @@ export default function App() {
       const to = members.some((m) => m.id === sender) ? [sender] : [];
       api.send(current, deniedText(senderName(sender, agents), eventId, index), to, 1).catch((e) => setError(String(e)));
     },
-  }), [ranCommands, busyCommands, current, members, agents, council?.auto_run_commands, chatAutoRun]);
+  }), [ranCommands, busyCommands, commandOutcomes, eventsById, current, members, agents, council?.auto_run_commands, chatAutoRun]);
   const answered = useMemo(() => answeredRequests(events), [events]);
   const unanswered = useMemo(() => pendingRequests(events, answered, requestFloor), [events, answered, requestFloor]);
   const unansweredCmds = useMemo(() => pendingCommands(events, ranCommands, requestFloor, OS), [events, ranCommands, requestFloor]);
@@ -4758,97 +4861,104 @@ export default function App() {
               <span className="muted small">{num(windowStart)} earlier {windowStart === 1 ? "entry is" : "entries are"} not drawn</span>
             </div>
           )}
-          {visibleEvents.map((e) =>
-            e.kind === "message" ? (
-              <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}>
-                <div className="msg-head">
-                  <span className="who">{senderName(e.sender, agents, e.via)}</span>
-                  {e.to.length > 0 && e.sender === "human" && (
-                    <span className="to">
-                      {"→ "}
-                      {e.to.map((t, idx) => (
-                        <Fragment key={t}>
-                          {idx > 0 && ", "}
-                          <span className="to-target" style={{ color: participantColor(t, agents) }}>
-                            {senderName(t, agents)}
-                          </span>
-                        </Fragment>
-                      ))}
-                    </span>
-                  )}
-                  <span className="when">{time(e.ts)}</span>
-                  <button
-                    type="button"
-                    className="msg-reply"
-                    title={`Reply to ${senderName(e.sender, agents, e.via)}: quotes this message in the prompt box`}
-                    aria-label={`Reply to ${senderName(e.sender, agents, e.via)}`}
-                    onClick={() => replyTo(e)}
-                  >
-                    ↩
-                  </button>
-                  {e.sender === "human" && current && (
-                    <button
-                      type="button"
-                      className={`msg-delete${armedDelete === e.id ? " armed" : ""}`}
-                      title={armedDelete === e.id
-                        ? "Click again to delete. The AIs will disregard this message and drop the unfinished tasks it started."
-                        : "Delete this message: the AIs disregard it and drop the unfinished tasks it started"}
-                      aria-label={armedDelete === e.id ? "Confirm deleting this message" : "Delete this message"}
-                      onClick={() => {
-                        if (armedDelete !== e.id) { setArmedDelete(e.id); return; }
-                        setArmedDelete(null);
-                        const conversation = current;
-                        api.removeMessage(conversation, e.id)
-                          .then(() => { markDeleted(e.id); setEvents((prev) => prev.filter((item) => item.id !== e.id)); })
-                          .catch((err) => setError(String(err)));
-                      }}
-                    >
-                      {armedDelete === e.id ? "Delete?" : "🗑"}
-                    </button>
-                  )}
-                  {e.usage && e.usage.total_tokens > 0 && (
-                    <span
-                      className="tokens-tag"
-                      aria-label={e.usage.output_rate_milli !== undefined ? `Provider-reported completion rate: ${(e.usage.output_rate_milli / 1000).toFixed(1)} tokens per second` : undefined}
-                      title={`Turn usage:\n• Total: ${num(e.usage.total_tokens)}\n• Input: ${num(e.usage.input_tokens)}\n• Output: ${num(e.usage.output_tokens)}${e.usage.thinking_tokens ? `\n• Thinking: ${num(e.usage.thinking_tokens)}` : ""}${e.usage.cache_read_tokens ? `\n• Cache read: ${num(e.usage.cache_read_tokens)}` : ""}`}
-                    >
-                      {formatTokens(e.usage.total_tokens)} tokens
-                      {e.usage.output_rate_milli !== undefined && ` · ${(e.usage.output_rate_milli / 1000).toFixed(1)} tok/s`}
-                    </span>
-                  )}
-                </div>
-                {e.attachments && e.attachments.length > 0 && (
-                  current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
-                )}
-                <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} />
-                {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
-                  <TaskOwnership ids={thinkingIds} objective={taskObjective(e.text)} agents={agents} />
-                )}
-                <ClaimedTask event={e} agents={agents} />
-                <SeenLine receipts={seenByMessage.get(e.id) ?? []} agents={agents} />
-                {e.add_ai?.filter((id) => agents.some((a) => a.id === id && !a.member)).map((id) => {
-                  const a = agents.find((x) => x.id === id)!;
-                  return (
-                    <div key={id} className="addai-suggest">
-                      {senderName(e.sender, agents)} suggests adding <b>{a.name}</b> to the council.
-                      <button title="Bring this AI into the council, installing it or opening its sign-in first if needed" className="btn primary small-btn" onClick={() => bringIn(a)}>
-                        {agentState(a) === "ready" ? `Add ${a.name}` : agentState(a) === "missing" ? `Install ${a.name}` : `Sign in to ${a.name}`}
+          {visibleEvents.map((e) => e.kind === "seen" ? null : (
+            <RevealOnArrival key={e.id} arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal}>
+              {(active) => e.kind === "message" ? (
+                <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
+                  data-reveal="message" data-reveal-active={active ? "true" : undefined}
+                  data-reveal-speaker={e.sender === "human" ? "human" : e.sender === "consilium" ? "system" : "ai"}>
+                  <CardReveal>
+                    <div className="msg-head">
+                      <span className="who">{senderName(e.sender, agents, e.via)}</span>
+                      {e.to.length > 0 && e.sender === "human" && (
+                        <span className="to">
+                          {"→ "}
+                          {e.to.map((t, idx) => (
+                            <Fragment key={t}>
+                              {idx > 0 && ", "}
+                              <span className="to-target" style={{ color: participantColor(t, agents) }}>
+                                {senderName(t, agents)}
+                              </span>
+                            </Fragment>
+                          ))}
+                        </span>
+                      )}
+                      <span className="when">{time(e.ts)}</span>
+                      <button
+                        type="button"
+                        className="msg-reply"
+                        title={`Reply to ${senderName(e.sender, agents, e.via)}: quotes this message in the prompt box`}
+                        aria-label={`Reply to ${senderName(e.sender, agents, e.via)}`}
+                        onClick={() => replyTo(e)}
+                      >
+                        ↩
                       </button>
+                      {e.sender === "human" && current && (
+                        <button
+                          type="button"
+                          className={`msg-delete${armedDelete === e.id ? " armed" : ""}`}
+                          title={armedDelete === e.id
+                            ? "Click again to delete. The AIs will disregard this message and drop the unfinished tasks it started."
+                            : "Delete this message: the AIs disregard it and drop the unfinished tasks it started"}
+                          aria-label={armedDelete === e.id ? "Confirm deleting this message" : "Delete this message"}
+                          onClick={() => {
+                            if (armedDelete !== e.id) { setArmedDelete(e.id); return; }
+                            setArmedDelete(null);
+                            const conversation = current;
+                            api.removeMessage(conversation, e.id)
+                              .then(() => { markDeleted(e.id); setEvents((prev) => prev.filter((item) => item.id !== e.id)); })
+                              .catch((err) => setError(String(err)));
+                          }}
+                        >
+                          {armedDelete === e.id ? "Delete?" : "🗑"}
+                        </button>
+                      )}
+                      {e.usage && e.usage.total_tokens > 0 && (
+                        <span
+                          className="tokens-tag"
+                          aria-label={e.usage.output_rate_milli !== undefined ? `Provider-reported completion rate: ${(e.usage.output_rate_milli / 1000).toFixed(1)} tokens per second` : undefined}
+                          title={`Turn usage:\n• Total: ${num(e.usage.total_tokens)}\n• Input: ${num(e.usage.input_tokens)}\n• Output: ${num(e.usage.output_tokens)}${e.usage.thinking_tokens ? `\n• Thinking: ${num(e.usage.thinking_tokens)}` : ""}${e.usage.cache_read_tokens ? `\n• Cache read: ${num(e.usage.cache_read_tokens)}` : ""}`}
+                        >
+                          {formatTokens(e.usage.total_tokens)} tokens
+                          {e.usage.output_rate_milli !== undefined && ` · ${(e.usage.output_rate_milli / 1000).toFixed(1)} tok/s`}
+                        </span>
+                      )}
                     </div>
-                  );
-                })}
-              </article>
-            ) : e.kind === "seen" ? null : e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
-              // A blocked turn asking for approval (e.g. one elevated command) gets the same buttons as a message.
-              <div key={e.id} className={`note note-${e.kind}`}>
-                <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} />
-              </div>
-            ) : (
-              <div key={e.id} className={`note note-${e.kind}`}>
-                <NoteBody text={e.text} agents={agents} />
-              </div>
-            ),
-          )}
+                    {e.attachments && e.attachments.length > 0 && (
+                      current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
+                    )}
+                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} reveal={active} writing={active && cardWriting} />
+                    {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
+                      <TaskOwnership ids={thinkingIds} objective={taskObjective(e.text)} agents={agents} />
+                    )}
+                    <ClaimedTask event={e} agents={agents} />
+                    <SeenLine receipts={seenByMessage.get(e.id) ?? []} agents={agents} />
+                    {e.add_ai?.filter((id) => agents.some((a) => a.id === id && !a.member)).map((id) => {
+                      const a = agents.find((x) => x.id === id)!;
+                      return (
+                        <div key={id} className="addai-suggest">
+                          {senderName(e.sender, agents)} suggests adding <b>{a.name}</b> to the council.
+                          <button title="Bring this AI into the council, installing it or opening its sign-in first if needed" className="btn primary small-btn" onClick={() => bringIn(a)}>
+                            {agentState(a) === "ready" ? `Add ${a.name}` : agentState(a) === "missing" ? `Install ${a.name}` : `Sign in to ${a.name}`}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </CardReveal>
+                </article>
+              ) : (
+                <div key={e.id} className={`note note-${e.kind}`}
+                  data-reveal="message" data-reveal-active={active ? "true" : undefined}
+                  data-reveal-speaker={e.kind === "system" || e.sender === "consilium" ? "system" : e.sender === "human" ? "human" : "ai"}>
+                  <CardReveal>
+                    {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
+                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} reveal={active} writing={active && cardWriting} />
+                    ) : <NoteBody text={e.text} agents={agents} />}
+                  </CardReveal>
+                </div>
+              )}
+            </RevealOnArrival>
+          ))}
           <div ref={endRef} />
           {awayFromLatest && (
             <div className="jump-latest-wrap">
@@ -4911,6 +5021,9 @@ export default function App() {
               onFocus={focusTray}
               onShow={showInChat}
               autoRun={!!council?.auto_run_commands || chatAutoRun}
+              arrivals={cardArrivals}
+              reveal={cardReveal}
+              writing={cardWriting}
             />
           )}
           <div className="composer-controls collapsible-ask composer-feature-bar">
