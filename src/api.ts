@@ -473,6 +473,7 @@ export interface WifiStatus {
   percent: number;
   rssi_dbm?: number | null;
   link_mbps?: number | null;
+  ethernet?: { connected: boolean; link_mbps?: number | null } | null;
 }
 
 /** Authenticated capacity report from one linked computer. */

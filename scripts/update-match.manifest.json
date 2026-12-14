@@ -106,6 +106,7 @@
       "src-tauri/src/watchdog_power.rs": 3,
       "src-tauri/src/watchdog_sleep.rs": 10,
       "src-tauri/src/wifi.rs": 7,
+      "src-tauri/src/wifi/ethernet.rs": 11,
       "src-tauri/src/windows_update.rs": 15,
       "src-tauri/src/worktree.rs": 3
     },
@@ -163,6 +164,7 @@
       "src-tauri/src/watchdog_power.rs": "Windows power notification handling.",
       "src-tauri/src/watchdog_sleep.rs": "OS sleep inhibition (caffeinate, SetThreadExecutionState, systemd-inhibit).",
       "src-tauri/src/wifi.rs": "OS Wi-Fi RSSI adapter (macOS, Windows, Linux).",
+      "src-tauri/src/wifi/ethernet.rs": "Wired Ethernet link state and negotiated speed on Windows, macOS, and Linux.",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
       "src-tauri/src/worktree.rs": "OS path normalization for git worktrees."
     }

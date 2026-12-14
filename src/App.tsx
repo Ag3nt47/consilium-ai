@@ -1467,7 +1467,7 @@ function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
 /** Wi-Fi section of the System Status dialog: connection, link quality, signal and link rate. */
 function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
   if (!wifi) return <p className="muted small">Wi-Fi status isn't available on this computer.</p>;
-  if (!wifi.connected) return <p className="muted small">Wi-Fi is off or not connected (a wired connection may still be in use).</p>;
+  if (!wifi.connected) return <p className="muted small">Wi-Fi is off or not connected.</p>;
   const pct = Math.min(100, Math.max(0, Math.round(wifi.percent)));
   const color = wifiColor(pct);
   return (
@@ -1491,23 +1491,98 @@ function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
   );
 }
 
-/**
- * The sidebar's System Status box. The whole box is one button: hovering highlights all of it,
- * and clicking (or Enter) opens one live summary with PC pressure and Wi-Fi.
- */
+function EthernetDetail({ ethernet }: { ethernet: WifiStatus["ethernet"] }) {
+  if (!ethernet) return <p className="muted small">Ethernet status isn’t available on this computer.</p>;
+  if (!ethernet.connected) return <p className="muted small">Ethernet isn’t connected.</p>;
+  const rate = ethernet.link_mbps;
+  return (
+    <dl className="pc-detail-grid">
+      <dt>Status</dt><dd>Connected</dd>
+      <dt>Link rate</dt><dd>{typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? `${Math.round(rate)} Mbps` : "not reported"}</dd>
+    </dl>
+  );
+}
+
+/** Hover reveals the live readout without taking focus. Click or keyboard activation opens its dialog. */
 function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
   const [open, setOpen] = useState(false);
+  const [preview, setPreview] = useState<CSSProperties | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const previewPanel = useRef<HTMLDivElement>(null);
+  const leaveTimer = useRef<number | undefined>(undefined);
+  const detailId = useId();
+  const previewOpen = preview !== null;
+
+  const keepPreview = () => window.clearTimeout(leaveTimer.current);
+  const hidePreview = useCallback(() => {
+    window.clearTimeout(leaveTimer.current);
+    setPreview(null);
+  }, []);
+  const leavePreview = () => {
+    keepPreview();
+    // Leave enough time to cross the gap from the card to the floating readout.
+    leaveTimer.current = window.setTimeout(hidePreview, 260);
+  };
+  const positionPreview = useCallback(() => {
+    const rect = trigger.current?.getBoundingClientRect();
+    if (!rect) return;
+    const margin = 10;
+    const gap = 8;
+    const width = Math.min(360, Math.max(0, window.innerWidth - 2 * margin));
+    const rightSide = rect.right + gap;
+    const leftSide = rect.left - gap - width;
+    const fitsRight = rightSide + width <= window.innerWidth - margin;
+    const fitsLeft = leftSide >= margin;
+    const beside = fitsRight || fitsLeft;
+    const left = fitsRight ? rightSide : fitsLeft ? leftSide : Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin));
+
+    // If neither side fits, use the space below or above instead of covering the trigger.
+    const top = Math.max(margin, beside ? rect.top : rect.bottom + gap);
+    const bottom = Math.max(margin, window.innerHeight - (beside ? rect.bottom : rect.top - gap));
+    const maxHeight = Math.min(560, window.innerHeight - Math.min(top, bottom) - margin);
+    const verticalAnchor = top <= bottom ? { top } : { bottom };
+    setPreview(maxHeight > 0 ? { left, width, maxHeight, ...verticalAnchor } : null);
+  }, []);
+
   const close = useCallback(() => {
     setOpen(false);
     trigger.current?.focus();
   }, []);
+
+  useEffect(() => () => window.clearTimeout(leaveTimer.current), []);
+  useLayoutEffect(() => {
+    if (!previewOpen) return;
+    const onScroll = (event: Event) => {
+      if (event.target !== previewPanel.current) positionPreview();
+    };
+    window.addEventListener("resize", positionPreview);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("resize", positionPreview);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [previewOpen, positionPreview]);
+
   useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    if (!open && !previewOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (open) close();
+      else hidePreview();
+    };
+    const onDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (previewOpen && target instanceof Node && !trigger.current?.contains(target) && !previewPanel.current?.contains(target)) {
+        hidePreview();
+      }
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, close]);
+    window.addEventListener("pointerdown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onDown);
+    };
+  }, [open, previewOpen, close, hidePreview]);
   if (!pressure && !wifi) return null;
   const pct = pressure ? Math.min(100, Math.max(0, pressure.percent)) : 0;
   const color = pressureColor(pct);
@@ -1531,6 +1606,52 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
       </div>
     );
   };
+  const details = (
+    <>
+      <h2 id={`${detailId}-title`}>System Status</h2>
+      {pressure ? (
+        <>
+          <div className="section-label">
+            PC pressure <span style={{ color }}>{pct}%</span>{" "}
+            <span className="pc-detail-label" style={{ color }}>{pressure.label}</span>
+          </div>
+          <p className="muted small">The overall figure combines CPU and memory load.</p>
+          {meter("CPU", pressure.cpu_percent, `${pressure.cores} logical core${pressure.cores === 1 ? "" : "s"}`)}
+          {meter("Memory", pressure.memory_percent, `${gib(used)} used of ${gib(total)} · ${gib(available)} free`)}
+        </>
+      ) : (
+        <p className="muted small">PC pressure isn't available yet.</p>
+      )}
+      <div className="section-label">Wi-Fi</div>
+      <WifiDetail wifi={wifi} />
+      <div className="section-label">Ethernet</div>
+      <EthernetDetail ethernet={wifi?.ethernet} />
+      {pressure && (
+        <>
+          <div className="section-label">How Consilium is adapting</div>
+          <dl className="pc-detail-grid">
+            <dt>Hardware profile</dt><dd>{pressure.hardware_profile}</dd>
+            <dt>Adaptive mode</dt><dd>{ADAPTIVE_MODE_HELP[pressure.adaptive_mode] ?? pressure.adaptive_mode}</dd>
+            <dt>AIs at once</dt><dd>at most {pressure.recommended_parallel_agents}</dd>
+          </dl>
+          <div className="section-label">Share of this PC by AI</div>
+          {shares.length ? (
+            <dl className="pc-detail-grid">
+              {shares.map(([id, v]) => (
+                <Fragment key={id}>
+                  <dt>{names[id] ?? id}</dt>
+                  <dd style={{ color: pressureColor(v) }}>{v}%</dd>
+                </Fragment>
+              ))}
+              <dt>All AIs together</dt><dd>{Math.round(shareSum)}%</dd>
+            </dl>
+          ) : (
+            <p className="muted small">No AI process is running right now.</p>
+          )}
+        </>
+      )}
+    </>
+  );
   return (
     <>
       <button
@@ -1538,10 +1659,18 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
         type="button"
         className="system-status"
         aria-haspopup="dialog"
-        aria-expanded={open}
+        aria-expanded={open || previewOpen}
+        aria-controls={open || previewOpen ? detailId : undefined}
         aria-labelledby="system-status-title"
-        onClick={() => setOpen(true)}
-        title="Show PC pressure and Wi-Fi details"
+        onPointerEnter={(event) => {
+          if (event.pointerType !== "mouse" || open) return;
+          keepPreview();
+          positionPreview();
+        }}
+        onPointerLeave={(event) => {
+          if (event.pointerType === "mouse" && previewOpen) leavePreview();
+        }}
+        onClick={() => { hidePreview(); setOpen(true); }}
       >
         <div id="system-status-title" className="system-status-title">System Status</div>
         {pressure && (
@@ -1566,47 +1695,26 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
         )}
         <WifiStrengthBar wifi={wifi} />
       </button>
+      {!open && preview && createPortal(
+        <div
+          ref={previewPanel}
+          id={detailId}
+          className="folder-panel pc-detail system-status-preview"
+          role="region"
+          aria-labelledby={`${detailId}-title`}
+          style={preview}
+          onPointerEnter={keepPreview}
+          onPointerLeave={leavePreview}
+        >
+          {details}
+        </div>,
+        document.body,
+      )}
       {open && createPortal(
         <div className="modal-backdrop" onClick={close}>
-          <div className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby="pc-detail-title"
+          <div id={detailId} className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby={`${detailId}-title`}
             onClick={(e) => e.stopPropagation()}>
-            <h2 id="pc-detail-title">System Status</h2>
-            <p className="muted small">Live: updates while this window is open.</p>
-            {pressure ? (
-              <>
-                <div className="section-label">
-                  PC pressure <span style={{ color }}>{pct}%</span>{" "}
-                  <span className="pc-detail-label" style={{ color }}>{pressure.label}</span>
-                </div>
-                <p className="muted small">The overall figure combines CPU and memory load.</p>
-                {meter("CPU", pressure.cpu_percent, `${pressure.cores} logical core${pressure.cores === 1 ? "" : "s"}`)}
-                {meter("Memory", pressure.memory_percent, `${gib(used)} used of ${gib(total)} · ${gib(available)} free`)}
-                <div className="section-label">How Consilium is adapting</div>
-                <dl className="pc-detail-grid">
-                  <dt>Hardware profile</dt><dd>{pressure.hardware_profile}</dd>
-                  <dt>Adaptive mode</dt><dd>{ADAPTIVE_MODE_HELP[pressure.adaptive_mode] ?? pressure.adaptive_mode}</dd>
-                  <dt>AIs at once</dt><dd>at most {pressure.recommended_parallel_agents}</dd>
-                </dl>
-                <div className="section-label">Share of this PC by AI</div>
-                {shares.length ? (
-                  <dl className="pc-detail-grid">
-                    {shares.map(([id, v]) => (
-                      <Fragment key={id}>
-                        <dt>{names[id] ?? id}</dt>
-                        <dd style={{ color: pressureColor(v) }}>{v}%</dd>
-                      </Fragment>
-                    ))}
-                    <dt>All AIs together</dt><dd>{Math.round(shareSum)}%</dd>
-                  </dl>
-                ) : (
-                  <p className="muted small">No AI process is running right now.</p>
-                )}
-              </>
-            ) : (
-              <p className="muted small">PC pressure isn't available yet.</p>
-            )}
-            <div className="section-label">Wi-Fi</div>
-            <WifiDetail wifi={wifi} />
+            {details}
             <div className="confirm-actions">
               <button className="btn" onClick={close} autoFocus>Close</button>
             </div>

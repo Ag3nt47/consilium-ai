@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+const box = app.slice(app.indexOf("function SystemStatusBox"), app.indexOf("// The prompt box keeps its own text"));
 
 test("PC pressure and Wi-Fi share one System Status box", () => {
   assert.match(app, /<SystemStatusBox pressure=\{pressure\} wifi=\{wifi\} names=\{agentNames\} \/>/);
@@ -19,25 +20,51 @@ test("AI chips above the chat box are always shown and decide who answers", () =
 });
 
 test("the whole System Status box is one hover and click target", () => {
-  const box = app.slice(app.indexOf("function SystemStatusBox"), app.indexOf("// The prompt box keeps its own text"));
   assert.match(box, /<button\s+ref=\{trigger\}\s+type="button"\s+className="system-status"/);
   assert.match(box, /System Status<\/div>[\s\S]*className="pc-pressure"[\s\S]*<WifiStrengthBar wifi=\{wifi\} \/>\s*<\/button>/,
     "PC pressure and Wi-Fi rows both sit inside the one button");
   assert.doesNotMatch(box, /<button[^>]*className="pc-pressure"/, "PC pressure is no longer a separate button");
   assert.match(css, /\.system-status:hover \{/);
   assert.match(css, /:is\(\.btn, \.chip, \.pv-tab, \.task-pill, \.conv, \.system-status, textarea/, "hover glow covers the whole box");
+  assert.match(css, /^\.sidebar \.system-status\[aria-expanded="true"\],/m,
+    "the expanded glow overrides theme frame styles while reading the details");
+});
+
+test("pointer hover opens a scrollable readout without opening the dialog or moving focus", () => {
+  const preview = box.slice(box.indexOf("{!open && preview && createPortal("), box.indexOf("{open && createPortal("));
+  assert.match(box, /onPointerEnter=\{\(event\) => \{\s*if \(event\.pointerType !== "mouse" \|\| open\) return;\s*keepPreview\(\);\s*positionPreview\(\);/);
+  assert.match(box, /aria-expanded=\{open \|\| previewOpen\}/);
+  assert.match(preview, /role="region"[\s\S]*onPointerEnter=\{keepPreview\}[\s\S]*onPointerLeave=\{leavePreview\}/);
+  assert.doesNotMatch(preview, /aria-modal|autoFocus|modal-backdrop/);
+  assert.match(css, /\.folder-panel\.system-status-preview \{[^}]*overflow-y: auto/);
+});
+
+test("the readout uses the space above or below when neither side fits", () => {
+  assert.match(box, /const beside = fitsRight \|\| fitsLeft;/);
+  assert.match(box, /beside \? rect\.top : rect\.bottom \+ gap/);
+  assert.match(box, /beside \? rect\.bottom : rect\.top - gap/);
+  assert.match(box, /const verticalAnchor = top <= bottom \? \{ top \} : \{ bottom \}/);
 });
 
 test("closing the System Status dialog restores focus to its trigger", () => {
-  const box = app.slice(app.indexOf("function SystemStatusBox"), app.indexOf("// The prompt box keeps its own text"));
   assert.match(box, /setOpen\(false\);\s*trigger\.current\?\.focus\(\)/);
-  assert.match(box, /e\.key === "Escape"\) close\(\)/);
+  assert.match(box, /e\.key !== "Escape"\) return;\s*if \(open\) close\(\);\s*else hidePreview\(\)/);
+  assert.match(box, /onClick=\{\(\) => \{ hidePreview\(\); setOpen\(true\); \}\}/);
   assert.match(box, /onClick=\{close\} autoFocus>Close/);
 });
 
-test("clicking System Status shows PC pressure and Wi-Fi details together", () => {
-  const box = app.slice(app.indexOf("function SystemStatusBox"), app.indexOf("// The prompt box keeps its own text"));
-  assert.match(box, /meter\("CPU"[\s\S]*meter\("Memory"[\s\S]*>Wi-Fi<\/div>\s*<WifiDetail wifi=\{wifi\} \/>/);
-  const wifi = app.slice(app.indexOf("function WifiDetail"), app.indexOf("function SystemStatusBox"));
+test("System Status shows PC pressure, Wi-Fi and Ethernet together in both views", () => {
+  assert.match(box, /meter\("CPU"[\s\S]*meter\("Memory"[\s\S]*>Wi-Fi<\/div>\s*<WifiDetail wifi=\{wifi\} \/>\s*<div className="section-label">Ethernet<\/div>\s*<EthernetDetail ethernet=\{wifi\?\.ethernet\} \/>/);
+  assert.equal(box.match(/\{details\}/g)?.length, 2);
+  const wifi = app.slice(app.indexOf("function WifiDetail"), app.indexOf("function EthernetDetail"));
   for (const field of ["Link quality", "Status", "Signal", "Link rate"]) assert.match(wifi, new RegExp(field));
+  assert.doesNotMatch(wifi, /a wired connection may still be in use/);
+});
+
+test("Ethernet status distinguishes missing telemetry from a measured disconnect", () => {
+  const ethernet = app.slice(app.indexOf("function EthernetDetail"), app.indexOf("function SystemStatusBox"));
+  assert.match(ethernet, /if \(!ethernet\) return.*isn’t available/);
+  assert.match(ethernet, /if \(!ethernet\.connected\) return.*isn’t connected/);
+  assert.match(ethernet, /<dt>Status<\/dt><dd>Connected<\/dd>/);
+  assert.match(ethernet, /<dt>Link rate<\/dt>.*Number\.isFinite\(rate\).*"not reported"/);
 });
