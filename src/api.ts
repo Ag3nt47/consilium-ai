@@ -144,6 +144,10 @@ export interface OllamaModel {
   };
 }
 
+export interface StrataModel {
+  id: string;
+}
+
 export interface LocalModelConfig {
   id: string;
   name: string;
@@ -1005,6 +1009,7 @@ const appApi = {
   localPowerOff: (id: string, conversation?: string | null) =>
     invoke<LocalPowerReport>("local_power_off", { id, conversation: conversation ?? null }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
+  probeStrata: (baseUrl?: string) => invoke<StrataModel[]>("probe_strata", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
     invoke<string>("import_ollama_model", { model, baseUrl }),
   localModels: () => invoke<LocalModelConfig[]>("get_local_models"),

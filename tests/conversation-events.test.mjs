@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mergeConversationEvent, orderConversationEvents } from "../src/conversation-events.mjs";
+import { mergeConversationEvent, mergeConversationEvents, orderConversationEvents } from "../src/conversation-events.mjs";
 
 const message = { id: "message", conversation: "chat", seq: 1, sender: "human", kind: "message",
   text: "A shared document", source_event: "ev:origin/message", requests: [], attachments: [] };
@@ -42,5 +42,30 @@ test("offline messages are inserted by their original time with a stable source 
   assert.deepEqual(
     orderConversationEvents([{ ...later, ts: 100 }, earlier]).map((event) => event.id),
     ["local-a", "local-b"],
+  );
+});
+
+test("live and catch-up merges keep a zero-time run attached to its same-time anchor", () => {
+  const anchor = { ...message, id: "anchor", source_event: "ev:pc/b", seq: 1, ts: 300 };
+  const zero = { ...message, id: "zero", source_event: "ev:pc/z", seq: 2, ts: 0 };
+  const sibling = { ...message, id: "sibling", source_event: "ev:pc/a", seq: 3, ts: 300 };
+  const ids = (events) => events.map((event) => event.id);
+
+  assert.deepEqual(ids(mergeConversationEvent([anchor, zero], sibling)), ["sibling", "anchor", "zero"]);
+  assert.deepEqual(ids(mergeConversationEvents([anchor], [sibling, zero])), ["sibling", "anchor", "zero"]);
+  assert.deepEqual(
+    ids(mergeConversationEvents([{ ...anchor, source_event: "ev:pc/a" }], [{ ...sibling, source_event: "ev:pc/b" }, zero])),
+    ["anchor", "zero", "sibling"],
+  );
+});
+
+test("missing and zero timestamps produce a total order around different journal times", () => {
+  const leading = { ...message, id: "leading", seq: 1 };
+  const lateTime = { ...message, id: "late-time", seq: 2, ts: 300 };
+  const zero = { ...message, id: "zero", seq: 3, ts: 0 };
+  const earlyTime = { ...message, id: "early-time", seq: 4, ts: 100 };
+  assert.deepEqual(
+    orderConversationEvents([lateTime, zero, earlyTime, leading]).map((event) => event.id),
+    ["leading", "early-time", "late-time", "zero"],
   );
 });

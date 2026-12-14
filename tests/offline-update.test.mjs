@@ -62,13 +62,26 @@ test("a queued candidate must match the exact clean staged build", () => {
 });
 
 test("queue writes are idempotent per source commit and discard malformed old entries", () => {
-  const first = candidate();
-  const second = candidate({ state: "failed", detail: "retry" });
+  const first = candidate({
+    state: "published",
+    detail: "awaiting CI",
+    pr_url: "https://github.com/Ag3nt47/consilium-ai/pull/1",
+    installed_at_ms: 8,
+  });
+  const second = candidate({
+    repo: first.repo + "-retry",
+    publish_branch: "ai/offline/test/rebuilt",
+    queued_at_ms: first.queued_at_ms + 1,
+  });
   const ledger = upsertCandidate({ version: 1, candidates: [{ nope: true }, first] }, second);
   assert.equal(ledger.version, 1);
   assert.equal(ledger.candidates.length, 1);
-  assert.equal(ledger.candidates[0].state, "failed");
-  assert.equal(ledger.candidates[0].detail, "retry");
+  assert.equal(ledger.candidates[0].repo, second.repo);
+  assert.equal(ledger.candidates[0].publish_branch, first.publish_branch);
+  assert.equal(ledger.candidates[0].queued_at_ms, first.queued_at_ms);
+  assert.equal(ledger.candidates[0].state, "published");
+  assert.equal(ledger.candidates[0].pr_url, first.pr_url);
+  assert.equal(ledger.candidates[0].installed_at_ms, first.installed_at_ms);
 });
 
 test("the app retries after reconnect, exposes status, and keeps GitHub main behind a PR", () => {

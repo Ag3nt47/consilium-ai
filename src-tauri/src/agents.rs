@@ -3216,9 +3216,6 @@ fn interactive_prompt(output: &str) -> Option<String> {
         })
 }
 
-/// The reply from Antigravity's stream-json output: the final `result` event's response, or the
-/// streamed text if that is empty. A run that ended without text because a tool it reached for was
-/// blocked is reported as such, rather than as an empty answer.
 /// Antigravity allow-rules for an access level, or None when no file tools are wanted (Chat),
 /// the person's own settings decide (Own), or the bypass switch already covers them.
 fn antigravity_allow_rules(access: Access) -> Option<Vec<&'static str>> {
@@ -3230,6 +3227,10 @@ fn antigravity_allow_rules(access: Access) -> Option<Vec<&'static str>> {
     }
 }
 
+/// The reply from Antigravity's stream-json output: the final `result` event's response, or the
+/// streamed text if that is empty. A completed inline answer may survive denied file writes, but
+/// it keeps a visible denial notice. Every other denial remains an error because response text
+/// cannot prove that a refused command or read succeeded.
 fn antigravity_reply(stdout: &str, succeeded: bool) -> Result<String, String> {
     let mut streamed = String::new();
     let mut result = None;
@@ -3267,20 +3268,34 @@ fn antigravity_reply(stdout: &str, succeeded: bool) -> Result<String, String> {
         }
         return Ok(streamed);
     };
-    if r["denied_actions"].as_array().is_some_and(|actions| !actions.is_empty()) {
-        return Err(ANTIGRAVITY_TOOL_DENIED.into());
+    let denials = r["denied_actions"].as_array().filter(|actions| !actions.is_empty());
+    let response = r["response"].as_str().filter(|text| !text.trim().is_empty());
+    if let Some(actions) = denials {
+        let file_writes_only = actions.iter().all(|action| {
+            matches!(action["action"].as_str(), Some("write_file" | "edit_file"))
+        });
+        // A completed inline answer can still be useful when only an artifact write failed.
+        // Command, read, or unknown denials must not be mistaken for completed work.
+        if !file_writes_only || r["status"] != "SUCCESS" || response.is_none() {
+            return Err(ANTIGRAVITY_TOOL_DENIED.into());
+        }
     }
     if r["status"] != "SUCCESS" {
         let why = r["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("no response");
         return Err(tail(&format!("{} ({})", why, r["status"].as_str().unwrap_or("ERROR"))));
     }
-    let text = r["response"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string).unwrap_or(streamed);
+    let text = response.map(str::to_string).unwrap_or(streamed);
     if text.trim().is_empty() {
         return if succeeded {
             Err(antigravity_empty_reply(last_step.as_deref(), model_error))
         } else {
             Ok(String::new())
         };
+    }
+    if denials.is_some() {
+        return Ok(format!(
+            "Antigravity denied a file write or edit.\n\n{text}"
+        ));
     }
     Ok(text)
 }
@@ -3855,13 +3870,27 @@ mod plan_tests {
     }
 
     #[test]
-    fn antigravity_reply_falls_back_to_streamed_text_and_explains_blocked_tools() {
+    fn antigravity_reply_preserves_completed_answers_after_blocked_tools() {
         let streamed = r#"{"event":"step_update","step_update":{"text_delta":"Hello "}}
 {"event":"step_update","step_update":{"text_delta":"council"}}
 {"event":"result","result":{"status":"SUCCESS","response":""}}"#;
         assert_eq!(antigravity_reply(streamed, true).unwrap(), "Hello council");
         let blocked = r#"{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#;
         assert_eq!(antigravity_reply(blocked, true).unwrap_err(), ANTIGRAVITY_TOOL_DENIED);
+        let inline_fallback = r#"{"event":"result","result":{"status":"SUCCESS","response":"The artifact write was denied, so here is the plan inline.","denied_actions":[{"action":"write_file","display_name":"WriteFile"}]}}"#;
+        assert_eq!(
+            antigravity_reply(inline_fallback, true).unwrap(),
+            "Antigravity denied a file write or edit.\n\nThe artifact write was denied, so here is the plan inline."
+        );
+        let mixed_denials = r#"{"event":"result","result":{"status":"SUCCESS","response":"The command worked.","denied_actions":[{"action":"edit_file"},{"action":"command"}]}}"#;
+        assert_eq!(antigravity_reply(mixed_denials, true).unwrap_err(), ANTIGRAVITY_TOOL_DENIED);
+        let streamed_before_denial = r#"{"event":"step_update","step_update":{"text_delta":"unfinished draft"}}
+{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"write_file"}]}}"#;
+        assert_eq!(
+            antigravity_reply(streamed_before_denial, true).unwrap_err(),
+            ANTIGRAVITY_TOOL_DENIED,
+            "pre-denial stream text is not a completed answer"
+        );
         let partial = r#"{"event":"step_update","step_update":{"text_delta":"Partial command content"}}
 {"event":"result","result":{"status":"ERROR","response":"Unfinished response","error":"NOT_FOUND (code 404): Requested entity was not found","denied_actions":[{"action":"command"}]}}"#;
         assert_eq!(antigravity_reply(partial, true).unwrap_err(), ANTIGRAVITY_TOOL_DENIED);
@@ -5087,6 +5116,14 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"hello from gemi
         assert_eq!(go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap(), "hello from gemini");
         let p = fake(
             r#"cat >/dev/null
+echo '{"event":"result","result":{"status":"SUCCESS","response":"inline plan","error":"","denied_actions":[{"action":"write_file"}]}}'"#,
+        );
+        assert_eq!(
+            go(&p, Kind::Antigravity, Access::Chat, None, "s").await.unwrap(),
+            "Antigravity denied a file write or edit.\n\ninline plan"
+        );
+        let p = fake(
+            r#"cat >/dev/null
 echo '{"event":"result","result":{"status":"ERROR","response":"","error":"authentication failed or timed out"}}'
 exit 1"#,
         );
@@ -5122,6 +5159,12 @@ exit 7"#,
                 Kind::Antigravity,
                 Access::Chat,
                 r#"{"event":"result","result":{"status":"SUCCESS","response":"Partial command content","denied_actions":[{"action":"command"}]}}"#,
+                ANTIGRAVITY_TOOL_DENIED,
+            ),
+            (
+                Kind::Antigravity,
+                Access::Chat,
+                r#"{"event":"result","result":{"status":"SUCCESS","response":"I wrote the file and ran the check.","denied_actions":[{"action":"write_file"},{"action":"command"}]}}"#,
                 ANTIGRAVITY_TOOL_DENIED,
             ),
             (

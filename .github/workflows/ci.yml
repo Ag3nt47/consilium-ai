@@ -93,6 +93,10 @@ jobs:
       - name: Tests
         working-directory: src-tauri
         run: cargo test --locked
+      - name: Verify Windows material exports reject actual file symbolic links
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: cargo test --locked --lib materials::tests::windows_exports_reject_a_real_symbolic_link_without_changing_its_target -- --exact --ignored
       - name: Verify the portable Windows Whisper build
         if: runner.os == 'Windows'
         run: node scripts/check-whisper-cpu.mjs debug
