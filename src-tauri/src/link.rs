@@ -2152,6 +2152,10 @@ impl Link {
         let mut kept = Vec::new();
         let mut n = 0;
         for (index, line) in text.lines().enumerate() {
+            // Replay skips blank lines too; they hold no packet and must not block compaction.
+            if line.trim().is_empty() {
+                continue;
+            }
             let packet: PeerPacket = serde_json::from_str(line)
                 .map_err(|error| format!("invalid peer inbox record at line {}: {error}", index + 1))?;
             if !seen.insert(packet.id.clone()) || !keep(&packet) {
@@ -4112,6 +4116,24 @@ mod tests {
             assert!(link.retain_inbox(|_| false).unwrap_err().contains(expected_error));
             assert_eq!(std::fs::read(path).unwrap(), original);
         }
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retain_inbox_skips_blank_lines() {
+        use std::io::Write as _;
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let dir = temp.join(format!("link-retain-blank-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let (link, _) = node(&dir, "retain-blank");
+        let packet =
+            PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, 1, json!({"text": "one"}), &[9; 32])
+                .unwrap();
+        link.append_inbox(&packet).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap().write_all(b"\n  \n").unwrap();
+        assert_eq!(link.retain_inbox(|_| true).unwrap(), 1, "blank lines do not block compaction");
+        assert_eq!(link.inbox(), vec![packet]);
         drop(link);
         let _ = std::fs::remove_dir_all(&dir);
     }
