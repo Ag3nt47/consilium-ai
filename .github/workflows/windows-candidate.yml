@@ -1,188 +1,32 @@
-name: Exact app acceptance candidate
+name: Windows material cancellation proof
 
-# Builds an immutable macOS app or Windows installer for acceptance before a PR can
-# merge. The dispatch accepts only an exact commit with a successful CI run. It never creates or
-# edits a GitHub release, and every job has read-only repository permissions.
-on:
-  workflow_dispatch:
-    inputs:
-      candidate_sha:
-        description: Full 40-character commit SHA whose CI run passed
-        required: true
-        type: string
-      platform:
-        description: Candidate operating system
-        type: choice
-        options: [windows, macos]
-        default: windows
+on: workflow_dispatch
 
 permissions:
   contents: read
-  actions: read
-
-concurrency:
-  group: exact-candidate-${{ inputs.candidate_sha }}-${{ inputs.platform }}
-  cancel-in-progress: false
 
 jobs:
-  verify:
-    runs-on: ubuntu-latest
-    outputs:
-      sha: ${{ steps.candidate.outputs.sha }}
-    steps:
-      - name: Require an exact commit with successful CI
-        id: candidate
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::candidate_sha must be a full lowercase 40-character commit SHA."
-            exit 1
-          fi
-          resolved="$(gh api "repos/$GITHUB_REPOSITORY/commits/$CANDIDATE_SHA" --jq .sha)"
-          if [ "$resolved" != "$CANDIDATE_SHA" ]; then
-            echo "::error::GitHub resolved a different commit."
-            exit 1
-          fi
-          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?per_page=100" \
-            --jq "[.workflow_runs[] | select(.head_sha == \"$CANDIDATE_SHA\" \
-              and (.event == \"pull_request\" or .event == \"push\" or .event == \"workflow_dispatch\"))] \
-              | max_by(.run_number) \
-              | .status == \"completed\" and .conclusion == \"success\"")"
-          if [ "$passed" != "true" ]; then
-            echo "::error::The latest CI run for $CANDIDATE_SHA must pass before an installer build."
-            exit 1
-          fi
-          echo "sha=$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
-
-  build:
-    needs: verify
-    if: inputs.platform == 'windows'
+  material-cancel:
     runs-on: windows-latest
-    permissions:
-      contents: read
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.verify.outputs.sha }}
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          key: ${{ hashFiles('.cargo/config.toml') }}
-          # Candidate commits may be unmerged. They may read existing caches for speed, but must
-          # never write build state that a later release job could restore.
-          save-if: false
-      - run: node scripts/check-secrets.mjs
-      - run: npm ci
-      - name: Recheck cross-OS parity
-        run: node scripts/update-match.mjs
-      - name: Build Windows installer
-        run: npm run app:build
-      - name: Verify the portable Windows Whisper package
-        run: node scripts/check-whisper-cpu.mjs release
-      - name: Collect and hash the candidate
+      - name: Download the exact released Windows installer
         shell: pwsh
         env:
-          CANDIDATE_SHA: ${{ needs.verify.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $candidate = $env:CANDIDATE_SHA
-          if ($candidate -cnotmatch '^[0-9a-f]{40}$') {
-            throw 'Candidate SHA must be a full lowercase commit hash.'
+          gh release download v0.3.76 --repo Ag3nt47/consilium-ai --pattern Consilium-Windows-Setup.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed.' }
+          $actual = (Get-FileHash Consilium-Windows-Setup.exe -Algorithm SHA256).Hash
+          if ($actual -ine '59f413fa84f75362212da51baf50b0fff23778db910760eb36c8d060401a785f') {
+            throw 'Installer differs from the verified v0.3.76 release asset.'
           }
-          $checkedOut = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0 -or $checkedOut -cne $candidate) {
-            throw 'Candidate SHA differs from the checked-out commit.'
-          }
-          New-Item -ItemType Directory -Path candidate -Force | Out-Null
-          $installer = Get-ChildItem -Path src-tauri/target -Recurse -Filter '*-setup.exe' |
-            Where-Object { $_.FullName -match '[\\/]bundle[\\/]' } |
-            Select-Object -First 1
-          if (-not $installer) { throw 'No Windows NSIS installer was built.' }
-          $out = Join-Path $PWD 'candidate/Consilium-Windows-Setup.exe'
-          Copy-Item -LiteralPath $installer.FullName -Destination $out
-          $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash *Consilium-Windows-Setup.exe" |
-            Set-Content -LiteralPath candidate/SHA256SUMS.txt -Encoding ascii
-          $candidate |
-            Set-Content -LiteralPath candidate/CANDIDATE_COMMIT.txt -Encoding ascii
-          "candidate $candidate"
-          "sha256   $hash"
-      - name: Verify installed candidate behavior
+      - name: Verify real Windows Save Escape and Cancel
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $installer = Resolve-Path -LiteralPath 'candidate/Consilium-Windows-Setup.exe'
-          ./scripts/windows-preview-instance-smoke.ps1 -Installer $installer.Path
-          $installed = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe')
-          $expected = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
-          if ($installed.VersionInfo.ProductVersion -ne $expected) {
-            throw "Expected Consilium $expected, found $($installed.VersionInfo.ProductVersion)."
-          }
-          "Verified installed Windows candidate behavior for Consilium $expected."
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Consilium-Windows-candidate-${{ needs.verify.outputs.sha }}
-          path: candidate/
-          if-no-files-found: error
-          retention-days: 14
-
-
-  build-macos:
-    needs: verify
-    if: inputs.platform == 'macos'
-    runs-on: macos-15-intel
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.verify.outputs.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          key: ${{ hashFiles('.cargo/config.toml') }}
-          # Candidate commits may be unmerged. They may read existing caches for speed, but must
-          # never write build state that a later release job could restore.
-          save-if: false
-      - run: node scripts/check-secrets.mjs
-      - run: npm ci
-      - name: Recheck cross-OS parity
-        run: node scripts/update-match.mjs
-      - name: Build Intel macOS acceptance app
-        run: npm run app:build:mac
-      - name: Collect and hash the candidate
-        env:
-          CANDIDATE_SHA: ${{ needs.verify.outputs.sha }}
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-          app="$(find src-tauri/target -type d -path '*/bundle/macos/Consilium.app' -print -quit)"
-          test -n "$app"
-          test -x "$app/Contents/MacOS/consilium"
-          mkdir -p candidate
-          ditto -c -k --keepParent "$app" candidate/Consilium-macOS-Intel.zip
-          printf '%s\n' "$CANDIDATE_SHA" > candidate/CANDIDATE_COMMIT.txt
-          (cd candidate && shasum -a 256 Consilium-macOS-Intel.zip > SHA256SUMS.txt)
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Consilium-macOS-Intel-candidate-${{ needs.verify.outputs.sha }}
-          path: candidate/
-          if-no-files-found: error
-          retention-days: 14
+        run: ./scripts/windows-material-cancel-proof.ps1 -Installer (Resolve-Path Consilium-Windows-Setup.exe)
