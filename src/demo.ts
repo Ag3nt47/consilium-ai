@@ -417,7 +417,10 @@ export const demoApi = {
     recommended_parallel_agents: 3,
     agents: { gpt: 6, claude: 11 },
   }),
-  wifiStatus: async () => ({ connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400 }),
+  wifiStatus: async () => ({
+    connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400,
+    ethernet: { connected: true, link_mbps: 1000 },
+  }),
   setMember: async () => undefined,
   setAccess: async () => undefined,
   setWorkspace: async () => conversations[0],
