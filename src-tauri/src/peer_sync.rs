@@ -320,6 +320,15 @@ struct Shared {
     /// it and continue to merge the page, but cannot claim reconnect completion.
     #[serde(default)]
     board_sync: Option<BoardSyncMeta>,
+    /// When the sender created this packet. Replays after an outage are re-stamped so they pass
+    /// the link's freshness check, so the flood limit counts this instead: a backlog of messages
+    /// written over hours is not a loop. Zero from older builds, which fall back to the stamp.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    created_ms: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// One earlier message in a history packet.
@@ -588,6 +597,7 @@ impl Sync {
         // Sent here, so `outgoing` doesn't send it a second time when the window shows it.
         self.first_time(&event.id);
         let payload = serde_json::to_value(Shared {
+            created_ms: crate::store::now_ms(),
             conversation,
             title: String::new(),
             id: event.id.clone(),
@@ -864,6 +874,7 @@ impl Sync {
         let mut packets = Vec::new();
         for chunk in crate::tasks::snapshot_chunks(&snapshot)? {
             let packet = serde_json::to_value(Shared {
+            created_ms: crate::store::now_ms(),
             conversation: String::new(),
             title: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
@@ -1082,6 +1093,7 @@ impl Sync {
     fn board_ack(meta: BoardSyncMeta, accepted: bool) -> Result<Value, String> {
         let total = meta.total;
         serde_json::to_value(Shared {
+            created_ms: crate::store::now_ms(),
             conversation: String::new(),
             title: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
@@ -1283,6 +1295,7 @@ impl Sync {
             "on": on,
         });
         serde_json::to_value(Shared {
+            created_ms: crate::store::now_ms(),
             conversation: conv_id,
             title: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
@@ -1386,6 +1399,7 @@ impl Sync {
         };
         let text = serde_json::json!({ "source": self.canonical_source(e)?, "owner": owner });
         serde_json::to_value(Shared {
+            created_ms: crate::store::now_ms(),
             conversation: conv_id,
             title: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
@@ -1620,6 +1634,7 @@ impl Sync {
             };
             for (index, chunk) in chunks.into_iter().enumerate() {
                 let payload = Shared {
+                    created_ms: crate::store::now_ms(),
                     conversation: conversation.clone(),
                     title: String::new(),
                     id: format!("{}:{}:{index}", e.id, file.id),
@@ -1788,6 +1803,7 @@ impl Sync {
                 self.sent.lock().unwrap().push((e.conversation.clone(), e.text.trim().to_string()));
             }
             return serde_json::to_value(Shared {
+                created_ms: crate::store::now_ms(),
                 conversation,
                 title: String::new(),
                 id: e.id.clone(),
@@ -1807,6 +1823,7 @@ impl Sync {
         }
         let title = self.store.meta(&e.conversation).map(|m| m.title).unwrap_or_default();
         let mut payload = serde_json::to_value(Shared {
+            created_ms: crate::store::now_ms(),
             conversation: e.conversation.clone(),
             title,
             id: e.id.clone(),
@@ -1882,6 +1899,7 @@ impl Sync {
         earlier.reverse();
         let title = self.store.meta(conversation).map(|m| m.title).unwrap_or_default();
         serde_json::to_value(Shared {
+            created_ms: crate::store::now_ms(),
             conversation: conversation.to_string(),
             title,
             id: id.to_string(),
@@ -2089,7 +2107,7 @@ impl Sync {
             }
             return Ok(None);
         }
-        let flooding = self.admit(&packet.node_id, packet.timestamp_ms);
+        let flooding = self.admit(&packet.node_id, if shared.created_ms > 0 { shared.created_ms } else { packet.timestamp_ms });
         let key = format!("{}/{}", packet.node_id, shared.conversation);
         let local = match m.map.get(&key) {
             Some(id) if self.store.meta(id).is_ok() => id.clone(),
@@ -2617,6 +2635,11 @@ fn replay_inbox() {
 
 /// Whether `conversation` is a copy of another computer's. Signal leaves those alone: the
 /// computer that owns the conversation already relays it.
+/// Whether a chat payload is a session-scoped chat reconciliation frame.
+pub(crate) fn is_reconcile_frame(payload: &serde_json::Value) -> bool {
+    reconcile::is_packet(payload)
+}
+
 pub fn is_mirror(conversation: &str) -> bool {
     SYNC.get().is_some_and(|s| s.is_mirror(conversation))
 }
@@ -2725,6 +2748,7 @@ pub fn share_switched(conversation: &str, agent: &str, on: bool) {
 pub fn announce_update(build: &crate::build_id::Build) {
     let Some(link) = crate::link_handle().filter(|l| l.enabled() && l.has_peers()) else { return };
     let payload = serde_json::to_value(Shared {
+        created_ms: crate::store::now_ms(),
         conversation: String::new(),
         title: String::new(),
         id: uuid::Uuid::new_v4().to_string(),
@@ -2751,6 +2775,7 @@ pub fn announce_update(build: &crate::build_id::Build) {
 pub fn request_update() -> Result<usize, String> {
     let Some(link) = crate::link_handle().filter(|l| l.enabled() && l.has_peers()) else { return Ok(0) };
     let payload = serde_json::to_value(Shared {
+        created_ms: crate::store::now_ms(),
         conversation: String::new(),
         title: String::new(),
         id: uuid::Uuid::new_v4().to_string(),
@@ -2776,6 +2801,7 @@ pub fn request_update() -> Result<usize, String> {
 pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
     let Some(link) = crate::link_handle().filter(|l| l.enabled() && l.has_peers()) else { return Ok(0) };
     let payload = serde_json::to_value(Shared {
+        created_ms: crate::store::now_ms(),
         conversation: String::new(),
         title: String::new(),
         id: uuid::Uuid::new_v4().to_string(),
@@ -3709,6 +3735,24 @@ mod tests {
         let big = "a".repeat(MAX_TEXT + 10);
         let e = b.file(&at("big", 10 * MINUTE_MS, msg("gemini", &big)), "PC").unwrap().unwrap();
         assert!(e.text.chars().count() < MAX_TEXT + 200 && e.text.contains("cut short"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_replayed_backlog_is_limited_by_when_it_was_written_not_when_it_was_resent() {
+        let root = std::env::temp_dir().join(format!("peer-sync-backlog-{}", uuid::Uuid::new_v4()));
+        let b = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        // Written one every two minutes during an outage, then all re-stamped within a second.
+        let replayed = MAX_PER_MINUTE * 2;
+        let mut accepted = 0;
+        for i in 0..replayed {
+            let payload = serde_json::json!({"conversation": "c0ffee00-0000-4000-8000-000000000001", "title": "Backlog",
+                "id": uuid::Uuid::new_v4().to_string(), "sender": "claude", "kind": "message", "text": format!("note {i}"),
+                "created_ms": 1_000 + i as u64 * 2 * MINUTE_MS});
+            let resent = PeerPacket { timestamp_ms: 50 * MINUTE_MS * 10 + i as u64, ..packet("node-a", &format!("b{i}"), payload) };
+            if b.file(&resent, "PC").unwrap().is_some() { accepted += 1; }
+        }
+        assert_eq!(accepted, replayed, "nothing in a replayed backlog is dropped as a flood");
         let _ = std::fs::remove_dir_all(&root);
     }
 
