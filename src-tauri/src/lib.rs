@@ -67,6 +67,7 @@ mod setup;
 mod skills;
 mod stall;
 mod signal_chat;
+mod signal_hive;
 mod signal_watchdog;
 #[cfg(windows)]
 mod signal_watchdog_host;

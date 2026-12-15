@@ -1,0 +1,356 @@
+//! Tells the phone when the hive mind changes: a linked computer connects to or disconnects from
+//! this one.
+//!
+//! A change is reported only once it has held for [`SETTLE`], so a quick redial (a Wi-Fi blip, a
+//! route failover) stays quiet and the Signal heartbeats have settled which computer answers. Only
+//! the computer that answers Signal sends a connect notice, so the phone hears it once. When the
+//! link between two computers that both run Signal breaks, each of them sees the other leave and
+//! reports it from its own side, which also shows the phone that both are still running.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// The first words of every hive mind message, so its own echo is never posted to the chat.
+pub(crate) const PREFIX: &str = "Consilium hive mind:";
+/// How long a connect or disconnect must hold before it is reported.
+pub(crate) const SETTLE: Duration = Duration::from_secs(20);
+/// After Signal comes up, or the link is switched on, computers reconnect on their own: that is
+/// folded into the baseline instead of reported one by one.
+pub(crate) const STARTUP_QUIET: Duration = Duration::from_secs(45);
+/// How often the posting worker looks at the link.
+pub(crate) const CHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// One paired computer as the link sees it right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Member {
+    pub id: String,
+    pub name: String,
+    pub connected: bool,
+    /// Reliable packets waiting for it to acknowledge.
+    pub queued: usize,
+}
+
+/// The hive mind as this computer sees it right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub enabled: bool,
+    /// This computer's own name.
+    pub me: String,
+    pub members: Vec<Member>,
+    /// Most packets queued per computer before new sends are refused.
+    pub queue_limit: usize,
+}
+
+impl Snapshot {
+    /// Computers in the hive mind right now, this one included.
+    fn online(&self) -> usize {
+        1 + self.members.iter().filter(|m| m.connected).count()
+    }
+}
+
+/// A settled change to report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub name: String,
+    pub connected: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct Watch {
+    /// The last state reported (or silently accepted) for each paired computer.
+    baseline: Option<HashMap<String, bool>>,
+    /// A state that differs from the baseline, and since when it has been seen.
+    pending: HashMap<String, (bool, Instant)>,
+    quiet_until: Instant,
+    last_check: Option<Instant>,
+    /// Computers whose queue was reported as backed up and not yet as drained.
+    backed_up: std::collections::HashSet<String>,
+}
+
+impl Watch {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self { baseline: None, pending: HashMap::new(), quiet_until: now + STARTUP_QUIET, last_check: None, backed_up: Default::default() }
+    }
+
+    /// Whether it is time to look at the link again.
+    pub(crate) fn due(&mut self, now: Instant) -> bool {
+        if self.last_check.is_some_and(|last| now.duration_since(last) < CHECK_EVERY) {
+            return false;
+        }
+        self.last_check = Some(now);
+        true
+    }
+
+    /// Settled changes since the last call.
+    pub(crate) fn observe(&mut self, snap: &Snapshot, now: Instant) -> Vec<Change> {
+        if !snap.enabled || snap.members.is_empty() {
+            // Switched off or nothing paired: the human did that, so it isn't news. Start quiet
+            // again when it comes back.
+            if self.baseline.take().is_some() {
+                self.quiet_until = now + STARTUP_QUIET;
+            }
+            self.pending.clear();
+            return Vec::new();
+        }
+        let current: HashMap<String, bool> = snap.members.iter().map(|m| (m.id.clone(), m.connected)).collect();
+        if self.baseline.is_none() || now < self.quiet_until {
+            self.baseline = Some(current);
+            self.pending.clear();
+            return Vec::new();
+        }
+        let baseline = self.baseline.as_mut().expect("set above");
+        // A computer that was unpaired is simply forgotten.
+        baseline.retain(|id, _| current.contains_key(id));
+        self.pending.retain(|id, _| current.contains_key(id));
+        let mut changes = Vec::new();
+        for member in &snap.members {
+            // A newly paired computer starts as "not connected", so its first connection is news.
+            let was = baseline.get(&member.id).copied().unwrap_or(false);
+            if member.connected == was {
+                self.pending.remove(&member.id);
+                continue;
+            }
+            match self.pending.get(&member.id) {
+                Some(&(state, since)) if state == member.connected => {
+                    if now.duration_since(since) >= SETTLE {
+                        baseline.insert(member.id.clone(), member.connected);
+                        self.pending.remove(&member.id);
+                        changes.push(Change { name: member.name.clone(), connected: member.connected });
+                    }
+                }
+                _ => {
+                    self.pending.insert(member.id.clone(), (member.connected, now));
+                }
+            }
+        }
+        changes
+    }
+}
+
+impl Watch {
+    /// A warning when a linked computer's queue passes half full, and an all-clear once it is
+    /// back under a tenth, each said once. A queue that keeps growing means it isn't taking
+    /// packets, and once full every new message to it is refused.
+    pub(crate) fn backlog(&mut self, snap: &Snapshot) -> Option<String> {
+        if !snap.enabled || snap.queue_limit == 0 {
+            return None;
+        }
+        self.backed_up.retain(|id| snap.members.iter().any(|m| &m.id == id));
+        let mut lines = Vec::new();
+        for m in &snap.members {
+            if m.queued * 2 >= snap.queue_limit && self.backed_up.insert(m.id.clone()) {
+                lines.push(format!(
+                    "⚠️ {} packets are waiting for {} ({}% of the queue). Sync with it is falling behind; once the queue is full, new messages to it are refused.",
+                    m.queued, m.name, m.queued * 100 / snap.queue_limit
+                ));
+            } else if m.queued * 10 < snap.queue_limit && self.backed_up.remove(&m.id) {
+                lines.push(format!("✅ {} has caught up ({} packets waiting).", m.name, m.queued));
+            }
+        }
+        (!lines.is_empty()).then(|| format!("{PREFIX}\n{}", lines.join("\n")))
+    }
+}
+
+fn names(list: &[&str]) -> String {
+    match list {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The Signal message for `changes`, or `None` when this computer should stay quiet: connect
+/// notices come only from the computer that answers Signal.
+pub(crate) fn message(snap: &Snapshot, changes: &[Change], answers_signal: bool) -> Option<String> {
+    let joined: Vec<&str> = changes.iter().filter(|c| c.connected).map(|c| c.name.as_str()).collect();
+    let left: Vec<&str> = changes.iter().filter(|c| !c.connected).map(|c| c.name.as_str()).collect();
+    let joined = if answers_signal { joined } else { Vec::new() };
+    if joined.is_empty() && left.is_empty() {
+        return None;
+    }
+    let me = if snap.me.trim().is_empty() { "this computer" } else { snap.me.trim() };
+    let mut lines = vec![PREFIX.to_string()];
+    if !joined.is_empty() {
+        lines.push(format!("🟢 {} connected to {me}.", names(&joined)));
+    }
+    if !left.is_empty() {
+        lines.push(format!("🔴 {} disconnected from {me}.", names(&left)));
+    }
+    let online = snap.online();
+    if online == 1 {
+        lines.push(format!("{me} is working on its own; its work syncs when the others reconnect."));
+    } else {
+        lines.push(format!("Linked now: {online} of {} computers.", snap.members.len() + 1));
+    }
+    Some(lines.join("\n"))
+}
+
+/// One line for the receipt sent with each phone message, e.g. "Hive mind: Mac connected,
+/// Laptop disconnected." `None` when the link is off or nothing is paired.
+pub(crate) fn receipt_line(snap: &Snapshot) -> Option<String> {
+    if !snap.enabled || snap.members.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = snap
+        .members
+        .iter()
+        .map(|m| format!("{} {}", m.name, if m.connected { "connected" } else { "disconnected" }))
+        .collect();
+    Some(format!("Hive mind: {}.", parts.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(members: &[(&str, bool)]) -> Snapshot {
+        Snapshot {
+            enabled: true,
+            me: "Windows PC".into(),
+            members: members
+                .iter()
+                .map(|(id, connected)| Member { id: (*id).into(), name: format!("{id} name"), connected: *connected, queued: 0 })
+                .collect(),
+            queue_limit: 5000,
+        }
+    }
+
+    fn past_quiet(start: Instant) -> Instant {
+        start + STARTUP_QUIET + Duration::from_millis(1)
+    }
+
+    #[test]
+    fn startup_reconnects_are_folded_into_the_baseline() {
+        let start = Instant::now();
+        let mut watch = Watch::new(start);
+        assert!(watch.observe(&snap(&[("mac", false)]), start).is_empty());
+        assert!(watch.observe(&snap(&[("mac", true)]), start + Duration::from_secs(5)).is_empty());
+        // Still connected after the quiet period: nothing to report.
+        assert!(watch.observe(&snap(&[("mac", true)]), past_quiet(start) + SETTLE).is_empty());
+    }
+
+    #[test]
+    fn a_change_is_reported_once_after_it_settles() {
+        let start = Instant::now();
+        let mut watch = Watch::new(start);
+        let t = past_quiet(start);
+        watch.observe(&snap(&[("mac", true)]), t);
+        assert!(watch.observe(&snap(&[("mac", false)]), t + Duration::from_secs(1)).is_empty());
+        assert!(watch.observe(&snap(&[("mac", false)]), t + Duration::from_secs(10)).is_empty());
+        let changes = watch.observe(&snap(&[("mac", false)]), t + Duration::from_secs(1) + SETTLE);
+        assert_eq!(changes, vec![Change { name: "mac name".into(), connected: false }]);
+        assert!(watch.observe(&snap(&[("mac", false)]), t + SETTLE * 3).is_empty(), "reported once");
+        // And back again.
+        let back = t + SETTLE * 4;
+        assert!(watch.observe(&snap(&[("mac", true)]), back).is_empty());
+        assert_eq!(watch.observe(&snap(&[("mac", true)]), back + SETTLE).len(), 1);
+    }
+
+    #[test]
+    fn a_quick_redial_stays_quiet() {
+        let start = Instant::now();
+        let mut watch = Watch::new(start);
+        let t = past_quiet(start);
+        watch.observe(&snap(&[("mac", true)]), t);
+        watch.observe(&snap(&[("mac", false)]), t + Duration::from_secs(1));
+        watch.observe(&snap(&[("mac", true)]), t + Duration::from_secs(4));
+        assert!(watch.observe(&snap(&[("mac", true)]), t + SETTLE * 2).is_empty());
+        // A flap restarts the settle timer instead of reporting the older state.
+        watch.observe(&snap(&[("mac", false)]), t + SETTLE * 3);
+        watch.observe(&snap(&[("mac", true)]), t + SETTLE * 3 + Duration::from_secs(1));
+        watch.observe(&snap(&[("mac", false)]), t + SETTLE * 3 + Duration::from_secs(2));
+        assert!(watch.observe(&snap(&[("mac", false)]), t + SETTLE * 4).is_empty());
+        assert_eq!(watch.observe(&snap(&[("mac", false)]), t + SETTLE * 4 + Duration::from_secs(2)).len(), 1);
+    }
+
+    #[test]
+    fn switching_the_link_off_is_silent_and_restarts_the_quiet_period() {
+        let start = Instant::now();
+        let mut watch = Watch::new(start);
+        let t = past_quiet(start);
+        watch.observe(&snap(&[("mac", true)]), t);
+        let mut off = snap(&[("mac", false)]);
+        off.enabled = false;
+        assert!(watch.observe(&off, t + Duration::from_secs(1)).is_empty());
+        assert!(watch.observe(&off, t + SETTLE * 2).is_empty());
+        let on = t + SETTLE * 3;
+        assert!(watch.observe(&snap(&[("mac", false)]), on).is_empty());
+        assert!(watch.observe(&snap(&[("mac", true)]), on + Duration::from_secs(5)).is_empty());
+        assert!(watch.observe(&snap(&[("mac", true)]), on + Duration::from_secs(5) + SETTLE).is_empty());
+    }
+
+    #[test]
+    fn a_newly_paired_computer_is_announced_when_it_connects_and_unpaired_ones_are_forgotten() {
+        let start = Instant::now();
+        let mut watch = Watch::new(start);
+        let t = past_quiet(start);
+        watch.observe(&snap(&[("mac", true)]), t);
+        watch.observe(&snap(&[("mac", true), ("laptop", true)]), t + Duration::from_secs(1));
+        let changes = watch.observe(&snap(&[("mac", true), ("laptop", true)]), t + Duration::from_secs(1) + SETTLE);
+        assert_eq!(changes, vec![Change { name: "laptop name".into(), connected: true }]);
+        assert!(watch.observe(&snap(&[("laptop", true)]), t + SETTLE * 3).is_empty(), "unpairing is not a disconnect");
+    }
+
+    #[test]
+    fn checks_are_throttled() {
+        let start = Instant::now();
+        let mut watch = Watch::new(start);
+        assert!(watch.due(start));
+        assert!(!watch.due(start + Duration::from_millis(500)));
+        assert!(watch.due(start + CHECK_EVERY));
+    }
+
+    #[test]
+    fn messages_name_both_sides_and_the_size_of_the_hive() {
+        let now = snap(&[("mac", true), ("laptop", false)]);
+        let joined = [Change { name: "Lukes-MBP".into(), connected: true }];
+        let text = message(&now, &joined, true).unwrap();
+        assert!(text.contains("Lukes-MBP connected to Windows PC."), "{text}");
+        assert!(text.contains("Linked now: 2 of 3 computers."), "{text}");
+        assert_eq!(message(&now, &joined, false), None, "only the computer that answers Signal announces a connect");
+
+        let alone = snap(&[("mac", false)]);
+        let left = [Change { name: "Lukes-MBP".into(), connected: false }];
+        let text = message(&alone, &left, false).unwrap();
+        assert!(text.contains("🔴 Lukes-MBP disconnected from Windows PC."), "{text}");
+        assert!(text.contains("working on its own"), "{text}");
+
+        let both = [
+            Change { name: "A".into(), connected: false },
+            Change { name: "B".into(), connected: false },
+            Change { name: "C".into(), connected: false },
+        ];
+        assert!(message(&alone, &both, true).unwrap().contains("A, B and C disconnected"));
+        assert_eq!(message(&alone, &[], true), None);
+    }
+
+    #[test]
+    fn a_backed_up_queue_is_reported_once_and_then_its_recovery() {
+        let mut watch = Watch::new(Instant::now());
+        let mut s = snap(&[("mac", true)]);
+        s.members[0].queued = 2400;
+        assert_eq!(watch.backlog(&s), None, "under half full");
+        s.members[0].queued = 2600;
+        let warning = watch.backlog(&s).unwrap();
+        assert!(warning.starts_with(PREFIX) && warning.contains("2600 packets are waiting for mac name (52% of the queue)"), "{warning}");
+        s.members[0].queued = 4900;
+        assert_eq!(watch.backlog(&s), None, "said once");
+        s.members[0].queued = 1000;
+        assert_eq!(watch.backlog(&s), None, "not yet drained");
+        s.members[0].queued = 20;
+        assert!(watch.backlog(&s).unwrap().contains("mac name has caught up"));
+        assert_eq!(watch.backlog(&s), None);
+    }
+
+    #[test]
+    fn receipt_line_lists_each_paired_computer() {
+        assert_eq!(
+            receipt_line(&snap(&[("mac", true), ("laptop", false)])).as_deref(),
+            Some("Hive mind: mac name connected, laptop name disconnected.")
+        );
+        assert_eq!(receipt_line(&snap(&[])), None);
+        let mut off = snap(&[("mac", true)]);
+        off.enabled = false;
+        assert_eq!(receipt_line(&off), None);
+    }
+}

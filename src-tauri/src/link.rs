@@ -61,7 +61,10 @@ const PAIR_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIR_TTL_MS: u64 = 5 * 60 * 1000;
 const PAIR_ATTEMPTS: u32 = 3;
 const LINE_LIMIT: usize = 3 * 1024 * 1024;
-const OUTBOX_LIMIT: usize = 2000;
+/// Reliable packets queued per paired computer before new sends are refused. Session-scoped
+/// chat sync frames are dropped at each new session, so this holds real messages, task pages
+/// and files: room for a long outage or a newly paired computer's catch-up.
+const OUTBOX_LIMIT: usize = 5000;
 /// Unacknowledged reliable packets allowed on the wire per session; each ack releases the next.
 const SEND_WINDOW: usize = 64;
 /// If no ack arrives for this long, the in-flight set is cleared and the oldest packets resent.
@@ -745,6 +748,18 @@ struct PeerState {
 }
 
 impl PeerState {
+    /// Drops queued chat reconciliation frames left from an earlier session. They answer one
+    /// session's probe, and the receiver ignores them once that session ends, so replaying them
+    /// only fills the reliable queue: a stalled link once filled all 2000 slots with them and
+    /// then refused every new chat. A new session starts its reconciliation over.
+    fn drop_stale_reconcile_frames(&mut self) -> usize {
+        let before = self.outbox.len();
+        self.outbox.retain(|p| p.kind != PacketKind::Chat || !crate::peer_sync::is_reconcile_frame(&p.payload));
+        let dropped = before - self.outbox.len();
+        if dropped > 0 { self.outbox_dirty = true; }
+        dropped
+    }
+
     /// Sends the oldest outbox packets not yet in flight, re-stamped so they are still fresh,
     /// until `SEND_WINDOW` await acks. Bounds how far a heartbeat can sit behind replayed
     /// frames when the peer reads slowly (#1666).
@@ -1339,6 +1354,30 @@ impl Link {
             result.valid_for_ms = candidates.iter().map(|(_, remaining)| remaining.as_millis() as u64).min().unwrap_or(0);
         }
         (result, down)
+    }
+
+    /// The hive mind as Signal reports it: whether the link is on, this computer's name, and
+    /// each paired computer's nickname and whether it is connected right now.
+    pub(crate) fn hive_snapshot(&self) -> crate::signal_hive::Snapshot {
+        let cfg = self.0.cfg.lock().unwrap().clone();
+        let running = self.0.running.lock().unwrap().as_ref().is_some_and(|token| !token.is_cancelled());
+        let states = self.0.peers.lock().unwrap();
+        let named: Vec<(String, String)> = cfg.peers.iter().map(|p| (p.node_id.clone(), p.name.clone())).collect();
+        crate::signal_hive::Snapshot {
+            enabled: cfg.enabled && running,
+            me: cfg.name.clone(),
+            members: cfg
+                .peers
+                .iter()
+                .map(|peer| crate::signal_hive::Member {
+                    id: peer.node_id.clone(),
+                    name: nickname(&peer.node_id, &named),
+                    connected: states.get(&peer.node_id).is_some_and(|state| state.tx.is_some()),
+                    queued: states.get(&peer.node_id).map_or(0, |state| state.outbox.len()),
+                })
+                .collect(),
+            queue_limit: OUTBOX_LIMIT,
+        }
     }
 
     pub(crate) fn connected_peer_ids(&self) -> Vec<String> {
@@ -2772,6 +2811,10 @@ impl Link {
             s.work_reported = None;
             s.reset_signal_report();
             s.bluetooth_advertisement = None;
+            let stale = s.drop_stale_reconcile_frames();
+            if stale > 0 {
+                eprintln!("link: dropped {stale} chat sync frames for {} from an earlier session", peer.node_id);
+            }
             // Re-send the oldest unacknowledged packets; each ack releases the next (#1666).
             s.in_flight.clear();
             s.window_moved_ms = now_ms();
@@ -5325,5 +5368,29 @@ mod window_tests {
         let next = s.outbox.iter().find(|p| p.seq == 65).unwrap();
         assert!(s.in_flight.contains(&next.id));
         assert_eq!(s.in_flight.len(), SEND_WINDOW);
+    }
+
+    #[test]
+    fn a_new_session_drops_only_stale_chat_sync_frames() {
+        let key = window_test_key();
+        let mut s = PeerState::default();
+        let payloads = [
+            json!({ "kind": "chat_sync_request", "conversation": "c", "request": "r1" }),
+            json!({ "kind": "message", "text": "keep me" }),
+            json!({ "kind": "chat_sync_probe", "conversation": "c" }),
+            json!({ "kind": "chat_sync_ack", "conversation": "c" }),
+            json!({ "kind": "chat_sync_page", "conversation": "c" }),
+            json!({ "kind": "network_tasks_v2" }),
+        ];
+        for (seq, payload) in payloads.into_iter().enumerate() {
+            s.outbox.push_back(PeerPacket::signed("mac-host", now_ms(), PacketKind::Chat, seq as u64, payload, &key).unwrap());
+        }
+        assert_eq!(s.drop_stale_reconcile_frames(), 4);
+        let kept: Vec<_> = s.outbox.iter().map(|p| p.payload["kind"].as_str().unwrap().to_string()).collect();
+        assert_eq!(kept, ["message", "network_tasks_v2"]);
+        assert!(s.outbox_dirty, "the trimmed queue is saved on the next beat");
+        s.outbox_dirty = false;
+        assert_eq!(s.drop_stale_reconcile_frames(), 0);
+        assert!(!s.outbox_dirty);
     }
 }
