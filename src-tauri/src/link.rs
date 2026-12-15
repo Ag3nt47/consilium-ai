@@ -62,6 +62,10 @@ const PAIR_TTL_MS: u64 = 5 * 60 * 1000;
 const PAIR_ATTEMPTS: u32 = 3;
 const LINE_LIMIT: usize = 3 * 1024 * 1024;
 const OUTBOX_LIMIT: usize = 2000;
+/// Unacknowledged reliable packets allowed on the wire per session; each ack releases the next.
+const SEND_WINDOW: usize = 64;
+/// If no ack arrives for this long, the in-flight set is cleared and the oldest packets resent.
+const WINDOW_STALL_MS: u64 = 30_000;
 const TRIAL_CHUNK_BYTES: usize = 8 * 1024;
 const TRIAL_CHUNKS: usize = 4;
 const TRIAL_INTERVAL: Duration = Duration::from_millis(75);
@@ -732,9 +736,28 @@ struct PeerState {
     clock_gap_ms: Option<i64>,
     /// Acks removed packets since the last save; the heartbeat tick saves at most once per beat.
     outbox_dirty: bool,
+    /// Outbox packet ids sent on this session and not yet acknowledged (at most `SEND_WINDOW`).
+    in_flight: std::collections::HashSet<String>,
+    /// When the window last moved (session start, an ack, or a stall reset).
+    window_moved_ms: u64,
+    /// Set while outbox saves keep failing, so the error is logged once per streak.
+    outbox_save_failing: bool,
 }
 
 impl PeerState {
+    /// Sends the oldest outbox packets not yet in flight, re-stamped so they are still fresh,
+    /// until `SEND_WINDOW` await acks. Bounds how far a heartbeat can sit behind replayed
+    /// frames when the peer reads slowly (#1666).
+    fn fill_window(&mut self, me: &str, key: &[u8], tx: &mpsc::UnboundedSender<String>) {
+        for p in self.outbox.iter() {
+            if self.in_flight.len() >= SEND_WINDOW { break; }
+            if self.in_flight.contains(&p.id) { continue; }
+            if let Ok(line) = p.resigned(now_ms(), key).and_then(|p| seal(me, key, &p)) {
+                if tx.send(line).is_err() { break; }
+                self.in_flight.insert(p.id.clone());
+            }
+        }
+    }
     /// Returns true the first time this reason is seen in this session, so the caller logs it once.
     fn record_rejection(&mut self, generation: u64, reason: &str, gap_ms: i64) -> bool {
         if self.generation != generation { return false; }
@@ -2104,9 +2127,12 @@ impl Link {
             }
             return Err(e);
         }
-        for (id, _, line) in prepared {
-            if let Some(tx) = states.get(&id).and_then(|s| s.tx.as_ref()) {
-                let _ = tx.send(line);
+        for (id, packet, line) in prepared {
+            // With the window full, this packet waits in the outbox behind older ones.
+            if let Some(s) = states.get_mut(&id).filter(|s| s.in_flight.len() < SEND_WINDOW) {
+                if let Some(tx) = s.tx.as_ref() {
+                    if tx.send(line).is_ok() { s.in_flight.insert(packet.id); }
+                }
             }
         }
         Ok(first_id)
@@ -2196,9 +2222,18 @@ impl Link {
     /// Saves the outbox if acks changed it since the last save; keeps it dirty on failure so the next beat retries.
     fn flush_outbox(&self, node_id: &str) {
         let mut states = self.0.peers.lock().unwrap();
-        if states.get_mut(node_id).is_some_and(|s| std::mem::take(&mut s.outbox_dirty)) && self.persist_outbox(&states).is_err() {
+        if states.get_mut(node_id).is_some_and(|s| std::mem::take(&mut s.outbox_dirty)) {
+            let result = self.persist_outbox(&states);
             if let Some(s) = states.get_mut(node_id) {
-                s.outbox_dirty = true;
+                match result {
+                    Ok(()) => s.outbox_save_failing = false,
+                    Err(e) => {
+                        s.outbox_dirty = true;
+                        if !std::mem::replace(&mut s.outbox_save_failing, true) {
+                            eprintln!("link: could not save the outbox for {node_id}: {e}");
+                        }
+                    }
+                }
             }
         }
     }
@@ -2472,7 +2507,10 @@ impl Link {
         if let Some(p) = self.0.cfg.lock().unwrap().peers.iter().find(|p| p.node_id == node_id) {
             ports.extend(p.addrs.iter().filter_map(|a| a.parse::<SocketAddr>().ok()).map(|a| a.port()));
         }
-        let ok = |a: &SocketAddr| ports.contains(&a.port()) && route_ip_allowed(a.ip());
+        // Never learn this machine's own interface addresses as a route to the peer (#1666).
+        let own: Vec<_> = if_addrs::get_if_addrs().unwrap_or_default().into_iter()
+            .filter(|i| !i.is_loopback()).map(|i| i.ip()).collect();
+        let ok = |a: &SocketAddr| ports.contains(&a.port()) && route_ip_allowed(a.ip()) && !own.contains(&a.ip());
         let mut addrs: Vec<String> = hello
             .get("addrs")
             .and_then(Value::as_array)
@@ -2493,7 +2531,7 @@ impl Link {
         let mut cfg = self.0.cfg.lock().unwrap();
         if let Some(p) = cfg.peers.iter_mut().find(|p| p.node_id == node_id) {
             for old in p.addrs.clone() {
-                if !addrs.contains(&old) && addrs.len() < 12 {
+                if !addrs.contains(&old) && addrs.len() < 12 && !old.parse::<SocketAddr>().is_ok_and(|a| own.contains(&a.ip())) {
                     addrs.push(old);
                 }
             }
@@ -2734,12 +2772,10 @@ impl Link {
             s.work_reported = None;
             s.reset_signal_report();
             s.bluetooth_advertisement = None;
-            // Re-send everything not yet acknowledged, re-stamped so it is still fresh.
-            for p in &s.outbox {
-                if let Ok(line) = p.resigned(now_ms(), &key).and_then(|p| seal(&me, &key, &p)) {
-                    let _ = tx.send(line);
-                }
-            }
+            // Re-send the oldest unacknowledged packets; each ack releases the next (#1666).
+            s.in_flight.clear();
+            s.window_moved_ms = now_ms();
+            s.fill_window(&me, &key, &tx);
             s.generation
         };
         let current = |link: &Link| {
@@ -2800,6 +2836,14 @@ impl Link {
                         progress.recent(Instant::now()) || !in_rx.is_empty());
                     if silent > DEAD_AFTER_MS && !native_active { break; }
                     self.flush_outbox(&peer.node_id);
+                    if let Some(s) = self.0.peers.lock().unwrap().get_mut(&peer.node_id).filter(|s| s.generation == generation) {
+                        if !s.in_flight.is_empty() && now_ms().saturating_sub(s.window_moved_ms) > WINDOW_STALL_MS {
+                            eprintln!("link: no ack from {} for {} s; resending the oldest packets", peer.node_id, WINDOW_STALL_MS / 1000);
+                            s.in_flight.clear();
+                            s.window_moved_ms = now_ms();
+                            if let Some(tx) = s.tx.clone() { s.fill_window(&me, &key, &tx); }
+                        }
+                    }
                     let ai = local_ai_report(&peer.node_id);
                     let ping = PeerPacket::signed(
                         &me,
@@ -2878,6 +2922,10 @@ impl Link {
                         let before = s.outbox.len();
                         s.outbox.retain(|p| p.id != id);
                         if s.outbox.len() != before { s.outbox_dirty = true; }
+                        if s.in_flight.remove(id) { s.window_moved_ms = now_ms(); }
+                        if s.generation == generation {
+                            if let Some(tx) = s.tx.clone() { s.fill_window(me, key, &tx); }
+                        }
                     }
                 }
             }
@@ -5241,5 +5289,41 @@ mod rejection_tests {
         assert!(!s.record_rejection(1, "peer packet is outside the freshness window", -400_000));
         assert_eq!(s.rejected, 0);
         assert_eq!(s.clock_gap_ms, None);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    /// A fresh random 32-byte key per run (same construction as `tests::random_test_key`).
+    fn window_test_key() -> Vec<u8> {
+        uuid::Uuid::new_v4().as_bytes().iter().chain(uuid::Uuid::new_v4().as_bytes()).copied().collect()
+    }
+
+    #[test]
+    fn send_window_caps_in_flight_and_refills_in_order() {
+        let key = window_test_key();
+        let mut s = PeerState::default();
+        for seq in 1..=100u64 {
+            s.outbox.push_back(
+                PeerPacket::signed("mac-host", now_ms(), PacketKind::Chat, seq, json!({ "seq": seq }), &key).unwrap(),
+            );
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        s.fill_window("win-host", &key, &tx);
+        let mut sent = 0;
+        while rx.try_recv().is_ok() { sent += 1; }
+        assert_eq!(sent, SEND_WINDOW);
+        assert_eq!(s.in_flight.len(), SEND_WINDOW);
+        // Acking the oldest frees one slot; the next unsent packet (seq 65) goes out, nothing more.
+        let first = s.outbox.pop_front().unwrap();
+        assert!(s.in_flight.remove(&first.id));
+        s.fill_window("win-host", &key, &tx);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        let next = s.outbox.iter().find(|p| p.seq == 65).unwrap();
+        assert!(s.in_flight.contains(&next.id));
+        assert_eq!(s.in_flight.len(), SEND_WINDOW);
     }
 }
