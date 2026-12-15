@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.3.79
+
+- Repair large PeerLink backlogs: send acknowledgements ahead of replay traffic, keep incoming
+  delivery moving, bound each replay window, cache replay-ledger reads, ignore self-routes and
+  batch durable outbox writes. Rejected packets and outbox-save failures are now visible instead
+  of silently stalling sync.
+- Start Claude Code prompts with an immediate bounded stdin write, then stream the remainder under
+  the normal turn controls. This avoids the CLI's startup timeout on large conversations.
+- Reveal chat messages in short readable cards with keyboard hints and theme-specific motion, while
+  preserving the complete message and reduced-motion behavior.
+- Explain Claude Code failures that end before a final answer instead of reporting an empty turn.
+
 ## 0.3.78
 
 - Show working AI names and activities as color-coded text in Explainability. Hide Ask chips for
