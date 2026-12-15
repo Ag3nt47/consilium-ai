@@ -1021,7 +1021,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: a conversation that has run for days no longer freezes the window. The chat draws its newest part (about 120 entries) and shows the rest with Show earlier messages; nothing is deleted and the AIs still see the whole conversation. Sending in a long conversation is faster too. From a source checkout, npm run health reports what has built up, npm run clean:long-run removes finished worktrees (branches kept) and idle build caches, and npm run clean:schedule runs that every two days and posts a summary in the chat.";
+const WHATS_NEW: &str = "What's new: linked computers that fell out of sync catch up again. A long backlog replays 64 packets at a time with acknowledgements sent first, replayed messages are no longer dropped as a flood, stale chat sync frames are cleared on reconnect, and the queue for each linked computer holds 5,000 packets instead of 2,000. Signal now tells you when a linked computer connects to or disconnects from the hive mind, warns when sync falls behind, and its receipt shows each computer's connection and only the AIs that can answer.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs

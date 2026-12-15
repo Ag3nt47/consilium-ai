@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.3.79
+
+- Fix linked computers falling out of sync after a long backlog: replay at most 64 packets at a
+  time, send acknowledgements ahead of the replay, keep the replay ledger cached, and stop
+  dialling this computer's own addresses.
+- Stop messages from being dropped as a "flood" when a backlog is replayed after an outage: the
+  limit now counts when each message was written, not when it was resent.
+- Drop chat sync frames left from an earlier connection instead of replaying them; they had
+  filled the whole queue and blocked every new message. Raise the queue from 2,000 to 5,000
+  packets per linked computer.
+- Tell the Signal council group when a linked computer connects to or disconnects from the hive
+  mind, once the change has held for 20 seconds so brief drops stay quiet. The receipt for each
+  phone message now lists each linked computer's connection and leaves out AIs that are
+  switched off or have no usage left.
+- Warn on Signal when a linked computer's queue passes half full, and say when it has caught
+  up. `npm run sync:check` now shows each queue's fill, its oldest packet, stale chat sync
+  frames and saved routes that point back at this computer; `npm run sync:repair` removes stale
+  frames (after a backup) while Consilium is closed.
+
 ## 0.3.78
 
 - Show working AI names and activities as color-coded text in Explainability. Hide Ask chips for
