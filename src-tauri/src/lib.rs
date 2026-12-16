@@ -1031,7 +1031,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: PeerLink keeps acknowledgements and incoming messages moving while a large outgoing backlog drains, bounds replay work, and records rejected or unsaved packets for diagnosis. Claude receives the start of long prompts immediately so its CLI cannot time out before stdin arrives. Chat messages also reveal in short, readable cards with keyboard controls and theme-specific motion.";
+const WHATS_NEW: &str = "What's new: Signal shows active AI usage, ready local AIs and Hive Mind connection changes. Signal reports command status while detailed command text and output stay in Consilium. Completed PowerShell command boxes close immediately, and pending local shell commands can be edited before confirmation. Hover descriptions and Council settings use the connector, panel and typed-text effects.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
