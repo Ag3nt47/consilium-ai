@@ -50,8 +50,11 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
     let unlisten: (() => void) | undefined;
     void onProjectWorkspaceSync((notice) => {
       if (notice.conversation !== conversation) return;
+      const title = notice.omitted > 0
+        ? `${notice.name} · ${notice.omitted} linked asset${notice.omitted === 1 ? "" : "s"} omitted`
+        : notice.name;
       setStored((layout) => recordWorkspaceRevision(
-        openWorkspacePane(layout, notice.path, `peer:${notice.computer}`, notice.name),
+        openWorkspacePane(layout, notice.path, `peer:${notice.computer}`, title),
         notice.path,
         notice.revision,
         `peer:${notice.computer}`,

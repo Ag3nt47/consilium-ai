@@ -84,4 +84,5 @@ test("linked workspaces sync only bounded open-file bundles and never overwrite 
   assert.match(native, /join\("files"\)/);
   assert.match(panel, /shareRetryMs = eco \? 30_000 : 15_000/);
   assert.match(panel, /path\.startsWith\("@linked\/"\)/);
+  assert.match(panel, /linked asset\$\{notice\.omitted === 1 \? "" : "s"\} omitted/);
 });

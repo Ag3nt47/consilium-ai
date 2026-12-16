@@ -1775,9 +1775,11 @@ impl Sync {
     ) -> Option<String> {
         let me = self.me.lock().unwrap().clone();
         if owner == me {
-            return (!self.is_mirror(&shared.conversation)
-                && self.store.meta(&shared.conversation).is_ok())
-                .then(|| shared.conversation.clone());
+            return self
+                .progress_conversation(&packet.node_id, owner, &shared.conversation)
+                .filter(|conversation| {
+                    !self.is_mirror(conversation) && self.store.meta(conversation).is_ok()
+                });
         }
         if owner != packet.node_id {
             return None;
