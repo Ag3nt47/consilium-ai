@@ -2208,14 +2208,18 @@ impl Link {
         Some(cleanup_binding(peer))
     }
 
-    pub(crate) fn send_cleanup_request(&self, target: &CleanupTarget, confirmed: u64, mut payload: Value) -> Result<Option<u64>, String> {
-        let sample = self.0.peers.lock().unwrap().get(&target.id)
-            .and_then(|state| state.cleanup_clock.map(|clock| (clock, state.generation)));
-        let Some((clock, generation)) = sample else { return Ok(None) };
-        let cutoff = clock.cutoff(confirmed);
+    pub(crate) fn cleanup_scope(&self, target: &str, confirmed: u64) -> Option<(u64, u64)> {
+        let states = self.0.peers.lock().unwrap();
+        let state = states.get(target).filter(|state| state.tx.is_some())?;
+        Some((state.generation, state.cleanup_clock?.cutoff(confirmed)))
+    }
+
+    pub(crate) fn send_cleanup_request(
+        &self, target: &CleanupTarget, generation: u64, cutoff: u64, mut payload: Value,
+    ) -> Result<(), String> {
         payload["recipient_cutoff_ms"] = Value::from(cutoff);
         self.send_packet_inner(Some(&target.id), true, PacketKind::Chat, payload, Some((target, generation)))
-            .map(|queued| queued.map(|_| cutoff))
+            .map(|_| ())
     }
 
     /// A reconnect must earn a new reconciliation receipt, even between UI polls.

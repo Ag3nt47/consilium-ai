@@ -495,11 +495,15 @@ impl Sync {
         Some(origin.clone())
     }
 
-    /// Publish an identity only after its mapping has been saved. Never perform I/O or acquire
-    /// `mirrors` while holding this tiny index lock.
+    /// Publish the identity while mirror creation still holds the cleanup admission lock.
+    /// Never perform I/O or acquire `mirrors` while holding this tiny index lock.
     fn remember_mirror(&self, node: &str, remote: &str, local: &str) {
         let identity = (node.to_string(), remote.to_string());
         self.mirror_origins.write().unwrap().insert(local.to_string(), identity);
+    }
+
+    fn forget_mirror(&self, local: &str) {
+        self.mirror_origins.write().unwrap().remove(local);
     }
 
     fn retain_failed_chat(&self, event: &Event) {
@@ -1912,13 +1916,19 @@ impl Sync {
     }
 
     fn create_peer_mirror(
-        &self, packet: &PeerPacket, title: &str, owner_created: Option<u64>,
+        &self,
+        packet: &PeerPacket,
+        conversation: &str,
+        title: &str,
+        owner_created: Option<u64>,
     ) -> Result<Option<crate::store::ConversationMeta>, String> {
         // Older owners omitted the creation time. Their original sequence is seeded from wall
         // time and survives outbox replay, unlike the transport timestamp, which is re-signed.
         let created = owner_created.filter(|created| *created != 0).unwrap_or(packet.seq);
         crate::conversation_cleanup::admit_mirror(&self.store, &packet.node_id, created, || {
-            self.store.create_mirror(title, created)
+            let meta = self.store.create_mirror(title, created)?;
+            self.remember_mirror(&packet.node_id, conversation, &meta.id);
+            Ok(meta)
         })
     }
 
@@ -2126,16 +2136,17 @@ impl Sync {
             None => {
                 let title = if shared.title.trim().is_empty() { "Conversation".to_string() } else { shared.title.clone() };
                 let created = packet.payload.get("conversation_created").and_then(Value::as_u64);
-                let Some(meta) = self.create_peer_mirror(packet, &title, created)? else {
+                let Some(meta) = self.create_peer_mirror(packet, &shared.conversation, &title, created)?
+                else {
                     self.discard_attachments(&packet.node_id, &shared.attachments);
                     return Ok(None);
                 };
                 m.map.insert(key.clone(), meta.id.clone());
                 if let Err(error) = self.save(&m) {
                     m.map.remove(&key);
+                    self.forget_mirror(&meta.id);
                     return Err(error);
                 }
-                self.remember_mirror(&packet.node_id, &shared.conversation, &meta.id);
                 meta.id
             }
         };

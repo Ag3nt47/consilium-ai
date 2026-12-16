@@ -989,7 +989,9 @@ fn local_mirror(sync: &Sync, packet: &PeerPacket, frame: &Frame) -> Result<Optio
         return Ok(sync.store.meta(&local).is_ok().then_some(local));
     }
     if frame.kind != "chat_sync_probe" { return Ok(None); }
-    let Some(meta) = sync.create_peer_mirror(packet, &frame.title, frame.conversation_created)? else {
+    let Some(meta) = sync.create_peer_mirror(
+        packet, &frame.conversation, &frame.title, frame.conversation_created,
+    )? else {
         return Ok(None);
     };
     let local = meta.id;
@@ -998,10 +1000,10 @@ fn local_mirror(sync: &Sync, packet: &PeerPacket, frame: &Frame) -> Result<Optio
         mirrors.map.insert(key.clone(), local.clone());
         if let Err(error) = sync.save(&mirrors) {
             mirrors.map.remove(&key);
+            sync.forget_mirror(&local);
             return Err(error);
         }
     }
-    sync.remember_mirror(node, &frame.conversation, &local);
     Ok(Some(local))
 }
 

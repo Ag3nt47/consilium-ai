@@ -70,15 +70,19 @@ fn valid_initiator(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+fn hash_name(value: &[u8]) -> String {
+    Sha256::digest(value)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn operation_path(store: &Store, initiator: &str, operation: Uuid) -> Result<PathBuf, String> {
     if !valid_initiator(initiator) {
         return Err("Invalid conversation cleanup initiator.".into());
     }
     // Keep case-sensitive node identities distinct on Windows as well.
-    let node = Sha256::digest(initiator.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let node = hash_name(initiator.as_bytes());
     Ok(store
         .dir()
         .join(OPERATIONS_DIR)
@@ -251,10 +255,7 @@ async fn apply(
     let store = engine.store.clone();
     crate::ui_request::blocking(move || {
         if !still_authorized() {
-            return Err(
-                "The initiating computer was unpaired while the conversations were stopping."
-                    .into(),
-            );
+            return Err("The pairing changed while the conversations were stopping.".into());
         }
         let count = operation.finish(&store)?;
         Ok((count, operation.ids))
@@ -366,7 +367,7 @@ async fn poll(engine: &Arc<Engine>, link: Option<&Link>) {
     for path in pending_paths(store, "outgoing") {
         if let Err(error) = resume_confirmed(engine, &path).await {
             eprintln!("local conversation cleanup: {error}");
-        } else if let Err(error) = send_outgoing(store, &path, link) {
+        } else if let Err(error) = send_outgoing(engine, &path, link).await {
             eprintln!("linked conversation cleanup delivery: {error}");
         }
     }
@@ -460,44 +461,110 @@ async fn apply_incoming(engine: &Arc<Engine>, link: &Link, path: &Path) -> Resul
     remove(path)
 }
 
-fn send_outgoing(store: &Store, path: &Path, link: Option<&Link>) -> Result<(), String> {
+fn outbound_targets(path: &Path, link: Option<&Link>) -> Result<Option<Outgoing>, String> {
     let _journal = JOURNAL.lock().unwrap();
-    // Distribute only after local deletion succeeded. A partial local operation can be retried
-    // with its original plan and never reaches peers ahead of the local completion receipt.
+    // Dispatch only after the original local operation has an application receipt.
     if !path.with_extension("done").is_file() {
-        return Ok(());
+        return Ok(None);
     }
     let Some(mut outgoing) = read::<Outgoing>(path)? else {
-        return Ok(());
+        return Ok(None);
     };
-    if outgoing.pending.is_empty() {
-        return remove(path);
-    }
-    let Some(link) = link else { return Ok(()) };
     let previous = outgoing.pending.len();
-    outgoing
-        .pending
-        .retain(|target| link.cleanup_target_is_paired(target));
+    if let Some(link) = link {
+        outgoing
+            .pending
+            .retain(|target| link.cleanup_target_is_paired(target));
+    }
     if outgoing.pending.is_empty() {
-        return remove(path);
+        remove(path)?;
+        return Ok(None);
     }
     if outgoing.pending.len() != previous {
         write(path, &outgoing)?;
     }
+    Ok(Some(outgoing))
+}
+
+fn late_mirror_sweep(
+    store: &Store,
+    request: Uuid,
+    target: &CleanupTarget,
+    cutoff: u64,
+    mirror_owner: impl Fn(&str) -> Option<String>,
+) -> Result<(CleanupOperation, u64), String> {
+    let _journal = JOURNAL.lock().unwrap();
+    let initiator = hash_name(format!("outgoing mirror cleanup: {}", target.binding).as_bytes());
+    let path = operation_path(store, &initiator, request)?.with_extension("cutoff");
+    let cutoff = match read::<u64>(&path)? {
+        Some(frozen) => frozen,
+        None => {
+            write(&path, &cutoff)?;
+            cutoff
+        }
+    };
+    // An offline peer can replay an old chat before its cleanup request is delivered. Fence
+    // further introductions and take an immutable snapshot of older copies that already arrived.
+    record_cutoffs(store, [target.id.as_str()], cutoff)?;
+    let operation = CleanupOperation::open_matching(store, &initiator, request, |meta| {
+        meta.mirrored_at.is_some()
+            && meta.created <= cutoff
+            && mirror_owner(&meta.id).is_some_and(|owner| owner == target.id)
+    })?;
+    Ok((operation, cutoff))
+}
+
+async fn send_outgoing(
+    engine: &Arc<Engine>,
+    path: &Path,
+    link: Option<&Link>,
+) -> Result<(), String> {
+    let Some((outgoing, link)) = outbound_targets(path, link)?.zip(link) else {
+        return Ok(());
+    };
     let mut result = Ok(());
     for target in &outgoing.pending {
-        let dispatched = link.send_cleanup_request(
-            target,
-            outgoing.request.cutoff_ms,
-            payload(REQUEST_KIND, &outgoing.request),
-        );
-        match dispatched {
-            Ok(Some(cutoff)) => record_cutoffs(store, [target.id.as_str()], cutoff)?,
-            Ok(None) => {}
-            Err(error) => result = Err(error),
+        if let Err(error) = send_to_target(engine, link, target, &outgoing.request).await {
+            result = Err(error);
         }
     }
     result
+}
+
+async fn send_to_target(
+    engine: &Arc<Engine>,
+    link: &Link,
+    target: &CleanupTarget,
+    request: &CleanupRequest,
+) -> Result<(), String> {
+    let Some((generation, proposed_cutoff)) = link.cleanup_scope(&target.id, request.cutoff_ms)
+    else {
+        return Ok(());
+    };
+    let _cleanup = CLEANUP.lock().await;
+    let store = engine.store.clone();
+    let pair = target.clone();
+    let operation_id = request.operation;
+    let (operation, cutoff) = crate::ui_request::blocking(move || {
+        late_mirror_sweep(
+            &store,
+            operation_id,
+            &pair,
+            proposed_cutoff,
+            crate::peer_sync::mirror_owner,
+        )
+    })
+    .await?;
+    let current_link = link.clone();
+    let pair = target.clone();
+    let (_, ids) = apply(engine, operation, move || {
+        current_link.cleanup_target_is_paired(&pair)
+    })
+    .await?;
+    if !ids.is_empty() {
+        engine.ui.conversations_cleared(&ids);
+    }
+    link.send_cleanup_request(target, generation, cutoff, payload(REQUEST_KIND, request))
 }
 
 /// The caller holds the same profile-wide cleanup lock for local and peer requests, from
@@ -641,7 +708,11 @@ mod tests {
         Link::open(dir, port, Arc::new(|_| Ok(()))).unwrap()
     }
 
-    async fn wait_for_packet(link: &Link, kind: &str, mut pump: impl FnMut()) -> PeerPacket {
+    async fn wait_for_packet(
+        link: &Link,
+        kind: &str,
+        mut pump: impl std::ops::AsyncFnMut(),
+    ) -> PeerPacket {
         tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 if let Some(packet) = link
@@ -651,7 +722,7 @@ mod tests {
                 {
                     return packet;
                 }
-                pump();
+                pump().await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
@@ -700,15 +771,19 @@ mod tests {
         let local =
             operation_path(&source.store, "local", operation_id(OPERATION).unwrap()).unwrap();
         let outgoing = local.with_extension("outgoing");
-        send_outgoing(&source.store, &outgoing, Some(&left)).unwrap();
+        send_outgoing(&source, &outgoing, Some(&left))
+            .await
+            .unwrap();
         assert!(outgoing.is_file());
         assert!(receiver.store.meta(&remote_old.id).is_ok());
 
         tokio::time::sleep(Duration::from_millis(10)).await;
         let remote_new = receiver.store.create("Created after confirmation").unwrap();
         right.set_enabled(true).unwrap();
-        let request = wait_for_packet(&right, REQUEST_KIND, || {
-            send_outgoing(&source.store, &outgoing, Some(&left)).unwrap()
+        let request = wait_for_packet(&right, REQUEST_KIND, async || {
+            send_outgoing(&source, &outgoing, Some(&left))
+                .await
+                .unwrap()
         })
         .await;
         receive(&receiver.store, &right, &request).unwrap();
@@ -726,7 +801,7 @@ mod tests {
         assert!(receiver.store.meta(&remote_old.id).is_err());
         assert!(receiver.store.meta(&remote_new.id).is_ok());
         assert_eq!(*ui.0.lock().unwrap(), vec![remote_old.id]);
-        let receipt = wait_for_packet(&left, RECEIPT_KIND, || {}).await;
+        let receipt = wait_for_packet(&left, RECEIPT_KIND, async || {}).await;
         receive(&source.store, &left, &receipt).unwrap();
         assert!(!outgoing.exists());
 
@@ -772,6 +847,46 @@ mod tests {
         assert!(engine.store.meta(&new.id).is_ok());
         assert_eq!(*ui.0.lock().unwrap(), vec![original.id]);
         assert!(pending_paths(&engine.store, "outgoing").is_empty());
+    }
+
+    #[test]
+    fn outbound_sweep_removes_only_the_old_copy_that_arrived_during_reconnect() {
+        let temp = TempStore::new();
+        let store = &temp.0;
+        let old_copy = store.create_mirror("Late old copy", 80).unwrap();
+        let fresh_copy = store.create_mirror("New copy", 120).unwrap();
+        let unrelated_copy = store.create_mirror("Other owner", 70).unwrap();
+        let target = CleanupTarget {
+            id: "target-node".into(),
+            name: "Target".into(),
+            binding: "pairing".into(),
+        };
+        let owner_of = |id: &str| {
+            Some(
+                if id == unrelated_copy.id {
+                    "other-node"
+                } else {
+                    "target-node"
+                }
+                .into(),
+            )
+        };
+        let id = operation_id(OPERATION).unwrap();
+        let (mut operation, cutoff) = late_mirror_sweep(store, id, &target, 100, owner_of).unwrap();
+        assert_eq!(cutoff, 100);
+        assert_eq!(operation.ids(), &[old_copy.id.clone()]);
+        operation.finish(store).unwrap();
+        let (replayed, cutoff) = late_mirror_sweep(store, id, &target, 125, owner_of).unwrap();
+        assert_eq!(cutoff, 100);
+        assert_eq!(replayed.completed(), Some(1));
+        assert!(store.meta(&old_copy.id).is_err());
+        assert!(store.meta(&fresh_copy.id).is_ok());
+        assert!(store.meta(&unrelated_copy.id).is_ok());
+        assert!(admit_mirror(store, &target.id, 90, || panic!(
+            "the cutoff fenced later replay"
+        ))
+        .unwrap()
+        .is_none());
     }
 
     #[test]
