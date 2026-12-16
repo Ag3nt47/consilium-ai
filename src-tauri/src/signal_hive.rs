@@ -67,11 +67,17 @@ pub(crate) struct Watch {
     backed_up: std::collections::HashSet<String>,
     /// The link was switched off: the quiet period starts again when it comes back on.
     quiet_on_return: bool,
+    /// Notices the phone hasn't received yet, oldest first, and whether each is a connection
+    /// notice. A failed send stays here and is tried again on the next check.
+    unsent: std::collections::VecDeque<(bool, String)>,
 }
+
+/// Notices kept for a phone that can't be reached; older ones are dropped beyond this.
+const MAX_UNSENT: usize = 8;
 
 impl Watch {
     pub(crate) fn new(now: Instant) -> Self {
-        Self { baseline: None, pending: HashMap::new(), quiet_until: now + STARTUP_QUIET, last_check: None, backed_up: Default::default(), quiet_on_return: false }
+        Self { baseline: None, pending: HashMap::new(), quiet_until: now + STARTUP_QUIET, last_check: None, backed_up: Default::default(), quiet_on_return: false, unsent: Default::default() }
     }
 
     /// Whether it is time to look at the link again.
@@ -133,6 +139,31 @@ impl Watch {
 }
 
 impl Watch {
+    /// Adds new notices behind any that haven't been sent. A connection notice names the
+    /// current state of the whole hive, so it replaces an older unsent one.
+    pub(crate) fn queue(&mut self, change: Option<String>, backlog: Option<String>) {
+        if let Some(text) = change {
+            self.unsent.retain(|(is_change, _)| !is_change);
+            self.unsent.push_back((true, text));
+        }
+        if let Some(text) = backlog {
+            self.unsent.push_back((false, text));
+        }
+        while self.unsent.len() > MAX_UNSENT {
+            self.unsent.pop_front();
+        }
+    }
+
+    /// Sends waiting notices in order, stopping at the first failure so it is retried later.
+    pub(crate) fn flush(&mut self, mut send: impl FnMut(&str) -> bool) {
+        while let Some((_, text)) = self.unsent.front() {
+            if !send(text) {
+                return;
+            }
+            self.unsent.pop_front();
+        }
+    }
+
     /// A warning when a linked computer's queue passes half full, and an all-clear once it is
     /// back under a tenth, each said once. A queue that keeps growing means it isn't taking
     /// packets, and once full every new message to it is refused.
@@ -345,6 +376,28 @@ mod tests {
         s.members[0].queued = 20;
         assert!(watch.backlog(&s).unwrap().contains("mac name has caught up"));
         assert_eq!(watch.backlog(&s), None);
+    }
+
+    #[test]
+    fn a_notice_that_fails_to_send_is_retried_and_a_newer_connection_notice_replaces_it() {
+        let mut watch = Watch::new(Instant::now());
+        watch.queue(Some("A connected".into()), Some("queue warning".into()));
+        let mut sent = Vec::new();
+        watch.flush(|_| false);
+        watch.flush(|t| { sent.push(t.to_string()); t != "queue warning" });
+        assert_eq!(sent, ["A connected", "queue warning"], "stops at the failed one");
+        watch.queue(Some("A disconnected".into()), None);
+        sent.clear();
+        watch.flush(|t| { sent.push(t.to_string()); true });
+        assert_eq!(sent, ["queue warning", "A disconnected"]);
+        watch.flush(|_| panic!("nothing left"));
+        watch.queue(Some("old".into()), None);
+        watch.queue(Some("new".into()), None);
+        for i in 0..MAX_UNSENT { watch.queue(None, Some(format!("q{i}"))); }
+        sent.clear();
+        watch.flush(|t| { sent.push(t.to_string()); true });
+        assert_eq!(sent.len(), MAX_UNSENT);
+        assert!(!sent.iter().any(|t| t == "old"), "superseded");
     }
 
     #[test]

@@ -900,20 +900,26 @@ fn report_hive_changes(cfg: &BridgeConfig, hive: &mut crate::signal_hive::Watch)
     if !hive.due(now) {
         return;
     }
-    let Some(link) = crate::link_handle() else { return };
-    let snap = link.hive_snapshot();
-    let changes = hive.observe(&snap, now);
-    let mut texts = Vec::new();
-    if !changes.is_empty() {
-        texts.extend(crate::signal_hive::message(&snap, &changes, crate::link_answers_signal()));
+    if let Some(link) = crate::link_handle() {
+        let snap = link.hive_snapshot();
+        let changes = hive.observe(&snap, now);
+        let change = if changes.is_empty() {
+            None
+        } else {
+            crate::signal_hive::message(&snap, &changes, crate::link_answers_signal())
+        };
+        // Each computer reports its own queue: only it can see it.
+        let backlog = hive.backlog(&snap);
+        hive.queue(change, backlog);
     }
-    // Each computer reports its own queue: only it can see it.
-    texts.extend(hive.backlog(&snap));
-    for text in texts {
-        if let Err(e) = send_group_receipt(cfg, &cfg.groups.main, &text) {
-            eprintln!("signal chat: couldn't report a hive mind change: {e}");
+    // A notice the phone didn't get stays queued and is tried again on the next check.
+    hive.flush(|text| match send_group_receipt(cfg, &cfg.groups.main, text) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("signal chat: couldn't report a hive mind change, will retry: {e}");
+            false
         }
-    }
+    });
 }
 
 /// When the separate watchdog is enrolled, both subscribers can see the same phone message.
