@@ -11,8 +11,8 @@ import { ciDotTitle, makeWorkspaceCiDots } from "./project-ci.mjs";
 import type { CiStatus } from "./projects";
 
 const OPEN_DELAY = 90;
-const CLOSE_DELAY = 320;
-const EXPAND_DELAY = 140;
+export const FOLDER_HOVER_CLOSE_MS = 320;
+export const FOLDER_HOVER_OPEN_MS = 140;
 
 /** Folder listings, kept while the menu stays open (hovering re-asks often). Opening the menu
  *  clears them, so a project cloned or created since the last look shows up. */
@@ -157,7 +157,7 @@ function FolderPanel({ workspace, accountWorkspace, path, worktrees, depth, sele
     timer.current = window.setTimeout(() => {
       setOpen(entry.has_children ? { entry, byKey: false } : null);
       checkAccountProject(entry);
-    }, EXPAND_DELAY);
+    }, FOLDER_HOVER_OPEN_MS);
   };
 
   const label = (e: ProjectEntry) => e.github ?? e.name;
@@ -348,7 +348,7 @@ export function UpdateMenu({ children, workspace, accountWorkspace, canAsk, onFo
   const leave = () => {
     window.clearTimeout(openTimer.current);
     window.clearTimeout(closeTimer.current);
-    closeTimer.current = window.setTimeout(() => close(), CLOSE_DELAY);
+    closeTimer.current = window.setTimeout(() => close(), FOLDER_HOVER_CLOSE_MS);
   };
 
   useEffect(() => () => {

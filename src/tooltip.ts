@@ -4,24 +4,67 @@
 // native tooltip is suppressed while the bubble is active, including inherited titles.
 // Rows can opt into keyboard focus with data-tip-focus on their focusable control.
 
+import { CARD_WRITING_STEP_MS, HINT_WRITING_DELAY_MS, cardWritingFrames } from "./card-writing.mjs";
+
 const DELAY_MS = 350;
+const TIP_ID = "consilium-hover-tip";
+
+function layer(tag: "div" | "span", className: string) {
+  const element = document.createElement(tag);
+  element.className = className;
+  return element;
+}
 
 export function installHoverTips(): () => void {
-  const bubble = document.createElement("div");
-  bubble.className = "hover-tip";
+  const bubble = layer("div", "hover-tip");
+  const decoration = layer("span", "reveal-decoration");
+  const aperture = layer("span", "reveal-aperture");
+  const content = layer("div", "reveal-content");
+  const writing = layer("span", "card-writing");
+  const reserve = layer("span", "card-writing-reserve");
+  const overlay = layer("span", "card-writing-overlay");
+
+  bubble.id = TIP_ID;
+  bubble.hidden = true;
   bubble.setAttribute("role", "tooltip");
+  bubble.setAttribute("data-reveal", "hint");
+  decoration.setAttribute("aria-hidden", "true");
+  overlay.setAttribute("aria-hidden", "true");
+  aperture.append(layer("span", "reveal-surface"));
+  decoration.append(aperture, layer("span", "reveal-anchor"));
+  writing.append(reserve, overlay);
+  bubble.append(decoration, content);
   document.body.appendChild(bubble);
 
   let target: HTMLElement | null = null;
   let timer: number | undefined;
   let focused: HTMLElement | null = null;
+  let described: HTMLElement | null = null;
+  let writingDelay: number | undefined;
+  let writingInterval: number | undefined;
   const parkedTitles = new Map<HTMLElement, string>();
 
   const tipOf = (el: HTMLElement) => el.getAttribute("data-tip") ?? "";
 
+  function removeDescription() {
+    if (!described) return;
+    const ids = (described.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(id => id && id !== TIP_ID);
+    if (ids.length) described.setAttribute("aria-describedby", ids.join(" "));
+    else described.removeAttribute("aria-describedby");
+    described = null;
+  }
+
+  function stopWriting() {
+    window.clearTimeout(writingDelay);
+    window.clearInterval(writingInterval);
+  }
+
   function hide() {
     window.clearTimeout(timer);
-    bubble.classList.remove("show");
+    stopWriting();
+    removeDescription();
+    bubble.hidden = true;
+    bubble.removeAttribute("data-reveal-active");
     if (target?.hasAttribute("data-tip-from-title")) {
       target.removeAttribute("data-tip");
       target.removeAttribute("data-tip-from-title");
@@ -58,20 +101,41 @@ export function installHoverTips(): () => void {
   }
 
   function nearestTip(node: EventTarget | null) {
-    return node instanceof Element
-      ? node.closest<HTMLElement>("[title]:not([title='']),[data-tip],[data-tip-parked]")
-      : null;
+    if (!(node instanceof Element) || node.closest("button[data-chat-hint]:not(:disabled)")) return null;
+    return node.closest<HTMLElement>("[title]:not([title='']),[data-tip],[data-tip-parked]");
+  }
+
+  function writeTip(text: string, animate: boolean) {
+    stopWriting();
+    bubble.removeAttribute("data-reveal-active");
+    if (!animate) {
+      content.textContent = text;
+      return;
+    }
+
+    reserve.textContent = text;
+    overlay.textContent = "";
+    content.replaceChildren(writing);
+    bubble.setAttribute("data-reveal-active", "true");
+    const frames = cardWritingFrames(text);
+    let index = 0;
+    writingDelay = window.setTimeout(() => {
+      writingInterval = window.setInterval(() => {
+        overlay.textContent = frames[index++];
+        if (index === frames.length) stopWriting();
+      }, CARD_WRITING_STEP_MS);
+    }, HINT_WRITING_DELAY_MS);
   }
 
   function show(el: HTMLElement, focusTarget: HTMLElement | null = null) {
     if (target !== el) {
       hide();
       const title = el.getAttribute("title");
+      if (!(el.getAttribute("data-tip") ?? title)?.trim()) return;
       if (title && !el.hasAttribute("data-tip")) {
         el.setAttribute("data-tip", title);
         el.setAttribute("data-tip-from-title", "");
       }
-      if (!tipOf(el).trim()) return;
       parkTitles(el);
       target = el;
     }
@@ -80,9 +144,18 @@ export function installHoverTips(): () => void {
     window.clearTimeout(timer);
     const reveal = () => {
       if (target !== el || !el.isConnected) return;
-      bubble.textContent = tipOf(el);
-      bubble.classList.add("show");
-      place(focusTarget ?? el);
+      const anchor = focusTarget ?? el;
+      const animate = !focusTarget && document.documentElement.dataset.effects !== "off"
+        && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      writeTip(tipOf(el), animate);
+      if (described !== anchor) {
+        removeDescription();
+        const ids = (anchor.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
+        anchor.setAttribute("aria-describedby", [...new Set([...ids, TIP_ID])].join(" "));
+        described = anchor;
+      }
+      bubble.hidden = false;
+      place(anchor);
     };
     if (focusTarget) reveal();
     else timer = window.setTimeout(reveal, DELAY_MS);

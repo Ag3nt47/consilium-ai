@@ -6,7 +6,8 @@ const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const typed = readFileSync(new URL("../src/typed.tsx", import.meta.url), "utf8");
 
 test("every theme types the status in each Explainability row at Netrunner's pace", () => {
-  assert.match(app, /<TypedText text=\{activity\.detail \? `\$\{activity\.label\} · \$\{activity\.detail\}` : activity\.label\} enabled \/>/);
+  assert.match(app, /const description = activity\.detail \? `\$\{activity\.label\} · \$\{activity\.detail\}` : activity\.label;/);
+  assert.match(app, /<TypedText text=\{description\} enabled \/>/);
   assert.match(app, /<TypedText text="Working" enabled \/>/);
   assert.match(app, /className="activity-round">round \{turn\.round\} of \{turn\.rounds\}/);
   assert.doesNotMatch(app + typed, /TYPED_THEMES/, "typing is no longer limited to some themes");

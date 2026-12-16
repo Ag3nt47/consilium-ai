@@ -12,13 +12,21 @@ await mkdir(review,{recursive:true});
 const output = await mkdtemp(join(review, "browser-evidence-"));
 const profile = await mkdtemp(join(output, "profile-"));
 const { createServer } = await import(pathToFileURL(join(repo, "node_modules/vite/dist/node/index.js")));
+const mockReleaseRuns = `<script>
+const fetchPage = window.fetch.bind(window);
+window.fetch = (url, options) => typeof url === "string" &&
+  url.startsWith("https://api.github.com/repos/Ag3nt47/consilium-ai/actions/workflows/release.yml/runs?")
+    ? Promise.resolve(Response.json({workflow_runs:[]}))
+    : fetchPage(url, options);
+</script>`;
+
 const fixturePath = "/__council050_review__.html";
 const fixture = `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div>
+${mockReleaseRuns}
 <script type="module">
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { demoApi } from "/src/demo";
-import App from "/src/App";
 import "/src/styles.css";
 const count = Number(new URLSearchParams(location.search).get("members") || 6);
 const autoContinue = new URLSearchParams(location.search).get("auto_continue") !== "off";
@@ -54,9 +62,77 @@ demoApi.resetForecast = async () => {
     official:"Reset announced during fixture verification",fetched_at:Date.now()};
 };
 demoApi.claudeResetHistory = async () => ({last_reset_at:Date.now()-86400000,mean_gap_days:7,reset_count:3});
+const { default: App } = await import("/src/App");
 createRoot(document.getElementById("root")).render(React.createElement(App));
 </script></body></html>`;
 await writeFile(join(output, "fixture.html"), fixture);
+
+const voiceFixturePath = "/__council_voice_review__.html";
+const voiceFixture = `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div>
+${mockReleaseRuns}
+<script type="module">
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { emit } from "@tauri-apps/api/event";
+import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { demoApi } from "/src/demo";
+import "/src/styles.css";
+
+localStorage.setItem("consilium.prefs", JSON.stringify({autoUpdate:false, bingWallpaper:false}));
+const state = window.voiceFixture = {toggles:[], submissions:[], captures:0, releases:0};
+const events = [];
+mockWindows("main");
+mockIPC(async (command, args) => {
+  switch (command) {
+    case "agents_status": return demoApi.agents();
+    case "agents_usage": return demoApi.usage();
+    case "get_council": return demoApi.getCouncil();
+    case "get_conversation_sync_status": return {};
+    case "list_conversations": return demoApi.list();
+    case "load_conversation": return events.filter(event => event.conversation === args.id);
+    case "tasks_get": return {tasks:[], next:1};
+    case "running_commands":
+    case "project_versions":
+    case "ci_status":
+    case "switched_off":
+    case "inbox_replay_result": return [];
+    case "update_download_status": return demoApi.updateDownloadStatus();
+    case "transcription_status": return {installed:true, downloading:false};
+    case "set_voice": {
+      state.toggles.push({id:args.id, on:args.on});
+      const seq = events.length + 1;
+      const event = {
+        id:"voice-" + seq, seq, ts:Date.now(), conversation:args.id, sender:"consilium",
+        kind:"system", text:args.on ? "Voice chat is on." : "Voice chat is off.",
+        to:[], requests:[], add_ai:[],
+      };
+      events.push(event);
+      await emit("consilium://event", event);
+      return event;
+    }
+    case "send_message":
+      state.submissions.push(args.text);
+      throw new Error("The fixture does not send messages");
+    default: return null;
+  }
+}, {shouldMockEvents:true});
+
+navigator.mediaDevices.getUserMedia = async () => {
+  state.captures++;
+  const source = new AudioContext();
+  const stream = source.createMediaStreamDestination().stream;
+  const track = stream.getAudioTracks()[0];
+  const stop = track.stop.bind(track);
+  track.stop = () => {
+    state.releases++;
+    stop();
+    void source.close();
+  };
+  return stream;
+};
+const { default: App } = await import("/src/App");
+createRoot(document.getElementById("root")).render(React.createElement(App));
+</script></body></html>`;
 
 function connect(url) {
   return new Promise((resolveConnection, rejectConnection) => {
@@ -109,12 +185,14 @@ const server = await createServer({
     name:"council050-local-fixture",
     configureServer(vite) {
       vite.middlewares.use(async (req,res,next) => {
-        if (req.url?.split("?")[0] !== fixturePath) return next();
+        const path = req.url?.split("?")[0];
+        const html = path === fixturePath ? fixture : path === voiceFixturePath ? voiceFixture : null;
+        if (html === null) return next();
         try {
           // Reuse Vite's real HTML transforms (including its React development preamble).
           res.statusCode=200;
           res.setHeader("Content-Type","text/html");
-          res.end(await vite.transformIndexHtml(req.url,fixture));
+          res.end(await vite.transformIndexHtml(req.url,html));
         } catch(error) {next(error);}
       });
     },
@@ -154,6 +232,22 @@ async function check(name,body) {
 const literal = value => JSON.stringify(value).replace(/[<>\b\f\n\r\t\0\u2028\u2029]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 async function click(selector) {
   await evaluate(`(() => {const element=document.querySelector(${literal(selector)});if(!element || !element.checkVisibility() || element.disabled) throw Error("Unclickable "+${literal(selector)});element.click();})()`);
+}
+async function center(selector) {
+  return evaluate("(() => { const rect = document.querySelector(" + literal(selector) + ").getBoundingClientRect();" +
+    "return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; })()");
+}
+async function move(point) {
+  await page.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+}
+async function mouseClick(point) {
+  await page.call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...point });
+  await page.call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...point });
+}
+async function key(key, windowsVirtualKeyCode, text) {
+  const event = { key, code: key === " " ? "Space" : key, windowsVirtualKeyCode };
+  await page.call("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...event, text });
+  await page.call("Input.dispatchKeyEvent", { type: "keyUp", ...event });
 }
 async function navigate(width,height,count,autoContinue=true) {
   await page.call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
@@ -196,6 +290,52 @@ try {
   await page.call("Page.enable");
   await page.call("Runtime.enable");
   await page.call("Fetch.enable",{patterns:[{urlPattern:"*",requestStage:"Request"}]});
+
+  await check("voice-mic-switches-modes-without-sending-the-draft",async()=>{
+    await page.call("Page.navigate",{url:origin+voiceFixturePath});
+    await until("document.querySelector('.composer-row .voice-toggle:not(:disabled)')");
+    const initial=await evaluate(`(() => {
+      const mic=document.querySelector('.voice-toggle');
+      return {
+        visible:mic.checkVisibility(),
+        label:mic.getAttribute('aria-label'),
+        type:mic.type,
+        besideAttach:mic.previousElementSibling.getAttribute('aria-label')==='Attach files',
+        advancedControls:!!document.querySelector('.composer-controls .rounds, .composer-controls label[title^="Let the AIs respond"]'),
+        pressed:mic.getAttribute('aria-pressed'),
+      };
+    })()`);
+    assert.deepEqual(initial,{visible:true,label:"Voice chat",type:"button",besideAttach:true,advancedControls:false,pressed:"false"});
+    const draft = "Keep this unsent typed draft";
+    await evaluate("document.querySelector('.composer-row textarea').focus()");
+    await page.call("Input.insertText",{text:draft});
+    await evaluate("document.querySelector('.voice-toggle').focus()");
+    for(const type of ["keyDown","keyUp"]) {
+      await page.call("Input.dispatchKeyEvent",{type,key:" ",code:"Space",windowsVirtualKeyCode:32});
+    }
+    await until("document.querySelector('.voice-toggle[aria-pressed=true]') && window.voiceFixture.captures===1");
+    assert.equal(await evaluate("document.querySelector('.composer-row textarea').value"),draft);
+    assert.deepEqual(await evaluate("window.voiceFixture.submissions"),[]);
+    await capture("composer-voice-active");
+    await click(".voice-toggle");
+    await until("document.querySelector('.voice-toggle[aria-pressed=false]') && window.voiceFixture.releases===1");
+    const final=await evaluate(`({
+      draft:document.querySelector('.composer-row textarea').value,
+      toggles:window.voiceFixture.toggles,
+      captures:window.voiceFixture.captures,
+      releases:window.voiceFixture.releases,
+      submissions:window.voiceFixture.submissions,
+    })`);
+    assert.equal(final.draft,draft);
+    assert.deepEqual(final.toggles.map(toggle=>toggle.on),[true,false]);
+    assert.ok(final.toggles[0].id);
+    assert.equal(final.toggles[0].id,final.toggles[1].id);
+    assert.equal(final.captures,1);
+    assert.equal(final.releases,1);
+    assert.deepEqual(final.submissions,[]);
+    await capture("composer-voice-inactive");
+    return {initial,final};
+  });
 
   for(const [width,height] of [[760,520],[1000,700]]) {
     for(const count of [4,6]) {
@@ -265,6 +405,102 @@ try {
 
   // Start from a fresh empty conversation: no message, command box, or draft is required.
   await navigate(1000,700,4);
+  const settingsTrigger = ".agent-gpt .council-name-trigger";
+  const settingsPanel = ".council-control-panel";
+  await check("council-card-hover-stays-open-across-the-gap-for-the-nested-model-picker", async () => {
+    await move(await center(".agent-gpt .dot"));
+    await until("document.querySelector('.council-control-panel')");
+    const animation = await evaluate("({ panel: getComputedStyle(document.querySelector('.council-control-panel')).animationName," +
+      "connector: getComputedStyle(document.querySelector('.council-control-popover'), '::before').animationName," +
+      "heading: document.querySelector('.council-control-panel .card-writing-reserve')?.textContent," +
+      "focusStolen: document.activeElement.closest('.council-control-panel') !== null," +
+      "legacyTrigger: !!document.querySelector('.council-control-trigger') })");
+    assert.deepEqual(animation, {
+      panel: "council-panel-open", connector: "chooser-link-side", heading: "ChatGPT settings", focusStolen: false, legacyTrigger: false,
+    });
+    await until("getComputedStyle(document.querySelector('.council-control-panel')).clipPath === 'none'");
+    const gap = await evaluate("(() => { const card = document.querySelector('.agent-gpt').getBoundingClientRect();" +
+      "const panel = document.querySelector('.council-control-panel').getBoundingClientRect();" +
+      "return { x: (card.right + panel.left) / 2, y: panel.top + 20 }; })()");
+    const modelAction = await center(".council-control-action.model-picker-btn");
+    await move(gap);
+    await delay(80);
+    await move(modelAction);
+    await delay(380);
+    assert.equal(await evaluate("document.querySelectorAll('.council-control-action').length"), 3);
+    await mouseClick(modelAction);
+    await until("document.querySelector('.picker-popover.model-popover') && document.querySelector('.council-control-panel')");
+    await key("Escape", 27);
+    await until("!document.querySelector('.picker-popover.model-popover') && document.querySelector('.council-control-panel')");
+    await key("Escape", 27);
+    await until("!document.querySelector(" + literal(settingsPanel) + ") && document.activeElement.matches(" + literal(settingsTrigger) + ")");
+    await move({ x: 970, y: 40 });
+    await move(await center(".agent-gpt .dot"));
+    await until("document.querySelector('.council-control-panel')");
+    await move({ x: 970, y: 40 });
+    await until("!document.querySelector('.council-control-panel')");
+    return animation;
+  });
+
+  await check("council-settings-keyboard-focus-and-nested-picker", async () => {
+    await evaluate("document.querySelector(" + literal(settingsTrigger) + ").focus()");
+    await key("Enter", 13, "\r");
+    await until("document.activeElement.matches('.council-control-action.power')");
+    await click(".council-control-action.model-picker-btn");
+    await until("document.querySelector('.picker-popover.model-popover')");
+    await key("Escape", 27);
+    await until("!document.querySelector('.picker-popover.model-popover') && document.querySelector('.council-control-panel')");
+    await key("Escape", 27);
+    await until("!document.querySelector(" + literal(settingsPanel) + ") && document.activeElement.matches(" + literal(settingsTrigger) + ")");
+    await key(" ", 32, " ");
+    await until("document.activeElement.matches('.council-control-action.power')");
+    await key("Escape", 27);
+    await until("!document.querySelector('.council-control-panel')");
+    return { activatedWithEnterAndSpace: true, focusReturned: true, pickerDismissedFirst: true };
+  });
+
+  await check("escape-returns-focus-after-tabbing-into-a-hovered-council-panel", async () => {
+    await move({ x: 970, y: 40 });
+    await move(await center(".agent-gpt .dot"));
+    await until("document.querySelector('.council-control-panel')");
+    await evaluate(`(() => {
+      const tabbable = Array.from(document.querySelectorAll('button, input, select, textarea, a[href], [tabindex]'))
+        .filter(element => element.tabIndex >= 0 && !element.disabled && element.checkVisibility());
+      const firstControl = tabbable.findIndex(element => element.matches('.council-control-action'));
+      if (firstControl < 1) throw Error('Council panel has no tab predecessor');
+      tabbable[firstControl - 1].focus();
+    })()`);
+    await key("Tab", 9);
+    await until("document.activeElement.matches('.council-control-action.power')");
+    await key("Escape", 27);
+    await until("!document.querySelector(" + literal(settingsPanel) + ")");
+    assert.equal(await evaluate("document.activeElement.matches(" + literal(settingsTrigger) + ")"), true);
+    return { focusReturned: true };
+  });
+
+  await check("council-settings-touch-and-reduced-motion", async () => {
+    await page.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await page.call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    try {
+      await page.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [await center(settingsTrigger)] });
+      await page.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await until("document.querySelector('.council-control-panel')");
+      const metrics = await evaluate("({ panel: getComputedStyle(document.querySelector('.council-control-panel')).animationName," +
+        "connector: getComputedStyle(document.querySelector('.council-control-popover'), '::before').animationName," +
+        "typed: !!document.querySelector('.council-control-panel .card-writing')," +
+        "options: Array.from(document.querySelectorAll('.council-control-action'), button => button.getAttribute('aria-label')) })");
+      assert.deepEqual(metrics, { panel: "none", connector: "none", typed: false,
+        options: ["Stop ChatGPT in this chat", "Model picker for ChatGPT", "Access picker for ChatGPT"] });
+      await page.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 970, y: 40 }] });
+      await page.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await until("!document.querySelector('.council-control-panel')");
+      return metrics;
+    } finally {
+      await page.call("Emulation.setTouchEmulationEnabled", { enabled: false });
+      await page.call("Emulation.setEmulatedMedia", { features: [] });
+    }
+  });
+
   await check("autorun-off-is-available-with-empty-conversation",async()=>{
     const metrics=await evaluate(`({offVisible:document.querySelector('.autorun-off').checkVisibility(),pressed:document.querySelector('.autorun-off').getAttribute('aria-pressed'),messages:document.querySelectorAll('.messages .msg').length,draft:document.querySelector('.composer-row textarea').value,sendDisabled:document.querySelector('.composer-row .primary').disabled,waitingBoxes:document.querySelectorAll('.autorun-chat').length,settings:window.fixture.settings,commands:window.fixture.commands})`);
     assert.equal(metrics.offVisible,true);assert.equal(metrics.messages,0);assert.equal(metrics.draft,"");

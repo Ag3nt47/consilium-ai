@@ -21,6 +21,7 @@ const activityDetail = "Long activity detail " + "UnbrokenFixtureTrace".repeat(1
 const activityFixtures = [
   { id: "gpt", name: "ChatGPT", kind: "reading", label: "Inspecting the viewport", color: "#38bdf8", completed: 1 },
   { id: "claude", name: "Claude", kind: "coding", label: "Editing the layout", color: "#34d399", completed: 3 },
+  { id: "gemini", name: "Gemini", kind: "running", label: "Checking the results", color: "#fbbf24", completed: 2 },
 ];
 const event = {
   id: "1b044564-3bdd-4eed-8994-de11e917fc02",
@@ -47,7 +48,7 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   'import { createRoot } from "react-dom/client";',
   'import { api } from "/src/api";',
   'import App from "/src/App";',
-  'import { CARD_WRITING_STEP_MS } from "/src/card-writing";',
+  'import { CARD_WRITING_STEP_MS } from "/src/card-writing.mjs";',
   "const event = " + JSON.stringify(event) + ";",
   "const replyText = " + JSON.stringify(replyText) + ";",
   "const historyText = " + JSON.stringify(historyText) + ";",
@@ -69,7 +70,7 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '  const stamp = Date.now();',
   '  api.running = async () => [event.conversation];',
   '  api.liveTurn = async conversation => ({',
-  '    turn: { conversation, state: "running", agent: "gpt", agents: ["gpt", "claude"], round: 1, rounds: 2 },',
+  '    turn: { conversation, state: "running", agent: "gpt", agents: activityFixtures.map(({ id }) => id), round: 1, rounds: 2 },',
   '    activities: activityFixtures.map(({ id, kind, label, completed }) => ({',
   '      agent: id, kind, label, detail: activityDetail, conversation, started_at: stamp, updated_at: stamp,',
   '      progress: { completed, total: 4, current_task: "Reported task " + activityDetail },',
@@ -158,6 +159,8 @@ async function checkQuickHints(page) {
   }
 
   await reply.hover();
+  await tooltip.locator(".card-writing-overlay").waitFor({ state: "visible" });
+  assert.equal(await tooltip.getAttribute("data-reveal-active"), "true", "hover reveals and types the chat hint");
   await checkShownAndDismiss();
   await page.mouse.move(0, 0);
   // Establish keyboard modality before focusing the control under test. The OS sets tab order.
@@ -167,6 +170,43 @@ async function checkQuickHints(page) {
   assert.equal(await keyboardFocused(), true, "the actual Reply button receives visible keyboard focus");
   await checkShownAndDismiss();
   assert.equal(await keyboardFocused(), true, "Escape preserves keyboard focus");
+}
+
+async function checkGlobalHoverHint(page, reduced) {
+  const title = "Inspect the selected connection before using it.";
+  await page.evaluate(text => {
+    const button = document.createElement("button");
+    button.id = "global-hint-example";
+    button.textContent = "Fixture connection";
+    button.title = text;
+    button.setAttribute("aria-describedby", "existing-tip");
+    button.style.cssText = "position:fixed;top:90px;left:30px;z-index:11000";
+    document.body.append(button);
+  }, title);
+  const button = page.getByRole("button", { name: "Fixture connection" });
+  const tooltip = page.locator("#consilium-hover-tip");
+  try {
+    await button.hover();
+    await tooltip.waitFor({ state: "visible" });
+    assert.equal(await tooltip.evaluate(node => getComputedStyle(node).position), "fixed");
+    assert.equal(await button.getAttribute("aria-describedby"), "existing-tip consilium-hover-tip");
+    assert.equal(await button.getAttribute("title"), "", "the browser tooltip is suppressed while the shared one is shown");
+    assert.equal(await page.getByRole("tooltip").count(), 1);
+    if (reduced) {
+      assert.equal(await tooltip.getAttribute("data-reveal-active"), null);
+      assert.equal(await tooltip.locator(".reveal-content").textContent(), title);
+    } else {
+      assert.equal(await tooltip.getAttribute("data-reveal-active"), "true");
+      assert.equal(await tooltip.locator(".card-writing-reserve").textContent(), title);
+      assert.equal(await tooltip.locator(".card-writing-overlay").getAttribute("aria-hidden"), "true");
+    }
+    await page.keyboard.press("Escape");
+    await tooltip.waitFor({ state: "hidden" });
+    assert.equal(await button.getAttribute("title"), title);
+    assert.equal(await button.getAttribute("aria-describedby"), "existing-tip");
+  } finally {
+    await button.evaluate(node => node.remove());
+  }
 }
 
 async function checkNewHumanAndSystemNotes(page) {
@@ -199,11 +239,11 @@ async function checkNewHumanAndSystemNotes(page) {
 }
 
 async function checkExplainabilityBounds(page) {
-  await page.waitForFunction(detail => {
+  await page.waitForFunction(({ detail, count }) => {
     const tasks = Array.from(document.querySelectorAll(".main.has-wallpaper .thinking-slot.has-workers .activity-task"));
-    return tasks.length === 2 && tasks.every(task => task.textContent.endsWith(detail))
-      && document.querySelectorAll(".agent-progress-item").length === 2;
-  }, activityDetail);
+    return tasks.length === count && tasks.every(task => task.textContent.endsWith(detail))
+      && document.querySelectorAll(".activity-percent").length === count;
+  }, { detail: activityDetail, count: activityFixtures.length });
   const explainability = await page.evaluate(expected => {
     const region = document.querySelector(".thinking-text");
     function paint(row, color) {
@@ -219,10 +259,13 @@ async function checkExplainabilityBounds(page) {
       const agent = row.querySelector(".activity-agent");
       const task = row.querySelector(".activity-task");
       const entry = expected[index];
+      const range = document.createRange();
+      range.selectNodeContents(task.querySelector(".typed"));
       return {
         text: row.textContent,
         agent: agent.textContent,
         task: task.textContent,
+        taskLines: new Set(Array.from(range.getClientRects(), rect => rect.top)).size,
         agentColor: getComputedStyle(agent).color,
         taskColor: getComputedStyle(task.querySelector(".typed") ?? task).color,
         expectedAgentColor: paint(row, "var(--c-" + entry.id + ")"),
@@ -233,13 +276,14 @@ async function checkExplainabilityBounds(page) {
   }, activityFixtures);
   assert.equal(explainability.chips, 0, "Explainability uses text rows without pills");
   assert.equal(explainability.rows.length, activityFixtures.length);
-  for (const [index, { name, label }] of activityFixtures.entries()) {
+  for (const [index, { name, label, completed }] of activityFixtures.entries()) {
     const row = explainability.rows[index];
     assert.equal(row.agent, name);
-    assert.equal(row.task, label + " · " + activityDetail);
-    assert.equal(row.text, name + " · " + row.task);
+    assert.equal(row.task, "Reported task " + activityDetail);
+    assert.equal(row.taskLines, 1, "long task text stays on one visual line");
+    assert.equal(row.text, name + " · " + row.task + " " + (completed * 100 / 4) + "%");
     assert.equal(explainability.text.split(name).length - 1, 1, "each AI name occurs once");
-    assert.equal(explainability.text.split(label).length - 1, 1, "each activity occurs once");
+    assert.equal(explainability.text.split(label).length - 1, 0, "a reported plan task replaces the activity label");
     assert.equal(row.agentColor, row.expectedAgentColor, "name uses its AI identity color");
     assert.equal(row.taskColor, row.expectedTaskColor, "description uses its activity color");
     assert.notEqual(row.agentColor, row.taskColor, "identity and activity remain visibly distinct");
@@ -247,20 +291,23 @@ async function checkExplainabilityBounds(page) {
   assert.equal(explainability.text.split(activityDetail).length - 1, activityFixtures.length);
   const bounds = await page.evaluate(() => {
     const main = document.querySelector(".main").getBoundingClientRect();
-    const nodes = Array.from(document.querySelectorAll(".thinking-slot, .thinking, .thinking-text, .activity-lines, .agent-progress"));
-    const cardBoxes = nodes.map(node => {
+    const slot = document.querySelector(".thinking-slot");
+    const { paddingLeft, paddingRight } = getComputedStyle(slot);
+    const card = document.querySelector(".thinking");
+    const nodes = Array.from(document.querySelectorAll(".thinking-slot, .thinking, .thinking-text, .activity-lines, .activity-line, .activity-percent"));
+    const boxes = nodes.map(node => {
       const { left, right } = node.getBoundingClientRect();
       return { name: node.className, left, right, scroll: node.scrollWidth - node.clientWidth };
     });
-    const textBoxes = Array.from(document.querySelectorAll(".thinking-text .activity-line, .thinking-text .typed"), node => {
-      const range = document.createRange();
-      range.selectNodeContents(node);
-      return Array.from(range.getClientRects(), ({ left, right }) => ({ name: node.className, left, right, scroll: 0 }));
-    }).flat();
-    return { left: main.left, right: Math.min(main.right, window.innerWidth), boxes: [...cardBoxes, ...textBoxes],
-      progress: Array.from(document.querySelectorAll(".agent-progress-value"), row => row.textContent) };
+    return {
+      left: main.left, right: Math.min(main.right, window.innerWidth), boxes,
+      availableWidth: slot.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight),
+      cardWidth: card.getBoundingClientRect().width,
+      progress: Array.from(document.querySelectorAll(".activity-percent"), row => row.textContent),
+    };
   });
-  assert.deepEqual(bounds.progress, ["25%", "75%"], "both running members report measurable task progress");
+  assert.deepEqual(bounds.progress, ["25%", "75%", "50%"], "percentages remain visible beside the shortened tasks");
+  assert.ok(Math.abs(bounds.cardWidth - bounds.availableWidth) < 2, "Explainability fills the chat width");
   for (const box of bounds.boxes) {
     assert.ok(box.left >= bounds.left - 1 && box.right <= bounds.right + 1 && box.scroll <= 1,
       box.name + " stays inside .main " + JSON.stringify({ box, left: bounds.left, right: bounds.right }));
@@ -351,6 +398,7 @@ async function runCase(origin, theme, reduced, width = 1240) {
     assert.deepEqual(repeated, { count: 1, active: false }, "duplicate live receipt does not replay the reveal");
     const quickHints = theme === "glass" && !reduced;
     if (quickHints) await checkQuickHints(page);
+    if (theme === "glass") await checkGlobalHoverHint(page, reduced);
     const freshHumanAndSystem = boundsCase && width === 1920;
     if (freshHumanAndSystem) await checkNewHumanAndSystemNotes(page);
     const explainabilityBounds = boundsCase ? await checkExplainabilityBounds(page) : null;

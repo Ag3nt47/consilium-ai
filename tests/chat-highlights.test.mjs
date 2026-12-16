@@ -277,7 +277,7 @@ test("styles.css defines mention, directive, and amber blocked semantic colors, 
   const bodySlice = app.slice(bodyIdx, noteIdx);
   const fenceStartIdx = bodySlice.indexOf("if (fi !== undefined) {");
   const materialIdx = bodySlice.indexOf("isMaterialLanguage(fence.lang)", fenceStartIdx);
-  const commandIdx = bodySlice.indexOf("return <CommandBox", fenceStartIdx);
+  const commandIdx = bodySlice.indexOf("<CommandBox", fenceStartIdx);
   const fenceCheckIdx = bodySlice.indexOf("if (inside.has(i)) return null;");
   const taskIdx = bodySlice.indexOf("parseTaskLine(line)");
   const directiveIdx = bodySlice.indexOf("parseDirectiveLine(line)");
@@ -286,7 +286,7 @@ test("styles.css defines mention, directive, and amber blocked semantic colors, 
     fenceStartIdx > 0 &&
       materialIdx > fenceStartIdx &&
       commandIdx > materialIdx &&
-      fenceCheckIdx > fenceStartIdx &&
+      fenceCheckIdx > commandIdx &&
       taskIdx > fenceCheckIdx &&
       directiveIdx > fenceCheckIdx &&
       inlineIdx > fenceCheckIdx,
