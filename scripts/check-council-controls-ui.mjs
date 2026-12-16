@@ -96,6 +96,7 @@ mockIPC(async (command, args) => {
     case "ci_status":
     case "switched_off":
     case "inbox_replay_result": return [];
+    case "update_download_status": return demoApi.updateDownloadStatus();
     case "transcription_status": return {installed:true, downloading:false};
     case "set_voice": {
       state.toggles.push({id:args.id, on:args.on});
