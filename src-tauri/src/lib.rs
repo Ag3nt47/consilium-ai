@@ -1815,8 +1815,9 @@ async fn project_workspace_preview(
         .workspace
         .or_else(|| state.engine.config.get().default_workspace)
         .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+    let conversation = id.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        project_workspace::preview(std::path::Path::new(&root), &path)
+        project_workspace::preview(&conversation, std::path::Path::new(&root), &path)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1838,8 +1839,15 @@ async fn project_workspace_save(
         .workspace
         .or_else(|| state.engine.config.get().default_workspace)
         .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+    let conversation = id.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        project_workspace::save(std::path::Path::new(&root), &path, &content, &base_revision)
+        project_workspace::save(
+            &conversation,
+            std::path::Path::new(&root),
+            &path,
+            &content,
+            &base_revision,
+        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -2369,6 +2377,7 @@ pub fn run() {
             #[cfg(windows)]
             {
                 let window = app.get_webview_window("main").ok_or("main profile window is missing")?;
+                project_workspace::windows_navigation::install(&window)?;
                 profile_instance.publish_window(window.hwnd()?.0 as isize)?;
                 let handle = app.handle().clone();
                 profile_instance.on_activation(move || activate_main_window(&handle))?;
