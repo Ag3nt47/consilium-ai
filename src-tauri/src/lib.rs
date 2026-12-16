@@ -101,6 +101,8 @@ mod claude_resets;
 mod switched;
 mod waiting;
 pub mod wallpaper;
+#[cfg(windows)]
+mod windows_taskbar;
 mod worktree;
 
 use config::Access;
@@ -2298,6 +2300,8 @@ pub fn run() {
             |app, _args, _cwd| activate_main_window(app),
         ));
     }
+    #[cfg(windows)]
+    windows_taskbar::set_app_id(IDENTIFIER);
     builder
         // Plugin setup runs after the single-instance guard and before configured webviews.
         // Builder::setup runs after webview creation, too late to move the resolved live.old.
@@ -2324,6 +2328,12 @@ pub fn run() {
                 profile_instance.on_activation(move || activate_main_window(&handle))?;
                 // Cleanup stops the waiter before closing handles or releasing admission.
                 app.resources_table().add(profile_instance);
+                if let Err(error) = std::thread::Builder::new()
+                    .name("taskbar-icon-refresh".into())
+                    .spawn(windows_taskbar::refresh_icon)
+                {
+                    eprintln!("Windows taskbar icon refresh could not start: {error}");
+                }
             }
             #[cfg(not(windows))]
             {
