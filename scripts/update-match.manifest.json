@@ -99,7 +99,7 @@
       "src-tauri/src/startup_receipt.rs": 38,
       "src-tauri/src/toolbox.rs": 4,
       "src-tauri/src/unix_handoff.rs": 31,
-      "src-tauri/src/update.rs": 70,
+      "src-tauri/src/update.rs": 75,
       "src-tauri/src/usage.rs": 1,
       "src-tauri/src/watchdog.rs": 13,
       "src-tauri/src/watchdog_power.rs": 3,
