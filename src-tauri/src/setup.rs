@@ -298,10 +298,10 @@ mod tests {
     fn gemini_update_requires_npm_beside_the_selected_launcher() {
         let dir = std::env::temp_dir().join(format!("consilium-gemini-update-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let launcher = dir.join(if cfg!(windows) { "gemini.cmd" } else { "gemini" });
+        let launcher = dir.join("gemini");
         std::fs::write(&launcher, "/node_modules/@google/gemini-cli/dist/index.js").unwrap();
         let missing_npm = update_step(Kind::GeminiCli, &launcher).unwrap_err();
-        let npm = dir.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
+        let npm = dir.join("npm");
         std::fs::write(&npm, "").unwrap();
         let update = update_step(Kind::GeminiCli, &launcher).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -312,7 +312,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn terminal_setup_cancels_on_end_of_input() {
+    fn posix_terminal_setup_requires_input_and_preserves_its_path() {
         let path = std::env::temp_dir().join(format!("consilium-confirm-{}", uuid::Uuid::new_v4()));
         let step = Step { title: "Test confirmation", command: "exit 42".into() };
         std::fs::write(&path, posix_script(&step)).unwrap();
@@ -323,11 +323,6 @@ mod tests {
             .unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(result.status.code(), Some(1));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn node_tools_run_with_their_own_folder_on_path() {
         assert_eq!(with_own_path(Path::new("/x y/bin/gemini"), ""), r#"PATH='/x y/bin':"$PATH" '/x y/bin/gemini' "#);
     }
 
