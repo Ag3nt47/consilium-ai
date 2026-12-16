@@ -202,7 +202,7 @@ async function checkExplainabilityBounds(page) {
   await page.waitForFunction(detail => {
     const tasks = Array.from(document.querySelectorAll(".main.has-wallpaper .thinking-slot.has-workers .activity-task"));
     return tasks.length === 2 && tasks.every(task => task.textContent.endsWith(detail))
-      && document.querySelectorAll(".agent-progress-item").length === 2;
+      && document.querySelectorAll(".activity-percent").length === 2;
   }, activityDetail);
   const explainability = await page.evaluate(expected => {
     const region = document.querySelector(".thinking-text");
@@ -233,13 +233,13 @@ async function checkExplainabilityBounds(page) {
   }, activityFixtures);
   assert.equal(explainability.chips, 0, "Explainability uses text rows without pills");
   assert.equal(explainability.rows.length, activityFixtures.length);
-  for (const [index, { name, label }] of activityFixtures.entries()) {
+  for (const [index, { name, label, completed }] of activityFixtures.entries()) {
     const row = explainability.rows[index];
     assert.equal(row.agent, name);
-    assert.equal(row.task, label + " · " + activityDetail);
-    assert.equal(row.text, name + " · " + row.task);
+    assert.equal(row.task, "Reported task " + activityDetail);
+    assert.equal(row.text, name + " · " + row.task + " " + (completed * 100 / 4) + "%");
     assert.equal(explainability.text.split(name).length - 1, 1, "each AI name occurs once");
-    assert.equal(explainability.text.split(label).length - 1, 1, "each activity occurs once");
+    assert.equal(explainability.text.split(label).length - 1, 0, "a reported plan task replaces the activity label");
     assert.equal(row.agentColor, row.expectedAgentColor, "name uses its AI identity color");
     assert.equal(row.taskColor, row.expectedTaskColor, "description uses its activity color");
     assert.notEqual(row.agentColor, row.taskColor, "identity and activity remain visibly distinct");
@@ -258,7 +258,7 @@ async function checkExplainabilityBounds(page) {
       return Array.from(range.getClientRects(), ({ left, right }) => ({ name: node.className, left, right, scroll: 0 }));
     }).flat();
     return { left: main.left, right: Math.min(main.right, window.innerWidth), boxes: [...cardBoxes, ...textBoxes],
-      progress: Array.from(document.querySelectorAll(".agent-progress-value"), row => row.textContent) };
+      progress: Array.from(document.querySelectorAll(".activity-percent"), row => row.textContent) };
   });
   assert.deepEqual(bounds.progress, ["25%", "75%"], "both running members report measurable task progress");
   for (const box of bounds.boxes) {

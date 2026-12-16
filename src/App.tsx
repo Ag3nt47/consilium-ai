@@ -89,9 +89,9 @@ import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
-import { AgentProgress } from "./AgentProgress";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
+import { explainabilityRow } from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
   EXPLAINABILITY_SETTLE_MS,
@@ -3005,23 +3005,21 @@ export default function App() {
     || peerProgress.some((entry) => entry.percent !== null);
   useExplainabilitySlotStability(thinkingSlotRef, hasProgress || hasReportedProgress, current);
   const activityLines = [
-    ...localProgress.map(({ id, activity }) => ({
+    ...localProgress.map(({ id, activity, task, percent }) => ({
       key: id,
       name: senderName(id, agents),
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "thinking",
-      label: activity?.label || "Thinking",
-      detail: activity?.detail,
+      ...explainabilityRow(task, percent, activity, "Thinking"),
     })),
-    ...peerProgress.map(({ id, node, computer, activity }) => ({
+    ...peerProgress.map(({ id, node, computer, activity, task, percent }) => ({
       key: `${id}@${node}`,
       name: `${senderName(id, agents)} (${computer})`,
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "working",
-      label: activity?.label || "Working",
-      detail: activity?.detail,
+      ...explainabilityRow(task, percent, activity, "Working"),
     })),
-  ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.label) }));
+  ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.colorLabel) }));
   const leadActivityColor = activityLines[0]?.group.color;
   const seenByMessage = useMemo(() => receiptsByMessage(events), [events]);
   const latestHumanMessage = useMemo(
@@ -5007,7 +5005,7 @@ export default function App() {
                         {" · "}
                         <span className="activity-task">
                           <TypedText text={activity.detail ? `${activity.label} · ${activity.detail}` : activity.label} enabled />
-                        </span>
+                        </span>{activity.percent != null && <>{" "}<span className="activity-percent">{activity.percent}%</span></>}
                       </span>
                     ))}
                   </div>
@@ -5020,7 +5018,6 @@ export default function App() {
               </div>
             </div>
           )}
-          {hasReportedProgress && <AgentProgress conversation={current} turn={turn} activities={activities} agents={agents} peers={progressPeers} />}
         </div>
 
         <footer className={`composer ${dropping ? "dropping" : ""}`}>

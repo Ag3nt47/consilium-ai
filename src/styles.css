@@ -1549,6 +1549,7 @@ pre {
 .thinking .pulse { background: var(--activity, var(--accent)); }
 .activity-lines { display: grid; gap: 2px; }
 .activity-line { min-width: 0; }
+.activity-percent { color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .activity-agent { font-weight: 600; }
 .activity-task { color: color-mix(in srgb, var(--activity) 55%, var(--text)); }
 .activity-round { margin-top: 4px; font-size: 11px; }
