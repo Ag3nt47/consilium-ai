@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, type CSSProperties } from "react";
-import { api, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { api, IN_APP, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
+import { openScopedWorkspaceFile, workspacePreviewUrl } from "./project-workspace-actions.mjs";
 import {
   applyWorkspaceEvents,
   closeWorkspacePane,
@@ -66,11 +68,13 @@ function ownerName(id: string, agents: readonly AgentInfo[]) {
 
 function WorkspacePreview({
   conversation,
+  root,
   pane,
   eco,
   onResolved,
 }: {
   conversation: string;
+  root: string;
   pane: WorkspacePane;
   eco: boolean;
   onResolved: (requested: string, resolved: string) => void;
@@ -78,6 +82,12 @@ function WorkspacePreview({
   const [preview, setPreview] = useState<ProjectWorkspacePreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+
+  useLayoutEffect(() => {
+    setPreview(null);
+    setError(null);
+    setLoading(true);
+  }, [conversation, root, pane.path]);
 
   useEffect(() => {
     let live = true;
@@ -104,7 +114,7 @@ function WorkspacePreview({
       live = false;
       window.clearInterval(timer);
     };
-  }, [conversation, eco, onResolved, pane.path]);
+  }, [conversation, eco, onResolved, pane.path, root]);
 
   const markdown = useMemo(() => preview ? previewDocument(preview) : null, [preview]);
   if (loading && !preview) return <div className="project-workspace-state">Loading preview…</div>;
@@ -118,10 +128,15 @@ function WorkspacePreview({
       {preview.kind === "html" && preview.url && (
         <iframe
           key={preview.revision}
+          name="consilium-project-workspace-preview"
           title={`Live project preview: ${preview.name}`}
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
-          src={`${preview.url}?revision=${preview.revision}`}
+          src={workspacePreviewUrl(
+            IN_APP ? convertFileSrc("", "consilium-workspace") : "consilium-workspace://localhost",
+            preview.url,
+            preview.revision,
+          )}
         />
       )}
       {preview.kind === "markdown" && markdown && (
@@ -143,6 +158,7 @@ function WorkspacePreview({
 
 function PaneCard({
   conversation,
+  root,
   pane,
   layout,
   agents,
@@ -150,6 +166,7 @@ function PaneCard({
   update,
 }: {
   conversation: string;
+  root: string;
   pane: WorkspacePane;
   layout: WorkspaceLayout;
   agents: readonly AgentInfo[];
@@ -195,7 +212,7 @@ function PaneCard({
             onClick={(event) => { event.stopPropagation(); update((current) => closeWorkspacePane(current, pane.path)); }}>×</button>
         </div>
       </header>
-      <WorkspacePreview conversation={conversation} pane={pane} eco={eco} onResolved={resolve} />
+      <WorkspacePreview conversation={conversation} root={root} pane={pane} eco={eco} onResolved={resolve} />
     </article>
   );
 }
@@ -244,7 +261,7 @@ export function ProjectWorkspacePanel({
       )}
       <div className={`project-workspace-grid tiles-${visible.length}`}>
         {visible.map((pane) => (
-          <PaneCard key={pane.path} conversation={conversation} pane={pane} layout={layout} agents={agents} eco={eco} update={update} />
+          <PaneCard key={`${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} update={update} />
         ))}
       </div>
     </section>
@@ -256,22 +273,28 @@ export function createProjectWorkspaceActions({
   root,
   update,
   onError,
+  isCurrent,
 }: {
   conversation: string | null;
   root: string | null;
   update: (change: LayoutUpdate) => void;
   onError: (message: string | null) => void;
+  isCurrent: (conversation: string, root: string) => boolean;
 }) {
   return async () => {
     if (!conversation || !root) return;
     try {
-      const chosen = await api.pickWorkspaceFile(root);
-      if (!chosen) return;
-      const preview = await api.projectWorkspacePreview(conversation, chosen);
-      update((current) => openWorkspacePane(current, preview.path, "human", preview.name));
-      onError(null);
+      const result = await openScopedWorkspaceFile({
+        conversation,
+        root,
+        pick: api.pickWorkspaceFile,
+        preview: api.projectWorkspacePreview,
+        isCurrent,
+        commit: (preview) => update((current) => openWorkspacePane(current, preview.path, "human", preview.name)),
+      });
+      if (result !== "stale") onError(null);
     } catch (reason) {
-      onError(String(reason));
+      if (isCurrent(conversation, root)) onError(String(reason));
     }
   };
 }

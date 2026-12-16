@@ -52,7 +52,7 @@ export interface ProjectWorkspacePreview {
   path: string;
   name: string;
   kind: "html" | "markdown" | "image" | "svg" | "code";
-  /** Text or a data URL. HTML is served from the isolated custom-protocol `url`. */
+  /** Text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific custom-protocol origin. */
   content: string;
   url: string | null;
   revision: string;

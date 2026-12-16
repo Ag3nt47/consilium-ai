@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { openScopedWorkspaceFile, workspacePreviewUrl } from "../src/project-workspace-actions.mjs";
 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const panel = readFileSync(new URL("../src/ProjectWorkspace.tsx", import.meta.url), "utf8");
@@ -17,11 +18,14 @@ test("project workspace stays hidden until a project conversation has an open pa
 
 test("HTML previews have local assets but no Tauri or network authority", () => {
   assert.match(panel, /sandbox="allow-scripts"/);
+  assert.match(panel, /convertFileSrc\("", "consilium-workspace"\)/);
+  assert.match(panel, /name="consilium-project-workspace-preview"/);
   assert.doesNotMatch(panel, /allow-same-origin/);
   assert.match(native, /connect-src 'none'/);
   assert.match(native, /form-action 'none'/);
+  assert.match(native, /same_file\(&file, &final_handle\)/);
   assert.match(native, /canonicalize\(&candidate\)/);
-  assert.match(native, /!file\.starts_with\(root\)/);
+  assert.match(native, /!final_path\.starts_with\(root\)/);
   assert.match(config, /consilium-workspace:/);
 });
 
@@ -37,4 +41,36 @@ test("project-scoped AI instructions describe open and non-destructive close com
   assert.match(prompt, /WORKSPACE: open <project-relative path>/);
   assert.match(prompt, /WORKSPACE: close <project-relative path>/);
   assert.match(prompt, /close the pane without deleting the file/);
+});
+
+test("platform custom-protocol origins keep the token as a real path segment", () => {
+  assert.equal(
+    workspacePreviewUrl("http://consilium-workspace.localhost/", "token/site/index.html", "a b"),
+    "http://consilium-workspace.localhost/token/site/index.html?revision=a%20b",
+  );
+  assert.equal(
+    workspacePreviewUrl("consilium-workspace://localhost/", "/token/site/index.html", "12"),
+    "consilium-workspace://localhost/token/site/index.html?revision=12",
+  );
+});
+
+test("a picker result cannot add the old project's file after the conversation switches", async () => {
+  let finishPick;
+  const picked = new Promise((resolve) => { finishPick = resolve; });
+  let scope = { conversation: "a", root: "/project-a" };
+  let previews = 0;
+  let commits = 0;
+  const opening = openScopedWorkspaceFile({
+    conversation: "a",
+    root: "/project-a",
+    pick: () => picked,
+    preview: async () => { previews += 1; return { path: "old.html" }; },
+    isCurrent: (conversation, root) => scope.conversation === conversation && scope.root === root,
+    commit: () => { commits += 1; },
+  });
+  scope = { conversation: "b", root: "/project-b" };
+  finishPick("/project-a/old.html");
+  assert.equal(await opening, "stale");
+  assert.equal(previews, 0);
+  assert.equal(commits, 0);
 });
