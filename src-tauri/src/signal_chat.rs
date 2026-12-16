@@ -1497,15 +1497,30 @@ mod tests {
             DeliveryContext { trigger: Some(chained.id), ..Default::default() },
         ).unwrap();
         forward_with(&store, &root, &groups, &mut out, deliver);
+        let files = store.files_dir(&conv.id);
+        let attachment = crate::attach::save(&files, "known-route.txt", b"fixture").unwrap();
+        let known_path = attachment.path.clone();
+        store.import_new_with_trigger(
+            &conv.id, "claude", "message", vec![], "Attached the fixture.", Some("Peer".into()),
+            "ev:node-peer/known-file", Some(result.id.clone()), None, || Ok(vec![attachment]),
+        ).unwrap();
+        forward_with(&store, &root, &groups, &mut out, deliver);
+        let unresolved = crate::attach::save(&files, "unknown-route.txt", b"fixture").unwrap();
+        store.import_new_with_trigger(
+            &conv.id, "claude", "message", vec![], "An older peer reply.", Some("Peer".into()),
+            "ev:node-peer/unknown-file", None, None, || Ok(vec![unresolved]),
+        ).unwrap();
+        forward_with(&store, &root, &groups, &mut out, deliver);
 
         let payloads = frames.into_inner();
-        assert_eq!(payloads.len(), 5);
+        assert_eq!(payloads.len(), 6, "a reply with no verified origin must not send text or files");
         assert!(payloads.iter().all(|params| params["groupId"] == "CLAUDE="));
         assert_eq!(payloads[0]["message"], "Claude: Checking health.\nReady to check.");
         assert!(payloads[1]["message"].as_str().unwrap().ends_with("was accepted and is in progress."));
         assert!(payloads[2]["message"].as_str().unwrap().ends_with("succeeded."));
         assert_eq!(payloads[3]["message"], "Claude: Health check finished.");
         assert!(payloads[4]["message"].as_str().unwrap().ends_with("succeeded."));
+        assert_eq!(payloads[5]["attachments"], json!([known_path]));
         assert!(!payloads.iter().any(|params| params["message"].as_str().unwrap().contains("private")));
         let events = store.load(&conv.id).unwrap();
         assert!(events.iter().any(|event| event.id == suggestion.id && event.text == source));
