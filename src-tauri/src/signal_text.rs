@@ -77,25 +77,42 @@ impl CommandStatus {
 
 /// Parse the result the command runner actually saved, never an AI's description of it.
 pub(crate) fn command_outcome(event: &Event) -> Option<(&str, usize, CommandStatus)> {
-    let (header, body) = event.text.trim_end().split_once('\n')?;
-    let reference = body.lines().last()?.strip_prefix("(command ref ")?.strip_suffix(')')?;
-    let (id, index) = reference.rsplit_once('#')?;
-    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
-        return None;
-    }
-    let index = index.parse().ok()?;
+    let (header, body, id, index) = result_parts(&event.text)?;
     let status = match (event.sender.as_str(), event.kind.as_str()) {
         ("human", "message") if event.via.as_deref().is_none_or(|via| !via.eq_ignore_ascii_case("signal")) => {
-            if header.starts_with(crate::autocontinue::DENIED) && !body.contains('\n') {
-                CommandStatus::Denied
-            } else {
-                recorded_status(header, body)?
-            }
+            native_runner_status(header, body)?
         }
         (crate::council::CONSILIUM, "system") if header == runcmd::UNKNOWN_OUTCOME && !body.contains('\n') => CommandStatus::Unknown,
         _ => return None,
     };
     Some((id, index, status))
+}
+
+/// Validates a native human command receipt before its peer provenance is accepted.
+pub(crate) fn native_command_receipt_ref<'a>(sender: &str, kind: &str, text: &'a str, via: Option<&str>) -> Option<&'a str> {
+    if sender != "human" || kind != "message" || via.is_some_and(|via| via.eq_ignore_ascii_case("signal")) {
+        return None;
+    }
+    let (header, body, id, _) = result_parts(text)?;
+    native_runner_status(header, body).map(|_| id)
+}
+
+fn result_parts(text: &str) -> Option<(&str, &str, &str, usize)> {
+    let (header, body) = text.trim_end().split_once('\n')?;
+    let reference = body.lines().last()?.strip_prefix("(command ref ")?.strip_suffix(')')?;
+    let (id, index) = reference.rsplit_once('#')?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+        return None;
+    }
+    Some((header, body, id, index.parse().ok()?))
+}
+
+fn native_runner_status(header: &str, body: &str) -> Option<CommandStatus> {
+    if header.starts_with(crate::autocontinue::DENIED) && !body.contains('\n') {
+        Some(CommandStatus::Denied)
+    } else {
+        recorded_status(header, body)
+    }
 }
 
 fn recorded_status(header: &str, body: &str) -> Option<CommandStatus> {

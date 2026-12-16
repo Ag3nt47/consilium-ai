@@ -362,7 +362,7 @@ pub fn pending_requests(events: &[Event]) -> Vec<(String, String)> {
 }
 
 #[path = "signal_text.rs"]
-mod signal_text;
+pub(crate) mod signal_text;
 
 fn phone_text(text: &str) -> String {
     crate::redact::scrub(&signal_text::without_shell_output(text))

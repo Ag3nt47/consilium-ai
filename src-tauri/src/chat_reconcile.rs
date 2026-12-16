@@ -1276,7 +1276,7 @@ fn receive_with_history(
                                 repaired
                             } else { saved }
                         } else {
-                            let trigger = item.routing.trigger_in(&item.sender, &me, |trigger| {
+                            let trigger = item.routing.message_trigger_in(&item.sender, &item.text, item.via.as_deref(), &source, node, &me, |trigger| {
                                 sources.get(trigger).map(|(_, event)| event.id.clone())
                             });
                             let signal_group = item.routing.signal_group_in(&item.sender, item.via.as_deref(), &source, node);
@@ -1632,6 +1632,38 @@ mod tests {
         assert_eq!(events[0].signal_group.as_deref(), Some("fixture-agent-group"));
         assert_eq!(events[1].signal_group.as_deref(), Some("fixture-council-group"));
         assert_eq!(events[2].trigger.as_deref(), Some(events[0].id.as_str()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repaired_history_resolves_native_command_receipts_and_their_followup() {
+        let (root, owner, mirror, conversation) = setup();
+        let request = owner.store.append_imported_with_trigger(
+            &conversation, "human", "message", vec![], "Check the first item", Some("Signal".into()), None,
+            None, Some("fixture-agent-group".into()),
+        ).unwrap();
+        let suggestion = owner.store.append_imported_with_trigger(
+            &conversation, "claude", "message", vec![], "```powershell\nGet-Date\n```", None, None,
+            Some(request.id), None,
+        ).unwrap();
+        let report = crate::runcmd::report("Claude", &suggestion.id, 0, &crate::runcmd::Outcome {
+            code: Some(0), output: String::new(), elapsed: std::time::Duration::from_secs(1), timed_out: false,
+        }, false);
+        let receipt = owner.store.append_imported_with_trigger(
+            &conversation, "human", "message", vec![], &report, None, None, Some(suggestion.id), None,
+        ).unwrap();
+        owner.store.append_imported_with_trigger(
+            &conversation, "claude", "message", vec![], "The check succeeded", None, None, Some(receipt.id), None,
+        ).unwrap();
+
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let events = mirror.store.load(&local).unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].signal_group.as_deref(), Some("fixture-agent-group"));
+        assert_eq!(events[1].trigger.as_deref(), Some(events[0].id.as_str()));
+        assert_eq!(events[2].trigger.as_deref(), Some(events[1].id.as_str()));
+        assert_eq!(events[3].trigger.as_deref(), Some(events[2].id.as_str()));
         let _ = std::fs::remove_dir_all(root);
     }
 

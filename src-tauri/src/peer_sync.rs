@@ -41,6 +41,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::peer_protocol::{PacketKind, PeerPacket};
+use crate::signal_chat::signal_text::native_command_receipt_ref;
 use crate::store::{Event, Store};
 
 #[path = "chat_reconcile.rs"]
@@ -369,26 +370,44 @@ fn canonical_source_of(event: &Event, node: &str) -> Option<String> {
 
 impl ChatRouting {
     fn outgoing(event: &Event, resolve: impl FnOnce(&str) -> Option<String>) -> Self {
-        let trigger = if event.sender == "human" { None } else {
-            event.trigger.as_deref().and_then(|id| {
-                if source_parts(id).is_some() { Some(id.to_string()) } else { resolve(id) }
-            }).filter(|source| source_parts(source).is_some())
-        };
+        let trigger = event.trigger.as_deref().and_then(|id| {
+            if source_parts(id).is_some() { Some(id.to_string()) } else { resolve(id) }
+        }).filter(|source| {
+            let Some((_, id)) = source_parts(source) else { return false };
+            event.sender != "human"
+                || native_command_receipt_ref(&event.sender, &event.kind, &event.text, event.via.as_deref()) == Some(id)
+        });
         let signal_group = if event.sender == "human" && event.via.as_deref() == Some("Signal") {
             event.signal_group.clone().filter(|group| valid_signal_group(group))
         } else { None };
         Self { trigger, signal_group }
     }
 
-    fn trigger_in(&self, sender: &str, me: &str, resolve: impl FnOnce(&str) -> Option<String>) -> Option<String> {
-        if sender == "human" { return None; }
-        let source = self.trigger.as_deref()?;
-        let (node, id) = source_parts(source)?;
-        resolve(source).or_else(|| {
+    fn trigger_in(&self, me: &str, resolve: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+        let trigger = self.trigger.as_deref()?;
+        let (node, id) = source_parts(trigger)?;
+        resolve(trigger).or_else(|| {
             // An owner's own ID is unchanged. Preserve other unresolved identities so an
             // earlier message arriving during catch-up can still establish the route.
-            if node == me && crate::store::valid_id(id) { Some(id.to_string()) } else { Some(source.to_string()) }
+            if node == me && crate::store::valid_id(id) { Some(id.to_string()) } else { Some(trigger.to_string()) }
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn message_trigger_in(
+        &self, sender: &str, text: &str, via: Option<&str>, source: &str, peer: &str, me: &str,
+        resolve: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<String> {
+        if sender == "human" {
+            // Only the authenticated runner's own journal source can carry a human receipt's
+            // trigger, and the referenced command must match that exact trigger.
+            let (origin, _) = source_parts(source)?;
+            let (_, trigger_id) = source_parts(self.trigger.as_deref()?)?;
+            if origin != peer || native_command_receipt_ref(sender, "message", text, via) != Some(trigger_id) {
+                return None;
+            }
+        }
+        self.trigger_in(me, resolve)
     }
 
     fn signal_group_in(&self, sender: &str, via: Option<&str>, source: &str, peer: &str) -> Option<String> {
@@ -912,7 +931,7 @@ impl Sync {
         m.filed.remove(&format!("{LEGACY_PENDING}{}", packet.id));
         m.filed.insert(pending);
         self.save(&m)?;
-        let trigger = shared.routing.trigger_in(&shared.sender, &self.me.lock().unwrap(), |_| None);
+        let trigger = shared.routing.trigger_in(&self.me.lock().unwrap(), |_| None);
         let event = self.store.append_imported_with_trigger(
             &shared.conversation, &shared.sender, "message", shared.to, &text, via, Some(seen.clone()), trigger, None,
         )?;
@@ -2257,7 +2276,9 @@ impl Sync {
         }
         let text = capped(text);
         let stored_source = canonical_source.unwrap_or_else(|| seen.clone());
-        let trigger = shared.routing.trigger_in(&shared.sender, &me, |_| None);
+        let trigger = shared.routing.message_trigger_in(
+            &shared.sender, &shared.text, shared.via.as_deref(), &stored_source, &packet.node_id, &me, |_| None,
+        );
         let signal_group = shared.routing.signal_group_in(
             &shared.sender, shared.via.as_deref(), &stored_source, &packet.node_id,
         );
@@ -2341,7 +2362,9 @@ impl Sync {
                 continue;
             }
             let via = shown_via(&item.sender, &item.via, computer);
-            let trigger = item.routing.trigger_in(&item.sender, &me, |source| sources.get(source).cloned());
+            let trigger = item.routing.message_trigger_in(
+                &item.sender, &text, item.via.as_deref(), &source, node, &me, |source| sources.get(source).cloned(),
+            );
             let signal_group = item.routing.signal_group_in(&item.sender, item.via.as_deref(), &source, node);
             if let crate::store::ImportResult::Inserted(event) = self.store.import_once_at_with_trigger(
                 local, &item.sender, "message", item.to, &text, via, &source, Some(&me), None,
