@@ -2092,8 +2092,9 @@ impl Sync {
             return Ok(None);
         }
         // Counted by the link's send stamp. Over the limit the message is still filed, so a
-        // replayed backlog loses nothing; only waking the AIs for it is skipped.
-        let flooding = self.admit(&packet.node_id, packet.timestamp_ms);
+        // replayed backlog loses nothing; only waking the AIs for it is skipped. The human's own
+        // prompts can't be part of an AI loop: they are never counted and always wake the AIs.
+        let flooding = if shared.sender == "human" { Verdict::Accept } else { self.admit(&packet.node_id, packet.timestamp_ms) };
         let key = format!("{}/{}", packet.node_id, shared.conversation);
         let local = match m.map.get(&key) {
             Some(id) if self.store.meta(id).is_ok() => id.clone(),
@@ -3709,8 +3710,12 @@ mod tests {
         let conv = b.mirrors.lock().unwrap().map.values().next().cloned().unwrap();
         let notes = b.store.load(&conv).unwrap().into_iter().filter(|e| e.kind == "system").count();
         assert_eq!(notes, 1, "one note, not one per quiet message");
+        // A fresh human prompt arriving mid-flood still wakes the AIs.
+        assert!(b.file(&at("human", 1_000 + MAX_PER_MINUTE as u64 + 6, msg("human", "stop and answer me")), "PC").unwrap().is_some());
+        assert_eq!(wakes.lock().unwrap().last().map(|w| (w.1.clone(), w.2)), Some(("human".to_string(), true)), "a human prompt is never quieted");
+        assert_eq!(wakes.lock().unwrap().len(), MAX_PER_MINUTE + 1);
         assert!(b.file(&at("later", 1_000 + MINUTE_MS + 100, msg("claude", "ok")), "PC").unwrap().is_some());
-        assert_eq!(wakes.lock().unwrap().len(), MAX_PER_MINUTE + 1, "wakes resume next minute");
+        assert_eq!(wakes.lock().unwrap().len(), MAX_PER_MINUTE + 2, "wakes resume next minute");
 
         let big = "a".repeat(MAX_TEXT + 10);
         let e = b.file(&at("big", 10 * MINUTE_MS, msg("gemini", &big)), "PC").unwrap().unwrap();

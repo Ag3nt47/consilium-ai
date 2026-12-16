@@ -51,6 +51,7 @@ impl Snapshot {
 /// A settled change to report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Change {
+    pub id: String,
     pub name: String,
     pub connected: bool,
 }
@@ -67,9 +68,18 @@ pub(crate) struct Watch {
     backed_up: std::collections::HashSet<String>,
     /// The link was switched off: the quiet period starts again when it comes back on.
     quiet_on_return: bool,
-    /// Notices the phone hasn't received yet, oldest first, and whether each is a connection
-    /// notice. A failed send stays here and is tried again on the next check.
-    unsent: std::collections::VecDeque<(bool, String)>,
+    /// Notices the phone hasn't received yet, oldest first. A failed send stays here and is
+    /// tried again on the next check.
+    unsent: std::collections::VecDeque<Notice>,
+}
+
+/// A notice waiting for the phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Notice {
+    /// Connection changes not yet reported, at most one per computer (the newest). Its text is
+    /// written when it is sent, so the "Linked now" count is current.
+    Hive(Vec<Change>),
+    Backlog(String),
 }
 
 /// Notices kept for a phone that can't be reached; older ones are dropped beyond this.
@@ -98,6 +108,7 @@ impl Watch {
                 self.quiet_on_return = true;
             }
             self.pending.clear();
+            self.forget_connection_notices();
             return Vec::new();
         }
         if std::mem::take(&mut self.quiet_on_return) {
@@ -126,7 +137,7 @@ impl Watch {
                     if now.duration_since(since) >= SETTLE {
                         baseline.insert(member.id.clone(), member.connected);
                         self.pending.remove(&member.id);
-                        changes.push(Change { name: member.name.clone(), connected: member.connected });
+                        changes.push(Change { id: member.id.clone(), name: member.name.clone(), connected: member.connected });
                     }
                 }
                 _ => {
@@ -139,26 +150,51 @@ impl Watch {
 }
 
 impl Watch {
-    /// Adds new notices behind any that haven't been sent. A connection notice names the
-    /// current state of the whole hive, so it replaces an older unsent one.
-    pub(crate) fn queue(&mut self, change: Option<String>, backlog: Option<String>) {
-        if let Some(text) = change {
-            self.unsent.retain(|(is_change, _)| !is_change);
-            self.unsent.push_back((true, text));
+    /// Adds new notices behind any that haven't been sent. Unsent connection changes are kept
+    /// per computer: a newer change for the same computer replaces its older one, and changes for
+    /// other computers are kept, so a later Laptop disconnect can't hide an unsent Mac one.
+    pub(crate) fn queue(&mut self, changes: Vec<Change>, backlog: Option<String>) {
+        if !changes.is_empty() {
+            let mut merged = match self.unsent.iter().position(|n| matches!(n, Notice::Hive(_))) {
+                Some(i) => match self.unsent.remove(i) {
+                    Some(Notice::Hive(old)) => old,
+                    _ => Vec::new(),
+                },
+                None => Vec::new(),
+            };
+            for change in changes {
+                merged.retain(|old| old.id != change.id);
+                merged.push(change);
+            }
+            self.unsent.push_back(Notice::Hive(merged));
         }
         if let Some(text) = backlog {
-            self.unsent.push_back((false, text));
+            self.unsent.push_back(Notice::Backlog(text));
         }
         while self.unsent.len() > MAX_UNSENT {
             self.unsent.pop_front();
         }
     }
 
+    /// Drops unsent connection changes: with the link switched off they describe connections
+    /// that no longer exist, and the human switched it off, so it isn't news.
+    pub(crate) fn forget_connection_notices(&mut self) {
+        self.unsent.retain(|n| !matches!(n, Notice::Hive(_)));
+    }
+
     /// Sends waiting notices in order, stopping at the first failure so it is retried later.
-    pub(crate) fn flush(&mut self, mut send: impl FnMut(&str) -> bool) {
-        while let Some((_, text)) = self.unsent.front() {
-            if !send(text) {
-                return;
+    /// Connection notices are worded from `snap` now; one with nothing left to say (only
+    /// connects, on a computer that doesn't answer Signal) is dropped.
+    pub(crate) fn flush(&mut self, snap: &Snapshot, answers_signal: bool, mut send: impl FnMut(&str) -> bool) {
+        while let Some(notice) = self.unsent.front() {
+            let text = match notice {
+                Notice::Hive(changes) => message(snap, changes, answers_signal),
+                Notice::Backlog(text) => Some(text.clone()),
+            };
+            if let Some(text) = text {
+                if !send(&text) {
+                    return;
+                }
             }
             self.unsent.pop_front();
         }
@@ -274,7 +310,7 @@ mod tests {
         assert!(watch.observe(&snap(&[("mac", false)]), t + Duration::from_secs(1)).is_empty());
         assert!(watch.observe(&snap(&[("mac", false)]), t + Duration::from_secs(10)).is_empty());
         let changes = watch.observe(&snap(&[("mac", false)]), t + Duration::from_secs(1) + SETTLE);
-        assert_eq!(changes, vec![Change { name: "mac name".into(), connected: false }]);
+        assert_eq!(changes, vec![Change { id: "mac".into(), name: "mac name".into(), connected: false }]);
         assert!(watch.observe(&snap(&[("mac", false)]), t + SETTLE * 3).is_empty(), "reported once");
         // And back again.
         let back = t + SETTLE * 4;
@@ -323,7 +359,7 @@ mod tests {
         watch.observe(&snap(&[("mac", true)]), t);
         watch.observe(&snap(&[("mac", true), ("laptop", true)]), t + Duration::from_secs(1));
         let changes = watch.observe(&snap(&[("mac", true), ("laptop", true)]), t + Duration::from_secs(1) + SETTLE);
-        assert_eq!(changes, vec![Change { name: "laptop name".into(), connected: true }]);
+        assert_eq!(changes, vec![Change { id: "laptop".into(), name: "laptop name".into(), connected: true }]);
         assert!(watch.observe(&snap(&[("laptop", true)]), t + SETTLE * 3).is_empty(), "unpairing is not a disconnect");
     }
 
@@ -339,22 +375,22 @@ mod tests {
     #[test]
     fn messages_name_both_sides_and_the_size_of_the_hive() {
         let now = snap(&[("mac", true), ("laptop", false)]);
-        let joined = [Change { name: "Lukes-MBP".into(), connected: true }];
+        let joined = [Change { id: "Lukes-MBP".into(), name: "Lukes-MBP".into(), connected: true }];
         let text = message(&now, &joined, true).unwrap();
         assert!(text.contains("Lukes-MBP connected to Windows PC."), "{text}");
         assert!(text.contains("Linked now: 2 of 3 computers."), "{text}");
         assert_eq!(message(&now, &joined, false), None, "only the computer that answers Signal announces a connect");
 
         let alone = snap(&[("mac", false)]);
-        let left = [Change { name: "Lukes-MBP".into(), connected: false }];
+        let left = [Change { id: "Lukes-MBP".into(), name: "Lukes-MBP".into(), connected: false }];
         let text = message(&alone, &left, false).unwrap();
         assert!(text.contains("🔴 Lukes-MBP disconnected from Windows PC."), "{text}");
         assert!(text.contains("working on its own"), "{text}");
 
         let both = [
-            Change { name: "A".into(), connected: false },
-            Change { name: "B".into(), connected: false },
-            Change { name: "C".into(), connected: false },
+            Change { id: "A".into(), name: "A".into(), connected: false },
+            Change { id: "B".into(), name: "B".into(), connected: false },
+            Change { id: "C".into(), name: "C".into(), connected: false },
         ];
         assert!(message(&alone, &both, true).unwrap().contains("A, B and C disconnected"));
         assert_eq!(message(&alone, &[], true), None);
@@ -378,26 +414,63 @@ mod tests {
         assert_eq!(watch.backlog(&s), None);
     }
 
-    #[test]
-    fn a_notice_that_fails_to_send_is_retried_and_a_newer_connection_notice_replaces_it() {
-        let mut watch = Watch::new(Instant::now());
-        watch.queue(Some("A connected".into()), Some("queue warning".into()));
+    fn change(id: &str, connected: bool) -> Change {
+        Change { id: id.into(), name: format!("{id} name"), connected }
+    }
+
+    fn sent_by(watch: &mut Watch, snap: &Snapshot, ok: impl Fn(&str) -> bool) -> Vec<String> {
         let mut sent = Vec::new();
-        watch.flush(|_| false);
-        watch.flush(|t| { sent.push(t.to_string()); t != "queue warning" });
-        assert_eq!(sent, ["A connected", "queue warning"], "stops at the failed one");
-        watch.queue(Some("A disconnected".into()), None);
-        sent.clear();
-        watch.flush(|t| { sent.push(t.to_string()); true });
-        assert_eq!(sent, ["queue warning", "A disconnected"]);
-        watch.flush(|_| panic!("nothing left"));
-        watch.queue(Some("old".into()), None);
-        watch.queue(Some("new".into()), None);
-        for i in 0..MAX_UNSENT { watch.queue(None, Some(format!("q{i}"))); }
-        sent.clear();
-        watch.flush(|t| { sent.push(t.to_string()); true });
-        assert_eq!(sent.len(), MAX_UNSENT);
-        assert!(!sent.iter().any(|t| t == "old"), "superseded");
+        watch.flush(snap, true, |t| { sent.push(t.to_string()); ok(t) });
+        sent
+    }
+
+    #[test]
+    fn a_notice_that_fails_to_send_is_retried_in_order() {
+        let mut watch = Watch::new(Instant::now());
+        let now = snap(&[("mac", false)]);
+        watch.queue(vec![change("mac", false)], Some("queue warning".into()));
+        assert_eq!(sent_by(&mut watch, &now, |_| false).len(), 1, "stops at the first failure");
+        let sent = sent_by(&mut watch, &now, |t| t != "queue warning");
+        assert!(sent[0].contains("mac name disconnected") && sent[1] == "queue warning", "{sent:?}");
+        assert_eq!(sent_by(&mut watch, &now, |_| true), ["queue warning"], "the failed one is retried");
+        assert!(sent_by(&mut watch, &now, |_| true).is_empty(), "nothing left");
+        for i in 0..MAX_UNSENT + 2 { watch.queue(Vec::new(), Some(format!("q{i}"))); }
+        assert_eq!(sent_by(&mut watch, &now, |_| true).len(), MAX_UNSENT, "bounded");
+    }
+
+    #[test]
+    fn unsent_connection_changes_are_kept_per_computer() {
+        let mut watch = Watch::new(Instant::now());
+        let now = snap(&[("mac", false), ("laptop", false)]);
+        watch.queue(vec![change("mac", false)], None);
+        watch.flush(&now, true, |_| false);
+        // A later Laptop disconnect keeps the unsent Mac one.
+        watch.queue(vec![change("laptop", false)], None);
+        let sent = sent_by(&mut watch, &now, |_| true);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("mac name and laptop name disconnected"), "{sent:?}");
+        // A newer change for the same computer replaces its older one.
+        watch.queue(vec![change("mac", false)], None);
+        watch.queue(vec![change("mac", true)], None);
+        let back = snap(&[("mac", true), ("laptop", false)]);
+        let sent = sent_by(&mut watch, &back, |_| true);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("mac name connected") && !sent[0].contains("disconnected"), "{sent:?}");
+        // On a computer that doesn't announce connects, a reverted disconnect says nothing.
+        watch.queue(vec![change("mac", false)], None);
+        watch.queue(vec![change("mac", true)], None);
+        watch.flush(&back, false, |t| panic!("nothing to say: {t}"));
+    }
+
+    #[test]
+    fn switching_the_link_off_drops_unsent_connection_notices() {
+        let start = Instant::now();
+        let mut watch = Watch::new(start);
+        watch.queue(vec![change("mac", false)], Some("queue warning".into()));
+        let mut off = snap(&[("mac", false)]);
+        off.enabled = false;
+        watch.observe(&off, past_quiet(start));
+        assert_eq!(sent_by(&mut watch, &off, |_| true), ["queue warning"], "only the queue warning is left");
     }
 
     #[test]

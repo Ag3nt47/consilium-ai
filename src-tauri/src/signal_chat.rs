@@ -900,20 +900,22 @@ fn report_hive_changes(cfg: &BridgeConfig, hive: &mut crate::signal_hive::Watch)
     if !hive.due(now) {
         return;
     }
-    if let Some(link) = crate::link_handle() {
-        let snap = link.hive_snapshot();
-        let changes = hive.observe(&snap, now);
-        let change = if changes.is_empty() {
-            None
-        } else {
-            crate::signal_hive::message(&snap, &changes, crate::link_answers_signal())
-        };
-        // Each computer reports its own queue: only it can see it.
-        let backlog = hive.backlog(&snap);
-        hive.queue(change, backlog);
-    }
+    let snap = match crate::link_handle() {
+        Some(link) => {
+            let snap = link.hive_snapshot();
+            let changes = hive.observe(&snap, now);
+            // Each computer reports its own queue: only it can see it.
+            let backlog = hive.backlog(&snap);
+            hive.queue(changes, backlog);
+            snap
+        }
+        None => {
+            hive.forget_connection_notices();
+            crate::signal_hive::Snapshot::default()
+        }
+    };
     // A notice the phone didn't get stays queued and is tried again on the next check.
-    hive.flush(|text| match send_group_receipt(cfg, &cfg.groups.main, text) {
+    hive.flush(&snap, crate::link_answers_signal(), |text| match send_group_receipt(cfg, &cfg.groups.main, text) {
         Ok(_) => true,
         Err(e) => {
             eprintln!("signal chat: couldn't report a hive mind change, will retry: {e}");

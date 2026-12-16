@@ -14,13 +14,16 @@ export const OUTBOX_LIMIT = 5000;
 /// A queue this full means the linked computer is not taking packets: say so before it fills.
 export const QUEUE_WARN_FRACTION = 0.5;
 export const QUEUE_PROBLEM_FRACTION = 0.8;
-/// A packet still queued this long after it was written means acknowledgements have stopped.
-export const STUCK_MINUTES = 60;
+/// A packet still queued this long is worth mentioning. On its own it doesn't prove delivery
+/// stopped: an old packet can sit behind a live session's replay window, so the doctor reports
+/// its age and kind instead of a verdict.
+export const OLD_MINUTES = 60;
 const RECONCILE_KINDS = new Set(["chat_sync_probe", "chat_sync_request", "chat_sync_page", "chat_sync_ack"]);
 
-/// Chat sync frames answer one connection's probe; a linked computer ignores them after it
-/// reconnects, so a queued one is only dead weight (src-tauri link.rs drop_stale_reconcile_frames).
-export function isStaleReconcileFrame(packet) {
+/// Chat sync frames answer one connection's probe. The app drops queued ones itself when it
+/// reconnects (src-tauri link.rs drop_stale_reconcile_frames); a fresh one belongs to the
+/// current session, so the doctor can't tell from the queue alone whether one is stale.
+export function isReconcileFrame(packet) {
   return packet?.kind === "chat" && RECONCILE_KINDS.has(packet?.payload?.kind);
 }
 
@@ -33,6 +36,13 @@ export function localAddresses(interfaces = os.networkInterfaces()) {
     }
   }
   return addresses;
+}
+
+/// "chat/message", "chat/chat_sync_probe", "heartbeat"...: what a queued packet is.
+export function frameKind(packet) {
+  const kind = typeof packet?.kind === "string" ? packet.kind : "unknown";
+  const inner = typeof packet?.payload?.kind === "string" ? packet.payload.kind : null;
+  return inner ? `${kind}/${inner}` : kind;
 }
 
 function routeHost(addr) {
@@ -48,14 +58,16 @@ export function inspectQueues(outbox, peers, now = Date.now(), ownAddresses = lo
   const ids = new Set([...names.keys(), ...Object.keys(outbox || {})]);
   return [...ids].filter(Boolean).map((id) => {
     const queue = Array.isArray(outbox?.[id]) ? outbox[id] : [];
-    const stamps = queue.map((packet) => Number(packet?.timestamp_ms)).filter((ms) => ms > 0);
+    const stamped = queue.filter((packet) => Number(packet?.timestamp_ms) > 0);
+    const oldest = stamped.reduce((a, b) => (Number(b.timestamp_ms) < Number(a.timestamp_ms) ? b : a), stamped[0]);
     const selfRoutes = (routesByPeer.get(id) || []).filter((addr) => ownAddresses.has(routeHost(addr)));
     return {
       name: names.get(id) || "unpaired computer",
       queued: queue.length,
       fill: queue.length / OUTBOX_LIMIT,
-      staleSyncFrames: queue.filter(isStaleReconcileFrame).length,
-      oldestMinutes: stamps.length ? Math.max(0, Math.floor((now - Math.min(...stamps)) / 60000)) : null,
+      syncFrames: queue.filter(isReconcileFrame).length,
+      oldestMinutes: oldest ? Math.max(0, Math.floor((now - Number(oldest.timestamp_ms)) / 60000)) : null,
+      oldestKind: oldest ? frameKind(oldest) : null,
       selfRoutes,
     };
   });
@@ -99,14 +111,14 @@ export function inspectDurableState(dataDir) {
   for (const queue of queueHealth) {
     const pct = Math.round(queue.fill * 100);
     const line = `queue to ${queue.name}: ${queue.queued} of ${OUTBOX_LIMIT} (${pct}%)`
-      + (queue.oldestMinutes === null ? "" : `, oldest waiting ${queue.oldestMinutes} min`);
+      + (queue.oldestMinutes === null ? "" : `, oldest waiting ${queue.oldestMinutes} min (${queue.oldestKind})`);
     if (queue.fill >= QUEUE_PROBLEM_FRACTION) problems.push(`${line}; new messages to it will soon be refused`);
-    else if (queue.oldestMinutes !== null && queue.oldestMinutes >= STUCK_MINUTES) {
-      problems.push(`${line}; nothing has been delivered to it for over an hour (it is offline, or sync with it is stuck)`);
-    }
     else if (queue.fill >= QUEUE_WARN_FRACTION) warnings.push(`${line}; it is not taking packets fast enough`);
-    if (queue.staleSyncFrames > 0) {
-      warnings.push(`${queue.staleSyncFrames} stale chat sync frame(s) queued for ${queue.name}; Consilium 0.3.80+ drops them itself on reconnect`);
+    else if (queue.oldestMinutes !== null && queue.oldestMinutes >= OLD_MINUTES) {
+      warnings.push(`${line}; not acknowledged for over an hour (the computer may be offline; check again to see whether the queue moves)`);
+    }
+    if (queue.syncFrames > 0) {
+      warnings.push(`${queue.syncFrames} chat sync frame(s) queued for ${queue.name}; the app drops any left over when it reconnects`);
     }
     for (const route of queue.selfRoutes) warnings.push(`saved route ${route} for ${queue.name} is this computer's own address`);
   }
