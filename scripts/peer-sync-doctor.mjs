@@ -60,7 +60,8 @@ export function inspectQueues(outbox, peers, now = Date.now(), ownAddresses = lo
     const queue = Array.isArray(outbox?.[id]) ? outbox[id] : [];
     const stamped = queue.filter((packet) => Number(packet?.timestamp_ms) > 0);
     const oldest = stamped.reduce((a, b) => (Number(b.timestamp_ms) < Number(a.timestamp_ms) ? b : a), stamped[0]);
-    const selfRoutes = (routesByPeer.get(id) || []).filter((addr) => ownAddresses.has(routeHost(addr)));
+    // Only the count leaves this function: the report must not carry saved addresses.
+    const selfRoutes = (routesByPeer.get(id) || []).filter((addr) => ownAddresses.has(routeHost(addr))).length;
     return {
       name: names.get(id) || "unpaired computer",
       queued: queue.length,
@@ -120,7 +121,9 @@ export function inspectDurableState(dataDir) {
     if (queue.syncFrames > 0) {
       warnings.push(`${queue.syncFrames} chat sync frame(s) queued for ${queue.name}; the app drops any left over when it reconnects`);
     }
-    for (const route of queue.selfRoutes) warnings.push(`saved route ${route} for ${queue.name} is this computer's own address`);
+    if (queue.selfRoutes > 0) {
+      warnings.push(`${queue.selfRoutes} saved route(s) for ${queue.name} point to this computer's own address`);
+    }
   }
 
   let inboxRecords = 0;

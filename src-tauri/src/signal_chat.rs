@@ -913,8 +913,13 @@ fn report_hive_changes(cfg: &BridgeConfig, hive: &mut crate::signal_hive::Watch)
     // A notice the phone didn't get stays queued and is tried again on the next check.
     // The link is read afresh before every connection notice, the first included: it can
     // change while an earlier notice is being sent.
-    // The responder is read with each snapshot, so a handover during an earlier send counts.
-    let snapshot = || (crate::link_handle().map(|link| link.hive_snapshot()).unwrap_or_default(), crate::link_answers_signal());
+    // The responder is read under the same locks as each snapshot, so a handover or switch-off
+    // during an earlier send can't fall between the two readings.
+    let snapshot = || {
+        crate::link_handle()
+            .map(|link| link.hive_snapshot_and_responder())
+            .unwrap_or_else(|| (Default::default(), true))
+    };
     hive.flush(snapshot, |text| match send_group_receipt(cfg, &cfg.groups.main, text) {
         Ok(_) => true,
         Err(e) => {

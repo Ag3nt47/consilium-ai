@@ -34,7 +34,8 @@ test("queue health reports fill, sync frames, oldest age and kind, and self rout
   assert.equal(mac.oldestMinutes, 90);
   assert.equal(mac.oldestKind, "chat/chat_sync_request");
   assert.equal(frameKind({ kind: "heartbeat" }), "heartbeat");
-  assert.deepEqual(mac.selfRoutes, ["10.2.0.2:8470"]);
+  assert.equal(mac.selfRoutes, 1);
+  assert.ok(!JSON.stringify(mac).includes("10.2.0.2"), "the report must not carry the saved address");
 });
 
 test("an old packet is reported with its age and kind, not as stopped delivery, and the queue is untouched", () => {

@@ -524,6 +524,16 @@ pub fn answers_signal(me: SignalCandidate, others: &[SignalCandidate]) -> bool {
         me.1 > active || (me.1 == active && me.0 < id)
     })
 }
+/// `answers_signal` over the connected, Signal-running peers in `peers`.
+fn answers_signal_from(cfg: &LinkConfig, peers: &HashMap<String, PeerState>) -> bool {
+    let fresh = now_ms().saturating_sub(DEAD_AFTER_MS);
+    let others: Vec<SignalCandidate> = peers
+        .iter()
+        .filter(|(_, s)| s.tx.is_some() && s.signal_on && s.last_seen_ms >= fresh)
+        .map(|(id, s)| (id.as_str(), s.active_ms))
+        .collect();
+    answers_signal((cfg.node_id.as_str(), LOCAL_ACTIVE_MS.load(Ordering::SeqCst)), &others)
+}
 /// The higher node id dials too once its peer has been unreachable this long.
 const BACKUP_DIAL_AFTER_MS: u64 = 2_500;
 const PAIR_ID: &[u8] = b"consilium-link-pair-v1";
@@ -1230,13 +1240,7 @@ impl Link {
             return true;
         }
         let peers = self.0.peers.lock().unwrap();
-        let fresh = now_ms().saturating_sub(DEAD_AFTER_MS);
-        let others: Vec<SignalCandidate> = peers
-            .iter()
-            .filter(|(_, s)| s.tx.is_some() && s.signal_on && s.last_seen_ms >= fresh)
-            .map(|(id, s)| (id.as_str(), s.active_ms))
-            .collect();
-        answers_signal((cfg.node_id.as_str(), LOCAL_ACTIVE_MS.load(Ordering::SeqCst)), &others)
+        answers_signal_from(&cfg, &peers)
     }
 
     pub fn signal_relay_status(&self) -> SignalRelayStatus {
@@ -1359,11 +1363,18 @@ impl Link {
     /// The hive mind as Signal reports it: whether the link is on, this computer's name, and
     /// each paired computer's nickname and whether it is connected right now.
     pub(crate) fn hive_snapshot(&self) -> crate::signal_hive::Snapshot {
+        self.hive_snapshot_and_responder().0
+    }
+
+    /// The hive snapshot and whether this computer answers Signal, read under the same locks,
+    /// so a switch-off or handover can't land between the two readings.
+    pub(crate) fn hive_snapshot_and_responder(&self) -> (crate::signal_hive::Snapshot, bool) {
         let cfg = self.0.cfg.lock().unwrap().clone();
         let running = self.0.running.lock().unwrap().as_ref().is_some_and(|token| !token.is_cancelled());
         let states = self.0.peers.lock().unwrap();
+        let answers = !cfg.enabled || answers_signal_from(&cfg, &states);
         let named: Vec<(String, String)> = cfg.peers.iter().map(|p| (p.node_id.clone(), p.name.clone())).collect();
-        crate::signal_hive::Snapshot {
+        let snap = crate::signal_hive::Snapshot {
             enabled: cfg.enabled && running,
             me: cfg.name.clone(),
             members: cfg
@@ -1377,7 +1388,8 @@ impl Link {
                 })
                 .collect(),
             queue_limit: OUTBOX_LIMIT,
-        }
+        };
+        (snap, answers)
     }
 
     pub(crate) fn connected_peer_ids(&self) -> Vec<String> {
@@ -3781,6 +3793,37 @@ mod tests {
         assert!(session.is_cancelled());
         drop(state);
         assert!(!link.status().peers[0].connected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_hive_snapshot_and_responder_come_from_one_reading() {
+        let dir = std::env::temp_dir().join(format!("link-hive-responder-{}", uuid::Uuid::new_v4()));
+        let link = Link::open(&dir, free_port(), Arc::new(|_: &PeerPacket| Ok(()))).unwrap();
+        let id = "zz-busier-peer".to_string();
+        {
+            let mut cfg = link.0.cfg.lock().unwrap();
+            cfg.enabled = true;
+            cfg.peers.push(Peer {
+                node_id: id.clone(), name: "Mac".into(), key: "42".repeat(32), addrs: vec!["127.0.0.1:8470".into()],
+            });
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        link.0.peers.lock().unwrap().insert(id.clone(), PeerState {
+            tx: Some(tx), signal_on: true, last_seen_ms: now_ms(), active_ms: u64::MAX,
+            ..Default::default()
+        });
+        let (snap, answers) = link.hive_snapshot_and_responder();
+        assert!(snap.members[0].connected);
+        assert!(!answers, "a connected peer used more recently answers Signal");
+        assert_eq!(answers, link.answers_signal());
+
+        // Switched off: the same reading reports the link off and this computer answering,
+        // never a stale "follower" beside a connected member.
+        link.0.cfg.lock().unwrap().enabled = false;
+        let (snap, answers) = link.hive_snapshot_and_responder();
+        assert!(!snap.enabled);
+        assert!(answers);
         let _ = std::fs::remove_dir_all(dir);
     }
 
