@@ -3762,6 +3762,17 @@ button.attachment {
 .command-box.shell {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }
+.command-box.computer-control-box {
+  border-color: color-mix(in srgb, #a47cff 55%, var(--border));
+}
+.computer-control-summary {
+  display: grid;
+  gap: 3px;
+  padding: 9px 10px;
+  overflow-wrap: anywhere;
+}
+.computer-control-summary strong { color: var(--text); }
+.computer-control-summary span { color: var(--muted); font-size: 12px; }
 .command-head {
   display: flex;
   align-items: center;
@@ -5157,6 +5168,7 @@ button.attachment {
   overflow-wrap: anywhere;
   font-size: 12px;
 }
+.computer-control-tray .computer-control-summary { padding: 0 0 7px; }
 
 /* Shown when new messages arrive while the human is reading further up. */
 .messages .new-messages {

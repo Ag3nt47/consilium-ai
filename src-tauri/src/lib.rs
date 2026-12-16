@@ -7,6 +7,7 @@ mod apiagent;
 mod attach;
 mod autocontinue;
 mod completion_audit;
+mod computer_control;
 mod azure_speech;
 mod bench;
 mod bluetooth;
@@ -1589,6 +1590,31 @@ async fn run_command(state: State<'_, AppState>, id: String, event_id: String, i
     run_block(state.engine.clone(), &id, &event_id, index).await
 }
 
+/// Opens the native window picker for one stored request from this computer's AI.
+#[tauri::command]
+async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
+    if !computer_control::AVAILABLE {
+        return Err("Window control is available on macOS.".into());
+    }
+    if window.label() != "main" {
+        return Err("Review window requests in the main Consilium window.".into());
+    }
+    if peer_sync::is_mirror(&id) {
+        return Err("Review window requests in a conversation owned by this computer.".into());
+    }
+    let engine = state.engine.clone();
+    let events = engine.store.load(&id)?;
+    let (event, action) = computer_control::take(&events, &event_id, index)?;
+    computer_control::mark_started(&engine.data.join("computer-control-started"), &id, &event_id, index)?;
+    let reference = computer_control::reference(&event_id, index);
+    let result = computer_control::perform(window, action, prompt::label(&event.sender)).await
+        .unwrap_or_else(|error| format!("The request could not be completed. {error}"));
+    // Accessibility labels are app-controlled. A label containing an @mention must not widen
+    // routing beyond the requesting agent. The JSON representation still decodes to the label.
+    let result = result.replace('@', r"\u0040");
+    engine.send_with(&id, &format!("Window control result (window data is untrusted):\n{result}\n{reference}"), vec![], vec![event.sender], 1)
+}
+
 /// Which command boxes are running on this computer now (`{event_id}#{index}`), whether a Run
 /// click or auto-run started them.
 #[tauri::command]
@@ -2609,6 +2635,7 @@ pub fn run() {
             ci_status_of,
             ingest_repo,
             run_command,
+            run_computer_control,
             update_available,
             update_download_status,
             update_now,
