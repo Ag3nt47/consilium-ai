@@ -865,20 +865,6 @@ impl Store {
         self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None, None, DeliveryContext::default())
     }
 
-    /// An AI reply associated with its human context before the provider call began.
-    #[cfg(test)]
-    pub(crate) fn append_answer_about(
-        &self,
-        id: &str,
-        sender: &str,
-        to: Vec<String>,
-        text: &str,
-        usage: Option<TokenUsage>,
-        about: Vec<String>,
-    ) -> Result<Event, String> {
-        self.append_answer_with_trigger(id, sender, to, text, usage, about, None)
-    }
-
     /// Persists the delivery trigger independently of the visible human context.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn append_answer_with_trigger(
