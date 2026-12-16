@@ -560,9 +560,29 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         if (fi !== undefined) {
           const fence = fences[fi];
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} />;
-          return <CommandBox key={i} event={event} fence={fence} index={fi} reveal={reveal} writing={writing}
-            output={fence.closed && fence.lang === "text" ? output : undefined}
+          const commandOutput = fence.closed && fence.lang === "text" ? output : undefined;
+          const box = <CommandBox key={i} event={event} fence={fence} index={fi} reveal={reveal} writing={writing}
+            output={commandOutput}
             actions={event.sender === "human" || !fence.closed ? undefined : commands} />;
+          const commandKey = `${event.id}#${fi}`;
+          const promptOutcome = event.sender !== "human" && fence.closed &&
+            shellName(fence.lang) === "PowerShell" && !commands?.running.has(commandKey)
+            ? commands?.collapse.prompts.get(commandKey)
+            : undefined;
+          const outputOutcome = commandOutput?.label === "PowerShell" && commands?.collapse.outputs.has(event.id)
+            ? commandOutput.outcome
+            : undefined;
+          const outcome = outputOutcome ?? promptOutcome;
+          if (!outcome) return box;
+
+          const label = outputOutcome ? "PowerShell output" : "PowerShell command";
+          const status = outcome === "success" ? "Succeeded" : outcome === "failed" ? "Failed" : "Finished";
+          return (
+            <details key={i} className="command-disclosure">
+              <summary>{label}<span className="command-disclosure-status">{status}</span></summary>
+              {box}
+            </details>
+          );
         }
         if (inside.has(i)) return null;
         if (/^\s*\(command ref [^\s#)]+#\d+\)\s*$/.test(line)) return null;
@@ -665,6 +685,7 @@ function NoteBody({ text, agents, writing = false }: { text: string; agents: rea
 }
 
 type CommandActions = {
+  collapse: { prompts: Map<string, CommandBoxOutput["outcome"]>; outputs: Set<string> };
   handled: Map<string, CommandState>;
   running: Set<string>;
   outcomes: Map<string, "success" | "failed">;
@@ -3698,11 +3719,32 @@ export default function App() {
   );
   const ranCommands = useMemo(() => handledCommands(events), [events]);
   const commandOutcomes = useMemo(() => commandRevealOutcomes(events), [events]);
+  const commandCollapse = useMemo(() => {
+    const prompts = new Map<string, CommandBoxOutput["outcome"]>();
+    const outputs = new Set<string>();
+    const latestReceipts = new Set<string>();
+    let hasLaterMessage = false;
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index];
+      const receipt = commandRevealReceipt(event);
+      if (!receipt) {
+        if (event.kind === "message") hasLaterMessage = true;
+        continue;
+      }
+
+      if (hasLaterMessage) outputs.add(event.id);
+      if (latestReceipts.has(receipt.key)) continue;
+      latestReceipts.add(receipt.key);
+      if (hasLaterMessage) prompts.set(receipt.key, receipt.outcome);
+    }
+    return { prompts, outputs };
+  }, [events]);
   const eventsById = useMemo(() => new Map(events.map((event) => [event.id, event])), [events]);
   const commandActions = useMemo<CommandActions>(() => ({
     handled: ranCommands,
     running: busyCommands,
     outcomes: commandOutcomes,
+    collapse: commandCollapse,
     eventsById,
     canAlwaysRun: (sender: string) =>
       !council?.auto_run_commands && agents.some((a) => a.id === sender && a.access === "unrestricted"),
@@ -3733,7 +3775,7 @@ export default function App() {
       const to = members.some((m) => m.id === sender) ? [sender] : [];
       api.send(current, deniedText(senderName(sender, agents), eventId, index), to, 1).catch((e) => setError(String(e)));
     },
-  }), [ranCommands, busyCommands, commandOutcomes, eventsById, current, members, agents, council?.auto_run_commands, chatAutoRun]);
+  }), [ranCommands, busyCommands, commandOutcomes, commandCollapse, eventsById, current, members, agents, council?.auto_run_commands, chatAutoRun]);
   const answered = useMemo(() => answeredRequests(events), [events]);
   const unanswered = useMemo(() => pendingRequests(events, answered, requestFloor), [events, answered, requestFloor]);
   const unansweredCmds = useMemo(() => pendingCommands(events, ranCommands, requestFloor, OS), [events, ranCommands, requestFloor]);
