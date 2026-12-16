@@ -241,6 +241,17 @@ impl Engine {
             self.deferred_peer_receipts.lock().unwrap().remove(&event.id);
             return Ok(());
         }
+        if running.contains_key(conversation) {
+            return Err("The linked receipt is waiting for the current council turn to finish.".into());
+        }
+        let Some(lock) = self.store.try_turn_lock(conversation) else {
+            return Err("The linked receipt is waiting for the other council process.".into());
+        };
+        // Another process could have finished between reading the journal and acquiring its lock.
+        if self.journal.peer_receipt_dispatched(conversation, &event.id) {
+            self.deferred_peer_receipts.lock().unwrap().remove(&event.id);
+            return Ok(());
+        }
         let events = self.store.load(conversation)?;
         let Some(saved) = events.iter().find(|saved| {
             saved.id == event.id && saved.source_event == event.source_event && saved.trigger == event.trigger
@@ -272,18 +283,12 @@ impl Engine {
             // while the initial admission is still in progress.
             return Err("The linked Signal receipt is waiting for durable dispatch.".into());
         }
-        if running.contains_key(conversation) || self.journal.has_pending(conversation) {
-            return Err("The linked receipt is waiting for the current council turn to finish resuming.".into());
-        }
-        let Some(lock) = self.store.try_turn_lock(conversation) else {
-            return Err("The linked receipt is waiting for the other council process.".into());
-        };
-        // Another process could have finished between reading the journal and acquiring its lock.
-        if self.journal.peer_receipt_dispatched(conversation, &event.id) {
-            self.deferred_peer_receipts.lock().unwrap().remove(&event.id);
-            return Ok(());
-        }
-        if self.journal.has_pending(conversation) {
+        // Startup still resumes its recorded turn in order. A known first-admission failure
+        // can retry on this owner: begin_from will save the exact receipt with any unfinished
+        // Signal work from the idle predecessor while we hold the conversation lock.
+        if self.journal.pending(conversation).is_some_and(|previous| {
+            !pending_retry || previous.dispatch_start.is_none()
+        }) {
             return Err("The linked receipt is waiting for the saved council turn to resume.".into());
         }
         let cursor = events.last().map_or(saved.seq, |event| event.seq);
@@ -2888,12 +2893,18 @@ mod tests {
         recover_failed_catch_up_handoff(HandoffRetry::CouncilNote).await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_owner_peer_replay_recovers_failed_catch_up_without_losing_either_scope() {
+        recover_failed_catch_up_handoff(HandoffRetry::PeerReceipt).await;
+    }
+
     enum HandoffRetry {
         Restart,
         Signal,
         Desktop,
         CommandReceipt,
         CouncilNote,
+        PeerReceipt,
     }
 
     async fn recover_failed_catch_up_handoff(retry: HandoffRetry) {
@@ -2961,6 +2972,39 @@ mod tests {
             "a worker ran even though its replacement journal was not durable"
         );
 
+        let mirrored_receipt = if matches!(retry, HandoffRetry::PeerReceipt) {
+            let peer_command = uuid::Uuid::new_v4().to_string();
+            let root = app.store.append_human_with_context(
+                &conversation, vec![], "Group C command request", vec![], Some("Signal"), None,
+                DeliveryContext { trigger: None, signal_group: Some("C=".into()) },
+            ).unwrap();
+            let suggestion = app.store.append_imported_with_trigger(
+                &conversation, "gpt", "message", vec![], "Command suggestion", Some("Mac".into()),
+                Some(format!("ev:peer/{peer_command}")), Some(root.id.clone()), None,
+            ).unwrap();
+            let report = crate::runcmd::report("ChatGPT", &peer_command, 0, &crate::runcmd::Outcome {
+                code: Some(0), output: "checked".into(), elapsed: Duration::ZERO, timed_out: false,
+            }, false);
+            let source = format!("ev:peer/result-{peer_command}");
+            let failure = app.send_with_delivery_context(
+                &conversation, &report, vec![], targets.clone(), 1, Some("Mac"), Some(&source),
+                DeliveryContext { trigger: Some(suggestion.id.clone()), signal_group: None },
+            ).unwrap_err();
+            assert!(failure.contains("couldn't persist"));
+            let receipt = app.store.load(&conversation).unwrap().into_iter()
+                .find(|event| event.source_event.as_deref() == Some(source.as_str())).unwrap();
+            assert_eq!(receipt.trigger.as_deref(), Some(suggestion.id.as_str()));
+            assert_eq!(suggestion.trigger.as_deref(), Some(root.id.as_str()));
+            assert_eq!(root.signal_group.as_deref(), Some("C="));
+            assert!(app.deferred_peer_receipts.lock().unwrap().contains(&receipt.id));
+            assert!(app.recover_peer_receipt_dispatch(&receipt).is_err());
+            assert!(!app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
+            assert!(!app.busy(&conversation), "a receipt cannot run or acknowledge while writes fail");
+            Some(receipt)
+        } else {
+            None
+        };
+
         std::fs::remove_dir(&turns_path).unwrap();
         std::fs::rename(&backup, &turns_path).unwrap();
         assert!(app.journal.has_pending(&conversation));
@@ -2992,6 +3036,14 @@ mod tests {
             HandoffRetry::CouncilNote => {
                 let third = app.note_for_targets(&conversation, "Resume the pending task", targets).unwrap();
                 (app, Some(third))
+            }
+            HandoffRetry::PeerReceipt => {
+                let receipt = mirrored_receipt.unwrap();
+                assert!(!app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
+                app.recover_peer_receipt_dispatch(&receipt).unwrap();
+                assert!(app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
+                app.recover_peer_receipt_dispatch(&receipt).unwrap();
+                (app, Some(receipt))
             }
         };
         let requests: Vec<_> = [&first, &second].into_iter().chain(third.as_ref()).collect();
