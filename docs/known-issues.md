@@ -63,11 +63,13 @@ library on every start, so it is replaced on update. Add new findings to
   `src-tauri/Cargo.toml`, the `consilium` entry in `Cargo.lock`, and `WHATS_NEW` in `lib.rs`.
 - **MSI error 2753 / the old exe stays** when reinstalling the same version: bump the version.
 - **Windows says "update helper was not armed" and ends with `os error 2`.** The WMI launcher
-  returned a short-lived process ID but the detached helper never wrote its readiness record;
-  earlier builds searched WMI's process environment for `powershell.exe`, and failures before the
-  normal helper logger started left only the misleading missing-file error. The launcher now uses
-  the fully qualified inbox Windows PowerShell path and logs bootstrap/handoff failures to
-  `update/install.log`. Code: `update.rs` `windows_powershell`, `windows_helper_bootstrap`.
+  started the detached helper, but Rust's canonical `\\?\` profile path reached PowerShell 5.1's
+  `Join-Path`. That provider cmdlet cannot map a verbatim path to a PowerShell drive, so it threw
+  "drive is null" before the helper wrote its readiness record; the later missing-file error was
+  only a symptom. Update scripts now receive ordinary DOS/UNC spellings and use
+  `[IO.Path]::Combine`; the launcher also uses the fully qualified inbox Windows PowerShell path
+  and logs bootstrap failures to `update/install.log`. Code: `update.rs` `windows_script_path`,
+  `windows_control_script`, `windows_powershell`, `windows_helper_bootstrap`.
 - **CI fails with a clippy error you didn't see locally.** CI runs clippy with warnings as errors:
   run `cargo clippy --lib --tests -- -D warnings` in `src-tauri` before pushing.
 - **Timing tests fail locally** (`everyone_answers_at_once…`, `pairs_with_code…`) while the PC is

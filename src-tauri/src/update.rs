@@ -300,6 +300,27 @@ pub(crate) fn ps_quote(p: &Path) -> String {
     format!("'{}'", p.display().to_string().replace('\'', "''"))
 }
 
+/// Windows APIs accept canonical `\\?\` paths, but Windows PowerShell 5.1 provider cmdlets do
+/// not. Keep every path rendered into the update scripts in the ordinary DOS/UNC spelling.
+#[cfg(any(windows, test))]
+fn windows_script_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        crate::profile_instance::windows_path(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let value = path.to_string_lossy();
+        if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = value.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            path.to_path_buf()
+        }
+    }
+}
+
 /// How this Linux copy was installed: "deb" or "rpm" when the running program belongs to a
 /// system package, otherwise None (an AppImage or a copied program file).
 pub fn linux_package_kind() -> Option<&'static str> {
@@ -512,12 +533,14 @@ fn windows_file_digest(path: &Path) -> std::io::Result<String> {
 
 #[cfg(any(windows, test))]
 fn windows_control_script(pid: u32, staged: &Path, startup: &WindowsStartup<'_>) -> String {
-    let dir = startup.data.join("watchdog").join(format!("startup-{}", startup.new_nonce));
+    let data = windows_script_path(startup.data);
+    let staged = windows_script_path(staged);
+    let dir = data.join("watchdog").join(format!("startup-{}", startup.new_nonce));
     let directory = ps_quote(&dir);
     let ready = ps_quote(&dir.join("update-helper-ready.json"));
     let arm = ps_quote(&dir.join("update-helper-armed.json"));
     let nonce = ps_quote(Path::new(startup.new_nonce));
-    let staged = ps_quote(staged);
+    let staged = ps_quote(&staged);
     let digest = ps_quote(Path::new(startup.staged_digest));
     let parent_ticks = startup.parent_started_ticks;
     let handoff_ms = startup.handoff_timeout.as_millis();
@@ -542,7 +565,7 @@ fn windows_control_script(pid: u32, staged: &Path, startup: &WindowsStartup<'_>)
              $helperProcess = [Diagnostics.Process]::GetCurrentProcess()\n\
              $readyBinding = [ordered]@{{ nonce = {nonce}; helper_pid = [uint32]$PID; helper_started_ticks = [int64]$helperProcess.StartTime.ToUniversalTime().Ticks; parent_pid = [uint32]{pid}; parent_started_ticks = [int64]{parent_ticks} }}\n\
              [void][IO.Directory]::CreateDirectory({directory})\n\
-             $temporaryReady = Join-Path {directory} ([Guid]::NewGuid().ToString('N') + '.pending')\n\
+             $temporaryReady = [IO.Path]::Combine({directory}, ([Guid]::NewGuid().ToString('N') + '.pending'))\n\
              $readyBytes = [Text.UTF8Encoding]::new($false).GetBytes(($readyBinding | ConvertTo-Json -Compress))\n\
              $readyOutput = [IO.File]::Open($temporaryReady, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)\n\
              try {{ $readyOutput.Write($readyBytes, 0, $readyBytes.Length); $readyOutput.Flush($true) }} finally {{ $readyOutput.Dispose() }}\n\
@@ -582,16 +605,21 @@ pub(crate) fn windows_helper_script(
 ) -> String {
     let control = windows_control_script(pid, staged, &startup);
     let WindowsStartup { data, new_nonce, previous_nonce, parent_started_ticks, .. } = startup;
+    let data = windows_script_path(data);
+    let staged = windows_script_path(staged);
+    let target = windows_script_path(target);
+    let leftover = windows_script_path(leftover);
+    let log = windows_script_path(log);
     let (s, t, l, g) = (
-        ps_quote(staged),
-        ps_quote(target),
-        ps_quote(leftover),
-        ps_quote(log),
+        ps_quote(&staged),
+        ps_quote(&target),
+        ps_quote(&leftover),
+        ps_quote(&log),
     );
-    let startup_functions = windows_startup_functions(data);
-    let installation_functions = windows_installation_functions(target);
-    let previous_digest = windows_file_digest(target).unwrap_or_default();
-    let recovery_functions = windows_recovery_functions(target, &previous_digest);
+    let startup_functions = windows_startup_functions(&data);
+    let installation_functions = windows_installation_functions(&target);
+    let previous_digest = windows_file_digest(&target).unwrap_or_default();
+    let recovery_functions = windows_recovery_functions(&target, &previous_digest);
     let started = ps_quote(Path::new(&format!("update helper started for attempt {new_nonce} for pid {pid}")));
     let new_ready = ps_quote(
         &data
@@ -651,8 +679,8 @@ pub(crate) fn windows_helper_script(
          if ($null -eq $parent) {{ Log 'original app generation is unavailable; app remains open'; exit 1 }}\n\
          Set-Content -LiteralPath {g} -Value ((Get-Date -Format o) + ' ' + {started})\n\
          {control}\
-         $backup = Join-Path {l} ('previous-' + {new_nonce} + '.exe')\n\
-         $failed = Join-Path {l} ('failed-' + {new_nonce} + '.exe')\n\
+         $backup = [IO.Path]::Combine({l}, ('previous-' + {new_nonce} + '.exe'))\n\
+         $failed = [IO.Path]::Combine({l}, ('failed-' + {new_nonce} + '.exe'))\n\
          if ({s} -like '*-Setup.exe' -or {s} -like '*-setup.exe') {{\n\
              if (Test-Path -LiteralPath $backup) {{ Log 'attempt backup already exists; update stopped'; Confirm-Previous 'reopening unchanged build'; exit 1 }}\n\
              $mutation = Claim-Profile\n\
@@ -669,7 +697,7 @@ pub(crate) fn windows_helper_script(
              try {{ $p = Start-Process -FilePath {s} -ArgumentList '/S', '/UPDATE' -Wait -PassThru -ErrorAction Stop }} catch {{ Log ('installer launch failed: ' + $_) }}\n\
              if ($null -ne $p) {{ Log ('installer exit code ' + $p.ExitCode) }}\n\
              if ($null -ne $p -and $p.ExitCode -eq 0) {{\n\
-                 $expected = Get-Content -LiteralPath (Join-Path {l} 'VERSION') -ErrorAction SilentlyContinue | Select-Object -First 1\n\
+                 $expected = Get-Content -LiteralPath ([IO.Path]::Combine({l}, 'VERSION')) -ErrorAction SilentlyContinue | Select-Object -First 1\n\
                  $actual = (Get-Item -LiteralPath {t} -ErrorAction SilentlyContinue).VersionInfo.ProductVersion\n\
                  if ($expected -and $actual -and $expected.Trim() -eq $actual.Trim()) {{\n\
                      Log ('verified installed version ' + $actual)\n\
@@ -1811,6 +1839,8 @@ fn stage_non_macos_download(data: &Path, version: &str, url: &str, bytes: &[u8])
 /// outside every job Consilium is in and needs no breakaway (which that job refuses).
 #[cfg(any(windows, test))]
 fn wmi_launch_script(powershell: &Path, helper: &Path) -> String {
+    let powershell = windows_script_path(powershell);
+    let helper = windows_script_path(helper);
     let line = format!(
         "\"{}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
         powershell.display(), helper.display()
@@ -1916,7 +1946,7 @@ pub(crate) fn start_windows_helper(helper: &Path, launcher: &Path) -> Result<u32
 
 #[cfg(any(windows, test))]
 fn windows_helper_bootstrap(handoff: &str, log: &Path) -> String {
-    let log = ps_quote(log);
+    let log = ps_quote(&windows_script_path(log));
     format!(
         "$ErrorActionPreference = 'Stop'\n\
          function Bootstrap-Log($m) {{\n\
@@ -2348,6 +2378,35 @@ mod tests {
         assert!(setup.trim_end().ends_with("Release-Installation $installation }"));
     }
 
+    #[test]
+    fn windows_helper_uses_powershell_51_safe_paths() {
+        let data = Path::new(r"\\?\C:\ConsiliumTest\profile");
+        let script = windows_helper_script(
+            9,
+            Path::new(r"\\?\C:\ConsiliumTest\profile\update\next\consilium.exe"),
+            Path::new(r"\\?\C:\ConsiliumTest\installed\Consilium.exe"),
+            Path::new(r"\\?\C:\ConsiliumTest\profile\update\next"),
+            Path::new(r"\\?\C:\ConsiliumTest\profile\update\install.log"),
+            WindowsStartup::new(
+                data,
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222",
+                1,
+                "dummy-digest",
+            ),
+        );
+        assert!(!script.contains(r"\\?\"), "{script}");
+        assert!(!script.contains("Join-Path"), "{script}");
+        assert!(script.contains("$temporaryReady = [IO.Path]::Combine("));
+
+        let launcher = wmi_launch_script(
+            Path::new(r"\\?\C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            Path::new(r"\\?\C:\ConsiliumTest\profile\watchdog\startup-n\install-helper.ps1"),
+        );
+        assert!(!launcher.contains(r"\\?\"), "{launcher}");
+        assert!(launcher.contains(r#"-File "C:\ConsiliumTest\profile\watchdog\startup-n\install-helper.ps1""#));
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_helper_is_valid_powershell() {
@@ -2658,6 +2717,60 @@ mod tests {
             fn diagnostics(&self) -> String {
                 std::fs::read_to_string(&self.log).unwrap_or_default()
             }
+        }
+
+        #[test]
+        fn verbatim_profile_readiness_is_accepted_by_rust() {
+            let fixture = Fixture::new();
+            let mut files = ControlFiles::new(&fixture);
+            files.data = std::fs::canonicalize(&files.data).unwrap();
+            assert!(files.data.to_string_lossy().starts_with(r"\\?\"));
+            files.ready = crate::windows_update::ready_path(&files.data, &files.nonce);
+            files.arm = crate::windows_update::arm_path(&files.data, &files.nonce);
+
+            let parent_pid = std::process::id();
+            let parent_ticks = crate::restart::windows::started_ticks(parent_pid).unwrap();
+            let mut startup = WindowsStartup::new(
+                &files.data,
+                &files.nonce,
+                "22222222-2222-4222-8222-222222222222",
+                parent_ticks,
+                &files.digest,
+            );
+            startup.handoff_timeout = Duration::from_secs(3);
+            startup.parent_exit_timeout = Duration::from_millis(200);
+            let script = windows_helper_script(
+                parent_pid,
+                &files.staged,
+                &files.target,
+                &files.reserved,
+                &files.log,
+                startup,
+            );
+            assert!(!script.contains(r"\\?\"), "{script}");
+            assert!(!script.contains("Join-Path"), "{script}");
+
+            let mut helper = fixture.spawn(&script);
+            let helper_pid = helper.0.as_ref().unwrap().id();
+            let ready = crate::windows_update::wait_ready(
+                &files.data,
+                &files.nonce,
+                helper_pid,
+                parent_ticks,
+            )
+            .expect("Rust must accept the PowerShell 5.1 readiness record");
+            assert_eq!(ready.helper_pid, helper_pid);
+            assert_eq!(ready.parent_pid, parent_pid);
+            crate::windows_update::arm(&files.data, &ready).unwrap();
+
+            let output = helper.finish();
+            assert!(!output.status.success());
+            assert!(
+                files.diagnostics().contains("original app still running"),
+                "{}",
+                files.diagnostics()
+            );
+            files.assert_preserved(b"stage");
         }
 
         #[test]
