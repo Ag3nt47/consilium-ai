@@ -750,7 +750,7 @@ mod tests {
 
         let asset_url = format!(
             "{PROTOCOL}://localhost/{}",
-            opened.url.unwrap().replace("index.html", "assets/app.js")
+            route.replace("index.html", "assets/app.js")
         );
         let asset = protocol(
             tauri::http::Request::builder()
