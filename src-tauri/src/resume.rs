@@ -319,9 +319,16 @@ impl Journal {
     /// Writes the next turn and any admitted peer receipts in one replacement. When catching up,
     /// the previous turn stays on disk until that same write installs the replacement.
     pub(crate) fn begin_scoped(&self, mut p: Pending, previous_turn: Option<&str>) -> std::io::Result<()> {
-        let saved = self.update_with_save_result(|state| {
-            if let Some(previous) = state.turns.get(&p.conversation).filter(|old| previous_turn == Some(old.turn.as_str())) {
-                p.inherit_recovery_scope(previous);
+        let (prepared, saved) = self.update_with_save_result(|state| {
+            if let Some(previous) = state.turns.get(&p.conversation).filter(|old| old.turn != p.turn) {
+                if previous_turn == Some(previous.turn.as_str()) {
+                    p.inherit_recovery_scope(previous);
+                } else if previous.dispatch_start.is_some() {
+                    return (Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "the saved predecessor must be recovered before replacing its dispatches",
+                    )), false);
+                }
             }
             p.remember_dispatches();
             state.remember_peer_receipts(&p.conversation, &p.dispatches);
@@ -332,8 +339,9 @@ impl Journal {
                     hook();
                 }
             }
-            ((), true)
-        }).1;
+            (Ok(()), true)
+        });
+        let saved = prepared.and(saved);
         #[cfg(test)]
         if previous_turn.is_some() && saved.is_err() {
             if let Some(hook) = self.on_failed_handoff_save.lock().unwrap().as_mut() {
@@ -356,10 +364,10 @@ impl Journal {
         self.read().turns.contains_key(conversation)
     }
 
-    /// Read after taking the conversation turn lock so an idle Signal send can pick up a
-    /// persisted predecessor whose live worker could not save its catch-up replacement.
-    pub(crate) fn pending_with_dispatches(&self, conversation: &str) -> Option<Pending> {
-        self.read().turns.remove(conversation).filter(|pending| pending.dispatch_start.is_some())
+    /// Read under the conversation turn lock before a replacement reads its predecessor's
+    /// recovery scope. The saved entry can outlive its worker if a handoff write fails.
+    pub(crate) fn pending(&self, conversation: &str) -> Option<Pending> {
+        self.read().turns.remove(conversation)
     }
 
     /// Conversations with a turn recorded as in progress.
@@ -532,6 +540,27 @@ mod tests {
         j.begin(new.clone());
         j.finish("c", &old.turn);
         assert_eq!(Journal::load(path.clone()).interrupted().0[0].turn, new.turn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_scoped_predecessor_cannot_be_replaced_without_its_turn_id() {
+        let path = temp();
+        let journal = Journal::load(path.clone());
+        let mut old = Pending::new("c", vec!["gpt".into()], 1);
+        old.dispatch_start = Some(1);
+        journal.begin(old.clone());
+        let mut next = Pending::new("c", vec!["gpt".into()], 1);
+        next.dispatch_start = Some(2);
+
+        let failure = journal.begin_scoped(next.clone(), Some("stale-turn")).unwrap_err();
+        assert_eq!(failure.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(journal.pending("c"), Some(old.clone()));
+
+        journal.begin_scoped(next.clone(), Some(&old.turn)).unwrap();
+        let saved = journal.pending("c").unwrap();
+        assert_eq!(saved.turn, next.turn);
+        assert_eq!(saved.dispatch_start, Some(1));
         let _ = std::fs::remove_file(path);
     }
 

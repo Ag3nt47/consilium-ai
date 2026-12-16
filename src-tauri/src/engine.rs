@@ -469,9 +469,8 @@ impl Engine {
             ));
         }
         let dispatch = Dispatch::from(&event);
-        let routed = !targets.is_empty() && (event.signal_group.is_some()
-            || (event.trigger.is_some() && dispatch.comes_from_signal(&self.store.load(id)?)));
-        let require_saved = routed && dispatch.is_peer_receipt();
+        let require_saved = !targets.is_empty() && dispatch.is_peer_receipt()
+            && dispatch.comes_from_signal(&self.store.load(id)?);
         let mut tried: Option<String> = None;
         loop {
             let mut running = self.running.lock().unwrap();
@@ -519,22 +518,9 @@ impl Engine {
             if targets.is_empty() {
                 return Ok(event);
             }
-            let mut pending = Pending::for_event(id, targets, rounds, &event);
-            // A failed catch-up can release its runtime lock but retain its saved turn. Recover
-            // any remaining Signal work before this new send replaces that turn and its cursor.
-            let previous = if routed { self.journal.pending_with_dispatches(id) } else { None };
-            let cursor = match &previous {
-                Some(previous) => self.recover_signal_dispatches(&mut pending, Some(previous), Some(event.seq)),
-                None => Ok(event.seq),
-            };
-            let begun = cursor.and_then(|cursor| self.begin_from(
-                &mut running,
-                pending,
-                lock,
-                cursor,
-                previous.as_ref().map(|pending| pending.turn.as_str()),
-                require_saved || previous.is_some(),
-            ));
+            let begun = self.begin_from(
+                &mut running, Pending::for_event(id, targets, rounds, &event), lock, event.seq, None, require_saved,
+            );
             if let Err(error) = begun {
                 self.mine.lock().unwrap().remove(&event.id);
                 if require_saved {
@@ -708,7 +694,9 @@ impl Engine {
             // only answers produced after this fresh start consume the new linked budget.
             let cursor = self.store.last_seq(id).max(event.seq);
             pending.after = Some(cursor);
-            self.begin(&mut running, pending, lock, cursor);
+            if let Err(error) = self.begin(&mut running, pending, lock, cursor) {
+                eprintln!("linked council turn: {error}");
+            }
             return;
         }
     }
@@ -816,22 +804,38 @@ impl Engine {
 
     /// Sets up the turn `pending` and runs it in the background. `cursor` is the newest event it
     /// has taken into account; messages from the other process after it are joined in by `watch`.
-    fn begin(self: &Arc<Self>, running: &mut HashMap<String, Running>, pending: Pending, lock: Arc<TurnLock>, cursor: u64) {
-        let _ = self.begin_from(running, pending, lock, cursor, None, false);
-    }
-
-    fn begin_from(
+    fn begin(
         self: &Arc<Self>,
         running: &mut HashMap<String, Running>,
         pending: Pending,
         lock: Arc<TurnLock>,
         cursor: u64,
+    ) -> Result<(), String> {
+        self.begin_from(running, pending, lock, cursor, None, false)
+    }
+
+    fn begin_from(
+        self: &Arc<Self>,
+        running: &mut HashMap<String, Running>,
+        mut pending: Pending,
+        lock: Arc<TurnLock>,
+        cursor: u64,
         previous_turn: Option<&str>,
         require_saved: bool,
     ) -> Result<(), String> {
+        // Every start owns the conversation turn lock here. A failed handoff can leave a saved
+        // predecessor behind, regardless of what finally starts the replacement turn.
+        let previous = self.journal.pending(&pending.conversation)
+            .filter(|previous| previous.turn != pending.turn && previous.dispatch_start.is_some());
+        if let Some(previous) = &previous {
+            self.recover_signal_dispatches(&mut pending, Some(previous), Some(cursor))?;
+        }
+        let previous_turn = previous.as_ref().map(|previous| previous.turn.as_str()).or(previous_turn);
         let host = (self.make_host)(self, &pending);
         let saved = self.journal.begin_scoped(pending.clone(), previous_turn);
-        if require_saved {
+        if previous_turn.is_some() || saved.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) {
+            saved.map_err(|error| format!("couldn't persist the recovered council dispatch: {error}"))?;
+        } else if require_saved {
             saved.map_err(|error| format!("couldn't persist the linked Signal receipt dispatch: {error}"))?;
         }
         let turn = council::Turn {
@@ -868,7 +872,6 @@ impl Engine {
         live.council.run().await;
         // Messages from the other process that arrived as the turn was ending get a turn of their own,
         // before the conversation is let go.
-        let mut handoff_failed = false;
         if !live.token.is_cancelled() {
             let (unanswered, cursor) = {
                 let c = live.cursor.lock().unwrap();
@@ -886,10 +889,7 @@ impl Engine {
                     true,
                 ) {
                     Ok(()) => return,
-                    Err(error) => {
-                        handoff_failed = true;
-                        eprintln!("council catch-up handoff: {error}");
-                    }
+                    Err(error) => eprintln!("council catch-up handoff: {error}"),
                 }
             }
         }
@@ -909,7 +909,7 @@ impl Engine {
         let (late, last) = self.sent_elsewhere(&conv, cursor);
         let next = self.pending_for_messages(&conv, &late, pending.rounds);
         if next.targets.is_empty() || (late.iter().any(|m| self.answered(&conv, m.seq))
-            && !(handoff_failed && self.has_unanswered_signal_dispatches(&next)))
+            && !self.has_unanswered_signal_dispatches(&next))
         {
             self.journal.finish(&conv, &pending.turn);
             return;
@@ -1181,7 +1181,7 @@ impl Engine {
     }
 
     /// The previous worker can finish its own response after a newly queued Signal request.
-    /// If a handoff save failed, that response cannot prove the queued request was answered.
+    /// A later unrelated response cannot prove that the queued request was answered.
     fn has_unanswered_signal_dispatches(&self, pending: &Pending) -> bool {
         let events = self.store.load(&pending.conversation).unwrap_or_default();
         pending.dispatches.iter().any(|(agent, queue)| queue.iter().any(|dispatch| {
@@ -1289,7 +1289,9 @@ impl Engine {
             return;
         }
         if let Some(lock) = self.store.try_turn_lock(conv) {
-            self.begin(&mut running, pending, Arc::new(lock), last);
+            if let Err(error) = self.begin(&mut running, pending, Arc::new(lock), last) {
+                eprintln!("council turn after deletion: {error}");
+            }
         }
     }
 
@@ -1428,15 +1430,15 @@ impl Engine {
                 "Couldn't resume the AIs' turn after two tries. Send your message again to continue.",
             );
         }
-        for mut p in resume {
+        for p in resume {
             if self.store.meta(&p.conversation).is_err() {
                 self.journal.finish(&p.conversation, &p.turn);
                 continue;
             }
             let Some(lock) = self.store.try_turn_lock(&p.conversation) else { continue };
+            // A process may have finished or replaced this snapshot before we took its turn lock.
+            let Some(mut p) = self.journal.pending(&p.conversation).filter(|current| current.turn == p.turn) else { continue };
             if p.turn.is_empty() {
-                // Recorded by a version without turn ids.
-                self.journal.finish(&p.conversation, "");
                 p.turn = uuid::Uuid::new_v4().to_string();
             }
             let _ = self.note(
@@ -1455,7 +1457,9 @@ don't repeat changes that are already made.",
             // this snapshot remain visible to the watcher.
             let cursor = self.recover_signal_dispatches(&mut p, None, None)
                 .unwrap_or_else(|_| self.store.last_seq(&p.conversation));
-            self.begin(&mut running, p, Arc::new(lock), cursor);
+            if let Err(error) = self.begin(&mut running, p, Arc::new(lock), cursor) {
+                eprintln!("council turn resumption: {error}");
+            }
         }
     }
 
@@ -1465,7 +1469,7 @@ don't repeat changes that are already made.",
         previous: Option<&Pending>,
         through: Option<u64>,
     ) -> Result<u64, String> {
-        if pending.dispatch_start.is_none() {
+        if pending.dispatch_start.is_none() && previous.is_none() {
             return Ok(self.store.last_seq(&pending.conversation));
         }
         let mut events = self.store.load(&pending.conversation)?;
@@ -1559,7 +1563,7 @@ don't repeat changes that are already made.",
             return Ok(Some(event));
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(Some(event)) };
-        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &event), Arc::new(lock), event.seq);
+        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &event), Arc::new(lock), event.seq)?;
         Ok(Some(event))
     }
 
@@ -1600,7 +1604,7 @@ don't repeat changes that are already made.",
             return Ok(Some(event));
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(Some(event)) };
-        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &event), Arc::new(lock), event.seq);
+        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &event), Arc::new(lock), event.seq)?;
         Ok(Some(event))
     }
 
@@ -1628,7 +1632,7 @@ don't repeat changes that are already made.",
             return Ok(e);
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(e) };
-        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &e), Arc::new(lock), e.seq);
+        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &e), Arc::new(lock), e.seq)?;
         Ok(e)
     }
 
@@ -2742,6 +2746,12 @@ mod tests {
                     &conversation, targets, "Group B", vec![], Some("Signal"), None,
                     DeliveryContext { trigger: None, signal_group: Some("B=".into()) },
                 ).unwrap();
+                if append_during_release {
+                    store.append_imported(
+                        &conversation, "claude", "message", vec![], "Unrelated peer reply",
+                        Some("Peer".into()), Some("ev:peer/unrelated-output".into()),
+                    ).unwrap();
+                }
                 filed.send(second).unwrap();
             }
         };
@@ -2785,15 +2795,38 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn failed_atomic_catch_up_handoff_never_runs_an_unjournaled_successor() {
-        recover_failed_catch_up_handoff(true).await;
+        recover_failed_catch_up_handoff(HandoffRetry::Restart).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn same_owner_signal_ingress_recovers_failed_catch_up_without_losing_either_scope() {
-        recover_failed_catch_up_handoff(false).await;
+        recover_failed_catch_up_handoff(HandoffRetry::Signal).await;
     }
 
-    async fn recover_failed_catch_up_handoff(restart_before_retry: bool) {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_owner_desktop_ingress_recovers_failed_catch_up_without_losing_either_scope() {
+        recover_failed_catch_up_handoff(HandoffRetry::Desktop).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_owner_command_receipt_recovers_failed_catch_up_without_losing_either_scope() {
+        recover_failed_catch_up_handoff(HandoffRetry::CommandReceipt).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn generated_council_turn_recovers_a_saved_signal_predecessor() {
+        recover_failed_catch_up_handoff(HandoffRetry::CouncilNote).await;
+    }
+
+    enum HandoffRetry {
+        Restart,
+        Signal,
+        Desktop,
+        CommandReceipt,
+        CouncilNote,
+    }
+
+    async fn recover_failed_catch_up_handoff(retry: HandoffRetry) {
         let dir = std::env::temp_dir().join(format!(
             "consilium-catch-up-save-failure-{}",
             uuid::Uuid::new_v4()
@@ -2861,25 +2894,48 @@ mod tests {
         std::fs::remove_dir(&turns_path).unwrap();
         std::fs::rename(&backup, &turns_path).unwrap();
         assert!(app.journal.has_pending(&conversation));
-        let (app, third) = if restart_before_retry {
-            drop(app);
-            let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
-            restarted.resume_interrupted(Some(&conversation));
-            (restarted, None)
-        } else {
-            let third = app.send_signal_message(&conversation, "Group C", vec![], targets, "C=").unwrap();
-            (app, Some(third))
+        let (app, third) = match retry {
+            HandoffRetry::Restart => {
+                drop(app);
+                let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+                restarted.resume_interrupted(Some(&conversation));
+                (restarted, None)
+            }
+            HandoffRetry::Signal => {
+                let third = app.send_signal_message(&conversation, "Group C", vec![], targets, "C=").unwrap();
+                (app, Some(third))
+            }
+            HandoffRetry::Desktop => {
+                let third = app.send(&conversation, "Desktop request", targets, 1).unwrap();
+                (app, Some(third))
+            }
+            HandoffRetry::CommandReceipt => {
+                let suggestion = app.store.append(&conversation, "gpt", "message", vec![], "Command suggestion").unwrap();
+                let report = crate::runcmd::report("ChatGPT", &suggestion.id, 0, &crate::runcmd::Outcome {
+                    code: Some(0), output: "checked".into(), elapsed: Duration::ZERO, timed_out: false,
+                }, false);
+                let third = app.send_command_result(&conversation, &report, targets, &suggestion.id).unwrap();
+                assert_eq!(third.trigger.as_deref(), Some(suggestion.id.as_str()));
+                assert!(!Dispatch::from(&third).comes_from_signal(&app.store.load(&conversation).unwrap()));
+                (app, Some(third))
+            }
+            HandoffRetry::CouncilNote => {
+                let third = app.note_for_targets(&conversation, "Resume the pending task", targets).unwrap();
+                (app, Some(third))
+            }
         };
         let requests: Vec<_> = [&first, &second].into_iter().chain(third.as_ref()).collect();
         until_scoped_replies_settled(&app, &conversation, &requests).await;
         let events = app.store.load(&conversation).unwrap();
         let replies: Vec<_> = events.iter()
-            .filter(|event| event.sender == "gpt" && event.kind == "message")
+            .filter(|event| event.sender == "gpt" && event.kind == "message" && event.text != "Command suggestion")
             .collect();
         assert_eq!(replies.len(), requests.len());
         for (reply, request) in replies.into_iter().zip(requests) {
             assert_eq!(reply.trigger.as_deref(), Some(request.id.as_str()));
-            assert!(reply.text.ends_with(&request.text));
+            if request.kind == "message" {
+                assert!(reply.text.ends_with(&request.text));
+            }
         }
         let _ = std::fs::remove_dir_all(dir);
     }
