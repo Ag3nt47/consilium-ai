@@ -65,11 +65,13 @@ pub(crate) struct Watch {
     last_check: Option<Instant>,
     /// Computers whose queue was reported as backed up and not yet as drained.
     backed_up: std::collections::HashSet<String>,
+    /// The link was switched off: the quiet period starts again when it comes back on.
+    quiet_on_return: bool,
 }
 
 impl Watch {
     pub(crate) fn new(now: Instant) -> Self {
-        Self { baseline: None, pending: HashMap::new(), quiet_until: now + STARTUP_QUIET, last_check: None, backed_up: Default::default() }
+        Self { baseline: None, pending: HashMap::new(), quiet_until: now + STARTUP_QUIET, last_check: None, backed_up: Default::default(), quiet_on_return: false }
     }
 
     /// Whether it is time to look at the link again.
@@ -87,10 +89,13 @@ impl Watch {
             // Switched off or nothing paired: the human did that, so it isn't news. Start quiet
             // again when it comes back.
             if self.baseline.take().is_some() {
-                self.quiet_until = now + STARTUP_QUIET;
+                self.quiet_on_return = true;
             }
             self.pending.clear();
             return Vec::new();
+        }
+        if std::mem::take(&mut self.quiet_on_return) {
+            self.quiet_until = now + STARTUP_QUIET;
         }
         let current: HashMap<String, bool> = snap.members.iter().map(|m| (m.id.clone(), m.connected)).collect();
         if self.baseline.is_none() || now < self.quiet_until {
