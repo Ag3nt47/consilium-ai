@@ -232,6 +232,22 @@ const literal = value => JSON.stringify(value).replace(/[<>\b\f\n\r\t\0\u2028\u2
 async function click(selector) {
   await evaluate(`(() => {const element=document.querySelector(${literal(selector)});if(!element || !element.checkVisibility() || element.disabled) throw Error("Unclickable "+${literal(selector)});element.click();})()`);
 }
+async function center(selector) {
+  return evaluate("(() => { const rect = document.querySelector(" + literal(selector) + ").getBoundingClientRect();" +
+    "return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; })()");
+}
+async function move(point) {
+  await page.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+}
+async function mouseClick(point) {
+  await page.call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...point });
+  await page.call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...point });
+}
+async function key(key, windowsVirtualKeyCode, text) {
+  const event = { key, code: key === " " ? "Space" : key, windowsVirtualKeyCode };
+  await page.call("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...event, text });
+  await page.call("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+}
 async function navigate(width,height,count,autoContinue=true) {
   await page.call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
   await page.call("Page.navigate",{url:`${origin}${fixturePath}?members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}`});
@@ -388,6 +404,83 @@ try {
 
   // Start from a fresh empty conversation: no message, command box, or draft is required.
   await navigate(1000,700,4);
+  const settingsTrigger = ".agent-gpt .council-name-trigger";
+  const settingsPanel = ".council-control-panel";
+  await check("council-card-hover-stays-open-across-the-gap-for-the-nested-model-picker", async () => {
+    await move(await center(".agent-gpt .dot"));
+    await until("document.querySelector('.council-control-panel')");
+    const animation = await evaluate("({ panel: getComputedStyle(document.querySelector('.council-control-panel')).animationName," +
+      "connector: getComputedStyle(document.querySelector('.council-control-popover'), '::before').animationName," +
+      "heading: document.querySelector('.council-control-panel .card-writing-reserve')?.textContent," +
+      "focusStolen: document.activeElement.closest('.council-control-panel') !== null," +
+      "legacyTrigger: !!document.querySelector('.council-control-trigger') })");
+    assert.deepEqual(animation, {
+      panel: "council-panel-open", connector: "chooser-link-side", heading: "ChatGPT settings", focusStolen: false, legacyTrigger: false,
+    });
+    await until("getComputedStyle(document.querySelector('.council-control-panel')).clipPath === 'none'");
+    const gap = await evaluate("(() => { const card = document.querySelector('.agent-gpt').getBoundingClientRect();" +
+      "const panel = document.querySelector('.council-control-panel').getBoundingClientRect();" +
+      "return { x: (card.right + panel.left) / 2, y: panel.top + 20 }; })()");
+    const modelAction = await center(".council-control-action.model-picker-btn");
+    await move(gap);
+    await delay(80);
+    await move(modelAction);
+    await delay(380);
+    assert.equal(await evaluate("document.querySelectorAll('.council-control-action').length"), 3);
+    await mouseClick(modelAction);
+    await until("document.querySelector('.picker-popover.model-popover') && document.querySelector('.council-control-panel')");
+    await key("Escape", 27);
+    await until("!document.querySelector('.picker-popover.model-popover') && document.querySelector('.council-control-panel')");
+    await key("Escape", 27);
+    await until("!document.querySelector(" + literal(settingsPanel) + ") && document.activeElement.matches(" + literal(settingsTrigger) + ")");
+    await move({ x: 970, y: 40 });
+    await move(await center(".agent-gpt .dot"));
+    await until("document.querySelector('.council-control-panel')");
+    await move({ x: 970, y: 40 });
+    await until("!document.querySelector('.council-control-panel')");
+    return animation;
+  });
+
+  await check("council-settings-keyboard-focus-and-nested-picker", async () => {
+    await evaluate("document.querySelector(" + literal(settingsTrigger) + ").focus()");
+    await key("Enter", 13, "\r");
+    await until("document.activeElement.matches('.council-control-action.power')");
+    await click(".council-control-action.model-picker-btn");
+    await until("document.querySelector('.picker-popover.model-popover')");
+    await key("Escape", 27);
+    await until("!document.querySelector('.picker-popover.model-popover') && document.querySelector('.council-control-panel')");
+    await key("Escape", 27);
+    await until("!document.querySelector(" + literal(settingsPanel) + ") && document.activeElement.matches(" + literal(settingsTrigger) + ")");
+    await key(" ", 32, " ");
+    await until("document.activeElement.matches('.council-control-action.power')");
+    await key("Escape", 27);
+    await until("!document.querySelector('.council-control-panel')");
+    return { activatedWithEnterAndSpace: true, focusReturned: true, pickerDismissedFirst: true };
+  });
+
+  await check("council-settings-touch-and-reduced-motion", async () => {
+    await page.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await page.call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    try {
+      await page.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [await center(settingsTrigger)] });
+      await page.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await until("document.querySelector('.council-control-panel')");
+      const metrics = await evaluate("({ panel: getComputedStyle(document.querySelector('.council-control-panel')).animationName," +
+        "connector: getComputedStyle(document.querySelector('.council-control-popover'), '::before').animationName," +
+        "typed: !!document.querySelector('.council-control-panel .card-writing')," +
+        "options: Array.from(document.querySelectorAll('.council-control-action'), button => button.getAttribute('aria-label')) })");
+      assert.deepEqual(metrics, { panel: "none", connector: "none", typed: false,
+        options: ["Stop ChatGPT in this chat", "Model picker for ChatGPT", "Access picker for ChatGPT"] });
+      await page.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 970, y: 40 }] });
+      await page.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await until("!document.querySelector('.council-control-panel')");
+      return metrics;
+    } finally {
+      await page.call("Emulation.setTouchEmulationEnabled", { enabled: false });
+      await page.call("Emulation.setEmulatedMedia", { features: [] });
+    }
+  });
+
   await check("autorun-off-is-available-with-empty-conversation",async()=>{
     const metrics=await evaluate(`({offVisible:document.querySelector('.autorun-off').checkVisibility(),pressed:document.querySelector('.autorun-off').getAttribute('aria-pressed'),messages:document.querySelectorAll('.messages .msg').length,draft:document.querySelector('.composer-row textarea').value,sendDisabled:document.querySelector('.composer-row .primary').disabled,waitingBoxes:document.querySelectorAll('.autorun-chat').length,settings:window.fixture.settings,commands:window.fixture.commands})`);
     assert.equal(metrics.offVisible,true);assert.equal(metrics.messages,0);assert.equal(metrics.draft,"");
