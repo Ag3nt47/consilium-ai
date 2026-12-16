@@ -2725,8 +2725,8 @@ mod tests {
             let mut files = ControlFiles::new(&fixture);
             files.data = std::fs::canonicalize(&files.data).unwrap();
             assert!(files.data.to_string_lossy().starts_with(r"\\?\"));
-            files.ready = crate::windows_update::ready_path(&files.data, &files.nonce);
-            files.arm = crate::windows_update::arm_path(&files.data, &files.nonce);
+            files.ready = windows::ready_path(&files.data, &files.nonce);
+            files.arm = windows::arm_path(&files.data, &files.nonce);
 
             let parent_pid = std::process::id();
             let parent_ticks = crate::restart::windows::started_ticks(parent_pid).unwrap();
@@ -2752,7 +2752,7 @@ mod tests {
 
             let mut helper = fixture.spawn(&script);
             let helper_pid = helper.0.as_ref().unwrap().id();
-            let ready = crate::windows_update::wait_ready(
+            let ready = windows::wait_ready(
                 &files.data,
                 &files.nonce,
                 helper_pid,
@@ -2761,7 +2761,7 @@ mod tests {
             .expect("Rust must accept the PowerShell 5.1 readiness record");
             assert_eq!(ready.helper_pid, helper_pid);
             assert_eq!(ready.parent_pid, parent_pid);
-            crate::windows_update::arm(&files.data, &ready).unwrap();
+            windows::arm(&files.data, &ready).unwrap();
 
             let output = helper.finish();
             assert!(!output.status.success());
