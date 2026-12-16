@@ -1366,7 +1366,7 @@ mod tests {
             frames.borrow_mut().push(group_send_params(group, text, files));
             Ok(())
         };
-        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
 
         let source = concat!(
             "Checking service health.\n",
@@ -1386,7 +1386,7 @@ mod tests {
         assert!(crate::runcmd::shell_for(&blocks[0].lang).is_some());
         assert!(blocks[0].code.contains("echo private_two"));
 
-        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
         let payloads = frames.into_inner();
         assert_eq!(payloads.len(), 1);
         assert_eq!(payloads[0]["groupId"], "CLAUDE=");
