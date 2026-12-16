@@ -836,16 +836,23 @@ impl Engine {
         // before the conversation is let go.
         if !live.token.is_cancelled() {
             let (unanswered, cursor) = {
-                let mut c = live.cursor.lock().unwrap();
-                let (messages, last) = self.sent_elsewhere(&conv, *c);
-                *c = last;
-                (messages, last)
+                let c = live.cursor.lock().unwrap();
+                self.sent_elsewhere(&conv, *c)
             };
             let next = self.pending_for_messages(&conv, &unanswered, pending.rounds);
             let mut running = self.running.lock().unwrap();
             if !next.targets.is_empty() && running.get(&conv).is_some_and(|r| r.turn == pending.turn) {
-                let _ = self.begin_from(&mut running, next, live.lock.clone(), cursor, Some(&pending.turn), false);
-                return;
+                match self.begin_from(
+                    &mut running,
+                    next,
+                    live.lock.clone(),
+                    cursor,
+                    Some(&pending.turn),
+                    true,
+                ) {
+                    Ok(()) => return,
+                    Err(error) => eprintln!("council catch-up handoff: {error}"),
+                }
             }
         }
         let cursor = *live.cursor.lock().unwrap();
@@ -874,7 +881,16 @@ impl Engine {
         }
         if let Some(lock) = self.store.try_turn_lock(&conv) {
             let previous = (!stopped).then_some(pending.turn.as_str());
-            let _ = self.begin_from(&mut running, next, Arc::new(lock), last, previous, false);
+            if let Err(error) = self.begin_from(
+                &mut running,
+                next,
+                Arc::new(lock),
+                last,
+                previous,
+                previous.is_some(),
+            ) {
+                eprintln!("late council catch-up handoff: {error}");
+            }
         }
     }
 
@@ -2681,6 +2697,86 @@ mod tests {
             .map(|event| event.trigger.as_deref())
             .collect();
         assert_eq!(replies, vec![Some(first.id.as_str()), Some(second.id.as_str())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_atomic_catch_up_handoff_never_runs_an_unjournaled_successor() {
+        let dir = std::env::temp_dir().join(format!(
+            "consilium-catch-up-save-failure-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        let app = manual_echo_engine(&dir, Arc::new(Echo { delay: 250 }));
+        let conversation = app.store.create("Catch-up save failure").unwrap().id;
+        let targets = vec!["gpt".into()];
+        let first = app
+            .send_signal_message(
+                &conversation,
+                "Group A",
+                vec![],
+                targets.clone(),
+                "A=",
+            )
+            .unwrap();
+        assert!(app.busy(&conversation));
+        let second = app
+            .store
+            .append_human_with_context(
+                &conversation,
+                targets,
+                "Group B",
+                vec![],
+                Some("Signal"),
+                None,
+                DeliveryContext {
+                    trigger: None,
+                    signal_group: Some("B=".into()),
+                },
+            )
+            .unwrap();
+
+        let turns_path = dir.join("turns.json");
+        let backup = dir.join("turns-before-failed-handoff.json");
+        app.journal.before_handoff_save_for_test({
+            let turns_path = turns_path.clone();
+            let backup = backup.clone();
+            move || {
+                std::fs::rename(&turns_path, &backup).unwrap();
+                std::fs::create_dir(&turns_path).unwrap();
+            }
+        });
+        until_idle(&[&app], &conversation).await;
+        let events = app.store.load(&conversation).unwrap();
+        assert!(events.iter().any(|event| {
+            event.sender == "gpt" && event.trigger.as_deref() == Some(first.id.as_str())
+        }));
+        assert!(
+            !events.iter().any(|event| {
+                event.sender == "gpt" && event.trigger.as_deref() == Some(second.id.as_str())
+            }),
+            "a worker ran even though its replacement journal was not durable"
+        );
+
+        std::fs::remove_dir(&turns_path).unwrap();
+        std::fs::rename(&backup, &turns_path).unwrap();
+        drop(app);
+        let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+        restarted.resume_interrupted(Some(&conversation));
+        until_idle(&[&restarted], &conversation).await;
+        let events = restarted.store.load(&conversation).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.sender == "gpt"
+                        && event.trigger.as_deref() == Some(second.id.as_str())
+                })
+                .count(),
+            1,
+            "restart did not recover the message whose handoff save failed"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
