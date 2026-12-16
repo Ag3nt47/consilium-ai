@@ -323,7 +323,7 @@ impl Engine {
     ) -> Result<Event, String> {
         if crate::peer_sync::is_mirror(id) {
             // Another computer owns this conversation: it records the message and answers.
-            if context.signal_group.is_some() || context.trigger.is_some() {
+            if context.signal_group.is_some() {
                 return Err("This routed message requires a conversation owned by this computer.".into());
             }
             if !attachments.is_empty() {
@@ -333,7 +333,13 @@ impl Engine {
             if text.is_empty() {
                 return Err("the message is empty".into());
             }
-            let event = crate::peer_sync::reply(id, text, &targets)?;
+            let event = match context.trigger.as_deref() {
+                Some(suggestion) if via.is_none() && source_event.is_none() => {
+                    crate::peer_sync::reply_with_command_receipt(id, text, &targets, suggestion)?
+                }
+                Some(_) => return Err("The peer command receipt must be recorded on its originating computer.".into()),
+                None => crate::peer_sync::reply(id, text, &targets)?,
+            };
             self.ui.event(&event);
             // That computer answers it, and so do this computer's AIs, here in the copy; their
             // answers go back to it (see `peer_sync`).

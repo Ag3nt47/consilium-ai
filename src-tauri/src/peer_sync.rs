@@ -444,8 +444,8 @@ struct PreparedAttachment {
 }
 
 /// Records a message typed in a mirror in the owner's conversation and runs its turn:
-/// (conversation, text, targets, sending computer's name, stable source event identity).
-type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str, &str, Vec<crate::attach::Attachment>) -> Result<Event, String> + Send + std::marker::Sync>;
+/// (conversation, text, targets, sending computer's name, stable source event identity, files, runner trigger).
+type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str, &str, Vec<crate::attach::Attachment>, Option<String>) -> Result<Event, String> + Send + std::marker::Sync>;
 
 /// Lets this computer's AIs answer a message filed from a linked computer:
 /// (conversation, the event, whether they may start a turn of their own). See `Engine::from_linked`.
@@ -673,9 +673,35 @@ impl Sync {
     /// Shows the human's `text` in `mirror` and returns it with the packet that carries it to
     /// the owning computer. Nothing runs here.
     fn reply(&self, mirror: &str, text: &str, targets: &[String]) -> Result<(Event, Value), String> {
+        self.reply_with_trigger(mirror, text, targets, None)
+    }
+
+    fn reply_with_command_receipt(
+        &self, mirror: &str, text: &str, targets: &[String], suggestion: &str,
+    ) -> Result<(Event, Value), String> {
+        if native_command_receipt_ref("human", "message", text, None) != Some(suggestion)
+            || !self.store.load(mirror)?.iter().any(|event| {
+                event.id == suggestion && event.via.is_none() && event.source_event.is_none()
+                    && event.sender != "human" && known_sender(&event.sender)
+                    && matches!(event.kind.as_str(), "message" | "error")
+            })
+        {
+            return Err("The command receipt does not match a local suggestion in this conversation.".into());
+        }
+        self.reply_with_trigger(mirror, text, targets, Some(suggestion))
+    }
+
+    fn reply_with_trigger(&self, mirror: &str, text: &str, targets: &[String], trigger: Option<&str>) -> Result<(Event, Value), String> {
         let (owner, conversation) = self.origin(mirror).ok_or("this isn't another computer's conversation")?;
-        let event = self.store.append_imported(mirror, "human", "message", targets.to_vec(), text, None, None)?;
-        self.track_pending_chat(&event)?;
+        let event = self.store.append_imported_with_trigger(
+            mirror, "human", "message", targets.to_vec(), text, None, None, trigger.map(str::to_string), None,
+        )?;
+        if let Err(error) = self.track_pending_chat(&event) {
+            if trigger.is_none() { return Err(error); }
+            // The local runner has already finished. Keep its durable receipt even if the
+            // admission checkpoint fails; reconnect can recover it from the journal.
+            self.retain_failed_chat(&event);
+        }
         self.reconciliation.changed(mirror);
         self.sent.lock().unwrap().push((mirror.to_string(), text.to_string()));
         // Sent here, so `outgoing` doesn't send it a second time when the window shows it.
@@ -689,7 +715,7 @@ impl Sync {
             to: targets.to_vec(),
             text: text.to_string(),
             via: None,
-            routing: ChatRouting::default(),
+            routing: ChatRouting::outgoing(&event, |id| Some(format!("ev:{}/{id}", self.me.lock().unwrap()))),
             owner: Some(owner),
             history: vec![],
             attachments: vec![],
@@ -707,7 +733,8 @@ impl Sync {
         // engine, its journal append, or a window callback.
         let _filing = self.reply_filing.lock().unwrap();
         let source = format!("ev:{}/{}", packet.node_id, shared.id);
-        if shared.owner.as_deref() != Some(self.me.lock().unwrap().as_str()) {
+        let me = self.me.lock().unwrap().clone();
+        if shared.owner.as_deref() != Some(me.as_str()) {
             return Ok(None);
         }
         let valid = shared.sender == "human"
@@ -727,11 +754,11 @@ impl Sync {
             self.discard_attachments(&packet.node_id, &shared.attachments);
             return Ok(None);
         }
-        {
+        let trigger = {
+            let journal = self.store.load_including_retracted(&shared.conversation)?;
             // A relay can fail after its append or the app can quit before the receipt save.
             // The journal proves the human message already exists: never invoke its AI wake again.
-            if let Some(event) = self.store.load_including_retracted(&shared.conversation)?.into_iter()
-                .find(|event| event.source_event.as_deref() == Some(source.as_str()))
+            if let Some(event) = journal.iter().find(|event| event.source_event.as_deref() == Some(source.as_str()))
             {
                 if event.sender != "human" || event.text.trim() != crate::redact::scrub(shared.text.trim()) {
                     return Err("relayed source identity disagrees with its journal message".into());
@@ -754,7 +781,24 @@ impl Sync {
                 return Ok(repaired);
             }
             if completed { return Err("completed linked reply is missing from its journal".into()); }
-        }
+            let trigger = shared.routing.trigger.as_deref().and_then(source_parts)
+                // The normal shell runner only runs local suggestions. An authenticated mirror
+                // may report its own command, never claim a command originated on another peer.
+                .filter(|(node, _)| *node == packet.node_id)
+                .and_then(|_| shared.routing.message_trigger_in(
+                    &shared.sender, &shared.text, shared.via.as_deref(), &source, &packet.node_id, &me, |_| None,
+                ));
+            if let Some(trigger) = trigger {
+                // Leave the application receipt pending when a drop/replay delivers the result
+                // before the suggestion. The owner can process later packets normally, and
+                // reconnect retries the original result without waking an ambiguous reply.
+                let Some(suggestion) = journal.iter().find(|event| event.source_event.as_deref() == Some(trigger.as_str())) else {
+                    return Ok(None);
+                };
+                (suggestion.sender != "human" && known_sender(&suggestion.sender) && suggestion.kind == "message")
+                    .then(|| suggestion.id.clone())
+            } else { None }
+        };
         // Not counted against the flood limit: the human's own messages can't be an AI loop, and
         // dropping one from a replayed backlog would lose it for good.
         {
@@ -767,9 +811,12 @@ impl Sync {
         }
         let relay = self.relay.get().ok_or("linked reply dispatch is not ready")?;
         let attachments = self.take_attachments(&packet.node_id, &shared.conversation, &shared.attachments)?;
-        let event = relay(&shared.conversation, shared.text.trim(), shared.to, computer, &source, attachments)?;
+        let event = relay(&shared.conversation, shared.text.trim(), shared.to, computer, &source, attachments, trigger.clone())?;
         if event.source_event.as_deref() != Some(source.as_str()) {
             return Err("linked reply dispatch did not preserve the original source".into());
+        }
+        if event.trigger != trigger {
+            return Err("linked reply dispatch did not preserve the command trigger".into());
         }
         self.verify_reply_files(&event, &shared.attachments)?;
         let mut mirrors = self.mirrors.lock().unwrap();
@@ -2542,8 +2589,9 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
         crate::prompt::set_here(&link.status().name);
     }
     let relaying = engine.clone();
-    let _ = s.relay.set(Box::new(move |conversation: &str, text: &str, targets: Vec<String>, computer: &str, source: &str, attachments: Vec<crate::attach::Attachment>| {
-        relaying.send_via_source(conversation, text, attachments, targets, 1, Some(computer), Some(source))
+    let _ = s.relay.set(Box::new(move |conversation: &str, text: &str, targets: Vec<String>, computer: &str, source: &str, attachments: Vec<crate::attach::Attachment>, trigger| {
+        relaying.send_with_delivery_context(conversation, text, attachments, targets, 1, Some(computer), Some(source),
+            crate::store::DeliveryContext { trigger, signal_group: None })
     }));
     let waking = engine.clone();
     let _ = s.wake.set(Box::new(
@@ -2841,6 +2889,20 @@ pub fn reply(conversation: &str, text: &str, targets: &[String]) -> Result<Event
     Ok(event)
 }
 
+/// Unlike a desktop reply, a completed local run must be recorded even during a link outage.
+pub(crate) fn reply_with_command_receipt(
+    conversation: &str, text: &str, targets: &[String], suggestion: &str,
+) -> Result<Event, String> {
+    let s = SYNC.get().ok_or("linking isn't running")?;
+    let (event, payload) = s.reply_with_command_receipt(conversation, text, targets, suggestion)?;
+    let owner = payload["owner"].as_str().unwrap_or_default().to_string();
+    let link = crate::link_handle().filter(|link| link.enabled() && link.has_peers());
+    if owner.is_empty() || !link.is_some_and(|link| link.send_to(&owner, PacketKind::Chat, payload).is_ok()) {
+        s.retain_failed_chat(&event);
+    }
+    Ok(event)
+}
+
 /// Sends the one network task board after a local mutation. `conversation` remains in the API so
 /// existing callers can identify where the human-facing status note originated.
 pub fn share_board(_conversation: &str) {
@@ -3078,7 +3140,7 @@ mod tests {
             let wakes = Arc::new(AtomicUsize::new(0));
             let called = wakes.clone();
             let written = owner_store.clone();
-            let _ = owner.relay.set(Box::new(move |id, text, to, computer, source, files| {
+            let _ = owner.relay.set(Box::new(move |id, text, to, computer, source, files, _trigger| {
                 assert_eq!(files.len(), 1);
                 assert!(crate::attach::for_transcript(&files, "gpt").contains("Native file contents for the owner's AI prompt"));
                 let event = written.append_with_attachments_via_source(id, to, text, files, Some(computer), Some(source))?;
@@ -3132,7 +3194,7 @@ mod tests {
         let conversation = store.create("File budgets").unwrap().id;
         let wakes = Arc::new(AtomicUsize::new(0));
         let called = wakes.clone();
-        let _ = owner.relay.set(Box::new(move |_, _, _, _, _, _| {
+        let _ = owner.relay.set(Box::new(move |_, _, _, _, _, _, _trigger| {
             called.fetch_add(1, Ordering::SeqCst);
             Err("dispatch must not run for incomplete files".into())
         }));
@@ -3204,7 +3266,7 @@ mod tests {
         let sync = Arc::new(Sync::new(store.clone(), &root));
         *sync.me.lock().unwrap() = "owner-node".into();
         let weak = Arc::downgrade(&sync);
-        let _ = sync.relay.set(Box::new(move |_, _, _, _, _, _| {
+        let _ = sync.relay.set(Box::new(move |_, _, _, _, _, _, _trigger| {
             assert!(weak.upgrade().unwrap().mirrors.try_lock().is_ok(), "the engine must not run under mirrors.lock");
             Err("injected failure before journal append".into())
         }));
@@ -3221,7 +3283,7 @@ mod tests {
         let wakes = Arc::new(AtomicUsize::new(0));
         let calls = wakes.clone();
         let written = store.clone();
-        let _ = restarted.relay.set(Box::new(move |id, text, to, computer, source, attachments| {
+        let _ = restarted.relay.set(Box::new(move |id, text, to, computer, source, attachments, _trigger| {
             calls.fetch_add(1, Ordering::SeqCst);
             written.append_with_attachments_via_source(id, to, text, attachments, Some(computer), Some(source))
         }));
@@ -3245,7 +3307,7 @@ mod tests {
         let wakes = Arc::new(AtomicUsize::new(0));
         let calls = wakes.clone();
         let written = store.clone();
-        let _ = sync.relay.set(Box::new(move |id, text, to, computer, source, attachments| {
+        let _ = sync.relay.set(Box::new(move |id, text, to, computer, source, attachments, _trigger| {
             written.append_with_attachments_via_source(id, to, text, attachments, Some(computer), Some(source))?;
             calls.fetch_add(1, Ordering::SeqCst);
             Err("injected failure after journal append".into())
@@ -3278,7 +3340,7 @@ mod tests {
             sync.save(&mirrors).unwrap();
         }
         let written = store.clone();
-        let _ = sync.relay.set(Box::new(move |id, text, to, computer, source, attachments| {
+        let _ = sync.relay.set(Box::new(move |id, text, to, computer, source, attachments, _trigger| {
             written.append_with_attachments_via_source(id, to, text, attachments, Some(computer), Some(source))
         }));
         let incoming = packet("mirror-node", "old-packet", serde_json::json!({
@@ -3785,7 +3847,7 @@ mod tests {
         *a.me.lock().unwrap() = "node-a".into();
         *b.me.lock().unwrap() = "node-b".into();
         let store = a.store.clone();
-        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>| {
+        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>, _trigger| {
             store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
         }));
 
@@ -3844,7 +3906,7 @@ mod tests {
         *a.me.lock().unwrap() = "node-a".into();
         *b.me.lock().unwrap() = "node-b".into();
         let store = a.store.clone();
-        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>| {
+        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>, _trigger| {
             store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
         }));
 
@@ -3988,6 +4050,78 @@ mod tests {
         let unverified = ChatRouting { trigger: None, signal_group: Some("fixture-agent-group".into()) };
         assert!(unverified.signal_group_in("human", Some("Signal"), "ev:owner-node/source", "another-node").is_none());
         assert!(unverified.signal_group_in("human", None, "ev:owner-node/source", "owner-node").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mirror_command_receipt_waits_for_its_suggestion_and_relays_once_after_restart() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!("peer-mirror-receipt-{}", uuid::Uuid::new_v4()));
+        let (owner_dir, mirror_dir) = (root.join("owner"), root.join("mirror"));
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("c")).unwrap()), &owner_dir);
+        let mirror_store = Arc::new(Store::new(mirror_dir.join("c")).unwrap());
+        let mirror = Sync::new(mirror_store.clone(), &mirror_dir);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        *mirror.me.lock().unwrap() = "mirror-node".into();
+        let woke = Arc::new(AtomicUsize::new(0));
+        let calls = woke.clone();
+        let owner_store = owner.store.clone();
+        let _ = owner.relay.set(Box::new(move |id, text, to, computer, source, _, trigger| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            owner_store.append_imported_with_trigger(
+                id, "human", "message", to, text, Some(computer.into()), Some(source.into()), trigger, None,
+            )
+        }));
+
+        let conversation = owner.store.create("Signal fixture").unwrap().id;
+        let request = owner.store.append_imported_with_trigger(
+            &conversation, "human", "message", vec![], "Check the first item", Some("Signal".into()), None,
+            None, Some("fixture-agent-group".into()),
+        ).unwrap();
+        let mirror_request = mirror.file(&packet("owner-node", "request", owner.outgoing(&request).unwrap()), "Owner")
+            .unwrap().unwrap();
+        let local = mirror_request.conversation;
+        let suggestion = mirror_store.append_imported_with_trigger(
+            &local, "claude", "message", vec![], "```powershell\nGet-Date\n```", None, None,
+            Some(mirror_request.id), None,
+        ).unwrap();
+        let outcome = crate::runcmd::Outcome { code: Some(0), output: String::new(), elapsed: std::time::Duration::from_secs(1), timed_out: false };
+        let report = crate::runcmd::report("Claude", &suggestion.id, 0, &outcome, false);
+        let edited = crate::runcmd::report("Claude", &suggestion.id, 0, &outcome, true);
+        assert_eq!(native_command_receipt_ref("human", "message", &edited, None), Some(suggestion.id.as_str()));
+        let (local_receipt, receipt_payload) = mirror.reply_with_command_receipt(&local, &report, &[], &suggestion.id).unwrap();
+        mirror.retain_failed_chat(&local_receipt);
+        let early = packet("mirror-node", "receipt", receipt_payload);
+        assert!(owner.file(&early, "Mirror").unwrap().is_none());
+        assert_eq!(woke.load(Ordering::SeqCst), 0);
+        assert!(!owner.mirrors.lock().unwrap().filed.contains(&early.id));
+
+        let restarted = Sync::new(mirror_store.clone(), &mirror_dir);
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        assert!(restarted.mirrors.lock().unwrap().chat_unsent[&local].contains(&local_receipt.id));
+        let owner_suggestion = owner.file(
+            &packet("mirror-node", "suggestion", restarted.outgoing(&suggestion).unwrap()), "Mirror",
+        ).unwrap().unwrap();
+        let retried = mirror_store.load(&local).unwrap().pop().unwrap();
+        assert_eq!(retried.id, local_receipt.id);
+        assert_eq!(retried.trigger.as_deref(), Some(suggestion.id.as_str()));
+        let receipt = packet("mirror-node", "receipt", restarted.outgoing(&retried).unwrap());
+        let owner_receipt = owner.file(&receipt, "Mirror").unwrap().unwrap();
+        assert_eq!(owner_receipt.trigger.as_deref(), Some(owner_suggestion.id.as_str()));
+        assert_eq!(owner_suggestion.trigger.as_deref(), Some(request.id.as_str()));
+        assert_eq!(request.signal_group.as_deref(), Some("fixture-agent-group"));
+        assert!(owner.file(&receipt, "Mirror").unwrap().is_none());
+        assert_eq!(woke.load(Ordering::SeqCst), 1);
+
+        let echo = packet("owner-node", "receipt-echo", owner.outgoing(&owner_receipt).unwrap());
+        assert!(restarted.file(&echo, "Owner").unwrap().is_none());
+        assert!(!restarted.mirrors.lock().unwrap().chat_unsent[&local].contains(&local_receipt.id));
+        assert_eq!(mirror_store.load(&local).unwrap().len(), 3);
+        let mut spoofed = receipt.payload;
+        spoofed["id"] = Value::String(uuid::Uuid::new_v4().to_string());
+        let unscoped = owner.file(&packet("other-node", "spoofed", spoofed), "Other").unwrap().unwrap();
+        assert!(unscoped.trigger.is_none(), "another peer cannot claim the runner's command");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -4530,7 +4664,7 @@ mod tests {
         let relayed = Arc::new(Mutex::new(Vec::new()));
         let r = relayed.clone();
         let store = a.store.clone();
-        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>| {
+        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>, _trigger| {
             r.lock().unwrap().push(t.to_string());
             store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
         }));
