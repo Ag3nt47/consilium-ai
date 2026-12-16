@@ -657,17 +657,10 @@ impl Engine {
             members: self.config.get().members,
         };
         let token = CancellationToken::new();
-        let council = if pending.extra.is_empty() && pending.pulled_in == 0 {
-            match pending.after {
-                Some(after) => Council::new_after(turn, self.store.clone(), self.bench.clone(), host, token.clone(), Some(after)),
-                None => Council::new(turn, self.store.clone(), self.bench.clone(), host, token.clone()),
-            }
-        } else {
-            Council::new_with_allowance(
-                turn, self.store.clone(), self.bench.clone(), host, token.clone(),
-                pending.after, (pending.extra.clone(), pending.pulled_in),
-            )
-        };
+        let council = Council::new_with_allowance(
+            turn, self.store.clone(), self.bench.clone(), host, token.clone(),
+            pending.after, (pending.extra.clone(), pending.pulled_in), Some(cursor),
+        );
         let live = Running {
             turn: pending.turn.clone(),
             token,

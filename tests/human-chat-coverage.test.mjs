@@ -69,6 +69,11 @@ test("one-shot check fails with pending messages and keeps private text out of i
   assert.equal(JSON.parse(pending.stdout).open[0].seq, 1);
   assert.doesNotMatch(pending.stdout, /PRIVATE CHAT TEXT/);
   assert.equal(spawnSync(process.execPath, [...args, "--after", "1"]).status, 0);
+  const profile = spawnSync(process.execPath, [script, "--conversation", conversation, "--json"], {
+    encoding: "utf8", env: { ...process.env, CONSILIUM_DATA: options.dataDir },
+  });
+  assert.equal(profile.status, 1);
+  assert.equal(JSON.parse(profile.stdout).open[0].seq, 1);
 });
 
 test("watch reports a new follow-up after the first message gets a reply", { timeout: 20_000 }, async t => {

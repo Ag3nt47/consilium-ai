@@ -96,6 +96,8 @@ struct State {
     passed: HashSet<String>,
     /// Sequence number of the newest message from each sender.
     latest: HashMap<String, u64>,
+    /// The newest human request each directly addressed AI still needs to answer.
+    human_requests: HashMap<String, (u64, String)>,
     /// An AI asked the human something: nobody starts a new answer until they reply.
     paused: bool,
     /// Raised each time the human sends a message into the running turn, so an AI that was about
@@ -273,12 +275,14 @@ pub struct Council {
 }
 
 impl Council {
+    #[cfg(test)]
     pub fn new(turn: Turn, store: Arc<Store>, bench: Arc<Bench>, host: Arc<dyn Host>, cancel: CancellationToken) -> Self {
         Self::new_after(turn, store, bench, host, cancel, None)
     }
 
     /// Starts or resumes a turn whose answer accounting begins after `after`. The complete
     /// conversation remains visible; an earlier turn's answers don't consume this turn's budget.
+    #[cfg(test)]
     pub fn new_after(
         turn: Turn,
         store: Arc<Store>,
@@ -287,10 +291,11 @@ impl Council {
         cancel: CancellationToken,
         after: Option<u64>,
     ) -> Self {
-        Self::new_with_allowance(turn, store, bench, host, cancel, after, (HashMap::new(), 0))
+        Self::new_with_allowance(turn, store, bench, host, cancel, after, (HashMap::new(), 0), None)
     }
 
     /// Restores the durable answer grants and the turn's use of its mention cap.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_allowance(
         turn: Turn,
         store: Arc<Store>,
@@ -299,6 +304,7 @@ impl Council {
         cancel: CancellationToken,
         after: Option<u64>,
         allowance: (HashMap<String, u32>, usize),
+        dispatch_seq: Option<u64>,
     ) -> Self {
         let events = store.load(&turn.conversation).unwrap_or_default();
         let done = match after {
@@ -351,6 +357,18 @@ impl Council {
             state.live.insert(a.clone());
             state.joined.insert(a.clone());
         }
+        if let Some(request) = events.iter().rev().find(|e| {
+            dispatch_seq.map_or_else(|| starts_turn(e), |seq| e.seq == seq)
+        })
+            .filter(|e| crate::completion_audit::is_human_request(e))
+            .filter(|e| after.is_none_or(|after| e.seq >= after))
+        {
+            for (id, answered) in &who {
+                if turn.targets.contains(id) && answered.is_none() && !done.answered.contains_key(id) {
+                    state.human_requests.insert(id.clone(), (request.seq, request.id.clone()));
+                }
+            }
+        }
         let shared = Arc::new(Shared {
             turn, store, bench, host, cancel, state: Mutex::new(state), wake: Notify::new(),
             #[cfg(test)]
@@ -381,6 +399,13 @@ impl Council {
             st.generation += 1;
             st.policy_blocked = policy_blocks(&s.store.load(&s.turn.conversation).unwrap_or_default());
             st.latest.insert(message.sender.clone(), message.seq);
+            if crate::completion_audit::is_human_request(message) {
+                for target in targets {
+                    if st.human_requests.get(target).is_none_or(|(seq, _)| *seq < message.seq) {
+                        st.human_requests.insert(target.clone(), (message.seq, message.id.clone()));
+                    }
+                }
+            }
             // A human message always supersedes every external wait in this conversation. Keep
             // this under the generation lock so an old in-flight WAIT cannot race it back in.
             let _ = crate::waiting::clear_conversation(s.store.dir(), &s.turn.conversation);
@@ -652,7 +677,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 break;
             }
         }
-        let (n, asked_in, mine) = {
+        let (n, asked_in, mine, request) = {
             let mut st = s.state.lock().unwrap();
             let n = st.answered.get(&id).copied().unwrap_or(0) + 1;
             if n > rounds + st.extra.get(&id).copied().unwrap_or(0) {
@@ -662,7 +687,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             st.thinking.push((id.clone(), n, generation));
             emit_thinking(&s, &st);
             let mine = st.own_cancel.entry(id.clone()).or_insert_with(|| s.cancel.child_token()).clone();
-            (n, st.generation, mine)
+            (n, st.generation, mine, st.human_requests.get(&id).cloned())
         };
         let events = s.store.load(&s.turn.conversation).unwrap_or_default();
         last_seen = Some(events.last().map_or(0, |e| e.seq));
@@ -671,9 +696,10 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             .filter(|event| event.kind == "seen" && event.sender == id)
             .flat_map(|event| event.seen.iter().map(String::as_str))
             .collect();
-        let newly_seen: Vec<String> = prompt::visible_message_ids(&events, &id)
-            .into_iter()
+        let visible = prompt::visible_message_ids(&events, &id);
+        let newly_seen: Vec<String> = visible.iter()
             .filter(|message| !already_seen.contains(message.as_str()))
+            .cloned()
             .collect();
         // Other computers' AIs whose messages this AI is reading now: once it answers, that is
         // its half of the handshake with each (see `link::Link::acknowledge`).
@@ -694,17 +720,20 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             }
         }
         let request_context = policy_context(&events);
-        // The human message this answer works from: tasks it adds belong to that message even if
-        // the human sends a newer one before the answer finishes.
-        let answering: Vec<String> = events.iter().rev()
-            .find(|e| e.sender == "human" && e.kind == "message")
-            .map(|e| vec![e.id.clone()])
-            .unwrap_or_default();
-        let human_context = events.iter().rev()
-            .find(|e| crate::completion_audit::is_human_request(e))
-            .filter(|e| e.to.is_empty() || e.to.contains(&id))
-            .map(|e| vec![e.id.clone()])
-            .unwrap_or_default();
+        // Use the request captured when this answer started. A follow-up can arrive while the
+        // provider is working, and an unrelated peer message can also start a new answer.
+        let human_context: Vec<String> = request.iter()
+            .filter(|(_, id)| visible.contains(id))
+            .map(|(_, id)| id.clone())
+            .collect();
+        // Keep the task board's existing delete-message association when this was a later round
+        // without a directly dispatched human request.
+        let task_context = if human_context.is_empty() {
+            events.iter().rev().find(|e| e.sender == "human" && e.kind == "message")
+                .map(|e| vec![e.id.clone()]).unwrap_or_default()
+        } else {
+            human_context.clone()
+        };
         let (result, _workload) = match s.host.ask(agent, n, rounds, events, mine).await {
             Ok(completed) => (Ok(completed.reply), completed.workload),
             Err(error) => (Err(error), None),
@@ -797,7 +826,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 answered_again(&s.turn.conversation, &id);
                 let to = prompt::mentioned_agents(&reply.text);
                 let Ok(ev) = s.store.append_answer_about(
-                    &s.turn.conversation, &id, to.clone(), &reply.text, reply.usage, human_context,
+                    &s.turn.conversation, &id, to.clone(), &reply.text, reply.usage, human_context.clone(),
                 )
                 else {
                     finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
@@ -812,7 +841,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                         note_as(&s, &id, &note);
                     }
                     if let Some(note) = s.host.tasks(agent, &reply.text) {
-                        if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, answering.clone()) {
+                        if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
                             s.host.event(&e);
                         }
                     }
@@ -820,6 +849,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 let mut start = Vec::new();
                 {
                     let mut st = s.state.lock().unwrap();
+                    if st.human_requests.get(&id) == request.as_ref() {
+                        st.human_requests.remove(&id);
+                    }
                     // A local AI's explicit @mention wakes that participant in this conversation.
                     let _ = crate::waiting::clear_agents(s.store.dir(), &s.turn.conversation, &to);
                     // An answer begun before the human's newest message doesn't use up the
@@ -920,7 +952,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 } else {
                     let off_here = crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id);
                     if !off_here {
-                        if let Ok(e) = s.store.append(&s.turn.conversation, &id, "error", vec![], &format!("{} couldn't answer: {why}", agent.name)) {
+                        if let Ok(e) = s.store.append_request_error(
+                            &s.turn.conversation, &id, &format!("{} couldn't answer: {why}", agent.name), human_context,
+                        ) {
                             s.host.event(&e);
                         }
                         alarm(&s, agent, &why);
@@ -995,6 +1029,9 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                     .collect();
                 let pick = pick_stand_in(&unjoined, available);
                 if let Some(a) = pick {
+                    if let Some(request) = st.human_requests.remove(&id) {
+                        st.human_requests.entry(a.id.to_string()).or_insert(request);
+                    }
                     st.live.insert(a.id.to_string());
                     st.joined.insert(a.id.to_string());
                     Some(Some(a))
@@ -1391,6 +1428,7 @@ mod tests {
     #[tokio::test]
     async fn an_explicit_ai_mention_clears_and_wakes_that_waiter() {
         let (store, c) = setup();
+        let question = store.load(&c).unwrap()[0].id.clone();
         crate::waiting::set_ci(store.dir(), &c, "claude", "abc1234").unwrap();
         let host = Arc::new(fake(|id, _, _| {
             Ok(if id == "gpt" { "@claude check the result" } else { "checked" }.into())
@@ -1400,6 +1438,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), council.run()).await.expect("the mention is answered");
         assert!(!store.is_waiting(&c, "claude"));
         assert!(host.asked.lock().unwrap().iter().any(|(id, _)| id == "claude"));
+        let messages = store.load(&c).unwrap();
+        let gpt = messages.iter().find(|e| e.kind == "message" && e.sender == "gpt").unwrap();
+        let claude = messages.iter().find(|e| e.kind == "message" && e.sender == "claude").unwrap();
+        assert_eq!(gpt.seen, vec![question]);
+        assert!(claude.seen.is_empty(), "a peer mention does not answer the human's message");
     }
 
     #[tokio::test]
@@ -1770,6 +1813,7 @@ mod tests {
     #[tokio::test]
     async fn local_stand_in_continues_the_same_turn_with_chat_context() {
         let (store, conversation) = setup();
+        let question = store.load(&conversation).unwrap()[0].id.clone();
         let local = crate::customai::test_agent(crate::customai::CustomAi {
             id: "localcontext".into(),
             name: "Local Context".into(),
@@ -1795,6 +1839,8 @@ mod tests {
             1, Arc::new(Bench::new()),
         ).await;
         assert_eq!(said(&events), vec![(local.id.into(), "Continued locally".into())]);
+        let reply = events.iter().find(|e| e.sender == local.id && e.kind == "message").unwrap();
+        assert_eq!(reply.seen, vec![question]);
         let asked = host.asked.lock().unwrap();
         assert_eq!(asked.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["claude", "gpt", local.id]);
     }
@@ -1951,7 +1997,7 @@ mod tests {
             let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members };
             let pulled_in = if include_unstarted { 2 } else { 1 };
             let council = Council::new_with_allowance(
-                turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(), Some(boundary), (extra.clone(), pulled_in),
+                turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(), Some(boundary), (extra.clone(), pulled_in), None,
             );
             tokio::time::timeout(Duration::from_secs(5), council.run()).await.expect("the restored turn ends");
             let mut asked = host.asked.lock().unwrap().clone();

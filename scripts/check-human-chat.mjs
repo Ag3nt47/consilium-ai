@@ -43,7 +43,7 @@ function isHumanChat(event) {
     && !generated.test(event.text.trimStart());
 }
 
-export function checkHumanChat({ dataDir = defaultDataDir(), conversation, after = 0,
+export function checkHumanChat({ dataDir = process.env.CONSILIUM_DATA || defaultDataDir(), conversation, after = 0,
   since = 0, showText = false } = {}) {
   if (conversation && !conversationId.test(conversation)) throw new Error("Invalid conversation ID");
   const dir = join(dataDir, "conversations");
