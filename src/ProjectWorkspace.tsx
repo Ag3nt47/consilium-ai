@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { api, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
@@ -8,7 +8,9 @@ import {
   emptyWorkspaceLayout,
   loadWorkspaceLayout,
   moveWorkspacePane,
+  observeWorkspaceRevision,
   openWorkspacePane,
+  recordWorkspaceRevision,
   resolveWorkspacePane,
   saveWorkspaceLayout,
   visibleWorkspacePanes,
@@ -46,22 +48,49 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
   return { layout, update };
 }
 
-function previewDocument(preview: ProjectWorkspacePreview): string | null {
+function previewDocument(preview: ProjectWorkspacePreview, content = preview.content): string | null {
   if (preview.kind !== "markdown") return null;
   const material: MaterialDocument = {
     version: 1,
     title: preview.name,
     format: "markdown",
-    content: preview.content,
+    content,
     height: 640,
     filename: preview.name,
   };
   return materialPreviewDocument(material);
 }
 
+const EDITOR_HTML_CSP = "default-src 'none'; img-src consilium-workspace: http://consilium-workspace.localhost data: blob:; style-src consilium-workspace: http://consilium-workspace.localhost 'unsafe-inline'; script-src consilium-workspace: http://consilium-workspace.localhost 'unsafe-inline'; font-src consilium-workspace: http://consilium-workspace.localhost data:; media-src consilium-workspace: http://consilium-workspace.localhost data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri consilium-workspace: http://consilium-workspace.localhost; navigate-to 'none'";
+
+function escapeAttribute(value: string) {
+  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
+}
+
+/** Builds the unsaved HTML preview inside a sandbox, retaining only project-local relative assets. */
+function htmlEditorDocument(preview: ProjectWorkspacePreview, content: string) {
+  const url = preview.url ?? "";
+  const base = url.includes("/") ? url.slice(0, url.lastIndexOf("/") + 1) : url;
+  const guard = `<meta http-equiv="Content-Security-Policy" content="${EDITOR_HTML_CSP}"><meta name="referrer" content="no-referrer"><base href="${escapeAttribute(base)}">`;
+  const lower = content.toLowerCase();
+  const head = lower.indexOf("<head");
+  const end = head >= 0 ? lower.indexOf(">", head) : -1;
+  return end >= 0 ? `${content.slice(0, end + 1)}${guard}${content.slice(end + 1)}` : `${guard}${content}`;
+}
+
 function ownerName(id: string, agents: readonly AgentInfo[]) {
   if (id === "human") return "You";
+  if (id === "external") return "another app or unreported AI";
   return agents.find((agent) => agent.id === id)?.name ?? id;
+}
+
+function changeTime(value: number | null) {
+  if (!value) return "";
+  const seconds = Math.max(0, Math.floor((Date.now() - value) / 1000));
+  if (seconds < 60) return "just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h ago`;
+  return new Date(value).toLocaleDateString();
 }
 
 function WorkspacePreview({
@@ -69,15 +98,37 @@ function WorkspacePreview({
   pane,
   eco,
   onResolved,
+  onObserved,
+  onSaved,
 }: {
   conversation: string;
   pane: WorkspacePane;
   eco: boolean;
   onResolved: (requested: string, resolved: string) => void;
+  onObserved: (path: string, revision: string, observedAt: number) => void;
+  onSaved: (path: string, revision: string, changedAt: number) => void;
 }) {
   const [preview, setPreview] = useState<ProjectWorkspacePreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [draft, setDraft] = useState("");
+  const [renderedDraft, setRenderedDraft] = useState("");
+  const [savedContent, setSavedContent] = useState("");
+  const [baseRevision, setBaseRevision] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [conflict, setConflict] = useState<ProjectWorkspacePreview | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [view, setView] = useState<"source" | "split" | "preview" | "compare">("split");
+  const dirtyRef = useRef(false);
+  const baseRevisionRef = useRef("");
+
+  useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
+  useEffect(() => { baseRevisionRef.current = baseRevision; }, [baseRevision]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setRenderedDraft(draft), eco ? 1000 : 220);
+    return () => window.clearTimeout(timer);
+  }, [draft, eco]);
 
   useEffect(() => {
     let live = true;
@@ -89,7 +140,19 @@ function WorkspacePreview({
         const next = await api.projectWorkspacePreview(conversation, pane.path);
         if (!live) return;
         if (next.path !== pane.path) onResolved(pane.path, next.path);
+        onObserved(next.path, next.file_revision, Date.now());
         setPreview((current) => current?.revision === next.revision && current.path === next.path ? current : next);
+        if (!dirtyRef.current) {
+          setDraft(next.content);
+          setRenderedDraft(next.content);
+          setSavedContent(next.content);
+          setBaseRevision(next.file_revision);
+          baseRevisionRef.current = next.file_revision;
+          setConflict(null);
+        } else if (baseRevisionRef.current && next.file_revision !== baseRevisionRef.current) {
+          setConflict(next);
+          setView("compare");
+        }
         setError(null);
       } catch (reason) {
         if (live) setError(String(reason));
@@ -104,14 +167,160 @@ function WorkspacePreview({
       live = false;
       window.clearInterval(timer);
     };
-  }, [conversation, eco, onResolved, pane.path]);
+  }, [conversation, eco, onObserved, onResolved, pane.path]);
 
-  const markdown = useMemo(() => preview ? previewDocument(preview) : null, [preview]);
+  const save = async () => {
+    if (!preview || !baseRevision || saving || !dirty) return;
+    setSaving(true);
+    setNotice(null);
+    try {
+      const result = await api.projectWorkspaceSave(conversation, preview.path, draft, baseRevision);
+      if (result.status === "conflict") {
+        setPreview(result.current);
+        setConflict(result.current);
+        setView("compare");
+        setNotice("A newer edit is on disk. Review both versions before choosing what to keep.");
+        return;
+      }
+      const next = result.preview;
+      setPreview(next);
+      setDraft(next.content);
+      setRenderedDraft(next.content);
+      setSavedContent(next.content);
+      setBaseRevision(next.file_revision);
+      baseRevisionRef.current = next.file_revision;
+      setDirty(false);
+      dirtyRef.current = false;
+      setConflict(null);
+      setNotice("Saved");
+      onSaved(next.path, next.file_revision, Date.now());
+    } catch (reason) {
+      setNotice(String(reason));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const useNewer = () => {
+    if (!conflict) return;
+    setPreview(conflict);
+    setDraft(conflict.content);
+    setRenderedDraft(conflict.content);
+    setSavedContent(conflict.content);
+    setBaseRevision(conflict.file_revision);
+    baseRevisionRef.current = conflict.file_revision;
+    setDirty(false);
+    dirtyRef.current = false;
+    setConflict(null);
+    setNotice("Loaded the newer file; your draft was discarded.");
+    setView("split");
+  };
+
+  const keepDraftAfterReview = () => {
+    if (!conflict) return;
+    setPreview(conflict);
+    setSavedContent(conflict.content);
+    setBaseRevision(conflict.file_revision);
+    baseRevisionRef.current = conflict.file_revision;
+    setDirty(draft !== conflict.content);
+    dirtyRef.current = draft !== conflict.content;
+    setConflict(null);
+    setNotice("Newer version reviewed. Save will replace it; another intervening edit will conflict again.");
+    setView("split");
+  };
+
+  const editable = preview?.kind === "html" || preview?.kind === "markdown";
+  const liveDocument = useMemo(() => {
+    if (!preview || !editable) return null;
+    return preview.kind === "html"
+      ? htmlEditorDocument(preview, renderedDraft)
+      : previewDocument(preview, renderedDraft);
+  }, [editable, preview, renderedDraft]);
   if (loading && !preview) return <div className="project-workspace-state">Loading preview…</div>;
   if (error && !preview) {
     return <div className="project-workspace-state project-workspace-error" role="alert">{error}</div>;
   }
   if (!preview) return null;
+  if (editable) {
+    const words = draft.trim() ? draft.trim().split(/\s+/).length : 0;
+    const lines = draft ? draft.split(/\r?\n/).length : 1;
+    const showSource = view === "source" || view === "split" || view === "compare";
+    const showPreview = view === "preview" || view === "split";
+    return (
+      <div className="project-workspace-editor" data-kind={preview.kind}>
+        <div className="project-workspace-editor-tools" role="toolbar" aria-label={`${preview.name} editor view`}>
+          {(["source", "split", "preview"] as const).map((mode) => (
+            <button key={mode} type="button" className={view === mode ? "active" : ""} aria-pressed={view === mode}
+              onClick={() => setView(mode)}>{mode === "source" ? "Source" : mode === "split" ? "Source + preview" : "Preview"}</button>
+          ))}
+          <span>{words.toLocaleString()} words · {lines.toLocaleString()} lines</span>
+          <span className={dirty ? "workspace-edit-dirty" : "workspace-edit-saved"}>{dirty ? "Unsaved" : "Saved"}</span>
+          <button type="button" disabled={!dirty || saving} onClick={() => {
+            setDraft(savedContent);
+            setRenderedDraft(savedContent);
+            setDirty(false);
+            dirtyRef.current = false;
+            setConflict(null);
+            setNotice("Reverted your unsaved draft.");
+          }}>Revert</button>
+          <button type="button" className="workspace-save" disabled={!dirty || saving || Boolean(conflict)} onClick={() => void save()}>
+            {saving ? "Saving…" : "Save"}
+          </button>
+        </div>
+        {conflict && (
+          <div className="project-workspace-conflict" role="alert">
+            <b>Newer file found</b>
+            <span>An AI or another app changed this file after you began editing. Nothing was overwritten.</span>
+            <button type="button" onClick={useNewer}>Use newer file</button>
+            <button type="button" onClick={keepDraftAfterReview}>Keep my reviewed draft</button>
+          </div>
+        )}
+        {error && <div className="project-workspace-stale" role="status">Editor refresh failed: {error}</div>}
+        {notice && <div className="project-workspace-edit-notice" role="status">{notice}</div>}
+        <div className={`project-workspace-editor-body mode-${view}`}>
+          {showSource && (
+            <label className="project-workspace-source">
+              <span>{view === "compare" ? "Your draft" : preview.kind === "html" ? "HTML source" : "Book / Markdown"}</span>
+              <textarea
+                value={draft}
+                spellCheck={preview.kind === "markdown"}
+                aria-label={`Edit ${preview.name}`}
+                onChange={(event) => {
+                  const next = event.currentTarget.value;
+                  setDraft(next);
+                  const changed = next !== savedContent;
+                  setDirty(changed);
+                  dirtyRef.current = changed;
+                  setNotice(null);
+                }}
+                onKeyDown={(event) => {
+                  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+                    event.preventDefault();
+                    void save();
+                  }
+                }}
+              />
+            </label>
+          )}
+          {view === "compare" && conflict && (
+            <section className="project-workspace-newer" aria-label="Newer file on disk">
+              <span>Newer file on disk</span>
+              <pre><code>{conflict.content}</code></pre>
+            </section>
+          )}
+          {showPreview && liveDocument && (
+            <iframe
+              key={`${preview.path}:${preview.kind}`}
+              title={`Unsaved ${preview.kind} preview: ${preview.name}`}
+              sandbox={preview.kind === "html" ? "allow-scripts" : ""}
+              referrerPolicy="no-referrer"
+              srcDoc={liveDocument}
+            />
+          )}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="project-workspace-preview" data-kind={preview.kind}>
       {error && <div className="project-workspace-stale" role="status">Preview refresh failed: {error}</div>}
@@ -122,15 +331,6 @@ function WorkspacePreview({
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
           src={`${preview.url}?revision=${preview.revision}`}
-        />
-      )}
-      {preview.kind === "markdown" && markdown && (
-        <iframe
-          key={preview.revision}
-          title={`Markdown preview: ${preview.name}`}
-          sandbox=""
-          referrerPolicy="no-referrer"
-          srcDoc={markdown}
         />
       )}
       {(preview.kind === "image" || preview.kind === "svg") && (
@@ -161,6 +361,12 @@ function PaneCard({
   const resolve = useCallback((requested: string, resolved: string) => {
     update((current) => resolveWorkspacePane(current, requested, resolved));
   }, [update]);
+  const observe = useCallback((path: string, revision: string, observedAt: number) => {
+    update((current) => observeWorkspaceRevision(current, path, revision, observedAt));
+  }, [update]);
+  const saved = useCallback((path: string, revision: string, changedAt: number) => {
+    update((current) => recordWorkspaceRevision(current, path, revision, "human", changedAt));
+  }, [update]);
   return (
     <article
       className={`project-workspace-pane${selected ? " selected" : ""}${maximized ? " maximized" : ""}`}
@@ -170,6 +376,11 @@ function PaneCard({
         <div className="project-workspace-pane-title" title={pane.path}>
           <b>{pane.title || pane.path.split("/").pop()}</b>
           <small>{pane.path}</small>
+          {pane.lastActor && (
+            <small className="project-workspace-change" title={pane.lastChangedAt ? new Date(pane.lastChangedAt).toLocaleString() : undefined}>
+              Changed by {ownerName(pane.lastActor, agents)} {changeTime(pane.lastChangedAt)}
+            </small>
+          )}
         </div>
         <div className="project-workspace-owners" aria-label="Pane collaborators">
           {pane.owners.map((owner) => (
@@ -195,7 +406,14 @@ function PaneCard({
             onClick={(event) => { event.stopPropagation(); update((current) => closeWorkspacePane(current, pane.path)); }}>×</button>
         </div>
       </header>
-      <WorkspacePreview conversation={conversation} pane={pane} eco={eco} onResolved={resolve} />
+      <WorkspacePreview
+        conversation={conversation}
+        pane={pane}
+        eco={eco}
+        onResolved={resolve}
+        onObserved={observe}
+        onSaved={saved}
+      />
     </article>
   );
 }

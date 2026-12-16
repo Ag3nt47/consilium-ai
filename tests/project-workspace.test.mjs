@@ -35,6 +35,25 @@ test("native preview route is registered and bounded by the conversation project
 
 test("project-scoped AI instructions describe open and non-destructive close commands", () => {
   assert.match(prompt, /WORKSPACE: open <project-relative path>/);
+  assert.match(prompt, /WORKSPACE: update <project-relative path>/);
   assert.match(prompt, /WORKSPACE: close <project-relative path>/);
   assert.match(prompt, /close the pane without deleting the file/);
+  assert.match(prompt, /show both versions if another edit arrived first/);
+});
+
+test("editable workspace saves are hash-guarded and conflicts keep both versions", () => {
+  assert.match(nativeApp, /project_workspace_save/);
+  assert.match(native, /base_revision/);
+  assert.match(native, /SaveResult::Conflict/);
+  assert.match(panel, /Keep my reviewed draft/);
+  assert.match(panel, /Use newer file/);
+  assert.match(panel, /sandbox=\{preview\.kind === "html" \? "allow-scripts" : ""\}/);
+  assert.match(panel, /navigate-to 'none'/);
+  assert.match(panel, /connect-src 'none'/);
+});
+
+test("workspace attribution distinguishes human, declared AI, and external edits", () => {
+  assert.match(panel, /recordWorkspaceRevision\(current, path, revision, "human"/);
+  assert.match(panel, /Changed by \{ownerName\(pane\.lastActor/);
+  assert.match(panel, /another app or unreported AI/);
 });

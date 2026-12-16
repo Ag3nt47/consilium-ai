@@ -47,17 +47,24 @@ export interface ProjectEntry {
   worktrees: string[];
 }
 
-/** One bounded, read-only project file shown in the in-window Project Workspace. */
+/** One bounded project file shown in the in-window Project Workspace. */
 export interface ProjectWorkspacePreview {
   path: string;
   name: string;
   kind: "html" | "markdown" | "image" | "svg" | "code";
-  /** Text or a data URL. HTML is served from the isolated custom-protocol `url`. */
+  /** Editable text or a data URL. Saved HTML and its assets are also served through `url`. */
   content: string;
   url: string | null;
+  /** Hash of this file alone, used to reject saves over a newer AI or external edit. */
+  file_revision: string;
+  /** Live-preview revision; HTML includes nearby site assets. */
   revision: string;
   size: number;
 }
+
+export type ProjectWorkspaceSaveResult =
+  | { status: "saved"; preview: ProjectWorkspacePreview }
+  | { status: "conflict"; current: ProjectWorkspacePreview };
 
 /** A workflow a local module can launch through the ordinary council conversation. */
 export interface ModuleAction {
@@ -879,6 +886,8 @@ const appApi = {
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
   projectWorkspacePreview: (id: string, path: string) =>
     invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path }),
+  projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string) =>
+    invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision }),
   pickWorkspaceFile: async (workspace: string): Promise<string | null> => {
     const r = await openDialog({
       multiple: false,

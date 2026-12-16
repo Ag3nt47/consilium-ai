@@ -9,6 +9,7 @@ use base64::Engine as _;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
@@ -35,11 +36,21 @@ pub struct Preview {
     pub name: String,
     /// `html`, `markdown`, `image`, `svg`, or `code`.
     pub kind: String,
-    /// Text or a data URL. HTML is served through `url` instead.
+    /// Editable text or a data URL. Saved HTML and its assets are also served through `url`.
     pub content: String,
     pub url: Option<String>,
+    /// Hash of this file's bytes. Unlike `revision`, this excludes nearby HTML assets and is
+    /// therefore suitable for optimistic concurrency checks while a human is editing.
+    pub file_revision: String,
     pub revision: String,
     pub size: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SaveResult {
+    Saved { preview: Preview },
+    Conflict { current: Preview },
 }
 
 fn canonical_root(workspace: &Path) -> Result<PathBuf, String> {
@@ -307,11 +318,11 @@ pub fn preview(workspace: &Path, requested: &str) -> Result<Preview, String> {
         std::fs::read(&file).map_err(|error| format!("Couldn't read the project file: {error}"))?;
     let relative = relative(&root, &file);
     let (content, url) = match kind {
-        "html" => {
-            std::str::from_utf8(&bytes)
-                .map_err(|_| "The HTML file is not valid UTF-8.".to_string())?;
-            (String::new(), Some(preview_url(&root, &relative)))
-        }
+        "html" => (
+            String::from_utf8(bytes.clone())
+                .map_err(|_| "The HTML file is not valid UTF-8.".to_string())?,
+            Some(preview_url(&root, &relative)),
+        ),
         "image" | "svg" => (
             format!(
                 "data:{};base64,{}",
@@ -326,6 +337,7 @@ pub fn preview(workspace: &Path, requested: &str) -> Result<Preview, String> {
             None,
         ),
     };
+    let file_revision = revision(&bytes);
     Ok(Preview {
         name: file
             .file_name()
@@ -338,10 +350,87 @@ pub fn preview(workspace: &Path, requested: &str) -> Result<Preview, String> {
         revision: if kind == "html" {
             site_revision(&file, &bytes)
         } else {
-            revision(&bytes)
+            file_revision.clone()
         },
+        file_revision,
         size: metadata.len(),
     })
+}
+
+fn write_if_revision(file: &Path, bytes: &[u8], expected: &str) -> Result<bool, String> {
+    let metadata = std::fs::metadata(file)
+        .map_err(|error| format!("Couldn't inspect the project file: {error}"))?;
+    let name = file.file_name().and_then(|value| value.to_str()).unwrap_or("file");
+    let temporary = file.with_file_name(format!(
+        ".{name}.consilium-{}-{}.tmp",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let staged = (|| -> Result<(), String> {
+        let mut output = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(|error| format!("Couldn't stage the project edit: {error}"))?;
+        output
+            .write_all(bytes)
+            .and_then(|_| output.sync_all())
+            .map_err(|error| format!("Couldn't stage the project edit: {error}"))?;
+        std::fs::set_permissions(&temporary, metadata.permissions())
+            .map_err(|error| format!("Couldn't preserve the project's file permissions: {error}"))?;
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+
+    // Recheck after the replacement is fully staged. This makes the normal AI/human race a
+    // conflict rather than replacing newer bytes. No portable filesystem API offers a true
+    // compare-and-swap rename, so this check is intentionally adjacent to the atomic replace.
+    let still_current = std::fs::read(file)
+        .map(|current| revision(&current) == expected)
+        .map_err(|error| format!("Couldn't recheck the project file before saving: {error}"))?;
+    if !still_current {
+        let _ = std::fs::remove_file(&temporary);
+        return Ok(false);
+    }
+    if let Err(error) = crate::store::replace_file(&temporary, file) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("Couldn't save the project file: {error}"));
+    }
+    Ok(true)
+}
+
+/// Saves an editable workspace file only when it still has the exact bytes the human loaded.
+/// Conflicts are ordinary results so the editor can present both versions without losing either.
+pub fn save(
+    workspace: &Path,
+    requested: &str,
+    content: &str,
+    base_revision: &str,
+) -> Result<SaveResult, String> {
+    if content.len() as u64 > TEXT_LIMIT {
+        return Err("This edit is too large for the Project Workspace editor.".into());
+    }
+    let root = canonical_root(workspace)?;
+    let file = confined_file(&root, Path::new(requested.trim()))?;
+    let kind = preview_kind(&file)
+        .ok_or_else(|| "This file type is not editable in the Project Workspace.".to_string())?;
+    if !matches!(kind, "html" | "markdown") {
+        return Err("Only HTML and Markdown/book files are editable in Project Workspace v2.".into());
+    }
+    let current = std::fs::read(&file)
+        .map_err(|error| format!("Couldn't read the project file before saving: {error}"))?;
+    if revision(&current) != base_revision {
+        return preview(&root, &relative(&root, &file))
+            .map(|current| SaveResult::Conflict { current });
+    }
+    if !write_if_revision(&file, content.as_bytes(), base_revision)? {
+        return preview(&root, &relative(&root, &file))
+            .map(|current| SaveResult::Conflict { current });
+    }
+    preview(&root, &relative(&root, &file)).map(|preview| SaveResult::Saved { preview })
 }
 
 const HTML_CSP: &str = "default-src 'none'; img-src consilium-workspace: http://consilium-workspace.localhost data: blob:; style-src consilium-workspace: http://consilium-workspace.localhost 'unsafe-inline'; script-src consilium-workspace: http://consilium-workspace.localhost 'unsafe-inline'; font-src consilium-workspace: http://consilium-workspace.localhost data:; media-src consilium-workspace: http://consilium-workspace.localhost data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; navigate-to 'none'";
@@ -458,7 +547,7 @@ mod tests {
         assert_eq!(first.kind, "html");
         assert_eq!(first.url, second.url);
         assert_eq!(first.path, "site/index.html");
-        assert!(first.content.is_empty());
+        assert!(first.content.contains("<!doctype html>"));
         let markdown = preview(&root, "notes.md").unwrap();
         assert_eq!(markdown.kind, "markdown");
         assert!(markdown.content.contains("# Safe"));
@@ -531,6 +620,59 @@ mod tests {
         .unwrap();
         let after = preview(&root, "site/index.html").unwrap().revision;
         assert_ne!(before, after);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn edits_markdown_and_html_only_when_the_loaded_file_is_still_current() {
+        let root = fixture();
+        let markdown = preview(&root, "notes.md").unwrap();
+        let saved = save(&root, "notes.md", "# Revised\n\nHuman edit", &markdown.file_revision).unwrap();
+        let SaveResult::Saved { preview: saved } = saved else { panic!("expected save") };
+        assert_eq!(saved.content, "# Revised\n\nHuman edit");
+
+        let html = preview(&root, "site/index.html").unwrap();
+        let saved = save(
+            &root,
+            "site/index.html",
+            "<!doctype html><p>Edited</p>",
+            &html.file_revision,
+        )
+        .unwrap();
+        assert!(matches!(saved, SaveResult::Saved { .. }));
+        assert!(std::fs::read_to_string(root.join("site/index.html")).unwrap().contains("Edited"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_newer_external_edit_is_returned_as_a_conflict_and_never_overwritten() {
+        let root = fixture();
+        let loaded = preview(&root, "notes.md").unwrap();
+        std::fs::write(root.join("notes.md"), "# AI version\n\nKeep me").unwrap();
+        let result = save(&root, "notes.md", "# Human draft", &loaded.file_revision).unwrap();
+        let SaveResult::Conflict { current } = result else { panic!("expected conflict") };
+        assert!(current.content.contains("AI version"));
+        assert_eq!(std::fs::read_to_string(root.join("notes.md")).unwrap(), "# AI version\n\nKeep me");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn code_files_and_oversized_edits_stay_read_only() {
+        let root = fixture();
+        std::fs::write(root.join("tool.rs"), "fn main() {}\n").unwrap();
+        let code = preview(&root, "tool.rs").unwrap();
+        assert!(save(&root, "tool.rs", "fn changed() {}", &code.file_revision)
+            .unwrap_err()
+            .contains("Only HTML and Markdown"));
+        let markdown = preview(&root, "notes.md").unwrap();
+        assert!(save(
+            &root,
+            "notes.md",
+            &"x".repeat(TEXT_LIMIT as usize + 1),
+            &markdown.file_revision,
+        )
+        .unwrap_err()
+        .contains("too large"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

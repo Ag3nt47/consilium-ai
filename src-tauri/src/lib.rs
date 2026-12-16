@@ -1822,6 +1822,29 @@ async fn project_workspace_preview(
     .map_err(|error| error.to_string())?
 }
 
+/// Saves an editable workspace file without replacing a newer edit made by an AI or another app.
+#[tauri::command]
+async fn project_workspace_save(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    content: String,
+    base_revision: String,
+) -> Result<project_workspace::SaveResult, String> {
+    let root = state
+        .engine
+        .store
+        .meta(&id)?
+        .workspace
+        .or_else(|| state.engine.config.get().default_workspace)
+        .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        project_workspace::save(std::path::Path::new(&root), &path, &content, &base_revision)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// GitHub checks for the projects the update menu's chooser is showing, for their status dots.
 #[tauri::command]
 async fn ci_status_of(workspace: Option<String>, paths: Vec<String>) -> Vec<ci::CiStatus> {
@@ -2630,6 +2653,7 @@ pub fn run() {
             project_versions,
             project_tree,
             project_workspace_preview,
+            project_workspace_save,
             github_projects,
             github_account_projects,
             github_project_ci,
