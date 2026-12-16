@@ -102,13 +102,7 @@ impl Watch {
     /// Settled changes since the last call.
     pub(crate) fn observe(&mut self, snap: &Snapshot, now: Instant) -> Vec<Change> {
         if !snap.enabled || snap.members.is_empty() {
-            // Switched off or nothing paired: the human did that, so it isn't news. Start quiet
-            // again when it comes back.
-            if self.baseline.take().is_some() {
-                self.quiet_on_return = true;
-            }
-            self.pending.clear();
-            self.forget_connection_notices();
+            self.link_switched_off();
             return Vec::new();
         }
         if std::mem::take(&mut self.quiet_on_return) {
@@ -176,6 +170,16 @@ impl Watch {
         }
     }
 
+    /// Switched off or nothing paired: the human did that, so it isn't news. Start quiet again
+    /// when it comes back, and drop unsent connection notices.
+    fn link_switched_off(&mut self) {
+        if self.baseline.take().is_some() {
+            self.quiet_on_return = true;
+        }
+        self.pending.clear();
+        self.forget_connection_notices();
+    }
+
     /// Drops unsent connection changes: with the link switched off they describe connections
     /// that no longer exist, and the human switched it off, so it isn't news.
     pub(crate) fn forget_connection_notices(&mut self) {
@@ -191,16 +195,24 @@ impl Watch {
     /// computer. So a late send can't say "Mac disconnected" beside "Linked now: 3 of 3", and a
     /// brief reconnect can't erase a disconnect the phone never got. Held changes don't block the
     /// notices behind them.
-    pub(crate) fn flush(&mut self, mut snapshot: impl FnMut() -> Snapshot, answers_signal: bool, mut send: impl FnMut(&str) -> bool) {
+    ///
+    /// `snapshot` also says whether this computer answers Signal right now, read at the same
+    /// moment, so a responder handover during an earlier send is honoured by the next notice.
+    /// A snapshot showing the link switched off is handled as the switch-off itself: connection
+    /// notices are dropped and the full quiet period starts again when it comes back on.
+    pub(crate) fn flush(&mut self, mut snapshot: impl FnMut() -> (Snapshot, bool), mut send: impl FnMut(&str) -> bool) {
         let mut i = 0;
         while i < self.unsent.len() {
             let sent = match &mut self.unsent[i] {
                 Notice::Hive(changes) => {
-                    let snap = snapshot();
-                    if !snap.enabled {
+                    let (snap, answers_signal) = snapshot();
+                    if !snap.enabled || snap.members.is_empty() {
                         // The link was switched off: its paired computers are still listed,
-                        // but no connection notice about them is current any more.
-                        self.unsent.remove(i);
+                        // but no connection notice about them is current any more. Everything
+                        // before `i` was a held connection notice, so after dropping them all
+                        // the queue from the front is the unsent warnings, still in order.
+                        self.link_switched_off();
+                        i = 0;
                         continue;
                     }
                     changes.retain(|c| snap.members.iter().any(|m| m.id == c.id));
@@ -455,7 +467,7 @@ mod tests {
 
     fn sent_by(watch: &mut Watch, snap: &Snapshot, ok: impl Fn(&str) -> bool) -> Vec<String> {
         let mut sent = Vec::new();
-        watch.flush(|| snap.clone(), true, |t| { sent.push(t.to_string()); ok(t) });
+        watch.flush(|| (snap.clone(), true), |t| { sent.push(t.to_string()); ok(t) });
         sent
     }
 
@@ -478,7 +490,7 @@ mod tests {
         let mut watch = Watch::new(Instant::now());
         let now = snap(&[("mac", false), ("laptop", false)]);
         watch.queue(vec![change("mac", false)], None);
-        watch.flush(|| now.clone(), true, |_| false);
+        watch.flush(|| (now.clone(), true), |_| false);
         // A later Laptop disconnect keeps the unsent Mac one.
         watch.queue(vec![change("laptop", false)], None);
         let sent = sent_by(&mut watch, &now, |_| true);
@@ -494,20 +506,20 @@ mod tests {
         // On a computer that doesn't announce connects, a reverted disconnect says nothing.
         watch.queue(vec![change("mac", false)], None);
         watch.queue(vec![change("mac", true)], None);
-        watch.flush(|| back.clone(), false, |t| panic!("nothing to say: {t}"));
+        watch.flush(|| (back.clone(), false), |t| panic!("nothing to say: {t}"));
     }
 
     #[test]
     fn a_retried_notice_drops_changes_the_link_no_longer_shows() {
         let mut watch = Watch::new(Instant::now());
         watch.queue(vec![change("mac", false)], None);
-        watch.flush(|| snap(&[("mac", false), ("laptop", true), ("pc", true)]), true, |_| false);
+        watch.flush(|| (snap(&[("mac", false), ("laptop", true), ("pc", true)]), true), |_| false);
         // Signal recovers while the Mac's reconnect is still settling: the disconnect is held, not sent.
         let all_up = snap(&[("mac", true), ("laptop", true), ("pc", true)]);
-        watch.flush(|| all_up.clone(), true, |t| panic!("stale notice: {t}"));
+        watch.flush(|| (all_up.clone(), true), |t| panic!("stale notice: {t}"));
         // An unpaired computer's unsent disconnect is dropped while another stays paired.
         watch.queue(vec![change("mac", false), change("laptop", false)], None);
-        watch.flush(|| snap(&[("mac", false), ("laptop", false)]), true, |_| false);
+        watch.flush(|| (snap(&[("mac", false), ("laptop", false)]), true), |_| false);
         let sent = sent_by(&mut watch, &snap(&[("laptop", false)]), |_| true);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert!(sent[0].contains("laptop name disconnected") && !sent[0].contains("mac name"), "{sent:?}");
@@ -518,7 +530,7 @@ mod tests {
         let mut watch = Watch::new(Instant::now());
         let down = snap(&[("mac", false), ("laptop", true)]);
         watch.queue(vec![change("mac", false)], Some("queue warning".into()));
-        watch.flush(|| down.clone(), true, |_| false);
+        watch.flush(|| (down.clone(), true), |_| false);
         // Signal recovers during an unsettled reconnect: the disconnect is held, the warning behind it still goes.
         let up = snap(&[("mac", true), ("laptop", true)]);
         assert_eq!(sent_by(&mut watch, &up, |_| true), ["queue warning"]);
@@ -528,7 +540,7 @@ mod tests {
         assert!(sent[0].contains("mac name disconnected"), "{sent:?}");
         // A settled reconnect replaces a held disconnect.
         watch.queue(vec![change("mac", false)], None);
-        watch.flush(|| up.clone(), true, |_| panic!("held"));
+        watch.flush(|| (up.clone(), true), |_| panic!("held"));
         watch.queue(vec![change("mac", true)], None);
         let sent = sent_by(&mut watch, &up, |_| true);
         assert!(sent.len() == 1 && sent[0].contains("mac name connected") && !sent[0].contains("disconnected"), "{sent:?}");
@@ -545,8 +557,7 @@ mod tests {
         let mut sent = Vec::new();
         // The Mac reconnects while the first notice is being sent.
         watch.flush(
-            || { reads += 1; if reads == 1 { snap(&[("mac", false)]) } else { snap(&[("mac", true)]) } },
-            true,
+            || { reads += 1; (if reads == 1 { snap(&[("mac", false)]) } else { snap(&[("mac", true)]) }, true) },
             |t| { sent.push(t.to_string()); true },
         );
         assert_eq!(reads, 2, "read once per connection notice");
@@ -565,17 +576,54 @@ mod tests {
             let warned = Cell::new(false);
             let mut sent = Vec::new();
             watch.flush(
-                || match (warned.get(), after) {
+                || (match (warned.get(), after) {
                     (false, _) => snap(&[("mac", false)]),
                     (true, "reconnected") => snap(&[("mac", true)]),
                     (true, _) => { let mut off = snap(&[("mac", false)]); off.enabled = false; off }
-                },
-                true,
+                }, true),
                 |t| { warned.set(true); sent.push(t.to_string()); true },
             );
             assert_eq!(sent, ["queue warning"], "{after}: no stale disconnect");
             assert_eq!(!watch.unsent.is_empty(), expect_held, "{after}");
         }
+    }
+
+    #[test]
+    fn the_responder_is_read_again_with_each_connection_notice() {
+        use std::cell::Cell;
+        // (answers before the warning, answers after it, the connect must be sent)
+        for (before, after, expect_sent) in [(true, false, false), (false, true, true)] {
+            let mut watch = Watch::new(Instant::now());
+            watch.unsent.push_back(Notice::Backlog("queue warning".into()));
+            watch.unsent.push_back(Notice::Hive(vec![change("mac", true)]));
+            let warned = Cell::new(false);
+            let mut sent = Vec::new();
+            watch.flush(
+                || (snap(&[("mac", true)]), if warned.get() { after } else { before }),
+                |t| { warned.set(true); sent.push(t.to_string()); true },
+            );
+            assert_eq!(sent.len(), 1 + expect_sent as usize, "{before}->{after}: {sent:?}");
+            if expect_sent {
+                assert!(sent[1].contains("mac name connected"), "{sent:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_switch_off_seen_while_retrying_restarts_the_full_quiet_period() {
+        let start = Instant::now();
+        let mut watch = Watch::new(start);
+        let t = past_quiet(start);
+        watch.observe(&snap(&[("mac", true)]), t);
+        watch.queue(vec![change("mac", false)], None);
+        // Only the retry sees the link switched off; it is back on before the next check.
+        let mut off = snap(&[("mac", true)]);
+        off.enabled = false;
+        watch.flush(|| (off.clone(), true), |t| panic!("nothing to say: {t}"));
+        let later = t + Duration::from_secs(20);
+        assert!(watch.observe(&snap(&[("mac", false)]), later).is_empty());
+        assert!(watch.observe(&snap(&[("mac", false)]), later + SETTLE).is_empty(), "still in the quiet period");
+        assert!(watch.observe(&snap(&[("mac", false)]), later + STARTUP_QUIET + SETTLE).is_empty(), "the quiet period folds the state into the baseline");
     }
 
     #[test]
