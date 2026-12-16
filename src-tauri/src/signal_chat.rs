@@ -1333,16 +1333,18 @@ mod tests {
             (None, false, CommandStatus::Stopped),
         ] {
             let outcome = Outcome { code, output: "private resulting text".into(), elapsed: Duration::from_secs(1), timed_out };
-            let report = runcmd::report("Claude", "e1", 1, &outcome);
-            let event = ev(2, "human", "message", &report, vec![]);
-            assert_eq!(command_outcome(&event), Some(("e1", 1, expected)));
+            for edited in [false, true] {
+                let report = runcmd::report("Claude", "e1", 1, &outcome, edited);
+                let event = ev(2, "human", "message", &report, vec![]);
+                assert_eq!(command_outcome(&event), Some(("e1", 1, expected)));
+                let ai_copy = ev(2, "claude", "message", &report, vec![]);
+                assert!(command_outcome(&ai_copy).is_none());
+                assert!(!outbound_text(&ai_copy).unwrap().contains("private resulting text"));
+            }
             let phone = expected.notice(Some(runcmd::Shell::Pwsh), 1);
             assert!(!phone.contains("private"));
             assert_eq!(phone.contains("succeeded"), expected == CommandStatus::Succeeded);
             assert!(generated_notice(&phone));
-            let ai_copy = ev(2, "claude", "message", &report, vec![]);
-            assert!(command_outcome(&ai_copy).is_none());
-            assert!(!outbound_text(&ai_copy).unwrap().contains("private resulting text"));
         }
         let denied = ev(2, "human", "message", &format!("Denied command from Claude's message: don't run it.\n{}", runcmd::reference("e1", 1)), vec![]);
         assert_eq!(command_outcome(&denied), Some(("e1", 1, CommandStatus::Denied)));
@@ -1390,7 +1392,7 @@ mod tests {
         assert_eq!(frames.borrow().len(), 2, "send the accepted status once");
 
         let outcome = Outcome { code: Some(0), output: "private execution result".into(), elapsed: Duration::from_secs(1), timed_out: false };
-        let report = runcmd::report("Claude", &suggestion.id, 0, &outcome);
+        let report = runcmd::report("Claude", &suggestion.id, 0, &outcome, true);
         let result = store.append(&conv.id, "human", "message", vec!["claude".into()], &report).unwrap();
         drop(guard);
         forward_with(&store, &root, &groups, &mut out, deliver);

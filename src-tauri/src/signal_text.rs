@@ -104,6 +104,7 @@ fn recorded_status(header: &str, body: &str) -> Option<CommandStatus> {
         return None;
     }
     let (_, summary) = header.strip_prefix(crate::autocontinue::RAN)?.rsplit_once("'s message (")?;
+    let summary = summary.strip_prefix("edited by you) (").unwrap_or(summary);
     let (status, elapsed) = summary.strip_suffix("):")?.rsplit_once(", ")?;
     let elapsed = elapsed.strip_suffix(" s")?.parse::<f64>().ok()?;
     if !elapsed.is_finite() || elapsed < 0.0 {
