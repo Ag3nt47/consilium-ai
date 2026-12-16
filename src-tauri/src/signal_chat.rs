@@ -1173,7 +1173,14 @@ fn forward_with(
             // desktop messages and for mirrored conversations with no local origin record.
             let origin = match command {
                 Some((suggestion, _)) => command_origin(&events, suggestion, &out.origins),
-                None => request_for_reply(&events, e).or(last_human).and_then(|h| out.origins.get(&h.id)),
+                None => request_for_reply(&events, e).or(last_human).and_then(|request| {
+                    match signal_text::command_outcome(request)
+                        .and_then(|(id, index, _)| find_command(&events, id, index))
+                    {
+                        Some((suggestion, _)) => command_origin(&events, suggestion, &out.origins),
+                        None => out.origins.get(&request.id),
+                    }
+                }),
             };
             if let Some(group) = outbound_group(groups, origin) {
                 match send(group, &text, &files) {
@@ -1396,13 +1403,16 @@ mod tests {
         let result = store.append(&conv.id, "human", "message", vec!["claude".into()], &report).unwrap();
         drop(guard);
         forward_with(&store, &root, &groups, &mut out, deliver);
+        store.append(&conv.id, "claude", "message", vec![], "Health check finished.").unwrap();
+        forward_with(&store, &root, &groups, &mut out, deliver);
 
         let payloads = frames.into_inner();
-        assert_eq!(payloads.len(), 3);
+        assert_eq!(payloads.len(), 4);
         assert!(payloads.iter().all(|params| params["groupId"] == "CLAUDE="));
         assert_eq!(payloads[0]["message"], "Claude: Checking health.\nReady to check.");
         assert!(payloads[1]["message"].as_str().unwrap().ends_with("was accepted and is in progress."));
         assert!(payloads[2]["message"].as_str().unwrap().ends_with("succeeded."));
+        assert_eq!(payloads[3]["message"], "Claude: Health check finished.");
         assert!(!payloads.iter().any(|params| params["message"].as_str().unwrap().contains("private")));
         let events = store.load(&conv.id).unwrap();
         assert!(events.iter().any(|event| event.id == suggestion.id && event.text == source));
