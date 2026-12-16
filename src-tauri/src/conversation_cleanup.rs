@@ -213,17 +213,7 @@ fn confirm_plan(store: &Store, id: Uuid, use_preview: bool) -> Result<CleanupOpe
         }
         None => None,
     };
-    let cutoff = outgoing
-        .map(|outgoing| {
-            let request = outgoing.request;
-            record_cutoffs(
-                store,
-                request.audience.iter().map(String::as_str),
-                request.cutoff_ms,
-            )?;
-            Ok::<_, String>(request.cutoff_ms)
-        })
-        .transpose()?;
+    let cutoff = outgoing.map(|outgoing| outgoing.request.cutoff_ms);
     CleanupOperation::open_at(store, "local", id, cutoff)
 }
 
@@ -327,8 +317,15 @@ pub(crate) fn receive(store: &Store, link: &Link, packet: &PeerPacket) -> Result
         }
         return Ok(());
     }
-    // Old reliable packets are restamped. The explicit cutoff remains tied to confirmation.
-    if request.cutoff_ms > packet.timestamp_ms || !request.audience.contains(&link.node_id()) {
+    // Old reliable packets are restamped. The explicit cutoffs stay tied to confirmation.
+    if request.cutoff_ms > packet.timestamp_ms
+        || !request.audience.contains(&link.node_id())
+        || packet
+            .payload
+            .get("recipient_cutoff_ms")
+            .and_then(Value::as_u64)
+            .is_none()
+    {
         return Ok(());
     }
     let path = operation_path(store, &binding, request.operation)?.with_extension("incoming");
@@ -369,7 +366,7 @@ async fn poll(engine: &Arc<Engine>, link: Option<&Link>) {
     for path in pending_paths(store, "outgoing") {
         if let Err(error) = resume_confirmed(engine, &path).await {
             eprintln!("local conversation cleanup: {error}");
-        } else if let Err(error) = send_outgoing(&path, link) {
+        } else if let Err(error) = send_outgoing(store, &path, link) {
             eprintln!("linked conversation cleanup delivery: {error}");
         }
     }
@@ -417,20 +414,28 @@ async fn apply_incoming(engine: &Arc<Engine>, link: &Link, path: &Path) -> Resul
     };
     let store = store.clone();
     let operation_id = request.operation;
-    let recipients_cutoff = request.cutoff_ms.min(store::now_ms());
-    let audiences = request.audience.clone();
+    let Some(recipient_cutoff) = packet
+        .payload
+        .get("recipient_cutoff_ms")
+        .and_then(Value::as_u64)
+    else {
+        return remove(path);
+    };
+    let recipient_cutoff = recipient_cutoff.min(store::now_ms());
+    let sender_cutoff = request.cutoff_ms;
     let sender = packet.node_id.clone();
     let operation = crate::ui_request::blocking(move || {
         let _journal = JOURNAL.lock().unwrap();
-        record_cutoffs(
-            &store,
-            audiences
-                .iter()
-                .map(String::as_str)
-                .chain([sender.as_str()]),
-            recipients_cutoff,
-        )?;
-        CleanupOperation::open_at(&store, &binding, operation_id, Some(recipients_cutoff))
+        record_cutoffs(&store, [sender.as_str()], sender_cutoff)?;
+        CleanupOperation::open_matching(&store, &binding, operation_id, |meta| {
+            let from_sender = meta.mirrored_at.is_some()
+                && crate::peer_sync::mirror_owner(&meta.id).is_some_and(|owner| owner == sender);
+            if from_sender {
+                meta.created <= sender_cutoff
+            } else {
+                meta.mirrored_at.unwrap_or(meta.created) <= recipient_cutoff
+            }
+        })
     })
     .await?;
     let current_link = link.clone();
@@ -455,7 +460,7 @@ async fn apply_incoming(engine: &Arc<Engine>, link: &Link, path: &Path) -> Resul
     remove(path)
 }
 
-fn send_outgoing(path: &Path, link: Option<&Link>) -> Result<(), String> {
+fn send_outgoing(store: &Store, path: &Path, link: Option<&Link>) -> Result<(), String> {
     let _journal = JOURNAL.lock().unwrap();
     // Distribute only after local deletion succeeded. A partial local operation can be retried
     // with its original plan and never reaches peers ahead of the local completion receipt.
@@ -481,10 +486,15 @@ fn send_outgoing(path: &Path, link: Option<&Link>) -> Result<(), String> {
     }
     let mut result = Ok(());
     for target in &outgoing.pending {
-        if let Err(error) =
-            link.send_cleanup_request(target, payload(REQUEST_KIND, &outgoing.request))
-        {
-            result = Err(error);
+        let dispatched = link.send_cleanup_request(
+            target,
+            outgoing.request.cutoff_ms,
+            payload(REQUEST_KIND, &outgoing.request),
+        );
+        match dispatched {
+            Ok(Some(cutoff)) => record_cutoffs(store, [target.id.as_str()], cutoff)?,
+            Ok(None) => {}
+            Err(error) => result = Err(error),
         }
     }
     result
@@ -511,6 +521,17 @@ impl CleanupOperation {
         operation: Uuid,
         cutoff: Option<u64>,
     ) -> Result<Self, String> {
+        Self::open_matching(store, initiator, operation, |meta| {
+            cutoff.is_none_or(|time| meta.mirrored_at.unwrap_or(meta.created) <= time)
+        })
+    }
+
+    fn open_matching(
+        store: &Store,
+        initiator: &str,
+        operation: Uuid,
+        includes: impl Fn(&ConversationMeta) -> bool,
+    ) -> Result<Self, String> {
         let snapshot = operation_path(store, initiator, operation)?;
         let receipt = match fs::read(snapshot.with_extension("done")) {
             Ok(bytes) => Some(bytes == COMPLETED),
@@ -529,7 +550,7 @@ impl CleanupOperation {
                 let mut ids: Vec<String> = store
                     .list()
                     .into_iter()
-                    .filter(|meta| cutoff.is_none_or(|time| meta.created <= time))
+                    .filter(includes)
                     .map(|meta| meta.id)
                     .collect();
                 ids.sort_unstable();
@@ -666,6 +687,7 @@ mod tests {
 
         let source_old = source.store.create("Old source").unwrap();
         let remote_old = receiver.store.create("Old receiver").unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let preview = prepare(&source.store, OPERATION, left.cleanup_targets()).unwrap();
         assert_eq!(preview.peers[0].id, right.node_id());
         // A second prepare for this operation cannot expand the confirmed target list.
@@ -678,7 +700,7 @@ mod tests {
         let local =
             operation_path(&source.store, "local", operation_id(OPERATION).unwrap()).unwrap();
         let outgoing = local.with_extension("outgoing");
-        send_outgoing(&outgoing, Some(&left)).unwrap();
+        send_outgoing(&source.store, &outgoing, Some(&left)).unwrap();
         assert!(outgoing.is_file());
         assert!(receiver.store.meta(&remote_old.id).is_ok());
 
@@ -686,7 +708,7 @@ mod tests {
         let remote_new = receiver.store.create("Created after confirmation").unwrap();
         right.set_enabled(true).unwrap();
         let request = wait_for_packet(&right, REQUEST_KIND, || {
-            send_outgoing(&outgoing, Some(&left)).unwrap()
+            send_outgoing(&source.store, &outgoing, Some(&left)).unwrap()
         })
         .await;
         receive(&receiver.store, &right, &request).unwrap();

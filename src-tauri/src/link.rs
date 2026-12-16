@@ -707,7 +707,7 @@ struct PeerState {
     down_since_ms: u64,
     outbox: VecDeque<PeerPacket>,
     supports_lan_notes: bool,
-    supports_conversation_cleanup: bool,
+    cleanup_clock: Option<CleanupClock>,
     /// From the peer's latest heartbeat: Signal is running there, and when it was last used.
     signal_on: bool,
     /// A separate clock: unrelated authenticated traffic cannot renew Signal readiness.
@@ -2096,7 +2096,7 @@ impl Link {
         connected_only: bool,
         kind: PacketKind,
         payload: Value,
-        cleanup: Option<&CleanupTarget>,
+        cleanup: Option<(&CleanupTarget, u64)>,
     ) -> Result<Option<String>, String> {
         let (me, peers, _cleanup_pairing) = {
             let cfg = self.0.cfg.lock().unwrap();
@@ -2104,7 +2104,7 @@ impl Link {
                 .filter(|peer| recipient.is_none_or(|id| peer.node_id == id))
                 .cloned()
                 .collect::<Vec<_>>();
-            if let Some(target) = cleanup {
+            if let Some((target, _)) = cleanup {
                 if !cfg.enabled || peers.first().is_none_or(|peer| cleanup_binding(peer) != target.binding) {
                     return Ok(None);
                 }
@@ -2128,10 +2128,12 @@ impl Link {
         if connected_only {
             prepared.retain(|(id, _, _)| states.get(id).is_some_and(|state| state.tx.is_some()));
         }
-        if cleanup.is_some() {
+        if let Some((_, generation)) = cleanup {
             prepared.retain(|(id, _, _)| states.get(id).is_some_and(|state| {
-                state.supports_conversation_cleanup && !state.outbox.iter()
-                    .any(|queued| queued.kind == kind && queued.payload == payload)
+                state.generation == generation && state.cleanup_clock.is_some() && !state.outbox.iter().any(|queued| {
+                    queued.kind == kind && queued.payload.get("kind") == payload.get("kind")
+                        && queued.payload.get("cleanup") == payload.get("cleanup")
+                })
             }));
         }
         let Some((_, first, _)) = prepared.first() else { return Ok(None) };
@@ -2206,8 +2208,14 @@ impl Link {
         Some(cleanup_binding(peer))
     }
 
-    pub(crate) fn send_cleanup_request(&self, target: &CleanupTarget, payload: Value) -> Result<(), String> {
-        self.send_packet_inner(Some(&target.id), true, PacketKind::Chat, payload, Some(target)).map(|_| ())
+    pub(crate) fn send_cleanup_request(&self, target: &CleanupTarget, confirmed: u64, mut payload: Value) -> Result<Option<u64>, String> {
+        let sample = self.0.peers.lock().unwrap().get(&target.id)
+            .and_then(|state| state.cleanup_clock.map(|clock| (clock, state.generation)));
+        let Some((clock, generation)) = sample else { return Ok(None) };
+        let cutoff = clock.cutoff(confirmed);
+        payload["recipient_cutoff_ms"] = Value::from(cutoff);
+        self.send_packet_inner(Some(&target.id), true, PacketKind::Chat, payload, Some((target, generation)))
+            .map(|queued| queued.map(|_| cutoff))
     }
 
     /// A reconnect must earn a new reconciliation receipt, even between UI polls.
@@ -2825,7 +2833,7 @@ impl Link {
             s.down_since_ms = 0;
             s.packets_in = 0;
             s.supports_lan_notes = false;
-            s.supports_conversation_cleanup = false;
+            s.cleanup_clock = None;
             s.work_activities.clear();
             s.work_reported = None;
             s.reset_signal_report();
@@ -2948,6 +2956,7 @@ impl Link {
     fn receive(&self, me: &str, key: &[u8], from: &str, generation: u64, packet: PeerPacket, tx: &mpsc::UnboundedSender<String>) {
         match packet.kind {
             PacketKind::Heartbeat => {
+                let observed_ms = now_ms();
                 let work_activities = mapped_work_activities(packet.payload.get("work_activities"), |owner, conversation| {
                     crate::peer_sync::progress_conversation(from, owner, conversation)
                 });
@@ -2964,7 +2973,8 @@ impl Link {
                         s.git = packet.payload.get("git").and_then(Value::as_str).map(clean_status).filter(|g| !g.is_empty());
                         s.build = packet.payload.get("build").and_then(crate::build_id::Build::from_peer);
                         s.supports_lan_notes = packet.payload.get("lan_notes").and_then(Value::as_bool) == Some(true);
-                        s.supports_conversation_cleanup = packet.payload.get("conversation_cleanup_v1").and_then(Value::as_bool) == Some(true);
+                        s.cleanup_clock = (packet.payload.get("conversation_cleanup_v1").and_then(Value::as_bool) == Some(true))
+                            .then_some(CleanupClock { peer_sent: packet.timestamp_ms, here_received: observed_ms });
                         s.record_ai_report(&packet.payload);
                     }
                     if packet.payload.get("addrs").is_some() {
@@ -3362,6 +3372,24 @@ fn confirm(shared: &[u8], sender: &str, receiver: &str, sender_msg: &[u8], recei
 fn link_key(shared: &[u8], a: &str, b: &str) -> Vec<u8> {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     hmac(shared, format!("consilium-link-key-v1|{lo}|{hi}").as_bytes())
+}
+
+#[derive(Clone, Copy)]
+struct CleanupClock {
+    peer_sent: u64,
+    here_received: u64,
+}
+
+impl CleanupClock {
+    fn cutoff(self, confirmed_here: u64) -> u64 {
+        // The remote clock sample was sent at or before our receive time. Subtracting elapsed
+        // time from that receive point gives a conservative cutoff even with different clocks.
+        if confirmed_here >= self.here_received {
+            self.peer_sent.saturating_add(confirmed_here - self.here_received)
+        } else {
+            self.peer_sent.saturating_sub(self.here_received - confirmed_here)
+        }
+    }
 }
 
 fn cleanup_binding(peer: &Peer) -> String {
@@ -4326,6 +4354,18 @@ mod tests {
         assert_eq!(link.inbox(), vec![packet]);
         drop(link);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_clock_keeps_conversations_created_after_confirmation_on_a_skewed_peer() {
+        let confirmed = 100_000;
+        let late_heartbeat = CleanupClock { peer_sent: 95_000, here_received: 110_050 };
+        assert_eq!(late_heartbeat.cutoff(confirmed), 84_950);
+        assert!(late_heartbeat.cutoff(confirmed) < 86_000, "chat created one second after confirmation");
+
+        let early_heartbeat = CleanupClock { peer_sent: 114_000, here_received: 99_050 };
+        assert_eq!(early_heartbeat.cutoff(confirmed), 114_950);
+        assert!(early_heartbeat.cutoff(confirmed) < 116_000, "chat created one second after confirmation");
     }
 
     pub(super) fn node(dir: &Path, name: &str) -> (Link, Arc<Mutex<Vec<PeerPacket>>>) {

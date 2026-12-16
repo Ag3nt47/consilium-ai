@@ -2658,6 +2658,10 @@ pub fn board_sync_error() -> Option<String> {
         .or_else(|| sync.board_peer_errors.lock().unwrap().values().next().cloned())
 }
 
+pub(crate) fn mirror_owner(conversation: &str) -> Option<String> {
+    SYNC.get()?.origin(conversation).map(|(owner, _)| owner)
+}
+
 /// Canonical conversation identity for transient peer progress, from the in-memory mirror map.
 pub fn progress_origin(conversation: &str) -> Option<(String, String)> {
     SYNC.get()?.progress_origin(conversation)

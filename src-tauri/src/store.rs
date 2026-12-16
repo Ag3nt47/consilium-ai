@@ -160,6 +160,8 @@ pub struct ConversationMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_version: Option<TitleVersion>,
     pub created: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mirrored_at: Option<u64>,
     pub updated: u64,
     /// Project folder the AIs may work in (subject to each AI's access level), if any.
     #[serde(default)]
@@ -468,6 +470,7 @@ impl Store {
                     .unwrap_or_else(|| "Recovered conversation".into()),
                 title_version: None,
                 created: events.first().map(|e| e.ts).unwrap_or_else(file_time),
+                mirrored_at: None,
                 updated: last,
                 workspace: None,
             },
@@ -478,20 +481,21 @@ impl Store {
 
     pub fn create(&self, title: &str) -> Result<ConversationMeta, String> {
         let now = now_ms();
-        self.create_at(title, now, now)
+        self.create_at(title, now, None)
     }
 
     pub(crate) fn create_mirror(&self, title: &str, created: u64) -> Result<ConversationMeta, String> {
-        self.create_at(title, created, now_ms())
+        self.create_at(title, created, Some(now_ms()))
     }
 
-    fn create_at(&self, title: &str, created: u64, updated: u64) -> Result<ConversationMeta, String> {
+    fn create_at(&self, title: &str, created: u64, mirrored_at: Option<u64>) -> Result<ConversationMeta, String> {
         let meta = ConversationMeta {
             id: uuid::Uuid::new_v4().to_string(),
             title: clean_title(title),
             title_version: None,
             created,
-            updated,
+            mirrored_at,
+            updated: mirrored_at.unwrap_or(created),
             workspace: None,
         };
         self.write_meta(&meta)?;
