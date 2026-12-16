@@ -1369,10 +1369,30 @@ impl Link {
     /// The hive snapshot and whether this computer answers Signal, read under the same locks,
     /// so a switch-off or handover can't land between the two readings.
     pub(crate) fn hive_snapshot_and_responder(&self) -> (crate::signal_hive::Snapshot, bool) {
+        self.hive_reading(|| {})
+    }
+
+    /// `stop()` takes the running token before it clears the peer sessions, so a switch-off that
+    /// lands between the reads below could pair "link on" with sessions it already cleared. The
+    /// token read first is checked again once the peers are read: if it was cancelled (or the
+    /// link was switched off) in the meantime, the reading reports the link off, which is what
+    /// it is by then. `between` lets tests land a switch-off at exactly that point.
+    fn hive_reading(&self, between: impl FnOnce()) -> (crate::signal_hive::Snapshot, bool) {
         let cfg = self.0.cfg.lock().unwrap().clone();
-        let running = self.0.running.lock().unwrap().as_ref().is_some_and(|token| !token.is_cancelled());
+        let token = self.0.running.lock().unwrap().clone().filter(|token| !token.is_cancelled());
+        between();
+        let (mut snap, mut answers) = self.hive_reading_from(&cfg, token.is_some());
+        let still_on = token.as_ref().is_some_and(|token| !token.is_cancelled()) && self.0.cfg.lock().unwrap().enabled;
+        if snap.enabled && !still_on {
+            snap.enabled = false;
+            answers = true;
+        }
+        (snap, answers)
+    }
+
+    fn hive_reading_from(&self, cfg: &LinkConfig, running: bool) -> (crate::signal_hive::Snapshot, bool) {
         let states = self.0.peers.lock().unwrap();
-        let answers = !cfg.enabled || answers_signal_from(&cfg, &states);
+        let answers = !cfg.enabled || answers_signal_from(cfg, &states);
         let named: Vec<(String, String)> = cfg.peers.iter().map(|p| (p.node_id.clone(), p.name.clone())).collect();
         let snap = crate::signal_hive::Snapshot {
             enabled: cfg.enabled && running,
@@ -3824,6 +3844,49 @@ mod tests {
         let (snap, answers) = link.hive_snapshot_and_responder();
         assert!(!snap.enabled);
         assert!(answers);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_switch_off_between_the_hive_reads_reports_the_link_off() {
+        let dir = std::env::temp_dir().join(format!("link-hive-switch-off-{}", uuid::Uuid::new_v4()));
+        let link = Link::open(&dir, free_port(), Arc::new(|_: &PeerPacket| Ok(()))).unwrap();
+        let id = "zz-mac".to_string();
+        {
+            let mut cfg = link.0.cfg.lock().unwrap();
+            cfg.enabled = true;
+            cfg.peers.push(Peer {
+                node_id: id.clone(), name: "Mac".into(), key: "42".repeat(32), addrs: vec!["127.0.0.1:8470".into()],
+            });
+        }
+        *link.0.running.lock().unwrap() = Some(CancellationToken::new());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        link.0.peers.lock().unwrap().insert(id.clone(), PeerState {
+            tx: Some(tx), signal_on: true, last_seen_ms: now_ms(), active_ms: u64::MAX,
+            ..Default::default()
+        });
+        let (snap, _) = link.hive_snapshot_and_responder();
+        assert!(snap.enabled && snap.members[0].connected, "the Mac's reconnect is visible");
+
+        // Switched off after the enabled flag and running token were read but before the peers
+        // were: the reading must not pair "link on" with the sessions stop() just cleared.
+        let (snap, answers) = link.hive_reading(|| {
+            link.0.cfg.lock().unwrap().enabled = false;
+            link.stop();
+        });
+        assert!(!snap.members[0].connected, "stop() cleared the Mac's session");
+        assert!(!snap.enabled, "a cleared session is never reported as a disconnect while the link is on");
+        assert!(answers);
+
+        // Off and straight back on between the reads: the first token was cancelled, so the
+        // reading still reports the switch-off rather than a disconnect.
+        link.0.cfg.lock().unwrap().enabled = true;
+        *link.0.running.lock().unwrap() = Some(CancellationToken::new());
+        let (snap, _) = link.hive_reading(|| {
+            link.stop();
+            *link.0.running.lock().unwrap() = Some(CancellationToken::new());
+        });
+        assert!(!snap.enabled);
         let _ = std::fs::remove_dir_all(dir);
     }
 
