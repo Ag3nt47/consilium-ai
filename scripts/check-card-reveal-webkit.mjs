@@ -68,7 +68,7 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '  return fixture.ack;',
   '};',
   'fixture.emitSystem = () => fixture.callback({ ...event, id: "78b4af9f-4bdd-4b56-9923-88b2c3db6b66", seq: 99993, kind: "system", sender: "consilium", text: systemText, ts: Date.now() });',
-  'fixture.emitCommandResult = () => fixture.callback({ ...event, id: "d9b3c11a-bc83-4cd0-bc72-04d9fc45e959", seq: 100001, sender: "human", ts: Date.now(), text: ["Ran command from Claude’s message (exit 0, succeeded, 0.4 s):", "\x60\x60\x60text", commandResult, "\x60\x60\x60", "(command ref " + event.id + "#0)"].join("\\n") });',
+  'fixture.emitCommandResult = () => fixture.callback({ ...event, id: "d9b3c11a-bc83-4cd0-bc72-04d9fc45e959", seq: 100001, sender: "human", ts: Date.now(), text: ["Ran command from Claude\x27s message (edited by you) (exit 0, succeeded, 0.4 s):", "\x60\x60\x60text", commandResult, "\x60\x60\x60", "(command ref " + event.id + "#0)"].join("\\n") });',
   'fixture.emitAfterCommand = () => fixture.callback({ ...event, id: "86d4f212-c454-44f4-b3c7-3e7cc9e9464f", seq: 100002, sender: "human", ts: Date.now(), text: "Review the next fixture task." });',
   'if (new URLSearchParams(location.search).has("bounds")) {',
   '  const stamp = Date.now();',
