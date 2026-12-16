@@ -1359,7 +1359,9 @@ mod tests {
             Ok(())
         };
         forward_with(&store, &root, &groups, &mut out, deliver);
-        let tag = if cfg!(windows) { "powershell" } else { "sh" };
+        let tag = ["powershell", "sh"].into_iter().find(|tag| {
+            runcmd::check(&runcmd::Block { lang: (*tag).into(), code: "echo fixture".into(), closed: true }).is_ok()
+        }).expect("one of the built-in shells is available");
         let source = format!("Checking health.\n```{tag}\n# private script label\necho private_script\n```\nReady to check.");
         let suggestion = store.append(&conv.id, "claude", "message", vec![], &source).unwrap();
         let (_, _, guard) = runcmd::take(&store.load(&conv.id).unwrap(), &suggestion.id, 0).unwrap();
