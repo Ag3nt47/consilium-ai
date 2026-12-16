@@ -900,26 +900,20 @@ fn report_hive_changes(cfg: &BridgeConfig, hive: &mut crate::signal_hive::Watch)
     if !hive.due(now) {
         return;
     }
-    let snap = match crate::link_handle() {
+    match crate::link_handle() {
         Some(link) => {
             let snap = link.hive_snapshot();
             let changes = hive.observe(&snap, now);
             // Each computer reports its own queue: only it can see it.
             let backlog = hive.backlog(&snap);
             hive.queue(changes, backlog);
-            snap
         }
-        None => {
-            hive.forget_connection_notices();
-            crate::signal_hive::Snapshot::default()
-        }
-    };
+        None => hive.forget_connection_notices(),
+    }
     // A notice the phone didn't get stays queued and is tried again on the next check.
-    // The link is read again before each connection notice: it can change during a send.
-    let mut first = Some(snap);
-    let snapshot = || {
-        first.take().unwrap_or_else(|| crate::link_handle().map(|link| link.hive_snapshot()).unwrap_or_default())
-    };
+    // The link is read afresh before every connection notice, the first included: it can
+    // change while an earlier notice is being sent.
+    let snapshot = || crate::link_handle().map(|link| link.hive_snapshot()).unwrap_or_default();
     hive.flush(snapshot, crate::link_answers_signal(), |text| match send_group_receipt(cfg, &cfg.groups.main, text) {
         Ok(_) => true,
         Err(e) => {

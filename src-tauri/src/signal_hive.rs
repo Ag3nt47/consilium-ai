@@ -197,6 +197,12 @@ impl Watch {
             let sent = match &mut self.unsent[i] {
                 Notice::Hive(changes) => {
                     let snap = snapshot();
+                    if !snap.enabled {
+                        // The link was switched off: its paired computers are still listed,
+                        // but no connection notice about them is current any more.
+                        self.unsent.remove(i);
+                        continue;
+                    }
                     changes.retain(|c| snap.members.iter().any(|m| m.id == c.id));
                     let (now, held): (Vec<Change>, Vec<Change>) = changes
                         .drain(..)
@@ -546,6 +552,30 @@ mod tests {
         assert_eq!(reads, 2, "read once per connection notice");
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert!(sent[0].contains("mac name disconnected") && sent[1] == "queue warning", "{sent:?}");
+    }
+
+    #[test]
+    fn a_change_during_an_earlier_send_reaches_the_next_connection_notice() {
+        use std::cell::Cell;
+        for (after, expect_held) in [("reconnected", true), ("switched off", false)] {
+            let mut watch = Watch::new(Instant::now());
+            watch.unsent.push_back(Notice::Backlog("queue warning".into()));
+            watch.unsent.push_back(Notice::Hive(vec![change("mac", false)]));
+            // The link is as it was when the check began until the warning has gone out.
+            let warned = Cell::new(false);
+            let mut sent = Vec::new();
+            watch.flush(
+                || match (warned.get(), after) {
+                    (false, _) => snap(&[("mac", false)]),
+                    (true, "reconnected") => snap(&[("mac", true)]),
+                    (true, _) => { let mut off = snap(&[("mac", false)]); off.enabled = false; off }
+                },
+                true,
+                |t| { warned.set(true); sent.push(t.to_string()); true },
+            );
+            assert_eq!(sent, ["queue warning"], "{after}: no stale disconnect");
+            assert_eq!(!watch.unsent.is_empty(), expect_held, "{after}");
+        }
     }
 
     #[test]
