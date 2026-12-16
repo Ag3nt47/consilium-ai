@@ -982,6 +982,14 @@ pub struct DeliveryHealth {
     pub last_completed_ms: u64,
 }
 
+/// One stable prefix of the durable inbox. Packets that arrive after `through` are compacted
+/// separately, so startup replay never has to read the old multi-megabyte prefix a second time.
+pub(crate) struct InboxSnapshot {
+    pub(crate) packets: Vec<PeerPacket>,
+    through: u64,
+    error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Link(Arc<Inner>);
 
@@ -2180,12 +2188,82 @@ impl Link {
     /// Packets received from paired computers, oldest first, each id once. Durable: written
     /// before the sender was told it arrived.
     pub fn inbox(&self) -> Vec<PeerPacket> {
-        let text = std::fs::read_to_string(&self.0.inbox_path).unwrap_or_default();
+        self.inbox_snapshot().packets
+    }
+
+    /// Captures the inbox prefix offered to startup replay. The writer lock makes `through` a
+    /// stable boundary; live arrivals append after it and do not make compaction rescan the prefix.
+    pub(crate) fn inbox_snapshot(&self) -> InboxSnapshot {
+        let _writing = self.0.inbox_write.lock().unwrap();
+        let bytes = match std::fs::read(&self.0.inbox_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return InboxSnapshot {
+                packets: vec![],
+                through: 0,
+                error: Some(format!("could not read peer inbox: {error}")),
+            },
+        };
+        let through = bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |index| index + 1);
         let mut seen = std::collections::HashSet::new();
-        text.lines()
-            .filter_map(|l| serde_json::from_str::<PeerPacket>(l).ok())
-            .filter(|p| seen.insert(p.id.clone()))
-            .collect()
+        let mut packets = Vec::new();
+        let mut error = None;
+        for (index, line) in bytes[..through].split(|byte| *byte == b'\n').enumerate() {
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            match serde_json::from_slice::<PeerPacket>(line) {
+                Ok(packet) if seen.insert(packet.id.clone()) => packets.push(packet),
+                Ok(_) => {}
+                Err(cause) => {
+                    error.get_or_insert_with(|| format!("invalid peer inbox record at line {}: {cause}", index + 1));
+                }
+            }
+        }
+        InboxSnapshot { packets, through: through as u64, error }
+    }
+
+    /// Removes the successfully replayed prefix while preserving failed packets and every packet
+    /// appended after the snapshot. Only that new tail is read again.
+    pub(crate) fn retain_inbox_snapshot(
+        &self,
+        snapshot: InboxSnapshot,
+        failed: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        if let Some(error) = snapshot.error { return Err(error); }
+        let _writing = self.0.inbox_write.lock().unwrap();
+        let mut file = match std::fs::File::open(&self.0.inbox_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(format!("could not read peer inbox: {error}")),
+        };
+        let length = file.metadata().map_err(|error| format!("could not inspect peer inbox: {error}"))?.len();
+        if length < snapshot.through {
+            return Err("peer inbox changed before replay compaction".into());
+        }
+        file.seek(SeekFrom::Start(snapshot.through)).map_err(|error| error.to_string())?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).map_err(|error| format!("could not read peer inbox tail: {error}"))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut kept = Vec::new();
+        let mut count = 0;
+        for packet in snapshot.packets.into_iter().filter(|packet| failed.contains(&packet.id)) {
+            if seen.insert(packet.id.clone()) {
+                kept.extend(serde_json::to_vec(&packet).map_err(|error| error.to_string())?);
+                kept.push(b'\n');
+                count += 1;
+            }
+        }
+        for (index, line) in tail.split(|byte| *byte == b'\n').enumerate() {
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            let packet: PeerPacket = serde_json::from_slice(line)
+                .map_err(|error| format!("invalid peer inbox tail record at line {}: {error}", index + 1))?;
+            if seen.insert(packet.id.clone()) {
+                kept.extend(serde_json::to_vec(&packet).map_err(|error| error.to_string())?);
+                kept.push(b'\n');
+                count += 1;
+            }
+        }
+        write_private_whole(&self.0.inbox_path, &kept)?;
+        Ok(count)
     }
 
     /// Keeps only the inbox packets `keep` accepts, so filed ones aren't re-read at every start.
@@ -4209,6 +4287,25 @@ mod tests {
         assert_eq!(link.inbox(), vec![second.clone()]);
         link.append_inbox(&first).unwrap();
         assert_eq!(link.inbox(), vec![second, first], "appending still works after a trim");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_compaction_keeps_failed_packets_and_only_reads_the_live_tail() {
+        let dir = std::env::temp_dir().join(format!("link-snapshot-retain-{}", uuid::Uuid::new_v4()));
+        let (link, _) = node(&dir, "snapshot-retain");
+        let make = |text: &str, seq| PeerPacket::signed(
+            "node-peer", now_ms(), PacketKind::Chat, seq, json!({"text": text}), &[9; 32],
+        ).unwrap();
+        let (filed, failed, late) = (make("filed", 1), make("failed", 2), make("late", 3));
+        link.append_inbox(&filed).unwrap();
+        link.append_inbox(&failed).unwrap();
+        let snapshot = link.inbox_snapshot();
+        link.append_inbox(&late).unwrap();
+        let failures = std::collections::HashSet::from([failed.id.clone()]);
+
+        assert_eq!(link.retain_inbox_snapshot(snapshot, &failures).unwrap(), 2);
+        assert_eq!(link.inbox(), vec![failed, late]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

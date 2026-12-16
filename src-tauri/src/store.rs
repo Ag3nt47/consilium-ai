@@ -877,6 +877,24 @@ impl Store {
         self.import_once_at(id, sender, kind, to, text, via, source, local_node, None, take)
     }
 
+    /// Appends a peer event after its caller durably recorded a pending source marker and checked
+    /// crash recovery. Unlike `import_once`, this proven-new path does not rescan the whole log.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_new(
+        &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
+        via: Option<String>, source: &str,
+        take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
+    ) -> Result<Event, String> {
+        Self::check(id)?;
+        let text = crate::redact::scrub(text);
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        let attachments = take()?;
+        self.append_full_locked(id, sender, kind, to, &text, None, attachments, vec![],
+            via, true, Some(source.to_string()), None)
+    }
+
     /// Historical imports retain their original time under the same deletion lock.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn import_once_at(
