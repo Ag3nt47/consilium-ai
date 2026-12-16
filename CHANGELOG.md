@@ -8,6 +8,8 @@
   Report when individual Hive Mind peers connect or disconnect.
 - Keep AI replies on Signal and show concise command acceptance, progress and results. Command
   text and raw output stay in Consilium.
+- Keep queued replies and chained command notices in their original Signal group. Replies whose
+  destination cannot be verified stay in Consilium.
 - Close PowerShell command boxes as soon as their run finishes. Review and edit pending local
   shell suggestions before confirming the edited command.
 - Use the animated connector, expanding panel and typed text for hover descriptions and Council
