@@ -144,6 +144,19 @@ pub struct Event {
     /// Source node and event identity for a message imported from a linked computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_event: Option<String>,
+    /// The exact event that dispatched this reply or produced this command result.
+    /// References use a local journal ID, or a linked source identity pending local resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    /// Exact incoming Signal group recorded by the authenticated listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_group: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct DeliveryContext {
+    pub trigger: Option<String>,
+    pub signal_group: Option<String>,
 }
 
 /// A title edit's deterministic order, independent of messages and conversation sorting.
@@ -798,7 +811,25 @@ impl Store {
         via: Option<&str>,
         source_event: Option<&str>,
     ) -> Result<Event, String> {
-        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, source_event.map(String::from), None)
+        self.append_human_with_context(id, to, text, attachments, via, source_event, DeliveryContext::default())
+    }
+
+    /// The bridge and command runner add trusted routing information in the original journal write.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_human_with_context(
+        &self,
+        id: &str,
+        to: Vec<String>,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        via: Option<&str>,
+        source_event: Option<&str>,
+        context: DeliveryContext,
+    ) -> Result<Event, String> {
+        self.append_full(
+            id, "human", "message", to, text, None, attachments, vec![],
+            via.map(String::from), false, source_event.map(String::from), None, context,
+        )
     }
 
     /// A Consilium note written for the turn answering the human messages `about` (their event
@@ -818,6 +849,7 @@ impl Store {
             false,
             None,
             None,
+            DeliveryContext::default(),
         )
     }
 
@@ -830,10 +862,11 @@ impl Store {
         text: &str,
         usage: Option<TokenUsage>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None, None)
+        self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None, None, DeliveryContext::default())
     }
 
     /// An AI reply associated with its human context before the provider call began.
+    #[cfg(test)]
     pub(crate) fn append_answer_about(
         &self,
         id: &str,
@@ -843,7 +876,25 @@ impl Store {
         usage: Option<TokenUsage>,
         about: Vec<String>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, "message", to, text, usage, vec![], about, None, false, None, None)
+        self.append_answer_with_trigger(id, sender, to, text, usage, about, None)
+    }
+
+    /// Persists the delivery trigger independently of the visible human context.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_answer_with_trigger(
+        &self,
+        id: &str,
+        sender: &str,
+        to: Vec<String>,
+        text: &str,
+        usage: Option<TokenUsage>,
+        about: Vec<String>,
+        trigger: Option<String>,
+    ) -> Result<Event, String> {
+        self.append_full(
+            id, sender, "message", to, text, usage, vec![], about, None, false, None, None,
+            DeliveryContext { trigger, signal_group: None },
+        )
     }
 
     /// A message copied from a linked computer. Its REQUEST lines get no buttons here: the
@@ -859,28 +910,64 @@ impl Store {
         via: Option<String>,
         source_event: Option<String>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, None, vec![], vec![], via, true, source_event, None)
+        self.append_imported_with_trigger(id, sender, kind, to, text, via, source_event, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_imported_with_trigger(
+        &self,
+        id: &str,
+        sender: &str,
+        kind: &str,
+        to: Vec<String>,
+        text: &str,
+        via: Option<String>,
+        source_event: Option<String>,
+        trigger: Option<String>,
+        signal_group: Option<String>,
+    ) -> Result<Event, String> {
+        self.append_full(
+            id, sender, kind, to, text, None, vec![], vec![], via, true, source_event, None,
+            DeliveryContext { trigger, signal_group },
+        )
     }
 
 
     /// A provider error scoped to the human message in the request's transcript.
+    #[cfg(test)]
     pub fn append_request_error(&self, id: &str, sender: &str, text: &str, context: Vec<String>) -> Result<Event, String> {
-        self.append_full(id, sender, "error", vec![], text, None, vec![], context, None, false, None, None)
+        self.append_error_with_trigger(id, sender, text, None, context, None)
+    }
+
+    pub(crate) fn append_error_with_trigger(
+        &self,
+        id: &str,
+        sender: &str,
+        text: &str,
+        usage: Option<TokenUsage>,
+        context: Vec<String>,
+        trigger: Option<String>,
+    ) -> Result<Event, String> {
+        self.append_full(
+            id, sender, "error", vec![], text, usage, vec![], context, None, false, None, None,
+            DeliveryContext { trigger, signal_group: None },
+        )
     }
 
     /// Records the messages that were handed to an AI in one compact, hidden receipt event.
     pub fn append_seen(&self, id: &str, sender: &str, seen: Vec<String>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None, None)
+        self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None, None, DeliveryContext::default())
     }
 
     /// Records the provider usage for a deliberately hidden reply such as `WAIT:`. Reusing the
     /// hidden receipt kind keeps it out of the UI and AI transcript while usage reports still sum
     /// it. An empty `seen` list distinguishes it from a read receipt.
     pub fn append_hidden_usage(&self, id: &str, sender: &str, usage: Option<TokenUsage>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None, None)
+        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None, None, DeliveryContext::default())
     }
 
     /// Source lookup and append share the deletion lock. Files are copied only for a new source.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn import_once(
         &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
@@ -894,9 +981,9 @@ impl Store {
     /// crash recovery. Unlike `import_once`, this path only rescans the log when the conversation
     /// has deletions, so a lost receipt cannot resurrect a retracted peer message.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn import_new(
+    pub(crate) fn import_new_with_trigger(
         &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
-        via: Option<String>, source: &str,
+        via: Option<String>, source: &str, trigger: Option<String>, signal_group: Option<String>,
         take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
     ) -> Result<ImportResult, String> {
         Self::check(id)?;
@@ -920,14 +1007,25 @@ impl Store {
         }
         let attachments = take()?;
         self.append_full_locked(id, sender, kind, to, &text, None, attachments, vec![],
-            via, true, Some(source.to_string()), None).map(ImportResult::Inserted)
+            via, true, Some(source.to_string()), None, DeliveryContext { trigger, signal_group }).map(ImportResult::Inserted)
     }
 
     /// Historical imports retain their original time under the same deletion lock.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn import_once_at(
         &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
         via: Option<String>, source: &str, local_node: Option<&str>, timestamp: Option<u64>,
+        take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
+    ) -> Result<ImportResult, String> {
+        self.import_once_at_with_trigger(id, sender, kind, to, text, via, source, local_node, timestamp, None, None, take)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_once_at_with_trigger(
+        &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
+        via: Option<String>, source: &str, local_node: Option<&str>, timestamp: Option<u64>,
+        trigger: Option<String>, signal_group: Option<String>,
         take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
     ) -> Result<ImportResult, String> {
         Self::check(id)?;
@@ -951,7 +1049,7 @@ impl Store {
         }
         let attachments = take()?;
         self.append_full_locked(id, sender, kind, to, &text, None, attachments, vec![],
-            via, true, Some(source.to_string()), timestamp).map(ImportResult::Inserted)
+            via, true, Some(source.to_string()), timestamp, DeliveryContext { trigger, signal_group }).map(ImportResult::Inserted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -969,6 +1067,7 @@ impl Store {
         foreign: bool,
         source_event: Option<String>,
         timestamp: Option<u64>,
+        context: DeliveryContext,
     ) -> Result<Event, String> {
         Self::check(id)?;
         // Everything in a conversation is sent to every AI's provider, so secrets are masked first.
@@ -982,7 +1081,7 @@ impl Store {
             .open(self.append_lock_path(id))
             .map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
-        self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp)
+        self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp, context)
     }
 
     // The caller already holds append_lock_path(id); never acquire it again here.
@@ -1001,6 +1100,7 @@ impl Store {
         foreign: bool,
         source_event: Option<String>,
         timestamp: Option<u64>,
+        context: DeliveryContext,
     ) -> Result<Event, String> {
         let mut f = OpenOptions::new()
             .create(true)
@@ -1028,6 +1128,8 @@ impl Store {
             attachments,
             via,
             source_event,
+            trigger: context.trigger,
+            signal_group: context.signal_group,
         };
         let mut line = serde_json::to_string(&event).map_err(|e| e.to_string())?;
         line.push('\n');

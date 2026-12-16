@@ -15,8 +15,8 @@ use crate::config::{Access, Config};
 use crate::council::{self, Council};
 use crate::memory::{self, Memory};
 use crate::prompt;
-use crate::resume::{Journal, Pending};
-use crate::store::{self, Event, Store, TurnLock};
+use crate::resume::{Dispatch, Journal, Pending};
+use crate::store::{self, DeliveryContext, Event, Store, TurnLock};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -277,8 +277,55 @@ impl Engine {
         via: Option<&str>,
         source_event: Option<&str>,
     ) -> Result<Event, String> {
+        self.send_with_delivery_context(id, text, attachments, targets, rounds, via, source_event, DeliveryContext::default())
+    }
+
+    /// A human request received by the authenticated Signal listener.
+    pub(crate) fn send_signal_message(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        targets: Vec<String>,
+        group: &str,
+    ) -> Result<Event, String> {
+        self.send_with_delivery_context(
+            id, text, attachments, targets, 1, Some("Signal"), None,
+            DeliveryContext { trigger: None, signal_group: Some(group.into()) },
+        )
+    }
+
+    /// Records the command suggestion that produced this trusted runner receipt.
+    pub(crate) fn send_command_result(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        targets: Vec<String>,
+        suggestion_id: &str,
+    ) -> Result<Event, String> {
+        self.send_with_delivery_context(
+            id, text, vec![], targets, 1, None, None,
+            DeliveryContext { trigger: Some(suggestion_id.into()), signal_group: None },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_with_delivery_context(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        targets: Vec<String>,
+        rounds: u32,
+        via: Option<&str>,
+        source_event: Option<&str>,
+        context: DeliveryContext,
+    ) -> Result<Event, String> {
         if crate::peer_sync::is_mirror(id) {
             // Another computer owns this conversation: it records the message and answers.
+            if context.signal_group.is_some() || context.trigger.is_some() {
+                return Err("This routed message requires a conversation owned by this computer.".into());
+            }
             if !attachments.is_empty() {
                 return Err("Files can't be sent into another computer's conversation yet; attach them on that computer.".into());
             }
@@ -326,7 +373,7 @@ impl Engine {
         // message in the log before it has been marked as local.
         let event = {
             let mut mine = self.mine.lock().unwrap();
-            let event = self.store.append_with_attachments_via_source(id, targets.clone(), text, attachments, via, source_event)?;
+            let event = self.store.append_human_with_context(id, targets.clone(), text, attachments, via, source_event, context)?;
             mine.insert(event.id.clone());
             event
         };
@@ -373,7 +420,7 @@ impl Engine {
             if targets.is_empty() {
                 return Ok(event);
             }
-            self.begin(&mut running, Pending::new(id, targets, rounds), lock, event.seq);
+            self.begin(&mut running, Pending::for_event(id, targets, rounds, &event), lock, event.seq);
             return Ok(event);
         }
     }
@@ -535,7 +582,7 @@ impl Engine {
             if !*allowed.get_or_insert_with(may_start) {
                 return;
             }
-            let mut pending = Pending::new(id, targets, LINKED_ROUNDS);
+            let mut pending = Pending::for_event(id, targets, LINKED_ROUNDS, event);
             // Earlier work can finish after this message arrives. It belongs to the old turn;
             // only answers produced after this fresh start consume the new linked budget.
             let cursor = self.store.last_seq(id).max(event.seq);
@@ -659,7 +706,7 @@ impl Engine {
         let token = CancellationToken::new();
         let council = Council::new_with_allowance(
             turn, self.store.clone(), self.bench.clone(), host, token.clone(),
-            pending.after, (pending.extra.clone(), pending.pulled_in), Some(cursor),
+            pending.after, (pending.extra.clone(), pending.pulled_in), pending.dispatches.clone(),
         );
         let live = Running {
             turn: pending.turn.clone(),
@@ -691,11 +738,11 @@ impl Engine {
                 *c = last;
                 (messages, last)
             };
-            let targets = self.targets_of(&unanswered, &conv);
+            let next = self.pending_for_messages(&conv, &unanswered, pending.rounds);
             let mut running = self.running.lock().unwrap();
-            if !targets.is_empty() && running.get(&conv).is_some_and(|r| r.turn == pending.turn) {
+            if !next.targets.is_empty() && running.get(&conv).is_some_and(|r| r.turn == pending.turn) {
                 self.journal.finish(&conv, &pending.turn);
-                self.begin(&mut running, Pending::new(&conv, targets, pending.rounds), live.lock.clone(), cursor);
+                self.begin(&mut running, next, live.lock.clone(), cursor);
                 return;
             }
         }
@@ -709,8 +756,8 @@ impl Engine {
         // A message sent from the other process just before the lock was let go found it still
         // taken, so its sender left it to this process.
         let (late, last) = self.sent_elsewhere(&conv, cursor);
-        let targets = self.targets_of(&late, &conv);
-        if targets.is_empty() || late.iter().any(|m| self.answered(&conv, m.seq)) {
+        let next = self.pending_for_messages(&conv, &late, pending.rounds);
+        if next.targets.is_empty() || late.iter().any(|m| self.answered(&conv, m.seq)) {
             return;
         }
         let mut running = self.running.lock().unwrap();
@@ -718,7 +765,7 @@ impl Engine {
             return;
         }
         if let Some(lock) = self.store.try_turn_lock(&conv) {
-            self.begin(&mut running, Pending::new(&conv, targets, pending.rounds), Arc::new(lock), last);
+            self.begin(&mut running, next, Arc::new(lock), last);
         }
     }
 
@@ -942,17 +989,21 @@ impl Engine {
         (messages, last)
     }
 
-    /// Council members addressed by any of `messages`.
-    fn targets_of(&self, messages: &[Event], conv: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for m in messages {
-            for t in &m.to {
-                if self.config.is_member(t) && !out.contains(t) && !crate::switched::is_off(self.store.dir(), conv, t) {
-                    out.push(t.clone());
+    /// Each worker in a queued batch is woken by its first addressed event, not by the cursor,
+    /// which also advances past unrelated messages and command results.
+    fn pending_for_messages(&self, conv: &str, messages: &[Event], rounds: u32) -> Pending {
+        let mut pending = Pending::new(conv, vec![], rounds);
+        for event in messages {
+            for target in &event.to {
+                if self.config.is_member(target) && !crate::switched::is_off(self.store.dir(), conv, target) {
+                    pending.dispatches.entry(target.clone()).or_insert_with(|| {
+                        pending.targets.push(target.clone());
+                        Dispatch::from(event)
+                    });
                 }
             }
         }
-        out
+        pending
     }
 
     /// Whether an AI has said anything after event `seq`.
@@ -1038,8 +1089,8 @@ impl Engine {
             .filter(|e| e.seq > seq && e.sender == "human" && e.kind == "message" && !replied_after(e.seq))
             .cloned()
             .collect();
-        let targets = self.targets_of(&newer, conv);
-        if targets.is_empty() {
+        let pending = self.pending_for_messages(conv, &newer, rounds);
+        if pending.targets.is_empty() {
             return;
         }
         let last = events.last().map_or(seq, |e| e.seq);
@@ -1048,7 +1099,7 @@ impl Engine {
             return;
         }
         if let Some(lock) = self.store.try_turn_lock(conv) {
-            self.begin(&mut running, Pending::new(conv, targets, rounds), Arc::new(lock), last);
+            self.begin(&mut running, pending, Arc::new(lock), last);
         }
     }
 
@@ -1284,7 +1335,7 @@ don't repeat changes that are already made.",
             return Ok(Some(event));
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(Some(event)) };
-        self.begin(&mut running, Pending::new(conversation, targets, 1), Arc::new(lock), event.seq);
+        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &event), Arc::new(lock), event.seq);
         Ok(Some(event))
     }
 
@@ -1325,7 +1376,7 @@ don't repeat changes that are already made.",
             return Ok(Some(event));
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(Some(event)) };
-        self.begin(&mut running, Pending::new(conversation, targets, 1), Arc::new(lock), event.seq);
+        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &event), Arc::new(lock), event.seq);
         Ok(Some(event))
     }
 
@@ -1353,7 +1404,7 @@ don't repeat changes that are already made.",
             return Ok(e);
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(e) };
-        self.begin(&mut running, Pending::new(conversation, targets, 1), Arc::new(lock), e.seq);
+        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &e), Arc::new(lock), e.seq);
         Ok(e)
     }
 
@@ -1920,6 +1971,10 @@ checking what it would remove (list the folder first), so everything else still 
         self.journal.extra_answers(&self.conversation, &self.turn, extra, pulled_in);
     }
 
+    fn dispatches(&self, dispatches: &HashMap<String, Dispatch>) {
+        self.journal.dispatches(&self.conversation, &self.turn, dispatches);
+    }
+
     fn installed(&self, agent: &'static Agent) -> bool {
         agents::installed(agent)
     }
@@ -2354,6 +2409,33 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(10), "the turn never ended");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resumed_queued_workers_keep_their_original_dispatches() {
+        let (app, term, dir) = pair(1);
+        let c = app.store.create("Queued requests").unwrap().id;
+        let first = app.store.append_human_with_context(
+            &c, vec!["gpt".into()], "Group A request", vec![], Some("Signal"), None,
+            DeliveryContext { trigger: None, signal_group: Some("group-a".into()) },
+        ).unwrap();
+        let second = app.store.append_human_with_context(
+            &c, vec!["gpt".into(), "claude".into()], "Group B request", vec![], Some("Signal"), None,
+            DeliveryContext { trigger: None, signal_group: Some("group-b".into()) },
+        ).unwrap();
+        let pending = app.pending_for_messages(&c, &[first.clone(), second.clone()], 1);
+        assert_eq!(pending.dispatches.get("gpt"), Some(&Dispatch::from(&first)));
+        assert_eq!(pending.dispatches.get("claude"), Some(&Dispatch::from(&second)));
+        term.journal.begin(pending);
+        app.resume_interrupted(Some(&c));
+        until_idle(&[&app, &term], &c).await;
+        let events = app.store.load(&c).unwrap();
+        for (agent, request) in [("gpt", first), ("claude", second)] {
+            let reply = events.iter().find(|event| event.sender == agent && event.kind == "message").unwrap();
+            assert_eq!(reply.trigger.as_deref(), Some(request.id.as_str()));
+            assert!(reply.text.ends_with(&request.text));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]

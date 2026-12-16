@@ -13,6 +13,18 @@ use std::sync::Mutex;
 /// A turn is resumed at most this many times, so one that keeps failing can't loop forever.
 pub const MAX_ATTEMPTS: u32 = 2;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Dispatch {
+    pub id: String,
+    pub seq: u64,
+}
+
+impl From<&crate::store::Event> for Dispatch {
+    fn from(event: &crate::store::Event) -> Self {
+        Self { id: event.id.clone(), seq: event.seq }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pending {
     pub conversation: String,
@@ -33,6 +45,9 @@ pub struct Pending {
     pub extra: HashMap<String, u32>,
     #[serde(default)]
     pub pulled_in: usize,
+    /// Exact journal event each agent has been dispatched to answer.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) dispatches: HashMap<String, Dispatch>,
 }
 
 impl Pending {
@@ -40,7 +55,15 @@ impl Pending {
         Pending {
             conversation: conversation.into(), targets, rounds, attempts: 0,
             turn: uuid::Uuid::new_v4().to_string(), after: None, extra: HashMap::new(), pulled_in: 0,
+            dispatches: HashMap::new(),
         }
+    }
+
+    pub(crate) fn for_event(conversation: &str, targets: Vec<String>, rounds: u32, event: &crate::store::Event) -> Self {
+        let mut pending = Self::new(conversation, targets, rounds);
+        let dispatch = Dispatch::from(event);
+        pending.dispatches.extend(pending.targets.iter().cloned().map(|id| (id, dispatch.clone())));
+        pending
     }
 }
 
@@ -143,6 +166,21 @@ impl Journal {
             Some(p) if p.extra != *extra || p.pulled_in != pulled_in => {
                 p.extra = extra.clone();
                 p.pulled_in = pulled_in;
+                ((), true)
+            }
+            _ => ((), false),
+        })
+    }
+
+    /// Saves the pending request before its worker proceeds. A superseded turn cannot rewrite
+    /// the provenance of a later turn in the same conversation.
+    pub(crate) fn dispatches(&self, conversation: &str, turn: &str, dispatches: &HashMap<String, Dispatch>) {
+        self.update(|items| match items.get_mut(conversation).filter(|p| p.turn == turn) {
+            Some(p) if p.dispatches != *dispatches => {
+                p.dispatches.clone_from(dispatches);
+                let mut new_targets: Vec<_> = dispatches.keys().filter(|id| !p.targets.contains(id)).cloned().collect();
+                new_targets.sort();
+                p.targets.extend(new_targets);
                 ((), true)
             }
             _ => ((), false),
