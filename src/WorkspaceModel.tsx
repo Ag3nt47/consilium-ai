@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { ProjectWorkspacePreview } from "./api";
 
-export default function WorkspaceModel({ preview, eco }: { preview: ProjectWorkspacePreview; eco: boolean }) {
+export default function WorkspaceModel({ preview, url, eco }: { preview: ProjectWorkspacePreview; url: string; eco: boolean }) {
   const host = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const element = host.current;
-    const previewUrl = preview.url;
+    const previewUrl = url;
     if (!element || !previewUrl) return;
     let disposed = false;
     let frame = 0;
@@ -45,7 +45,7 @@ export default function WorkspaceModel({ preview, eco }: { preview: ProjectWorks
         let object: InstanceType<typeof THREE.Object3D>;
         const extension = preview.path.split(".").pop()?.toLowerCase();
         if (extension === "stl") {
-          const response = await fetch(`${previewUrl}?revision=${preview.revision}`, { cache: "no-store" });
+          const response = await fetch(previewUrl, { cache: "no-store" });
           if (!response.ok) throw new Error(`Could not read STL (${response.status}).`);
           const geometry = new STLLoader().parse(await response.arrayBuffer());
           geometry.computeVertexNormals();
@@ -59,7 +59,9 @@ export default function WorkspaceModel({ preview, eco }: { preview: ProjectWorks
           const manager = new THREE.LoadingManager();
           manager.setURLModifier((value) => {
             if (value.startsWith("data:") || value.startsWith("blob:")) return value;
-            const resolved = new URL(value, previewUrl);
+            const resolved = value.startsWith("/") && !value.startsWith("//")
+              ? new URL(`${tokenScope}${value.slice(1)}`, previewUrl)
+              : new URL(value, previewUrl);
             if (
               resolved.protocol !== sourceUrl.protocol
               || resolved.host !== sourceUrl.host
@@ -69,7 +71,7 @@ export default function WorkspaceModel({ preview, eco }: { preview: ProjectWorks
             }
             return resolved.toString();
           });
-          const loaded = await new GLTFLoader(manager).loadAsync(`${previewUrl}?revision=${preview.revision}`);
+          const loaded = await new GLTFLoader(manager).loadAsync(previewUrl);
           object = loaded.scene;
           cleanups.push(() => {
             loaded.scene.traverse((child) => {
@@ -131,7 +133,7 @@ export default function WorkspaceModel({ preview, eco }: { preview: ProjectWorks
       for (const cleanup of cleanups.reverse()) cleanup();
       element.replaceChildren();
     };
-  }, [eco, preview.path, preview.revision, preview.url]);
+  }, [eco, preview.path, preview.revision, url]);
 
   return (
     <div className="workspace-model" ref={host}>

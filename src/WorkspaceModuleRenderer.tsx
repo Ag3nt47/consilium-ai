@@ -11,7 +11,7 @@ function protectedDocument(document: string) {
   return end >= 0 ? `${document.slice(0, end + 1)}${guard}${document.slice(end + 1)}` : `${guard}${document}`;
 }
 
-export default function WorkspaceModuleRenderer({ preview }: { preview: ProjectWorkspacePreview }) {
+export default function WorkspaceModuleRenderer({ preview, url }: { preview: ProjectWorkspacePreview; url: string }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [renderer, setRenderer] = useState<ModuleRenderer | null>(null);
   const [moduleName, setModuleName] = useState("");
@@ -39,9 +39,9 @@ export default function WorkspaceModuleRenderer({ preview }: { preview: ProjectW
 
   const document = useMemo(() => renderer ? protectedDocument(renderer.document) : "", [renderer]);
   const deliver = async () => {
-    if (!renderer || !frame.current?.contentWindow || !preview.url) return;
+    if (!renderer || !frame.current?.contentWindow || !url) return;
     try {
-      const response = await fetch(`${preview.url}?revision=${preview.revision}`, { cache: "no-store" });
+      const response = await fetch(url, { cache: "no-store" });
       if (!response.ok) throw new Error(`Could not read the project file (${response.status}).`);
       const bytes = await response.arrayBuffer();
       frame.current.contentWindow.postMessage({

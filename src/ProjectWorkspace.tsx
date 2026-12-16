@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { api, onProjectWorkspaceSync, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { api, IN_APP, onProjectWorkspaceSync, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
+import { openScopedWorkspaceFile, workspacePreviewUrl } from "./project-workspace-actions.mjs";
 import WorkspaceMermaid from "./WorkspaceMermaid";
 import WorkspaceModel from "./WorkspaceModel";
 import WorkspaceModuleRenderer from "./WorkspaceModuleRenderer";
@@ -90,15 +92,15 @@ function previewDocument(preview: ProjectWorkspacePreview, content = preview.con
   return materialPreviewDocument(material);
 }
 
-const EDITOR_HTML_CSP = "default-src 'none'; img-src consilium-workspace: http://consilium-workspace.localhost data: blob:; style-src consilium-workspace: http://consilium-workspace.localhost 'unsafe-inline'; script-src consilium-workspace: http://consilium-workspace.localhost 'unsafe-inline'; font-src consilium-workspace: http://consilium-workspace.localhost data:; media-src consilium-workspace: http://consilium-workspace.localhost data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri consilium-workspace: http://consilium-workspace.localhost; navigate-to 'none'";
+const EDITOR_HTML_CSP = "default-src 'none'; img-src consilium-workspace: http://consilium-workspace.localhost data: blob:; style-src consilium-workspace: http://consilium-workspace.localhost 'unsafe-inline'; script-src consilium-workspace: http://consilium-workspace.localhost 'unsafe-inline'; font-src consilium-workspace: http://consilium-workspace.localhost data:; media-src consilium-workspace: http://consilium-workspace.localhost data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri consilium-workspace: http://consilium-workspace.localhost";
 
 function escapeAttribute(value: string) {
   return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
 }
 
 /** Builds the unsaved HTML preview inside a sandbox, retaining only project-local relative assets. */
-function htmlEditorDocument(preview: ProjectWorkspacePreview, content: string) {
-  const url = preview.url ?? "";
+function htmlEditorDocument(content: string, previewUrl: string) {
+  const url = previewUrl.split(/[?#]/, 1)[0] ?? "";
   const base = url.includes("/") ? url.slice(0, url.lastIndexOf("/") + 1) : url;
   const guard = `<meta http-equiv="Content-Security-Policy" content="${EDITOR_HTML_CSP}"><meta name="referrer" content="no-referrer"><base href="${escapeAttribute(base)}">`;
   const lower = content.toLowerCase();
@@ -125,6 +127,7 @@ function changeTime(value: number | null) {
 
 function WorkspacePreview({
   conversation,
+  root,
   pane,
   eco,
   onResolved,
@@ -132,6 +135,7 @@ function WorkspacePreview({
   onSaved,
 }: {
   conversation: string;
+  root: string;
   pane: WorkspacePane;
   eco: boolean;
   onResolved: (requested: string, resolved: string) => void;
@@ -161,6 +165,23 @@ function WorkspacePreview({
     const timer = window.setTimeout(() => setRenderedDraft(draft), eco ? 1000 : 220);
     return () => window.clearTimeout(timer);
   }, [draft, eco]);
+
+  useLayoutEffect(() => {
+    setPreview(null);
+    setError(null);
+    setLoading(true);
+    setDraft("");
+    setRenderedDraft("");
+    setSavedContent("");
+    setBaseRevision("");
+    setDirty(false);
+    dirtyRef.current = false;
+    baseRevisionRef.current = "";
+    setSaving(false);
+    setConflict(null);
+    setNotice(null);
+    setView("split");
+  }, [conversation, root, pane.path]);
 
   useEffect(() => {
     let live = true;
@@ -214,7 +235,7 @@ function WorkspacePreview({
       live = false;
       window.clearInterval(timer);
     };
-  }, [conversation, eco, onObserved, onResolved, pane.path]);
+  }, [conversation, eco, onObserved, onResolved, pane.path, root]);
 
   const save = async () => {
     if (!preview || !baseRevision || saving || !dirty) return;
@@ -277,12 +298,20 @@ function WorkspacePreview({
   };
 
   const editable = preview?.kind === "html" || preview?.kind === "markdown";
+  const protocolPreviewUrl = preview?.url
+    ? workspacePreviewUrl(
+      IN_APP ? convertFileSrc("", "consilium-workspace") : "consilium-workspace://localhost",
+      preview.url,
+      preview.revision,
+    )
+    : "";
+  const htmlPreviewUrl = preview?.kind === "html" ? protocolPreviewUrl : "";
   const liveDocument = useMemo(() => {
     if (!preview || !editable) return null;
     return preview.kind === "html"
-      ? htmlEditorDocument(preview, renderedDraft)
+      ? htmlEditorDocument(renderedDraft, htmlPreviewUrl)
       : previewDocument(preview, renderedDraft);
-  }, [editable, preview, renderedDraft]);
+  }, [editable, htmlPreviewUrl, preview, renderedDraft]);
   if (loading && !preview) return <div className="project-workspace-state">Loading preview…</div>;
   if (error && !preview) {
     return <div className="project-workspace-state project-workspace-error" role="alert">{error}</div>;
@@ -358,6 +387,7 @@ function WorkspacePreview({
           {showPreview && liveDocument && (
             <iframe
               key={`${preview.path}:${preview.kind}`}
+              name={preview.kind === "html" ? "consilium-project-workspace-preview" : undefined}
               title={`Unsaved ${preview.kind} preview: ${preview.name}`}
               sandbox={preview.kind === "html" ? "allow-scripts" : ""}
               referrerPolicy="no-referrer"
@@ -374,18 +404,19 @@ function WorkspacePreview({
       {preview.kind === "html" && preview.url && (
         <iframe
           key={preview.revision}
+          name="consilium-project-workspace-preview"
           title={`Live project preview: ${preview.name}`}
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
-          src={`${preview.url}?revision=${preview.revision}`}
+          src={protocolPreviewUrl}
         />
       )}
       {(preview.kind === "image" || preview.kind === "svg") && (
         <div className="project-workspace-image"><img src={preview.content} alt={preview.name} /></div>
       )}
       {preview.kind === "mermaid" && <WorkspaceMermaid source={preview.content} eco={eco} />}
-      {preview.kind === "model" && <WorkspaceModel preview={preview} eco={eco} />}
-      {(preview.kind === "step" || preview.kind === "module") && <WorkspaceModuleRenderer preview={preview} />}
+      {preview.kind === "model" && <WorkspaceModel preview={preview} url={protocolPreviewUrl} eco={eco} />}
+      {(preview.kind === "step" || preview.kind === "module") && <WorkspaceModuleRenderer preview={preview} url={protocolPreviewUrl} />}
       {preview.kind === "code" && <pre><code>{preview.content}</code></pre>}
     </div>
   );
@@ -393,6 +424,7 @@ function WorkspacePreview({
 
 function PaneCard({
   conversation,
+  root,
   pane,
   layout,
   agents,
@@ -400,6 +432,7 @@ function PaneCard({
   update,
 }: {
   conversation: string;
+  root: string;
   pane: WorkspacePane;
   layout: WorkspaceLayout;
   agents: readonly AgentInfo[];
@@ -458,6 +491,7 @@ function PaneCard({
       </header>
       <WorkspacePreview
         conversation={conversation}
+        root={root}
         pane={pane}
         eco={eco}
         onResolved={resolve}
@@ -512,7 +546,7 @@ export function ProjectWorkspacePanel({
       )}
       <div className={`project-workspace-grid tiles-${visible.length}`}>
         {visible.map((pane) => (
-          <PaneCard key={pane.path} conversation={conversation} pane={pane} layout={layout} agents={agents} eco={eco} update={update} />
+          <PaneCard key={`${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} update={update} />
         ))}
       </div>
     </section>
@@ -524,24 +558,30 @@ export function createProjectWorkspaceActions({
   root,
   update,
   onError,
+  isCurrent,
 }: {
   conversation: string | null;
   root: string | null;
   update: (change: LayoutUpdate) => void;
   onError: (message: string | null) => void;
+  isCurrent: (conversation: string, root: string) => boolean;
 }) {
   return async () => {
     if (!conversation || !root) return;
     try {
       const catalog = await api.modulesCatalog().catch(() => null);
       const moduleExtensions = catalog?.modules.flatMap((module) => module.renderers.flatMap((renderer) => renderer.extensions)) ?? [];
-      const chosen = await api.pickWorkspaceFile(root, moduleExtensions);
-      if (!chosen) return;
-      const preview = await api.projectWorkspacePreview(conversation, chosen);
-      update((current) => openWorkspacePane(current, preview.path, "human", preview.name));
-      onError(null);
+      const result = await openScopedWorkspaceFile({
+        conversation,
+        root,
+        pick: (workspace) => api.pickWorkspaceFile(workspace, moduleExtensions),
+        preview: api.projectWorkspacePreview,
+        isCurrent,
+        commit: (preview) => update((current) => openWorkspacePane(current, preview.path, "human", preview.name)),
+      });
+      if (result !== "stale") onError(null);
     } catch (reason) {
-      onError(String(reason));
+      if (isCurrent(conversation, root)) onError(String(reason));
     }
   };
 }

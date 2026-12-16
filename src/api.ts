@@ -52,7 +52,7 @@ export interface ProjectWorkspacePreview {
   path: string;
   name: string;
   kind: "html" | "markdown" | "mermaid" | "model" | "step" | "module" | "image" | "svg" | "code";
-  /** Editable text or a data URL. Saved HTML and its assets are also served through `url`. */
+  /** Editable text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific protocol origin. */
   content: string;
   url: string | null;
   /** Hash of this file alone, used to reject saves over a newer AI or external edit. */

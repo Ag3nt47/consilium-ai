@@ -3006,6 +3006,8 @@ export default function App() {
   const meta = conversations.find((c) => c.id === current);
   const projectWorkspace = useProjectWorkspace(current, events);
   const projectWorkspaceRoot = meta?.workspace ?? council?.default_workspace ?? null;
+  const projectWorkspaceScopeRef = useRef({ conversation: current, root: projectWorkspaceRoot });
+  projectWorkspaceScopeRef.current = { conversation: current, root: projectWorkspaceRoot };
   const projectWorkspaceVisible = Boolean(
     current && projectWorkspaceRoot && projectWorkspace.layout.panes.length && !projectWorkspace.layout.chatOnly,
   );
@@ -3015,6 +3017,10 @@ export default function App() {
     root: projectWorkspaceRoot,
     update: projectWorkspace.update,
     onError: setError,
+    isCurrent: (conversation, root) => {
+      const scope = projectWorkspaceScopeRef.current;
+      return scope.conversation === conversation && scope.root === root;
+    },
   });
   const resizeProjectWorkspace = (clientX: number) => {
     const bounds = projectShellRef.current?.getBoundingClientRect();
