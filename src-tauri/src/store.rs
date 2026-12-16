@@ -929,6 +929,9 @@ impl Store {
         let lock = OpenOptions::new().create(true).truncate(false).write(true)
             .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
         lock.lock().map_err(|error| error.to_string())?;
+        if !self.conversation_exists(id) {
+            return Ok(ImportResult::Deleted);
+        }
         let retracted = self.retracted(id);
         if !retracted.is_empty() {
             if let Some(event) = read_events(&self.log_path(id)).into_iter()
@@ -1669,6 +1672,9 @@ mod tests {
         let replay = stale.import_once(&id, "human", "message", vec![], "Late message", None,
             "ev:peer/event", None, || panic!("deleted chats must not import attachments"));
         assert!(matches!(replay.unwrap(), ImportResult::Deleted));
+        let live = stale.import_new(&id, "human", "message", vec![], "Late message", None,
+            "ev:peer/live", || panic!("deleted chats must not import live attachments"));
+        assert!(matches!(live.unwrap(), ImportResult::Deleted));
         assert!(!store.log_path(&id).exists());
         assert!(store.list().is_empty());
         fs::remove_dir_all(dir).unwrap();
