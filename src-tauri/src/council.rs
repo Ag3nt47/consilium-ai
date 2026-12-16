@@ -700,6 +700,11 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             .find(|e| e.sender == "human" && e.kind == "message")
             .map(|e| vec![e.id.clone()])
             .unwrap_or_default();
+        let human_context = events.iter().rev()
+            .find(|e| crate::completion_audit::is_human_request(e))
+            .filter(|e| e.to.is_empty() || e.to.contains(&id))
+            .map(|e| vec![e.id.clone()])
+            .unwrap_or_default();
         let (result, _workload) = match s.host.ask(agent, n, rounds, events, mine).await {
             Ok(completed) => (Ok(completed.reply), completed.workload),
             Err(error) => (Err(error), None),
@@ -791,7 +796,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 s.bench.clear(&id);
                 answered_again(&s.turn.conversation, &id);
                 let to = prompt::mentioned_agents(&reply.text);
-                let Ok(ev) = s.store.append_with_usage(&s.turn.conversation, &id, "message", to.clone(), &reply.text, reply.usage)
+                let Ok(ev) = s.store.append_answer_about(
+                    &s.turn.conversation, &id, to.clone(), &reply.text, reply.usage, human_context,
+                )
                 else {
                     finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
                     break;
@@ -1376,7 +1383,9 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), done).await.expect("the fresh message is answered").unwrap();
 
         assert!(!store.is_waiting(&c, "gpt"), "the stale WAIT cannot race the human message back in");
-        assert!(said(&store.load(&c).unwrap()).iter().any(|(_, text)| text == "answered the follow-up"));
+        let events = store.load(&c).unwrap();
+        let reply = events.iter().find(|e| e.text == "answered the follow-up").unwrap();
+        assert_eq!(reply.seen, vec![human.id]);
     }
 
     #[tokio::test]

@@ -129,7 +129,7 @@ pub struct Event {
     /// AIs this message proposes adding to the council, from `ADD_AI:` lines (agent ids).
     #[serde(default)]
     pub add_ai: Vec<String>,
-    /// Message ids handed to the sender: read receipts, or the human context of a scoped error.
+    /// Message ids handed to the sender, or the human context of a scoped reply, error or note.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen: Vec<String>,
     /// Token counts reported by the provider for the turn that produced this event.
@@ -831,6 +831,19 @@ impl Store {
         usage: Option<TokenUsage>,
     ) -> Result<Event, String> {
         self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None, None)
+    }
+
+    /// An AI reply associated with its human context before the provider call began.
+    pub(crate) fn append_answer_about(
+        &self,
+        id: &str,
+        sender: &str,
+        to: Vec<String>,
+        text: &str,
+        usage: Option<TokenUsage>,
+        about: Vec<String>,
+    ) -> Result<Event, String> {
+        self.append_full(id, sender, "message", to, text, usage, vec![], about, None, false, None, None)
     }
 
     /// A message copied from a linked computer. Its REQUEST lines get no buttons here: the
