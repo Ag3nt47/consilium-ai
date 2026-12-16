@@ -10,3 +10,9 @@ export function openScopedWorkspaceFile(options: {
 }): Promise<"opened" | "cancelled" | "stale">;
 
 export function workspacePreviewUrl(origin: string, route: string, revision: string): string;
+
+export function reconcileWorkspaceSave(currentDraft: string, submittedDraft: string, savedContent: string): {
+  draft: string;
+  dirty: boolean;
+  typedDuringSave: boolean;
+};

@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { openScopedWorkspaceFile, workspacePreviewUrl } from "../src/project-workspace-actions.mjs";
+import {
+  openScopedWorkspaceFile,
+  reconcileWorkspaceSave,
+  workspacePreviewUrl,
+} from "../src/project-workspace-actions.mjs";
 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const panel = readFileSync(new URL("../src/ProjectWorkspace.tsx", import.meta.url), "utf8");
@@ -55,6 +59,21 @@ test("editable workspace saves are hash-guarded and conflicts keep both versions
   assert.doesNotMatch(panel, /navigate-to 'none'/);
   assert.match(panel, /name=\{preview\.kind === "html" \? "consilium-project-workspace-preview"/);
   assert.match(panel, /connect-src 'none'/);
+  assert.match(native, /rename_into_place\(&temporary, file\)/);
+  assert.doesNotMatch(native, /replace_file\(&temporary, file\)/);
+});
+
+test("typing that arrives while a workspace save is pending remains unsaved", () => {
+  assert.deepEqual(reconcileWorkspaceSave("first draft", "first draft", "first draft"), {
+    draft: "first draft",
+    dirty: false,
+    typedDuringSave: false,
+  });
+  assert.deepEqual(reconcileWorkspaceSave("first draft plus more", "first draft", "first draft"), {
+    draft: "first draft plus more",
+    dirty: true,
+    typedDuringSave: true,
+  });
 });
 
 test("workspace attribution distinguishes human, declared AI, and external edits", () => {

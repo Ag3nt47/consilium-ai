@@ -414,7 +414,7 @@ fn site_revision(root: &Path, bytes: &[u8]) -> String {
 
 fn bounded_read(mut file: File, limit: u64) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    file.by_ref()
+    std::io::Read::by_ref(&mut file)
         .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Couldn't read the project file: {error}"))?;
@@ -529,9 +529,13 @@ fn write_if_revision(file: &Path, bytes: &[u8], expected: &str) -> Result<bool, 
         let _ = std::fs::remove_file(&temporary);
         return Ok(false);
     }
-    if let Err(error) = crate::store::replace_file(&temporary, file) {
+    // Project files never use the store's in-place fallback: if an atomic replacement is not
+    // available, leave the live file untouched rather than truncating it before a short write.
+    if let Err(error) = crate::store::rename_into_place(&temporary, file) {
         let _ = std::fs::remove_file(&temporary);
-        return Err(format!("Couldn't save the project file: {error}"));
+        return Err(format!(
+            "Couldn't atomically save the project file; the original was left unchanged: {error}"
+        ));
     }
     Ok(true)
 }
@@ -843,7 +847,7 @@ mod tests {
 
         let asset_url = format!(
             "{PROTOCOL}://localhost/{}",
-            opened.url.unwrap().replace("index.html", "assets/app.js")
+            route.replace("index.html", "assets/app.js")
         );
         let asset = protocol(
             tauri::http::Request::builder()
