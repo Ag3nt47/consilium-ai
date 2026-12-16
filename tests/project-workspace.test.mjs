@@ -66,6 +66,8 @@ test("v3 renderers keep rich previews inside their intended security boundaries"
   assert.match(mermaid, /htmlLabels: false/);
   assert.match(model, /STLLoader/);
   assert.match(model, /GLTFLoader/);
+  assert.match(model, /setURLModifier/);
+  assert.match(model, /references an asset outside this project workspace/);
   assert.match(model, /powerPreference: eco \? "low-power"/);
   assert.match(moduleRenderer, /sandbox="allow-scripts"/);
   assert.doesNotMatch(moduleRenderer, /allow-same-origin/);

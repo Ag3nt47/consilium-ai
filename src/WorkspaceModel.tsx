@@ -7,7 +7,8 @@ export default function WorkspaceModel({ preview, eco }: { preview: ProjectWorks
 
   useEffect(() => {
     const element = host.current;
-    if (!element || !preview.url) return;
+    const previewUrl = preview.url;
+    if (!element || !previewUrl) return;
     let disposed = false;
     let frame = 0;
     let observer: ResizeObserver | null = null;
@@ -44,7 +45,7 @@ export default function WorkspaceModel({ preview, eco }: { preview: ProjectWorks
         let object: InstanceType<typeof THREE.Object3D>;
         const extension = preview.path.split(".").pop()?.toLowerCase();
         if (extension === "stl") {
-          const response = await fetch(`${preview.url}?revision=${preview.revision}`, { cache: "no-store" });
+          const response = await fetch(`${previewUrl}?revision=${preview.revision}`, { cache: "no-store" });
           if (!response.ok) throw new Error(`Could not read STL (${response.status}).`);
           const geometry = new STLLoader().parse(await response.arrayBuffer());
           geometry.computeVertexNormals();
@@ -53,7 +54,22 @@ export default function WorkspaceModel({ preview, eco }: { preview: ProjectWorks
           object = mesh;
           cleanups.push(() => geometry.dispose(), () => material.dispose());
         } else {
-          const loaded = await new GLTFLoader().loadAsync(`${preview.url}?revision=${preview.revision}`);
+          const sourceUrl = new URL(previewUrl);
+          const tokenScope = `/${sourceUrl.pathname.split("/").filter(Boolean)[0]}/`;
+          const manager = new THREE.LoadingManager();
+          manager.setURLModifier((value) => {
+            if (value.startsWith("data:") || value.startsWith("blob:")) return value;
+            const resolved = new URL(value, previewUrl);
+            if (
+              resolved.protocol !== sourceUrl.protocol
+              || resolved.host !== sourceUrl.host
+              || !resolved.pathname.startsWith(tokenScope)
+            ) {
+              throw new Error("The model references an asset outside this project workspace.");
+            }
+            return resolved.toString();
+          });
+          const loaded = await new GLTFLoader(manager).loadAsync(`${previewUrl}?revision=${preview.revision}`);
           object = loaded.scene;
           cleanups.push(() => {
             loaded.scene.traverse((child) => {
