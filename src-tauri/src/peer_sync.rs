@@ -221,6 +221,7 @@ pub struct Sync {
     /// coming back is skipped once.
     sent: Mutex<Vec<(String, String)>>,
     relay: OnceLock<Relay>,
+    relay_recovery: OnceLock<RelayRecovery>,
     wake: OnceLock<Wake>,
     /// Per conversation: the human message the AIs here last started a turn of their own to react
     /// to another computer's answer for (its sequence number).
@@ -446,6 +447,8 @@ struct PreparedAttachment {
 /// Records a message typed in a mirror in the owner's conversation and runs its turn:
 /// (conversation, text, targets, sending computer's name, stable source event identity, files, runner trigger).
 type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str, &str, Vec<crate::attach::Attachment>, Option<String>) -> Result<Event, String> + Send + std::marker::Sync>;
+/// Accounts for a runner receipt already present in the owner's journal.
+type RelayRecovery = Box<dyn Fn(&Event) -> Result<(), String> + Send + std::marker::Sync>;
 
 /// Lets this computer's AIs answer a message filed from a linked computer:
 /// (conversation, the event, whether they may start a turn of their own). See `Engine::from_linked`.
@@ -481,6 +484,7 @@ impl Sync {
             me: Mutex::new(String::new()),
             sent: Mutex::new(Vec::new()),
             relay: OnceLock::new(),
+            relay_recovery: OnceLock::new(),
             wake: OnceLock::new(),
             reacted: Mutex::new(HashMap::new()),
             addressed: Mutex::new(HashMap::new()),
@@ -745,23 +749,43 @@ impl Sync {
         if !valid { return Ok(None); }
         self.validate_reply_attachments(&shared.attachments, shared.attachments_omitted)?;
         let pending = format!("{PENDING_REPLY}{source}");
-        let (completed, _recovering) = {
+        let (completed, had_pending) = {
             let mirrors = self.mirrors.lock().unwrap();
-            (mirrors.chat_relayed.contains(&source),
-                mirrors.filed.contains(&pending) || mirrors.filed.contains(&source) || mirrors.filed.contains(&packet.id))
+            (mirrors.chat_relayed.contains(&source), mirrors.filed.contains(&pending))
         };
         if completed && shared.attachments.is_empty() {
             self.discard_attachments(&packet.node_id, &shared.attachments);
             return Ok(None);
         }
+        let authenticated_trigger = shared.routing.trigger.as_deref().and_then(source_parts)
+            // A direct runner receipt can only report a command written on the sending peer.
+            .filter(|(node, _)| *node == packet.node_id && shared.kind == "message" && shared.via.is_none())
+            .and_then(|_| shared.routing.message_trigger_in(
+                &shared.sender, &shared.text, shared.via.as_deref(), &source, &packet.node_id, &me, |_| None,
+            ));
         let trigger = {
             let journal = self.store.load_including_retracted(&shared.conversation)?;
+            let suggestion = authenticated_trigger.as_deref().and_then(|source| {
+                journal.iter().find(|event| event.source_event.as_deref() == Some(source))
+            });
+            let trigger = suggestion.filter(|event| {
+                event.sender != "human" && known_sender(&event.sender) && event.kind == "message"
+            }).map(|event| event.id.clone());
             // A relay can fail after its append or the app can quit before the receipt save.
-            // The journal proves the human message already exists: never invoke its AI wake again.
+            // The journal proves the human message already exists; never relay it a second time.
             if let Some(event) = journal.iter().find(|event| event.source_event.as_deref() == Some(source.as_str()))
             {
                 if event.sender != "human" || event.text.trim() != crate::redact::scrub(shared.text.trim()) {
                     return Err("relayed source identity disagrees with its journal message".into());
+                }
+                if had_pending && !completed && event.trigger.is_some() && authenticated_trigger.is_some()
+                    && !self.store.retracted(&event.conversation).contains(&event.id)
+                {
+                    if suggestion.is_none() { return Ok(None); }
+                    if event.trigger == trigger {
+                        let recover = self.relay_recovery.get().ok_or("linked runner receipt recovery is not ready")?;
+                        recover(event)?;
+                    }
                 }
                 let repaired = self.store.repair_attachments(&event.conversation, &event.id, |current| {
                     if let Err(error) = self.verify_reply_files(current, &shared.attachments) {
@@ -781,23 +805,10 @@ impl Sync {
                 return Ok(repaired);
             }
             if completed { return Err("completed linked reply is missing from its journal".into()); }
-            let trigger = shared.routing.trigger.as_deref().and_then(source_parts)
-                // The normal shell runner only runs local suggestions. An authenticated mirror
-                // may report its own command, never claim a command originated on another peer.
-                .filter(|(node, _)| *node == packet.node_id)
-                .and_then(|_| shared.routing.message_trigger_in(
-                    &shared.sender, &shared.text, shared.via.as_deref(), &source, &packet.node_id, &me, |_| None,
-                ));
-            if let Some(trigger) = trigger {
-                // Leave the application receipt pending when a drop/replay delivers the result
-                // before the suggestion. The owner can process later packets normally, and
-                // reconnect retries the original result without waking an ambiguous reply.
-                let Some(suggestion) = journal.iter().find(|event| event.source_event.as_deref() == Some(trigger.as_str())) else {
-                    return Ok(None);
-                };
-                (suggestion.sender != "human" && known_sender(&suggestion.sender) && suggestion.kind == "message")
-                    .then(|| suggestion.id.clone())
-            } else { None }
+            // Leave the application receipt pending when replay delivers the result before the
+            // suggestion. The owner can process later packets, and reconnect retries the result.
+            if authenticated_trigger.is_some() && suggestion.is_none() { return Ok(None); }
+            trigger
         };
         // Not counted against the flood limit: the human's own messages can't be an AI loop, and
         // dropping one from a replayed backlog would lose it for good.
@@ -2593,6 +2604,8 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
         relaying.send_with_delivery_context(conversation, text, attachments, targets, 1, Some(computer), Some(source),
             crate::store::DeliveryContext { trigger, signal_group: None })
     }));
+    let recovering = engine.clone();
+    let _ = s.relay_recovery.set(Box::new(move |event: &Event| recovering.recover_peer_receipt_dispatch(event)));
     let waking = engine.clone();
     let _ = s.wake.set(Box::new(
         move |conversation: &str, e: &Event, may_start: &dyn Fn() -> bool| {
@@ -4050,6 +4063,66 @@ mod tests {
         let unverified = ChatRouting { trigger: None, signal_group: Some("fixture-agent-group".into()) };
         assert!(unverified.signal_group_in("human", Some("Signal"), "ev:owner-node/source", "another-node").is_none());
         assert!(unverified.signal_group_in("human", None, "ev:owner-node/source", "owner-node").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn replay_recovers_an_authenticated_receipt_already_in_the_owner_journal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!("peer-relay-recovery-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::new(root.join("c")).unwrap());
+        let owner = Sync::new(store.clone(), &root);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        let conversation = store.create("Signal fixture").unwrap().id;
+        let origin = uuid::Uuid::new_v4().to_string();
+        let suggestion_source = format!("ev:mirror-node/{origin}");
+        let suggestion = store.append_imported(&conversation, "claude", "message", vec![],
+            "```powershell\nGet-Date\n```", Some("Mirror".into()), Some(suggestion_source.clone())).unwrap();
+        let outcome = crate::runcmd::Outcome { code: Some(0), output: String::new(), elapsed: std::time::Duration::from_secs(1), timed_out: false };
+        let receipt = uuid::Uuid::new_v4().to_string();
+        let report = crate::runcmd::report("Claude", &origin, 0, &outcome, false);
+        let packet = packet("mirror-node", "receipt", serde_json::json!({
+            "id": receipt, "conversation": conversation, "title": "", "sender": "human", "kind": "message",
+            "to": ["claude"], "text": report, "owner": "owner-node", "trigger": suggestion_source,
+        }));
+        let source = format!("ev:mirror-node/{receipt}");
+        let pending = format!("{PENDING_REPLY}{source}");
+        let first_store = store.clone();
+        let _ = owner.relay.set(Box::new(move |id, text, to, computer, source, _, trigger| {
+            first_store.append_imported_with_trigger(
+                id, "human", "message", to, text, Some(computer.into()), Some(source.into()), trigger, None,
+            )?;
+            Err("simulated interruption after saving the receipt".into())
+        }));
+        assert!(owner.file(&packet, "Mirror").is_err());
+        assert!(owner.mirrors.lock().unwrap().filed.contains(&pending));
+        let saved = store.load(&conversation).unwrap().pop().unwrap();
+        assert_eq!(saved.trigger.as_deref(), Some(suggestion.id.as_str()));
+        drop(owner);
+
+        let restarted = Sync::new(store.clone(), &root);
+        *restarted.me.lock().unwrap() = "owner-node".into();
+        let _ = restarted.relay.set(Box::new(|_, _, _, _, _, _, _| panic!("never relay an already-written receipt")));
+        let recovery_calls = Arc::new(AtomicUsize::new(0));
+        let calls = recovery_calls.clone();
+        let expected_id = saved.id.clone();
+        let _ = restarted.relay_recovery.set(Box::new(move |event: &Event| {
+            assert_eq!(event.id, expected_id);
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err("simulated recovery interruption".into());
+            }
+            Ok(())
+        }));
+        assert!(restarted.file(&packet, "Mirror").is_err());
+        assert!(restarted.mirrors.lock().unwrap().filed.contains(&pending));
+        assert!(restarted.file(&packet, "Mirror").unwrap().is_none());
+        assert!(restarted.file(&packet, "Mirror").unwrap().is_none());
+        let mirrors = restarted.mirrors.lock().unwrap();
+        assert!(!mirrors.filed.contains(&pending));
+        assert!(mirrors.chat_relayed.contains(&source));
+        assert_eq!(recovery_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.load(&conversation).unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(root);
     }
 
