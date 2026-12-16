@@ -204,6 +204,9 @@ pub struct Sync {
     store: Arc<Store>,
     lan_notes: crate::lan_notes::Inbox,
     path: PathBuf,
+    /// Last durable `mirrors.json` bytes. Reconciliation revisits unchanged checkpoints often;
+    /// comparing in memory prevents a full rewrite (and Defender scan) for those no-op saves.
+    mirror_snapshot: Mutex<Vec<u8>>,
     mirrors: Mutex<Mirrors>,
     /// Identity reads serve synchronous UI requests and must not wait for history filing,
     /// attachment work or durable writes performed under `mirrors`.
@@ -370,7 +373,13 @@ type SyncNote = Box<dyn Fn(&str, &str) + Send + std::marker::Sync>;
 impl Sync {
     pub fn new(store: Arc<Store>, link_dir: &Path) -> Self {
         let path = link_dir.join("mirrors.json");
-        let mirrors: Mirrors = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let (mirrors, mirror_snapshot) = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(mirrors) => (mirrors, bytes),
+                Err(_) => (Mirrors::default(), Vec::new()),
+            },
+            Err(_) => (Mirrors::default(), Vec::new()),
+        };
         let mirror_origins = mirrors.map.iter().map(|(key, local)| {
             // Even an unreadable legacy origin remains a mirror/tombstone, just as map.values()
             // previously reported it. Only origin() needs a parseable owner/conversation pair.
@@ -381,6 +390,7 @@ impl Sync {
             store,
             lan_notes: crate::lan_notes::Inbox::open(link_dir),
             path,
+            mirror_snapshot: Mutex::new(mirror_snapshot),
             mirrors: Mutex::new(mirrors),
             mirror_origins: RwLock::new(mirror_origins),
             recent: Mutex::new((HashSet::new(), VecDeque::new())),
@@ -2211,14 +2221,27 @@ impl Sync {
         m.filed.remove(&format!("{LEGACY_PENDING}{}", packet.id));
         m.filed.insert(pending);
         self.save(&m)?;
-        let event = match self.store.import_once(
-            &local, &shared.sender, &shared.kind, shared.to, &text, via, &stored_source, Some(&me),
-            || self.take_attachments(&packet.node_id, &local, &shared.attachments),
-        )? {
-            crate::store::ImportResult::Inserted(event) => Some(event),
-            crate::store::ImportResult::Existing(_) | crate::store::ImportResult::Deleted => {
-                self.discard_attachments(&packet.node_id, &shared.attachments);
-                None
+        let event = if stored_source.starts_with(&format!("ev:{me}/")) {
+            match self.store.import_once(
+                &local, &shared.sender, &shared.kind, shared.to, &text, via, &stored_source, Some(&me),
+                || self.take_attachments(&packet.node_id, &local, &shared.attachments),
+            )? {
+                crate::store::ImportResult::Inserted(event) => Some(event),
+                crate::store::ImportResult::Existing(_) | crate::store::ImportResult::Deleted => {
+                    self.discard_attachments(&packet.node_id, &shared.attachments);
+                    None
+                }
+            }
+        } else {
+            match self.store.import_new(
+                &local, &shared.sender, &shared.kind, shared.to, &text, via, &stored_source,
+                || self.take_attachments(&packet.node_id, &local, &shared.attachments),
+            )? {
+                crate::store::ImportResult::Inserted(event) => Some(event),
+                crate::store::ImportResult::Existing(_) | crate::store::ImportResult::Deleted => {
+                    self.discard_attachments(&packet.node_id, &shared.attachments);
+                    None
+                }
             }
         };
         m.filed.insert(stored_source);
@@ -2312,9 +2335,14 @@ impl Sync {
         Ok(false)
     }
     fn save(&self, m: &Mirrors) -> Result<(), String> {
+        let bytes = serde_json::to_vec(m).map_err(|e| e.to_string())?;
+        let mut snapshot = self.mirror_snapshot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *snapshot == bytes { return Ok(()); }
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        crate::store::replace_file(&tmp, &self.path).map_err(|e| e.to_string())
+        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        crate::store::replace_file(&tmp, &self.path).map_err(|e| e.to_string())?;
+        *snapshot = bytes;
+        Ok(())
     }
 }
 
@@ -2631,9 +2659,9 @@ pub fn start_inbox_replay() {
 fn replay_inbox() {
     let _finished = ReplayFinished;
     if let Some((s, link)) = SYNC.get().zip(crate::link_handle()) {
-        let replayed = link.inbox();
+        let snapshot = link.inbox_snapshot();
         let mut failed = HashSet::new();
-        for p in &replayed {
+        for p in &snapshot.packets {
             match file_received(s, link, p) {
                 Ok(Some(event)) => note_replayed(&event.conversation),
                 Ok(None) => {}
@@ -2643,8 +2671,8 @@ fn replay_inbox() {
             }
         }
         // Everything offered is filed (or had nothing to file): keep only failures and late arrivals.
-        let offered: HashSet<String> = replayed.into_iter().map(|p| p.id).collect();
-        if let Err(error) = link.retain_inbox(|p| failed.contains(&p.id) || !offered.contains(&p.id)) {
+        // The snapshot boundary avoids reading the large replayed prefix a second time.
+        if let Err(error) = link.retain_inbox_snapshot(snapshot, &failed) {
             // The inbox is left intact; report it so a damaged record does not go unnoticed.
             eprintln!("peer inbox compaction skipped: {error}");
         }
@@ -2917,6 +2945,36 @@ mod tests {
     fn board_body(mut packet: Value) -> Value {
         packet["board_sync"] = Value::Null;
         packet
+    }
+
+    #[test]
+    fn unchanged_mirror_state_does_not_rewrite_its_snapshot() {
+        let root = std::env::temp_dir().join(format!("peer-mirror-save-cache-{}", uuid::Uuid::new_v4()));
+        let sync = Sync::new(Arc::new(Store::new(root.join("conversations")).unwrap()), &root);
+        {
+            let mut mirrors = sync.mirrors.lock().unwrap();
+            mirrors.filed.insert("first".into());
+            sync.save(&mirrors).unwrap();
+        }
+        let blocker = sync.path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        {
+            let mirrors = sync.mirrors.lock().unwrap();
+            sync.save(&mirrors).expect("an unchanged snapshot must not touch the filesystem");
+        }
+        {
+            let mut mirrors = sync.mirrors.lock().unwrap();
+            mirrors.filed.insert("second".into());
+            assert!(sync.save(&mirrors).is_err(), "a changed snapshot still performs a durable write");
+        }
+        std::fs::remove_dir(&blocker).unwrap();
+        {
+            let mirrors = sync.mirrors.lock().unwrap();
+            sync.save(&mirrors).unwrap();
+        }
+        let reopened = Sync::new(sync.store.clone(), &root);
+        assert!(reopened.mirrors.lock().unwrap().filed.contains("second"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
