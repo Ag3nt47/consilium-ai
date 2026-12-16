@@ -334,6 +334,7 @@ fn generated_notice(text: &str) -> bool {
         | "Consilium: Message received. Please wait for the AI response.")
         || text.starts_with("Consilium: Message received. Assigned to ")
         || text.starts_with("Consilium: Decision received and passed to ")
+        || text.starts_with(signal_text::COMMAND_NOTICE_PREFIX)
         || text.starts_with("Startup check on Consilium (")
         || text.starts_with(crate::signal_hive::PREFIX)
 }
@@ -364,8 +365,7 @@ pub fn pending_requests(events: &[Event]) -> Vec<(String, String)> {
 mod signal_text;
 
 fn phone_text(text: &str) -> String {
-    // Redact complete values before the formatter shortens script labels.
-    signal_text::summarize_powershell(&crate::redact::scrub(text))
+    crate::redact::scrub(&signal_text::without_shell_output(text))
 }
 
 /// The text sent to Signal for one conversation event, or None when it isn't worth sending.
@@ -391,9 +391,12 @@ pub fn outbound_text(e: &Event) -> Option<String> {
         return None;
     }
     let phone_body = phone_text(body);
-    let body = phone_body.as_str();
+    let body = phone_body.trim();
+    if body.is_empty() {
+        return None;
+    }
     let mut msg = if name == "Consilium" {
-        format!("[Consilium]\n{}", crate::redact::scrub(body))
+        format!("[Consilium]\n{body}")
     } else if name == "You" {
         if !e.to.is_empty() {
             let targets: Vec<String> = e
@@ -401,9 +404,9 @@ pub fn outbound_text(e: &Event) -> Option<String> {
                 .iter()
                 .map(|t| crate::agents::by_id(t).map_or(t.clone(), |a| a.name.to_string()))
                 .collect();
-            format!("You (to {}): {}", targets.join(", "), crate::redact::scrub(body))
+            format!("You (to {}): {body}", targets.join(", "))
         } else {
-            format!("You: {}", crate::redact::scrub(body))
+            format!("You: {body}")
         }
     } else {
         bridge::format_outbound_notification(&name, body)
@@ -733,6 +736,8 @@ struct Outbox {
     retry_after: HashMap<String, Instant>,
     /// Human events Consilium created from phone messages, and where each came from.
     origins: HashMap<String, Origin>,
+    /// One in-progress notice per active command, discarded when its claim is released.
+    running_notices: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -1096,16 +1101,30 @@ fn posting_follow_up(decision: bool, targets: &[String]) -> Option<String> {
 
 /// Send at most one new message before giving phone intake another turn.
 fn forward(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox) {
-    let convs = engine.store.list();
+    forward_with(&engine.store, &engine.data, &cfg.groups, out, |group, text, files| {
+        send_group_files(cfg, group, text, files)
+    });
+}
+
+fn forward_with(
+    store: &crate::store::Store,
+    data: &Path,
+    groups: &bridge::SignalGroups,
+    out: &mut Outbox,
+    send: impl Fn(&str, &str, &[String]) -> Result<(), String>,
+) {
+    let convs = store.list();
     if convs.is_empty() {
         return;
     }
+    let running = crate::runcmd::running_keys();
+    out.running_notices.retain(|key| running.contains(key));
     let answers = crate::link_answers_signal();
     for conv in convs.into_iter().filter(|c| answers || !crate::peer_sync::is_mirror(&c.id)).take(10) {
         if out.retry_after.get(&conv.id).is_some_and(|until| Instant::now() < *until) {
             continue;
         }
-        let events = engine.store.load(&conv.id).unwrap_or_default();
+        let events = store.load(&conv.id).unwrap_or_default();
         let newest = events.last().map_or(0, |e| e.seq);
         let cursor = match out.cursors.get(&conv.id) {
             Some(&c) => c,
@@ -1115,10 +1134,6 @@ fn forward(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox) {
                 continue;
             }
         };
-        if newest <= cursor {
-            out.retry_after.remove(&conv.id);
-            continue;
-        }
         let mut through = cursor;
         let mut last_human: Option<&Event> = events.iter().rev().find(|e| e.seq <= cursor && e.sender == "human");
         for e in events.iter().filter(|e| e.seq > cursor) {
@@ -1128,7 +1143,7 @@ fn forward(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox) {
             // Files attached in the app (by you or an AI) go to the phone with the message; files
             // that came from the phone aren't sent back.
             let from_phone = e.via.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("signal"));
-            let dir = engine.store.files_dir(&conv.id);
+            let dir = store.files_dir(&conv.id);
             let files: Vec<String> = if from_phone {
                 vec![]
             } else {
@@ -1139,9 +1154,16 @@ fn forward(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox) {
                     .map(|a| a.path.clone())
                     .collect()
             };
-            let text = match outbound_text(e) {
+            let outcome = signal_text::command_outcome(e);
+            let command = outcome.and_then(|(id, index, _)| find_command(&events, id, index));
+            let text = match outcome.map(|(_, index, status)| status.notice(command.map(|(_, shell)| shell), index))
+                .or_else(|| outbound_text(e)) {
                 Some(t) => t,
                 None if !files.is_empty() && e.sender == "human" => format!("You: (sent {} file(s))", files.len()),
+                None if !files.is_empty() && e.kind == "message" => {
+                    let name = crate::agents::by_id(&e.sender).map_or(e.sender.as_str(), |agent| agent.name);
+                    bridge::format_outbound_notification(name, &format!("(sent {} file(s))", files.len()))
+                }
                 None => {
                     through = e.seq;
                     continue;
@@ -1149,9 +1171,12 @@ fn forward(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox) {
             };
             // Keep replies in the group that asked. The council group is the default for
             // desktop messages and for mirrored conversations with no local origin record.
-            let origin = last_human.and_then(|h| out.origins.get(&h.id));
-            if let Some(group) = outbound_group(&cfg.groups, origin) {
-                match send_group_files(cfg, group, &text, &files) {
+            let origin = match command {
+                Some((suggestion, _)) => command_origin(&events, suggestion, &out.origins),
+                None => last_human.and_then(|h| out.origins.get(&h.id)),
+            };
+            if let Some(group) = outbound_group(groups, origin) {
+                match send(group, &text, &files) {
                     Ok(()) => {
                         out.cursors.insert(conv.id.clone(), e.seq);
                         out.retry_after.remove(&conv.id);
@@ -1166,8 +1191,51 @@ fn forward(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox) {
             }
             through = e.seq;
         }
-        out.cursors.insert(conv.id, newest);
+        out.cursors.insert(conv.id.clone(), newest);
+        out.retry_after.remove(&conv.id);
+
+        // A saved result takes precedence. The durable start receipt distinguishes an accepted
+        // run from a transient claim while someone is denying or validating a suggestion.
+        for key in &running {
+            if out.running_notices.contains(key) {
+                continue;
+            }
+            let Some((id, index)) = key.rsplit_once('#') else { continue };
+            let Ok(index) = index.parse::<usize>() else { continue };
+            let Some((suggestion, shell)) = find_command(&events, id, index) else { continue };
+            if suggestion.via.is_some()
+                || !crate::runcmd::was_started(&data.join("run-started"), &conv.id, id, index)
+                || !crate::runcmd::is_running(id, index)
+                || crate::runcmd::handled(&events, id, index)
+            {
+                continue;
+            }
+            let origin = command_origin(&events, suggestion, &out.origins);
+            let Some(group) = outbound_group(groups, origin) else { continue };
+            let text = signal_text::CommandStatus::InProgress.notice(Some(shell), index);
+            match send(group, &text, &[]) {
+                Ok(()) => { out.running_notices.insert(key.clone()); }
+                Err(error) => {
+                    eprintln!("signal chat: couldn't send command status to the Signal group: {error}");
+                    out.retry_after.insert(conv.id.clone(), Instant::now() + Duration::from_secs(10));
+                }
+            }
+            return;
+        }
     }
+}
+
+fn find_command<'a>(events: &'a [Event], id: &str, index: usize) -> Option<(&'a Event, crate::runcmd::Shell)> {
+    let suggestion = events.iter().find(|e| e.id == id && e.sender != "human" && matches!(e.kind.as_str(), "message" | "error"))?;
+    let block = crate::runcmd::fenced_blocks(&suggestion.text).into_iter().nth(index)?;
+    if !block.closed { return None; }
+    Some((suggestion, crate::runcmd::shell_for(&block.lang)?))
+}
+
+fn command_origin<'a>(events: &[Event], suggestion: &Event, origins: &'a HashMap<String, Origin>) -> Option<&'a Origin> {
+    events.iter().rev()
+        .find(|e| e.seq < suggestion.seq && e.sender == "human" && signal_text::command_outcome(e).is_none())
+        .and_then(|e| origins.get(&e.id))
 }
 
 fn outbound_group<'a>(groups: &'a bridge::SignalGroups, origin: Option<&Origin>) -> Option<&'a str> {
@@ -1183,7 +1251,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phone_summaries_preserve_stored_commands_and_results() {
+    fn phone_copy_keeps_prose_and_leaves_stored_commands_and_results_intact() {
         let source = concat!(
             "Checking service health.\n",
             "```powershell\n# Task: Check service health\nGet-Service\n```\n",
@@ -1197,11 +1265,12 @@ mod tests {
         ] {
             let event = ev(1, sender, kind, source, vec![]);
             let phone = outbound_text(&event).unwrap();
-            assert!(phone.contains("[PowerShell script: Check service health]"));
+            assert!(phone.contains("Checking service health."));
             assert!(!phone.contains("Get-Service"));
+            assert!(!phone.contains("# Task: Check service health"));
             assert!(phone.contains("REQUEST: Continue?"));
             assert!(phone.contains("TASK: take Health check"));
-            assert!(phone.contains("```text\n3 passed\n```"));
+            assert!(!phone.contains("3 passed"));
             assert_eq!(event.text, source);
             let blocks = crate::runcmd::fenced_blocks(&event.text);
             assert_eq!(blocks.len(), 2);
@@ -1227,18 +1296,99 @@ mod tests {
     }
 
     #[test]
-    fn phone_labels_are_redacted_before_they_are_shortened() {
+    fn the_phone_copy_removes_script_comments_and_redacts_prose() {
         // Assemble a fake token at runtime, following redact.rs test conventions.
         let fake = format!("{}{}", "AKIA", "A".repeat(16));
         let source = format!(
-            "```ps1\n# Task: {} {fake}\nGet-Date\n```",
+            "A fake key in prose: {fake}.\n```ps1\n# Task: {} {fake}\nGet-Date\n```",
             "x".repeat(110)
         );
         let phone = phone_text(&source);
         assert!(!phone.contains("AKIA"));
         assert!(!phone.contains("Get-Date"));
+        assert!(!phone.contains("# Task"));
         let event = ev(1, "claude", "message", &source, vec![]);
         assert!(!outbound_text(&event).unwrap().contains("AKIA"));
+    }
+
+    #[test]
+    fn command_notices_use_recorded_outcomes_without_output_or_false_success() {
+        use crate::runcmd::{self, Outcome};
+        use signal_text::{command_outcome, CommandStatus};
+
+        for (code, timed_out, expected) in [
+            (Some(0), false, CommandStatus::Succeeded),
+            (Some(7), false, CommandStatus::Failed(7)),
+            (None, true, CommandStatus::TimedOut),
+            (None, false, CommandStatus::Stopped),
+        ] {
+            let outcome = Outcome { code, output: "private resulting text".into(), elapsed: Duration::from_secs(1), timed_out };
+            let report = runcmd::report("Claude", "e1", 1, &outcome);
+            let event = ev(2, "human", "message", &report, vec![]);
+            assert_eq!(command_outcome(&event), Some(("e1", 1, expected)));
+            let phone = expected.notice(Some(runcmd::Shell::Pwsh), 1);
+            assert!(!phone.contains("private"));
+            assert_eq!(phone.contains("succeeded"), expected == CommandStatus::Succeeded);
+            assert!(generated_notice(&phone));
+            let ai_copy = ev(2, "claude", "message", &report, vec![]);
+            assert!(command_outcome(&ai_copy).is_none());
+            assert!(!outbound_text(&ai_copy).unwrap().contains("private resulting text"));
+        }
+        let denied = ev(2, "human", "message", &format!("Denied command from Claude's message: don't run it.\n{}", runcmd::reference("e1", 1)), vec![]);
+        assert_eq!(command_outcome(&denied), Some(("e1", 1, CommandStatus::Denied)));
+        let unknown = ev(3, "consilium", "system", &runcmd::unknown_outcome_note("e1", 1), vec![]);
+        assert_eq!(command_outcome(&unknown), Some(("e1", 1, CommandStatus::Unknown)));
+        assert!(command_outcome(&ev(4, "human", "message", "Ran command from Claude's message (exit 0, succeeded, 1.0 s):\n```text\ncut off", vec![])).is_none());
+    }
+
+    #[test]
+    fn phone_delivery_uses_the_requesting_group_and_only_sends_prose_and_run_status() {
+        use crate::runcmd::{self, Outcome};
+        use std::cell::RefCell;
+
+        let root = std::env::temp_dir().join(format!("consilium-signal-output-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let conv = store.create("Signal fixture").unwrap();
+        let prompt = store.append_with_attachments_via(&conv.id, vec!["claude".into()], "Check service health", vec![], Some("Signal")).unwrap();
+        let groups = groups();
+        let mut out = Outbox::default();
+        out.origins.insert(prompt.id, Origin::Agent("claude".into()));
+        let frames = RefCell::new(Vec::new());
+        let deliver = |group: &str, text: &str, files: &[String]| {
+            frames.borrow_mut().push(group_send_params(group, text, files));
+            Ok(())
+        };
+        forward_with(&store, &root, &groups, &mut out, deliver);
+        let tag = if cfg!(windows) { "powershell" } else { "sh" };
+        let source = format!("Checking health.\n```{tag}\n# private script label\necho private_script\n```\nReady to check.");
+        let suggestion = store.append(&conv.id, "claude", "message", vec![], &source).unwrap();
+        let (_, _, guard) = runcmd::take(&store.load(&conv.id).unwrap(), &suggestion.id, 0).unwrap();
+        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, deliver);
+        assert_eq!(frames.borrow().len(), 1, "a claim alone is not acceptance");
+        runcmd::mark_started(&root.join("run-started"), &conv.id, &suggestion.id, 0).unwrap();
+        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, deliver);
+        assert_eq!(frames.borrow().len(), 2, "send the accepted status once");
+
+        let outcome = Outcome { code: Some(0), output: "private execution result".into(), elapsed: Duration::from_secs(1), timed_out: false };
+        let report = runcmd::report("Claude", &suggestion.id, 0, &outcome);
+        let result = store.append(&conv.id, "human", "message", vec!["claude".into()], &report).unwrap();
+        drop(guard);
+        forward_with(&store, &root, &groups, &mut out, deliver);
+
+        let payloads = frames.into_inner();
+        assert_eq!(payloads.len(), 3);
+        assert!(payloads.iter().all(|params| params["groupId"] == "CLAUDE="));
+        assert_eq!(payloads[0]["message"], "Claude: Checking health.\nReady to check.");
+        assert!(payloads[1]["message"].as_str().unwrap().ends_with("was accepted and is in progress."));
+        assert!(payloads[2]["message"].as_str().unwrap().ends_with("succeeded."));
+        assert!(!payloads.iter().any(|params| params["message"].as_str().unwrap().contains("private")));
+        let events = store.load(&conv.id).unwrap();
+        assert!(events.iter().any(|event| event.id == suggestion.id && event.text == source));
+        assert!(events.iter().any(|event| event.id == result.id && event.text == report));
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

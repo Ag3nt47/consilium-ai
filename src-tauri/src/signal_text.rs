@@ -1,79 +1,124 @@
-//! Signal-only formatting. Preserve the application's existing fence semantics.
+//! Signal-only formatting for shell suggestions and command outcomes.
 
-pub(crate) fn summarize_powershell(text: &str) -> String {
+use crate::{runcmd, store::Event};
+
+pub(crate) const COMMAND_NOTICE_PREFIX: &str = "Consilium command: ";
+
+/// Remove shell and output fences from the phone copy, even if the closing fence is missing.
+/// Other explicitly tagged code and prose stay in the message.
+pub(crate) fn without_shell_output(text: &str) -> String {
     let mut out = String::new();
-    let mut open: Option<bool> = None;
-    let mut label: Option<String> = None;
+    let mut open: Option<(u8, usize, bool)> = None;
     for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
         match open {
-            None => {
-                if let Some(rest) = trimmed.strip_prefix("```") {
-                    let lang = rest.split_whitespace().next().unwrap_or("");
-                    let hidden = ["powershell", "pwsh", "ps1", "ps"]
-                        .iter()
-                        .any(|alias| lang.eq_ignore_ascii_case(alias));
-                    open = Some(hidden);
-                    if hidden {
-                        label = None;
-                    } else {
-                        out.push_str(line);
-                    }
-                } else {
+            Some((mark, width, hidden)) => {
+                if !hidden {
                     out.push_str(line);
                 }
-            }
-            Some(false) => {
-                out.push_str(line);
-                if trimmed == "```" {
+                let trimmed = line.trim();
+                if trimmed.len() >= width && trimmed.bytes().all(|byte| byte == mark) {
                     open = None;
                 }
             }
-            Some(true) => {
-                if trimmed == "```" {
-                    push_summary(&mut out, label.as_deref());
-                    if line.ends_with("\r\n") {
-                        out.push_str("\r\n");
-                    } else if line.ends_with('\n') {
-                        out.push('\n');
+            None => {
+                let trimmed = line.trim();
+                if let Some(&mark @ (b'`' | b'~')) = trimmed.as_bytes().first() {
+                    let width = trimmed.bytes().take_while(|&byte| byte == mark).count();
+                    if width >= 3 {
+                        let lang = trimmed[width..].split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                        let hidden = runcmd::shell_for(&lang).is_some()
+                            || matches!(lang.as_str(), "" | "text" | "plain" | "plaintext" | "output" | "stdout" | "stderr" | "log");
+                        open = Some((mark, width, hidden));
+                        if hidden {
+                            continue;
+                        }
                     }
-                    open = None;
-                } else if label.is_none() {
-                    label = script_label(trimmed);
                 }
+                out.push_str(line);
             }
         }
-    }
-    if open == Some(true) {
-        push_summary(&mut out, label.as_deref());
     }
     out
 }
 
-fn push_summary(out: &mut String, label: Option<&str>) {
-    out.push_str("[PowerShell script");
-    if let Some(label) = label {
-        out.push_str(": ");
-        out.push_str(label);
-    }
-    out.push(']');
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandStatus {
+    InProgress,
+    Succeeded,
+    Failed(i32),
+    TimedOut,
+    Stopped,
+    Denied,
+    Unknown,
 }
 
-// Callers redact the complete text before this character limit is applied.
-fn script_label(line: &str) -> Option<String> {
-    let comment = line.strip_prefix('#')?.trim();
-    let (kind, value) = comment.split_once(':')?;
-    if !["script", "task", "summary", "name"]
-        .iter()
-        .any(|key| kind.trim().eq_ignore_ascii_case(key))
-    {
+impl CommandStatus {
+    pub(crate) fn notice(self, shell: Option<runcmd::Shell>, index: usize) -> String {
+        let name = match shell {
+            Some(runcmd::Shell::Pwsh) => "PowerShell command",
+            Some(runcmd::Shell::Cmd) => "Command Prompt command",
+            Some(runcmd::Shell::Zsh) => "Zsh command",
+            Some(runcmd::Shell::Posix) => "Shell command",
+            None => "Command",
+        };
+        let number = index.saturating_add(1);
+        let status = match self {
+            Self::InProgress => "was accepted and is in progress",
+            Self::Succeeded => "succeeded",
+            Self::Failed(code) => return format!("{COMMAND_NOTICE_PREFIX}{name} {number} failed (exit {code})."),
+            Self::TimedOut => "timed out",
+            Self::Stopped => "stopped before completing",
+            Self::Denied => "was denied",
+            Self::Unknown => "has an unconfirmed outcome",
+        };
+        format!("{COMMAND_NOTICE_PREFIX}{name} {number} {status}.")
+    }
+}
+
+/// Parse the result the command runner actually saved, never an AI's description of it.
+pub(crate) fn command_outcome(event: &Event) -> Option<(&str, usize, CommandStatus)> {
+    let (header, body) = event.text.trim_end().split_once('\n')?;
+    let reference = body.lines().last()?.strip_prefix("(command ref ")?.strip_suffix(')')?;
+    let (id, index) = reference.rsplit_once('#')?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
         return None;
     }
-    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(normalized.chars().take(120).collect())
+    let index = index.parse().ok()?;
+    let status = match (event.sender.as_str(), event.kind.as_str()) {
+        ("human", "message") if event.via.as_deref().is_none_or(|via| !via.eq_ignore_ascii_case("signal")) => {
+            if header.starts_with(crate::autocontinue::DENIED) && !body.contains('\n') {
+                CommandStatus::Denied
+            } else {
+                recorded_status(header, body)?
+            }
+        }
+        (crate::council::CONSILIUM, "system") if header == runcmd::UNKNOWN_OUTCOME && !body.contains('\n') => CommandStatus::Unknown,
+        _ => return None,
+    };
+    Some((id, index, status))
+}
+
+fn recorded_status(header: &str, body: &str) -> Option<CommandStatus> {
+    let (_, reference) = body.strip_prefix("```text\n")?.rsplit_once("\n```\n")?;
+    if !reference.starts_with("(command ref ") || reference.contains('\n') {
+        return None;
+    }
+    let (_, summary) = header.strip_prefix(crate::autocontinue::RAN)?.rsplit_once("'s message (")?;
+    let (status, elapsed) = summary.strip_suffix("):")?.rsplit_once(", ")?;
+    let elapsed = elapsed.strip_suffix(" s")?.parse::<f64>().ok()?;
+    if !elapsed.is_finite() || elapsed < 0.0 {
+        return None;
+    }
+    match status {
+        "exit 0, succeeded" => Some(CommandStatus::Succeeded),
+        "ended by a signal" => Some(CommandStatus::Stopped),
+        status if status.strip_prefix("stopped after ")
+            .and_then(|duration| duration.strip_suffix(" minutes without finishing"))
+            .is_some_and(|duration| duration.parse::<u64>().is_ok()) => Some(CommandStatus::TimedOut),
+        status => {
+            let code = status.strip_prefix("exit ")?.strip_suffix(", failed")?.parse().ok()?;
+            (code != 0).then_some(CommandStatus::Failed(code))
+        }
     }
 }
 
@@ -82,87 +127,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preserves_prose_results_and_other_language_blocks() {
-        for text in [
-            "",
-            "Plain prose.\r\nREQUEST: Continue?\r\n",
-            "```bash\necho hello\n```\n",
-            "```python\nprint('hello')\n```\n",
-            "```text\n```powershell\nGet-Date\n```\n",
-        ] {
-            assert_eq!(summarize_powershell(text), text);
-        }
-    }
-
-    #[test]
-    fn recognizes_aliases_and_preserves_line_endings() {
-        for lang in ["powershell", "pwsh", "ps1", "ps", "PowerShell", "PWSH"] {
-            for end in ["\n", "\r\n"] {
-                let text = format!("Before{end}  ```{lang} extra{end}Get-Date{end}  ```{end}After");
-                assert_eq!(
-                    summarize_powershell(&text),
-                    format!("Before{end}[PowerShell script]{end}After")
-                );
+    fn removes_supported_shells_and_results_while_preserving_prose_and_other_code() {
+        for shell in ["bash", "sh", "shell", "console", "terminal", "shell-session", "zsh", "pOwErShElL", "pwsh", "ps1", "ps", "cmd", "bat", "batch", "bat-cmd"] {
+            for newline in ["\n", "\r\n"] {
+                let body = format!("Checking.{newline}  ```{shell} extra{newline}hidden{newline}  ```{newline}REQUEST: Continue?{newline}~~~output{newline}private result{newline}~~~{newline}```python{newline}x = 1{newline}```{newline}Done.");
+                assert_eq!(without_shell_output(&body), format!("Checking.{newline}REQUEST: Continue?{newline}```python{newline}x = 1{newline}```{newline}Done."));
             }
         }
     }
 
     #[test]
-    fn uses_explicit_script_task_summary_or_name_comments() {
-        for key in ["Script", "TASK", "Summary", "Name"] {
-            let text = format!("```powershell\n# {key}:   Health   check\nGet-Date\n```");
-            assert_eq!(
-                summarize_powershell(&text),
-                "[PowerShell script: Health check]"
-            );
+    fn never_emits_incomplete_shell_code_or_output() {
+        for suffix in ["```PowerShell", "```powershell\nprivate", "~~~cmd\nprivate\n", "````bash\nhidden\n```\nstill hidden", "```text\nprivate result", "```\nuntagged output"] {
+            assert_eq!(without_shell_output(&format!("Before\n{suffix}")), "Before\n");
         }
-    }
-
-    #[test]
-    fn bounds_labels_by_characters() {
-        let label = "\u{6d4b}".repeat(200);
-        let text = format!("```ps1\n# Task: {label}\nGet-Date\n```");
-        assert_eq!(
-            summarize_powershell(&text),
-            format!("[PowerShell script: {}]", "\u{6d4b}".repeat(120))
-        );
-    }
-
-    #[test]
-    fn hides_unfinished_scripts_through_end_of_message() {
-        assert_eq!(
-            summarize_powershell("Before\n```ps1\n# Task: Check server\nGet-Date\n"),
-            "Before\n[PowerShell script: Check server]"
-        );
-        assert_eq!(summarize_powershell("```powershell"), "[PowerShell script]");
-    }
-
-    #[test]
-    fn preserves_results_and_directives_between_multiple_scripts() {
-        let text = concat!(
-            "TASK: take Health check\n",
-            "```powershell\n# Script: scan.ps1\nGet-Item .\n```\n",
-            "REQUEST: Continue?\n```text\n3 passed\n```\n",
-            "```pwsh\nGet-Date\n```\nDone\n"
-        );
-        let expected = concat!(
-            "TASK: take Health check\n",
-            "[PowerShell script: scan.ps1]\n",
-            "REQUEST: Continue?\n```text\n3 passed\n```\n",
-            "[PowerShell script]\nDone\n"
-        );
-        assert_eq!(summarize_powershell(text), expected);
-    }
-
-    #[test]
-    fn long_scripts_do_not_crowd_out_following_results() {
-        let text = format!(
-            "```powershell\n{}\n```\nResults: 42 passed.",
-            "Get-Date\n".repeat(20_000)
-        );
-        assert_eq!(
-            summarize_powershell(&text),
-            "[PowerShell script]\nResults: 42 passed."
-        );
+        assert_eq!(without_shell_output("````pwsh\nprivate\n```\nstill hidden\n````\nAfter"), "After");
     }
 }
