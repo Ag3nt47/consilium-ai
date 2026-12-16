@@ -18,6 +18,7 @@ const TEXT_LIMIT: u64 = 2 * 1024 * 1024;
 const ASSET_LIMIT: u64 = 12 * 1024 * 1024;
 const SITE_SCAN_LIMIT: usize = 512;
 const SITE_SCAN_DEPTH: usize = 4;
+#[cfg(test)]
 const PROTOCOL: &str = "consilium-workspace";
 
 /// WebView2's ordinary navigation callback covers only the main frame. Project previews share the
@@ -106,6 +107,29 @@ struct ConversationRoot {
 fn roots() -> &'static RwLock<Roots> {
     static ROOTS: OnceLock<RwLock<Roots>> = OnceLock::new();
     ROOTS.get_or_init(|| RwLock::new(Roots::default()))
+}
+
+/// Expires every custom-protocol URL issued for one conversation. Assignment commands call this
+/// after changing or clearing the effective project so an iframe cannot keep reading its previous
+/// project while the UI is waiting to refresh.
+pub fn revoke_conversation(conversation: &str) {
+    let mut guard = roots()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(expired) = guard.by_conversation.remove(conversation) {
+        guard.by_token.remove(&expired.token);
+    }
+}
+
+/// The council default can be inherited by any conversation, so changing it expires all preview
+/// capabilities. Explicitly assigned conversations simply obtain an equivalent fresh token on
+/// their next refresh.
+pub fn revoke_all() {
+    let mut guard = roots()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.by_conversation.clear();
+    guard.by_token.clear();
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -818,5 +842,48 @@ mod tests {
         assert_eq!(expired.status(), 404);
         std::fs::remove_dir_all(first_root).unwrap();
         std::fs::remove_dir_all(second_root).unwrap();
+    }
+
+    #[test]
+    fn clearing_a_conversation_project_expires_its_preview_token_immediately() {
+        let root = fixture();
+        let conversation = conversation();
+        let old = preview(&conversation, &root, "site/index.html")
+            .unwrap()
+            .url
+            .unwrap();
+        revoke_conversation(&conversation);
+        let expired = protocol(
+            tauri::http::Request::builder()
+                .uri(format!("{PROTOCOL}://localhost/{old}"))
+                .body(Vec::new())
+                .unwrap(),
+        );
+        assert_eq!(expired.status(), 404);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changing_the_default_project_expires_every_preview_token() {
+        let root = fixture();
+        let first = preview(&conversation(), &root, "site/index.html")
+            .unwrap()
+            .url
+            .unwrap();
+        let second = preview(&conversation(), &root, "site/index.html")
+            .unwrap()
+            .url
+            .unwrap();
+        revoke_all();
+        for old in [first, second] {
+            let expired = protocol(
+                tauri::http::Request::builder()
+                    .uri(format!("{PROTOCOL}://localhost/{old}"))
+                    .body(Vec::new())
+                    .unwrap(),
+            );
+            assert_eq!(expired.status(), 404);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

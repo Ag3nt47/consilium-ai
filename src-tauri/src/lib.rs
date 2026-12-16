@@ -668,7 +668,13 @@ fn get_council(state: State<AppState>) -> config::Council {
 
 #[tauri::command]
 fn set_default_workspace(state: State<AppState>, folder: Option<String>) -> Result<Option<String>, String> {
-    state.engine.config.set_default_workspace(folder.as_deref()).map(|c| c.default_workspace)
+    let workspace = state
+        .engine
+        .config
+        .set_default_workspace(folder.as_deref())?
+        .default_workspace;
+    project_workspace::revoke_all();
+    Ok(workspace)
 }
 
 #[tauri::command]
@@ -688,7 +694,9 @@ fn set_memory(state: State<AppState>, text: String) -> Result<(), String> {
 
 #[tauri::command]
 fn set_workspace(state: State<AppState>, id: String, folder: Option<String>) -> Result<ConversationMeta, String> {
-    state.engine.store.set_workspace(&id, folder.as_deref())
+    let meta = state.engine.store.set_workspace(&id, folder.as_deref())?;
+    project_workspace::revoke_conversation(&id);
+    Ok(meta)
 }
 
 /// Provider-reported token totals for the open conversation and across all conversations since
