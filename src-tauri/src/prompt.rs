@@ -883,6 +883,11 @@ validated content. Use SVG for pictures, diagrams, and offline maps; Markdown fo
 and dashboards; and `link` with one HTTPS URL for an external website or live map. A link stays an offline card until \
 the human explicitly clicks Load live to embed it in a sandboxed chat frame, or Open website to use their browser.",
     );
+    if ctx.workspace.is_some() {
+        s.push_str(
+            "\n\nProject Workspace: to show a real project file beside chat, put `WORKSPACE: open <project-relative path> [as <title>]` on its own line. Opening the same path updates or joins its existing pane. Use `WORKSPACE: close <project-relative path>` to close the pane without deleting the file. HTML, Markdown, images/SVG and text/code files have read-only live previews; edit the real file with your normal tools, then open it. Do not put these directives inside a code fence.",
+        );
+    }
     if matches!(ctx.access, Access::Own | Access::Unrestricted) {
         s.push_str(
             " You can run commands yourself here, on every operating system including Windows: run ordinary \
@@ -1679,6 +1684,8 @@ mod tests {
         assert!(s.contains("Put slow commands (compiles, downloads) in their own separate blocks"));
         assert!(s.contains("Generative materials:") && s.contains("one closed `material` fence"));
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
+        assert!(s.contains("Project Workspace:") && s.contains("WORKSPACE: open <project-relative path>"));
+        assert!(s.contains("WORKSPACE: close <project-relative path>") && s.contains("read-only live previews"));
         assert!(s.contains("use your CLI's native task plan"));
         assert!(s.contains("never invent a percentage or post repeated progress messages"));
         assert!(s.contains("On a linked computer's conversation"));

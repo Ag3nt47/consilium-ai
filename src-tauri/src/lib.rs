@@ -56,6 +56,7 @@ mod profile_instance;
 mod process_audio;
 mod projects;
 mod project_tree;
+mod project_workspace;
 pub mod watchdog;
 mod prompt;
 mod reaper;
@@ -668,7 +669,13 @@ fn get_council(state: State<AppState>) -> config::Council {
 
 #[tauri::command]
 fn set_default_workspace(state: State<AppState>, folder: Option<String>) -> Result<Option<String>, String> {
-    state.engine.config.set_default_workspace(folder.as_deref()).map(|c| c.default_workspace)
+    let workspace = state
+        .engine
+        .config
+        .set_default_workspace(folder.as_deref())?
+        .default_workspace;
+    project_workspace::revoke_all();
+    Ok(workspace)
 }
 
 #[tauri::command]
@@ -688,7 +695,9 @@ fn set_memory(state: State<AppState>, text: String) -> Result<(), String> {
 
 #[tauri::command]
 fn set_workspace(state: State<AppState>, id: String, folder: Option<String>) -> Result<ConversationMeta, String> {
-    state.engine.store.set_workspace(&id, folder.as_deref())
+    let meta = state.engine.store.set_workspace(&id, folder.as_deref())?;
+    project_workspace::revoke_conversation(&id);
+    Ok(meta)
 }
 
 /// Provider-reported token totals for the open conversation and across all conversations since
@@ -1824,6 +1833,30 @@ async fn project_tree(workspace: Option<String>, path: Option<String>) -> Result
         .map_err(|e| e.to_string())?
 }
 
+/// Reads one bounded project file for the conversation's read-only in-window workspace. The
+/// native side resolves the effective project folder and confines the requested path beneath it;
+/// the browser never supplies an authority root of its own.
+#[tauri::command]
+async fn project_workspace_preview(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<project_workspace::Preview, String> {
+    let root = state
+        .engine
+        .store
+        .meta(&id)?
+        .workspace
+        .or_else(|| state.engine.config.get().default_workspace)
+        .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+    let conversation = id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        project_workspace::preview(&conversation, std::path::Path::new(&root), &path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// GitHub checks for the projects the update menu's chooser is showing, for their status dots.
 #[tauri::command]
 async fn ci_status_of(workspace: Option<String>, paths: Vec<String>) -> Vec<ci::CiStatus> {
@@ -2304,7 +2337,10 @@ pub fn run() {
         context.set_assets(Box::new(liveui::LiveAssets { built_in, live: live.clone() }));
         let _ = LIVE.set(live);
     }
-    let mut builder = tauri::Builder::<tauri::Wry>::default();
+    let mut builder = tauri::Builder::<tauri::Wry>::default()
+        .register_uri_scheme_protocol("consilium-workspace", |_context, request| {
+            project_workspace::protocol(request)
+        });
     // One app per profile: a second launch of the default profile (a toast or background
     // activation, a second double click) focuses the running window and exits, instead of
     // starting a second engine on the same store. The Windows folder guard above also protects
@@ -2345,6 +2381,7 @@ pub fn run() {
             #[cfg(windows)]
             {
                 let window = app.get_webview_window("main").ok_or("main profile window is missing")?;
+                project_workspace::windows_navigation::install(&window)?;
                 profile_instance.publish_window(window.hwnd()?.0 as isize)?;
                 let handle = app.handle().clone();
                 profile_instance.on_activation(move || activate_main_window(&handle))?;
@@ -2628,6 +2665,7 @@ pub fn run() {
             signal_setup_cancel,
             project_versions,
             project_tree,
+            project_workspace_preview,
             github_projects,
             github_account_projects,
             github_project_ci,
