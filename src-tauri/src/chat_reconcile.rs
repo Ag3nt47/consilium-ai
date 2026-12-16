@@ -814,9 +814,6 @@ fn retry_failed(sync: &Sync, link: &crate::link::Link) {
                 via: None, owner: Some(node.clone()), history: vec![],
                 attachments: prepared.into_iter().map(|attachment| attachment.file).collect(),
                 attachments_omitted: omitted, attachment_chunk: None, board_sync: None,
-                // A resent backlog keeps the time the message was written, so the receiver's
-                // flood limit doesn't treat a drained queue as a loop.
-                created_ms: event.ts,
             });
             let Ok(payload) = payload else { continue };
             if !chunks.into_iter().all(|chunk| link.send_connected_to(&node, PacketKind::Chat, chunk).is_ok())

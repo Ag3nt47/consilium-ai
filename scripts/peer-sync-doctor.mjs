@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
-import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -61,27 +61,6 @@ export function inspectQueues(outbox, peers, now = Date.now(), ownAddresses = lo
   });
 }
 
-/// Removes queued chat sync frames from outbox.json after backing it up. Only safe while the
-/// app is closed: a running app owns the file and rewrites it from memory.
-export function trimStaleSyncFrames(dataDir, now = Date.now()) {
-  const file = path.join(dataDir, "link", "outbox.json");
-  const outbox = JSON.parse(readFileSync(file, "utf8"));
-  let removed = 0;
-  for (const [id, queue] of Object.entries(outbox)) {
-    if (!Array.isArray(queue)) continue;
-    const kept = queue.filter((packet) => !isStaleReconcileFrame(packet));
-    removed += queue.length - kept.length;
-    outbox[id] = kept;
-  }
-  if (removed === 0) return { removed, backup: null };
-  const backup = path.join(dataDir, "link", `outbox.before-trim-${now}.json`);
-  copyFileSync(file, backup);
-  const temp = `${file}.trim-${now}.tmp`;
-  writeFileSync(temp, JSON.stringify(outbox));
-  renameSync(temp, file);
-  return { removed, backup };
-}
-
 export function defaultDataDir(platform = process.platform, env = process.env, home = os.homedir()) {
   if (env.CONSILIUM_DATA_DIR) return path.resolve(env.CONSILIUM_DATA_DIR);
   if (platform === "darwin") return path.posix.join(home, "Library", "Application Support", APP_ID);
@@ -127,7 +106,7 @@ export function inspectDurableState(dataDir) {
     }
     else if (queue.fill >= QUEUE_WARN_FRACTION) warnings.push(`${line}; it is not taking packets fast enough`);
     if (queue.staleSyncFrames > 0) {
-      warnings.push(`${queue.staleSyncFrames} stale chat sync frame(s) queued for ${queue.name}; Consilium 0.3.79+ drops them on reconnect, or run sync:repair while the app is closed`);
+      warnings.push(`${queue.staleSyncFrames} stale chat sync frame(s) queued for ${queue.name}; Consilium 0.3.80+ drops them itself on reconnect`);
     }
     for (const route of queue.selfRoutes) warnings.push(`saved route ${route} for ${queue.name} is this computer's own address`);
   }
@@ -231,18 +210,15 @@ function args(argv) {
 async function main() {
   const options = args(process.argv.slice(2));
   const report = inspectDurableState(path.resolve(options.dataDir || defaultDataDir()));
+  // Read-only on the queue: a closed listener doesn't prove no app owns the profile, and the
+  // engine already drops stale sync frames when it reconnects (link.rs drop_stale_reconcile_frames).
   const listeningBefore = await listenerUp();
-  let trim = null;
-  if (options.repair && !listeningBefore && report.queueHealth.some((queue) => queue.staleSyncFrames > 0)) {
-    // The app is closed, so the file is ours: trim before it starts and replays them.
-    trim = trimStaleSyncFrames(report.dataDir);
-  }
   const repair = options.repair ? await startIfNeeded(report) : null;
   const listening = repair?.started ?? listeningBefore;
   if (report.enabled && report.peerCount > 0 && !listening) {
     report.problems.push("Consilium is not listening on PeerLink port 8470");
   }
-  const result = { ...report, listening, repair, trim };
+  const result = { ...report, listening, repair };
   if (options.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
@@ -251,7 +227,6 @@ async function main() {
     console.log(`Saved peers: ${report.peerCount}; mirrored chats: ${report.mirrorCount}; queued packets: ${report.queued}`);
     for (const warning of report.warnings) console.log(`Warning: ${warning}`);
     for (const problem of report.problems) console.error(`Problem: ${problem}`);
-    if (trim?.removed) console.log(`Repair: removed ${trim.removed} stale chat sync frame(s); backup at ${trim.backup}`);
     if (repair) console.log(`Repair: ${repair.detail}`);
   }
   process.exitCode = result.problems.length === 0 ? 0 : 1;

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
-  OUTBOX_LIMIT, inspectDurableState, inspectQueues, isStaleReconcileFrame, trimStaleSyncFrames,
+  OUTBOX_LIMIT, inspectDurableState, inspectQueues, isStaleReconcileFrame,
 } from "../scripts/peer-sync-doctor.mjs";
 
 const chat = (kind, minutesAgo, now) => ({ id: `${kind}-${Math.random()}`, kind: "chat", timestamp_ms: now - minutesAgo * 60000, payload: { kind } });
@@ -35,7 +35,7 @@ test("queue health reports fill, stale frames, age and self routes", () => {
   assert.deepEqual(mac.selfRoutes, ["10.2.0.2:8470"]);
 });
 
-test("a stuck queue is a problem and the offline trim keeps real messages with a backup", () => {
+test("a stuck queue is a problem and the doctor leaves the queue untouched", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "sync-doctor-"));
   try {
     const now = Date.now();
@@ -48,13 +48,11 @@ test("a stuck queue is a problem and the offline trim keeps real messages with a
     assert.ok(report.problems.some((problem) => /over an hour/.test(problem)), report.problems.join("\n"));
     assert.ok(report.warnings.some((warning) => /2 stale chat sync frame/.test(warning)), report.warnings.join("\n"));
 
-    const trimmed = trimStaleSyncFrames(dir, now);
-    assert.equal(trimmed.removed, 2);
-    const kept = JSON.parse(readFileSync(path.join(dir, "link", "outbox.json"), "utf8")).mac;
-    assert.deepEqual(kept.map((packet) => packet.payload.kind), ["message"]);
-    assert.equal(JSON.parse(readFileSync(trimmed.backup, "utf8")).mac.length, 3, "the backup is the untouched queue");
-    assert.equal(trimStaleSyncFrames(dir, now + 1).removed, 0);
-    assert.equal(readdirSync(path.join(dir, "link")).filter((name) => name.endsWith(".tmp")).length, 0);
+    const before = readFileSync(path.join(dir, "link", "outbox.json"), "utf8");
+    inspectDurableState(dir);
+    assert.equal(readFileSync(path.join(dir, "link", "outbox.json"), "utf8"), before, "inspection never rewrites the queue");
+    assert.ok(!/trimStaleSyncFrames|writeFileSync|renameSync/.test(readFileSync(new URL("../scripts/peer-sync-doctor.mjs", import.meta.url), "utf8")),
+      "the doctor has no queue-rewriting path");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

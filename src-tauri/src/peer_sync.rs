@@ -320,15 +320,6 @@ struct Shared {
     /// it and continue to merge the page, but cannot claim reconnect completion.
     #[serde(default)]
     board_sync: Option<BoardSyncMeta>,
-    /// When the sender created this packet. Replays after an outage are re-stamped so they pass
-    /// the link's freshness check, so the flood limit counts this instead: a backlog of messages
-    /// written over hours is not a loop. Zero from older builds, which fall back to the stamp.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    created_ms: u64,
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
 }
 
 /// One earlier message in a history packet.
@@ -597,7 +588,6 @@ impl Sync {
         // Sent here, so `outgoing` doesn't send it a second time when the window shows it.
         self.first_time(&event.id);
         let payload = serde_json::to_value(Shared {
-            created_ms: crate::store::now_ms(),
             conversation,
             title: String::new(),
             id: event.id.clone(),
@@ -634,7 +624,7 @@ impl Sync {
         if !valid { return Ok(None); }
         self.validate_reply_attachments(&shared.attachments, shared.attachments_omitted)?;
         let pending = format!("{PENDING_REPLY}{source}");
-        let (completed, recovering) = {
+        let (completed, _recovering) = {
             let mirrors = self.mirrors.lock().unwrap();
             (mirrors.chat_relayed.contains(&source),
                 mirrors.filed.contains(&pending) || mirrors.filed.contains(&source) || mirrors.filed.contains(&packet.id))
@@ -671,9 +661,8 @@ impl Sync {
             }
             if completed { return Err("completed linked reply is missing from its journal".into()); }
         }
-        if !recovering && self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept {
-            return Ok(None);
-        }
+        // Not counted against the flood limit: the human's own messages can't be an AI loop, and
+        // dropping one from a replayed backlog would lose it for good.
         {
             let mut mirrors = self.mirrors.lock().unwrap();
             // Old releases wrote these before the journal; a missing source is retryable.
@@ -831,10 +820,13 @@ impl Sync {
             && !shared.text.trim().is_empty();
         // Pending while it's written and filed after, so a crash in between neither loses the
         // answer nor, when the inbox is replayed, files it twice (see `already_written`).
-        if !valid || self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept {
+        if !valid {
             self.settle(&mut m, &packet.id, Some(seen))?;
             return Ok(None);
         }
+        // Over the limit it is still filed, so a replayed backlog loses nothing; only waking this
+        // computer's AIs for it is skipped, which is what breaks a loop.
+        let flooding = self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept;
         let via = shown_via(&shared.sender, &None, computer);
         let text = capped(shared.text);
         let pending = format!("{PENDING}{}", packet.id);
@@ -851,7 +843,7 @@ impl Sync {
         // TASK lines were already applied by the computer that produced this answer. Its versioned
         // board packet follows independently; applying the prose again here would create a second
         // record for one logical task.
-        self.notify(&shared.conversation, &event);
+        if !flooding { self.notify(&shared.conversation, &event); }
         Ok(Some(event))
     }
 
@@ -874,7 +866,6 @@ impl Sync {
         let mut packets = Vec::new();
         for chunk in crate::tasks::snapshot_chunks(&snapshot)? {
             let packet = serde_json::to_value(Shared {
-            created_ms: crate::store::now_ms(),
             conversation: String::new(),
             title: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
@@ -1093,7 +1084,6 @@ impl Sync {
     fn board_ack(meta: BoardSyncMeta, accepted: bool) -> Result<Value, String> {
         let total = meta.total;
         serde_json::to_value(Shared {
-            created_ms: crate::store::now_ms(),
             conversation: String::new(),
             title: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
@@ -1295,7 +1285,6 @@ impl Sync {
             "on": on,
         });
         serde_json::to_value(Shared {
-            created_ms: crate::store::now_ms(),
             conversation: conv_id,
             title: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
@@ -1399,7 +1388,6 @@ impl Sync {
         };
         let text = serde_json::json!({ "source": self.canonical_source(e)?, "owner": owner });
         serde_json::to_value(Shared {
-            created_ms: crate::store::now_ms(),
             conversation: conv_id,
             title: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
@@ -1634,7 +1622,6 @@ impl Sync {
             };
             for (index, chunk) in chunks.into_iter().enumerate() {
                 let payload = Shared {
-                    created_ms: crate::store::now_ms(),
                     conversation: conversation.clone(),
                     title: String::new(),
                     id: format!("{}:{}:{index}", e.id, file.id),
@@ -1803,7 +1790,6 @@ impl Sync {
                 self.sent.lock().unwrap().push((e.conversation.clone(), e.text.trim().to_string()));
             }
             return serde_json::to_value(Shared {
-                created_ms: crate::store::now_ms(),
                 conversation,
                 title: String::new(),
                 id: e.id.clone(),
@@ -1823,7 +1809,6 @@ impl Sync {
         }
         let title = self.store.meta(&e.conversation).map(|m| m.title).unwrap_or_default();
         let mut payload = serde_json::to_value(Shared {
-            created_ms: crate::store::now_ms(),
             conversation: e.conversation.clone(),
             title,
             id: e.id.clone(),
@@ -1899,7 +1884,6 @@ impl Sync {
         earlier.reverse();
         let title = self.store.meta(conversation).map(|m| m.title).unwrap_or_default();
         serde_json::to_value(Shared {
-            created_ms: crate::store::now_ms(),
             conversation: conversation.to_string(),
             title,
             id: id.to_string(),
@@ -2107,7 +2091,9 @@ impl Sync {
             }
             return Ok(None);
         }
-        let flooding = self.admit(&packet.node_id, if shared.created_ms > 0 { shared.created_ms } else { packet.timestamp_ms });
+        // Counted by the link's send stamp. Over the limit the message is still filed, so a
+        // replayed backlog loses nothing; only waking the AIs for it is skipped.
+        let flooding = self.admit(&packet.node_id, packet.timestamp_ms);
         let key = format!("{}/{}", packet.node_id, shared.conversation);
         let local = match m.map.get(&key) {
             Some(id) if self.store.meta(id).is_ok() => id.clone(),
@@ -2131,18 +2117,12 @@ impl Sync {
                 meta.id
             }
         };
-        if let Verdict::Flooding(first) = flooding {
-            // Dropped for good: marked filed so a restart doesn't let the flood in after all.
-            m.filed.insert(packet.id.clone());
-            self.save(&m)?;
-            if first {
-                let note = format!(
-                    "Paused copying from {computer} for a minute: it sent more than {MAX_PER_MINUTE} messages in a minute, \
-                     which usually means AIs are caught in a loop. Messages it sent during the pause are not copied here."
-                );
-                self.store.append_imported(&local, crate::council::CONSILIUM, "system", vec![], &note, None, None)?;
-            }
-            return Ok(None);
+        let quiet = matches!(flooding, Verdict::Flooding(_));
+        if let Verdict::Flooding(true) = flooding {
+            let note = format!(
+                "{computer} sent more than {MAX_PER_MINUTE} messages in a minute, which usually means AIs are caught in a loop                  or a backlog is catching up. Its messages are still copied here, but for a minute they don't wake the AIs on this computer."
+            );
+            self.store.append_imported(&local, crate::council::CONSILIUM, "system", vec![], &note, None, None)?;
         }
         if shared.kind == "history" {
             drop(m);
@@ -2207,8 +2187,8 @@ impl Sync {
         drop(m);
         if let Some(event) = &event {
             self.reconciliation.changed(&local);
-            // Only a newly appended message wakes this computer's AIs.
-            self.notify(&local, event);
+            // Only a newly appended message wakes this computer's AIs, and not during a flood.
+            if !quiet { self.notify(&local, event); }
         }
         Ok(event)
     }
@@ -2748,7 +2728,6 @@ pub fn share_switched(conversation: &str, agent: &str, on: bool) {
 pub fn announce_update(build: &crate::build_id::Build) {
     let Some(link) = crate::link_handle().filter(|l| l.enabled() && l.has_peers()) else { return };
     let payload = serde_json::to_value(Shared {
-        created_ms: crate::store::now_ms(),
         conversation: String::new(),
         title: String::new(),
         id: uuid::Uuid::new_v4().to_string(),
@@ -2775,7 +2754,6 @@ pub fn announce_update(build: &crate::build_id::Build) {
 pub fn request_update() -> Result<usize, String> {
     let Some(link) = crate::link_handle().filter(|l| l.enabled() && l.has_peers()) else { return Ok(0) };
     let payload = serde_json::to_value(Shared {
-        created_ms: crate::store::now_ms(),
         conversation: String::new(),
         title: String::new(),
         id: uuid::Uuid::new_v4().to_string(),
@@ -2801,7 +2779,6 @@ pub fn request_update() -> Result<usize, String> {
 pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
     let Some(link) = crate::link_handle().filter(|l| l.enabled() && l.has_peers()) else { return Ok(0) };
     let payload = serde_json::to_value(Shared {
-        created_ms: crate::store::now_ms(),
         conversation: String::new(),
         title: String::new(),
         id: uuid::Uuid::new_v4().to_string(),
@@ -3720,17 +3697,20 @@ mod tests {
 
         assert!(b.file(&at("u", 1, msg("someone", "hi")), "PC").unwrap().is_none(), "unknown sender refused");
 
-        let mut accepted = 0;
+        let wakes = record_wakes(&b);
+        let mut filed = 0;
         for i in 0..MAX_PER_MINUTE + 5 {
             if b.file(&at(&format!("f{i}"), 1_000 + i as u64, msg("claude", "again")), "PC").unwrap().is_some() {
-                accepted += 1;
+                filed += 1;
             }
         }
-        assert_eq!(accepted, MAX_PER_MINUTE, "a flood is cut off at the limit");
+        assert_eq!(filed, MAX_PER_MINUTE + 5, "a flood is still filed: nothing is lost");
+        assert_eq!(wakes.lock().unwrap().len(), MAX_PER_MINUTE, "but it stops waking the AIs at the limit");
         let conv = b.mirrors.lock().unwrap().map.values().next().cloned().unwrap();
         let notes = b.store.load(&conv).unwrap().into_iter().filter(|e| e.kind == "system").count();
-        assert_eq!(notes, 1, "one pause note, not one per dropped message");
-        assert!(b.file(&at("later", 1_000 + MINUTE_MS + 100, msg("claude", "ok")), "PC").unwrap().is_some(), "resumes next minute");
+        assert_eq!(notes, 1, "one note, not one per quiet message");
+        assert!(b.file(&at("later", 1_000 + MINUTE_MS + 100, msg("claude", "ok")), "PC").unwrap().is_some());
+        assert_eq!(wakes.lock().unwrap().len(), MAX_PER_MINUTE + 1, "wakes resume next minute");
 
         let big = "a".repeat(MAX_TEXT + 10);
         let e = b.file(&at("big", 10 * MINUTE_MS, msg("gemini", &big)), "PC").unwrap().unwrap();
@@ -3739,7 +3719,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replayed_backlog_is_limited_by_when_it_was_written_not_when_it_was_resent() {
+    fn a_replayed_backlog_is_filed_whole_whatever_its_stamps() {
         let root = std::env::temp_dir().join(format!("peer-sync-backlog-{}", uuid::Uuid::new_v4()));
         let b = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
         // Written one every two minutes during an outage, then all re-stamped within a second.
@@ -3747,12 +3727,29 @@ mod tests {
         let mut accepted = 0;
         for i in 0..replayed {
             let payload = serde_json::json!({"conversation": "c0ffee00-0000-4000-8000-000000000001", "title": "Backlog",
-                "id": uuid::Uuid::new_v4().to_string(), "sender": "claude", "kind": "message", "text": format!("note {i}"),
-                "created_ms": 1_000 + i as u64 * 2 * MINUTE_MS});
+                "id": uuid::Uuid::new_v4().to_string(), "sender": "claude", "kind": "message", "text": format!("note {i}")});
             let resent = PeerPacket { timestamp_ms: 50 * MINUTE_MS * 10 + i as u64, ..packet("node-a", &format!("b{i}"), payload) };
             if b.file(&resent, "PC").unwrap().is_some() { accepted += 1; }
         }
         assert_eq!(accepted, replayed, "nothing in a replayed backlog is dropped as a flood");
+        // Every packet of a backlog can carry the same refreshed stamp.
+        for i in 0..replayed {
+            let payload = serde_json::json!({"conversation": "c0ffee00-0000-4000-8000-000000000002", "title": "Legacy",
+                "id": uuid::Uuid::new_v4().to_string(), "sender": "gpt", "kind": "message", "text": format!("old {i}")});
+            let resent = PeerPacket { timestamp_ms: 600 * MINUTE_MS, ..packet("node-a", &format!("l{i}"), payload) };
+            assert!(b.file(&resent, "PC").unwrap().is_some(), "legacy backlog message {i} is filed");
+        }
+        // An AI answer a mirror sends to the owner during a flood is filed there too.
+        std::fs::create_dir_all(root.join("o-link")).unwrap();
+        let owner = Sync::new(Arc::new(Store::new(root.join("o")).unwrap()), &root.join("o-link"));
+        *owner.me.lock().unwrap() = "owner-node".into();
+        let conv = owner.store.create("Owned").unwrap().id;
+        for i in 0..replayed {
+            let payload = serde_json::json!({"conversation": conv, "owner": "owner-node", "title": "Owned",
+                "id": uuid::Uuid::new_v4().to_string(), "sender": "claude", "kind": "message", "text": format!("answer {i}")});
+            let resent = PeerPacket { timestamp_ms: 700 * MINUTE_MS, ..packet("node-a", &format!("o{i}"), payload) };
+            assert!(owner.file(&resent, "PC").unwrap().is_some(), "owner-directed answer {i} is filed");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
