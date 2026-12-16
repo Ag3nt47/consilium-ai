@@ -219,13 +219,28 @@ mod handoff_tests {
         }
     }
 
+    /// flock locks belong to the open file description, so a `fork()` in another test
+    /// thread (restart.rs, update.rs, or any process spawn) briefly holds a copy of every
+    /// descriptor and keeps a just-released lock alive. Only acquisition after a release
+    /// can race this way; a held lock's `is_err()` checks stay immediate.
+    fn eventually<T>(mut acquire: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match acquire() {
+                Ok(value) => return Ok(value),
+                Err(error) if std::time::Instant::now() >= deadline => return Err(error),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+    }
+
     #[test]
     fn a_restart_and_an_installer_cannot_both_claim_one_exit() {
         let scratch = Scratch::new();
         let first = ExitClaim::take(&scratch.0).unwrap();
         assert!(ExitClaim::take(&scratch.0).is_err());
         drop(first);
-        assert!(ExitClaim::take(&scratch.0).is_ok());
+        assert!(eventually(|| ExitClaim::take(&scratch.0)).is_ok());
     }
 
     #[test]
@@ -235,13 +250,13 @@ mod handoff_tests {
         let duplicate = first._lock.file.try_clone().unwrap();
         assert!(ExitClaim::take(&scratch.0).is_err());
         drop(first);
-        let next = ExitClaim::take(&scratch.0)
+        let next = eventually(|| ExitClaim::take(&scratch.0))
             .expect("the owner's drop ends its lease even while a duplicate remains open");
         assert!(ExitClaim::take(&scratch.0).is_err());
         drop(duplicate);
         assert!(ExitClaim::take(&scratch.0).is_err());
         drop(next);
-        assert!(ExitClaim::take(&scratch.0).is_ok());
+        assert!(eventually(|| ExitClaim::take(&scratch.0)).is_ok());
     }
 
     #[test]
@@ -255,7 +270,7 @@ mod handoff_tests {
         let exit = lock_file(&scratch.0.join("watchdog/exit.lock")).unwrap();
         drop(exit);
         drop(helper);
-        let next = ExitClaim::take(&scratch.0).unwrap();
+        let next = eventually(|| ExitClaim::take(&scratch.0)).unwrap();
         drop(duplicate);
         assert!(ExitClaim::take(&scratch.0).is_err());
         drop(next);
@@ -273,7 +288,7 @@ mod handoff_tests {
         drop(inherited);
         assert!(lock_file(&path).is_err());
         drop(original);
-        assert!(lock_file(&path).is_ok());
+        assert!(eventually(|| lock_file(&path)).is_ok());
     }
 
     #[cfg(unix)]
@@ -402,7 +417,7 @@ mod handoff_tests {
         assert!(ExitClaim::take(&scratch.0).is_err());
         drop(helper);
         assert!(path.is_file(), "persistent lock files must not be unlinked");
-        assert!(ExitClaim::take(&scratch.0).is_ok());
+        assert!(eventually(|| ExitClaim::take(&scratch.0)).is_ok());
     }
 
     #[test]
