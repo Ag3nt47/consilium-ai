@@ -1810,10 +1810,10 @@ fn stage_non_macos_download(data: &Path, version: &str, url: &str, bytes: &[u8])
 /// prints `WMI <ReturnValue> <ProcessId>`. WMI creates the process under WmiPrvSE, so it is
 /// outside every job Consilium is in and needs no breakaway (which that job refuses).
 #[cfg(any(windows, test))]
-fn wmi_launch_script(helper: &Path) -> String {
+fn wmi_launch_script(powershell: &Path, helper: &Path) -> String {
     let line = format!(
-        "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
-        helper.display()
+        "\"{}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
+        powershell.display(), helper.display()
     );
     let quoted = line.replace('\'', "''");
     // Start in the update folder, not System32, so the relaunched app never inherits that.
@@ -1824,6 +1824,30 @@ fn wmi_launch_script(helper: &Path) -> String {
          $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine = '{quoted}'; CurrentDirectory = '{cwd}'; ProcessStartupInformation = $si}}\r\n\
          'WMI {{0}} {{1}}' -f $r.ReturnValue, $r.ProcessId\r\n"
     )
+}
+
+/// Resolve the same inbox Windows PowerShell explicitly for the launcher and the detached
+/// helper. A WMI-created process does not inherit Consilium's executable search context; relying
+/// on `powershell.exe` being discoverable can therefore return a short-lived PID without ever
+/// executing the helper script.
+#[cfg(windows)]
+fn windows_powershell() -> Result<PathBuf, String> {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .ok_or("Windows did not report its system folder")?;
+    let powershell = root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if !powershell.is_file() {
+        return Err(format!(
+            "Windows PowerShell is unavailable at {}",
+            powershell.display()
+        ));
+    }
+    Ok(powershell)
 }
 
 /// Reads `wmi_launch_script`'s output: the helper's process id, or why it didn't start.
@@ -1849,9 +1873,13 @@ pub(crate) fn start_windows_helper(helper: &Path, launcher: &Path) -> Result<u32
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    std::fs::write(launcher, format!("\u{feff}{}", wmi_launch_script(helper)))
+    let powershell = windows_powershell()?;
+    std::fs::write(
+        launcher,
+        format!("\u{feff}{}", wmi_launch_script(&powershell, helper)),
+    )
         .map_err(|e| format!("couldn't write the Windows launcher: {e}"))?;
-    let mut child = Command::new("powershell.exe")
+    let mut child = Command::new(&powershell)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(launcher)
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
@@ -1884,6 +1912,20 @@ pub(crate) fn start_windows_helper(helper: &Path, launcher: &Path) -> Result<u32
         Some(l) => format!("{e}: {l}"),
         None => e,
     })
+}
+
+#[cfg(any(windows, test))]
+fn windows_helper_bootstrap(handoff: &str, log: &Path) -> String {
+    let log = ps_quote(log);
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         function Bootstrap-Log($m) {{\n\
+             try {{ Add-Content -LiteralPath {log} -Value ((Get-Date -Format o) + ' ' + $m) -ErrorAction SilentlyContinue }} catch {{ }}\n\
+         }}\n\
+         try {{\n\
+         {handoff}\
+         }} catch {{ Bootstrap-Log ('update helper bootstrap failed: ' + $_); exit 1 }}\n"
+    )
 }
 
 /// Starts the detached helper. The caller then exits the app.
@@ -1933,7 +1975,8 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
         );
         let absolute_data = std::path::absolute(data).map_err(|e| format!("couldn't locate Consilium's update profile: {e}"))?;
         let handoff = crate::restart::windows_handoff_script(&absolute_data);
-        std::fs::write(&helper, format!("\u{feff}{handoff}{script}"))
+        let bootstrap = windows_helper_bootstrap(&handoff, &log);
+        std::fs::write(&helper, format!("\u{feff}{bootstrap}{script}"))
             .map_err(|e| format!("couldn't write the update helper: {e}"))?;
         std::fs::write(&log, format!("launching update helper {}\n", helper.display()))
             .map_err(|e| format!("couldn't write the update log: {e}"))?;
@@ -2041,9 +2084,24 @@ mod tests {
     use super::*;
     #[test]
     fn the_wmi_launcher_quotes_the_helper_path_for_powershell() {
-        let s = wmi_launch_script(Path::new("C:\\Users\\O'Neil\\update\\install-helper.ps1"));
-        assert!(s.contains("CommandLine = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"C:\\Users\\O''Neil\\update\\install-helper.ps1\"'"), "{s}");
+        let s = wmi_launch_script(
+            Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            Path::new("C:\\Users\\O'Neil\\update\\install-helper.ps1"),
+        );
+        assert!(s.contains("CommandLine = '\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"C:\\Users\\O''Neil\\update\\install-helper.ps1\"'"), "{s}");
         assert!(s.contains("ShowWindow = [uint16]0"));
+    }
+
+    #[test]
+    fn the_windows_helper_logs_failures_before_its_regular_logger_exists() {
+        let s = windows_helper_bootstrap(
+            "$handoff = [IO.File]::Open('lock', 'OpenOrCreate', 'ReadWrite', 'ReadWrite')\n$handoff.Lock(0, 1)\n",
+            Path::new(r"C:\Users\O'Neil\update\install.log"),
+        );
+        assert!(s.contains("function Bootstrap-Log"));
+        assert!(s.contains(r"Add-Content -LiteralPath 'C:\Users\O''Neil\update\install.log'"));
+        assert!(s.contains("update helper bootstrap failed:"));
+        assert!(s.find("try {").unwrap() < s.find("$handoff.Lock(0, 1)").unwrap());
     }
 
     #[test]
@@ -2075,7 +2133,17 @@ mod tests {
         );
         std::fs::write(&helper, format!("\u{feff}{body}")).unwrap();
         let launcher = dir.join("launch-helper.ps1");
-        std::fs::write(&launcher, format!("\u{feff}{}", wmi_launch_script(&helper))).unwrap();
+        std::fs::write(
+            &launcher,
+            format!(
+                "\u{feff}{}",
+                wmi_launch_script(
+                    Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+                    &helper,
+                )
+            ),
+        )
+        .unwrap();
         let out = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&launcher)
