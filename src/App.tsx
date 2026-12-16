@@ -90,6 +90,7 @@ import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
 import { AgentProgress } from "./AgentProgress";
+import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
@@ -571,6 +572,15 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           return (
             <div key={i} className="addai-line">
               <span className="addai-label">ADD AI:</span> <Inline text={add[1]} agents={agents} />
+            </div>
+          );
+        }
+        const workspace = /^\s*WORKSPACE:\s*(open|update|close)\s+(.+?)\s*$/i.exec(line);
+        if (workspace) {
+          return (
+            <div key={i} className={`workspace-line workspace-${workspace[1].toLowerCase()}`}>
+              <span className="workspace-line-badge">WORKSPACE</span>
+              <span><b>{workspace[1].toLowerCase()}</b> <Inline text={workspace[2]} agents={agents} /></span>
             </div>
           );
         }
@@ -2994,6 +3004,34 @@ export default function App() {
   }, [showUsage, current, loadTokenUsage]);
 
   const meta = conversations.find((c) => c.id === current);
+  const projectWorkspace = useProjectWorkspace(current, events);
+  const projectWorkspaceRoot = meta?.workspace ?? council?.default_workspace ?? null;
+  const projectWorkspaceVisible = Boolean(
+    current && projectWorkspaceRoot && projectWorkspace.layout.panes.length && !projectWorkspace.layout.chatOnly,
+  );
+  const projectShellRef = useRef<HTMLDivElement>(null);
+  const openProjectWorkspace = createProjectWorkspaceActions({
+    conversation: current,
+    root: projectWorkspaceRoot,
+    update: projectWorkspace.update,
+    onError: setError,
+  });
+  const resizeProjectWorkspace = (clientX: number) => {
+    const bounds = projectShellRef.current?.getBoundingClientRect();
+    if (!bounds || bounds.width <= 0) return;
+    const chatPercent = Math.max(28, Math.min(72, ((bounds.right - clientX) / bounds.width) * 100));
+    projectWorkspace.update((layout) => ({ ...layout, chatPercent }));
+  };
+  const beginProjectWorkspaceResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const move = (next: PointerEvent) => resizeProjectWorkspace(next.clientX);
+    const stop = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", stop, { once: true });
+  };
   const busy = turn?.state === "running" && turn.conversation === current;
   // Every AI answers at the same time, so several can be thinking at once.
   const thinkingIds = busy ? (turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : []) : [];
@@ -4678,6 +4716,33 @@ export default function App() {
             </div>
           </div>
           <div className="topbar-actions">
+            {current && projectWorkspaceRoot && (
+              <button
+                type="button"
+                className={`btn ghost compact-action workspace-toggle${projectWorkspaceVisible ? " on" : ""}`}
+                onClick={() => {
+                  if (!projectWorkspace.layout.panes.length) {
+                    void openProjectWorkspace();
+                  } else {
+                    projectWorkspace.update((layout) => ({ ...layout, chatOnly: !layout.chatOnly }));
+                  }
+                }}
+                title={!projectWorkspace.layout.panes.length
+                  ? "Open a project file beside the conversation"
+                  : projectWorkspace.layout.chatOnly
+                  ? "Restore the Project Workspace beside chat"
+                  : "Give chat the full window; keep workspace panes ready"}
+              >
+                <span className="topbar-action-icon" aria-hidden="true">▦</span>
+                <span className="topbar-action-label">
+                  {!projectWorkspace.layout.panes.length
+                    ? "Workspace"
+                    : projectWorkspace.layout.chatOnly
+                    ? `Show workspace (${projectWorkspace.layout.panes.length})`
+                    : `Chat full width (${projectWorkspace.layout.panes.length})`}
+                </span>
+              </button>
+            )}
             <div className="topbar-status">
               {Object.values(reconnectSync).map((status) => (
                 <span
@@ -4836,6 +4901,47 @@ export default function App() {
             </div>
           </div>
         )}
+        <div
+          ref={projectShellRef}
+          className={`conversation-shell${projectWorkspaceVisible ? " with-project-workspace" : ""}`}
+          style={projectWorkspaceVisible
+            ? ({ "--workspace-chat-width": `${projectWorkspace.layout.chatPercent}%` } as CSSProperties)
+            : undefined}
+        >
+        {projectWorkspaceVisible && current && projectWorkspaceRoot && (
+          <>
+            <ProjectWorkspacePanel
+              conversation={current}
+              root={projectWorkspaceRoot}
+              layout={projectWorkspace.layout}
+              agents={agents}
+              eco={adaptiveMode === "eco"}
+              update={projectWorkspace.update}
+              openFile={() => void openProjectWorkspace()}
+            />
+            <div
+              className="project-workspace-splitter"
+              role="separator"
+              aria-label="Resize Project Workspace and chat"
+              aria-orientation="vertical"
+              aria-valuemin={28}
+              aria-valuemax={72}
+              aria-valuenow={Math.round(projectWorkspace.layout.chatPercent)}
+              tabIndex={0}
+              onPointerDown={beginProjectWorkspaceResize}
+              onKeyDown={(event) => {
+                const direction = event.key === "ArrowLeft" ? 1 : event.key === "ArrowRight" ? -1 : 0;
+                if (!direction) return;
+                event.preventDefault();
+                projectWorkspace.update((layout) => ({
+                  ...layout,
+                  chatPercent: Math.max(28, Math.min(72, layout.chatPercent + direction * 2)),
+                }));
+              }}
+            />
+          </>
+        )}
+        <section className="chat-column" aria-label="Conversation and Explainability">
         <section className="messages" ref={messagesRef} onScroll={onMessagesScroll}>
           {!events.length && (
             <div className="empty">
@@ -5272,6 +5378,8 @@ export default function App() {
             </div>
           </div>
         </footer>
+        </section>
+        </div>
       </main>
 
       {showModules && (

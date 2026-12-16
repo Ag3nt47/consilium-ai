@@ -55,6 +55,7 @@ mod profile_instance;
 mod process_audio;
 mod projects;
 mod project_tree;
+mod project_workspace;
 pub mod watchdog;
 mod prompt;
 mod reaper;
@@ -1798,6 +1799,29 @@ async fn project_tree(workspace: Option<String>, path: Option<String>) -> Result
         .map_err(|e| e.to_string())?
 }
 
+/// Reads one bounded project file for the conversation's read-only in-window workspace. The
+/// native side resolves the effective project folder and confines the requested path beneath it;
+/// the browser never supplies an authority root of its own.
+#[tauri::command]
+async fn project_workspace_preview(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<project_workspace::Preview, String> {
+    let root = state
+        .engine
+        .store
+        .meta(&id)?
+        .workspace
+        .or_else(|| state.engine.config.get().default_workspace)
+        .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        project_workspace::preview(std::path::Path::new(&root), &path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// GitHub checks for the projects the update menu's chooser is showing, for their status dots.
 #[tauri::command]
 async fn ci_status_of(workspace: Option<String>, paths: Vec<String>) -> Vec<ci::CiStatus> {
@@ -2278,7 +2302,10 @@ pub fn run() {
         context.set_assets(Box::new(liveui::LiveAssets { built_in, live: live.clone() }));
         let _ = LIVE.set(live);
     }
-    let mut builder = tauri::Builder::<tauri::Wry>::default();
+    let mut builder = tauri::Builder::<tauri::Wry>::default()
+        .register_uri_scheme_protocol("consilium-workspace", |_context, request| {
+            project_workspace::protocol(request)
+        });
     // One app per profile: a second launch of the default profile (a toast or background
     // activation, a second double click) focuses the running window and exits, instead of
     // starting a second engine on the same store. The Windows folder guard above also protects
@@ -2602,6 +2629,7 @@ pub fn run() {
             signal_setup_cancel,
             project_versions,
             project_tree,
+            project_workspace_preview,
             github_projects,
             github_account_projects,
             github_project_ci,
