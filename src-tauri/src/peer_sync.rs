@@ -2196,10 +2196,16 @@ impl Sync {
                 }
             }
         } else {
-            self.store.import_new(
+            match self.store.import_new(
                 &local, &shared.sender, &shared.kind, shared.to, &text, via, &stored_source,
                 || self.take_attachments(&packet.node_id, &local, &shared.attachments),
-            ).map(Some)?
+            )? {
+                crate::store::ImportResult::Inserted(event) => Some(event),
+                crate::store::ImportResult::Existing(_) | crate::store::ImportResult::Deleted => {
+                    self.discard_attachments(&packet.node_id, &shared.attachments);
+                    None
+                }
+            }
         };
         m.filed.insert(stored_source);
         self.settle(&mut m, &packet.id, Some(seen))?;

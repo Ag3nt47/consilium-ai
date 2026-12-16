@@ -878,21 +878,36 @@ impl Store {
     }
 
     /// Appends a peer event after its caller durably recorded a pending source marker and checked
-    /// crash recovery. Unlike `import_once`, this proven-new path does not rescan the whole log.
+    /// crash recovery. Unlike `import_once`, this path only rescans the log when the conversation
+    /// has deletions, so a lost receipt cannot resurrect a retracted peer message.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn import_new(
         &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
         via: Option<String>, source: &str,
         take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
-    ) -> Result<Event, String> {
+    ) -> Result<ImportResult, String> {
         Self::check(id)?;
         let text = crate::redact::scrub(text);
         let lock = OpenOptions::new().create(true).truncate(false).write(true)
             .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
         lock.lock().map_err(|error| error.to_string())?;
+        let retracted = self.retracted(id);
+        if !retracted.is_empty() {
+            if let Some(event) = read_events(&self.log_path(id)).into_iter()
+                .find(|event| event.source_event.as_deref() == Some(source))
+            {
+                if event.sender != sender || event.text.trim() != text.trim() {
+                    return Err("chat source identity changed its message".into());
+                }
+                if retracted.contains(&event.id) {
+                    return Ok(ImportResult::Deleted);
+                }
+                return Ok(ImportResult::Existing(event));
+            }
+        }
         let attachments = take()?;
         self.append_full_locked(id, sender, kind, to, &text, None, attachments, vec![],
-            via, true, Some(source.to_string()), None)
+            via, true, Some(source.to_string()), None).map(ImportResult::Inserted)
     }
 
     /// Historical imports retain their original time under the same deletion lock.
