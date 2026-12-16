@@ -69,3 +69,16 @@ test("missing and zero timestamps produce a total order around different journal
     ["leading", "early-time", "late-time", "zero"],
   );
 });
+
+test("a durable peer ordering repair moves an existing message without losing its ID or actions", () => {
+  const anchor = { ...message, id: "A", seq: 3, ts: 300, source_event: "ev:owner/b" };
+  const sibling = { ...message, id: "B", seq: 1, ts: 300, source_event: "ev:owner/a" };
+  const stale = { ...message, id: "Z", seq: 2, ts: 60_000, source_event: "ev:owner/z", requests: ["original"] };
+  const repaired = { ...stale, source_order: { time: 0, anchor: { source: "ev:owner/b", time: 300 }, run: 1 } };
+  const liveReply = { ...message, id: "reply", source_event: "ev:owner/reply", seq: 4, ts: 400 };
+  const open = mergeConversationEvent([sibling, stale, anchor], liveReply);
+  const current = mergeConversationEvents(open, [repaired, liveReply]);
+  assert.deepEqual(current.map((event) => event.id), ["B", "A", "Z", "reply"]);
+  assert.deepEqual(current[2].requests, ["original"]);
+  assert.equal(mergeConversationEvents(current, [stale]), current, "legacy replay retains the authoritative order");
+});

@@ -1,6 +1,6 @@
 //! Bounded, resumable owner-to-mirror repair. Transport ACKs alone do not prove chat agreement.
 use super::*;
-use crate::store::TitleVersion;
+use crate::store::{SourceOrder, TitleVersion};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
@@ -70,12 +70,25 @@ pub(super) struct Cursor {
     attachment_version: u32,
     #[serde(default)]
     has_attachments: bool,
+    #[serde(default)]
+    ordering_revision: Option<u64>,
+    #[serde(default)]
+    ordering_through: u64,
+}
+
+impl Cursor {
+    fn checkpoint(&self, revision: Option<u64>) -> u64 {
+        if revision.is_some() { self.ordering_through } else { self.through }
+    }
 }
 
 #[derive(Clone)]
 struct Progress {
     request: String,
     through: u64,
+    ordering_revision: Option<u64>,
+    /// A single probe can read past a deferred hint without advancing the durable checkpoint.
+    deferred_order_through: Option<u64>,
     title: String,
     title_version: Option<TitleVersion>,
     session: u64,
@@ -396,9 +409,11 @@ pub fn conversation_sync_status() -> HashMap<String, ConversationSyncStatus> {
 struct Item {
     seq: u64,
     id: String,
-    /// Original journal time. Older peers omit it and are filed at arrival time.
-    #[serde(default)]
-    ts: u64,
+    /// Legacy journal time. An omitted time is distinct from an explicit zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_order: Option<SourceOrder>,
     sender: String,
     #[serde(default)]
     to: Vec<String>,
@@ -434,6 +449,9 @@ struct Frame {
     events: Vec<Item>,
     #[serde(default)]
     attachment_version: u32,
+    /// Present on peers that support durable source-order repair, including revision zero.
+    #[serde(default, rename = "ordering_v1_revision", skip_serializing_if = "Option::is_none")]
+    ordering_revision: Option<u64>,
     /// Owning computer's last journal activity time. Older builds omit it and do not auto-focus.
     #[serde(default)]
     updated: u64,
@@ -449,7 +467,7 @@ impl Frame {
         let updated = meta.updated;
         Self { kind: kind.into(), conversation: meta.id, request, title: meta.title,
             title_version: meta.title_version, after: 0, through: 0, target, complete: false, events: vec![],
-            attachment_version: ATTACHMENT_VERSION, updated, retracted: vec![] }
+            attachment_version: ATTACHMENT_VERSION, ordering_revision: None, updated, retracted: vec![] }
     }
 
     fn value(&self) -> Result<Value, String> {
@@ -733,8 +751,8 @@ pub(super) fn is_packet(value: &Value) -> bool {
 
 fn progress(sync: &Sync, local: &str, peer: &str, frame: &Frame, session: u64, verified: bool, epoch: u64) {
     sync.reconciliation.progress.lock().unwrap().insert((local.into(), peer.into()), Progress {
-        request: frame.request.clone(), through: frame.target, title: frame.title.clone(),
-        title_version: frame.title_version.clone(), session, epoch, verified, at: Instant::now(),
+        request: frame.request.clone(), through: frame.target, ordering_revision: frame.ordering_revision, title: frame.title.clone(),
+        deferred_order_through: None, title_version: frame.title_version.clone(), session, epoch, verified, at: Instant::now(),
     });
 }
 
@@ -777,6 +795,7 @@ pub(super) fn poll(sync: &Sync, link: &crate::link::Link) {
         for meta in conversations.iter().cycle().skip(start).take(CATCH_UP.min(conversations.len())) {
             let target = sync.store.last_seq(&meta.id);
             let mut frame = Frame::new("chat_sync_probe", meta.clone(), uuid::Uuid::new_v4().to_string(), target);
+            frame.ordering_revision = sync.store.ordering(&meta.id).ok().map(|orders| orders.len() as u64);
             frame.retracted = sync.retracted_sources(&meta.id, &node, MAX_RETRACTED);
             let Ok(payload) = frame.value() else { continue };
             progress(sync, &meta.id, &node, &frame, session, false, sync.reconciliation.epoch(&meta.id));
@@ -835,10 +854,17 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<(Frame, Vec<Value>), St
     if request.after > target { request.after = 0; }
     let mut page = Frame::new("chat_sync_page", meta, request.request, target);
     page.after = request.after;
+    page.ordering_revision = request.ordering_revision;
     page.through = target;
     page.complete = true;
     if target == 0 { return Ok((page, vec![])); }
     let repairs = sync.store.attachment_repairs(&request.conversation)?;
+    let ordering = if page.ordering_revision.is_some() {
+        sync.store.ordering(&request.conversation)?
+    } else {
+        HashMap::new()
+    };
+    let me = sync.me.lock().unwrap().clone();
     // A message the human deleted is not handed to a linked computer's history either.
     let retracted = sync.store.retracted(&request.conversation);
     let mut chunks = Vec::new();
@@ -875,8 +901,14 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<(Frame, Vec<Value>), St
         if omitted > 0 { return Err("historical chat attachments are missing or exceed the transfer limit".into()); }
         let manifests = prepared.iter().map(|attachment| attachment.file.clone()).collect();
         let attachment_chunks = sync.attachment_packets(&event, &prepared);
-        let source = event.source_event.clone().unwrap_or_else(|| format!("ev:{}/{}", sync.me.lock().unwrap(), event.id));
-        let item = Item { seq: event.seq, id: event.id, ts: event.ts, sender: event.sender, to: event.to,
+        let source = event.source_event.clone().unwrap_or_else(|| format!("ev:{me}/{}", event.id));
+        if let Some(order) = ordering.get(&event.id) { event.source_order = Some(order.clone()); }
+        let source_order = if page.ordering_revision.is_some() {
+            sync.store.outgoing_order(&event, &me)?
+        } else {
+            None
+        };
+        let item = Item { seq: event.seq, id: event.id, ts: Some(event.ts), source_order, sender: event.sender, to: event.to,
             text: event.text, via: event.via, source_event: Some(source),
             attachments: manifests, attachments_omitted: omitted };
         let item_bytes = serde_json::to_vec(&item).map_err(|error| error.to_string())?.len();
@@ -1086,11 +1118,11 @@ pub(super) fn receive(
     sync: &Sync, packet: &PeerPacket, computer: &str, session: u64,
     send: impl FnMut(Value) -> Result<(), String>,
 ) -> Result<Option<Event>, String> {
-    receive_with_history(sync, packet, computer, session, send, publish_history)
+    receive_with_history(sync, packet, computer, session, crate::store::now_ms(), send, publish_history)
 }
 
 fn receive_with_history(
-    sync: &Sync, packet: &PeerPacket, computer: &str, session: u64,
+    sync: &Sync, packet: &PeerPacket, computer: &str, session: u64, now: u64,
     mut send: impl FnMut(Value) -> Result<(), String>,
     history: impl FnMut(Vec<Event>),
 ) -> Result<Option<Event>, String> {
@@ -1108,6 +1140,9 @@ fn receive_with_history(
         || frame.retracted.len() > MAX_RETRACTED
         || frame.retracted.iter().any(|source| !source.starts_with("ev:") || source.len() > 300)
     { return Err("invalid chat reconciliation frame".into()); }
+    if frame.events.iter().any(|item| item.source_order.as_ref().is_some_and(|order| !order.well_formed())) {
+        return Err("invalid chat reconciliation source order".into());
+    }
     if frame.events.iter().filter(|item| !item.attachments.is_empty()).count() > 1 {
         return Err("a chat reconciliation page may contain only one attached message".into());
     }
@@ -1131,7 +1166,8 @@ fn receive_with_history(
             let meta = sync.store.meta(&frame.conversation)?;
             let receipt = sync.reconciliation.progress.lock().unwrap().get(&(frame.conversation.clone(), node.clone())).cloned();
             let valid = receipt.is_some_and(|receipt| receipt.request == frame.request && receipt.through == frame.through
-                && receipt.session == session && receipt.epoch == sync.reconciliation.epoch(&frame.conversation))
+                && receipt.session == session && receipt.ordering_revision == frame.ordering_revision
+                && receipt.epoch == sync.reconciliation.epoch(&frame.conversation))
                 && frame.complete && frame.through == frame.target && sync.store.last_seq(&frame.conversation) == frame.target
                 && meta.title == frame.title && meta.title_version == frame.title_version;
             if valid { progress(sync, &frame.conversation, node, &frame, session, true, sync.reconciliation.epoch(&frame.conversation)); }
@@ -1157,8 +1193,9 @@ fn receive_with_history(
             let mut cursor = sync.mirrors.lock().unwrap().chat_cursors.get(&key).cloned().unwrap_or_default();
             let high_water = cursor.high_water.max(cursor.through);
             let regressed = frame.target < high_water;
+            let progress_key = (local.clone(), node.clone());
             let fresh_session = sync.reconciliation.progress.lock().unwrap()
-                .get(&(local.clone(), node.clone())).is_none_or(|prior| prior.session != session);
+                .get(&progress_key).is_none_or(|prior| prior.session != session);
             // Old text-only checkpoints and reconnects with files must verify manifests again.
             let reset_files = cursor.attachment_version != ATTACHMENT_VERSION || (cursor.has_attachments && fresh_session);
             if reset_files {
@@ -1169,34 +1206,52 @@ fn receive_with_history(
             if reset_log {
                 cursor = Cursor { high_water, ..Cursor::default() };
             }
+            let revision = frame.ordering_revision;
+            let reset_order = revision.is_some() && (cursor.ordering_revision != revision
+                || cursor.ordering_through > frame.target || reset_files || reset_log);
             if frame.kind == "chat_sync_probe" {
+                if reset_order {
+                    cursor.ordering_revision = revision;
+                    cursor.ordering_through = 0;
+                }
                 // The following page reloads its cursor after progress records this session.
                 // Persist the reset first or that page could ACK the old completed checkpoint.
-                if reset_files || reset_log {
+                if reset_files || reset_log || reset_order {
                     let mut mirrors = sync.mirrors.lock().unwrap();
                     mirrors.chat_cursors.insert(key.clone(), cursor.clone());
                     sync.save(&mirrors)?;
                 }
                 let mut request = Frame::new("chat_sync_request", sync.store.meta(&local)?, frame.request.clone(), frame.target);
                 request.conversation = frame.conversation.clone();
-                request.after = cursor.through;
+                request.after = cursor.checkpoint(revision);
+                request.ordering_revision = revision;
                 request.retracted = sync.retracted_sources(&local, node, MAX_RETRACTED);
                 progress(sync, &local, node, &frame, session, false, sync.reconciliation.epoch(&local));
                 drop(_receiving);
                 send(request.value()?)?;
             } else {
-                let prior = sync.reconciliation.progress.lock().unwrap().get(&(local.clone(), node.clone())).cloned();
-                if prior.as_ref().is_none_or(|prior| prior.request != frame.request || prior.session != session) { return Ok(None); }
+                let prior = sync.reconciliation.progress.lock().unwrap().get(&progress_key).cloned();
+                if prior.as_ref().is_none_or(|prior| prior.request != frame.request || prior.session != session
+                    || revision.is_some() && prior.ordering_revision != revision) { return Ok(None); }
+                if revision.is_some() && cursor.ordering_revision != revision { return Ok(None); }
+                let deferred_through = revision.and_then(|_| prior.as_ref().and_then(|state| state.deferred_order_through));
+                let checkpoint = deferred_through.unwrap_or_else(|| cursor.checkpoint(revision));
                 // A durable response can be replayed after its page was applied. Re-send the
                 // current checkpoint rather than treating a harmless duplicate as a broken stream.
-                if frame.after < cursor.through && frame.through <= cursor.through {
+                if frame.after < checkpoint && frame.through <= checkpoint {
                     last = repair_replayed_files(sync, node, &local, &frame, &mut history)?;
-                    let complete = cursor.through == frame.target;
+                    let complete = checkpoint == frame.target;
+                    if complete && deferred_through.is_some() {
+                        drop(_receiving);
+                        changed();
+                        return Ok(last);
+                    }
                     let mut response = Frame::new(if complete { "chat_sync_ack" } else { "chat_sync_request" },
                         sync.store.meta(&local)?, frame.request.clone(), frame.target);
                     response.conversation = frame.conversation;
-                    response.after = cursor.through;
-                    response.through = cursor.through;
+                    response.after = checkpoint;
+                    response.through = checkpoint;
+                    response.ordering_revision = revision;
                     response.complete = complete && !regressed
                         && prior.as_ref().is_some_and(|prior| prior.epoch == sync.reconciliation.epoch(&local))
                         && local_pending_clear(sync, &local)
@@ -1206,11 +1261,12 @@ fn receive_with_history(
                     changed();
                     return Ok(last);
                 }
-                if frame.after != cursor.through || frame.through < frame.after || frame.through > frame.target
+                let time_limit = now.saturating_add(24 * 60 * 60 * 1000);
+                if frame.after != checkpoint || frame.through < frame.after || frame.through > frame.target
                     || frame.complete != (frame.through == frame.target)
                     || frame.events.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
                     || frame.events.iter().any(|item| item.seq <= frame.after || item.seq > frame.through
-                        || item.ts > crate::store::now_ms().saturating_add(24 * 60 * 60 * 1000)
+                        || item.ts.is_some_and(|ts| ts > time_limit)
                         || !known_sender(&item.sender) || item.id.len() > 128
                         || item.source_event.as_ref().is_some_and(|source| !source.starts_with("ev:") || source.len() > 300))
                 { return Err("out-of-order chat reconciliation page".into()); }
@@ -1236,7 +1292,14 @@ fn receive_with_history(
                 }
                 let mut matches = Vec::new();
                 let mut seen_sources = Vec::new();
+                let mut order_repairs = Vec::new();
+                let mut deferred_order = deferred_through.is_some();
                 for item in &frame.events {
+                    let mut order = item.source_order.as_ref().filter(|_| revision.is_some());
+                    if order.is_some_and(|order| !order.within_time_limit(time_limit)) {
+                        deferred_order = true;
+                        order = None;
+                    }
                     let transport = format!("ev:{node}/{}", item.id);
                     let source = item.source_event.clone().unwrap_or_else(|| transport.clone());
                     let digest = fingerprint(&item.sender, &item.text);
@@ -1258,8 +1321,8 @@ fn receive_with_history(
                                 repaired
                             } else { saved }
                         } else {
-                            match sync.store.import_once_at(&local, &item.sender, "message", item.to.clone(),
-                                &item.text, via, &source, Some(&me), (item.ts > 0).then_some(item.ts), || take_page_files(sync, node, &local, &item.attachments))?
+                            match sync.store.import_with_order(&local, &item.sender, "message", item.to.clone(),
+                                &item.text, via, &source, Some(&me), item.ts, order.cloned(), || take_page_files(sync, node, &local, &item.attachments))?
                             {
                                 crate::store::ImportResult::Inserted(saved) => {
                                     history.push(saved.clone());
@@ -1281,12 +1344,22 @@ fn receive_with_history(
                             }
                         }
                     };
+                    if let Some(order) = order {
+                        order_repairs.push((saved.clone(), order.clone()));
+                    }
                     sources.insert(source.clone(), (digest, saved));
                     seen_sources.push(source);
                 }
-                cursor = Cursor { through: frame.through, local_seq: sync.store.last_seq(&local), high_water: high_water.max(frame.target),
-                    attachment_version: ATTACHMENT_VERSION,
-                    has_attachments: cursor.has_attachments || frame.events.iter().any(|item| !item.attachments.is_empty()) };
+                // Corrections must survive restart before the durable cursor can acknowledge them.
+                for repaired in sync.store.repair_ordering(&local, order_repairs)? {
+                    history.push(repaired);
+                }
+                if revision.is_some() && !deferred_order { cursor.ordering_through = frame.through; }
+                cursor.through = cursor.through.max(frame.through);
+                cursor.local_seq = sync.store.last_seq(&local);
+                cursor.high_water = high_water.max(frame.target);
+                cursor.attachment_version = ATTACHMENT_VERSION;
+                cursor.has_attachments |= frame.events.iter().any(|item| !item.attachments.is_empty());
                 {
                     let mut mirrors = sync.mirrors.lock().unwrap();
                     for (item, source) in frame.events.iter().zip(&seen_sources) {
@@ -1298,11 +1371,24 @@ fn receive_with_history(
                     mirrors.chat_cursors.insert(key, cursor.clone());
                     sync.save(&mirrors)?;
                 }
+                if deferred_order {
+                    // Continue retrieving messages for this request, but leave the ordering
+                    // checkpoint before the deferred page so the next probe can try it again.
+                    if let Some(state) = sync.reconciliation.progress.lock().unwrap().get_mut(&progress_key) {
+                        state.deferred_order_through = Some(frame.through);
+                    }
+                    if frame.complete {
+                        drop(_receiving);
+                        changed();
+                        return Ok(last);
+                    }
+                }
                 let mut response = Frame::new(if frame.complete { "chat_sync_ack" } else { "chat_sync_request" },
                     sync.store.meta(&local)?, frame.request.clone(), frame.target);
                 response.conversation = frame.conversation.clone();
-                response.after = cursor.through;
-                response.through = cursor.through;
+                response.after = if deferred_order { frame.through } else { cursor.checkpoint(revision) };
+                response.through = response.after;
+                response.ordering_revision = revision;
                 response.complete = frame.complete;
                 let epoch = prior.map_or(0, |prior| prior.epoch);
                 let verified = frame.complete && epoch == sync.reconciliation.epoch(&local)
@@ -1311,7 +1397,7 @@ fn receive_with_history(
                 let focus = verified.then(|| (frame.conversation.clone(), frame.updated));
                 drop(_receiving);
                 send(response.value()?)?;
-                progress(sync, &local, node, &response, session, verified, epoch);
+                if !deferred_order { progress(sync, &local, node, &response, session, verified, epoch); }
                 if let Some((remote, updated)) = focus {
                     notify_reconnect_focus(sync, node, session, &local, &remote, updated);
                 }
@@ -1576,7 +1662,7 @@ mod tests {
                 receiver.file(&packet(sender, value), name)?;
                 continue;
             }
-            receive_with_history(receiver, &packet(sender, value), name, 1, |response| {
+            receive_with_history(receiver, &packet(sender, value), name, 1, crate::store::now_ms(), |response| {
                 assert!(receiver.mirrors.try_lock().is_ok(), "network dispatch must not hold mirrors");
                 sent.push(response.clone());
                 pending.push_back((!to_mirror, response));
@@ -1656,7 +1742,7 @@ mod tests {
         let mut replies = Vec::new();
         let mut published = Vec::new();
         let result = receive_with_history(
-            &mirror, &packet("owner-node", page), "Mac", 1,
+            &mirror, &packet("owner-node", page), "Mac", 1, crate::store::now_ms(),
             |response| {
                 replies.push(response);
                 Ok(())
@@ -1773,14 +1859,14 @@ mod tests {
         }).unwrap();
         let (page, _) = owner_page(&owner, request.unwrap()).unwrap();
         let mut observed = Vec::new();
-        let failed = receive_with_history(&mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1,
+        let failed = receive_with_history(&mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1, crate::store::now_ms(),
             |_| Err("transport disconnected".into()), |events| observed.extend(events));
         assert!(failed.is_err());
         assert_eq!(observed.len(), 1);
         assert_eq!(observed[0].text, "Committed before disconnect");
         assert_eq!(mirror.store.load(&observed[0].conversation).unwrap(), observed);
         let mut replayed = Vec::new();
-        receive_with_history(&mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1,
+        receive_with_history(&mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1, crate::store::now_ms(),
             |_| Ok(()), |events| replayed.extend(events)).unwrap();
         assert!(replayed.is_empty(), "a retried ACK cannot duplicate committed UI events");
         std::fs::remove_dir_all(root).unwrap();
@@ -2367,7 +2453,7 @@ mod tests {
             let mut observed = Vec::new();
             let mut batches = 0;
             let error = receive_with_history(
-                &mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1,
+                &mirror, &packet("owner-node", page.value().unwrap()), "Mac", 1, crate::store::now_ms(),
                 |_| Ok(()),
                 |events| {
                     assert!(mirror.reconciliation.receiving.try_lock().is_ok(),
@@ -2425,6 +2511,323 @@ mod tests {
         assert_eq!(mirror.store.load(&local).unwrap(), events);
         assert_eq!(std::fs::read(log).unwrap(), before);
         assert!(mirror.reconciliation.progress.lock().unwrap().get(&(local, "owner-node".into())).unwrap().verified);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ordering_upgrade_repairs_acknowledged_messages_without_rewriting_the_log() {
+        let (root, owner, mirror, conversation) = setup();
+        let mut owner_events = Vec::new();
+        for (id, time, text) in [("b", 300, "A"), ("z", 0, "Z1"), ("y", 0, "Z2"), ("a", 300, "B")] {
+            let mut event = owner.store.append(&conversation, "human", "message", vec![], text).unwrap();
+            event.id = id.into();
+            event.ts = time;
+            owner_events.push(event);
+        }
+        let journal = owner_events.iter().map(|event| serde_json::to_string(event).unwrap() + "\n").collect::<String>();
+        std::fs::write(owner.store.dir().join(format!("{conversation}.jsonl")), journal).unwrap();
+
+        // Old live delivery stamps its own arrival time. Its persisted source IDs are still valid.
+        for index in [2, 3, 1, 0] {
+            let mut payload = owner.outgoing(&owner_events[index]).unwrap();
+            payload.as_object_mut().unwrap().remove("source_order");
+            mirror.file(&packet("owner-node", payload), "Mac").unwrap();
+        }
+        repair(&owner, &mirror, &conversation);
+        let key = format!("owner-node/{conversation}");
+        let local = mirror.mirrors.lock().unwrap().map[&key].clone();
+        assert_eq!(mirror.mirrors.lock().unwrap().chat_cursors[&key].through, 4);
+        let journal_path = mirror.store.dir().join(format!("{local}.jsonl"));
+        let bytes = std::fs::read(&journal_path).unwrap();
+        let ids = |sync: &Sync| sync.store.load(&local).unwrap().iter().map(|event| event.id.clone()).collect::<Vec<_>>();
+        let before_ids = ids(&mirror);
+        let ordered = |sync: &Sync| {
+            let mut events = sync.store.load(&local).unwrap();
+            crate::store::order_chronologically(&mut events);
+            events.into_iter().map(|event| event.text).collect::<Vec<_>>()
+        };
+        assert_ne!(ordered(&mirror), ["B", "A", "Z1", "Z2"]);
+
+        let reopened = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *reopened.me.lock().unwrap() = "mirror-node".into();
+        reopened.store.fail_next_ordering_write();
+        let mut acknowledged_failed_write = false;
+        let failure = repair_with_history(&owner, &reopened, &conversation, |frame| {
+            if frame["kind"] == "chat_sync_probe" { frame["ordering_v1_revision"] = 0.into(); }
+            if frame["kind"] == "chat_sync_ack" { acknowledged_failed_write = true; }
+            true
+        }, |_| {}).unwrap_err();
+        assert!(failure.contains("source-order write failed"));
+        assert!(!acknowledged_failed_write);
+        assert!(reopened.store.ordering(&local).unwrap().is_empty());
+        {
+            let state = reopened.mirrors.lock().unwrap();
+            assert_eq!(state.chat_cursors[&key].through, 4);
+            assert_eq!(state.chat_cursors[&key].ordering_through, 0);
+        }
+
+        let mut announced = Vec::new();
+        let mut dropped_ack = false;
+        let sent = repair_with_history(&owner, &reopened, &conversation, |frame| {
+            if frame["kind"] == "chat_sync_probe" { frame["ordering_v1_revision"] = 0.into(); }
+            if frame["kind"] == "chat_sync_ack" {
+                assert_eq!(ordered(&reopened), ["B", "A", "Z1", "Z2"]);
+                assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 4);
+                dropped_ack = true;
+                return false; // The owner never sees this ACK, but the mirror already saved the repair.
+            }
+            true
+        }, |events| announced.extend(events)).unwrap();
+        let first = sent.iter().find(|frame| frame["kind"] == "chat_sync_request").unwrap();
+        assert_eq!(first["after"], 0, "an acknowledged legacy cursor must still replay ordering");
+        assert!(dropped_ack, "the fixture must interrupt after the repair is durable");
+        assert_eq!(announced.len(), 4);
+        assert_eq!(ids(&reopened), before_ids);
+        assert_eq!(std::fs::read(&journal_path).unwrap(), bytes);
+
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        assert_eq!(ordered(&restarted), ["B", "A", "Z1", "Z2"]);
+        let retry = repair_with(&owner, &restarted, &conversation, |frame| {
+            if frame["kind"] == "chat_sync_probe" { frame["ordering_v1_revision"] = 0.into(); }
+            true
+        }).unwrap();
+        assert!(retry.iter().any(|frame| frame["kind"] == "chat_sync_request" && frame["after"] == 4));
+        assert!(retry.iter().any(|frame| frame["kind"] == "chat_sync_ack" && frame["complete"] == true));
+        repair(&owner, &restarted, &conversation); // an older peer cannot clear the ordering checkpoint
+        let sent = repair_with(&owner, &restarted, &conversation, |frame| {
+            if frame["kind"] == "chat_sync_probe" { frame["ordering_v1_revision"] = 1.into(); }
+            if frame["kind"] == "chat_sync_page" {
+                for item in frame["events"].as_array_mut().unwrap() {
+                    item.as_object_mut().unwrap().remove("source_order");
+                }
+            }
+            true
+        }).unwrap();
+        assert!(sent.iter().any(|frame| frame["kind"] == "chat_sync_page" && frame["events"].as_array().is_some_and(|events| events.len() == 4)));
+        assert_eq!(ordered(&restarted), ["B", "A", "Z1", "Z2"]);
+        assert_eq!(ids(&restarted), before_ids);
+        assert_eq!(std::fs::read(&journal_path).unwrap(), bytes);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_mirror_can_acknowledge_an_upgraded_owners_probe() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "legacy").unwrap();
+        let mut probe = Frame::new("chat_sync_probe", owner.store.meta(&conversation).unwrap(), "mixed".into(), 1);
+        probe.ordering_revision = Some(0);
+        progress(&owner, &conversation, "mirror-node", &probe, 1, false, owner.reconciliation.epoch(&conversation));
+
+        let mut old_wire = probe.value().unwrap();
+        old_wire.as_object_mut().unwrap().remove("ordering_v1_revision");
+        let pass = |receiver: &Sync, sender: &str, value: Value| {
+            let mut response = None;
+            receive(receiver, &packet(sender, value), sender, 1, |frame| {
+                response = Some(frame);
+                Ok(())
+            }).unwrap();
+            response
+        };
+        let request = pass(&mirror, "owner-node", old_wire).unwrap();
+        assert!(request.get("ordering_v1_revision").is_none());
+        let page = pass(&owner, "mirror-node", request).unwrap();
+        assert!(page.get("ordering_v1_revision").is_none());
+        let ack = pass(&mirror, "owner-node", page).unwrap();
+        assert!(ack.get("ordering_v1_revision").is_none());
+        assert!(ack["complete"].as_bool().unwrap());
+        assert!(pass(&owner, "mirror-node", ack).is_none());
+        assert!(owner.reconciliation.progress.lock().unwrap().get(&(conversation, "mirror-node".into())).unwrap().verified);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_owner_ordering_does_not_block_legacy_catch_up() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "legacy").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let key = format!("owner-node/{conversation}");
+        let local = mirror.mirrors.lock().unwrap().map[&key].clone();
+        std::fs::write(owner.store.dir().join(format!("{conversation}.source-order.json")), b"invalid JSON").unwrap();
+        owner.store.append(&conversation, "human", "message", vec![], "missed").unwrap();
+
+        let sent = repair(&owner, &mirror, &conversation);
+        assert!(sent.iter().all(|frame| frame.get("ordering_v1_revision").is_none()));
+        let events = mirror.store.load(&local).unwrap();
+        assert_eq!(events.iter().map(|event| event.text.as_str()).collect::<Vec<_>>(), ["legacy", "missed"]);
+        let state = mirror.mirrors.lock().unwrap();
+        assert_eq!(state.chat_cursors[&key].through, 2);
+        assert_eq!(state.chat_cursors[&key].ordering_through, 0);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_relay_replays_newly_learned_order_at_the_same_message_checkpoint() {
+        let (root, relay, mirror, conversation) = setup();
+        let import = |text, source, time| {
+            match relay.store.import_once_at(&conversation, "human", "message", vec![], text,
+                Some("Origin".into()), source, None, Some(time), || Ok(vec![])).unwrap()
+            {
+                crate::store::ImportResult::Inserted(event) => event,
+                _ => panic!("test event must be new"),
+            }
+        };
+        import("A", "ev:origin/b", 300);
+        import("B", "ev:origin/a", 400);
+        let zero = import("Z", "ev:origin/z", 20_000);
+
+        let reconnect = |revision: u64| {
+            repair_with(&relay, &mirror, &conversation, |frame| {
+                if frame["kind"] == "chat_sync_probe" { frame["ordering_v1_revision"] = revision.into(); }
+                true
+            }).unwrap()
+        };
+        reconnect(0);
+        let key = format!("owner-node/{conversation}");
+        let local = mirror.mirrors.lock().unwrap().map[&key].clone();
+        let ordered = || {
+            let mut events = mirror.store.load(&local).unwrap();
+            crate::store::order_chronologically(&mut events);
+            events.into_iter().map(|event| event.text).collect::<Vec<_>>()
+        };
+        assert_eq!(ordered(), ["A", "B", "Z"]);
+        assert_eq!(mirror.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 3);
+        let mirror_file = mirror.store.dir().join(format!("{local}.jsonl"));
+        let bytes = std::fs::read(&mirror_file).unwrap();
+
+        let anchor = crate::store::OrderAnchor { source: "ev:origin/b".into(), time: 300 };
+        relay.store.repair_ordering(&conversation, vec![(zero, SourceOrder { time: 0, anchor: Some(anchor), run: 1 })]).unwrap();
+        let revision = relay.store.ordering(&conversation).unwrap().len() as u64;
+        assert_eq!(revision, 1);
+        let sent = reconnect(revision);
+        let request = sent.iter().find(|frame| frame["kind"] == "chat_sync_request").unwrap();
+        assert_eq!(request["after"], 0);
+        assert_eq!(request["target"], 3, "no new message was added at the relay");
+        assert_eq!(ordered(), ["A", "Z", "B"]);
+        assert_eq!(std::fs::read(mirror_file).unwrap(), bytes, "repair updates existing IDs only");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_future_zero_anchor_keeps_reading_pages_without_acknowledging_order() {
+        let (root, relay, mirror, conversation) = setup();
+        let relay_now = crate::store::now_ms();
+        let mirror_now = relay_now - 60_000;
+        let anchor_time = relay_now + 24 * 60 * 60 * 1000 - 30_000;
+        let import = |text, source, time| {
+            match relay.store.import_once_at(&conversation, "human", "message", vec![], text,
+                Some("Origin".into()), source, None, Some(time), || Ok(vec![])).unwrap()
+            {
+                crate::store::ImportResult::Inserted(event) => event,
+                _ => panic!("test event must be new"),
+            }
+        };
+        let file = crate::attach::save(&relay.store.files_dir(&conversation), "zero.txt", b"Force a page boundary").unwrap();
+        let crate::store::ImportResult::Inserted(zero) = relay.store.import_once_at(
+            &conversation, "human", "message", vec![], "Z", Some("Origin".into()),
+            "ev:origin/z", None, Some(0), || Ok(vec![file]),
+        ).unwrap() else { panic!("test event must be new") };
+        import("A", "ev:origin/a", relay_now - 300);
+        import("B", "ev:origin/b", relay_now - 100);
+        assert_eq!(zero.ts, 0);
+        repair(&relay, &mirror, &conversation);
+        let key = format!("owner-node/{conversation}");
+        let local = mirror.mirrors.lock().unwrap().map[&key].clone();
+        let transcript = |store: &Store| {
+            let mut events = store.load(&local).unwrap();
+            crate::store::order_chronologically(&mut events);
+            events
+        };
+        let ids = |events: &[Event]| events.iter().map(|event| event.id.clone()).collect::<HashSet<_>>();
+        let words = |events: &[Event]| events.iter().map(|event| event.text.clone()).collect::<Vec<_>>();
+        let prior = transcript(&mirror.store);
+        assert_eq!(words(&prior), ["Z", "A", "B"]);
+        let zero_id = prior[0].id.clone();
+
+        // The original anchor can be absent from a relay's visible journal (for example, retracted).
+        let anchor = crate::store::OrderAnchor { source: "ev:origin/historical-anchor".into(), time: anchor_time };
+        let order = SourceOrder { time: 0, anchor: Some(anchor), run: 1 };
+        assert!(order.valid());
+        relay.store.repair_ordering(&conversation, vec![(zero, order.clone())]).unwrap();
+        import("missed", "ev:origin/missed", relay_now);
+
+        let round_trip = |receiver: &Sync, session, clock, request_id: &str, visible: &mut Vec<Event>| {
+            let mut probe = Frame::new("chat_sync_probe", relay.store.meta(&conversation).unwrap(),
+                request_id.into(), relay.store.last_seq(&conversation));
+            probe.ordering_revision = Some(relay.store.ordering(&conversation).unwrap().len() as u64);
+            progress(&relay, &conversation, "mirror-node", &probe, session, false, relay.reconciliation.epoch(&conversation));
+            let mut to_mirror = VecDeque::from([probe.value().unwrap()]);
+            let mut pages = Vec::new();
+            let mut ack = None;
+            while let Some(payload) = to_mirror.pop_front() {
+                if payload["kind"] == "attachment_chunk" {
+                    receiver.file(&packet("owner-node", payload), "Mac").unwrap();
+                    continue;
+                }
+                if payload["kind"] == "chat_sync_page" { pages.push(payload.clone()); }
+                receive_with_history(receiver, &packet("owner-node", payload), "Mac", session,
+                    clock, |response| {
+                        if response["kind"] == "chat_sync_ack" { ack = Some(response.clone()); }
+                        if response["kind"] == "chat_sync_request" && pages.is_empty() {
+                            assert_eq!(response["after"], 0, "retry starts at the durable ordering checkpoint");
+                        }
+                        receive(&relay, &packet("mirror-node", response), "PC", session, |payload| {
+                            to_mirror.push_back(payload);
+                            Ok(())
+                        })?;
+                        Ok(())
+                    }, |events| visible.extend(events)).unwrap();
+                assert!(pages.len() <= 2, "must finish the paginated request");
+            }
+            assert_eq!(pages.len(), 2);
+            assert_eq!(pages[0]["events"][0]["text"], "Z");
+            assert_eq!(pages[0]["events"][0]["source_order"]["anchor"]["time"], anchor_time);
+            assert!(pages[1]["events"].as_array().unwrap().iter().any(|item| item["text"] == "missed"));
+            if ack.is_none() {
+                // A replay of the final clean page cannot acknowledge the early deferred hint.
+                receive_with_history(receiver, &packet("owner-node", pages.pop().unwrap()), "Mac", session,
+                    clock, |_| panic!("a deferred revision must not be acknowledged"), |events| visible.extend(events)).unwrap();
+            }
+            ack
+        };
+
+        let mut visible = Vec::new();
+        assert!(round_trip(&mirror, 7, mirror_now, "before-restart", &mut visible).is_none());
+        assert_eq!(words(&visible), ["missed"]);
+        let stored = Arc::new(Store::new(mirror.store.dir().to_path_buf()).unwrap());
+        let saved = transcript(&stored);
+        assert_eq!(words(&saved), ["Z", "A", "B", "missed"]);
+        let first_ids = ids(&saved);
+        assert!(ids(&prior).is_subset(&first_ids));
+        assert_eq!(saved[0].id, zero_id);
+        assert!(saved[0].source_order.is_none());
+        let reopened = Sync::new(stored.clone(), &root.join("mirror"));
+        *reopened.me.lock().unwrap() = "mirror-node".into();
+        assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].through, 4);
+        assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 0);
+        assert!(!relay.reconciliation.progress.lock().unwrap()[&(conversation.clone(), "mirror-node".into())].verified);
+
+        visible.clear();
+        assert!(round_trip(&reopened, 8, mirror_now, "after-restart", &mut visible).is_none());
+        assert!(visible.is_empty(), "a restarted retry cannot append the missed message again");
+        assert_eq!(transcript(&stored), saved);
+        assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 0);
+        let ack = round_trip(&reopened, 8, relay_now, "after-clock-correction", &mut visible).unwrap();
+        assert_eq!(ack["kind"], "chat_sync_ack");
+        assert_eq!(ack["complete"], true);
+        assert_eq!(ack["ordering_v1_revision"], 1);
+        assert_eq!(ack["through"], 4);
+        assert_eq!(words(&visible), ["Z"]);
+        assert_eq!(visible[0].id, zero_id);
+        assert_eq!(visible[0].source_order.as_ref(), Some(&order));
+        let saved = transcript(&stored);
+        assert_eq!(words(&saved), ["A", "B", "missed", "Z"]);
+        assert_eq!(ids(&saved), first_ids);
+        assert_eq!(saved[3], visible[0]);
+        let reopened = Sync::new(stored.clone(), &root.join("mirror"));
+        assert_eq!(reopened.mirrors.lock().unwrap().chat_cursors[&key].ordering_through, 4);
+        assert!(relay.reconciliation.progress.lock().unwrap()[&(conversation, "mirror-node".into())].verified);
         std::fs::remove_dir_all(root).unwrap();
     }
 

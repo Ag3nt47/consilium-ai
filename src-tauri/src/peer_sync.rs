@@ -587,7 +587,7 @@ impl Sync {
         self.sent.lock().unwrap().push((mirror.to_string(), text.to_string()));
         // Sent here, so `outgoing` doesn't send it a second time when the window shows it.
         self.first_time(&event.id);
-        let payload = serde_json::to_value(Shared {
+        let mut payload = serde_json::to_value(Shared {
             conversation,
             title: String::new(),
             id: event.id.clone(),
@@ -604,11 +604,23 @@ impl Sync {
             board_sync: None,
         })
         .map_err(|e| e.to_string())?;
+        self.add_source_order(&event, &mut payload);
         Ok((event, payload))
     }
 
     /// Hands a reply typed on `computer` to this computer's own conversation.
     fn take_reply(&self, packet: &PeerPacket, shared: Shared, computer: &str) -> Result<Option<Event>, String> {
+        self.take_reply_with_history(packet, shared, computer, reconcile::publish_history)
+    }
+
+    fn take_reply_with_history(
+        &self,
+        packet: &PeerPacket,
+        shared: Shared,
+        computer: &str,
+        publish: impl FnMut(Vec<Event>),
+    ) -> Result<Option<Event>, String> {
+        let mut history = reconcile::HistoryBatch::new(publish);
         // Serialize duplicate attempts without holding the UI's mirror/state locks across the
         // engine, its journal append, or a window callback.
         let _filing = self.reply_filing.lock().unwrap();
@@ -623,13 +635,14 @@ impl Sync {
             && shared.text.chars().count() <= MAX_TEXT;
         if !valid { return Ok(None); }
         self.validate_reply_attachments(&shared.attachments, shared.attachments_omitted)?;
+        let order = Self::source_order(packet)?;
         let pending = format!("{PENDING_REPLY}{source}");
         let (completed, recovering) = {
             let mirrors = self.mirrors.lock().unwrap();
             (mirrors.chat_relayed.contains(&source),
                 mirrors.filed.contains(&pending) || mirrors.filed.contains(&source) || mirrors.filed.contains(&packet.id))
         };
-        if completed && shared.attachments.is_empty() {
+        if completed && shared.attachments.is_empty() && order.is_none() {
             self.discard_attachments(&packet.node_id, &shared.attachments);
             return Ok(None);
         }
@@ -649,6 +662,11 @@ impl Sync {
                     } else { Ok(None) }
                 })?;
                 if let Some(repaired) = &repaired { self.verify_reply_files(repaired, &shared.attachments)?; }
+                let order_repair = match order {
+                    Some(order) => self.store.repair_ordering(&shared.conversation, vec![(repaired.clone().unwrap_or(event), order)])?,
+                    None => Vec::new(),
+                };
+                for event in order_repair { history.push(event); }
                 let mut mirrors = self.mirrors.lock().unwrap();
                 mirrors.filed.insert(packet.id.clone());
                 mirrors.filed.insert(source.clone());
@@ -679,12 +697,18 @@ impl Sync {
             return Err("linked reply dispatch did not preserve the original source".into());
         }
         self.verify_reply_files(&event, &shared.attachments)?;
+        let order_repair = match order {
+            Some(order) => self.store.repair_ordering(&shared.conversation, vec![(event.clone(), order)])?,
+            None => Vec::new(),
+        };
+        for event in order_repair { history.push(event); }
         let mut mirrors = self.mirrors.lock().unwrap();
         mirrors.filed.insert(packet.id.clone());
         mirrors.filed.insert(source.clone());
         mirrors.filed.remove(&pending);
         mirrors.chat_relayed.insert(source);
         self.save(&mirrors)?;
+        drop(mirrors);
         Ok(Some(event))
     }
 
@@ -1362,6 +1386,40 @@ impl Sync {
         Ok(Some(event))
     }
 
+    fn source_order(packet: &PeerPacket) -> Result<Option<crate::store::SourceOrder>, String> {
+        let order: Option<crate::store::SourceOrder> = packet.payload.get("source_order").cloned()
+            .map(serde_json::from_value).transpose().map_err(|error| error.to_string())?;
+        if order.as_ref().is_some_and(|order| !order.valid()) {
+            return Err("invalid linked chat source order".into());
+        }
+        Ok(order)
+    }
+
+    fn add_source_order(&self, event: &Event, payload: &mut Value) {
+        let me = self.me.lock().unwrap().clone();
+        if me.is_empty() { return; }
+        if let Ok(Some(order)) = self.store.outgoing_order(event, &me) {
+            payload["source_order"] = serde_json::json!(order);
+        }
+    }
+
+    fn repair_live_order(
+        &self, local: &str, source: &str, sender: &str, text: &str,
+        order: Option<crate::store::SourceOrder>,
+    ) -> Result<Option<Event>, String> {
+        let Some(order) = order else { return Ok(None) };
+        let me = self.me.lock().unwrap().clone();
+        let prefix = format!("ev:{me}/");
+        let Some(event) = self.store.load_including_retracted(local)?.into_iter().find(|event| {
+            event.source_event.as_deref() == Some(source)
+                || event.source_event.is_none() && source.strip_prefix(&prefix) == Some(event.id.as_str())
+        }) else { return Ok(None) };
+        if event.sender != sender || event.text.trim() != crate::redact::scrub(text.trim()) {
+            return Ok(None);
+        }
+        Ok(self.store.repair_ordering(local, vec![(event, order)])?.pop())
+    }
+
     /// The id every linked computer knows `e` by: the origin it was copied from, or this
     /// computer's own id for it.
     fn canonical_source(&self, e: &Event) -> Option<String> {
@@ -1787,7 +1845,7 @@ impl Sync {
                 // Its copy coming back from the owner is already shown here.
                 self.sent.lock().unwrap().push((e.conversation.clone(), e.text.trim().to_string()));
             }
-            return serde_json::to_value(Shared {
+            let mut payload = serde_json::to_value(Shared {
                 conversation,
                 title: String::new(),
                 id: e.id.clone(),
@@ -1803,7 +1861,9 @@ impl Sync {
                 attachment_chunk: None,
                 board_sync: None,
             })
-            .ok();
+            .ok()?;
+            self.add_source_order(e, &mut payload);
+            return Some(payload);
         }
         let title = self.store.meta(&e.conversation).map(|m| m.title).unwrap_or_default();
         let mut payload = serde_json::to_value(Shared {
@@ -1827,6 +1887,7 @@ impl Sync {
         if let Some(source) = e.source_event.clone().or_else(|| (!node.is_empty()).then(|| format!("ev:{node}/{}", e.id))) {
             payload["source_event"] = Value::String(source);
         }
+        self.add_source_order(e, &mut payload);
         Some(payload)
     }
 
@@ -2078,12 +2139,17 @@ impl Sync {
         }
         let canonical_source = packet.payload.get("source_event").and_then(Value::as_str)
             .filter(|source| source.starts_with("ev:") && source.len() <= 300).map(str::to_string);
+        let source_order = if canonical_source.is_some() { Self::source_order(packet)? } else { None };
+        let mut ordered = reconcile::HistoryBatch::new(reconcile::publish_history);
         let me = self.me.lock().unwrap().clone();
         let mut m = self.mirrors.lock().unwrap();
         if m.filed.contains(&packet.id) {
             if let Some(source) = &canonical_source {
                 let key = format!("{}/{}", packet.node_id, shared.conversation);
                 if let Some(local) = m.map.get(&key).cloned() {
+                    if let Some(repaired) = self.repair_live_order(&local, source, &shared.sender, &shared.text, source_order)? {
+                        ordered.push(repaired);
+                    }
                     if self.settle_pending_chat(&mut m, &local, source, &shared.sender, &shared.text)? { self.save(&m)?; }
                 }
             }
@@ -2138,7 +2204,12 @@ impl Sync {
         if settled || m.filed.contains(&seen) || canonical_source.as_ref().is_some_and(|source| m.filed.contains(source)) {
             m.filed.insert(packet.id.clone());
             m.filed.insert(seen);
-            if let Some(source) = canonical_source { m.filed.insert(source); }
+            if let Some(source) = canonical_source {
+                if let Some(repaired) = self.repair_live_order(&local, &source, &shared.sender, &shared.text, source_order)? {
+                    ordered.push(repaired);
+                }
+                m.filed.insert(source);
+            }
             self.save(&m)?;
             return Ok(None);
         }
@@ -2166,6 +2237,9 @@ impl Sync {
         // Pending while it's written and filed after: a crash in between is retried without a copy.
         let pending = format!("{PENDING}{}", packet.id);
         if self.already_written(&m, &packet.id, &local, &stored_source, &shared.sender, &text)? {
+            if let Some(repaired) = self.repair_live_order(&local, &stored_source, &shared.sender, &text, source_order)? {
+                ordered.push(repaired);
+            }
             self.discard_attachments(&packet.node_id, &shared.attachments);
             m.filed.insert(stored_source);
             self.settle(&mut m, &packet.id, Some(seen))?;
@@ -2174,12 +2248,22 @@ impl Sync {
         m.filed.remove(&format!("{LEGACY_PENDING}{}", packet.id));
         m.filed.insert(pending);
         self.save(&m)?;
-        let event = match self.store.import_once(
+        let timestamp = source_order.as_ref().map(|order| order.time);
+        let event = match self.store.import_with_order(
             &local, &shared.sender, &shared.kind, shared.to, &text, via, &stored_source, Some(&me),
-            || self.take_attachments(&packet.node_id, &local, &shared.attachments),
+            timestamp, source_order.clone(), || self.take_attachments(&packet.node_id, &local, &shared.attachments),
         )? {
             crate::store::ImportResult::Inserted(event) => Some(event),
-            crate::store::ImportResult::Existing(_) | crate::store::ImportResult::Deleted => {
+            crate::store::ImportResult::Existing(existing) => {
+                if let Some(order) = source_order {
+                    if let Some(repaired) = self.store.repair_ordering(&local, vec![(existing, order)])?.pop() {
+                        ordered.push(repaired);
+                    }
+                }
+                self.discard_attachments(&packet.node_id, &shared.attachments);
+                None
+            }
+            crate::store::ImportResult::Deleted => {
                 self.discard_attachments(&packet.node_id, &shared.attachments);
                 None
             }
@@ -3128,6 +3212,40 @@ mod tests {
             assert_eq!(mirror.store.load(&first.conversation).unwrap().len(), 2);
             assert_eq!(mirror.sent.lock().unwrap().len(), 1);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_durable_reply_order_is_published_when_the_mirror_save_fails() {
+        let root = std::env::temp_dir().join(format!("linked-order-receipt-{}", uuid::Uuid::new_v4()));
+        let owner = Sync::new(Arc::new(Store::new(root.join("conversations")).unwrap()), &root);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        let local = owner.store.create("Test chat").unwrap().id;
+        let appended = owner.store.import_once_at(&local, "human", "message", vec![], "old reply",
+            Some("PC".into()), "ev:mirror-node/reply", None, Some(400), || Ok(vec![])).unwrap();
+        let crate::store::ImportResult::Inserted(original) = appended else { panic!("missing fixture event") };
+        let reply = packet("mirror-node", "retry-receipt", serde_json::json!({
+            "conversation": local, "title": "", "id": "reply", "sender": "human",
+            "kind": "message", "text": "old reply", "owner": "owner-node",
+            "source_order": { "time": 100 }
+        }));
+        let blocked = owner.path.with_extension("json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let mut visible = Vec::new();
+        let shared = serde_json::from_value(reply.payload.clone()).unwrap();
+        assert!(owner.take_reply_with_history(&reply, shared, "PC", |batch| visible.extend(batch)).is_err());
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, original.id);
+        assert_eq!(visible[0].source_order.as_ref().unwrap().time, 100);
+        let saved = owner.store.load(&local).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].source_order, visible[0].source_order);
+
+        std::fs::remove_dir(&blocked).unwrap();
+        let shared = serde_json::from_value(reply.payload.clone()).unwrap();
+        assert!(owner.take_reply_with_history(&reply, shared, "PC", |batch| visible.extend(batch)).unwrap().is_none());
+        assert_eq!(visible.len(), 1, "retry must not notify the same correction twice");
+        assert_eq!(owner.store.load(&local).unwrap().len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 

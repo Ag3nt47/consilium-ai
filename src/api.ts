@@ -222,6 +222,8 @@ export interface ChatEvent {
   seen?: string[];
   /** Transport or bridge the message arrived through (e.g. "Signal"), if not sent directly in-app. */
   via?: string | null;
+  /** Immutable peer journal ordering, when available for an imported event. */
+  source_order?: { time: number; anchor?: { source: string; time: number }; run: number };
 }
 
 /** A file attached to a message; Consilium keeps its own copy in the conversation's folder. */
