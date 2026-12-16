@@ -3909,7 +3909,6 @@ export default function App() {
   const commandCollapse = useMemo(() => {
     const prompts = new Map<string, CommandBoxOutput["outcome"]>();
     const outputs = new Set<string>();
-    const latestReceipts = new Set<string>();
     let hasLaterMessage = false;
     for (let index = events.length - 1; index >= 0; index--) {
       const event = events[index];
@@ -3920,9 +3919,7 @@ export default function App() {
       }
 
       if (hasLaterMessage) outputs.add(event.id);
-      if (latestReceipts.has(receipt.key)) continue;
-      latestReceipts.add(receipt.key);
-      if (hasLaterMessage) prompts.set(receipt.key, receipt.outcome);
+      if (!prompts.has(receipt.key)) prompts.set(receipt.key, receipt.outcome);
     }
     return { prompts, outputs };
   }, [events]);
