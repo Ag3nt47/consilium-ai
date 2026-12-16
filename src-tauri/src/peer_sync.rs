@@ -302,6 +302,8 @@ struct Shared {
     text: String,
     #[serde(default)]
     via: Option<String>,
+    #[serde(flatten)]
+    routing: ChatRouting,
     /// Set when the human typed this in a mirror: the node id of the computer that owns
     /// `conversation`, which is its own id there. Every other computer ignores it.
     #[serde(default)]
@@ -335,6 +337,68 @@ struct Earlier {
     text: String,
     #[serde(default)]
     via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_event: Option<String>,
+    #[serde(flatten)]
+    routing: ChatRouting,
+}
+
+/// Optional provenance travels separately from the visible message and its chat identity.
+#[derive(Default, Serialize, Deserialize)]
+struct ChatRouting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal_group: Option<String>,
+}
+
+fn source_parts(source: &str) -> Option<(&str, &str)> {
+    let (node, id) = source.strip_prefix("ev:")?.split_once('/')?;
+    let valid_part = |value: &str, max| !value.is_empty() && value.len() <= max
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    (valid_part(node, 64) && valid_part(id, 128)).then_some((node, id))
+}
+
+fn valid_signal_group(group: &str) -> bool {
+    !group.is_empty() && group.len() <= 512 && group.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn canonical_source_of(event: &Event, node: &str) -> Option<String> {
+    event.source_event.clone().or_else(|| (!node.is_empty()).then(|| format!("ev:{node}/{}", event.id)))
+}
+
+impl ChatRouting {
+    fn outgoing(event: &Event, resolve: impl FnOnce(&str) -> Option<String>) -> Self {
+        let trigger = if event.sender == "human" { None } else {
+            event.trigger.as_deref().and_then(|id| {
+                if source_parts(id).is_some() { Some(id.to_string()) } else { resolve(id) }
+            }).filter(|source| source_parts(source).is_some())
+        };
+        let signal_group = if event.sender == "human" && event.via.as_deref() == Some("Signal") {
+            event.signal_group.clone().filter(|group| valid_signal_group(group))
+        } else { None };
+        Self { trigger, signal_group }
+    }
+
+    fn trigger_in(&self, sender: &str, me: &str, resolve: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+        if sender == "human" { return None; }
+        let source = self.trigger.as_deref()?;
+        let (node, id) = source_parts(source)?;
+        resolve(source).or_else(|| {
+            // An owner's own ID is unchanged. Preserve other unresolved identities so an
+            // earlier message arriving during catch-up can still establish the route.
+            if node == me && crate::store::valid_id(id) { Some(id.to_string()) } else { Some(source.to_string()) }
+        })
+    }
+
+    fn signal_group_in(&self, sender: &str, via: Option<&str>, source: &str, peer: &str) -> Option<String> {
+        // Only the authenticated peer that originated a native Signal message may attest its
+        // group. A desktop/relay message cannot acquire a route from a label or another peer.
+        if sender != "human" || via != Some("Signal") || source_parts(source).map(|(node, _)| node) != Some(peer) {
+            return None;
+        }
+        self.signal_group.clone().filter(|group| valid_signal_group(group))
+    }
 }
 
 /// A file named by a shared message. The digest binds every chunk to the final file.
@@ -606,6 +670,7 @@ impl Sync {
             to: targets.to_vec(),
             text: text.to_string(),
             via: None,
+            routing: ChatRouting::default(),
             owner: Some(owner),
             history: vec![],
             attachments: vec![],
@@ -847,7 +912,10 @@ impl Sync {
         m.filed.remove(&format!("{LEGACY_PENDING}{}", packet.id));
         m.filed.insert(pending);
         self.save(&m)?;
-        let event = self.store.append_imported(&shared.conversation, &shared.sender, "message", shared.to, &text, via, Some(seen.clone()))?;
+        let trigger = shared.routing.trigger_in(&shared.sender, &self.me.lock().unwrap(), |_| None);
+        let event = self.store.append_imported_with_trigger(
+            &shared.conversation, &shared.sender, "message", shared.to, &text, via, Some(seen.clone()), trigger, None,
+        )?;
         self.settle(&mut m, &packet.id, Some(seen))?;
         drop(m);
         // TASK lines were already applied by the computer that produced this answer. Its versioned
@@ -884,6 +952,7 @@ impl Sync {
             to: vec![],
             text: serde_json::to_string(&chunk).map_err(|error| error.to_string())?,
             via: None,
+            routing: ChatRouting::default(),
             owner: None,
             history: vec![],
             attachments: vec![],
@@ -1102,6 +1171,7 @@ impl Sync {
             to: vec![],
             text: if accepted { String::new() } else { NETWORK_TASKS_REJECTED.into() },
             via: None,
+            routing: ChatRouting::default(),
             owner: None,
             history: vec![],
             attachments: vec![],
@@ -1303,6 +1373,7 @@ impl Sync {
             to: vec![],
             text: serde_json::to_string(&payload).ok()?,
             via: None,
+            routing: ChatRouting::default(),
             owner,
             history: vec![],
             attachments: vec![],
@@ -1377,10 +1448,7 @@ impl Sync {
     /// The id every linked computer knows `e` by: the origin it was copied from, or this
     /// computer's own id for it.
     fn canonical_source(&self, e: &Event) -> Option<String> {
-        e.source_event.clone().or_else(|| {
-            let node = self.me.lock().unwrap().clone();
-            (!node.is_empty()).then(|| format!("ev:{node}/{}", e.id))
-        })
+        canonical_source_of(e, &self.me.lock().unwrap())
     }
 
     /// A packet telling linked computers the human deleted `e` from `conversation`. The owner
@@ -1406,6 +1474,7 @@ impl Sync {
             to: vec![],
             text: text.to_string(),
             via: None,
+            routing: ChatRouting::default(),
             owner: None,
             history: vec![],
             attachments: vec![],
@@ -1640,6 +1709,7 @@ impl Sync {
                     to: vec![],
                     text: String::new(),
                     via: None,
+                    routing: ChatRouting::default(),
                     owner: owner.clone(),
                     history: vec![],
                     attachments: vec![],
@@ -1788,8 +1858,13 @@ impl Sync {
         if !self.first_time(&e.id) {
             return None;
         }
+        let node = self.me.lock().unwrap().clone();
+        let routing = ChatRouting::outgoing(e, |trigger| {
+            self.store.load(&e.conversation).ok()?.iter()
+                .find(|candidate| candidate.id == trigger).and_then(|candidate| canonical_source_of(candidate, &node))
+        });
         if let Some((owner, conversation)) = origin {
-            let source = format!("ev:{}/{}", self.me.lock().unwrap(), e.id);
+            let source = format!("ev:{node}/{}", e.id);
             {
                 let mirrors = self.mirrors.lock().unwrap();
                 if mirrors.chat_confirmed.contains(&e.id) || mirrors.filed.contains(&source) { return None; }
@@ -1808,6 +1883,7 @@ impl Sync {
                 to: e.to.clone(),
                 text: e.text.clone(),
                 via: None,
+                routing,
                 owner: Some(owner),
                 history: vec![],
                 attachments,
@@ -1827,6 +1903,7 @@ impl Sync {
             to: e.to.clone(),
             text: e.text.clone(),
             via: e.via.clone(),
+            routing,
             owner: None,
             history: vec![],
             attachments,
@@ -1835,8 +1912,7 @@ impl Sync {
             board_sync: None,
         })
         .ok()?;
-        let node = self.me.lock().unwrap().clone();
-        if let Some(source) = e.source_event.clone().or_else(|| (!node.is_empty()).then(|| format!("ev:{node}/{}", e.id))) {
+        if let Some(source) = canonical_source_of(e, &node) {
             payload["source_event"] = Value::String(source);
         }
         Some(payload)
@@ -1879,6 +1955,10 @@ impl Sync {
     /// kept), leaving out `except`; None if there are none.
     fn history(&self, conversation: &str, except: Option<&str>, id: &str) -> Option<Value> {
         let events = self.store.load(conversation).ok()?;
+        let node = self.me.lock().unwrap().clone();
+        let sources: HashMap<_, _> = events.iter().filter_map(|event| {
+            canonical_source_of(event, &node).map(|source| (event.id.as_str(), source))
+        }).collect();
         let mut earlier: Vec<Earlier> = Vec::new();
         let mut bytes = 0;
         for ev in events.iter().rev().filter(|ev| ev.kind == "message" && Some(ev.id.as_str()) != except && !ev.text.trim().is_empty()) {
@@ -1886,7 +1966,11 @@ impl Sync {
             if earlier.len() >= HISTORY_LIMIT || bytes > HISTORY_BYTES {
                 break;
             }
-            earlier.push(Earlier { id: ev.id.clone(), sender: ev.sender.clone(), to: ev.to.clone(), text: ev.text.clone(), via: ev.via.clone() });
+            earlier.push(Earlier {
+                id: ev.id.clone(), sender: ev.sender.clone(), to: ev.to.clone(), text: ev.text.clone(), via: ev.via.clone(),
+                source_event: sources.get(ev.id.as_str()).cloned(),
+                routing: ChatRouting::outgoing(ev, |trigger| sources.get(trigger).cloned()),
+            });
         }
         if earlier.is_empty() {
             return None;
@@ -1902,6 +1986,7 @@ impl Sync {
             to: vec![],
             text: String::new(),
             via: None,
+            routing: ChatRouting::default(),
             owner: None,
             history: earlier,
             attachments: vec![],
@@ -2172,6 +2257,10 @@ impl Sync {
         }
         let text = capped(text);
         let stored_source = canonical_source.unwrap_or_else(|| seen.clone());
+        let trigger = shared.routing.trigger_in(&shared.sender, &me, |_| None);
+        let signal_group = shared.routing.signal_group_in(
+            &shared.sender, shared.via.as_deref(), &stored_source, &packet.node_id,
+        );
         // Pending while it's written and filed after: a crash in between is retried without a copy.
         let pending = format!("{PENDING}{}", packet.id);
         if self.already_written(&m, &packet.id, &local, &stored_source, &shared.sender, &text)? {
@@ -2184,8 +2273,9 @@ impl Sync {
         m.filed.insert(pending);
         self.save(&m)?;
         let event = if stored_source.starts_with(&format!("ev:{me}/")) {
-            match self.store.import_once(
-                &local, &shared.sender, &shared.kind, shared.to, &text, via, &stored_source, Some(&me),
+            match self.store.import_once_at_with_trigger(
+                &local, &shared.sender, &shared.kind, shared.to, &text, via, &stored_source, Some(&me), None,
+                trigger, signal_group,
                 || self.take_attachments(&packet.node_id, &local, &shared.attachments),
             )? {
                 crate::store::ImportResult::Inserted(event) => Some(event),
@@ -2195,8 +2285,8 @@ impl Sync {
                 }
             }
         } else {
-            match self.store.import_new(
-                &local, &shared.sender, &shared.kind, shared.to, &text, via, &stored_source,
+            match self.store.import_new_with_trigger(
+                &local, &shared.sender, &shared.kind, shared.to, &text, via, &stored_source, trigger, signal_group,
                 || self.take_attachments(&packet.node_id, &local, &shared.attachments),
             )? {
                 crate::store::ImportResult::Inserted(event) => Some(event),
@@ -2223,11 +2313,11 @@ impl Sync {
         let me = self.me.lock().unwrap().clone();
         let mut history = reconcile::HistoryBatch::new(reconcile::publish_history);
         let _receiving = self.reconciliation.receiving.lock().unwrap();
-        let mut sources = HashSet::new();
+        let mut sources = HashMap::new();
         let mut legacy = HashSet::new();
         for event in self.store.load_including_retracted(local)? {
             if let Some(source) = event.source_event {
-                sources.insert(source);
+                sources.insert(source, event.id);
             } else {
                 legacy.insert((event.sender, event.text));
             }
@@ -2235,11 +2325,15 @@ impl Sync {
         let mut last = None;
         for item in earlier.into_iter().take(HISTORY_LIMIT) {
             let seen = format!("ev:{node}/{}", item.id);
+            let source = item.source_event.filter(|source| source_parts(source).is_some()).unwrap_or_else(|| seen.clone());
             let text = capped(item.text);
-            if !known_sender(&item.sender) || self.mirrors.lock().unwrap().filed.contains(&seen) {
+            if !known_sender(&item.sender) || {
+                let mirrors = self.mirrors.lock().unwrap();
+                mirrors.filed.contains(&seen) || mirrors.filed.contains(&source)
+            } {
                 continue;
             }
-            if sources.contains(&seen) {
+            if sources.contains_key(&source) || sources.contains_key(&seen) {
                 self.mirrors.lock().unwrap().filed.insert(seen);
                 continue;
             }
@@ -2247,13 +2341,19 @@ impl Sync {
                 continue;
             }
             let via = shown_via(&item.sender, &item.via, computer);
-            if let crate::store::ImportResult::Inserted(event) = self.store.import_once(
-                local, &item.sender, "message", item.to, &text, via, &seen, Some(&me), || Ok(vec![]),
+            let trigger = item.routing.trigger_in(&item.sender, &me, |source| sources.get(source).cloned());
+            let signal_group = item.routing.signal_group_in(&item.sender, item.via.as_deref(), &source, node);
+            if let crate::store::ImportResult::Inserted(event) = self.store.import_once_at_with_trigger(
+                local, &item.sender, "message", item.to, &text, via, &source, Some(&me), None,
+                trigger, signal_group, || Ok(vec![]),
             )? {
+                sources.insert(source.clone(), event.id.clone());
                 history.push(event.clone());
                 last = Some(event);
             }
-            self.mirrors.lock().unwrap().filed.insert(seen);
+            let mut mirrors = self.mirrors.lock().unwrap();
+            mirrors.filed.insert(seen);
+            mirrors.filed.insert(source);
         }
         self.save(&self.mirrors.lock().unwrap())?;
         Ok(last)
@@ -2765,6 +2865,7 @@ pub fn announce_update(build: &crate::build_id::Build) {
         to: vec![],
         text: serde_json::to_string(build).unwrap_or_default(),
         via: None,
+        routing: ChatRouting::default(),
         owner: None,
         history: vec![],
         attachments: vec![],
@@ -2791,6 +2892,7 @@ pub fn request_update() -> Result<usize, String> {
         to: vec![],
         text: serde_json::to_string(&crate::build_id::Build::this()).unwrap_or_default(),
         via: None,
+        routing: ChatRouting::default(),
         owner: None,
         history: vec![],
         attachments: vec![],
@@ -2816,6 +2918,7 @@ pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
         to: vec![],
         text: target.unwrap_or("all").to_string(),
         via: None,
+        routing: ChatRouting::default(),
         owner: None,
         history: vec![],
         attachments: vec![],
@@ -3616,8 +3719,10 @@ mod tests {
         assert!(sync.file(&packet("node-other", "new-packet", payload), "Other computer").unwrap().is_none());
         sync.mirrors.lock().unwrap().filed.clear();
         assert!(sync.file_history("node-other", &local, vec![
-            Earlier { id: "message-1".into(), sender: "human".into(), to: vec![], text: "Delete this".into(), via: None },
-            Earlier { id: "legacy-1".into(), sender: "human".into(), to: vec![], text: "Old import".into(), via: None },
+            Earlier { id: "message-1".into(), sender: "human".into(), to: vec![], text: "Delete this".into(), via: None,
+                source_event: None, routing: ChatRouting::default() },
+            Earlier { id: "legacy-1".into(), sender: "human".into(), to: vec![], text: "Old import".into(), via: None,
+                source_event: None, routing: ChatRouting::default() },
         ], "Other computer").unwrap().is_none());
         assert!(sync.store.load(&local).unwrap().is_empty());
         assert_eq!(std::fs::read(&log).unwrap(), before);
@@ -3824,6 +3929,43 @@ mod tests {
             l.lock().unwrap().push((c.to_string(), e.sender.clone(), may_start()));
         }));
         log
+    }
+
+    #[test]
+    fn linked_signal_reply_keeps_its_trigger_after_a_new_request() {
+        let root = std::env::temp_dir().join(format!("peer-trigger-{}", uuid::Uuid::new_v4()));
+        let (owner_dir, mirror_dir) = (root.join("owner"), root.join("mirror"));
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("c")).unwrap()), &owner_dir);
+        let mirror = Sync::new(Arc::new(Store::new(mirror_dir.join("c")).unwrap()), &mirror_dir);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        *mirror.me.lock().unwrap() = "mirror-node".into();
+
+        let conversation = owner.store.create("Signal fixture").unwrap().id;
+        let prompt = owner.store.append_imported_with_trigger(
+            &conversation, "human", "message", vec![], "Check the first item", Some("Signal".into()), None,
+            None, Some("fixture-agent-group".into()),
+        ).unwrap();
+        let first = mirror.file(&packet("owner-node", "first", owner.outgoing(&prompt).unwrap()), "Owner")
+            .unwrap().unwrap();
+        assert_eq!(first.signal_group.as_deref(), Some("fixture-agent-group"));
+        let next = owner.store.append_imported_with_trigger(
+            &conversation, "human", "message", vec![], "Check a different item", Some("Signal".into()), None,
+            None, Some("fixture-council-group".into()),
+        ).unwrap();
+        mirror.file(&packet("owner-node", "next", owner.outgoing(&next).unwrap()), "Owner").unwrap().unwrap();
+        let answer = mirror.store.append_imported_with_trigger(
+            &first.conversation, "claude", "message", vec![], "The first item is checked", None, None,
+            Some(first.id), None,
+        ).unwrap();
+        let filed = owner.file(&packet("mirror-node", "answer", mirror.outgoing(&answer).unwrap()), "Mirror")
+            .unwrap().unwrap();
+        assert_eq!(filed.trigger.as_deref(), Some(prompt.id.as_str()));
+        assert!(filed.signal_group.is_none(), "answers inherit the origin only through their trigger");
+
+        let unverified = ChatRouting { trigger: None, signal_group: Some("fixture-agent-group".into()) };
+        assert!(unverified.signal_group_in("human", Some("Signal"), "ev:owner-node/source", "another-node").is_none());
+        assert!(unverified.signal_group_in("human", None, "ev:owner-node/source", "owner-node").is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

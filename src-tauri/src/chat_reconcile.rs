@@ -405,6 +405,8 @@ struct Item {
     text: String,
     #[serde(default)]
     via: Option<String>,
+    #[serde(flatten)]
+    routing: ChatRouting,
     /// Immutable original node/event identity, preserved through owner relays.
     #[serde(default)]
     source_event: Option<String>,
@@ -805,13 +807,18 @@ fn retry_failed(sync: &Sync, link: &crate::link::Link) {
         let Some((node, conversation)) = sync.origin(&local) else { continue };
         if link.session_generation(&node).is_none() { continue; }
         let Ok(events) = sync.store.load(&local) else { continue };
-        for event in events.into_iter().filter(|event| ids.contains(&event.id)).take(PAGE_EVENTS) {
-            let (prepared, omitted) = sync.prepared_attachments(&event);
-            let chunks = sync.attachment_packets(&event, &prepared);
+        let me = sync.me.lock().unwrap().clone();
+        for event in events.iter().filter(|event| ids.contains(&event.id)).take(PAGE_EVENTS) {
+            let (prepared, omitted) = sync.prepared_attachments(event);
+            let chunks = sync.attachment_packets(event, &prepared);
             let payload = serde_json::to_value(Shared {
                 conversation: conversation.clone(), title: String::new(), id: event.id.clone(),
                 sender: event.sender.clone(), kind: "message".into(), to: event.to.clone(), text: event.text.clone(),
                 via: None, owner: Some(node.clone()), history: vec![],
+                routing: ChatRouting::outgoing(event, |trigger| {
+                    events.iter().find(|candidate| candidate.id == trigger)
+                        .and_then(|candidate| canonical_source_of(candidate, &me))
+                }),
                 attachments: prepared.into_iter().map(|attachment| attachment.file).collect(),
                 attachments_omitted: omitted, attachment_chunk: None, board_sync: None,
             });
@@ -841,6 +848,8 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<(Frame, Vec<Value>), St
     let repairs = sync.store.attachment_repairs(&request.conversation)?;
     // A message the human deleted is not handed to a linked computer's history either.
     let retracted = sync.store.retracted(&request.conversation);
+    let me = sync.me.lock().unwrap().clone();
+    let mut trigger_sources = None;
     let mut chunks = Vec::new();
     let mut bytes = 0;
     let file = std::fs::File::open(sync.store.dir().join(format!("{}.jsonl", request.conversation)))
@@ -875,9 +884,18 @@ fn owner_page(sync: &Sync, mut request: Frame) -> Result<(Frame, Vec<Value>), St
         if omitted > 0 { return Err("historical chat attachments are missing or exceed the transfer limit".into()); }
         let manifests = prepared.iter().map(|attachment| attachment.file.clone()).collect();
         let attachment_chunks = sync.attachment_packets(&event, &prepared);
-        let source = event.source_event.clone().unwrap_or_else(|| format!("ev:{}/{}", sync.me.lock().unwrap(), event.id));
+        let source = event.source_event.clone().unwrap_or_else(|| format!("ev:{me}/{}", event.id));
+        let routing = ChatRouting::outgoing(&event, |trigger| {
+            // Resolve older local references only for pages that actually carry one.
+            let sources = trigger_sources.get_or_insert_with(|| {
+                sync.store.load(&request.conversation).unwrap_or_default().into_iter().filter_map(|event| {
+                    canonical_source_of(&event, &me).map(|source| (event.id, source))
+                }).collect::<HashMap<_, _>>()
+            });
+            sources.get(trigger).cloned()
+        });
         let item = Item { seq: event.seq, id: event.id, ts: event.ts, sender: event.sender, to: event.to,
-            text: event.text, via: event.via, source_event: Some(source),
+            text: event.text, via: event.via, source_event: Some(source), routing,
             attachments: manifests, attachments_omitted: omitted };
         let item_bytes = serde_json::to_vec(&item).map_err(|error| error.to_string())?.len();
         if !page.events.is_empty() && (page.events.len() >= PAGE_EVENTS || bytes + item_bytes > PAGE_BYTES) {
@@ -1258,8 +1276,13 @@ fn receive_with_history(
                                 repaired
                             } else { saved }
                         } else {
-                            match sync.store.import_once_at(&local, &item.sender, "message", item.to.clone(),
-                                &item.text, via, &source, Some(&me), (item.ts > 0).then_some(item.ts), || take_page_files(sync, node, &local, &item.attachments))?
+                            let trigger = item.routing.trigger_in(&item.sender, &me, |trigger| {
+                                sources.get(trigger).map(|(_, event)| event.id.clone())
+                            });
+                            let signal_group = item.routing.signal_group_in(&item.sender, item.via.as_deref(), &source, node);
+                            match sync.store.import_once_at_with_trigger(&local, &item.sender, "message", item.to.clone(),
+                                &item.text, via, &source, Some(&me), (item.ts > 0).then_some(item.ts), trigger,
+                                signal_group, || take_page_files(sync, node, &local, &item.attachments))?
                             {
                                 crate::store::ImportResult::Inserted(saved) => {
                                     history.push(saved.clone());
@@ -1584,6 +1607,32 @@ mod tests {
             }, &mut history)?;
         }
         Ok(sent)
+    }
+
+    #[test]
+    fn repaired_history_resolves_the_signal_trigger_to_the_mirrors_event_id() {
+        let (root, owner, mirror, conversation) = setup();
+        let request = owner.store.append_imported_with_trigger(
+            &conversation, "human", "message", vec![], "Check the first item", Some("Signal".into()), None,
+            None, Some("fixture-agent-group".into()),
+        ).unwrap();
+        owner.store.append_imported_with_trigger(
+            &conversation, "human", "message", vec![], "Check a different item", Some("Signal".into()), None,
+            None, Some("fixture-council-group".into()),
+        ).unwrap();
+        owner.store.append_imported_with_trigger(
+            &conversation, "claude", "message", vec![], "The first item is checked", None, None,
+            Some(request.id.clone()), None,
+        ).unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let events = mirror.store.load(&local).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_ne!(events[0].id, request.id);
+        assert_eq!(events[0].signal_group.as_deref(), Some("fixture-agent-group"));
+        assert_eq!(events[1].signal_group.as_deref(), Some("fixture-council-group"));
+        assert_eq!(events[2].trigger.as_deref(), Some(events[0].id.as_str()));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
