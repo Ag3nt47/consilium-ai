@@ -7,11 +7,29 @@ pub(crate) const COMMAND_NOTICE_PREFIX: &str = "Consilium command: ";
 /// Remove shell and output fences from the phone copy, even if the closing fence is missing.
 /// Other explicitly tagged code and prose stay in the message.
 pub(crate) fn without_shell_output(text: &str) -> String {
+    enum OpenFence {
+        Runner { hidden: bool },
+        Other { mark: u8, width: usize, hidden: bool },
+    }
+
+    fn hidden(lang: &str) -> bool {
+        runcmd::shell_for(lang).is_some()
+            || matches!(lang, "" | "text" | "plain" | "plaintext" | "output" | "stdout" | "stderr" | "log")
+    }
+
     let mut out = String::new();
-    let mut open: Option<(u8, usize, bool)> = None;
+    let mut open: Option<OpenFence> = None;
     for line in text.split_inclusive('\n') {
         match open {
-            Some((mark, width, hidden)) => {
+            Some(OpenFence::Runner { hidden }) => {
+                if !hidden {
+                    out.push_str(line);
+                }
+                if runcmd::fenced_block_end(line) {
+                    open = None;
+                }
+            }
+            Some(OpenFence::Other { mark, width, hidden }) => {
                 if !hidden {
                     out.push_str(line);
                 }
@@ -26,9 +44,13 @@ pub(crate) fn without_shell_output(text: &str) -> String {
                     let width = trimmed.bytes().take_while(|&byte| byte == mark).count();
                     if width >= 3 {
                         let lang = trimmed[width..].split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                        let hidden = runcmd::shell_for(&lang).is_some()
-                            || matches!(lang.as_str(), "" | "text" | "plain" | "plaintext" | "output" | "stdout" | "stderr" | "log");
-                        open = Some((mark, width, hidden));
+                        let hidden = hidden(&lang);
+                        open = if mark == b'`' && width == 3 {
+                            debug_assert_eq!(runcmd::fenced_block_start(trimmed).as_deref(), Some(lang.as_str()));
+                            Some(OpenFence::Runner { hidden })
+                        } else {
+                            Some(OpenFence::Other { mark, width, hidden })
+                        };
                         if hidden {
                             continue;
                         }
@@ -160,5 +182,16 @@ mod tests {
             assert_eq!(without_shell_output(&format!("Before\n{suffix}")), "Before\n");
         }
         assert_eq!(without_shell_output("````pwsh\nprivate\n```\nstill hidden\n````\nAfter"), "After");
+    }
+
+    #[test]
+    fn runnable_blocks_use_the_command_runners_exact_closing_fence() {
+        let body = "Before\n```sh\nprivate one\n````\nprivate two\n```\nAfter";
+        let blocks = runcmd::fenced_blocks(body);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].closed);
+        assert!(runcmd::shell_for(&blocks[0].lang).is_some());
+        assert!(blocks[0].code.contains("private two"));
+        assert_eq!(without_shell_output(body), "Before\nAfter");
     }
 }

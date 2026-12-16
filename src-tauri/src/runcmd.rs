@@ -43,13 +43,12 @@ pub fn fenced_blocks(text: &str) -> Vec<Block> {
         let t = line.trim();
         match open.take() {
             None => {
-                if let Some(rest) = t.strip_prefix("```") {
-                    let lang = rest.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                if let Some(lang) = fenced_block_start(t) {
                     open = Some((lang, Vec::new()));
                 }
             }
             Some((lang, mut body)) => {
-                if t == "```" {
+                if fenced_block_end(t) {
                     out.push(Block { lang, code: body.join("\n"), closed: true });
                 } else {
                     body.push(line);
@@ -62,6 +61,18 @@ pub fn fenced_blocks(text: &str) -> Vec<Block> {
         out.push(Block { lang, code: body.join("\n"), closed: false });
     }
     out
+}
+
+/// The language on a line that starts a block the desktop command runner indexes.
+/// Signal uses this too so its phone copy cannot reveal any part of a runnable block.
+pub(crate) fn fenced_block_start(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("```")?;
+    Some(rest.split_whitespace().next().unwrap_or("").to_ascii_lowercase())
+}
+
+/// Whether a line closes a block the desktop command runner indexes.
+pub(crate) fn fenced_block_end(line: &str) -> bool {
+    line.trim() == "```"
 }
 
 /// The shell a block's language tag asks for, if it is one Run supports.

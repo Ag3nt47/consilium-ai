@@ -1341,6 +1341,55 @@ mod tests {
     }
 
     #[test]
+    fn outbound_relay_hides_every_line_in_a_runnable_command_block() {
+        use crate::store::DeliveryContext;
+        use std::cell::RefCell;
+
+        let root = std::env::temp_dir().join(format!("consilium-signal-command-boundary-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let conv = store.create("Signal command boundary fixture").unwrap();
+        let prompt = store.append_human_with_context(
+            &conv.id, vec!["claude".into()], "Check service health", vec![], Some("Signal"), None,
+            DeliveryContext { signal_group: Some("CLAUDE=".into()), ..Default::default() },
+        ).unwrap();
+        let groups = groups();
+        let mut out = Outbox::default();
+        let frames = RefCell::new(Vec::new());
+        let deliver = |group: &str, text: &str, files: &[String]| {
+            frames.borrow_mut().push(group_send_params(group, text, files));
+            Ok(())
+        };
+        forward_with(&store, &root, &groups, &mut out, deliver);
+
+        let source = concat!(
+            "Checking service health.\n",
+            "```sh\n",
+            "echo private_one\n",
+            "````\n",
+            "echo private_two\n",
+            "```\n",
+            "Ready to check.",
+        );
+        let suggestion = store.append_answer_with_trigger(
+            &conv.id, "claude", vec![], source, None, vec![], Some(prompt.id),
+        ).unwrap();
+        let blocks = crate::runcmd::fenced_blocks(&suggestion.text);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].closed);
+        assert!(crate::runcmd::shell_for(&blocks[0].lang).is_some());
+        assert!(blocks[0].code.contains("echo private_two"));
+
+        forward_with(&store, &root, &groups, &mut out, deliver);
+        let payloads = frames.into_inner();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["groupId"], "CLAUDE=");
+        assert_eq!(payloads[0]["message"], "Claude: Checking service health.\nReady to check.");
+        assert!(!payloads[0]["message"].as_str().unwrap().contains("private"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn the_phone_copy_removes_script_comments_and_redacts_prose() {
         // Assemble a fake token at runtime, following redact.rs test conventions.
         let fake = format!("{}{}", "AKIA", "A".repeat(16));
