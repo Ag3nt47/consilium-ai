@@ -1704,6 +1704,16 @@ pre {
   flex: 1;
 }
 
+.composer-input-tools {
+  display: flex;
+  gap: 4px;
+}
+
+.composer-input-tools .btn {
+  min-width: 30px;
+  padding-inline: 0;
+}
+
 .error {
   color: var(--danger);
   font-size: 13px;
@@ -2692,10 +2702,6 @@ button.attachment {
 }
 
 /* Voice chat */
-.voice-toggle {
-  padding: 4px 10px;
-  font-size: 12px;
-}
 .voice-toggle.on {
   border-color: var(--accent);
   background: var(--accent-soft);

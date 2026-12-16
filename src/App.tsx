@@ -5131,16 +5131,6 @@ export default function App() {
                 Auto-run / auto-approve off · turn on
               </button>
             )}
-            {(prefs.showComposerTools || voice) && (
-              <button
-                className={`btn small voice-toggle ${voice ? "on" : ""}`}
-                onClick={() => switchVoice(!voice)}
-                disabled={!current}
-                title={voice ? "Back to reading and typing; the AIs write normally again" : "Speak to the council and hear the AIs' replies read aloud; the AIs switch to short spoken answers"}
-              >
-                {voice ? "Switch to Text Chat" : "Switch to Voice Chat"}
-              </button>
-            )}
             {prefs.showComposerTools && (
               <>
                 <label className={`chip ${discuss ? "on" : ""}`} title="Let the AIs respond to each other for several rounds">
@@ -5242,13 +5232,26 @@ export default function App() {
               onPasteFiles={(files) => attachPastedRef.current(files)}
             />
             <div className="send-buttons">
-              <button className="btn ghost" onClick={attachPicked} title="Attach files: documents, Word files, pictures, PDFs, code" aria-label="Attach files">
-                📎
-              </button>
-              <button className="btn ghost" onClick={attachClipboardImage} disabled={!current}
-                title="Attach a copied screenshot or image from the clipboard" aria-label="Attach clipboard image">
-                📋
-              </button>
+              <div className="composer-input-tools">
+                <button className="btn ghost" onClick={attachPicked} title="Attach files: documents, Word files, pictures, PDFs, code" aria-label="Attach files">
+                  📎
+                </button>
+                <button
+                  type="button"
+                  className={`btn ghost voice-toggle ${voice ? "on" : ""}`}
+                  onClick={() => void switchVoice(!voice)}
+                  disabled={!current}
+                  aria-label="Voice chat"
+                  aria-pressed={voice}
+                  title={voice ? "Switch to text chat" : "Switch to voice chat"}
+                >
+                  <span aria-hidden="true">🎙️</span>
+                </button>
+                <button className="btn ghost" onClick={attachClipboardImage} disabled={!current}
+                  title="Attach a copied screenshot or image from the clipboard" aria-label="Attach clipboard image">
+                  📋
+                </button>
+              </div>
               {busy && (
                 <button
                   className="btn stop"
@@ -5433,7 +5436,7 @@ export default function App() {
                 checked={prefs.showComposerTools}
                 onChange={(e) => setPrefs({ ...prefs, showComposerTools: e.target.checked })}
               />
-              Show persona and advanced chat controls (voice and discussion)
+              Show persona and advanced chat controls
             </label>
             <label className="toggle">
               <input

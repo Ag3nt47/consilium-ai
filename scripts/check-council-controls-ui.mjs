@@ -12,13 +12,21 @@ await mkdir(review,{recursive:true});
 const output = await mkdtemp(join(review, "browser-evidence-"));
 const profile = await mkdtemp(join(output, "profile-"));
 const { createServer } = await import(pathToFileURL(join(repo, "node_modules/vite/dist/node/index.js")));
+const mockReleaseRuns = `<script>
+const fetchPage = window.fetch.bind(window);
+window.fetch = (url, options) => typeof url === "string" &&
+  url.startsWith("https://api.github.com/repos/Ag3nt47/consilium-ai/actions/workflows/release.yml/runs?")
+    ? Promise.resolve(Response.json({workflow_runs:[]}))
+    : fetchPage(url, options);
+</script>`;
+
 const fixturePath = "/__council050_review__.html";
 const fixture = `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div>
+${mockReleaseRuns}
 <script type="module">
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { demoApi } from "/src/demo";
-import App from "/src/App";
 import "/src/styles.css";
 const count = Number(new URLSearchParams(location.search).get("members") || 6);
 const autoContinue = new URLSearchParams(location.search).get("auto_continue") !== "off";
@@ -54,9 +62,76 @@ demoApi.resetForecast = async () => {
     official:"Reset announced during fixture verification",fetched_at:Date.now()};
 };
 demoApi.claudeResetHistory = async () => ({last_reset_at:Date.now()-86400000,mean_gap_days:7,reset_count:3});
+const { default: App } = await import("/src/App");
 createRoot(document.getElementById("root")).render(React.createElement(App));
 </script></body></html>`;
 await writeFile(join(output, "fixture.html"), fixture);
+
+const voiceFixturePath = "/__council_voice_review__.html";
+const voiceFixture = `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div>
+${mockReleaseRuns}
+<script type="module">
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { emit } from "@tauri-apps/api/event";
+import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { demoApi } from "/src/demo";
+import "/src/styles.css";
+
+localStorage.setItem("consilium.prefs", JSON.stringify({autoUpdate:false, bingWallpaper:false}));
+const state = window.voiceFixture = {toggles:[], submissions:[], captures:0, releases:0};
+const events = [];
+mockWindows("main");
+mockIPC(async (command, args) => {
+  switch (command) {
+    case "agents_status": return demoApi.agents();
+    case "agents_usage": return demoApi.usage();
+    case "get_council": return demoApi.getCouncil();
+    case "get_conversation_sync_status": return {};
+    case "list_conversations": return demoApi.list();
+    case "load_conversation": return events.filter(event => event.conversation === args.id);
+    case "tasks_get": return {tasks:[], next:1};
+    case "running_commands":
+    case "project_versions":
+    case "ci_status":
+    case "switched_off":
+    case "inbox_replay_result": return [];
+    case "transcription_status": return {installed:true, downloading:false};
+    case "set_voice": {
+      state.toggles.push({id:args.id, on:args.on});
+      const seq = events.length + 1;
+      const event = {
+        id:"voice-" + seq, seq, ts:Date.now(), conversation:args.id, sender:"consilium",
+        kind:"system", text:args.on ? "Voice chat is on." : "Voice chat is off.",
+        to:[], requests:[], add_ai:[],
+      };
+      events.push(event);
+      await emit("consilium://event", event);
+      return event;
+    }
+    case "send_message":
+      state.submissions.push(args.text);
+      throw new Error("The fixture does not send messages");
+    default: return null;
+  }
+}, {shouldMockEvents:true});
+
+navigator.mediaDevices.getUserMedia = async () => {
+  state.captures++;
+  const source = new AudioContext();
+  const stream = source.createMediaStreamDestination().stream;
+  const track = stream.getAudioTracks()[0];
+  const stop = track.stop.bind(track);
+  track.stop = () => {
+    state.releases++;
+    stop();
+    void source.close();
+  };
+  return stream;
+};
+const { default: App } = await import("/src/App");
+createRoot(document.getElementById("root")).render(React.createElement(App));
+</script></body></html>`;
 
 function connect(url) {
   return new Promise((resolveConnection, rejectConnection) => {
@@ -109,12 +184,14 @@ const server = await createServer({
     name:"council050-local-fixture",
     configureServer(vite) {
       vite.middlewares.use(async (req,res,next) => {
-        if (req.url?.split("?")[0] !== fixturePath) return next();
+        const path = req.url?.split("?")[0];
+        const html = path === fixturePath ? fixture : path === voiceFixturePath ? voiceFixture : null;
+        if (html === null) return next();
         try {
           // Reuse Vite's real HTML transforms (including its React development preamble).
           res.statusCode=200;
           res.setHeader("Content-Type","text/html");
-          res.end(await vite.transformIndexHtml(req.url,fixture));
+          res.end(await vite.transformIndexHtml(req.url,html));
         } catch(error) {next(error);}
       });
     },
@@ -196,6 +273,52 @@ try {
   await page.call("Page.enable");
   await page.call("Runtime.enable");
   await page.call("Fetch.enable",{patterns:[{urlPattern:"*",requestStage:"Request"}]});
+
+  await check("voice-mic-switches-modes-without-sending-the-draft",async()=>{
+    await page.call("Page.navigate",{url:origin+voiceFixturePath});
+    await until("document.querySelector('.composer-row .voice-toggle:not(:disabled)')");
+    const initial=await evaluate(`(() => {
+      const mic=document.querySelector('.voice-toggle');
+      return {
+        visible:mic.checkVisibility(),
+        label:mic.getAttribute('aria-label'),
+        type:mic.type,
+        besideAttach:mic.previousElementSibling.getAttribute('aria-label')==='Attach files',
+        advancedControls:!!document.querySelector('.composer-controls .rounds, .composer-controls label[title^="Let the AIs respond"]'),
+        pressed:mic.getAttribute('aria-pressed'),
+      };
+    })()`);
+    assert.deepEqual(initial,{visible:true,label:"Voice chat",type:"button",besideAttach:true,advancedControls:false,pressed:"false"});
+    const draft = "Keep this unsent typed draft";
+    await evaluate("document.querySelector('.composer-row textarea').focus()");
+    await page.call("Input.insertText",{text:draft});
+    await evaluate("document.querySelector('.voice-toggle').focus()");
+    for(const type of ["keyDown","keyUp"]) {
+      await page.call("Input.dispatchKeyEvent",{type,key:" ",code:"Space",windowsVirtualKeyCode:32});
+    }
+    await until("document.querySelector('.voice-toggle[aria-pressed=true]') && window.voiceFixture.captures===1");
+    assert.equal(await evaluate("document.querySelector('.composer-row textarea').value"),draft);
+    assert.deepEqual(await evaluate("window.voiceFixture.submissions"),[]);
+    await capture("composer-voice-active");
+    await click(".voice-toggle");
+    await until("document.querySelector('.voice-toggle[aria-pressed=false]') && window.voiceFixture.releases===1");
+    const final=await evaluate(`({
+      draft:document.querySelector('.composer-row textarea').value,
+      toggles:window.voiceFixture.toggles,
+      captures:window.voiceFixture.captures,
+      releases:window.voiceFixture.releases,
+      submissions:window.voiceFixture.submissions,
+    })`);
+    assert.equal(final.draft,draft);
+    assert.deepEqual(final.toggles.map(toggle=>toggle.on),[true,false]);
+    assert.ok(final.toggles[0].id);
+    assert.equal(final.toggles[0].id,final.toggles[1].id);
+    assert.equal(final.captures,1);
+    assert.equal(final.releases,1);
+    assert.deepEqual(final.submissions,[]);
+    await capture("composer-voice-inactive");
+    return {initial,final};
+  });
 
   for(const [width,height] of [[760,520],[1000,700]]) {
     for(const count of [4,6]) {
