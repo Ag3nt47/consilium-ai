@@ -1884,7 +1884,7 @@ mod tests {
 
         // Mirror → owner: a reply typed on the mirror, deleted there while the owner was offline.
         let store = owner.store.clone();
-        let _ = owner.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>| {
+        let _ = owner.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>, _trigger| {
             store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
         }));
         let (shown, payload) = mirror.reply(&local, "and this", &[]).unwrap();
