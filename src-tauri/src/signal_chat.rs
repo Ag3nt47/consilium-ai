@@ -43,7 +43,7 @@ pub mod notice {
         "Consilium: Sorry, your message couldn't be added to the chat. Please send it again, or open Consilium on the computer.";
     /// There is no conversation to post into.
     pub const NO_CONVERSATION: &str =
-        "Consilium: Your message arrived, but there is no conversation open in Consilium. Start one on the computer, then send it again.";
+        "Consilium: Your message arrived. Open a conversation owned by this computer in Consilium, then send it again.";
     /// Signal reconnected after Consilium started or restarted.
     pub const BACK_ONLINE: &str =
         "Consilium: Back online. Messages you send here reach the council again.";
@@ -373,7 +373,7 @@ pub fn outbound_text(e: &Event) -> Option<String> {
     let name = match e.sender.as_str() {
         "human" => {
             // A message received from Signal should not be echoed back to the phone
-            if e.via.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("signal")) {
+            if received_from_signal(e) {
                 return None;
             }
             "You".to_string()
@@ -734,8 +734,6 @@ struct Outbox {
     /// Cursors for active conversations: conversation ID -> highest seq mirrored.
     cursors: HashMap<String, u64>,
     retry_after: HashMap<String, Instant>,
-    /// Human events Consilium created from phone messages, and where each came from.
-    origins: HashMap<String, Origin>,
     /// One in-progress notice per active command, discarded when its claim is released.
     running_notices: HashSet<String>,
 }
@@ -957,9 +955,9 @@ fn receive_from_watchdog_inbox(_data: Option<&Path>, _cfg: &BridgeConfig, direct
     direct
 }
 
-/// The conversation phone messages are posted to: the first local one, else the first of any.
+/// Use a conversation this bridge owns so its incoming Signal group is recorded with the message.
 fn signal_conversation<T>(convs: &[T], id: impl Fn(&T) -> &str) -> Option<&T> {
-    convs.iter().find(|c| !crate::peer_sync::is_mirror(id(c))).or_else(|| convs.first())
+    convs.iter().find(|c| !crate::peer_sync::is_mirror(id(c)))
 }
 
 /// The immediate receipt uses the current council switches, local power and PeerLink state, and
@@ -1074,14 +1072,8 @@ fn deliver(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox, msg: Inco
     if text.is_empty() && attachments.is_empty() {
         return Some(notice::NOT_POSTED.to_string());
     }
-    match engine.send_via(&conv.id, &text, attachments, targets, 1, Some("Signal")) {
-        Ok(e) => {
-            out.origins.insert(e.id.clone(), msg.origin);
-            if out.origins.len() > 500 {
-                out.origins.clear();
-            }
-            posting_follow_up(decision, &e.to)
-        }
+    match engine.send_signal_message(&conv.id, &text, attachments, targets, &msg.group) {
+        Ok(e) => posting_follow_up(decision, &e.to),
         Err(e) => {
             eprintln!("signal chat: couldn't post the phone message: {e}");
             Some(notice::NOT_POSTED.to_string())
@@ -1135,14 +1127,10 @@ fn forward_with(
             }
         };
         let mut through = cursor;
-        let mut last_human: Option<&Event> = events.iter().rev().find(|e| e.seq <= cursor && e.sender == "human");
         for e in events.iter().filter(|e| e.seq > cursor) {
-            if e.sender == "human" {
-                last_human = Some(e);
-            }
             // Files attached in the app (by you or an AI) go to the phone with the message; files
             // that came from the phone aren't sent back.
-            let from_phone = e.via.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("signal"));
+            let from_phone = received_from_signal(e);
             let dir = store.files_dir(&conv.id);
             let files: Vec<String> = if from_phone {
                 vec![]
@@ -1155,7 +1143,11 @@ fn forward_with(
                     .collect()
             };
             let outcome = signal_text::command_outcome(e);
-            let command = outcome.and_then(|(id, index, _)| find_command(&events, id, index));
+            let command = outcome.and_then(|(id, index, _)| command_result_source(&events, e, id, index));
+            if outcome.is_none() && e.sender == "human" && command_report_text(&e.text) {
+                through = e.seq;
+                continue;
+            }
             let text = match outcome.map(|(_, index, status)| status.notice(command.map(|(_, shell)| shell), index))
                 .or_else(|| outbound_text(e)) {
                 Some(t) => t,
@@ -1169,20 +1161,7 @@ fn forward_with(
                     continue;
                 }
             };
-            // Keep replies in the group that asked. The council group is the default for
-            // desktop messages and for mirrored conversations with no local origin record.
-            let origin = match command {
-                Some((suggestion, _)) => command_origin(&events, suggestion, &out.origins),
-                None => request_for_reply(&events, e).or(last_human).and_then(|request| {
-                    match signal_text::command_outcome(request)
-                        .and_then(|(id, index, _)| find_command(&events, id, index))
-                    {
-                        Some((suggestion, _)) => command_origin(&events, suggestion, &out.origins),
-                        None => out.origins.get(&request.id),
-                    }
-                }),
-            };
-            if let Some(group) = outbound_group(groups, origin) {
+            if let Some(group) = reply_group(&events, e, groups) {
                 match send(group, &text, &files) {
                     Ok(()) => {
                         out.cursors.insert(conv.id.clone(), e.seq);
@@ -1196,6 +1175,7 @@ fn forward_with(
                 }
                 return;
             }
+            eprintln!("signal chat: withheld a message with no verified destination (event {}).", e.id);
             through = e.seq;
         }
         out.cursors.insert(conv.id.clone(), newest);
@@ -1217,8 +1197,7 @@ fn forward_with(
             {
                 continue;
             }
-            let origin = command_origin(&events, suggestion, &out.origins);
-            let Some(group) = outbound_group(groups, origin) else { continue };
+            let Some(group) = reply_group(&events, suggestion, groups) else { continue };
             let text = signal_text::CommandStatus::InProgress.notice(Some(shell), index);
             match send(group, &text, &[]) {
                 Ok(()) => { out.running_notices.insert(key.clone()); }
@@ -1233,34 +1212,83 @@ fn forward_with(
 }
 
 fn find_command<'a>(events: &'a [Event], id: &str, index: usize) -> Option<(&'a Event, crate::runcmd::Shell)> {
-    let suggestion = events.iter().find(|e| e.id == id && e.sender != "human" && matches!(e.kind.as_str(), "message" | "error"))?;
-    let block = crate::runcmd::fenced_blocks(&suggestion.text).into_iter().nth(index)?;
-    if !block.closed { return None; }
-    Some((suggestion, crate::runcmd::shell_for(&block.lang)?))
+    let suggestion = events.iter().find(|e| e.id == id)?;
+    command_shell(suggestion, index).map(|shell| (suggestion, shell))
 }
 
-fn command_origin<'a>(events: &[Event], suggestion: &Event, origins: &'a HashMap<String, Origin>) -> Option<&'a Origin> {
-    request_for_reply(events, suggestion).or_else(|| events.iter().rev()
-        .find(|e| e.seq < suggestion.seq && e.sender == "human" && signal_text::command_outcome(e).is_none())
-    ).and_then(|e| origins.get(&e.id))
-}
-
-fn request_for_reply<'a>(events: &'a [Event], reply: &Event) -> Option<&'a Event> {
-    if reply.sender == "human" || reply.sender == crate::council::CONSILIUM
-        || !matches!(reply.kind.as_str(), "message" | "error") || reply.seen.is_empty()
-    {
+fn command_shell(suggestion: &Event, index: usize) -> Option<crate::runcmd::Shell> {
+    if suggestion.sender == "human" || !matches!(suggestion.kind.as_str(), "message" | "error") {
         return None;
     }
-    events.iter().rev().find(|e| e.seq < reply.seq && e.sender == "human"
-        && e.kind == "message" && reply.seen.contains(&e.id))
+    let block = crate::runcmd::fenced_blocks(&suggestion.text).into_iter().nth(index)?;
+    if !block.closed { return None; }
+    crate::runcmd::shell_for(&block.lang)
 }
 
-fn outbound_group<'a>(groups: &'a bridge::SignalGroups, origin: Option<&Origin>) -> Option<&'a str> {
-    let group = match origin {
-        Some(Origin::Agent(agent)) => groups.agents.get(agent)?,
-        _ => &groups.main,
+fn trigger_event<'a>(events: &'a [Event], trigger: &str) -> Option<&'a Event> {
+    if trigger.starts_with("ev:") {
+        events.iter().find(|e| e.source_event.as_deref() == Some(trigger))
+    } else {
+        events.iter().find(|e| e.id == trigger)
+    }
+}
+
+fn command_result_source<'a>(
+    events: &'a [Event],
+    receipt: &Event,
+    id: &str,
+    index: usize,
+) -> Option<(&'a Event, crate::runcmd::Shell)> {
+    let Some(trigger) = receipt.trigger.as_deref() else {
+        // Local denial and crash-recovery notices still carry the exact local command reference.
+        return (receipt.via.is_none() && receipt.source_event.is_none())
+            .then(|| find_command(events, id, index)).flatten();
     };
-    (!group.is_empty()).then_some(group.as_str())
+    let suggestion = trigger_event(events, trigger)?;
+    let source_id = suggestion.source_event.as_deref()
+        .and_then(|source| source.strip_prefix("ev:"))
+        .and_then(|source| source.rsplit_once('/'))
+        .map(|(_, id)| id);
+    if suggestion.id != id && source_id != Some(id) {
+        return None;
+    }
+    command_shell(suggestion, index).map(|shell| (suggestion, shell))
+}
+
+fn received_from_signal(event: &Event) -> bool {
+    event.via.as_deref().is_some_and(|via| via.eq_ignore_ascii_case("signal"))
+}
+
+fn command_report_text(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with(crate::autocontinue::RAN) || text.starts_with(crate::autocontinue::DENIED)
+}
+
+/// Trace the recorded dispatch and any command receipts back to a known ingress event.
+fn reply_group<'a>(events: &'a [Event], reply: &'a Event, groups: &'a bridge::SignalGroups) -> Option<&'a str> {
+    let mut event = reply;
+    let mut visited = HashSet::new();
+    while visited.insert(event.id.as_str()) {
+        if let Some((id, index, _)) = signal_text::command_outcome(event) {
+            event = command_result_source(events, event, id, index)?.0;
+        } else if let Some(trigger) = event.trigger.as_deref() {
+            event = trigger_event(events, trigger)?;
+        } else if event.sender == "human" && event.kind == "message" {
+            if received_from_signal(event) {
+                let group = event.signal_group.as_deref().filter(|group| !group.is_empty())?;
+                return (group == groups.main || groups.agents.values().any(|candidate| candidate == group))
+                    .then_some(group);
+            }
+            return (event.via.is_none()
+                && event.source_event.is_none()
+                && event.signal_group.is_none()
+                && !command_report_text(&event.text)
+                && !groups.main.is_empty()).then_some(groups.main.as_str());
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1363,31 +1391,34 @@ mod tests {
     #[test]
     fn phone_delivery_uses_the_requesting_group_and_only_sends_prose_and_run_status() {
         use crate::runcmd::{self, Outcome};
+        use crate::store::DeliveryContext;
         use std::cell::RefCell;
 
         let root = std::env::temp_dir().join(format!("consilium-signal-output-{}", uuid::Uuid::new_v4()));
         let store = crate::store::Store::new(root.join("conversations")).unwrap();
         let conv = store.create("Signal fixture").unwrap();
-        let prompt = store.append_with_attachments_via(&conv.id, vec!["claude".into()], "Check service health", vec![], Some("Signal")).unwrap();
+        let prompt = store.append_human_with_context(
+            &conv.id, vec!["claude".into()], "Check service health", vec![], Some("Signal"), None,
+            DeliveryContext { signal_group: Some("CLAUDE=".into()), ..Default::default() },
+        ).unwrap();
         let groups = groups();
         let mut out = Outbox::default();
-        out.origins.insert(prompt.id.clone(), Origin::Agent("claude".into()));
         let frames = RefCell::new(Vec::new());
         let deliver = |group: &str, text: &str, files: &[String]| {
             frames.borrow_mut().push(group_send_params(group, text, files));
             Ok(())
         };
         forward_with(&store, &root, &groups, &mut out, deliver);
-        let follow_up = store.append_with_attachments_via(
-            &conv.id, vec![], "A different question in the Council group", vec![], Some("Signal"),
+        store.append_human_with_context(
+            &conv.id, vec![], "A different question in the Council group", vec![], Some("Signal"), None,
+            DeliveryContext { signal_group: Some("MAIN=".into()), ..Default::default() },
         ).unwrap();
-        out.origins.insert(follow_up.id, Origin::Council);
         let tag = ["powershell", "sh"].into_iter().find(|tag| {
             runcmd::check(&runcmd::Block { lang: (*tag).into(), code: "echo fixture".into(), closed: true }).is_ok()
         }).expect("one of the built-in shells is available");
         let source = format!("Checking health.\n```{tag}\n# private script label\necho private_script\n```\nReady to check.");
-        let suggestion = store.append_answer_about(
-            &conv.id, "claude", vec![], &source, None, vec![prompt.id],
+        let suggestion = store.append_answer_with_trigger(
+            &conv.id, "claude", vec![], &source, None, vec![], Some(prompt.id),
         ).unwrap();
         let (_, _, guard) = runcmd::take(&store.load(&conv.id).unwrap(), &suggestion.id, 0).unwrap();
         forward_with(&store, &root, &groups, &mut out, deliver);
@@ -1400,25 +1431,94 @@ mod tests {
 
         let outcome = Outcome { code: Some(0), output: "private execution result".into(), elapsed: Duration::from_secs(1), timed_out: false };
         let report = runcmd::report("Claude", &suggestion.id, 0, &outcome, true);
-        let result = store.append(&conv.id, "human", "message", vec!["claude".into()], &report).unwrap();
+        let result = store.append_human_with_context(
+            &conv.id, vec!["claude".into()], &report, vec![], None, None,
+            DeliveryContext { trigger: Some(suggestion.id.clone()), ..Default::default() },
+        ).unwrap();
         drop(guard);
         forward_with(&store, &root, &groups, &mut out, deliver);
-        store.append(&conv.id, "claude", "message", vec![], "Health check finished.").unwrap();
+        let follow_up = format!("Health check finished.\n```{tag}\necho private_again\n```");
+        let chained = store.append_answer_with_trigger(
+            &conv.id, "claude", vec![], &follow_up, None, vec![], Some(result.id.clone()),
+        ).unwrap();
+        forward_with(&store, &root, &groups, &mut out, deliver);
+        let chained_report = runcmd::report("Claude", &chained.id, 0, &outcome, false);
+        store.append_human_with_context(
+            &conv.id, vec!["claude".into()], &chained_report, vec![], None, None,
+            DeliveryContext { trigger: Some(chained.id), ..Default::default() },
+        ).unwrap();
         forward_with(&store, &root, &groups, &mut out, deliver);
 
         let payloads = frames.into_inner();
-        assert_eq!(payloads.len(), 4);
+        assert_eq!(payloads.len(), 5);
         assert!(payloads.iter().all(|params| params["groupId"] == "CLAUDE="));
         assert_eq!(payloads[0]["message"], "Claude: Checking health.\nReady to check.");
         assert!(payloads[1]["message"].as_str().unwrap().ends_with("was accepted and is in progress."));
         assert!(payloads[2]["message"].as_str().unwrap().ends_with("succeeded."));
         assert_eq!(payloads[3]["message"], "Claude: Health check finished.");
+        assert!(payloads[4]["message"].as_str().unwrap().ends_with("succeeded."));
         assert!(!payloads.iter().any(|params| params["message"].as_str().unwrap().contains("private")));
         let events = store.load(&conv.id).unwrap();
         assert!(events.iter().any(|event| event.id == suggestion.id && event.text == source));
         assert!(events.iter().any(|event| event.id == result.id && event.text == report));
         drop(store);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn queued_reply_never_uses_another_groups_receipt_or_a_legacy_read_receipt() {
+        let groups = groups();
+        let branch = |start, group: &str| {
+            let mut request = ev(start, "human", "message", "Check service", vec![]);
+            request.via = Some("Signal".into());
+            request.signal_group = Some(group.into());
+            let mut command = ev(start + 1, "claude", "message", "```sh\necho fixture\n```", vec![]);
+            command.trigger = Some(request.id.clone());
+            let report = crate::runcmd::report("Claude", &command.id, 0, &crate::runcmd::Outcome {
+                code: Some(0), output: String::new(), elapsed: Duration::ZERO, timed_out: false,
+            }, false);
+            let mut result = ev(start + 2, "human", "message", &report, vec![]);
+            result.trigger = Some(command.id.clone());
+            [request, command, result]
+        };
+        for reversed in [false, true] {
+            let [a, command_a, mut result_a] = branch(1, "CLAUDE=");
+            let [b, command_b, mut result_b] = branch(4, "MAIN=");
+            (result_a.seq, result_b.seq) = if reversed { (6, 7) } else { (7, 6) };
+            let mut reply = ev(8, "claude", "message", "Reply to A", vec![]);
+            reply.trigger = Some(result_a.id.clone());
+            let mut events = vec![a, b, command_a, command_b, result_a, result_b];
+            events.sort_by_key(|e| e.seq);
+            assert_eq!(reply_group(&events, &reply, &groups), Some("CLAUDE="));
+            reply.seen = reply.trigger.take().into_iter().collect();
+            assert_eq!(reply_group(&events, &reply, &groups), None);
+        }
+    }
+
+    #[test]
+    fn mirrored_trigger_resolves_exact_source_and_requires_a_configured_group() {
+        let mut ingress = ev(10, "human", "message", "Origin", vec![]);
+        ingress.via = Some("Signal".into());
+        ingress.signal_group = Some("CLAUDE=".into());
+        ingress.source_event = Some("ev:node-a/root-id".into());
+        let mut suggestion = ev(11, "claude", "message", "```sh\necho fixture\n```", vec![]);
+        suggestion.source_event = Some("ev:node-b/suggestion-id".into());
+        suggestion.trigger = ingress.source_event.clone();
+        let report = crate::runcmd::report("Claude", "suggestion-id", 0, &crate::runcmd::Outcome {
+            code: Some(0), output: String::new(), elapsed: Duration::ZERO, timed_out: false,
+        }, false);
+        let mut receipt = ev(12, "human", "message", &report, vec![]);
+        receipt.trigger = suggestion.source_event.clone();
+        let mut reply = ev(13, "claude", "message", "After run", vec![]);
+        reply.trigger = Some(receipt.id.clone());
+        let mut events = vec![ingress, suggestion, receipt];
+        let mut groups = groups();
+        assert_eq!(reply_group(&events, &reply, &groups), Some("CLAUDE="));
+        groups.agents.insert("claude".into(), "CHANGED=".into());
+        assert_eq!(reply_group(&events, &reply, &groups), None);
+        groups.agents.insert("claude".into(), "CLAUDE=".into());
+        events[0].signal_group = None;
+        assert_eq!(reply_group(&events, &reply, &groups), None);
     }
 
     #[test]
@@ -2015,10 +2115,11 @@ mod tests {
     #[test]
     fn replies_use_one_group_and_include_the_owner_as_a_recipient() {
         let g = groups();
-        assert_eq!(outbound_group(&g, None), Some("MAIN="));
-        assert_eq!(outbound_group(&g, Some(&Origin::Council)), Some("MAIN="));
-        assert_eq!(outbound_group(&g, Some(&Origin::Agent("claude".into()))), Some("CLAUDE="));
-        assert_eq!(outbound_group(&g, Some(&Origin::Agent("unknown".into()))), None);
+        let desktop = ev(1, "human", "message", "Desktop", vec![]);
+        let mut reply = ev(2, "claude", "message", "Reply", vec![]);
+        assert_eq!(reply_group(std::slice::from_ref(&desktop), &reply, &g), None);
+        reply.trigger = Some(desktop.id.clone());
+        assert_eq!(reply_group(std::slice::from_ref(&desktop), &reply, &g), Some("MAIN="));
 
         let params = group_send_params("MAIN=", "reply", &["phone-report.pdf".into()]);
         assert_eq!(params, json!({"groupId":"MAIN=", "message":"reply", "notifySelf":true, "attachments":["phone-report.pdf"]}));

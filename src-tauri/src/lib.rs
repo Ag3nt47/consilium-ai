@@ -1875,7 +1875,7 @@ async fn run_claimed_block(
         },
         |outcome| {
             let text = runcmd::report(&prompt::label(&event.sender), &event.id, index, &outcome, edited);
-            engine.send_with(id, &text, Vec::new(), vec![event.sender.clone()], 1)
+            engine.send_command_result(id, &text, vec![event.sender.clone()], &event.id)
         },
         || reconcile_unknown_outcomes(engine, id),
     )
