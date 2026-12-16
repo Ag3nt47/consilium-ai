@@ -2,6 +2,7 @@ import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
 import { CardWriting, TypedText } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
+import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
@@ -102,6 +103,7 @@ import {
 } from "./explainability-layout.mjs";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
+const WINDOW_CONTROL = OS === "mac" && IN_APP;
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
@@ -535,7 +537,7 @@ type Decide = (key: string, request: string, requester: string, approved: boolea
 type Respond = (key: string, request: string, requester: string, response: string) => Promise<void>;
 
 /** Message text with REQUEST:, ADD_AI:, TASK:, and directive lines highlighted, with decision controls when supplied. */
-function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, reveal = false, writing = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; reveal?: boolean; writing?: boolean }) {
+function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, reveal = false, writing = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; reveal?: boolean; writing?: boolean }) {
   const text = event.text;
   const lines = text.split("\n");
   const fences = fencedBlocks(text);
@@ -560,6 +562,8 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         if (fi !== undefined) {
           const fence = fences[fi];
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} />;
+          if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
+            actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
           const commandOutput = fence.closed && fence.lang === "text" ? output : undefined;
           const box = <CommandBox key={i} event={event} fence={fence} index={fi} reveal={reveal} writing={writing}
             output={commandOutput}
@@ -700,6 +704,13 @@ type CommandActions = {
   autoRunChat?: (eventId: string, index: number) => void;
 };
 
+type ControlActions = {
+  handled: Map<string, "allowed" | "denied">;
+  running: Set<string>;
+  allow: (eventId: string, index: number) => void;
+  deny: (eventId: string, index: number, sender: string) => void;
+};
+
 function commandRevealState(key: string, actions?: CommandActions): CommandRevealState {
   if (actions?.running.has(key)) return "running";
   const handled = actions?.handled.get(key);
@@ -711,6 +722,42 @@ function commandRunHint(code: string): string {
   return needsAdmin(code)
     ? "Your computer shows its own administrator prompt. Consilium never sees your password. Output goes back to the AI that suggested the command."
     : "Run this now in the project folder. The output goes back to the AI that suggested it.";
+}
+
+/** A single, locally requested input or screenshot operation. It never exposes an Auto-run button. */
+function ComputerControlBox({ event, fence, index, actions }: { event: ChatEvent; fence: Fence; index: number; actions?: ControlActions }) {
+  const key = `${event.id}#${index}`;
+  const label = computerControlLabel(fence.code);
+  const state = actions?.handled.get(key);
+  const running = actions?.running.has(key);
+  return (
+    <div id={commandElementId(key)} className="command-box computer-control-box">
+      <div className="command-head">
+        <span className="command-lang">Computer control · human approval required</span>
+        <span className="command-actions">
+          {state ? (
+            <span className={`request-answer ${state === "allowed" ? "approved" : "denied"}`}>
+              {state === "allowed" ? "Reviewed" : "Denied"}
+            </span>
+          ) : actions ? (
+            <>
+              <button type="button" className="btn small-btn approve" disabled={running} onClick={() => actions.allow(event.id, index)}
+                title="Choose an app, then confirm the window in the macOS dialog.">
+                {running ? "Reviewing…" : "Choose window…"}
+              </button>
+              <button type="button" className="btn small-btn deny" disabled={running} onClick={() => actions.deny(event.id, index, event.sender)}>
+                Deny
+              </button>
+            </>
+          ) : null}
+        </span>
+      </div>
+      <div className="computer-control-summary">
+        <strong>{label.title}</strong>
+        <span>{label.detail}</span>
+      </div>
+    </div>
+  );
 }
 
 /** A fenced code block. Shell blocks from an AI get Run and Deny; every block gets Copy. */
@@ -895,7 +942,8 @@ function RequestActions({ answer, pending, onDecide, onAlways, onRespond }: { an
 
 type PendingItem =
   | { kind: "request"; key: string; event: ChatEvent; text: string }
-  | { kind: "command"; key: string; event: ChatEvent; index: number; fence: Fence };
+  | { kind: "command"; key: string; event: ChatEvent; index: number; fence: Fence }
+  | { kind: "control"; key: string; event: ChatEvent; index: number; fence: Fence };
 
 function TrayCommand({ item, commands, reveal, writing }: {
   item: Extract<PendingItem, { kind: "command" }>;
@@ -933,8 +981,30 @@ function TrayCommand({ item, commands, reveal, writing }: {
   );
 }
 
+function TrayControl({ item, controls }: {
+  item: Extract<PendingItem, { kind: "control" }>;
+  controls: ControlActions;
+}) {
+  const label = computerControlLabel(item.fence.code);
+  const running = controls.running.has(item.key);
+  return (
+    <div className="request-tray-body command-tray computer-control-tray">
+      <div className="computer-control-summary"><strong>{label.title}</strong><span>{label.detail}</span></div>
+      <span className="request-actions">
+        <button type="button" className="btn small-btn approve" disabled={running} onClick={() => controls.allow(item.event.id, item.index)}
+          title="Choose an app, then confirm the window in the macOS dialog.">
+          {running ? "Reviewing…" : "Choose window…"}
+        </button>
+        <button type="button" className="btn small-btn deny" disabled={running} onClick={() => controls.deny(item.event.id, item.index, item.event.sender)}>
+          Deny
+        </button>
+      </span>
+    </div>
+  );
+}
+
 /** The waiting requests and commands, one at a time, pinned above the message box. */
-function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, onFocus, onShow, autoRun, arrivals, reveal, writing }: {
+function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, arrivals, reveal, writing }: {
   items: PendingItem[];
   index: number;
   agents: AgentInfo[];
@@ -943,6 +1013,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   decide: Decide;
   respond: Respond;
   commands: CommandActions;
+  controls: ControlActions;
   onFocus: (index: number) => void;
   onShow: (item: PendingItem) => void;
   /** Auto-run is on (for every chat or this one): start minimized, since boxes run by themselves. */
@@ -965,7 +1036,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
           {items.length} waiting
         </span>
         <span className="request-tray-from">
-          {item.kind === "request" ? "Request" : "Command"} {index + 1} of {items.length} · from {from}
+          {item.kind === "request" ? "Request" : item.kind === "control" ? "Computer control" : "Command"} {index + 1} of {items.length} · from {from}
         </span>
         <span className="spacer" />
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index - 1)} title="Previous waiting request" aria-label="Previous request">‹</button>
@@ -993,6 +1064,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
           {(active) => <TrayCommand item={item} commands={commands} reveal={active} writing={writing} />}
         </RevealOnArrival>
       )}
+      {!collapsed && item.kind === "control" && <TrayControl item={item} controls={controls} />}
     </div>
   );
 }
@@ -3776,9 +3848,38 @@ export default function App() {
       api.send(current, deniedText(senderName(sender, agents), eventId, index), to, 1).catch((e) => setError(String(e)));
     },
   }), [ranCommands, busyCommands, commandOutcomes, commandCollapse, eventsById, current, members, agents, council?.auto_run_commands, chatAutoRun]);
+  const [runningControls, setRunningControls] = useState<Set<string>>(() => new Set());
+  const handledControls = useMemo(() => handledComputerControls(events), [events]);
+  const controlActions = useMemo<ControlActions>(() => ({
+    handled: handledControls,
+    running: runningControls,
+    allow: (eventId: string, index: number) => {
+      if (!current) return;
+      const key = `${eventId}#${index}`;
+      setError(null);
+      setRunningControls((running) => new Set(running).add(key));
+      api.runComputerControl(current, eventId, index)
+        .catch((error) => setError(String(error)))
+        .finally(() => setRunningControls((running) => {
+          const next = new Set(running);
+          next.delete(key);
+          return next;
+        }));
+    },
+    deny: (eventId: string, index: number, sender: string) => {
+      if (!current) return;
+      setError(null);
+      const to = members.some((member) => member.id === sender) ? [sender] : [];
+      api.send(current, deniedComputerControl(senderName(sender, agents), eventId, index), to, 1).catch((error) => setError(String(error)));
+    },
+  }), [handledControls, runningControls, current, members, agents]);
   const answered = useMemo(() => answeredRequests(events), [events]);
   const unanswered = useMemo(() => pendingRequests(events, answered, requestFloor), [events, answered, requestFloor]);
   const unansweredCmds = useMemo(() => pendingCommands(events, ranCommands, requestFloor, OS), [events, ranCommands, requestFloor]);
+  const unansweredControls = useMemo(
+    () => WINDOW_CONTROL ? pendingComputerControls(events, handledControls, requestFloor) : [],
+    [events, handledControls, requestFloor],
+  );
 
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
@@ -3786,7 +3887,8 @@ export default function App() {
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);
     const cmd = new Set(unansweredCmds);
-    if (!req.size && !cmd.size) return [];
+    const control = new Set(unansweredControls);
+    if (!req.size && !cmd.size && !control.size) return [];
     const out: PendingItem[] = [];
     // Anything older than a day has gone stale: it stays in the chat, with its buttons, but leaves
     // the tray, so the tray holds what still matters.
@@ -3806,12 +3908,13 @@ export default function App() {
       fencedBlocks(e.text).forEach((fence, index) => {
         if (requestFloor !== null && e.seq <= requestFloor) return;
         const key = `${e.id}#${index}`;
+        if (control.has(key)) found.push([fence.start, { kind: "control", key, event: e, index, fence }]);
         if (cmd.has(key) && !hiddenFromTray(key, backendRunning, runningCommands)) found.push([fence.start, { kind: "command", key, event: e, index, fence }]);
       });
       found.sort((a, b) => a[0] - b[0]).forEach(([, item]) => out.push(item));
     }
     return out;
-  }, [events, unanswered, unansweredCmds, requestFloor, autoApproves, backendRunning, runningCommands, trayExpiryTick]);
+  }, [events, unanswered, unansweredCmds, unansweredControls, requestFloor, autoApproves, backendRunning, runningCommands, trayExpiryTick]);
   const hasPendingTrayItems = pendingItems.length > 0;
   useEffect(() => {
     if (!hasPendingTrayItems) return;
@@ -4986,7 +5089,7 @@ export default function App() {
                     {e.attachments && e.attachments.length > 0 && (
                       current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
                     )}
-                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} reveal={active} writing={active && cardWriting} />
+                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} />
                     {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
                       <TaskOwnership ids={thinkingIds} objective={taskObjective(e.text)} agents={agents} />
                     )}
@@ -5011,7 +5114,7 @@ export default function App() {
                   data-reveal-speaker={e.kind === "system" || e.sender === "consilium" ? "system" : e.sender === "human" ? "human" : "ai"}>
                   <CardReveal>
                     {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
-                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} reveal={active} writing={active && cardWriting} />
+                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} />
                     ) : <NoteBody text={e.text} agents={agents} writing={active && cardWriting} />}
                   </CardReveal>
                 </div>
@@ -5082,6 +5185,7 @@ export default function App() {
               decide={decide}
               respond={respondToRequest}
               commands={commandActions}
+              controls={controlActions}
               onFocus={focusTray}
               onShow={showInChat}
               autoRun={!!council?.auto_run_commands || chatAutoRun}
