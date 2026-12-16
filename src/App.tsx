@@ -62,7 +62,7 @@ import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
-import { UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
+import { FOLDER_HOVER_CLOSE_MS, FOLDER_HOVER_OPEN_MS, UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
 import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
@@ -1173,31 +1173,73 @@ function resetTime(ts: number): string {
   return d.toDateString() === new Date().toDateString() ? time : `${day(d)} ${time}`;
 }
 
-/** One compact folder button expands the three controls that used to crowd each council card. */
-function CouncilControlTree({ agent, children, onClose }: { agent: AgentInfo; children: React.ReactNode; onClose: () => void }) {
-  const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+/** Hovering the card previews its settings. Activating the member name opens them for interaction. */
+function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
+  agent: AgentInfo;
+  card: React.RefObject<HTMLDivElement | null>;
+  children: React.ReactNode;
+  onClose?: () => void;
+  pickerOpen?: boolean;
+}) {
+  const [mode, setMode] = useState<"hover" | "active" | null>(null);
+  const [position, setPosition] = useState<{ left: number; top: number; side: "left" | "right" } | null>(null);
+  const panelId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const focusOnOpen = useRef(false);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
+
+  const clearTimer = useCallback(() => window.clearTimeout(timer.current), []);
   const close = useCallback(() => {
-    setOpen(false);
-    onClose();
-  }, [onClose]);
+    clearTimer();
+    focusOnOpen.current = false;
+    setMode(null);
+    setPosition(null);
+    onCloseRef.current?.();
+  }, [clearTimer]);
 
   const place = useCallback(() => {
-    const rect = trigger.current?.getBoundingClientRect();
-    if (!rect) return;
+    const rect = card.current?.getBoundingClientRect();
+    if (!rect || !trigger.current) return;
     const width = Math.min(244, window.innerWidth - 24);
     const height = panel.current?.getBoundingClientRect().height ?? 170;
-    const left = rect.right + 8 + width <= window.innerWidth - 10
-      ? rect.right + 8
-      : Math.max(10, rect.left - width - 8);
-    const top = Math.max(10, Math.min(rect.top - 4, window.innerHeight - height - 10));
-    setPosition({ left, top });
-  }, []);
+    const side = rect.right + 8 + width <= window.innerWidth - 12 ? "right" : "left";
+    const left = side === "right" ? rect.right + 8 : Math.max(12, rect.left - width - 8);
+    const top = Math.max(12, Math.min(rect.top, window.innerHeight - height - 12));
+    setPosition((previous) => previous?.left === left && previous.top === top && previous.side === side
+      ? previous : { left, top, side });
+  }, [card]);
+
+  const leave = useCallback((event: { pointerType: string; relatedTarget: EventTarget | null }) => {
+    if (event.pointerType === "touch") return;
+    clearTimer();
+    if (mode !== "hover") return;
+    const next = event.relatedTarget;
+    if (next instanceof Node && (card.current?.contains(next) || panel.current?.contains(next))) return;
+    timer.current = window.setTimeout(close, FOLDER_HOVER_CLOSE_MS);
+  }, [card, clearTimer, close, mode]);
+
+  useEffect(() => {
+    const element = card.current;
+    if (!element) return;
+    const enter = (event: PointerEvent) => {
+      if (event.pointerType === "touch") return;
+      clearTimer();
+      if (!mode) timer.current = window.setTimeout(() => setMode("hover"), FOLDER_HOVER_OPEN_MS);
+    };
+    element.addEventListener("pointerenter", enter);
+    element.addEventListener("pointerleave", leave);
+    return () => {
+      clearTimer();
+      element.removeEventListener("pointerenter", enter);
+      element.removeEventListener("pointerleave", leave);
+    };
+  }, [card, clearTimer, leave, mode]);
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!mode) return;
     place();
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
@@ -1205,61 +1247,77 @@ function CouncilControlTree({ agent, children, onClose }: { agent: AgentInfo; ch
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [open, place]);
+  }, [mode, place]);
+
+  useLayoutEffect(() => {
+    if (!position || !panel.current) return;
+    place();
+    if (!focusOnOpen.current) return;
+    focusOnOpen.current = false;
+    panel.current.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+  }, [mode, place, position]);
 
   useEffect(() => {
-    if (!open) return;
-    const onDown = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (target instanceof Element && target.closest(".picker-popover")) return;
-      if (!trigger.current?.contains(target) && !panel.current?.contains(target)) close();
+    if (!mode) return;
+    const dismissOutside = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof Element) || target.closest(".picker-popover")) return;
+      if (!card.current?.contains(target) && !panel.current?.contains(target)) close();
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        close();
-        trigger.current?.focus();
-      }
+      if (event.key !== "Escape" || pickerOpen) return;
+      const restoreFocus = panel.current?.contains(document.activeElement);
+      close();
+      if (restoreFocus) trigger.current?.focus();
     };
-    window.addEventListener("mousedown", onDown);
+    window.addEventListener("pointerdown", dismissOutside);
+    if (mode === "active") window.addEventListener("focusin", dismissOutside);
     window.addEventListener("keydown", onKey);
     return () => {
-      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("pointerdown", dismissOutside);
+      window.removeEventListener("focusin", dismissOutside);
       window.removeEventListener("keydown", onKey);
     };
-  }, [open, close]);
+  }, [mode, card, close, pickerOpen]);
 
   return (
-    <div className="council-box-controls">
+    <>
       <button
         ref={trigger}
         type="button"
-        className="council-control-trigger"
-        aria-label={`Open actions for ${agent.name}`}
-        aria-expanded={open}
-        aria-haspopup="menu"
-        title={`Open ${agent.name} controls`}
+        className="council-name-trigger"
+        aria-label={`${agent.name} settings`}
+        aria-expanded={!!mode}
+        aria-controls={position ? panelId : undefined}
         onClick={() => {
-          if (open) close();
-          else setOpen(true);
+          clearTimer();
+          if (mode === "active") close();
+          else {
+            focusOnOpen.current = true;
+            setMode("active");
+          }
         }}
       >
-        <span className="council-control-folder" aria-hidden="true">▣</span>
-        <span className="council-control-chevron" aria-hidden="true">‹</span>
+        {agent.name}
       </button>
-      {open && position && createPortal(
+      {mode && position && createPortal(
         <div
           ref={panel}
-          className="council-control-panel folder-panel"
-          style={{ position: "fixed", left: position.left, top: position.top, zIndex: 70 }}
+          className="council-control-popover"
+          data-side={position.side}
+          style={{ left: position.left, top: position.top }}
+          onPointerEnter={clearTimer}
+          onPointerLeave={leave}
+          onPointerDown={() => { if (mode === "hover") setMode("active"); }}
         >
-          <div className="folder-panel-head">{agent.name} controls</div>
-          <div className="council-control-list" role="menu" aria-label={`${agent.name} controls`}>
-            {children}
+          <div id={panelId} className="council-control-panel folder-panel" role="group" aria-label={`${agent.name} settings`}>
+            <div className="folder-panel-head"><CardWriting text={`${agent.name} settings`} enabled={document.documentElement.dataset.effects !== "off"} delay={150} /></div>
+            <div className="council-control-list">{children}</div>
           </div>
         </div>,
         document.body,
       )}
-    </div>
+    </>
   );
 }
 
@@ -1278,6 +1336,7 @@ function AgentDot({
   onError,
   conversation,
   onControlsClose,
+  pickerOpen,
 }: {
   agent: AgentInfo;
   onSetup: (a: AgentInfo) => void;
@@ -1294,11 +1353,13 @@ function AgentDot({
   isFrozen?: boolean;
   /** Share of the whole PC (0-100) this AI's processes are using right now; undefined when none run. */
   load?: number;
-  /** Stop/start, model and access buttons, drawn inside the card's right edge. */
+  /** Stop/start, model and access buttons in the member settings panel. */
   controls?: React.ReactNode;
   /** Clears any nested picker state when the card's control tree closes. */
   onControlsClose?: () => void;
+  pickerOpen?: boolean;
 }) {
+  const card = useRef<HTMLDivElement>(null);
   const state = agentState(agent);
   const localOffline = isLocalOffline(agent);
   const exhausted = isExhausted(agent);
@@ -1319,12 +1380,13 @@ function AgentDot({
     : agent.hint || `${agent.tool} ${agent.version ?? ""}`;
   return (
     <div
+      ref={card}
       className={`agent agent-${agent.id}${exhausted ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
     >
       <span className={`dot ${dotClass}`} />
       <span className="agent-name">
-        {agent.name}
+        {controls ? <CouncilControlTree agent={agent} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
         {exhausted && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
             Exhausted
@@ -1410,7 +1472,6 @@ function AgentDot({
         {agent.model && <span className="model-tag" style={{ color: "#3b82f6" }}> · {agent.model}</span>}
         {agent.access !== "chat" && <span className="access-tag"> · {ACCESS_LEVELS.find((l) => l.id === agent.access)?.name}</span>}
       </span>
-      {controls && <CouncilControlTree agent={agent} onClose={onControlsClose ?? (() => undefined)}>{controls}</CouncilControlTree>}
     </div>
   );
 }
@@ -4401,6 +4462,7 @@ export default function App() {
                   isWorking={isWorking}
                   isFrozen={isFrozen}
                   load={agentLoad}
+                  pickerOpen={openModelPicker === a.id || openAccessPicker === a.id}
                   onControlsClose={() => {
                     setOpenModelPicker(null);
                     setOpenAccessPicker(null);
@@ -4409,7 +4471,6 @@ export default function App() {
                   controls={<>
                   <button
                     type="button"
-                    role="menuitem"
                     className="council-control-action power"
                     disabled={!current}
                     onClick={() => void toggleOn(a.id)}
@@ -4426,7 +4487,6 @@ export default function App() {
 
                   <button
                     type="button"
-                    role="menuitem"
                     className="council-control-action model-picker-btn"
                     onClick={(e) => toggleModelPicker(a.id, e.currentTarget)}
                     title={`Model: ${a.model || "Default"} (click to choose model)`}
@@ -4442,7 +4502,6 @@ export default function App() {
 
                   <button
                     type="button"
-                    role="menuitem"
                     className="council-control-action access-picker-btn"
                     onClick={(e) => toggleAccessPicker(a.id, e.currentTarget)}
                     title={`Access: ${ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access} (click to choose access level)`}

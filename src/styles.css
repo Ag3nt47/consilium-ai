@@ -4789,7 +4789,7 @@ button.attachment {
    outline and glow; the negative margin keeps the cards where they were. */
 .sidebar .agent-list { padding: 4px; margin: -4px; }
 .sidebar .agent-list.scrolls { padding-right: 7px; }
-.sidebar .agent:hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) { box-shadow: 0 0 0 1px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 70%, transparent), 0 0 4px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 45%, transparent); }
+.sidebar .agent:hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button:not(.council-name-trigger), textarea, input, select):hover)) { box-shadow: 0 0 0 1px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 70%, transparent), 0 0 4px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 45%, transparent); }
 .conversations { min-height: min(56px, 8vh); }
 @media (max-height: 820px) {
   .sidebar { gap: 8px; padding-top: 10px; padding-bottom: 10px; }
@@ -5192,43 +5192,59 @@ button.attachment {
 .autorun-dialog { max-width: 540px; margin: 16px; padding: 20px 22px; border-radius: 10px; background: #1f1f1f; color: #f5f5f5; border: 2px solid #d92d20; }
 .autorun-dialog h3 { margin: 0 0 10px; color: #f04438; }
 .autorun-buttons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
-/* Council card controls (stop/start, model, access) sit inside the card's right edge, so
-   every card uses the sidebar's full width instead of leaving a column of buttons beside it. */
-.agent.has-controls { position: relative; padding-right: 24px; min-height: 34px; }
-.sidebar:not([data-fit="0"]) .agent.has-controls { padding-right: 22px; }
-.council-box-controls {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  z-index: 32;
-}
-.council-control-trigger {
-  display: grid;
-  grid-template-columns: 1fr;
-  place-items: center;
-  width: 18px;
-  min-height: 30px;
-  border: 1px solid transparent;
-  border-radius: 6px;
+/* The member name opens the same panel as hovering over its Council card. */
+.council-name-trigger {
+  max-width: 100%;
+  border: 0;
+  border-radius: 3px;
   background: transparent;
-  color: var(--muted);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
   cursor: pointer;
   padding: 0;
 }
-.council-control-trigger:hover,
-.council-control-trigger:focus-visible,
-.council-control-trigger[aria-expanded="true"] {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  outline: none;
+.council-name-trigger:is(:hover, :focus-visible, [aria-expanded="true"]) { text-decoration: underline; }
+.council-name-trigger:focus-visible { outline: 1px solid currentColor; outline-offset: -1px; }
+.council-control-popover {
+  position: fixed;
+  z-index: 70;
+  --council-line-duration: var(--chooser-line-time, 260ms);
+  --council-line-easing: var(--chooser-line-ease, ease-out);
+  --council-connector-duration: calc(var(--council-line-duration) * 0.3);
 }
-.council-control-folder { font-size: 10px; }
-.council-control-chevron { font-size: 12px; line-height: 1; transition: transform .15s ease; }
-.council-control-trigger[aria-expanded="true"] .council-control-chevron { transform: translateX(-2px); }
+.council-control-popover::before {
+  content: "";
+  position: absolute;
+  top: 1px;
+  width: 8px;
+  height: 1px;
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+  pointer-events: none;
+  animation: chooser-link-side var(--council-connector-duration) var(--council-line-easing) both;
+}
+.council-control-popover[data-side="right"]::before { right: 100%; transform-origin: left; }
+.council-control-popover[data-side="left"] { --council-clip-left: 100%; --council-clip-right: 0%; }
+.council-control-popover[data-side="left"]::before { left: 100%; transform-origin: right; }
 .folder-panel.council-control-panel {
-  width: min(244px, calc(100vw - 80px));
+  width: min(244px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
   padding: 6px;
+  animation: council-panel-open var(--council-line-duration) var(--council-line-easing) var(--council-connector-duration) backwards;
+}
+@keyframes council-panel-open {
+  0% { clip-path: inset(0 var(--council-clip-right, 100%) calc(100% - 2px) var(--council-clip-left, 0%)); }
+  45% { clip-path: inset(0 0 calc(100% - 2px) 0); border-top-color: var(--accent); }
+  100% { clip-path: inset(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .folder-panel.council-control-panel, .council-control-popover::before { animation: none; }
 }
 .council-control-list { display: grid; gap: 3px; }
 .council-control-action {
@@ -5282,7 +5298,7 @@ button.attachment {
 :is(.btn, .chip, .pv-tab, .task-pill, .conv, .system-status, textarea, select,
     input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])):hover:not(:disabled),
 .sidebar .system-status[data-active="true"],
-:is(.msg, .note, .thinking, .request, .agent):hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) {
+:is(.msg, .note, .thinking, .request, .agent):hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button:not(.council-name-trigger), textarea, input, select):hover)) {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent),
     0 0 14px color-mix(in srgb, var(--accent) 55%, transparent);
@@ -5642,7 +5658,7 @@ button.attachment {
 /* No lift on hover: a translated glass card inside the council's clipping scroller was torn by
    WebKit (right edge and lower half cut off while the pointer was over it), and its 44px drop
    shadow was clipped anyway. The glow stays small enough to fit the list's padding. */
-[data-theme="glass"] .sidebar .agent:hover:not(:has(:is(button, input, select, a):hover)) {
+[data-theme="glass"] .sidebar .agent:hover:not(:has(:is(button:not(.council-name-trigger), input, select, a):hover)) {
   border-color: var(--agent-exhausted-border, rgba(255, 255, 255, 0.28));
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.25),
