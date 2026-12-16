@@ -1657,12 +1657,23 @@ impl council::Host for RealHost {
         let shared = if local { self.memory.for_prompt_within(LOCAL_MEMORY_CHARS) } else { self.memory.for_prompt() };
         let members = settings.members.clone();
         let prompt_access = agents::prompt_access(agents::effective_kind(agent), access);
+        let conversation_files = self.store.files_dir(conv);
+        let mut files = crate::attach::files_for(&events, &conversation_files);
+        let read_attachments = if access == Access::Chat
+            && matches!(agents::effective_kind(agent), agents::Kind::ClaudeCode)
+        {
+            files.omit_dir_for_inline_text(events.iter().flat_map(|event| &event.attachments));
+            files.dir.is_some()
+        } else {
+            false
+        };
         let ctx = prompt::Context {
             members: &members,
             workspace: workspace.as_deref(),
             access: prompt_access,
             memory: shared.as_deref(),
             project_notes: notes.as_deref(),
+            read_attachments,
         };
         let mut system = prompt::system(agent.id, answer, rounds, &ctx);
         // Values that change between turns go after the transcript (see prompt::with_live_status),
@@ -1735,8 +1746,6 @@ checking what it would remove (list the folder first), so everything else still 
                 }
             }
         }
-        let conversation_files = self.store.files_dir(conv);
-        let mut files = crate::attach::files_for(&events, &conversation_files);
         let mut ws_path = workspace.map(PathBuf::from);
         // Full capacity with isolated copies on: the AI works in its own worktree of each repo.
         // A copy that can't be prepared fails safe: the AI is held to Edit access in the real
@@ -2784,6 +2793,33 @@ mod tests {
         save_board(&app, &conv, "claude", crate::tasks::Status::Blocked);
         app.from_linked(&conv, &peer, &|| true);
         assert!(!app.busy(&conv), "a dependency-blocked owner must wait");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stored_claude_read_denial_cannot_run_a_command() {
+        let (app, _term, dir) = pair(1);
+        let conv = app.store.create("Claude Chat Read denial").unwrap().id;
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        let error = app.store.append(
+            &conv,
+            "claude",
+            "error",
+            vec![],
+            "Claude couldn't answer: Claude Code denied a tool call. \
+             Access mode is Chat. Denied tools include Read.",
+        ).unwrap();
+
+        let events = app.store.load(&conv).unwrap();
+        let denial = events.iter().find(|event| event.id == error.id).unwrap();
+        assert!(crate::runcmd::fenced_blocks(&denial.text).is_empty());
+        assert!(!crate::should_auto_run_event(denial, denial.ts));
+        assert!(crate::runcmd::take(&events, &denial.id, 0).is_err());
+
+        crate::auto_run_commands(app.clone(), denial);
+        let after = app.store.load(&conv).unwrap();
+        assert!(!crate::runcmd::handled(&after, &denial.id, 0));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 
