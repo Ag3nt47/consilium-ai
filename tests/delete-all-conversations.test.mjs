@@ -12,14 +12,14 @@ test("delete-all requires two distinct confirmations before invoking the backend
   assert.match(app, /A second confirmation is required before anything is deleted/);
   assert.match(app, /Final confirmation:<\/strong> this can't be undone\. Type <strong>DELETE<\/strong> to confirm/);
   assert.match(app, /deleteAllText\.trim\(\)\.toUpperCase\(\) !== "DELETE"/);
-  assert.equal(app.match(/api\.removeAll\(\)/g)?.length, 1);
+  assert.equal(app.match(/api\.removeAll\(deleteAllOperation\.current\)/g)?.length, 1);
   const finalDialog = app.slice(app.indexOf("{deleteAllStep === 2"), app.indexOf("{showRestartModal"));
   assert.match(finalDialog, /onClick=\{deleteAllConfirmed\}/);
 });
 
 test("delete-all is a dedicated registered command with a typed API", () => {
-  assert.match(api, /removeAll: \(\) => invoke<number>\("delete_all_conversations"\)/);
-  assert.match(backend, /async fn delete_all_conversations\(state: State<'_, AppState>\) -> Result<usize, String>/);
+  assert.match(api, /removeAll: \(operationId: string\) => invoke<number>\("delete_all_conversations", \{ operationId \}\)/);
+  assert.match(backend, /async fn delete_all_conversations\(state: State<'_, AppState>, operation_id: Option<String>\) -> Result<usize, String>/);
   assert.match(backend, /delete_all_conversations,\n/);
-  assert.match(backend, /state\.engine\.stop_many_and_wait\(&ids\)\.await\?/);
+  assert.match(backend, /state\.engine\.stop_many_and_wait\(operation\.ids\(\)\)\.await\?/);
 });

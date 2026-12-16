@@ -17,6 +17,7 @@ pub mod bridge;
 pub mod cli;
 pub mod escalation;
 mod config;
+mod conversation_cleanup;
 mod customai;
 mod council;
 #[cfg(windows)]
@@ -818,11 +819,24 @@ fn deleted_message_note(stopped: bool) -> String {
 }
 
 #[tauri::command]
-async fn delete_all_conversations(state: State<'_, AppState>) -> Result<usize, String> {
-    let conversations = state.engine.store.list();
-    let ids: Vec<String> = conversations.into_iter().map(|conversation| conversation.id).collect();
-    state.engine.stop_many_and_wait(&ids).await?;
-    state.engine.store.delete_many(&ids)
+async fn delete_all_conversations(state: State<'_, AppState>, operation_id: Option<String>) -> Result<usize, String> {
+    static CLEANUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let cleanup = CLEANUP.lock().await;
+    let store = state.engine.store.clone();
+    let (mut operation, cleanup) = ui_request::blocking(move || {
+        let operation_id = operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let operation = conversation_cleanup::CleanupOperation::open(&store, "local", &operation_id)?;
+        Ok((operation, cleanup))
+    }).await?;
+    if let Some(deleted) = operation.completed() {
+        return Ok(deleted);
+    }
+    state.engine.stop_many_and_wait(operation.ids()).await?;
+    let store = state.engine.store.clone();
+    ui_request::blocking(move || {
+        let _cleanup = cleanup;
+        operation.finish(&store)
+    }).await
 }
 
 /// Voice chat changes how every AI should answer, so switching it posts a Consilium note that all

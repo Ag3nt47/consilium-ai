@@ -3888,27 +3888,33 @@ export default function App() {
   const [deleteAllStep, setDeleteAllStep] = useState<0 | 1 | 2>(0);
   const [deleteAllText, setDeleteAllText] = useState("");
   const [deletingAll, setDeletingAll] = useState(false);
-  function closeDeleteAll() {
-    if (deletingAll) return;
+  const [deleteAllError, setDeleteAllError] = useState<string | null>(null);
+  const deleteAllOperation = useRef<string | null>(null);
+  function resetDeleteAll() {
     setDeleteAllStep(0);
     setDeleteAllText("");
+    setDeleteAllError(null);
+    deleteAllOperation.current = null;
+  }
+  function closeDeleteAll() {
+    if (!deletingAll) resetDeleteAll();
   }
   async function deleteAllConfirmed() {
     if (deletingAll || deleteAllText.trim().toUpperCase() !== "DELETE") return;
     setDeletingAll(true);
+    setDeleteAllError(null);
     try {
-      const removed = await api.removeAll();
+      deleteAllOperation.current ??= crypto.randomUUID();
+      const removed = await api.removeAll(deleteAllOperation.current);
       const fresh = await api.create();
       await refreshList();
       setCurrent(fresh.id);
-      setDeleteAllStep(0);
-      setDeleteAllText("");
+      resetDeleteAll();
       setToast(`${removed} conversation${removed === 1 ? "" : "s"} deleted`);
       setTimeout(() => setToast(null), 2500);
     } catch (e) {
-      setDeleteAllStep(0);
-      setDeleteAllText("");
-      setError(`Couldn't delete all conversations: ${e}`);
+      await refreshList();
+      setDeleteAllError(`Couldn't finish deleting conversations. Try again to continue the same deletion. ${e}`);
     } finally {
       setDeletingAll(false);
     }
@@ -6100,6 +6106,7 @@ export default function App() {
                 if (e.key === "Enter") deleteAllConfirmed();
               }}
             />
+            {deleteAllError && <p className="error small" role="alert">{deleteAllError}</p>}
             <div className="confirm-actions">
               <button className="btn" disabled={deletingAll} onClick={closeDeleteAll} title="Keep every conversation">
                 Cancel

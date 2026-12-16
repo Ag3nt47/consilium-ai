@@ -785,7 +785,7 @@ const appApi = {
   tokenUsage: (id: string, dayStart: number) => invoke<TokenUsageReport>("token_usage_report", { id, dayStart }),
   rename: (id: string, title: string) => invoke<Conversation>("rename_conversation", { id, title }),
   remove: (id: string) => invoke<void>("delete_conversation", { id }),
-  removeAll: () => invoke<number>("delete_all_conversations"),
+  removeAll: (operationId: string) => invoke<number>("delete_all_conversations", { operationId }),
   /** Deletes one of the human's messages: the AIs stop seeing it and unfinished tasks it started are dropped. */
   removeMessage: (id: string, event: string) => invoke<void>("delete_message", { id, event }),
   exportMarkdown: (id: string) => invoke<string>("export_markdown", { id }),
