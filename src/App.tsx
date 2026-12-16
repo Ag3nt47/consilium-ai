@@ -91,7 +91,7 @@ import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
-import { explainabilityRow } from "./explainability-rows.mjs";
+import { explainabilityRow, cycleWindow } from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
   EXPLAINABILITY_SETTLE_MS,
@@ -3020,6 +3020,18 @@ export default function App() {
       ...explainabilityRow(task, percent, activity, "Working"),
     })),
   ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.colorLabel) }));
+  // Show at most three AIs at once; when more are active, page through them every few seconds.
+  const [activityStart, setActivityStart] = useState(0);
+  const activityOverflow = activityLines.length > 3;
+  useEffect(() => {
+    if (!activityOverflow) {
+      setActivityStart(0);
+      return;
+    }
+    const timer = window.setInterval(() => setActivityStart((start) => start + 3), 4000);
+    return () => window.clearInterval(timer);
+  }, [activityOverflow]);
+  const shownActivityLines = cycleWindow(activityLines, activityStart, 3);
   const leadActivityColor = activityLines[0]?.group.color;
   const seenByMessage = useMemo(() => receiptsByMessage(events), [events]);
   const latestHumanMessage = useMemo(
@@ -4994,7 +5006,7 @@ export default function App() {
                 <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
                 {activityLines.length > 0 ? (
                   <div className="activity-lines">
-                    {activityLines.map((activity) => (
+                    {shownActivityLines.map((activity) => (
                       <span
                         key={activity.key}
                         className="activity-line"

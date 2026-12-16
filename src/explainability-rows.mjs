@@ -11,3 +11,9 @@ export function explainabilityRow(task, percent, activity, fallback) {
     detail: planned ? undefined : activity?.detail || undefined,
   };
 }
+/** A window of at most `cap` rows starting at `start`, wrapping around, so every row gets shown in turn. */
+export function cycleWindow(rows, start, cap = 3) {
+  if (rows.length <= cap) return rows;
+  const first = ((start % rows.length) + rows.length) % rows.length;
+  return Array.from({ length: cap }, (_, i) => rows[(first + i) % rows.length]);
+}
