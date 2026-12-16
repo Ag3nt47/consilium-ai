@@ -24,6 +24,7 @@ export function computerControlLabel(code) {
   if (!action) return { title: "Invalid computer control", detail: "The action JSON is invalid." };
   switch (action.action) {
     case "observe":
+    case "inspect":
       return { title: "Read window controls", detail: String(action.reason ?? "") };
     case "press":
       return { title: `Press “${action.control ?? ""}”`, detail: String(action.reason ?? "") };

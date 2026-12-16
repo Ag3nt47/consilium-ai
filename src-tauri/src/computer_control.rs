@@ -10,6 +10,7 @@ pub const AVAILABLE: bool = cfg!(target_os = "macos");
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    #[serde(alias = "inspect")]
     Observe {
         reason: String,
     },
@@ -245,6 +246,14 @@ mod tests {
             r#"{"action":"type_text","control":"Search","text":"café ☕","reason":"Type"}"#
         )
         .is_ok());
+    }
+
+    #[test]
+    fn accepts_the_inspect_request_produced_by_qwen() {
+        assert!(matches!(
+            parse(r#"{"action":"inspect","reason":"List the controls in the test window"}"#),
+            Ok(Action::Observe { .. })
+        ));
     }
 
     #[test]
