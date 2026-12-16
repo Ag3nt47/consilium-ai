@@ -146,6 +146,17 @@ async fn a_completed_claude_result_survives_a_cli_shutdown_hang() {
 }
 
 #[tokio::test]
+async fn a_denied_claude_read_discards_the_command_box() {
+    let error = fixture("read-denied", FIXTURE_IDLE, &CancellationToken::new(), None)
+        .await
+        .expect_err("a denied Read must not produce reply text");
+    assert_eq!(
+        error,
+        format!("{CLAUDE_TOOL_DENIED} Access mode is Chat. Denied tools include Read.")
+    );
+}
+
+#[tokio::test]
 async fn raw_output_does_not_keep_a_stalled_turn_alive() {
     let error = tokio::time::timeout(
         Duration::from_secs(20),
