@@ -651,6 +651,44 @@ fn site_revision(file: &Path, bytes: &[u8]) -> String {
         .collect()
 }
 
+fn gltf_revision(root: &Path, file: &Path, bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let Some(parent) = file.parent() else {
+        return revision(bytes);
+    };
+    let mut assets = std::str::from_utf8(bytes)
+        .ok()
+        .map(|text| referenced_values(text, "gltf"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|value| local_reference(&value).map(str::to_owned))
+        .filter_map(|value| std::fs::canonicalize(parent.join(value)).ok())
+        .filter(|asset| asset.starts_with(root) && asset.is_file())
+        .collect::<Vec<_>>();
+    assets.sort();
+    assets.dedup();
+    for asset in assets {
+        let Ok(metadata) = std::fs::metadata(&asset) else {
+            continue;
+        };
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        hasher.update(relative(root, &asset).as_bytes());
+        hasher.update(metadata.len().to_le_bytes());
+        hasher.update(modified.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    digest[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 pub fn preview(workspace: &Path, requested: &str) -> Result<Preview, String> {
     let root = canonical_root(workspace)?;
     let file = confined_file(&root, Path::new(requested.trim()))?;
@@ -703,6 +741,8 @@ pub fn preview(workspace: &Path, requested: &str) -> Result<Preview, String> {
         url,
         revision: if kind == "html" {
             site_revision(&file, &bytes)
+        } else if extension(&file) == "gltf" {
+            gltf_revision(&root, &file, &bytes)
         } else {
             file_revision.clone()
         },
@@ -1056,6 +1096,22 @@ mod tests {
         )
         .unwrap();
         let after = preview(&root, "site/index.html").unwrap().revision;
+        assert_ne!(before, after);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gltf_revision_changes_when_a_named_buffer_changes() {
+        let root = fixture();
+        std::fs::write(
+            root.join("site/model.gltf"),
+            r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"assets/mesh.bin","byteLength":3}]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("site/assets/mesh.bin"), [1, 2, 3]).unwrap();
+        let before = preview(&root, "site/model.gltf").unwrap().revision;
+        std::fs::write(root.join("site/assets/mesh.bin"), [1, 2, 3, 4]).unwrap();
+        let after = preview(&root, "site/model.gltf").unwrap().revision;
         assert_ne!(before, after);
         std::fs::remove_dir_all(root).unwrap();
     }
