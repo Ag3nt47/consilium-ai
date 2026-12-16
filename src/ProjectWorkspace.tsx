@@ -393,6 +393,7 @@ function PaneCard({
   layout,
   agents,
   eco,
+  hidden,
   update,
 }: {
   conversation: string;
@@ -401,6 +402,7 @@ function PaneCard({
   layout: WorkspaceLayout;
   agents: readonly AgentInfo[];
   eco: boolean;
+  hidden: boolean;
   update: (change: LayoutUpdate) => void;
 }) {
   const selected = layout.selected === pane.path;
@@ -416,6 +418,7 @@ function PaneCard({
   }, [update]);
   return (
     <article
+      hidden={hidden}
       className={`project-workspace-pane${selected ? " selected" : ""}${maximized ? " maximized" : ""}`}
       onPointerDown={() => update((current) => ({ ...current, selected: pane.path }))}
     >
@@ -472,6 +475,7 @@ export function ProjectWorkspacePanel({
   layout,
   agents,
   eco,
+  hidden,
   update,
   openFile,
 }: {
@@ -480,13 +484,15 @@ export function ProjectWorkspacePanel({
   layout: WorkspaceLayout;
   agents: readonly AgentInfo[];
   eco: boolean;
+  hidden: boolean;
   update: (change: LayoutUpdate) => void;
   openFile: () => void;
 }) {
   const visible = visibleWorkspacePanes(layout);
+  const visiblePaths = new Set(visible.map((pane) => pane.path));
   const overflow = workspaceOverflowPanes(layout);
   return (
-    <section className="project-workspace" aria-label="Project Workspace">
+    <section className="project-workspace" aria-label="Project Workspace" hidden={hidden}>
       <header className="project-workspace-head">
         <div>
           <strong>Project Workspace</strong>
@@ -509,8 +515,8 @@ export function ProjectWorkspacePanel({
         </div>
       )}
       <div className={`project-workspace-grid tiles-${visible.length}`}>
-        {visible.map((pane) => (
-          <PaneCard key={`${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} update={update} />
+        {layout.panes.map((pane) => (
+          <PaneCard key={`${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} update={update} />
         ))}
       </div>
     </section>

@@ -59,7 +59,8 @@ test("editable workspace saves are hash-guarded and conflicts keep both versions
   assert.doesNotMatch(panel, /navigate-to 'none'/);
   assert.match(panel, /name=\{preview\.kind === "html" \? "consilium-project-workspace-preview"/);
   assert.match(panel, /connect-src 'none'/);
-  assert.match(native, /rename_into_place\(&temporary, file\)/);
+  assert.match(native, /ReplaceFileW/);
+  assert.match(native, /replace_if_revision_with/);
   assert.doesNotMatch(native, /replace_file\(&temporary, file\)/);
 });
 
@@ -74,6 +75,12 @@ test("typing that arrives while a workspace save is pending remains unsaved", ()
     dirty: true,
     typedDuringSave: true,
   });
+});
+
+test("hidden workspace panes stay mounted so unsaved drafts survive layout toggles", () => {
+  assert.match(app, /projectWorkspaceMounted/);
+  assert.match(panel, /hidden=\{!visiblePaths\.has\(pane\.path\)\}/);
+  assert.match(panel, /<section className="project-workspace" aria-label="Project Workspace" hidden=\{hidden\}>/);
 });
 
 test("workspace attribution distinguishes human, declared AI, and external edits", () => {
