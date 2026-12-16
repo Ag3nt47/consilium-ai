@@ -973,7 +973,7 @@ mod tests {
             "consilium-linked-workspace-{}",
             uuid::Uuid::new_v4()
         ));
-        let conversation = "conversation-1";
+        let conversation = "00000000-0000-4000-8000-000000000001";
         let main = "workspace.json";
         let files = vec![SyncFile {
             path: main.into(),
