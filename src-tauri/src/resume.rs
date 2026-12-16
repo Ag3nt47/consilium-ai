@@ -232,10 +232,9 @@ impl Journal {
             .unwrap_or_default()
     }
 
-    fn save(&self, items: &JournalState) {
-        if let Ok(bytes) = serde_json::to_vec_pretty(items) {
-            let _ = crate::store::write_atomic(&self.path, &bytes);
-        }
+    fn save(&self, items: &JournalState) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(items)?;
+        crate::store::write_atomic(&self.path, &bytes)
     }
 
     /// Reads the journal fresh from disk, lets `f` change it, and saves it if `f` says it changed,
@@ -245,6 +244,12 @@ impl Journal {
     }
 
     fn update_state<R>(&self, f: impl FnOnce(&mut JournalState) -> (R, bool)) -> R {
+        self.update_with_save_result(f).0
+    }
+
+    fn update_with_save_result<R>(
+        &self, f: impl FnOnce(&mut JournalState) -> (R, bool),
+    ) -> (R, std::io::Result<()>) {
         let _busy = self.busy.lock().unwrap();
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -256,21 +261,19 @@ impl Journal {
         }
         let mut items = self.read();
         let (r, changed) = f(&mut items);
-        if changed {
-            self.save(&items);
-        }
-        r
+        let result = if changed { self.save(&items) } else { Ok(()) };
+        (r, result)
     }
 
     #[cfg(test)]
     pub fn begin(&self, p: Pending) {
-        self.begin_scoped(p, None);
+        self.begin_scoped(p, None).unwrap();
     }
 
     /// Writes the next turn and any admitted peer receipts in one replacement. When catching up,
     /// the previous turn stays on disk until that same write installs the replacement.
-    pub(crate) fn begin_scoped(&self, mut p: Pending, previous_turn: Option<&str>) {
-        self.update_state(|state| {
+    pub(crate) fn begin_scoped(&self, mut p: Pending, previous_turn: Option<&str>) -> std::io::Result<()> {
+        self.update_with_save_result(|state| {
             if let Some(previous) = state.turns.get(&p.conversation).filter(|old| previous_turn == Some(old.turn.as_str())) {
                 p.inherit_recovery_scope(previous);
             }
@@ -284,7 +287,7 @@ impl Journal {
                 }
             }
             ((), true)
-        })
+        }).1
     }
 
     pub(crate) fn peer_receipt_dispatched(&self, conversation: &str, receipt: &str) -> bool {

@@ -280,8 +280,7 @@ impl Engine {
         let mut pending = Pending::for_event(conversation, targets, 1, saved);
         pending.after = Some(cursor);
         let _ = crate::waiting::clear_conversation(self.store.dir(), conversation);
-        self.begin(&mut running, pending, Arc::new(lock), cursor);
-        Ok(())
+        self.begin_from(&mut running, pending, Arc::new(lock), cursor, None, true)
     }
 
     /// The same engine with other AIs (for tests).
@@ -772,7 +771,7 @@ impl Engine {
     /// Sets up the turn `pending` and runs it in the background. `cursor` is the newest event it
     /// has taken into account; messages from the other process after it are joined in by `watch`.
     fn begin(self: &Arc<Self>, running: &mut HashMap<String, Running>, pending: Pending, lock: Arc<TurnLock>, cursor: u64) {
-        self.begin_from(running, pending, lock, cursor, None);
+        let _ = self.begin_from(running, pending, lock, cursor, None, false);
     }
 
     fn begin_from(
@@ -782,7 +781,12 @@ impl Engine {
         lock: Arc<TurnLock>,
         cursor: u64,
         previous_turn: Option<&str>,
-    ) {
+        require_saved: bool,
+    ) -> Result<(), String> {
+        let saved = self.journal.begin_scoped(pending.clone(), previous_turn);
+        if require_saved {
+            saved.map_err(|error| format!("couldn't persist the recovered Signal receipt dispatch: {error}"))?;
+        }
         let host = (self.make_host)(self, &pending);
         let turn = council::Turn {
             conversation: pending.conversation.clone(),
@@ -806,11 +810,11 @@ impl Engine {
             rounds: pending.rounds,
         };
         running.insert(pending.conversation.clone(), live.clone());
-        self.journal.begin_scoped(pending.clone(), previous_turn);
         // So this turn's AIs, and the next one's, know where everyone's usage stands.
         crate::usage::refresh_if_stale(self);
         let engine = self.clone();
         (self.spawn)(Box::pin(async move { engine.run(pending, live).await }));
+        Ok(())
     }
 
     async fn run(self: Arc<Self>, pending: Pending, live: Running) {
@@ -828,15 +832,19 @@ impl Engine {
             let next = self.pending_for_messages(&conv, &unanswered, pending.rounds);
             let mut running = self.running.lock().unwrap();
             if !next.targets.is_empty() && running.get(&conv).is_some_and(|r| r.turn == pending.turn) {
-                self.begin_from(&mut running, next, live.lock.clone(), cursor, Some(&pending.turn));
+                let _ = self.begin_from(&mut running, next, live.lock.clone(), cursor, Some(&pending.turn), false);
                 return;
             }
         }
         let cursor = *live.cursor.lock().unwrap();
         let stopped = live.token.is_cancelled();
         drop(live);
-        self.release(&conv, &pending.turn);
-        if !stopped {
+        if stopped {
+            self.release(&conv, &pending.turn);
+        } else {
+            // Keep the durable turn until the late scan either finds no remaining work or can
+            // atomically replace it. Releasing the runtime lock alone cannot strand a request.
+            self.release_running(&conv, &pending.turn);
             self.schedule_auto_continue(&conv);
         }
         // A message sent from the other process just before the lock was let go found it still
@@ -844,14 +852,17 @@ impl Engine {
         let (late, last) = self.sent_elsewhere(&conv, cursor);
         let next = self.pending_for_messages(&conv, &late, pending.rounds);
         if next.targets.is_empty() || late.iter().any(|m| self.answered(&conv, m.seq)) {
+            self.journal.finish(&conv, &pending.turn);
             return;
         }
         let mut running = self.running.lock().unwrap();
         if running.contains_key(&conv) {
+            self.journal.finish(&conv, &pending.turn);
             return;
         }
         if let Some(lock) = self.store.try_turn_lock(&conv) {
-            self.begin(&mut running, next, Arc::new(lock), last);
+            let previous = (!stopped).then_some(pending.turn.as_str());
+            let _ = self.begin_from(&mut running, next, Arc::new(lock), last, previous, false);
         }
     }
 
@@ -1114,6 +1125,10 @@ impl Engine {
     /// Does nothing to a newer turn that has replaced it.
     fn release(&self, conversation: &str, turn: &str) {
         self.journal.finish(conversation, turn);
+        self.release_running(conversation, turn);
+    }
+
+    fn release_running(&self, conversation: &str, turn: &str) {
         let mut r = self.running.lock().unwrap();
         if r.get(conversation).is_some_and(|r| r.turn == turn) {
             r.remove(conversation);
@@ -2535,6 +2550,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn crash_before_catch_up_replacement_can_resume_the_predecessor_and_dispatch_once() {
+        verify_catch_up_crash_snapshot(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn crash_before_late_catch_up_keeps_recovery_after_releasing_the_runtime_lock() {
+        verify_catch_up_crash_snapshot(true).await;
+    }
+
+    async fn verify_catch_up_crash_snapshot(append_during_release: bool) {
         struct GateEcho {
             first: std::sync::atomic::AtomicBool,
             entered: Arc<tokio::sync::Notify>,
@@ -2560,6 +2584,22 @@ mod tests {
             fn remember(&self, _agent: &'static Agent, _reply: &str) -> Option<String> { None }
         }
 
+        #[derive(Default)]
+        struct Idle {
+            at_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+        impl Ui for Idle {
+            fn event(&self, _event: &Event) {}
+            fn turn(&self, turn: TurnState) {
+                if turn.state == "idle" {
+                    if let Some(append) = self.at_release.lock().unwrap().take() {
+                        append();
+                    }
+                }
+            }
+            fn activity(&self, _activity: &AgentActivity) {}
+        }
+
         let dir = std::env::temp_dir().join(format!("consilium-catch-up-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
@@ -2568,16 +2608,34 @@ mod tests {
             entered: Arc::new(tokio::sync::Notify::new()),
             release: Arc::new(tokio::sync::Notify::new()),
         });
-        let app = manual_echo_engine(&dir, gate.clone());
+        let idle = Arc::new(Idle::default());
+        let app = Arc::new(Engine::open(&dir, idle.clone(), Box::new(|task| { tokio::spawn(task); }))
+            .unwrap().with_host(Box::new({
+                let gate = gate.clone();
+                move |_, _| gate.clone()
+            })));
         let conversation = app.store.create("Catch-up").unwrap().id;
         let targets = vec!["gpt".into()];
         let first = app.send_signal_message(&conversation, "Group A", vec![], targets.clone(), "A=").unwrap();
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
         let previous = app.running.lock().unwrap()[&conversation].turn.clone();
-        let second = app.store.append_human_with_context(
-            &conversation, targets, "Group B", vec![], Some("Signal"), None,
-            DeliveryContext { trigger: None, signal_group: Some("B=".into()) },
-        ).unwrap();
+        let (filed, appended) = tokio::sync::oneshot::channel();
+        let append = {
+            let store = app.store.clone();
+            let conversation = conversation.clone();
+            move || {
+                let second = store.append_human_with_context(
+                    &conversation, targets, "Group B", vec![], Some("Signal"), None,
+                    DeliveryContext { trigger: None, signal_group: Some("B=".into()) },
+                ).unwrap();
+                filed.send(second).unwrap();
+            }
+        };
+        if append_during_release {
+            *idle.at_release.lock().unwrap() = Some(Box::new(append));
+        } else {
+            append();
+        }
         let turns_path = dir.join("turns.json");
         let messages_path = app.store.dir().join(format!("{conversation}.jsonl"));
         let (captured, snapshot) = tokio::sync::oneshot::channel();
@@ -2589,6 +2647,7 @@ mod tests {
             }
         });
         gate.release.notify_one();
+        let second = tokio::time::timeout(Duration::from_secs(5), appended).await.unwrap().unwrap();
         let (turn_bytes, message_bytes) = tokio::time::timeout(Duration::from_secs(5), snapshot).await.unwrap().unwrap();
         let old: serde_json::Value = serde_json::from_slice(&turn_bytes).unwrap();
         assert_eq!(old[&conversation]["turn"].as_str(), Some(previous.as_str()));
@@ -2639,6 +2698,10 @@ mod tests {
         ).unwrap();
         assert!(!dir.join("turns.json").exists(), "the crash occurred before any Pending was saved");
         let app = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+        std::fs::create_dir(dir.join("turns.json")).unwrap();
+        assert!(app.recover_peer_receipt_dispatch(&receipt).is_err());
+        assert!(!app.busy(&conversation), "a failed admission write must not start the worker");
+        std::fs::remove_dir(dir.join("turns.json")).unwrap();
         app.recover_peer_receipt_dispatch(&receipt).unwrap();
         app.recover_peer_receipt_dispatch(&receipt).unwrap();
         until_idle(&[&app], &conversation).await;
