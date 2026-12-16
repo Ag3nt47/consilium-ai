@@ -131,8 +131,12 @@ impl Pending {
     pub(crate) fn recover_signal_dispatches(
         &mut self,
         events: &[crate::store::Event],
-        accepts: impl Fn(&crate::store::Event, &str) -> bool,
+        previous: Option<&Self>,
+        accepts: impl Fn(&crate::store::Event, &str, bool) -> bool,
     ) -> bool {
+        if let Some(previous) = previous {
+            self.inherit_recovery_scope(previous);
+        }
         let Some(start) = self.dispatch_start else { return false; };
         self.remember_dispatches();
         let answered: HashSet<_> = events
@@ -141,6 +145,20 @@ impl Pending {
             .filter_map(|event| Some((event.sender.as_str(), event.trigger.as_deref()?)))
             .collect();
         let mut recovered = false;
+        if let Some(previous) = previous {
+            // A previous live turn can leave both queued and not-yet-admitted Signal work.
+            // Restore its unfinished queue while keeping consumed dispatches in the ledger.
+            for (agent, queue) in &previous.dispatches {
+                for dispatch in queue {
+                    let Some(event) = events.iter().find(|event| event.id == dispatch.id) else { continue; };
+                    if accepts(event, agent, true) && !answered.contains(&(agent.as_str(), dispatch.id.as_str()))
+                        && dispatch.comes_from_signal(events)
+                    {
+                        recovered |= self.insert_dispatch(agent, dispatch);
+                    }
+                }
+            }
+        }
         for event in events.iter().filter(|event| {
             event.seq > start && event.sender == "human" && event.kind == "message"
                 && (event.signal_group.is_some() || event.trigger.is_some())
@@ -150,22 +168,29 @@ impl Pending {
                 continue;
             }
             for agent in &event.to {
-                if !accepts(event, agent) || answered.contains(&(agent.as_str(), event.id.as_str())) {
+                if !accepts(event, agent, false) || answered.contains(&(agent.as_str(), event.id.as_str())) {
                     continue;
                 }
                 if !self.recorded_dispatches.entry(agent.clone()).or_default().insert(event.id.clone()) {
                     continue;
                 }
-                let queue = self.dispatches.entry(agent.clone()).or_default();
-                let index = queue.iter().position(|queued| queued.seq > event.seq).unwrap_or(queue.len());
-                queue.insert(index, dispatch.clone());
-                if !self.targets.contains(agent) {
-                    self.targets.push(agent.clone());
-                }
-                recovered = true;
+                recovered |= self.insert_dispatch(agent, &dispatch);
             }
         }
         recovered
+    }
+
+    fn insert_dispatch(&mut self, agent: &str, dispatch: &Dispatch) -> bool {
+        let queue = self.dispatches.entry(agent.into()).or_default();
+        if queue.iter().any(|queued| queued.id == dispatch.id) {
+            return false;
+        }
+        let index = queue.iter().position(|queued| queued.seq > dispatch.seq).unwrap_or(queue.len());
+        queue.insert(index, dispatch.clone());
+        if !self.targets.iter().any(|target| target == agent) {
+            self.targets.push(agent.into());
+        }
+        true
     }
 }
 
@@ -178,6 +203,8 @@ pub struct Journal {
     before_resume_filter: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_handoff_save: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    on_failed_handoff_save: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -223,6 +250,8 @@ impl Journal {
             before_resume_filter: Mutex::new(None),
             #[cfg(test)]
             before_handoff_save: Mutex::new(None),
+            #[cfg(test)]
+            on_failed_handoff_save: Mutex::new(None),
         }
     }
 
@@ -290,7 +319,7 @@ impl Journal {
     /// Writes the next turn and any admitted peer receipts in one replacement. When catching up,
     /// the previous turn stays on disk until that same write installs the replacement.
     pub(crate) fn begin_scoped(&self, mut p: Pending, previous_turn: Option<&str>) -> std::io::Result<()> {
-        self.update_with_save_result(|state| {
+        let saved = self.update_with_save_result(|state| {
             if let Some(previous) = state.turns.get(&p.conversation).filter(|old| previous_turn == Some(old.turn.as_str())) {
                 p.inherit_recovery_scope(previous);
             }
@@ -304,7 +333,14 @@ impl Journal {
                 }
             }
             ((), true)
-        }).1
+        }).1;
+        #[cfg(test)]
+        if previous_turn.is_some() && saved.is_err() {
+            if let Some(hook) = self.on_failed_handoff_save.lock().unwrap().as_mut() {
+                hook();
+            }
+        }
+        saved
     }
 
     pub(crate) fn peer_receipt_dispatched(&self, conversation: &str, receipt: &str) -> bool {
@@ -318,6 +354,12 @@ impl Journal {
 
     pub(crate) fn has_pending(&self, conversation: &str) -> bool {
         self.read().turns.contains_key(conversation)
+    }
+
+    /// Read after taking the conversation turn lock so an idle Signal send can pick up a
+    /// persisted predecessor whose live worker could not save its catch-up replacement.
+    pub(crate) fn pending_with_dispatches(&self, conversation: &str) -> Option<Pending> {
+        self.read().turns.remove(conversation).filter(|pending| pending.dispatch_start.is_some())
     }
 
     /// Conversations with a turn recorded as in progress.
@@ -437,6 +479,11 @@ impl Journal {
     #[cfg(test)]
     pub(crate) fn before_handoff_save_for_test(&self, hook: impl FnOnce() + Send + 'static) {
         *self.before_handoff_save.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_failed_handoff_save_for_test(&self, hook: impl FnMut() + Send + 'static) {
+        *self.on_failed_handoff_save.lock().unwrap() = Some(Box::new(hook));
     }
 }
 

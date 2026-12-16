@@ -469,8 +469,9 @@ impl Engine {
             ));
         }
         let dispatch = Dispatch::from(&event);
-        let require_saved = !targets.is_empty() && dispatch.is_peer_receipt()
-            && dispatch.comes_from_signal(&self.store.load(id)?);
+        let routed = !targets.is_empty() && (event.signal_group.is_some()
+            || (event.trigger.is_some() && dispatch.comes_from_signal(&self.store.load(id)?)));
+        let require_saved = routed && dispatch.is_peer_receipt();
         let mut tried: Option<String> = None;
         loop {
             let mut running = self.running.lock().unwrap();
@@ -518,11 +519,27 @@ impl Engine {
             if targets.is_empty() {
                 return Ok(event);
             }
-            let begun = self.begin_from(
-                &mut running, Pending::for_event(id, targets, rounds, &event), lock, event.seq, None, require_saved,
-            );
+            let mut pending = Pending::for_event(id, targets, rounds, &event);
+            // A failed catch-up can release its runtime lock but retain its saved turn. Recover
+            // any remaining Signal work before this new send replaces that turn and its cursor.
+            let previous = if routed { self.journal.pending_with_dispatches(id) } else { None };
+            let cursor = match &previous {
+                Some(previous) => self.recover_signal_dispatches(&mut pending, Some(previous), Some(event.seq)),
+                None => Ok(event.seq),
+            };
+            let begun = cursor.and_then(|cursor| self.begin_from(
+                &mut running,
+                pending,
+                lock,
+                cursor,
+                previous.as_ref().map(|pending| pending.turn.as_str()),
+                require_saved || previous.is_some(),
+            ));
             if let Err(error) = begun {
-                self.deferred_peer_receipts.lock().unwrap().insert(event.id.clone());
+                self.mine.lock().unwrap().remove(&event.id);
+                if require_saved {
+                    self.deferred_peer_receipts.lock().unwrap().insert(event.id.clone());
+                }
                 return Err(error);
             }
             return Ok(event);
@@ -851,6 +868,7 @@ impl Engine {
         live.council.run().await;
         // Messages from the other process that arrived as the turn was ending get a turn of their own,
         // before the conversation is let go.
+        let mut handoff_failed = false;
         if !live.token.is_cancelled() {
             let (unanswered, cursor) = {
                 let c = live.cursor.lock().unwrap();
@@ -868,7 +886,10 @@ impl Engine {
                     true,
                 ) {
                     Ok(()) => return,
-                    Err(error) => eprintln!("council catch-up handoff: {error}"),
+                    Err(error) => {
+                        handoff_failed = true;
+                        eprintln!("council catch-up handoff: {error}");
+                    }
                 }
             }
         }
@@ -887,7 +908,9 @@ impl Engine {
         // taken, so its sender left it to this process.
         let (late, last) = self.sent_elsewhere(&conv, cursor);
         let next = self.pending_for_messages(&conv, &late, pending.rounds);
-        if next.targets.is_empty() || late.iter().any(|m| self.answered(&conv, m.seq)) {
+        if next.targets.is_empty() || (late.iter().any(|m| self.answered(&conv, m.seq))
+            && !(handoff_failed && self.has_unanswered_signal_dispatches(&next)))
+        {
             self.journal.finish(&conv, &pending.turn);
             return;
         }
@@ -1157,6 +1180,18 @@ impl Engine {
         pending
     }
 
+    /// The previous worker can finish its own response after a newly queued Signal request.
+    /// If a handoff save failed, that response cannot prove the queued request was answered.
+    fn has_unanswered_signal_dispatches(&self, pending: &Pending) -> bool {
+        let events = self.store.load(&pending.conversation).unwrap_or_default();
+        pending.dispatches.iter().any(|(agent, queue)| queue.iter().any(|dispatch| {
+            dispatch.comes_from_signal(&events) && !events.iter().any(|event| {
+                event.seq > dispatch.seq && event.sender == *agent && event.kind == "message"
+                    && event.trigger.as_deref() == Some(dispatch.id.as_str())
+            })
+        }))
+    }
+
     /// Whether an AI has said anything after event `seq`.
     fn answered(&self, conv: &str, seq: u64) -> bool {
         self.store
@@ -1418,28 +1453,40 @@ don't repeat changes that are already made.",
             // Keep the turn table locked from the repair snapshot until begin. A local send
             // already in progress joins the resulting Council, and cross-process appends beyond
             // this snapshot remain visible to the watcher.
-            let cursor = self.recover_signal_dispatches(&mut p)
-                .unwrap_or_else(|| self.store.last_seq(&p.conversation));
+            let cursor = self.recover_signal_dispatches(&mut p, None, None)
+                .unwrap_or_else(|_| self.store.last_seq(&p.conversation));
             self.begin(&mut running, p, Arc::new(lock), cursor);
         }
     }
 
-    fn recover_signal_dispatches(&self, pending: &mut Pending) -> Option<u64> {
-        pending.dispatch_start?;
-        let events = self.store.load(&pending.conversation).ok()?;
+    fn recover_signal_dispatches(
+        &self,
+        pending: &mut Pending,
+        previous: Option<&Pending>,
+        through: Option<u64>,
+    ) -> Result<u64, String> {
+        if pending.dispatch_start.is_none() {
+            return Ok(self.store.last_seq(&pending.conversation));
+        }
+        let mut events = self.store.load(&pending.conversation)?;
+        if let Some(through) = through {
+            // Later appends still belong to the live watcher, including ordinary desktop messages.
+            events.truncate(events.partition_point(|event| event.seq <= through));
+        }
         let conversation = pending.conversation.clone();
         let off = crate::switched::off(self.store.dir(), &conversation);
         let recovered = {
             let mine = self.mine.lock().unwrap();
-            pending.recover_signal_dispatches(&events, |event, agent| {
-                !mine.contains(&event.id) && self.config.is_member(agent) && !off.iter().any(|id| id == agent)
+            pending.recover_signal_dispatches(&events, previous, |event, agent, already_dispatched| {
+                (already_dispatched || !mine.contains(&event.id))
+                    && self.config.is_member(agent) && !off.iter().any(|id| id == agent)
             })
         };
         if recovered {
             // Restoring a persisted human request has the same wake semantics as accepting it live.
             let _ = crate::waiting::clear_conversation(self.store.dir(), &conversation);
         }
-        Some(events.last().map_or(0, |event| event.seq))
+        Ok(events.last().map_or(0, |event| event.seq))
     }
 
     /// Posts a terminal CI note, clears matching durable waits, and wakes those waiters. `announce`
@@ -2588,6 +2635,57 @@ mod tests {
         }
     }
 
+    struct GateEcho {
+        first: std::sync::atomic::AtomicBool,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl GateEcho {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                first: std::sync::atomic::AtomicBool::new(true),
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+            })
+        }
+    }
+
+    impl council::Host for GateEcho {
+        fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+            let echo = Echo { delay: 1 }.ask(agent, answer, rounds, events, cancel);
+            let first = self.first.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                if first {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                echo.await
+            })
+        }
+        fn event(&self, _event: &Event) {}
+        fn thinking(&self, _agents: Vec<String>, _round: u32) {}
+        fn installed(&self, _agent: &'static Agent) -> bool { true }
+        fn remember(&self, _agent: &'static Agent, _reply: &str) -> Option<String> { None }
+    }
+
+    async fn until_scoped_replies_settled(app: &Engine, conversation: &str, requests: &[&Event]) {
+        let started = std::time::Instant::now();
+        loop {
+            let events = app.store.load(conversation).unwrap();
+            let replied = requests.iter().all(|request| events.iter().any(|event| {
+                event.sender == "gpt" && event.kind == "message"
+                    && event.trigger.as_deref() == Some(request.id.as_str())
+            }));
+            if replied && !app.busy(conversation) && !app.journal.has_pending(conversation) {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "the scoped replies and durable turn did not settle");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     fn manual_echo_engine(dir: &Path, host: Arc<dyn council::Host>) -> Arc<Engine> {
         Arc::new(Engine::open(dir, Arc::new(Quiet), Box::new(|task| { tokio::spawn(task); }))
             .unwrap().with_host(Box::new(move |_, _| host.clone())))
@@ -2604,31 +2702,6 @@ mod tests {
     }
 
     async fn verify_catch_up_crash_snapshot(append_during_release: bool) {
-        struct GateEcho {
-            first: std::sync::atomic::AtomicBool,
-            entered: Arc<tokio::sync::Notify>,
-            release: Arc<tokio::sync::Notify>,
-        }
-        impl council::Host for GateEcho {
-            fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
-                let echo = Echo { delay: 1 }.ask(agent, answer, rounds, events, cancel);
-                let first = self.first.swap(false, std::sync::atomic::Ordering::SeqCst);
-                let entered = self.entered.clone();
-                let release = self.release.clone();
-                Box::pin(async move {
-                    if first {
-                        entered.notify_one();
-                        release.notified().await;
-                    }
-                    echo.await
-                })
-            }
-            fn event(&self, _event: &Event) {}
-            fn thinking(&self, _agents: Vec<String>, _round: u32) {}
-            fn installed(&self, _agent: &'static Agent) -> bool { true }
-            fn remember(&self, _agent: &'static Agent, _reply: &str) -> Option<String> { None }
-        }
-
         #[derive(Default)]
         struct Idle {
             at_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -2648,11 +2721,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("consilium-catch-up-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
-        let gate = Arc::new(GateEcho {
-            first: std::sync::atomic::AtomicBool::new(true),
-            entered: Arc::new(tokio::sync::Notify::new()),
-            release: Arc::new(tokio::sync::Notify::new()),
-        });
+        let gate = GateEcho::new();
         let idle = Arc::new(Idle::default());
         let app = Arc::new(Engine::open(&dir, idle.clone(), Box::new(|task| { tokio::spawn(task); }))
             .unwrap().with_host(Box::new({
@@ -2696,10 +2765,7 @@ mod tests {
         let (turn_bytes, message_bytes) = tokio::time::timeout(Duration::from_secs(5), snapshot).await.unwrap().unwrap();
         let old: serde_json::Value = serde_json::from_slice(&turn_bytes).unwrap();
         assert_eq!(old[&conversation]["turn"].as_str(), Some(previous.as_str()));
-        until_idle(&[&app], &conversation).await;
-        assert!(app.store.load(&conversation).unwrap().iter().any(|event| {
-            event.sender == "gpt" && event.trigger.as_deref() == Some(second.id.as_str())
-        }));
+        until_scoped_replies_settled(&app, &conversation, &[&second]).await;
         drop(app);
 
         // Restore the actual two on-disk files captured at the replacement's write boundary.
@@ -2707,7 +2773,7 @@ mod tests {
         std::fs::write(messages_path, message_bytes).unwrap();
         let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
         restarted.resume_interrupted(Some(&conversation));
-        until_idle(&[&restarted], &conversation).await;
+        until_scoped_replies_settled(&restarted, &conversation, &[&second]).await;
         let events = restarted.store.load(&conversation).unwrap();
         let replies: Vec<_> = events.iter()
             .filter(|event| event.sender == "gpt" && event.kind == "message")
@@ -2719,13 +2785,23 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn failed_atomic_catch_up_handoff_never_runs_an_unjournaled_successor() {
+        recover_failed_catch_up_handoff(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_owner_signal_ingress_recovers_failed_catch_up_without_losing_either_scope() {
+        recover_failed_catch_up_handoff(false).await;
+    }
+
+    async fn recover_failed_catch_up_handoff(restart_before_retry: bool) {
         let dir = std::env::temp_dir().join(format!(
             "consilium-catch-up-save-failure-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
-        let app = manual_echo_engine(&dir, Arc::new(Echo { delay: 250 }));
+        let gate = GateEcho::new();
+        let app = manual_echo_engine(&dir, gate.clone());
         let conversation = app.store.create("Catch-up save failure").unwrap().id;
         let targets = vec!["gpt".into()];
         let first = app
@@ -2737,12 +2813,12 @@ mod tests {
                 "A=",
             )
             .unwrap();
-        assert!(app.busy(&conversation));
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
         let second = app
             .store
             .append_human_with_context(
                 &conversation,
-                targets,
+                targets.clone(),
                 "Group B",
                 vec![],
                 Some("Signal"),
@@ -2764,6 +2840,12 @@ mod tests {
                 std::fs::create_dir(&turns_path).unwrap();
             }
         });
+        let (save_failed, mut failures) = tokio::sync::mpsc::unbounded_channel();
+        app.journal.on_failed_handoff_save_for_test(move || save_failed.send(()).unwrap());
+        gate.release.notify_one();
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), failures.recv()).await.unwrap().unwrap();
+        }
         until_idle(&[&app], &conversation).await;
         let events = app.store.load(&conversation).unwrap();
         assert!(events.iter().any(|event| {
@@ -2778,22 +2860,27 @@ mod tests {
 
         std::fs::remove_dir(&turns_path).unwrap();
         std::fs::rename(&backup, &turns_path).unwrap();
-        drop(app);
-        let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
-        restarted.resume_interrupted(Some(&conversation));
-        until_idle(&[&restarted], &conversation).await;
-        let events = restarted.store.load(&conversation).unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| {
-                    event.sender == "gpt"
-                        && event.trigger.as_deref() == Some(second.id.as_str())
-                })
-                .count(),
-            1,
-            "restart did not recover the message whose handoff save failed"
-        );
+        assert!(app.journal.has_pending(&conversation));
+        let (app, third) = if restart_before_retry {
+            drop(app);
+            let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+            restarted.resume_interrupted(Some(&conversation));
+            (restarted, None)
+        } else {
+            let third = app.send_signal_message(&conversation, "Group C", vec![], targets, "C=").unwrap();
+            (app, Some(third))
+        };
+        let requests: Vec<_> = [&first, &second].into_iter().chain(third.as_ref()).collect();
+        until_scoped_replies_settled(&app, &conversation, &requests).await;
+        let events = app.store.load(&conversation).unwrap();
+        let replies: Vec<_> = events.iter()
+            .filter(|event| event.sender == "gpt" && event.kind == "message")
+            .collect();
+        assert_eq!(replies.len(), requests.len());
+        for (reply, request) in replies.into_iter().zip(requests) {
+            assert_eq!(reply.trigger.as_deref(), Some(request.id.as_str()));
+            assert!(reply.text.ends_with(&request.text));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2855,16 +2942,7 @@ mod tests {
         std::fs::remove_dir(&turns_path).unwrap();
         app.recover_peer_receipt_dispatch(&receipt).unwrap();
         app.recover_peer_receipt_dispatch(&receipt).unwrap();
-        until_idle(&[&app], &conversation).await;
-        let journal_wait = std::time::Instant::now();
-        while app.journal.has_pending(&conversation) {
-            assert!(
-                journal_wait.elapsed() < Duration::from_secs(10),
-                "the completed replay never cleared its durable journal"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(!app.journal.has_pending(&conversation));
+        until_scoped_replies_settled(&app, &conversation, &[&receipt]).await;
         assert!(app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
         assert!(!app.deferred_peer_receipts.lock().unwrap().contains(&receipt.id));
         drop(app);
