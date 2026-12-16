@@ -721,7 +721,7 @@ function ComputerControlBox({ event, fence, index, actions }: { event: ChatEvent
           ) : actions ? (
             <>
               <button type="button" className="btn small-btn approve" disabled={running} onClick={() => actions.allow(event.id, index)}
-                title="Choose a window and confirm in the macOS dialog.">
+                title="Choose an app, then confirm the window in the macOS dialog.">
                 {running ? "Reviewing…" : "Choose window…"}
               </button>
               <button type="button" className="btn small-btn deny" disabled={running} onClick={() => actions.deny(event.id, index, event.sender)}>
@@ -971,7 +971,7 @@ function TrayControl({ item, controls }: {
       <div className="computer-control-summary"><strong>{label.title}</strong><span>{label.detail}</span></div>
       <span className="request-actions">
         <button type="button" className="btn small-btn approve" disabled={running} onClick={() => controls.allow(item.event.id, item.index)}
-          title="Choose a window and confirm in the macOS dialog.">
+          title="Choose an app, then confirm the window in the macOS dialog.">
           {running ? "Reviewing…" : "Choose window…"}
         </button>
         <button type="button" className="btn small-btn deny" disabled={running} onClick={() => controls.deny(item.event.id, item.index, item.event.sender)}>

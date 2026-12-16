@@ -122,30 +122,80 @@ static NSArray *findControls(AXUIElementRef window, NSString *wanted,
     return controls;
 }
 
-static NSArray *candidateWindows(void) {
-    NSMutableArray *windows = [NSMutableArray array];
+static NSArray<NSRunningApplication *> *targetApplications(void) {
+    NSMutableArray *apps = [NSMutableArray array];
     NSRunningApplication *selfApp = NSRunningApplication.currentApplication;
-    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2;
     for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
-        if (NSProcessInfo.processInfo.systemUptime >= deadline) break;
         if (app.activationPolicy != NSApplicationActivationPolicyRegular || app.terminated ||
             app.processIdentifier == selfApp.processIdentifier ||
             [app.bundleIdentifier isEqualToString:@"io.github.ag3nt47.consilium"] ||
             [app.bundleIdentifier isEqualToString:selfApp.bundleIdentifier]) continue;
-        id application = CFBridgingRelease(AXUIElementCreateApplication(app.processIdentifier));
-        AXUIElementRef axApp = (__bridge AXUIElementRef)application;
-        for (id item in elements(axApp, kAXWindowsAttribute)) {
-            if (CFGetTypeID((__bridge CFTypeRef)item) != AXUIElementGetTypeID()) continue;
-            AXUIElementRef window = (__bridge AXUIElementRef)item;
-            if ([attribute(window, kAXMinimizedAttribute) isEqual:@YES]) continue;
-            NSString *title = nameOf(window);
-            NSString *label = [NSString stringWithFormat:@"%@ — %@", app.localizedName ?: @"App", title];
-            [windows addObject:@{@"app": app, @"application": application,
-                                 @"window": item, @"label": label}];
-            if (windows.count == 80 || NSProcessInfo.processInfo.systemUptime >= deadline) return windows;
+        [apps addObject:app];
+    }
+    return [apps sortedArrayUsingComparator:^NSComparisonResult(NSRunningApplication *a, NSRunningApplication *b) {
+        return [a.localizedName ?: @"" localizedStandardCompare:b.localizedName ?: @""];
+    }];
+}
+
+static BOOL bringForward(NSRunningApplication *app) {
+    NSURL *bundle = app.bundleURL;
+    if (app.terminated || !bundle) return NO;
+    if (app.hidden) [app unhide];
+    NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
+    configuration.activates = YES;
+    configuration.addsToRecentItems = NO;
+    configuration.createsNewApplicationInstance = NO;
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:bundle configuration:configuration completionHandler:nil];
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2;
+    while (!app.terminated && NSProcessInfo.processInfo.systemUptime < deadline) {
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == app.processIdentifier) return YES;
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+    }
+    return NO;
+}
+
+static NSArray *candidateWindows(AXUIElementRef application) {
+    NSMutableArray *windows = [NSMutableArray array];
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2;
+    for (id item in elements(application, kAXWindowsAttribute)) {
+        if (CFGetTypeID((__bridge CFTypeRef)item) != AXUIElementGetTypeID()) continue;
+        AXUIElementRef window = (__bridge AXUIElementRef)item;
+        if (![attribute(window, kAXMinimizedAttribute) isEqual:@YES]) {
+            [windows addObject:@{@"window": item, @"title": nameOf(window)}];
         }
+        if (windows.count == 80 || NSProcessInfo.processInfo.systemUptime >= deadline) break;
     }
     return windows;
+}
+
+static NSArray *activatedWindows(NSRunningApplication *app, AXUIElementRef application) {
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.5;
+    // The workspace can report a focus change before the selected app publishes its AX windows.
+    while (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == app.processIdentifier) {
+        NSArray *windows = candidateWindows(application);
+        if (windows.count || NSProcessInfo.processInfo.systemUptime >= deadline) return windows;
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
+    }
+    return @[];
+}
+
+static NSInteger selectItem(NSString *title, NSString *detail, NSString *placeholder,
+                            NSArray<NSString *> *items, NSString *confirm) {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = title;
+    alert.informativeText = detail;
+    NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 410, 28) pullsDown:NO];
+    [picker addItemWithTitle:placeholder];
+    NSUInteger index = 0;
+    for (NSString *item in items) {
+        // NSPopUpButton deduplicates equal display titles.
+        [picker addItemWithTitle:[NSString stringWithFormat:@"%lu. %@", (unsigned long)++index, item]];
+    }
+    alert.accessoryView = picker;
+    [alert addButtonWithTitle:confirm];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return -1;
+    return picker.indexOfSelectedItem - 1;
 }
 
 static char *reply(NSString *message) {
@@ -166,9 +216,6 @@ char *consilium_control_window(int operation, const char *requester, const char 
         // The timeout on an application element would not apply to its child elements.
         id system = CFBridgingRelease(AXUIElementCreateSystemWide());
         AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)system, 0.2f);
-        NSArray *windows = candidateWindows();
-        if (!windows.count) return reply(@"Open a window in another app and try again.");
-
         NSString *target = [NSString stringWithUTF8String:control];
         NSString *input = [NSString stringWithUTF8String:text];
         NSString *description;
@@ -183,30 +230,36 @@ char *consilium_control_window(int operation, const char *requester, const char 
                 description = [NSString stringWithFormat:@"Insert this text at the selection in “%@”:\n%@", target, input];
                 break;
         }
-        NSAlert *alert = [NSAlert new];
-        alert.messageText = [NSString stringWithFormat:@"%@ requests window control",
-                             [NSString stringWithUTF8String:requester]];
-        alert.informativeText = [NSString stringWithFormat:@"%@\n\nReason: %@", description,
-                                 [NSString stringWithUTF8String:reason]];
-        NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 410, 28) pullsDown:NO];
-        [picker addItemWithTitle:@"Select a window…"];
-        NSUInteger index = 0;
-        for (NSDictionary *item in windows) {
-            // NSPopUpButton deduplicates identical titles. Preserve one row per AX window.
-            [picker addItemWithTitle:[NSString stringWithFormat:@"%lu. %@", (unsigned long)++index, item[@"label"]]];
+        NSString *title = [NSString stringWithFormat:@"%@ requests window control",
+                           [NSString stringWithUTF8String:requester]];
+        NSString *detail = [NSString stringWithFormat:@"%@\n\nReason: %@", description, [NSString stringWithUTF8String:reason]];
+        NSArray<NSRunningApplication *> *apps = targetApplications();
+        if (!apps.count) return reply(@"Open a window in another app and try again.");
+        NSMutableArray *appNames = [NSMutableArray array];
+        for (NSRunningApplication *app in apps) {
+            [appNames addObject:app.localizedName ?: app.bundleIdentifier ?: @"App"];
         }
-        alert.accessoryView = picker;
-        [alert addButtonWithTitle:@"Allow once"];
-        [alert addButtonWithTitle:@"Cancel"];
-        if ([alert runModal] != NSAlertFirstButtonReturn || picker.indexOfSelectedItem < 1) {
-            return reply(@"Window control canceled. No action ran.");
+        NSInteger appIndex = selectItem(title, @"Choose an app to bring forward and find its windows.",
+                                        @"Select an app…", appNames, @"Choose app");
+        if (appIndex < 0) return reply(@"Window control canceled. No action ran.");
+        NSRunningApplication *app = apps[(NSUInteger)appIndex];
+        if (!bringForward(app)) return reply(@"The chosen app could not come forward. No action ran.");
+        id axApp = CFBridgingRelease(AXUIElementCreateApplication(app.processIdentifier));
+        AXUIElementRef application = (__bridge AXUIElementRef)axApp;
+        NSArray *windows = activatedWindows(app, application);
+        if (!windows.count) return reply(@"Open a window in the chosen app and try again.");
+        if (!bringForward(NSRunningApplication.currentApplication)) {
+            return reply(@"The approval window could not come forward. No action ran.");
         }
-        NSDictionary *choice = windows[(NSUInteger)picker.indexOfSelectedItem - 1];
-        NSRunningApplication *app = choice[@"app"];
-        AXUIElementRef application = (__bridge AXUIElementRef)choice[@"application"];
+        NSString *windowDetail = [NSString stringWithFormat:@"%@\n\nApp: %@", detail, appNames[(NSUInteger)appIndex]];
+        NSInteger windowIndex = selectItem(title, windowDetail, @"Select a window…",
+                                          [windows valueForKey:@"title"], @"Allow once");
+        if (windowIndex < 0) return reply(@"Window control canceled. No action ran.");
+        NSDictionary *choice = windows[(NSUInteger)windowIndex];
         AXUIElementRef window = (__bridge AXUIElementRef)choice[@"window"];
-        if (app.terminated || ![elements(application, kAXWindowsAttribute) containsObject:choice[@"window"]]) {
-            return reply(@"The selected window closed. No action ran.");
+        if (!bringForward(app) || ![[activatedWindows(app, application) valueForKey:@"window"] containsObject:choice[@"window"]] ||
+            ![nameOf(window) isEqual:choice[@"title"]]) {
+            return reply(@"The selected window changed or closed. No action ran.");
         }
         BOOL complete = NO;
         NSArray *controls = findControls(window, target, operation, &complete);
@@ -216,7 +269,8 @@ char *consilium_control_window(int operation, const char *requester, const char 
                 [names addObject:@{@"name": item[@"name"], @"press": item[@"press"], @"type_text": item[@"type_text"]}];
             }
             NSData *json = [NSJSONSerialization dataWithJSONObject:@{
-                @"window": choice[@"label"], @"controls": names, @"complete": @(complete),
+                @"app": appNames[(NSUInteger)appIndex], @"window": choice[@"title"],
+                @"controls": names, @"complete": @(complete),
             } options:NSJSONWritingSortedKeys error:NULL];
             return reply([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]);
         }
