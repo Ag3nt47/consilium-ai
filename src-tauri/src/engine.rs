@@ -833,6 +833,7 @@ impl Engine {
         let previous_turn = previous.as_ref().map(|previous| previous.turn.as_str()).or(previous_turn);
         let host = (self.make_host)(self, &pending);
         let saved = self.journal.begin_scoped(pending.clone(), previous_turn);
+        let journaled = saved.is_ok();
         if previous_turn.is_some() || saved.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) {
             saved.map_err(|error| format!("couldn't persist the recovered council dispatch: {error}"))?;
         } else if require_saved {
@@ -863,11 +864,11 @@ impl Engine {
         // So this turn's AIs, and the next one's, know where everyone's usage stands.
         crate::usage::refresh_if_stale(self);
         let engine = self.clone();
-        (self.spawn)(Box::pin(async move { engine.run(pending, live).await }));
+        (self.spawn)(Box::pin(async move { engine.run(pending, live, journaled).await }));
         Ok(())
     }
 
-    async fn run(self: Arc<Self>, pending: Pending, live: Running) {
+    async fn run(self: Arc<Self>, pending: Pending, live: Running, journaled: bool) {
         let conv = pending.conversation.clone();
         live.council.run().await;
         // Messages from the other process that arrived as the turn was ending get a turn of their own,
@@ -906,11 +907,7 @@ impl Engine {
         }
         // A message sent from the other process just before the lock was let go found it still
         // taken, so its sender left it to this process.
-        let (late, last) = self.sent_elsewhere(&conv, cursor);
-        let next = self.pending_for_messages(&conv, &late, pending.rounds);
-        if next.targets.is_empty() || (late.iter().any(|m| self.answered(&conv, m.seq))
-            && !self.has_unanswered_signal_dispatches(&next))
-        {
+        if self.sent_elsewhere(&conv, cursor).0.is_empty() {
             self.journal.finish(&conv, &pending.turn);
             return;
         }
@@ -919,18 +916,31 @@ impl Engine {
             self.journal.finish(&conv, &pending.turn);
             return;
         }
-        if let Some(lock) = self.store.try_turn_lock(&conv) {
-            let previous = (!stopped).then_some(pending.turn.as_str());
-            if let Err(error) = self.begin_from(
-                &mut running,
-                next,
-                Arc::new(lock),
-                last,
-                previous,
-                previous.is_some(),
-            ) {
-                eprintln!("late council catch-up handoff: {error}");
-            }
+        let Some(lock) = self.store.try_turn_lock(&conv) else { return };
+        // Another owner can take these messages and stop their turn before we regain the lock.
+        // Only the owner of the saved predecessor can finish this late handoff.
+        if !stopped && journaled && self.journal.pending_matches(&conv, &pending.turn).is_ok_and(|matches| !matches) {
+            return;
+        }
+
+        let (late, last) = self.sent_elsewhere(&conv, cursor);
+        let next = self.pending_for_messages(&conv, &late, pending.rounds);
+        if next.targets.is_empty() || (late.iter().any(|m| self.answered(&conv, m.seq))
+            && !self.has_unanswered_signal_dispatches(&next))
+        {
+            self.journal.finish(&conv, &pending.turn);
+            return;
+        }
+        let previous = (!stopped).then_some(pending.turn.as_str());
+        if let Err(error) = self.begin_from(
+            &mut running,
+            next,
+            Arc::new(lock),
+            last,
+            previous,
+            previous.is_some(),
+        ) {
+            eprintln!("late council catch-up handoff: {error}");
         }
     }
 
@@ -2695,6 +2705,23 @@ mod tests {
             .unwrap().with_host(Box::new(move |_, _| host.clone())))
     }
 
+    #[derive(Default)]
+    struct Idle {
+        at_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    impl Ui for Idle {
+        fn event(&self, _event: &Event) {}
+        fn turn(&self, turn: TurnState) {
+            if turn.state == "idle" {
+                let action = self.at_release.lock().unwrap().take();
+                if let Some(action) = action {
+                    action();
+                }
+            }
+        }
+        fn activity(&self, _activity: &AgentActivity) {}
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn crash_before_catch_up_replacement_can_resume_the_predecessor_and_dispatch_once() {
         verify_catch_up_crash_snapshot(false).await;
@@ -2706,22 +2733,6 @@ mod tests {
     }
 
     async fn verify_catch_up_crash_snapshot(append_during_release: bool) {
-        #[derive(Default)]
-        struct Idle {
-            at_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        }
-        impl Ui for Idle {
-            fn event(&self, _event: &Event) {}
-            fn turn(&self, turn: TurnState) {
-                if turn.state == "idle" {
-                    if let Some(append) = self.at_release.lock().unwrap().take() {
-                        append();
-                    }
-                }
-            }
-            fn activity(&self, _activity: &AgentActivity) {}
-        }
-
         let dir = std::env::temp_dir().join(format!("consilium-catch-up-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
@@ -2790,6 +2801,65 @@ mod tests {
             .map(|event| event.trigger.as_deref())
             .collect();
         assert_eq!(replies, vec![Some(first.id.as_str()), Some(second.id.as_str())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_catch_up_does_not_restart_a_signal_request_another_owner_stopped() {
+        let dir = std::env::temp_dir().join(format!("consilium-late-catch-up-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        let usage = crate::usage::Snapshot { at: store::now_ms(), ..Default::default() };
+        std::fs::write(dir.join("usage.json"), serde_json::to_vec(&usage).unwrap()).unwrap();
+
+        let first_gate = GateEcho::new();
+        let idle = Arc::new(Idle::default());
+        let (spawn, mut tasks) = tokio::sync::mpsc::unbounded_channel::<Task>();
+        let app = Arc::new(Engine::open(&dir, idle.clone(), Box::new(move |task| {
+            let _ = spawn.send(task);
+        })).unwrap().with_host(Box::new({
+            let first_gate = first_gate.clone();
+            move |_, _| first_gate.clone()
+        })));
+        let other_gate = GateEcho::new();
+        let other = manual_echo_engine(&dir, other_gate.clone());
+        let conversation = app.store.create("Catch-up after stop").unwrap().id;
+        let targets = vec!["gpt".into()];
+        let first = app.send_signal_message(&conversation, "Group A", vec![], targets.clone(), "A=").unwrap();
+        let first_task = tokio::spawn(tasks.try_recv().unwrap());
+        tokio::time::timeout(Duration::from_secs(5), first_gate.entered.notified()).await.unwrap();
+
+        let (dispatched, second) = tokio::sync::oneshot::channel();
+        let (resume_first, wait_for_stop) = std::sync::mpsc::channel();
+        *idle.at_release.lock().unwrap() = Some(Box::new({
+            let other = other.clone();
+            let conversation = conversation.clone();
+            move || {
+                let second = other.send_signal_message(&conversation, "Group B", vec![], targets, "B=").unwrap();
+                dispatched.send(second).unwrap();
+                wait_for_stop.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }));
+        first_gate.release.notify_one();
+        let second = tokio::time::timeout(Duration::from_secs(5), second).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), other_gate.entered.notified()).await.unwrap();
+        let other_cancel = other.running.lock().unwrap()[&conversation].token.clone();
+        assert!(other.stop(&conversation));
+        tokio::time::timeout(Duration::from_secs(5), other_cancel.cancelled()).await.unwrap();
+        other_gate.release.notify_one();
+        until_idle(&[&other], &conversation).await;
+        assert!(!other.journal.has_pending(&conversation));
+        resume_first.send(()).unwrap();
+
+        // Await the old owner's actual late decision. Merely observing its idle notification
+        // would be too early, since that notification runs before attempting late catch-up.
+        tokio::time::timeout(Duration::from_secs(5), first_task).await.unwrap().unwrap();
+        assert!(!app.busy(&conversation));
+        assert!(!app.journal.has_pending(&conversation));
+        let events = app.store.load(&conversation).unwrap();
+        assert!(events.iter().any(|event| event.sender == "gpt" && event.trigger.as_deref() == Some(first.id.as_str())));
+        assert!(events.iter().any(|event| event.sender == "gpt" && event.text.starts_with("Stopped ")));
+        assert!(!events.iter().any(|event| event.trigger.as_deref() == Some(second.id.as_str())));
         let _ = std::fs::remove_dir_all(dir);
     }
 

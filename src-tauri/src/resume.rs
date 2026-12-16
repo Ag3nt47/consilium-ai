@@ -256,10 +256,15 @@ impl Journal {
     }
 
     fn read(&self) -> JournalState {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        self.read_checked().unwrap_or_default()
+    }
+
+    fn read_checked(&self) -> std::io::Result<JournalState> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(json) => serde_json::from_str(&json).map_err(std::io::Error::other),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(JournalState::default()),
+            Err(error) => Err(error),
+        }
     }
 
     fn save(&self, items: &JournalState) -> std::io::Result<()> {
@@ -368,6 +373,11 @@ impl Journal {
     /// recovery scope. The saved entry can outlive its worker if a handoff write fails.
     pub(crate) fn pending(&self, conversation: &str) -> Option<Pending> {
         self.read().turns.remove(conversation)
+    }
+
+    /// An unreadable journal is different from a turn whose saved entry was removed.
+    pub(crate) fn pending_matches(&self, conversation: &str, turn: &str) -> std::io::Result<bool> {
+        Ok(self.read_checked()?.turns.get(conversation).is_some_and(|pending| pending.turn == turn))
     }
 
     /// Conversations with a turn recorded as in progress.
