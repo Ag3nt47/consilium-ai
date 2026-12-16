@@ -459,6 +459,25 @@ try {
     return { activatedWithEnterAndSpace: true, focusReturned: true, pickerDismissedFirst: true };
   });
 
+  await check("escape-returns-focus-after-tabbing-into-a-hovered-council-panel", async () => {
+    await move({ x: 970, y: 40 });
+    await move(await center(".agent-gpt .dot"));
+    await until("document.querySelector('.council-control-panel')");
+    await evaluate(`(() => {
+      const tabbable = Array.from(document.querySelectorAll('button, input, select, textarea, a[href], [tabindex]'))
+        .filter(element => element.tabIndex >= 0 && !element.disabled && element.checkVisibility());
+      const firstControl = tabbable.findIndex(element => element.matches('.council-control-action'));
+      if (firstControl < 1) throw Error('Council panel has no tab predecessor');
+      tabbable[firstControl - 1].focus();
+    })()`);
+    await key("Tab", 9);
+    await until("document.activeElement.matches('.council-control-action.power')");
+    await key("Escape", 27);
+    await until("!document.querySelector(" + literal(settingsPanel) + ")");
+    assert.equal(await evaluate("document.activeElement.matches(" + literal(settingsTrigger) + ")"), true);
+    return { focusReturned: true };
+  });
+
   await check("council-settings-touch-and-reduced-motion", async () => {
     await page.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     await page.call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });

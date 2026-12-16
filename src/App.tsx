@@ -1266,7 +1266,7 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || pickerOpen) return;
-      const restoreFocus = mode === "active" && panel.current?.contains(document.activeElement);
+      const restoreFocus = panel.current?.contains(document.activeElement);
       close();
       if (restoreFocus) trigger.current?.focus();
     };
