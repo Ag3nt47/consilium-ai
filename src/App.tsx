@@ -1417,6 +1417,7 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
 function AgentDot({
   agent,
   onSetup,
+  onUpdate,
   onRetry,
   check,
   forecast,
@@ -1433,6 +1434,7 @@ function AgentDot({
 }: {
   agent: AgentInfo;
   onSetup: (a: AgentInfo) => void;
+  onUpdate: (a: AgentInfo) => void;
   onRetry: (a: AgentInfo) => void;
   /** Refresh after a local model is turned on or off. */
   onPowerChanged?: () => void;
@@ -1470,7 +1472,11 @@ function AgentDot({
     ? "Stalled: no provider activity for 25 seconds"
     : isWorking
     ? "Generating response…"
-    : agent.hint || `${agent.tool} ${agent.version ?? ""}`;
+    : agent.update_available
+    ? `${agent.tool} ${agent.version ?? ""}; ${agent.latest_version} available from ${agent.update_source ?? "the publisher"}`
+    : agent.update_check_error
+    ? `${agent.tool} ${agent.version ?? ""}; latest version not checked: ${agent.update_check_error}`
+    : agent.hint || `${agent.tool} ${agent.version ?? ""}${agent.update_source ? ` · ${agent.update_source}` : ""}`;
   return (
     <div
       ref={card}
@@ -1526,7 +1532,17 @@ function AgentDot({
       ) : isWorking ? (
         <span className="agent-state" style={{ color: "var(--accent)" }}>Working…</span>
       ) : state === "ready" ? (
-        <span className="agent-state">{label}</span>
+        agent.update_available ? (
+          <button
+            className="link setup-link agent-update-link"
+            onClick={() => onUpdate(agent)}
+            title={`Open the matching ${agent.name} updater for ${agent.latest_version}; the terminal waits for your approval`}
+          >
+            Update · {agent.latest_version}
+          </button>
+        ) : (
+          <span className="agent-state">{label}</span>
+        )
       ) : state === "benched" ? (
         <span className="agent-state benched" title="It ran out of usage. The council carries on without it until its limit resets.">
           <span className="agent-reset" title={agent.reset_known && agent.benched_until ? `Out of usage · back ${resetTime(agent.benched_until)}` : "Out of usage"}>
@@ -4415,9 +4431,10 @@ export default function App() {
     refreshList();
   }
 
-  async function setupAgent(a: AgentInfo) {
+  async function setupAgent(a: AgentInfo, action?: "install" | "signin" | "update") {
     try {
-      const title = await api.setup(a.id, agentState(a) === "missing" ? "install" : "signin");
+      const chosen = action ?? (agentState(a) === "missing" ? "install" : "signin");
+      const title = await api.setup(a.id, chosen);
       setToast(`${title}: follow the steps in the terminal window, then press refresh`);
       setTimeout(() => setToast(null), 6000);
     } catch (e) {
@@ -4607,6 +4624,7 @@ export default function App() {
                 <AgentDot
                   agent={a}
                   onSetup={setupAgent}
+                  onUpdate={(agent) => setupAgent(agent, "update")}
                   onRetry={retryAgent}
                   onPowerChanged={refreshAgents}
                   conversation={current}
@@ -4624,6 +4642,22 @@ export default function App() {
                     setPickerAnchorRect(null);
                   }}
                   controls={<>
+                  {a.update_available && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="council-control-action update"
+                      disabled={isWorking}
+                      onClick={() => void setupAgent(a, "update")}
+                      title={isWorking ? `Wait for ${a.name}'s current turn to finish before updating` : `Open the matching publisher updater for ${a.latest_version}`}
+                    >
+                      <span className="council-control-icon update" aria-hidden="true">{"↑"}</span>
+                      <span className="council-control-text">
+                        <b>Update CLI</b>
+                        <small>{a.version ?? "installed"} → {a.latest_version}</small>
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="council-control-action power"
@@ -6154,6 +6188,18 @@ export default function App() {
                         Add {a.name}
                       </button>
                     </li>
+                    {a.update_available && (
+                      <li className="optional-step">
+                        {a.tool} {a.version ?? ""} · {a.latest_version} available
+                        <button
+                          title={`Open ${a.name}'s matching publisher updater; the terminal waits for your approval`}
+                          className="link"
+                          onClick={() => setupAgent(a, "update")}
+                        >
+                          Update
+                        </button>
+                      </li>
+                    )}
                     {portal?.plan && (
                       <li className="optional-step">
                         Optional: review higher provider limits

@@ -32,6 +32,18 @@ fn npm() -> Option<std::path::PathBuf> {
     dirs_.into_iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
+/// Prefer the package manager beside the selected Node CLI. This keeps a Gemini update in the
+/// same global prefix instead of accidentally updating another npm found earlier on PATH.
+fn npm_next_to(exe: &Path) -> Option<std::path::PathBuf> {
+    let dir = exe.parent()?;
+    let names: &[&str] = if exe.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd")) {
+        &["npm.cmd", "npm"]
+    } else {
+        &["npm", "npm.cmd"]
+    };
+    names.iter().map(|name| dir.join(name)).find(|path| path.is_file())
+}
+
 /// A command that runs `exe` with its own folder first on PATH, so Node-based tools
 /// (`#!/usr/bin/env node`) find Node even when the person's terminal doesn't have it on PATH.
 fn with_own_path(exe: &Path, args: &str) -> String {
@@ -48,11 +60,41 @@ fn npm_install(package: &str) -> Result<String, String> {
     Ok(with_own_path(&npm, &format!("install -g {package}")))
 }
 
+fn update_step(kind: Kind, exe: &Path) -> Result<Step, String> {
+    let (title, command) = match crate::agent_updates::update_method(kind, exe)? {
+        crate::agent_updates::UpdateMethod::SelfUpdate => (
+            match kind {
+                Kind::Codex => "Update Codex",
+                Kind::ClaudeCode => "Update Claude Code",
+                Kind::Antigravity => "Update the Antigravity CLI",
+                Kind::GeminiCli | Kind::XaiApi | Kind::DeepSeekApi | Kind::CustomApi => {
+                    return Err("this CLI does not have a publisher-supported self-updater".into())
+                }
+            },
+            with_own_path(exe, "update"),
+        ),
+        crate::agent_updates::UpdateMethod::GeminiNpm => {
+            let npm = npm_next_to(exe).or_else(npm).ok_or(
+                "The npm that installed this Gemini CLI wasn't found. Consilium won't update a different Node.js prefix.",
+            )?;
+            (
+                "Update the Gemini CLI",
+                with_own_path(&npm, "install -g @google/gemini-cli@latest"),
+            )
+        }
+    };
+    Ok(Step { title, command })
+}
+
 pub fn step(agent_id: &str, action: &str) -> Result<Step, String> {
     let agent = agents::by_id(agent_id).ok_or("unknown agent")?;
     let kind = agents::effective_kind(agent);
     let found = agents::find(kind);
     let windows = cfg!(windows);
+    if action == "update" {
+        let exe = found.ok_or_else(|| format!("{} isn't installed yet", agent.name))?;
+        return update_step(kind, &exe);
+    }
     let step = match (kind, action) {
         (Kind::Codex, "signin") => {
             let exe = found.ok_or("Codex isn't installed yet")?;
@@ -236,6 +278,16 @@ mod tests {
     fn unknown_agents_and_actions_are_refused() {
         assert!(step("evil; rm -rf ~", "install").is_err());
         assert!(step("claude", "run-anything").is_err());
+    }
+
+    #[test]
+    fn updates_keep_the_selected_publishers_channel_and_terminal_confirmation() {
+        let antigravity = update_step(Kind::Antigravity, Path::new("/opt/agy")).unwrap();
+        assert!(antigravity.command.ends_with(" update"));
+        assert!(powershell_script(&antigravity).contains("Press Enter to continue"));
+
+        let bundled = Path::new("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex");
+        assert!(update_step(Kind::Codex, bundled).unwrap_err().contains("bundled"));
     }
 
     #[cfg(unix)]
