@@ -6,7 +6,7 @@
 //! when the turn ends normally or is stopped; anything left over at launch was interrupted.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -24,6 +24,26 @@ impl From<&crate::store::Event> for Dispatch {
         Self { id: event.id.clone(), seq: event.seq }
     }
 }
+
+impl Dispatch {
+    /// Follow exact earlier journal links, including the suggestion behind a command receipt.
+    pub(crate) fn comes_from_signal(&self, events: &[crate::store::Event]) -> bool {
+        let mut trigger = self.id.as_str();
+        for event in events.iter().rev().filter(|event| event.seq <= self.seq) {
+            if event.id != trigger && event.source_event.as_deref() != Some(trigger) {
+                continue;
+            }
+            if event.kind == "message" && event.sender == "human" && event.signal_group.is_some() {
+                return true;
+            }
+            let Some(previous) = event.trigger.as_deref() else { return false; };
+            trigger = previous;
+        }
+        false
+    }
+}
+
+pub type Dispatches = HashMap<String, VecDeque<Dispatch>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pending {
@@ -45,9 +65,9 @@ pub struct Pending {
     pub extra: HashMap<String, u32>,
     #[serde(default)]
     pub pulled_in: usize,
-    /// Exact journal event each agent has been dispatched to answer.
+    /// Exact journal events each agent has been dispatched to answer, in dispatch order.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(crate) dispatches: HashMap<String, Dispatch>,
+    pub(crate) dispatches: Dispatches,
 }
 
 impl Pending {
@@ -62,7 +82,7 @@ impl Pending {
     pub(crate) fn for_event(conversation: &str, targets: Vec<String>, rounds: u32, event: &crate::store::Event) -> Self {
         let mut pending = Self::new(conversation, targets, rounds);
         let dispatch = Dispatch::from(event);
-        pending.dispatches.extend(pending.targets.iter().cloned().map(|id| (id, dispatch.clone())));
+        pending.dispatches.extend(pending.targets.iter().cloned().map(|id| (id, VecDeque::from([dispatch.clone()]))));
         pending
     }
 }
@@ -174,7 +194,7 @@ impl Journal {
 
     /// Saves the pending request before its worker proceeds. A superseded turn cannot rewrite
     /// the provenance of a later turn in the same conversation.
-    pub(crate) fn dispatches(&self, conversation: &str, turn: &str, dispatches: &HashMap<String, Dispatch>) {
+    pub(crate) fn dispatches(&self, conversation: &str, turn: &str, dispatches: &Dispatches) {
         self.update(|items| match items.get_mut(conversation).filter(|p| p.turn == turn) {
             Some(p) if p.dispatches != *dispatches => {
                 p.dispatches.clone_from(dispatches);

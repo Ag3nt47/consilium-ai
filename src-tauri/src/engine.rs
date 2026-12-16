@@ -15,7 +15,7 @@ use crate::config::{Access, Config};
 use crate::council::{self, Council};
 use crate::memory::{self, Memory};
 use crate::prompt;
-use crate::resume::{Dispatch, Journal, Pending};
+use crate::resume::{Dispatch, Dispatches, Journal, Pending};
 use crate::store::{self, DeliveryContext, Event, Store, TurnLock};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -989,17 +989,25 @@ impl Engine {
         (messages, last)
     }
 
-    /// Each worker in a queued batch is woken by its first addressed event, not by the cursor,
-    /// which also advances past unrelated messages and command results.
+    /// The cursor can advance over unrelated events. A queued Signal request keeps its own
+    /// dispatch even when another request for the same AI is already waiting.
     fn pending_for_messages(&self, conv: &str, messages: &[Event], rounds: u32) -> Pending {
         let mut pending = Pending::new(conv, vec![], rounds);
+        let events = if messages.len() > 1 { self.store.load(conv).unwrap_or_default() } else { vec![] };
         for event in messages {
+            let dispatch = Dispatch::from(event);
+            let signal = dispatch.comes_from_signal(&events);
             for target in &event.to {
                 if self.config.is_member(target) && !crate::switched::is_off(self.store.dir(), conv, target) {
-                    pending.dispatches.entry(target.clone()).or_insert_with(|| {
+                    let queue = pending.dispatches.entry(target.clone()).or_default();
+                    if queue.is_empty() {
                         pending.targets.push(target.clone());
-                        Dispatch::from(event)
-                    });
+                        queue.push_back(dispatch.clone());
+                    } else if (signal || queue.iter().any(|waiting| waiting.comes_from_signal(&events)))
+                        && !queue.contains(&dispatch)
+                    {
+                        queue.push_back(dispatch.clone());
+                    }
                 }
             }
         }
@@ -1971,7 +1979,7 @@ checking what it would remove (list the folder first), so everything else still 
         self.journal.extra_answers(&self.conversation, &self.turn, extra, pulled_in);
     }
 
-    fn dispatches(&self, dispatches: &HashMap<String, Dispatch>) {
+    fn dispatches(&self, dispatches: &Dispatches) {
         self.journal.dispatches(&self.conversation, &self.turn, dispatches);
     }
 
@@ -2424,16 +2432,55 @@ mod tests {
             DeliveryContext { trigger: None, signal_group: Some("group-b".into()) },
         ).unwrap();
         let pending = app.pending_for_messages(&c, &[first.clone(), second.clone()], 1);
-        assert_eq!(pending.dispatches.get("gpt"), Some(&Dispatch::from(&first)));
-        assert_eq!(pending.dispatches.get("claude"), Some(&Dispatch::from(&second)));
+        assert_eq!(pending.dispatches["gpt"], std::collections::VecDeque::from([Dispatch::from(&first), Dispatch::from(&second)]));
+        assert_eq!(pending.dispatches["claude"], std::collections::VecDeque::from([Dispatch::from(&second)]));
         term.journal.begin(pending);
         app.resume_interrupted(Some(&c));
         until_idle(&[&app, &term], &c).await;
         let events = app.store.load(&c).unwrap();
-        for (agent, request) in [("gpt", first), ("claude", second)] {
-            let reply = events.iter().find(|event| event.sender == agent && event.kind == "message").unwrap();
+        for (agent, request) in [("gpt", &first), ("gpt", &second), ("claude", &second)] {
+            let reply = events.iter().find(|event| {
+                event.sender == agent && event.kind == "message"
+                    && event.trigger.as_deref() == Some(request.id.as_str())
+            }).unwrap();
             assert_eq!(reply.trigger.as_deref(), Some(request.id.as_str()));
-            assert!(reply.text.ends_with(&request.text));
+            assert!(reply.text.ends_with(request.text.as_str()));
+        }
+        let mut receipts = Vec::new();
+        // The second group's command finishes first, even though its original request came last.
+        for request in [&second, &first] {
+            let reply = events.iter().find(|event| {
+                event.sender == "gpt" && event.trigger.as_deref() == Some(request.id.as_str())
+            }).unwrap();
+            let suggestion = app.store.append_answer_with_trigger(
+                &c, "gpt", vec![], "Run the next check.\n```powershell\nGet-Date\n```",
+                None, vec![], Some(reply.id.clone()),
+            ).unwrap();
+            let report = crate::runcmd::report("ChatGPT", &suggestion.id, 0, &crate::runcmd::Outcome {
+                code: Some(0), output: request.text.clone(), elapsed: Duration::ZERO, timed_out: false,
+            }, false);
+            let receipt = app.store.append_human_with_context(
+                &c, vec!["gpt".into()], &report, vec![], None, None,
+                DeliveryContext { trigger: Some(suggestion.id), signal_group: None },
+            ).unwrap();
+            receipts.push(receipt);
+        }
+        let pending = app.pending_for_messages(&c, &receipts, 1);
+        let expected: std::collections::VecDeque<_> = receipts.iter().map(Dispatch::from).collect();
+        assert_eq!(pending.dispatches["gpt"], expected);
+        term.journal.begin(pending);
+        app.resume_interrupted(Some(&c));
+        until_idle(&[&app, &term], &c).await;
+        let events = app.store.load(&c).unwrap();
+        let follow_ups: Vec<_> = events.iter().filter(|event| {
+            event.sender == "gpt" && receipts.iter().any(|receipt| event.trigger.as_deref() == Some(receipt.id.as_str()))
+        }).collect();
+        assert_eq!(follow_ups.len(), 2);
+        for (reply, receipt) in follow_ups.into_iter().zip(&receipts) {
+            assert_eq!(reply.trigger.as_deref(), Some(receipt.id.as_str()));
+            assert!(reply.text.ends_with(receipt.text.as_str()));
+            assert!(reply.seen.is_empty());
+            assert!(Dispatch::from(receipt).comes_from_signal(&events));
         }
         let _ = std::fs::remove_dir_all(dir);
     }

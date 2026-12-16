@@ -12,9 +12,9 @@
 use crate::agents::{self, Agent, AgentReply};
 use crate::bench::{self, Bench};
 use crate::prompt;
-use crate::resume::Dispatch;
+use crate::resume::{Dispatch, Dispatches};
 use crate::store::{now_ms, Event, Store};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -70,7 +70,7 @@ pub trait Host: Send + Sync + 'static {
     /// Persists granted answer slots before a worker can consume them.
     fn extra_answers(&self, _extra: &HashMap<String, u32>, _pulled_in: usize) {}
     /// Persists actual dispatch requests while the generation lock still protects them.
-    fn dispatches(&self, _dispatches: &HashMap<String, Dispatch>) {}
+    fn dispatches(&self, _dispatches: &Dispatches) {}
 }
 
 pub struct Turn {
@@ -99,8 +99,8 @@ struct State {
     passed: HashSet<String>,
     /// Sequence number of the newest message from each sender.
     latest: HashMap<String, u64>,
-    /// The exact event each worker was dispatched to answer.
-    dispatches: HashMap<String, Dispatch>,
+    /// The exact events each worker was dispatched to answer.
+    dispatches: Dispatches,
     /// An AI asked the human something: nobody starts a new answer until they reply.
     paused: bool,
     /// Raised each time the human sends a message into the running turn, so an AI that was about
@@ -297,7 +297,7 @@ impl Council {
         let events = store.load(&turn.conversation).unwrap_or_default();
         let dispatches = events.iter().rev().find(|event| starts_turn(event))
             .filter(|event| after.is_none_or(|after| event.seq >= after))
-            .map(|event| turn.targets.iter().cloned().map(|id| (id, Dispatch::from(event))).collect())
+            .map(|event| turn.targets.iter().cloned().map(|id| (id, VecDeque::from([Dispatch::from(event)]))).collect())
             .unwrap_or_default();
         Self::new_with_allowance(turn, store, bench, host, cancel, after, (HashMap::new(), 0), dispatches)
     }
@@ -312,7 +312,7 @@ impl Council {
         cancel: CancellationToken,
         after: Option<u64>,
         allowance: (HashMap<String, u32>, usize),
-        mut dispatches: HashMap<String, Dispatch>,
+        mut dispatches: Dispatches,
     ) -> Self {
         let events = store.load(&turn.conversation).unwrap_or_default();
         let done = match after {
@@ -321,10 +321,13 @@ impl Council {
         };
         // A crash can leave the journal's pending request after its answer has been appended.
         // The response proves that dispatch was completed, even if another message came after it.
-        dispatches.retain(|agent, request| !events.iter().any(|event| {
-            event.sender.as_str() == agent.as_str() && event.kind == "message" && event.seq > request.seq
-                && event.trigger.as_deref() == Some(request.id.as_str())
-        }));
+        dispatches.retain(|agent, queue| {
+            queue.retain(|request| !events.iter().any(|event| {
+                event.sender.as_str() == agent.as_str() && event.kind == "message" && event.seq > request.seq
+                    && event.trigger.as_deref() == Some(request.id.as_str())
+            }));
+            !queue.is_empty()
+        });
         let mut state = State {
             policy_blocked: policy_blocks(&events),
             dispatches,
@@ -362,7 +365,7 @@ impl Council {
         // An AI switched off in this chat isn't asked, even when a turn recorded before it was
         // switched off resumes after a restart.
         who.retain(|(a, _)| {
-            !done.passed.contains(a)
+            (!done.passed.contains(a) || state.dispatches.contains_key(a))
                 && !state.policy_blocked.contains(a)
                 && agents::by_id(a).is_some()
                 && !crate::switched::is_off(store.dir(), &turn.conversation, a)
@@ -400,12 +403,23 @@ impl Council {
             s.host.extra_answers(&st.extra, st.pulled_in);
             st.paused = false;
             st.generation += 1;
-            st.policy_blocked = policy_blocks(&s.store.load(&s.turn.conversation).unwrap_or_default());
+            let events = s.store.load(&s.turn.conversation).unwrap_or_default();
+            st.policy_blocked = policy_blocks(&events);
             st.latest.insert(message.sender.clone(), message.seq);
+            let dispatch = Dispatch::from(message);
+            let signal = dispatch.comes_from_signal(&events);
             let mut changed = false;
             for target in targets {
-                if st.dispatches.get(target).is_none_or(|dispatch| dispatch.seq < message.seq) {
-                    st.dispatches.insert(target.clone(), Dispatch::from(message));
+                let queue = st.dispatches.entry(target.clone()).or_default();
+                if queue.contains(&dispatch) {
+                    continue;
+                }
+                if signal || queue.iter().any(|waiting| waiting.comes_from_signal(&events)) {
+                    queue.push_back(dispatch.clone());
+                    changed = true;
+                } else if queue.back().is_none_or(|waiting| waiting.seq < dispatch.seq) {
+                    queue.clear();
+                    queue.push_back(dispatch.clone());
                     changed = true;
                 }
             }
@@ -598,27 +612,16 @@ fn finish_thinking(s: &Shared, st: &mut State, id: &str) {
 }
 
 fn finish_dispatch(s: &Shared, st: &mut State, id: &str, dispatch: Option<&Dispatch>) {
-    if dispatch.is_some() && st.dispatches.get(id) == dispatch {
-        st.dispatches.remove(id);
-        s.host.dispatches(&st.dispatches);
-    }
-}
-
-/// A Signal reply must not answer a different group's later question just because the journal
-/// snapshot was loaded after that question arrived. Only follow exact, earlier journal links.
-fn signal_dispatch(events: &[Event], dispatch: &Dispatch) -> bool {
-    let mut trigger = dispatch.id.as_str();
-    for event in events.iter().rev().filter(|event| event.seq <= dispatch.seq) {
-        if event.id != trigger && event.source_event.as_deref() != Some(trigger) {
-            continue;
+    let Some(dispatch) = dispatch else { return; };
+    if let Some(queue) = st.dispatches.get_mut(id) {
+        if let Some(index) = queue.iter().position(|waiting| waiting == dispatch) {
+            queue.remove(index);
+            if queue.is_empty() {
+                st.dispatches.remove(id);
+            }
+            s.host.dispatches(&st.dispatches);
         }
-        if event.kind == "message" && event.sender == "human" && event.signal_group.is_some() {
-            return true;
-        }
-        let Some(previous) = event.trigger.as_deref() else { return false; };
-        trigger = previous;
     }
-    false
 }
 
 fn about(ms: u64) -> String {
@@ -684,10 +687,11 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 {
                     let mut st = s.state.lock().unwrap();
                     let budget = rounds + st.extra.get(&id).copied().unwrap_or(0);
-                    if st.paused || st.stopped.contains(&id) || st.answered.get(&id).copied().unwrap_or(0) >= budget {
+                    let dispatched = st.dispatches.contains_key(&id);
+                    if st.paused || st.stopped.contains(&id) || (!dispatched && st.answered.get(&id).copied().unwrap_or(0) >= budget) {
                         break false;
                     }
-                    if st.dispatches.contains_key(&id) || st.latest.iter().any(|(who, seq)| who != &id && *seq > seen) {
+                    if dispatched || st.latest.iter().any(|(who, seq)| who != &id && *seq > seen) {
                         st.waiting.remove(&id);
                         break true;
                     }
@@ -709,20 +713,26 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         }
         let (n, asked_in, mine, dispatch) = {
             let mut st = s.state.lock().unwrap();
-            let n = st.answered.get(&id).copied().unwrap_or(0) + 1;
-            if n > rounds + st.extra.get(&id).copied().unwrap_or(0) {
-                break;
+            let dispatch = st.dispatches.get(&id).and_then(VecDeque::front).cloned();
+            let budget = rounds + st.extra.get(&id).copied().unwrap_or(0);
+            if st.answered.get(&id).copied().unwrap_or(0) >= budget {
+                if dispatch.is_none() {
+                    break;
+                }
+                // Signal can queue two independent requests for the same worker.
+                st.answered.remove(&id);
             }
+            let n = st.answered.get(&id).copied().unwrap_or(0) + 1;
             let generation = st.generation;
             st.thinking.push((id.clone(), n, generation));
             emit_thinking(&s, &st);
             let mine = st.own_cancel.entry(id.clone()).or_insert_with(|| s.cancel.child_token()).clone();
-            (n, st.generation, mine, st.dispatches.get(&id).cloned())
+            (n, st.generation, mine, dispatch)
         };
         let mut events = s.store.load(&s.turn.conversation).unwrap_or_default();
         last_seen = Some(events.last().map_or(0, |e| e.seq));
         if let Some(dispatch) = &dispatch {
-            if signal_dispatch(&events, dispatch) {
+            if dispatch.comes_from_signal(&events) {
                 events.retain(|event| event.seq <= dispatch.seq);
             }
         }
@@ -816,6 +826,10 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 // A reply begun before the newest human message cannot put the AI back to sleep.
                 if st.generation == asked_in {
                     *st.answered.entry(id.clone()).or_default() += 1;
+                    if st.dispatches.contains_key(&id) {
+                        finish_thinking(&s, &mut st, &id);
+                        continue;
+                    }
                     if let Err(why) = crate::waiting::set_ci(s.store.dir(), &s.turn.conversation, &id, &commit) {
                         drop(st);
                         note_as(&s, CONSILIUM, &format!("Couldn't save {}'s CI wait: {why}", agent.name));
@@ -862,7 +876,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 // A pass on what came before the human's newest message doesn't count.
                 if st.generation == asked_in {
                     *st.answered.entry(id.clone()).or_default() += 1;
-                    st.passed.insert(id.clone());
+                    if !st.dispatches.contains_key(&id) {
+                        st.passed.insert(id.clone());
+                    }
                 }
                 finish_thinking(&s, &mut st, &id);
                 drop(st);
@@ -906,7 +922,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     }
                     finish_thinking(&s, &mut st, &id);
                     st.latest.insert(id.clone(), ev.seq);
-                    if !ev.requests.is_empty() {
+                    // A question for one Signal group can't suspend a separate request queued
+                    // for the same worker by another group.
+                    if !ev.requests.is_empty() && !st.dispatches.contains_key(&id) {
                         st.paused = true;
                     }
                     // @mentioned members get another answer, and join in if they aren't taking part.
@@ -1043,13 +1061,14 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             // A mention can grant an answer after answer() decides to leave but before this
             // worker leaves `live`. Check under the same lock used to grant or start workers.
             let budget = s.turn.rounds + st.extra.get(&id).copied().unwrap_or(0);
-            let unread = st.dispatches.contains_key(&id)
+            let dispatched = st.dispatches.contains_key(&id);
+            let unread = dispatched
                 || last_seen.is_some_and(|seen| st.latest.iter().any(|(who, seq)| who != &id && *seq > seen));
             if outcome == AnswerOutcome::Finished
                 && !s.cancel.is_cancelled()
                 && !st.paused
                 && !st.stopped.contains(&id)
-                && st.answered.get(&id).copied().unwrap_or(0) < budget
+                && (dispatched || st.answered.get(&id).copied().unwrap_or(0) < budget)
                 && unread
                 && !crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id)
             {
@@ -1075,8 +1094,13 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                     .collect();
                 let pick = pick_stand_in(&unjoined, available);
                 if let Some(a) = pick {
-                    if let Some(dispatch) = st.dispatches.remove(&id) {
-                        st.dispatches.entry(a.id.to_string()).or_insert(dispatch);
+                    if let Some(remaining) = st.dispatches.remove(&id) {
+                        let queue = st.dispatches.entry(a.id.to_string()).or_default();
+                        for dispatch in remaining {
+                            if !queue.contains(&dispatch) {
+                                queue.push_back(dispatch);
+                            }
+                        }
                         s.host.dispatches(&st.dispatches);
                     }
                     st.live.insert(a.id.to_string());
@@ -1502,7 +1526,7 @@ mod tests {
         }));
         let council = Council::new_with_allowance(
             turn, store.clone(), Arc::new(Bench::new()), host, CancellationToken::new(), None,
-            (HashMap::new(), 0), HashMap::from([("gpt".into(), Dispatch::from(&receipt))]),
+            (HashMap::new(), 0), HashMap::from([("gpt".into(), VecDeque::from([Dispatch::from(&receipt)]))]),
         );
         council.run().await;
         let events = store.load(&c).unwrap();
