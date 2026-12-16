@@ -345,7 +345,7 @@ struct Earlier {
 }
 
 /// Optional provenance travels separately from the visible message and its chat identity.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ChatRouting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trigger: Option<String>,
