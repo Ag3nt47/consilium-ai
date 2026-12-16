@@ -228,10 +228,28 @@ pub fn agent_line(info: &crate::agents::AgentInfo, benched_until: Option<u64>, n
     if info.signed_in == Some(false) {
         return line(Mark::Bad, format!("{name}: not signed in. {}", info.hint).trim_end().to_string());
     }
+    if info.update_available {
+        let installed = info.version.as_deref().unwrap_or("unknown version");
+        let latest = info.latest_version.as_deref().unwrap_or("a newer release");
+        return line(
+            Mark::Warn,
+            format!(
+                "{name}: ready; {} {installed} is behind {latest}. Choose Update on its council card to open the publisher's updater.",
+                info.tool
+            ),
+        );
+    }
+    if let Some(error) = &info.update_check_error {
+        return line(
+            Mark::Warn,
+            format!("{name}: ready, but its latest version could not be checked: {error}."),
+        );
+    }
     if let Some(until) = benched_until.filter(|&u| u > now) {
         return line(Mark::Warn, format!("{name}: out of usage until {}.", crate::usage::when(until, now)));
     }
-    line(Mark::Ok, format!("{name}: ready."))
+    let version = info.version.as_deref().map(|v| format!(" ({v})")).unwrap_or_default();
+    line(Mark::Ok, format!("{name}: ready{version}."))
 }
 
 pub fn ci_line(s: &crate::ci::CiStatus) -> Option<Line> {
@@ -392,7 +410,35 @@ pub async fn run(engine: Arc<Engine>, data: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Access;
     use crate::link::{LinkStatus, PeerView};
+
+    fn ready_agent() -> crate::agents::AgentInfo {
+        crate::agents::AgentInfo {
+            id: "gpt".into(),
+            name: "ChatGPT".into(),
+            company: "OpenAI".into(),
+            transport: "local-cli".into(),
+            local_model: false,
+            custom: false,
+            tool: "Codex CLI".into(),
+            member: true,
+            access: Access::Edit,
+            available: true,
+            signed_in: Some(true),
+            version: Some("codex-cli 0.169.0".into()),
+            latest_version: Some("0.178.0".into()),
+            update_available: false,
+            update_source: Some("OpenAI's stable npm release".into()),
+            update_check_error: None,
+            path: Some("/bin/codex".into()),
+            hint: String::new(),
+            benched_until: None,
+            reset_known: false,
+            model: None,
+            local_power: None,
+        }
+    }
 
     fn peer(name: &str, connected: bool, queued: usize) -> PeerView {
         PeerView {
@@ -443,6 +489,26 @@ mod tests {
         let bad = render("Mac", "1.0", &[line(Mark::Bad, "a"), line(Mark::Bad, "b"), line(Mark::Warn, "c")]);
         assert!(bad.contains("2 problem(s) found."));
         assert!(bad.contains("\n✗ a\n✗ b\n! c"));
+    }
+
+    #[test]
+    fn startup_reports_installed_versions_and_actionable_updates() {
+        let mut info = ready_agent();
+        let current = agent_line(&info, None, 1);
+        assert_eq!(current.mark, Mark::Ok);
+        assert!(current.text.contains("codex-cli 0.169.0"), "{}", current.text);
+
+        info.update_available = true;
+        let update = agent_line(&info, None, 1);
+        assert_eq!(update.mark, Mark::Warn);
+        assert!(update.text.contains("behind 0.178.0"), "{}", update.text);
+        assert!(update.text.contains("Choose Update on its council card"), "{}", update.text);
+
+        info.update_available = false;
+        info.update_check_error = Some("OpenAI's stable npm release didn't answer".into());
+        let unavailable = agent_line(&info, None, 1);
+        assert_eq!(unavailable.mark, Mark::Warn);
+        assert!(unavailable.text.contains("latest version could not be checked"));
     }
 
     #[test]

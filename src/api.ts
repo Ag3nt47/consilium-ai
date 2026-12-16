@@ -315,6 +315,11 @@ export interface AgentInfo {
   available: boolean;
   signed_in: boolean | null;
   version: string | null;
+  /** Latest stable version from the CLI publisher's authoritative release channel. */
+  latest_version?: string | null;
+  update_available?: boolean;
+  update_source?: string | null;
+  update_check_error?: string | null;
   path: string | null;
   /** Filled in separately from `api.usage()`, since usage probes are slow. */
   usage?: UsageStatus | null;
@@ -951,8 +956,8 @@ const appApi = {
     const r = await openDialog({ directory: true, multiple: false, title: "Choose the project folder for this conversation" });
     return typeof r === "string" ? r : null;
   },
-  /** Opens a terminal with the official install or sign-in command; the person presses Enter to run it. */
-  setup: (agent: string, action: "install" | "signin") => invoke<string>("setup_agent", { agent, action }),
+  /** Opens a terminal with the official install, sign-in, or update command; the person presses Enter to run it. */
+  setup: (agent: string, action: "install" | "signin" | "update") => invoke<string>("setup_agent", { agent, action }),
   /** Saves an API-key AI's key on this computer (empty removes it). The key is never returned. */
   setApiKey: (agent: string, key: string) => invoke<void>("set_api_key", { agent, key }),
   addCustomAi: (name: string, baseUrl: string, model: string, local: boolean, key: string) =>

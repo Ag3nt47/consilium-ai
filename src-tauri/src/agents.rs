@@ -95,6 +95,18 @@ pub struct AgentInfo {
     pub available: bool,
     pub signed_in: Option<bool>,
     pub version: Option<String>,
+    /// The latest stable release reported by this CLI's publisher.
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    /// True only when both versions are valid semantic versions and the publisher's is newer.
+    #[serde(default)]
+    pub update_available: bool,
+    /// The authoritative release channel used for the read-only version check.
+    #[serde(default)]
+    pub update_source: Option<String>,
+    /// A bounded, non-sensitive explanation when the release channel could not be checked.
+    #[serde(default)]
+    pub update_check_error: Option<String>,
     pub path: Option<String>,
     /// What to do if it isn't usable yet.
     pub hint: String,
@@ -829,6 +841,10 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         available: false,
         signed_in: None,
         version: None,
+        latest_version: None,
+        update_available: false,
+        update_source: None,
+        update_check_error: None,
         path: None,
         hint: install_hint.into(),
         benched_until: None,
@@ -838,16 +854,29 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
     };
     let Some(path) = find(kind) else { return info };
     info.path = Some(path.display().to_string());
-    // The version and sign-in checks are independent, so they run at the same time.
+    // Installed version, sign-in and the publisher's release channel are independent, so startup
+    // checks them at the same time. The release check is read-only and never starts an updater.
     let version_probe = probe(&path, &["--version"]);
     let sign_in_probe = signed_in_via(kind, &path);
-    let (version, mut signed_in) = tokio::join!(version_probe, sign_in_probe);
+    let latest_probe = crate::agent_updates::latest(kind);
+    let (version, mut signed_in, latest) = tokio::join!(version_probe, sign_in_probe, latest_probe);
     // A CLI that couldn't answer (slow start while several launch together, a busy keychain) is
     // asked once more instead of being reported as signed out, which sent people to sign in again.
     if signed_in.is_none() && matches!(kind, Kind::Codex | Kind::ClaudeCode) {
         signed_in = signed_in_via(kind, &path).await;
     }
     info.version = version.and_then(|v| v.lines().next().map(str::to_string));
+    match latest {
+        Ok(release) => {
+            info.update_available = info
+                .version
+                .as_deref()
+                .is_some_and(|installed| crate::agent_updates::newer_than_installed(&release.version, installed));
+            info.latest_version = Some(release.version);
+            info.update_source = Some(release.source);
+        }
+        Err(error) => info.update_check_error = Some(error),
+    }
     info.signed_in = signed_in;
     info.available = signed_in == Some(true);
     info.hint = if info.available { String::new() } else { login_hint.into() };
@@ -876,6 +905,10 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         available: false,
         signed_in: Some(false),
         version: None,
+        latest_version: None,
+        update_available: false,
+        update_source: None,
+        update_check_error: None,
         path: None,
         hint: if provider.local {
             format!("Start your model server at {} and press Check again.", provider.base_url)

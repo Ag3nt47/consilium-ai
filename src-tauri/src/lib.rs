@@ -3,6 +3,7 @@
 //! `engine`, on one shared data folder.
 
 mod agents;
+mod agent_updates;
 mod apiagent;
 mod attach;
 mod autocontinue;
@@ -1438,8 +1439,8 @@ fn install_cli() -> Result<cli::Install, String> {
     cli::install()
 }
 
-/// Opens a terminal that installs or signs in an agent, after the person presses Enter.
-/// `action` is "install" or "signin"; the command itself is chosen by the back end.
+/// Opens a terminal that installs, signs in, or updates an agent, after the person presses Enter.
+/// The command itself is fixed by the back end; opening the terminal never runs it automatically.
 #[tauri::command]
 fn setup_agent(agent: String, action: String) -> Result<String, String> {
     let step = setup::step(&agent, &action)?;

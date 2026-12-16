@@ -97,7 +97,7 @@
       "src-tauri/src/runcmd.rs": 11,
       "src-tauri/src/safety.rs": 1,
       "src-tauri/src/searchpath.rs": 10,
-      "src-tauri/src/setup.rs": 12,
+      "src-tauri/src/setup.rs": 13,
       "src-tauri/src/signal_chat.rs": 4,
       "src-tauri/src/signal_setup.rs": 10,
       "src-tauri/src/signal_watchdog.rs": 7,

@@ -48,11 +48,32 @@ fn npm_install(package: &str) -> Result<String, String> {
     Ok(with_own_path(&npm, &format!("install -g {package}")))
 }
 
+fn update_step(name: &str, kind: Kind, exe: &Path) -> Result<Step, String> {
+    Ok(Step {
+        title: match kind {
+            Kind::Codex => "Update Codex",
+            Kind::ClaudeCode => "Update Claude Code",
+            Kind::GeminiCli => "Update the Gemini CLI",
+            Kind::Antigravity => "Update the Antigravity CLI",
+            Kind::XaiApi | Kind::DeepSeekApi | Kind::CustomApi => {
+                return Err(format!("{name} uses an API, not a local CLI"))
+            }
+        },
+        // All four publishers document the CLI's own `update` command. Opening this step only
+        // displays it; the terminal waits for the person to press Enter before anything runs.
+        command: with_own_path(exe, "update"),
+    })
+}
+
 pub fn step(agent_id: &str, action: &str) -> Result<Step, String> {
     let agent = agents::by_id(agent_id).ok_or("unknown agent")?;
     let kind = agents::effective_kind(agent);
     let found = agents::find(kind);
     let windows = cfg!(windows);
+    if action == "update" {
+        let exe = found.ok_or_else(|| format!("{} isn't installed yet", agent.name))?;
+        return update_step(agent.name, kind, &exe);
+    }
     let step = match (kind, action) {
         (Kind::Codex, "signin") => {
             let exe = found.ok_or("Codex isn't installed yet")?;
@@ -236,6 +257,23 @@ mod tests {
     fn unknown_agents_and_actions_are_refused() {
         assert!(step("evil; rm -rf ~", "install").is_err());
         assert!(step("claude", "run-anything").is_err());
+    }
+
+    #[test]
+    fn updates_use_the_installed_publishers_cli_and_still_wait_in_the_terminal() {
+        let exe = if cfg!(windows) {
+            Path::new(r"C:\Program Files\AI\agent.exe")
+        } else {
+            Path::new("/Applications/AI tools/agent")
+        };
+        for kind in [Kind::Codex, Kind::ClaudeCode, Kind::GeminiCli, Kind::Antigravity] {
+            let update = update_step("Local AI", kind, exe).unwrap();
+            assert!(update.command.contains(&exe.display().to_string()), "{}", update.command);
+            assert!(update.command.ends_with(" update"), "{}", update.command);
+            assert!(posix_script(&update).contains("Press Enter to continue"));
+            assert!(powershell_script(&update).contains("Press Enter to continue"));
+        }
+        assert!(update_step("Grok", Kind::XaiApi, exe).is_err());
     }
 
     #[cfg(unix)]
