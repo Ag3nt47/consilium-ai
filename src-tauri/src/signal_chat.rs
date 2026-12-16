@@ -957,8 +957,8 @@ fn signal_conversation<T>(convs: &[T], id: impl Fn(&T) -> &str) -> Option<&T> {
     convs.iter().find(|c| !crate::peer_sync::is_mirror(id(c))).or_else(|| convs.first())
 }
 
-/// The immediate receipt: task progress and each AI's usage left, read from small local files so
-/// it never waits on an AI, the network or a usage refresh.
+/// The immediate receipt uses the current council switches, local power and PeerLink state, and
+/// the last recorded plan usage. It does not start an AI or wait on a provider.
 fn status_receipt(engine: &Arc<Engine>) -> String {
     let convs = engine.store.list();
     let conversation = signal_conversation(&convs, |c| c.id.as_str());
@@ -969,34 +969,57 @@ fn status_receipt(engine: &Arc<Engine>) -> String {
     let members = crate::usage::status_members(&council.members, &switched_off, &usage, |id| {
         engine.is_available(id)
     });
-    let mut text = receipt_text(&board, &usage, &members);
-    if let Some(line) = crate::link_handle().and_then(|link| crate::signal_hive::receipt_line(&link.hive_snapshot())) {
-        text.push('\n');
-        text.push_str(&line);
-    }
-    text
+    let hive = crate::link_handle().and_then(|link| crate::signal_hive::receipt_line(&link.hive_snapshot()));
+    receipt_text(&board, &usage, &members, hive.as_deref(), |id| {
+        let agent = crate::agents::by_id(id)?;
+        if crate::agents::is_local(&agent) {
+            // A model must be on here. A peer's advertised capability is not a power status.
+            (crate::localpower::state(id) == Some("on")).then_some(ReceiptAi::Local(agent.name))
+        } else {
+            Some(ReceiptAi::Provider(agent.name))
+        }
+    })
 }
 
-fn receipt_text(board: &crate::tasks::Board, usage: &crate::usage::Snapshot, members: &[&str]) -> String {
+enum ReceiptAi {
+    Provider(&'static str),
+    Local(&'static str),
+}
+
+fn receipt_text(
+    board: &crate::tasks::Board,
+    usage: &crate::usage::Snapshot,
+    members: &[&str],
+    hive: Option<&str>,
+    ai: impl Fn(&str) -> Option<ReceiptAi>,
+) -> String {
     let mut text = notice::RECEIVED.to_string();
     let total = board.tasks.len();
     let done = board.tasks.iter().filter(|t| t.status == crate::tasks::Status::Done).count();
     // An empty board reads 0%, the same figure the board itself shows.
     let pct = (done * 100).checked_div(total).unwrap_or(0);
     text.push_str(&format!("\nTasks: {done} of {total} done ({pct}%)."));
-    let left: Vec<String> = members
-        .iter()
-        .map(|&id| {
-            let name = crate::agents::by_id(id).map_or(id, |a| a.name);
-            match usage.agents.get(id) {
-                Some(status) => format!("{name} {}%", status.remaining_percent),
-                None => format!("{name} not reported"),
+    let mut left = Vec::new();
+    let mut local = Vec::new();
+    for &id in members {
+        match ai(id) {
+            Some(ReceiptAi::Provider(name)) => {
+                if let Some(status) = usage.agents.get(id) {
+                    left.push(format!("{name} {}%", status.remaining_percent));
+                }
             }
-        })
-        .collect();
+            Some(ReceiptAi::Local(name)) => local.push(name),
+            None => {}
+        }
+    }
     if !left.is_empty() {
         text.push_str(&format!("\nUsage left: {}.", left.join(", ")));
     }
+    if !local.is_empty() {
+        text.push_str(&format!("\nActive local AIs: {}.", local.join(", ")));
+    }
+    text.push('\n');
+    text.push_str(hive.unwrap_or("Hive mind: disconnected."));
     text
 }
 
@@ -1708,27 +1731,66 @@ mod tests {
     }
 
     #[test]
-    fn receipt_shows_task_progress_and_available_members_usage_left() {
+    fn receipt_reports_only_positive_provider_usage_and_ready_local_ais() {
         let mut board = crate::tasks::Board::default();
         for (id, status) in [(1, "done"), (2, "done"), (3, "doing")] {
             board.tasks.push(serde_json::from_value(json!({"id": id, "title": "t", "status": status, "by": "claude", "updated": 0})).unwrap());
         }
         let mut usage = crate::usage::Snapshot::default();
-        for (id, pct) in [("claude", 34), ("gemini", 1), ("gpt", 0), ("deepseek", 50)] {
-            usage.agents.insert(id.into(), crate::agents::UsageStatus { remaining_percent: pct, windows: vec![], model: None, overall: None, resets_available: None });
+        for (id, remaining_percent) in [
+            ("claude", 34), ("gemini", 1), ("gpt", 0), ("deepseek", 50),
+            ("provider-unavailable", 80), ("local-ready", 13), ("local-exhausted", 0),
+        ] {
+            usage.agents.insert(id.into(), crate::agents::UsageStatus {
+                remaining_percent, windows: vec![], model: None, overall: None, resets_available: None,
+            });
         }
-        let council = ["claude", "gpt", "gemini", "grok", "deepseek"].map(str::to_owned);
-        let switched_off = ["deepseek".into()];
-        let members = crate::usage::status_members(&council, &switched_off, &usage, |_| true);
-        let text = receipt_text(&board, &usage, &members);
-        assert_eq!(text, format!("{}\nTasks: 2 of 3 done (66%).\nUsage left: Claude 34%, Gemini 1%, Grok not reported.", notice::RECEIVED));
-        assert!(generated_notice(&text), "the longer receipt must not echo back into the chat");
-        assert!(generated_notice("Consilium hive mind:\n🟢 Mac connected to PC."), "hive mind notices must not echo back either");
-        let unread = crate::usage::Snapshot::default();
-        let members = crate::usage::status_members(&council, &switched_off, &unread, |id| id != "grok");
+        let council = [
+            "claude", "gpt", "gemini", "grok", "deepseek", "provider-unavailable",
+            "local-ready", "local-muted", "local-off", "local-starting", "local-unavailable", "local-exhausted",
+        ].map(str::to_owned);
+        let switched_off = ["deepseek".into(), "local-muted".into()];
+        let members = crate::usage::status_members(&council, &switched_off, &usage, |id| {
+            !matches!(id, "provider-unavailable" | "local-unavailable")
+        });
+        let text = receipt_text(
+            &board,
+            &usage,
+            &members,
+            Some("Hive mind: Mac connected, Laptop disconnected."),
+            |id| Some(match id {
+                "claude" => ReceiptAi::Provider("Claude"),
+                "gpt" => ReceiptAi::Provider("ChatGPT"),
+                "gemini" => ReceiptAi::Provider("Gemini"),
+                "grok" => ReceiptAi::Provider("Grok"),
+                "deepseek" => ReceiptAi::Provider("DeepSeek"),
+                "provider-unavailable" => ReceiptAi::Provider("Unavailable provider"),
+                "local-ready" => ReceiptAi::Local("Ready model"),
+                "local-muted" => ReceiptAi::Local("Muted model"),
+                "local-unavailable" => ReceiptAi::Local("Unavailable model"),
+                "local-exhausted" => ReceiptAi::Local("Exhausted model"),
+                _ => return None,
+            }),
+        );
         assert_eq!(
-            receipt_text(&crate::tasks::Board::default(), &unread, &members),
-            format!("{}\nTasks: 0 of 0 done (0%).\nUsage left: Claude not reported, ChatGPT not reported, Gemini not reported.", notice::RECEIVED)
+            text,
+            format!("{}\nTasks: 2 of 3 done (66%).\nUsage left: Claude 34%, Gemini 1%.\nActive local AIs: Ready model.\nHive mind: Mac connected, Laptop disconnected.", notice::RECEIVED)
+        );
+        assert!(generated_notice(&text), "the longer receipt must not echo back into the chat");
+        assert!(generated_notice("Consilium hive mind:\n\u{1f7e2} Mac connected to PC."), "hive mind notices must not echo back either");
+    }
+
+    #[test]
+    fn receipt_uses_disconnected_status_and_omits_empty_council_lines() {
+        assert_eq!(
+            receipt_text(
+                &crate::tasks::Board::default(),
+                &crate::usage::Snapshot::default(),
+                &["claude"],
+                None,
+                |_| Some(ReceiptAi::Provider("Claude")),
+            ),
+            format!("{}\nTasks: 0 of 0 done (0%).\nHive mind: disconnected.", notice::RECEIVED)
         );
     }
 
