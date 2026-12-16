@@ -2216,14 +2216,15 @@ impl Link {
                 Err(_) => malformed += 1,
             }
         }
-        if malformed > 0 {
-            eprintln!("peer inbox: dropping {malformed} malformed record(s) from the replay prefix");
-        }
-        InboxSnapshot { packets, through: through as u64, error: None }
+        let error = (malformed > 0).then(|| {
+            format!("peer inbox contains {malformed} unreadable record(s) in the replay prefix; original retained")
+        });
+        InboxSnapshot { packets, through: through as u64, error }
     }
 
     /// Removes the successfully replayed prefix while preserving failed packets and every packet
-    /// appended after the snapshot. Only that new tail is read again.
+    /// appended after the snapshot. Only that new tail is read again. A decode error leaves the
+    /// entire inbox available for recovery, including packets the peer considers delivered.
     pub(crate) fn retain_inbox_snapshot(
         &self,
         snapshot: InboxSnapshot,
@@ -2255,21 +2256,15 @@ impl Link {
                 count += 1;
             }
         }
-        let mut malformed = 0;
         for line in tail.split(|byte| *byte == b'\n') {
             if line.iter().all(u8::is_ascii_whitespace) { continue; }
-            let Ok(packet) = serde_json::from_slice::<PeerPacket>(line) else {
-                malformed += 1;
-                continue;
-            };
+            let packet = serde_json::from_slice::<PeerPacket>(line)
+                .map_err(|error| format!("peer inbox tail contains an unreadable record; original retained: {error}"))?;
             if !offered.contains(&packet.id) && seen.insert(packet.id.clone()) {
                 kept.extend(serde_json::to_vec(&packet).map_err(|error| error.to_string())?);
                 kept.push(b'\n');
                 count += 1;
             }
-        }
-        if malformed > 0 {
-            eprintln!("peer inbox: dropping {malformed} malformed record(s) from the live tail");
         }
         write_private_whole(&self.0.inbox_path, &kept)?;
         Ok(count)
@@ -4244,8 +4239,6 @@ mod tests {
 
     #[test]
     fn snapshot_compaction_keeps_failures_and_valid_new_tail_records() {
-        use std::io::Write as _;
-
         let dir = std::env::temp_dir().join(format!("link-snapshot-retain-{}", uuid::Uuid::new_v4()));
         let (link, _) = node(&dir, "snapshot-retain");
         let make = |text: &str, seq| PeerPacket::signed(
@@ -4254,19 +4247,41 @@ mod tests {
         let (filed, failed, late) = (make("filed", 1), make("failed", 2), make("late", 3));
         link.append_inbox(&filed).unwrap();
         link.append_inbox(&failed).unwrap();
-        std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap()
-            .write_all(b"{\"invalid\"}\n\xff\n").unwrap();
         let snapshot = link.inbox_snapshot();
         link.append_inbox(&filed).unwrap();
-        std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap()
-            .write_all(b"not-json\n").unwrap();
         link.append_inbox(&late).unwrap();
         let failures = std::collections::HashSet::from([failed.id.clone()]);
 
         assert_eq!(link.retain_inbox_snapshot(snapshot, &failures).unwrap(), 2);
         assert_eq!(link.inbox(), vec![failed, late],
-            "malformed records and duplicate late arrivals are dropped");
+            "the filed packet is removed, including duplicate late arrivals");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_compaction_leaves_the_inbox_unchanged_if_any_record_cannot_be_decoded() {
+        use std::io::Write as _;
+
+        for corrupt_prefix in [true, false] {
+            let dir = std::env::temp_dir().join(format!("link-snapshot-corrupt-{}", uuid::Uuid::new_v4()));
+            let (link, _) = node(&dir, "snapshot-corrupt");
+            let packet = PeerPacket::signed(
+                "node-peer", now_ms(), PacketKind::Chat, 1, json!({"text": "filed"}), &[9; 32],
+            ).unwrap();
+            link.append_inbox(&packet).unwrap();
+            let write_corruption = || {
+                std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap()
+                    .write_all(b"\xff\n").unwrap();
+            };
+            if corrupt_prefix { write_corruption(); }
+            let snapshot = link.inbox_snapshot();
+            assert_eq!(snapshot.packets, vec![packet]);
+            if !corrupt_prefix { write_corruption(); }
+            let original = std::fs::read(&link.0.inbox_path).unwrap();
+            assert!(link.retain_inbox_snapshot(snapshot, &Default::default()).is_err());
+            assert_eq!(std::fs::read(&link.0.inbox_path).unwrap(), original);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     pub(super) fn node(dir: &Path, name: &str) -> (Link, Arc<Mutex<Vec<PeerPacket>>>) {
