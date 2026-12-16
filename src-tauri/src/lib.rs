@@ -1808,6 +1808,14 @@ async fn project_workspace_preview(
     id: String,
     path: String,
 ) -> Result<project_workspace::Preview, String> {
+    if path.starts_with(project_workspace::LINKED_PREFIX) {
+        let data = data_dir().ok_or_else(|| "Consilium's data folder isn't available.".to_string())?;
+        return tauri::async_runtime::spawn_blocking(move || {
+            project_workspace::preview_linked(&data, &id, &path)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
     let root = state
         .engine
         .store
@@ -1817,6 +1825,31 @@ async fn project_workspace_preview(
         .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         project_workspace::preview(std::path::Path::new(&root), &path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Sends the open file and only its bounded project-local references to linked computers. The
+/// receiver stores a read-only attachment-style copy instead of writing into its project folder.
+#[tauri::command]
+async fn project_workspace_share(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<usize, String> {
+    if path.starts_with(project_workspace::LINKED_PREFIX) {
+        return Ok(0);
+    }
+    let root = state
+        .engine
+        .store
+        .meta(&id)?
+        .workspace
+        .or_else(|| state.engine.config.get().default_workspace)
+        .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        peer_sync::share_workspace(&id, std::path::Path::new(&root), &path)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -2463,6 +2496,13 @@ pub fn run() {
                     let _ = window.emit("consilium://history", &events);
                 });
             }));
+            let workspace_emitter = app.handle().clone();
+            peer_sync::set_workspace_notifier(move |notice| {
+                let handle = workspace_emitter.clone();
+                let _ = workspace_emitter.run_on_main_thread(move || {
+                    let _ = handle.emit("consilium://workspace", notice);
+                });
+            });
             let handler: link::Handler = Arc::new(move |p: &peer_protocol::PeerPacket| {
                 // The conversation journal is authoritative. Queue the visual notification
                 // without putting WebView dispatch on the serial peer delivery worker.
@@ -2654,6 +2694,7 @@ pub fn run() {
             project_tree,
             project_workspace_preview,
             project_workspace_save,
+            project_workspace_share,
             github_projects,
             github_account_projects,
             github_project_ci,

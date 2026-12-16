@@ -6,7 +6,7 @@
 //! Tauri access or reaching the network.
 
 use base64::Engine as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -15,9 +15,14 @@ use std::sync::{OnceLock, RwLock};
 
 const TEXT_LIMIT: u64 = 2 * 1024 * 1024;
 const ASSET_LIMIT: u64 = 12 * 1024 * 1024;
+const MODEL_LIMIT: u64 = 32 * 1024 * 1024;
 const SITE_SCAN_LIMIT: usize = 512;
 const SITE_SCAN_DEPTH: usize = 4;
 const PROTOCOL: &str = "consilium-workspace";
+const SYNC_FILE_LIMIT: u64 = 8 * 1024 * 1024;
+const SYNC_TOTAL_LIMIT: u64 = 16 * 1024 * 1024;
+const SYNC_FILE_COUNT: usize = 16;
+pub(crate) const LINKED_PREFIX: &str = "@linked/";
 
 #[derive(Default)]
 struct Roots {
@@ -34,7 +39,7 @@ fn roots() -> &'static RwLock<Roots> {
 pub struct Preview {
     pub path: String,
     pub name: String,
-    /// `html`, `markdown`, `image`, `svg`, or `code`.
+    /// `html`, `markdown`, `mermaid`, `model`, `step`, `image`, `svg`, or `code`.
     pub kind: String,
     /// Editable text or a data URL. Saved HTML and its assets are also served through `url`.
     pub content: String,
@@ -51,6 +56,30 @@ pub struct Preview {
 pub enum SaveResult {
     Saved { preview: Preview },
     Conflict { current: Preview },
+}
+
+#[derive(Debug)]
+pub(crate) struct SyncFile {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SyncBundle {
+    pub main: String,
+    pub revision: String,
+    pub files: Vec<SyncFile>,
+    pub omitted: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LinkedManifest {
+    version: u32,
+    conversation: String,
+    transfer: String,
+    owner: String,
+    main: String,
+    revision: String,
 }
 
 fn canonical_root(workspace: &Path) -> Result<PathBuf, String> {
@@ -91,6 +120,29 @@ fn relative(root: &Path, file: &Path) -> String {
         .join("/")
 }
 
+fn safe_relative_path(value: &str) -> Option<PathBuf> {
+    let path = Path::new(value);
+    if value.is_empty() || path.is_absolute() || value.contains(['\0', '\\']) {
+        return None;
+    }
+    let mut safe = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(value) => safe.push(value),
+            _ => return None,
+        }
+    }
+    let normalized = safe
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(value) => Some(value.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    (!safe.as_os_str().is_empty() && normalized == value).then_some(safe)
+}
+
 fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|value| value.to_str())
@@ -116,6 +168,10 @@ fn mime(path: &Path) -> &'static str {
         "ttf" => "font/ttf",
         "otf" => "font/otf",
         "wasm" => "application/wasm",
+        "stl" => "model/stl",
+        "gltf" => "model/gltf+json",
+        "glb" => "model/gltf-binary",
+        "step" | "stp" => "model/step",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
         "mp4" => "video/mp4",
@@ -127,6 +183,9 @@ fn preview_kind(path: &Path) -> Option<&'static str> {
     match extension(path).as_str() {
         "html" | "htm" => Some("html"),
         "md" | "markdown" | "mdx" => Some("markdown"),
+        "mmd" | "mermaid" => Some("mermaid"),
+        "stl" | "gltf" | "glb" => Some("model"),
+        "step" | "stp" => Some("step"),
         "svg" => Some("svg"),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico" => Some("image"),
         "txt" | "json" | "jsonl" | "yaml" | "yml" | "toml" | "xml" | "csv" | "tsv" | "css"
@@ -207,6 +266,301 @@ fn revision(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn full_revision(files: &[SyncFile]) -> String {
+    let mut hasher = Sha256::new();
+    for file in files {
+        hasher.update((file.path.len() as u64).to_le_bytes());
+        hasher.update(file.path.as_bytes());
+        hasher.update((file.bytes.len() as u64).to_le_bytes());
+        hasher.update(&file.bytes);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn parenthesized_values(text: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'(' {
+            let start = index + 1;
+            index = start;
+            while index < bytes.len() && bytes[index] != b')' && bytes[index] != b'\n' {
+                index += 1;
+            }
+            if index < bytes.len() && bytes[index] == b')' {
+                values.push(text[start..index].trim_matches(['\'', '\"']).trim().to_string());
+            }
+        }
+        index += 1;
+    }
+    values
+}
+
+fn html_attribute_values(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut values = Vec::new();
+    for attribute in ["src", "href", "poster"] {
+        let needle = format!("{attribute}=");
+        let mut offset = 0;
+        while let Some(found) = lower[offset..].find(&needle) {
+            let mut start = offset + found + needle.len();
+            while text.as_bytes().get(start).is_some_and(u8::is_ascii_whitespace) {
+                start += 1;
+            }
+            let Some(&quote) = text.as_bytes().get(start) else { break };
+            let (value_start, terminator) = if matches!(quote, b'\'' | b'\"') {
+                (start + 1, Some(quote))
+            } else {
+                (start, None)
+            };
+            let mut end = value_start;
+            while let Some(&byte) = text.as_bytes().get(end) {
+                if terminator.is_some_and(|value| value == byte)
+                    || (terminator.is_none() && (byte.is_ascii_whitespace() || byte == b'>'))
+                {
+                    break;
+                }
+                end += 1;
+            }
+            if end > value_start {
+                values.push(text[value_start..end].to_string());
+            }
+            offset = end.saturating_add(1);
+        }
+    }
+    values.extend(parenthesized_values(text));
+    values
+}
+
+fn gltf_uris(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(uri) = map.get("uri").and_then(serde_json::Value::as_str) {
+                out.push(uri.to_string());
+            }
+            for value in map.values() {
+                gltf_uris(value, out);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                gltf_uris(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn referenced_values(text: &str, extension: &str) -> Vec<String> {
+    match extension {
+        "html" | "htm" => html_attribute_values(text),
+        "css" | "md" | "markdown" | "mdx" => parenthesized_values(text),
+        "gltf" => {
+            let mut out = Vec::new();
+            if let Ok(value) = serde_json::from_str(text) {
+                gltf_uris(&value, &mut out);
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn local_reference(value: &str) -> Option<&str> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.starts_with(['#', '/', '\\'])
+        || value.starts_with("//")
+        || value.contains("://")
+        || value.starts_with("data:")
+        || value.starts_with("blob:")
+        || value.starts_with("javascript:")
+    {
+        return None;
+    }
+    let end = value.find(['?', '#']).unwrap_or(value.len());
+    let value = &value[..end];
+    (!value.is_empty()).then_some(value)
+}
+
+/// Collects only the selected file and bounded project-local assets it names. This deliberately
+/// does not walk the project tree: linked workspaces must never pull node_modules or build output.
+pub(crate) fn sync_bundle(workspace: &Path, requested: &str) -> Result<SyncBundle, String> {
+    let root = canonical_root(workspace)?;
+    let main = confined_file(&root, Path::new(requested.trim()))?;
+    let main_relative = relative(&root, &main);
+    let mut pending = vec![main.clone()];
+    let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    let mut omitted = 0usize;
+    let mut total = 0u64;
+
+    while let Some(file) = pending.pop() {
+        let file = std::fs::canonicalize(&file).map_err(|error| error.to_string())?;
+        if !file.starts_with(&root) || !file.is_file() || !seen.insert(file.clone()) {
+            continue;
+        }
+        let bytes = std::fs::read(&file)
+            .map_err(|error| format!("Couldn't read a linked workspace file: {error}"))?;
+        if bytes.len() as u64 > SYNC_FILE_LIMIT
+            || total.saturating_add(bytes.len() as u64) > SYNC_TOTAL_LIMIT
+            || files.len() >= SYNC_FILE_COUNT
+        {
+            if file == main {
+                return Err("The open workspace file is too large to copy to linked computers (8 MB maximum).".into());
+            }
+            omitted += 1;
+            continue;
+        }
+        total += bytes.len() as u64;
+        let path = relative(&root, &file);
+        let file_extension = extension(&file);
+        let references = if matches!(file_extension.as_str(), "html" | "htm" | "css" | "md" | "markdown" | "mdx" | "gltf") {
+            std::str::from_utf8(&bytes).ok().map(|text| referenced_values(text, &file_extension)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        files.push(SyncFile { path, bytes });
+        if let Some(parent) = file.parent() {
+            for candidate in references {
+                let Some(candidate) = local_reference(&candidate) else { continue };
+                let joined = parent.join(candidate);
+                if let Ok(asset) = std::fs::canonicalize(joined) {
+                    if asset.starts_with(&root) && asset.is_file() && !seen.contains(&asset) {
+                        pending.push(asset);
+                    }
+                }
+            }
+        }
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    let revision = full_revision(&files);
+    Ok(SyncBundle { main: main_relative, revision, files, omitted })
+}
+
+fn linked_root(data: &Path, conversation: &str, transfer: &str) -> Result<PathBuf, String> {
+    if !crate::store::valid_id(conversation)
+        || transfer.len() != 32
+        || !transfer.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("Invalid linked workspace identity.".into());
+    }
+    Ok(data.join("link").join("workspaces").join("mirrors").join(conversation).join(transfer))
+}
+
+/// Opens a durable attachment-like copy received over PeerLink. The manifest binds the opaque
+/// transfer id to this conversation, and every requested file is canonicalized beneath it.
+pub fn preview_linked(data: &Path, conversation: &str, requested: &str) -> Result<Preview, String> {
+    let rest = requested.strip_prefix(LINKED_PREFIX).ok_or("Invalid linked workspace path.")?;
+    let (transfer, path) = rest.split_once('/').ok_or("Invalid linked workspace path.")?;
+    let root = linked_root(data, conversation, transfer)?;
+    let manifest: LinkedManifest = serde_json::from_slice(
+        &std::fs::read(root.join("workspace.json"))
+            .map_err(|_| "This linked workspace copy is no longer available.".to_string())?,
+    )
+    .map_err(|_| "The linked workspace manifest is invalid.".to_string())?;
+    if manifest.version != 1 || manifest.conversation != conversation || manifest.transfer != transfer {
+        return Err("The linked workspace manifest does not match this conversation.".into());
+    }
+    let path = safe_relative_path(path).ok_or("Invalid linked workspace file path.")?;
+    preview(&root.join("files"), path.to_string_lossy().as_ref())
+}
+
+pub(crate) fn store_linked_bundle(
+    data: &Path,
+    conversation: &str,
+    transfer: &str,
+    owner: &str,
+    main: &str,
+    revision: &str,
+    mut files: Vec<SyncFile>,
+) -> Result<String, String> {
+    let root = linked_root(data, conversation, transfer)?;
+    let total = files.iter().try_fold(0u64, |total, file| {
+        (file.bytes.len() as u64 <= SYNC_FILE_LIMIT)
+            .then(|| total.checked_add(file.bytes.len() as u64))
+            .flatten()
+    });
+    if !valid_workspace_revision(revision)
+        || revision.get(..32) != Some(transfer)
+        || safe_relative_path(main).is_none()
+        || files.is_empty()
+        || files.len() > SYNC_FILE_COUNT
+        || total.is_none_or(|total| total > SYNC_TOTAL_LIMIT)
+        || files.iter().any(|file| safe_relative_path(&file.path).is_none())
+    {
+        return Err("Linked workspace manifest is invalid.".into());
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    if files.windows(2).any(|pair| pair[0].path == pair[1].path)
+        || full_revision(&files) != revision
+    {
+        return Err("Linked workspace files do not match their manifest revision.".into());
+    }
+    let parent = root.parent().ok_or("Invalid linked workspace folder.")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temporary = parent.join(format!(".{transfer}-{}.tmp", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&temporary).map_err(|error| error.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let mut has_main = false;
+        for file in files {
+            let path = safe_relative_path(&file.path).ok_or("Linked workspace contains an invalid path.")?;
+            has_main |= file.path == main;
+            let destination = temporary.join("files").join(path);
+            if let Some(folder) = destination.parent() {
+                std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+            }
+            crate::store::write_atomic(&destination, &file.bytes)
+                .map_err(|error| format!("Couldn't store a linked workspace file: {error}"))?;
+        }
+        if !has_main {
+            return Err("Linked workspace is missing its open file.".into());
+        }
+        let manifest = LinkedManifest {
+            version: 1,
+            conversation: conversation.to_string(),
+            transfer: transfer.to_string(),
+            owner: owner.to_string(),
+            main: main.to_string(),
+            revision: revision.to_string(),
+        };
+        crate::store::write_atomic(
+            &temporary.join("workspace.json"),
+            &serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_dir_all(&temporary);
+        return Err(error);
+    }
+    if root.exists() {
+        let stale = parent.join(format!(".{transfer}-{}.stale", uuid::Uuid::new_v4().simple()));
+        std::fs::rename(&root, &stale)
+            .map_err(|error| format!("Couldn't replace an invalid linked workspace copy: {error}"))?;
+        if let Err(error) = std::fs::rename(&temporary, &root) {
+            let _ = std::fs::rename(&stale, &root);
+            let _ = std::fs::remove_dir_all(&temporary);
+            return Err(format!("Couldn't publish the linked workspace copy: {error}"));
+        }
+        let _ = std::fs::remove_dir_all(stale);
+    } else if let Err(error) = std::fs::rename(&temporary, &root) {
+        let _ = std::fs::remove_dir_all(&temporary);
+        return Err(format!("Couldn't publish the linked workspace copy: {error}"));
+    }
+    Ok(format!("{LINKED_PREFIX}{transfer}/{main}"))
+}
+
+fn valid_workspace_revision(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn site_revision(file: &Path, bytes: &[u8]) -> String {
@@ -301,13 +655,12 @@ pub fn preview(workspace: &Path, requested: &str) -> Result<Preview, String> {
     let root = canonical_root(workspace)?;
     let file = confined_file(&root, Path::new(requested.trim()))?;
     let metadata = std::fs::metadata(&file).map_err(|error| error.to_string())?;
-    let kind = preview_kind(&file).ok_or_else(|| {
-        "This file type has no read-only workspace renderer yet. Open HTML, Markdown, an image/SVG, or a text/code file.".to_string()
-    })?;
-    let limit = if matches!(kind, "image" | "svg") {
-        ASSET_LIMIT
-    } else {
-        TEXT_LIMIT
+    let kind = preview_kind(&file).or_else(|| (!extension(&file).is_empty()).then_some("module"))
+        .ok_or_else(|| "This file has no extension for a workspace renderer to claim.".to_string())?;
+    let limit = match kind {
+        "image" | "svg" => ASSET_LIMIT,
+        "model" | "step" | "module" => MODEL_LIMIT,
+        _ => TEXT_LIMIT,
     };
     if metadata.len() > limit {
         return Err(format!(
@@ -331,6 +684,7 @@ pub fn preview(workspace: &Path, requested: &str) -> Result<Preview, String> {
             ),
             None,
         ),
+        "model" | "step" | "module" => (String::new(), Some(preview_url(&root, &relative))),
         _ => (
             String::from_utf8(bytes.clone())
                 .map_err(|_| "The project file is not valid UTF-8 text.".to_string())?,
@@ -500,7 +854,7 @@ pub fn protocol(request: tauri::http::Request<Vec<u8>>) -> tauri::http::Response
     let result = (|| {
         let (_, file) = protocol_path(request.uri().path())?;
         let metadata = std::fs::metadata(&file).map_err(|error| error.to_string())?;
-        if metadata.len() > ASSET_LIMIT {
+        if metadata.len() > MODEL_LIMIT {
             return Err("The requested workspace asset is too large.".to_string());
         }
         let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
@@ -562,8 +916,8 @@ mod tests {
         assert!(preview(&root, &outside.to_string_lossy())
             .unwrap_err()
             .contains("outside"));
-        std::fs::write(root.join("unknown.bin"), [0, 1, 2]).unwrap();
-        assert!(preview(&root, "unknown.bin").is_err());
+        std::fs::write(root.join("unknown"), [0, 1, 2]).unwrap();
+        assert!(preview(&root, "unknown").is_err());
         std::fs::write(root.join("huge.txt"), vec![b'x'; TEXT_LIMIT as usize + 1]).unwrap();
         assert!(preview(&root, "huge.txt")
             .unwrap_err()
@@ -575,6 +929,89 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_file(outside).unwrap();
+    }
+
+    #[test]
+    fn classifies_mermaid_models_step_and_module_owned_files() {
+        let root = fixture();
+        for (name, bytes, kind) in [
+            ("flow.mmd", b"graph TD; A-->B".as_slice(), "mermaid"),
+            ("part.stl", b"solid part\nendsolid part".as_slice(), "model"),
+            ("scene.glb", b"glTF".as_slice(), "model"),
+            ("part.step", b"ISO-10303-21;".as_slice(), "step"),
+            ("drawing.cadbin", b"module data".as_slice(), "module"),
+        ] {
+            std::fs::write(root.join(name), bytes).unwrap();
+            let opened = preview(&root, name).unwrap();
+            assert_eq!(opened.kind, kind);
+            if matches!(kind, "model" | "step" | "module") {
+                assert!(opened.content.is_empty());
+                assert!(opened.url.is_some());
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_bundle_includes_only_the_open_file_and_bounded_local_references() {
+        let root = fixture();
+        std::fs::write(root.join("site/unused.js"), "never copied").unwrap();
+        let bundle = sync_bundle(&root, "site/index.html").unwrap();
+        assert_eq!(bundle.main, "site/index.html");
+        assert_eq!(
+            bundle.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(),
+            ["site/assets/app.js", "site/index.html"]
+        );
+        assert_eq!(bundle.revision, full_revision(&bundle.files));
+        assert_eq!(bundle.omitted, 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn linked_copy_is_hash_bound_confined_and_keeps_manifest_out_of_file_namespace() {
+        let data = std::env::temp_dir().join(format!(
+            "consilium-linked-workspace-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let conversation = "conversation-1";
+        let main = "workspace.json";
+        let files = vec![SyncFile {
+            path: main.into(),
+            bytes: b"{\"project\":true}".to_vec(),
+        }];
+        let revision = full_revision(&files);
+        let transfer = &revision[..32];
+        let path = store_linked_bundle(
+            &data,
+            conversation,
+            transfer,
+            "peer-a",
+            main,
+            &revision,
+            files,
+        )
+        .unwrap();
+        let opened = preview_linked(&data, conversation, &path).unwrap();
+        assert_eq!(opened.path, main);
+        assert_eq!(opened.content, "{\"project\":true}");
+        assert!(preview_linked(&data, "other-conversation", &path).is_err());
+
+        let tampered = vec![SyncFile {
+            path: main.into(),
+            bytes: b"tampered".to_vec(),
+        }];
+        assert!(store_linked_bundle(
+            &data,
+            conversation,
+            transfer,
+            "peer-a",
+            main,
+            &revision,
+            tampered,
+        )
+        .unwrap_err()
+        .contains("revision"));
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { api, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
+import { api, onProjectWorkspaceSync, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
+import WorkspaceMermaid from "./WorkspaceMermaid";
+import WorkspaceModel from "./WorkspaceModel";
+import WorkspaceModuleRenderer from "./WorkspaceModuleRenderer";
 import {
   applyWorkspaceEvents,
   closeWorkspacePane,
@@ -40,6 +43,29 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
     if (!conversation || loadedFor !== conversation) return;
     saveWorkspaceLayout(localStorage, conversation, stored);
   }, [conversation, loadedFor, stored]);
+
+  useEffect(() => {
+    if (!conversation || loadedFor !== conversation) return;
+    let live = true;
+    let unlisten: (() => void) | undefined;
+    void onProjectWorkspaceSync((notice) => {
+      if (notice.conversation !== conversation) return;
+      setStored((layout) => recordWorkspaceRevision(
+        openWorkspacePane(layout, notice.path, `peer:${notice.computer}`, notice.name),
+        notice.path,
+        notice.revision,
+        `peer:${notice.computer}`,
+        Date.now(),
+      ));
+    }).then((stop) => {
+      if (live) unlisten = stop;
+      else stop();
+    });
+    return () => {
+      live = false;
+      unlisten?.();
+    };
+  }, [conversation, loadedFor]);
 
   const layout = loadedFor === conversation ? stored : emptyWorkspaceLayout();
   const update = useCallback((change: LayoutUpdate) => {
@@ -81,6 +107,7 @@ function htmlEditorDocument(preview: ProjectWorkspacePreview, content: string) {
 function ownerName(id: string, agents: readonly AgentInfo[]) {
   if (id === "human") return "You";
   if (id === "external") return "another app or unreported AI";
+  if (id.startsWith("peer:")) return id.slice(5);
   return agents.find((agent) => agent.id === id)?.name ?? id;
 }
 
@@ -122,6 +149,8 @@ function WorkspacePreview({
   const [view, setView] = useState<"source" | "split" | "preview" | "compare">("split");
   const dirtyRef = useRef(false);
   const baseRevisionRef = useRef("");
+  const sharedRevisionRef = useRef("");
+  const lastShareAttemptRef = useRef(0);
 
   useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
   useEffect(() => { baseRevisionRef.current = baseRevision; }, [baseRevision]);
@@ -141,6 +170,21 @@ function WorkspacePreview({
         if (!live) return;
         if (next.path !== pane.path) onResolved(pane.path, next.path);
         onObserved(next.path, next.file_revision, Date.now());
+        const shareRetryMs = eco ? 30_000 : 15_000;
+        const now = Date.now();
+        if (!next.path.startsWith("@linked/") && (
+          sharedRevisionRef.current !== next.revision
+          || now - lastShareAttemptRef.current >= shareRetryMs
+        )) {
+          sharedRevisionRef.current = next.revision;
+          lastShareAttemptRef.current = now;
+          void api.projectWorkspaceShare(conversation, next.path).catch(() => {
+            if (sharedRevisionRef.current === next.revision) {
+              sharedRevisionRef.current = "";
+              lastShareAttemptRef.current = 0;
+            }
+          });
+        }
         setPreview((current) => current?.revision === next.revision && current.path === next.path ? current : next);
         if (!dirtyRef.current) {
           setDraft(next.content);
@@ -336,6 +380,9 @@ function WorkspacePreview({
       {(preview.kind === "image" || preview.kind === "svg") && (
         <div className="project-workspace-image"><img src={preview.content} alt={preview.name} /></div>
       )}
+      {preview.kind === "mermaid" && <WorkspaceMermaid source={preview.content} eco={eco} />}
+      {preview.kind === "model" && <WorkspaceModel preview={preview} eco={eco} />}
+      {(preview.kind === "step" || preview.kind === "module") && <WorkspaceModuleRenderer preview={preview} />}
       {preview.kind === "code" && <pre><code>{preview.content}</code></pre>}
     </div>
   );
@@ -483,7 +530,9 @@ export function createProjectWorkspaceActions({
   return async () => {
     if (!conversation || !root) return;
     try {
-      const chosen = await api.pickWorkspaceFile(root);
+      const catalog = await api.modulesCatalog().catch(() => null);
+      const moduleExtensions = catalog?.modules.flatMap((module) => module.renderers.flatMap((renderer) => renderer.extensions)) ?? [];
+      const chosen = await api.pickWorkspaceFile(root, moduleExtensions);
       if (!chosen) return;
       const preview = await api.projectWorkspacePreview(conversation, chosen);
       update((current) => openWorkspacePane(current, preview.path, "human", preview.name));
