@@ -1372,16 +1372,20 @@ impl Link {
         self.hive_reading(|| {})
     }
 
-    /// `stop()` takes the running token before it clears the peer sessions, so a switch-off that
-    /// lands between the reads below could pair "link on" with sessions it already cleared. The
-    /// token read first is checked again once the peers are read: if it was cancelled (or the
-    /// link was switched off) in the meantime, the reading reports the link off, which is what
-    /// it is by then. `between` lets tests land a switch-off at exactly that point.
+    /// The running token is read first. A switch-off (or off-and-on) landing after that read
+    /// cancels it, so the check after the peers are read reports the link off instead of pairing
+    /// "link on" with sessions `stop()` already cleared. The config and peer sessions are then
+    /// read together under the config-to-peers lock order `unpair` uses, so an unpair can't land
+    /// between them and leave a removed computer listed as disconnected. `between` lets tests
+    /// land a switch-off or unpair right after the token read.
     fn hive_reading(&self, between: impl FnOnce()) -> (crate::signal_hive::Snapshot, bool) {
-        let cfg = self.0.cfg.lock().unwrap().clone();
         let token = self.0.running.lock().unwrap().clone().filter(|token| !token.is_cancelled());
         between();
-        let (mut snap, mut answers) = self.hive_reading_from(&cfg, token.is_some());
+        let (mut snap, mut answers) = {
+            let cfg = self.0.cfg.lock().unwrap();
+            let states = self.0.peers.lock().unwrap();
+            Self::hive_reading_from(&cfg, &states, token.is_some())
+        };
         let still_on = token.as_ref().is_some_and(|token| !token.is_cancelled()) && self.0.cfg.lock().unwrap().enabled;
         if snap.enabled && !still_on {
             snap.enabled = false;
@@ -1390,9 +1394,12 @@ impl Link {
         (snap, answers)
     }
 
-    fn hive_reading_from(&self, cfg: &LinkConfig, running: bool) -> (crate::signal_hive::Snapshot, bool) {
-        let states = self.0.peers.lock().unwrap();
-        let answers = !cfg.enabled || answers_signal_from(cfg, &states);
+    fn hive_reading_from(
+        cfg: &LinkConfig,
+        states: &HashMap<String, PeerState>,
+        running: bool,
+    ) -> (crate::signal_hive::Snapshot, bool) {
+        let answers = !cfg.enabled || answers_signal_from(cfg, states);
         let named: Vec<(String, String)> = cfg.peers.iter().map(|p| (p.node_id.clone(), p.name.clone())).collect();
         let snap = crate::signal_hive::Snapshot {
             enabled: cfg.enabled && running,
@@ -3887,6 +3894,16 @@ mod tests {
             *link.0.running.lock().unwrap() = Some(CancellationToken::new());
         });
         assert!(!snap.enabled);
+
+        // Unpaired right after the token read: the config and sessions are read together, so the
+        // Mac is gone from both rather than listed as a disconnected member.
+        let (tx, _rx2) = mpsc::unbounded_channel();
+        link.0.peers.lock().unwrap().insert(id.clone(), PeerState {
+            tx: Some(tx), signal_on: true, last_seen_ms: now_ms(), active_ms: u64::MAX,
+            ..Default::default()
+        });
+        let (snap, _) = link.hive_reading(|| link.unpair(&id).unwrap());
+        assert!(snap.members.is_empty(), "an unpaired computer is never reported as disconnected");
         let _ = std::fs::remove_dir_all(dir);
     }
 
