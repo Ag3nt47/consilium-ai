@@ -1671,7 +1671,9 @@ mod tests {
         assert!(s.contains("Generative materials:") && s.contains("one closed `material` fence"));
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
         assert!(s.contains("Project Workspace:") && s.contains("WORKSPACE: open <project-relative path>"));
-        assert!(s.contains("WORKSPACE: close <project-relative path>") && s.contains("read-only live previews"));
+        assert!(s.contains("WORKSPACE: close <project-relative path>")
+            && s.contains("saves use the loaded file hash")
+            && s.contains("text/code files remain read-only"));
         assert!(s.contains("use your CLI's native task plan"));
         assert!(s.contains("never invent a percentage or post repeated progress messages"));
         assert!(s.contains("On a linked computer's conversation"));
