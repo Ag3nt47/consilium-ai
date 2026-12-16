@@ -795,11 +795,11 @@ impl Engine {
         previous_turn: Option<&str>,
         require_saved: bool,
     ) -> Result<(), String> {
+        let host = (self.make_host)(self, &pending);
         let saved = self.journal.begin_scoped(pending.clone(), previous_turn);
         if require_saved {
             saved.map_err(|error| format!("couldn't persist the linked Signal receipt dispatch: {error}"))?;
         }
-        let host = (self.make_host)(self, &pending);
         let turn = council::Turn {
             conversation: pending.conversation.clone(),
             targets: pending.targets.clone(),
