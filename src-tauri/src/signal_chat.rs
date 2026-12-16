@@ -1173,7 +1173,7 @@ fn forward_with(
             // desktop messages and for mirrored conversations with no local origin record.
             let origin = match command {
                 Some((suggestion, _)) => command_origin(&events, suggestion, &out.origins),
-                None => last_human.and_then(|h| out.origins.get(&h.id)),
+                None => request_for_reply(&events, e).or(last_human).and_then(|h| out.origins.get(&h.id)),
             };
             if let Some(group) = outbound_group(groups, origin) {
                 match send(group, &text, &files) {
@@ -1233,9 +1233,19 @@ fn find_command<'a>(events: &'a [Event], id: &str, index: usize) -> Option<(&'a 
 }
 
 fn command_origin<'a>(events: &[Event], suggestion: &Event, origins: &'a HashMap<String, Origin>) -> Option<&'a Origin> {
-    events.iter().rev()
+    request_for_reply(events, suggestion).or_else(|| events.iter().rev()
         .find(|e| e.seq < suggestion.seq && e.sender == "human" && signal_text::command_outcome(e).is_none())
-        .and_then(|e| origins.get(&e.id))
+    ).and_then(|e| origins.get(&e.id))
+}
+
+fn request_for_reply<'a>(events: &'a [Event], reply: &Event) -> Option<&'a Event> {
+    if reply.sender == "human" || reply.sender == crate::council::CONSILIUM
+        || !matches!(reply.kind.as_str(), "message" | "error") || reply.seen.is_empty()
+    {
+        return None;
+    }
+    events.iter().rev().find(|e| e.seq < reply.seq && e.sender == "human"
+        && e.kind == "message" && reply.seen.contains(&e.id))
 }
 
 fn outbound_group<'a>(groups: &'a bridge::SignalGroups, origin: Option<&Origin>) -> Option<&'a str> {
@@ -1352,18 +1362,24 @@ mod tests {
         let prompt = store.append_with_attachments_via(&conv.id, vec!["claude".into()], "Check service health", vec![], Some("Signal")).unwrap();
         let groups = groups();
         let mut out = Outbox::default();
-        out.origins.insert(prompt.id, Origin::Agent("claude".into()));
+        out.origins.insert(prompt.id.clone(), Origin::Agent("claude".into()));
         let frames = RefCell::new(Vec::new());
         let deliver = |group: &str, text: &str, files: &[String]| {
             frames.borrow_mut().push(group_send_params(group, text, files));
             Ok(())
         };
         forward_with(&store, &root, &groups, &mut out, deliver);
+        let follow_up = store.append_with_attachments_via(
+            &conv.id, vec![], "A different question in the Council group", vec![], Some("Signal"),
+        ).unwrap();
+        out.origins.insert(follow_up.id, Origin::Council);
         let tag = ["powershell", "sh"].into_iter().find(|tag| {
             runcmd::check(&runcmd::Block { lang: (*tag).into(), code: "echo fixture".into(), closed: true }).is_ok()
         }).expect("one of the built-in shells is available");
         let source = format!("Checking health.\n```{tag}\n# private script label\necho private_script\n```\nReady to check.");
-        let suggestion = store.append(&conv.id, "claude", "message", vec![], &source).unwrap();
+        let suggestion = store.append_answer_about(
+            &conv.id, "claude", vec![], &source, None, vec![prompt.id],
+        ).unwrap();
         let (_, _, guard) = runcmd::take(&store.load(&conv.id).unwrap(), &suggestion.id, 0).unwrap();
         forward_with(&store, &root, &groups, &mut out, deliver);
         forward_with(&store, &root, &groups, &mut out, deliver);
