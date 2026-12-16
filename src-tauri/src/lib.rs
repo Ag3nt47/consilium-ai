@@ -2330,7 +2330,7 @@ pub fn run() {
                 app.resources_table().add(profile_instance);
                 if let Err(error) = std::thread::Builder::new()
                     .name("taskbar-icon-refresh".into())
-                    .spawn(windows_taskbar::refresh_icon)
+                    .spawn(|| windows_taskbar::refresh_icon(IDENTIFIER))
                 {
                     eprintln!("Windows taskbar icon refresh could not start: {error}");
                 }
