@@ -5006,20 +5006,23 @@ export default function App() {
                 <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
                 {activityLines.length > 0 ? (
                   <div className="activity-lines">
-                    {shownActivityLines.map((activity) => (
-                      <span
-                        key={activity.key}
-                        className="activity-line"
-                        style={{ "--activity": activity.group.color } as CSSProperties}
-                        title={`${activity.name}: ${activity.group.label}`}
-                      >
-                        <span className="activity-agent" style={{ color: activity.nameColor }}>{activity.name}</span>
-                        {" · "}
-                        <span className="activity-task">
-                          <TypedText text={activity.detail ? `${activity.label} · ${activity.detail}` : activity.label} enabled />
-                        </span>{activity.percent != null && <>{" "}<span className="activity-percent">{activity.percent}%</span></>}
-                      </span>
-                    ))}
+                    {shownActivityLines.map((activity) => {
+                      const description = activity.detail ? `${activity.label} · ${activity.detail}` : activity.label;
+                      return (
+                        <span
+                          key={activity.key}
+                          className="activity-line"
+                          style={{ "--activity": activity.group.color } as CSSProperties}
+                          title={`${activity.name} · ${activity.group.label} · ${description}`}
+                        >
+                          <span className="activity-agent" style={{ color: activity.nameColor }}>{activity.name}</span>
+                          {" · "}
+                          <span className="activity-task">
+                            <TypedText text={description} enabled />
+                          </span>{activity.percent != null && <>{" "}<span className="activity-percent">{activity.percent}%</span></>}
+                        </span>
+                      );
+                    })}
                   </div>
                 ) : (
                   <TypedText text="Working" enabled />

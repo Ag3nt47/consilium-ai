@@ -22,7 +22,7 @@ test("Explainability has one row per working AI with separate name and task colo
   assert.match(app, /nameColor: participantColor\(id, agents\)/);
   assert.match(app, /className="activity-line"\s+style=\{\{ "--activity": activity\.group\.color \} as CSSProperties\}/);
   assert.match(app, /className="activity-agent" style=\{\{ color: activity\.nameColor \}\}>\{activity\.name\}/);
-  assert.match(app, /className="activity-task">\s*<TypedText text=\{activity\.detail \? `\$\{activity\.label\} · \$\{activity\.detail\}` : activity\.label\} enabled \/>/);
+  assert.match(app, /className="activity-task">\s*<TypedText text=\{description\} enabled \/>/);
   assert.match(app, /"--activity": leadActivityColor/);
   assert.match(css, /\.activity-task \{[^}]*color: [^}]*var\(--activity\)/);
   assert.doesNotMatch(app, /\bnativeActivity\b|\bthinkingNames\b|<TypedText text=\{thinking/);
