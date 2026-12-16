@@ -67,7 +67,7 @@
       "src-tauri/src/cli.rs": 16,
       "src-tauri/src/command_outcomes.rs": 1,
       "src-tauri/src/follow.rs": 28,
-      "src-tauri/src/lib.rs": 41,
+      "src-tauri/src/lib.rs": 42,
       "src-tauri/src/linux_update.rs": 14,
       "src-tauri/src/link.rs": 2,
       "src-tauri/src/liveui.rs": 1,

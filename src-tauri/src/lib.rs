@@ -1364,6 +1364,8 @@ fn ui_loaded() -> Option<String> {
     }
     let live = LIVE.get()?;
     live.confirm();
+    #[cfg(windows)]
+    windows_taskbar::refresh_once(IDENTIFIER);
     live.version()
 }
 
@@ -2182,6 +2184,8 @@ fn activate_main_window(handle: &AppHandle) {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    windows_taskbar::set_app_id(IDENTIFIER);
     // Admit one GUI per physical folder before any assets or engine code touch it. The
     // default-profile Tauri guard below also interoperates with builds predating this lock.
     #[cfg(windows)]
@@ -2300,8 +2304,6 @@ pub fn run() {
             |app, _args, _cwd| activate_main_window(app),
         ));
     }
-    #[cfg(windows)]
-    windows_taskbar::set_app_id(IDENTIFIER);
     builder
         // Plugin setup runs after the single-instance guard and before configured webviews.
         // Builder::setup runs after webview creation, too late to move the resolved live.old.
@@ -2328,12 +2330,6 @@ pub fn run() {
                 profile_instance.on_activation(move || activate_main_window(&handle))?;
                 // Cleanup stops the waiter before closing handles or releasing admission.
                 app.resources_table().add(profile_instance);
-                if let Err(error) = std::thread::Builder::new()
-                    .name("taskbar-icon-refresh".into())
-                    .spawn(|| windows_taskbar::refresh_icon(IDENTIFIER))
-                {
-                    eprintln!("Windows taskbar icon refresh could not start: {error}");
-                }
             }
             #[cfg(not(windows))]
             {

@@ -3,6 +3,7 @@ use std::fs::{self, DirEntry};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::sync::Once;
 use windows::core::{Interface, GUID, HSTRING};
 use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
@@ -29,7 +30,20 @@ pub(super) fn set_app_id(identifier: &str) {
     }
 }
 
-pub(super) fn refresh_icon(identifier: &str) {
+pub(super) fn refresh_once(identifier: &'static str) {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        // Leave window creation and the duplicate-launch activation setup ahead of Shell work.
+        if let Err(error) = std::thread::Builder::new()
+            .name("taskbar-icon-refresh".into())
+            .spawn(move || refresh_icon(identifier))
+        {
+            eprintln!("Windows taskbar icon refresh could not start: {error}");
+        }
+    });
+}
+
+fn refresh_icon(identifier: &str) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
