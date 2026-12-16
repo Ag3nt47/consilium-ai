@@ -982,6 +982,14 @@ pub struct DeliveryHealth {
     pub last_completed_ms: u64,
 }
 
+/// One stable prefix of the durable inbox. Packets that arrive after `through` are compacted
+/// separately, so startup replay never has to read the old multi-megabyte prefix a second time.
+pub(crate) struct InboxSnapshot {
+    pub(crate) packets: Vec<PeerPacket>,
+    through: u64,
+    error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Link(Arc<Inner>);
 
@@ -2180,44 +2188,86 @@ impl Link {
     /// Packets received from paired computers, oldest first, each id once. Durable: written
     /// before the sender was told it arrived.
     pub fn inbox(&self) -> Vec<PeerPacket> {
-        let text = std::fs::read_to_string(&self.0.inbox_path).unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
-        text.lines()
-            .filter_map(|l| serde_json::from_str::<PeerPacket>(l).ok())
-            .filter(|p| seen.insert(p.id.clone()))
-            .collect()
+        self.inbox_snapshot().packets
     }
 
-    /// Keeps only the inbox packets `keep` accepts, so filed ones aren't re-read at every start.
-    /// Runs under the inbox writer's lock and leaves the file intact on read or decode errors.
-    pub fn retain_inbox(&self, keep: impl Fn(&PeerPacket) -> bool) -> Result<usize, String> {
+    /// Captures the inbox prefix offered to startup replay. The writer lock makes `through` a
+    /// stable boundary; live arrivals append after it and do not make compaction rescan the prefix.
+    pub(crate) fn inbox_snapshot(&self) -> InboxSnapshot {
         let _writing = self.0.inbox_write.lock().unwrap();
-        // Unlike replay's best-effort read, compaction must account for every record before
-        // replacing the only local copy of packets the peer considers delivered.
-        let text = match std::fs::read_to_string(&self.0.inbox_path) {
-            Ok(text) => text,
+        let bytes = match std::fs::read(&self.0.inbox_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return InboxSnapshot {
+                packets: vec![],
+                through: 0,
+                error: Some(format!("could not read peer inbox: {error}")),
+            },
+        };
+        let through = bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |index| index + 1);
+        let mut seen = std::collections::HashSet::new();
+        let mut packets = Vec::new();
+        let mut malformed = 0;
+        for line in bytes[..through].split(|byte| *byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            match serde_json::from_slice::<PeerPacket>(line) {
+                Ok(packet) if seen.insert(packet.id.clone()) => packets.push(packet),
+                Ok(_) => {}
+                Err(_) => malformed += 1,
+            }
+        }
+        let error = (malformed > 0).then(|| {
+            format!("peer inbox contains {malformed} unreadable record(s) in the replay prefix; original retained")
+        });
+        InboxSnapshot { packets, through: through as u64, error }
+    }
+
+    /// Removes the successfully replayed prefix while preserving failed packets and every packet
+    /// appended after the snapshot. Only that new tail is read again. A decode error leaves the
+    /// entire inbox available for recovery, including packets the peer considers delivered.
+    pub(crate) fn retain_inbox_snapshot(
+        &self,
+        snapshot: InboxSnapshot,
+        failed: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        if let Some(error) = snapshot.error { return Err(error); }
+        let _writing = self.0.inbox_write.lock().unwrap();
+        let mut file = match std::fs::File::open(&self.0.inbox_path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(format!("could not read peer inbox: {error}")),
         };
+        let length = file.metadata().map_err(|error| format!("could not inspect peer inbox: {error}"))?.len();
+        if length < snapshot.through {
+            return Err("peer inbox changed before replay compaction".into());
+        }
+        file.seek(SeekFrom::Start(snapshot.through)).map_err(|error| error.to_string())?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).map_err(|error| format!("could not read peer inbox tail: {error}"))?;
+        let offered: std::collections::HashSet<String> =
+            snapshot.packets.iter().map(|packet| packet.id.clone()).collect();
         let mut seen = std::collections::HashSet::new();
         let mut kept = Vec::new();
-        let mut n = 0;
-        for (index, line) in text.lines().enumerate() {
-            // Replay skips blank lines too; they hold no packet and must not block compaction.
-            if line.trim().is_empty() {
-                continue;
+        let mut count = 0;
+        for packet in snapshot.packets.into_iter().filter(|packet| failed.contains(&packet.id)) {
+            if seen.insert(packet.id.clone()) {
+                kept.extend(serde_json::to_vec(&packet).map_err(|error| error.to_string())?);
+                kept.push(b'\n');
+                count += 1;
             }
-            let packet: PeerPacket = serde_json::from_str(line)
-                .map_err(|error| format!("invalid peer inbox record at line {}: {error}", index + 1))?;
-            if !seen.insert(packet.id.clone()) || !keep(&packet) {
-                continue;
+        }
+        for line in tail.split(|byte| *byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            let packet = serde_json::from_slice::<PeerPacket>(line)
+                .map_err(|error| format!("peer inbox tail contains an unreadable record; original retained: {error}"))?;
+            if !offered.contains(&packet.id) && seen.insert(packet.id.clone()) {
+                kept.extend(serde_json::to_vec(&packet).map_err(|error| error.to_string())?);
+                kept.push(b'\n');
+                count += 1;
             }
-            kept.extend(serde_json::to_vec(&packet).map_err(|e| e.to_string())?);
-            kept.push(b'\n');
-            n += 1;
         }
         write_private_whole(&self.0.inbox_path, &kept)?;
-        Ok(n)
+        Ok(count)
     }
     /// Saves the outbox if acks changed it since the last save; keeps it dirty on failure so the next beat retries.
     fn flush_outbox(&self, node_id: &str) {
@@ -4187,75 +4237,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn retain_inbox_drops_filed_packets() {
-        let dir = std::env::temp_dir().join(format!("link-retain-{}", uuid::Uuid::new_v4()));
-        let (link, _) = node(&dir, "retain");
-        let make = |id: &str| PeerPacket {
-            version: 1,
-            id: id.into(),
-            node_id: "node-x".into(),
-            timestamp_ms: 0,
-            kind: PacketKind::Chat,
-            seq: 0,
-            payload: json!({}),
-            payload_sha256: String::new(),
-            mac: String::new(),
-        };
-        let (first, second) = (make(&uuid::Uuid::new_v4().to_string()), make(&uuid::Uuid::new_v4().to_string()));
-        link.append_inbox(&first).unwrap();
-        link.append_inbox(&second).unwrap();
-        assert_eq!(link.retain_inbox(|p| p.id == second.id).unwrap(), 1);
-        assert_eq!(link.inbox(), vec![second.clone()]);
-        link.append_inbox(&first).unwrap();
-        assert_eq!(link.inbox(), vec![second, first], "appending still works after a trim");
+    #[test]
+    fn snapshot_compaction_keeps_failures_and_valid_new_tail_records() {
+        let dir = std::env::temp_dir().join(format!("link-snapshot-retain-{}", uuid::Uuid::new_v4()));
+        let (link, _) = node(&dir, "snapshot-retain");
+        let make = |text: &str, seq| PeerPacket::signed(
+            "node-peer", now_ms(), PacketKind::Chat, seq, json!({"text": text}), &[9; 32],
+        ).unwrap();
+        let (filed, failed, late) = (make("filed", 1), make("failed", 2), make("late", 3));
+        link.append_inbox(&filed).unwrap();
+        link.append_inbox(&failed).unwrap();
+        let snapshot = link.inbox_snapshot();
+        link.append_inbox(&filed).unwrap();
+        link.append_inbox(&late).unwrap();
+        let failures = std::collections::HashSet::from([failed.id.clone()]);
+
+        assert_eq!(link.retain_inbox_snapshot(snapshot, &failures).unwrap(), 2);
+        assert_eq!(link.inbox(), vec![failed, late],
+            "the filed packet is removed, including duplicate late arrivals");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn retain_inbox_preserves_malformed_records_and_invalid_utf8() {
-        let temp = std::env::temp_dir().canonicalize().unwrap();
-        let dir = temp.join(format!("link-retain-invalid-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        assert_eq!(dir.parent(), Some(temp.as_path()));
-        let (link, _) = node(&dir, "retain-invalid");
-        let packet =
-            PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, 1, json!({"text": "one"}), &[9; 32])
-                .unwrap();
-        link.append_inbox(&packet).unwrap();
-        let path = &link.0.inbox_path;
-        let valid = std::fs::read(path).unwrap();
-        for (invalid, expected_error) in [
-            (b"{\"invalid\"}\n".as_slice(), "invalid peer inbox record at line 2"),
-            (b"\xff\n".as_slice(), "could not read peer inbox"),
-        ] {
-            let mut original = valid.clone();
-            original.extend_from_slice(invalid);
-            std::fs::write(path, &original).unwrap();
-            assert!(link.retain_inbox(|_| false).unwrap_err().contains(expected_error));
-            assert_eq!(std::fs::read(path).unwrap(), original);
-        }
-        drop(link);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn retain_inbox_skips_blank_lines() {
+    fn snapshot_compaction_leaves_the_inbox_unchanged_if_any_record_cannot_be_decoded() {
         use std::io::Write as _;
-        let temp = std::env::temp_dir().canonicalize().unwrap();
-        let dir = temp.join(format!("link-retain-blank-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let (link, _) = node(&dir, "retain-blank");
-        let packet =
-            PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, 1, json!({"text": "one"}), &[9; 32])
-                .unwrap();
-        link.append_inbox(&packet).unwrap();
-        std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap().write_all(b"\n  \n").unwrap();
-        assert_eq!(link.retain_inbox(|_| true).unwrap(), 1, "blank lines do not block compaction");
-        assert_eq!(link.inbox(), vec![packet]);
-        drop(link);
-        let _ = std::fs::remove_dir_all(&dir);
+
+        for corrupt_prefix in [true, false] {
+            let dir = std::env::temp_dir().join(format!("link-snapshot-corrupt-{}", uuid::Uuid::new_v4()));
+            let (link, _) = node(&dir, "snapshot-corrupt");
+            let packet = PeerPacket::signed(
+                "node-peer", now_ms(), PacketKind::Chat, 1, json!({"text": "filed"}), &[9; 32],
+            ).unwrap();
+            link.append_inbox(&packet).unwrap();
+            let write_corruption = || {
+                std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap()
+                    .write_all(b"\xff\n").unwrap();
+            };
+            if corrupt_prefix { write_corruption(); }
+            let snapshot = link.inbox_snapshot();
+            assert_eq!(snapshot.packets, vec![packet]);
+            if !corrupt_prefix { write_corruption(); }
+            let original = std::fs::read(&link.0.inbox_path).unwrap();
+            assert!(link.retain_inbox_snapshot(snapshot, &Default::default()).is_err());
+            assert_eq!(std::fs::read(&link.0.inbox_path).unwrap(), original);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     pub(super) fn node(dir: &Path, name: &str) -> (Link, Arc<Mutex<Vec<PeerPacket>>>) {
