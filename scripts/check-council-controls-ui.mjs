@@ -251,7 +251,7 @@ async function key(key, windowsVirtualKeyCode, text) {
 }
 async function navigate(width,height,count,autoContinue=true) {
   await page.call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
-  await page.call("Page.navigate",{url:`${origin}${fixturePath}?members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}`});
+  await page.call("Page.navigate",{url:`${origin}${fixturePath}?theme=netrunner&members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}`});
   await until(`window.fixture?.forecastCalls > 0 && document.querySelectorAll('.agent-list .agent').length === ${count} && document.querySelector('.autorun-off') && document.querySelectorAll('.agent-gpt .usage-row').length === 4`);
   await evaluate("document.fonts.ready");
   await delay(180);
@@ -413,10 +413,12 @@ try {
     const animation = await evaluate("({ panel: getComputedStyle(document.querySelector('.council-control-panel')).animationName," +
       "connector: getComputedStyle(document.querySelector('.council-control-popover'), '::before').animationName," +
       "heading: document.querySelector('.council-control-panel .card-writing-reserve')?.textContent," +
+      "theme: document.documentElement.dataset.theme," +
       "focusStolen: document.activeElement.closest('.council-control-panel') !== null," +
       "legacyTrigger: !!document.querySelector('.council-control-trigger') })");
     assert.deepEqual(animation, {
-      panel: "council-panel-open", connector: "chooser-link-side", heading: "ChatGPT settings", focusStolen: false, legacyTrigger: false,
+      panel: "council-panel-open", connector: "chooser-link-side", heading: "ChatGPT settings",
+      theme: "netrunner", focusStolen: false, legacyTrigger: false,
     });
     await until("getComputedStyle(document.querySelector('.council-control-panel')).clipPath === 'none'");
     const gap = await evaluate("(() => { const card = document.querySelector('.agent-gpt').getBoundingClientRect();" +
