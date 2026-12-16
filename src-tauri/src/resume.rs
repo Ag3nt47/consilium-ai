@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -233,8 +234,23 @@ impl Journal {
     }
 
     fn save(&self, items: &JournalState) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(items)?;
-        crate::store::write_atomic(&self.path, &bytes)
+        let bytes = serde_json::to_vec_pretty(items).map_err(std::io::Error::other)?;
+        let name = self.path.file_name().and_then(|name| name.to_str()).unwrap_or("turns.json");
+        let tmp = self.path.with_file_name(format!(
+            "{name}.{}-{}.tmp", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8],
+        ));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let saved = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            // A failed rename must not rewrite the prior turn in place during a handoff.
+            crate::store::rename_into_place(&tmp, &self.path)
+        })();
+        if saved.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        saved
     }
 
     /// Reads the journal fresh from disk, lets `f` change it, and saves it if `f` says it changed,
@@ -255,13 +271,14 @@ impl Journal {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.path.with_extension("json.lock"));
-        if let Ok(l) = &lock {
-            let _ = l.lock();
-        }
+            .open(self.path.with_extension("json.lock"))
+            .and_then(|lock| {
+                lock.lock()?;
+                Ok(lock)
+            });
         let mut items = self.read();
         let (r, changed) = f(&mut items);
-        let result = if changed { self.save(&items) } else { Ok(()) };
+        let result = if changed { lock.and_then(|_lock| self.save(&items)) } else { Ok(()) };
         (r, result)
     }
 
