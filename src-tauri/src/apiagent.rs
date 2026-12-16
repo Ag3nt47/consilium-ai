@@ -347,6 +347,9 @@ pub(crate) async fn run_here(
     let key = key(agent, provider).ok_or_else(|| format!("No {name} API key. Add one in Add AI."))?;
     let model = model_for(agent, name, provider, &key).await?;
     // A local model's window is small: fit the prompt to the size its server reports.
+    // Keep the reported value for a denser retry: some llama.cpp releases reject an oversized
+    // request with only "Context size has been exceeded", without repeating the numeric limit.
+    let reported_window = window;
     let (system, prompt) = match window {
         Some(ctx) => fit_to_window(system, prompt, ctx),
         None => (system.to_string(), prompt.to_string()),
@@ -354,9 +357,10 @@ pub(crate) async fn run_here(
     let (system, prompt) = (system.as_str(), prompt.as_str());
     match ask_once(name, provider, &key, &model, system, prompt, cancel, timeout).await {
         Ok(r) => Ok((r.0, r.1, model)),
-        // The server named its window in the refusal: fit to that and ask once more.
-        Err(e) if provider.local && !cancel.is_cancelled() && context_from_error(&e).is_some() => {
-            let ctx = context_from_error(&e).unwrap_or(4096);
+        // The server refused the prompt as oversized: fit to its named or probed window and ask
+        // once more with a deliberately denser token estimate.
+        Err(e) if provider.local && !cancel.is_cancelled() && context_retry_window(&e, reported_window).is_some() => {
+            let ctx = context_retry_window(&e, reported_window).unwrap_or(4096);
             // The refusal also says how many tokens this prompt really was: measure the ratio,
             // so a prompt the estimate let through is cut by enough the second time.
             let chars = system.chars().count() + prompt.chars().count();
@@ -417,8 +421,30 @@ pub async fn local_window(provider: &Provider) -> Option<usize> {
 /// The window named in a refusal like llama.cpp's "exceeds the available context size (8192 tokens)".
 fn context_from_error(error: &str) -> Option<usize> {
     const MARK: &str = "context size (";
-    let rest = &error[error.find(MARK)? + MARK.len()..];
+    let lower = error.to_ascii_lowercase();
+    let rest = &lower[lower.find(MARK)? + MARK.len()..];
     rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok().filter(|n| *n >= 512)
+}
+
+/// The context limit to use after a local server refuses an oversized request. Newer and older
+/// llama.cpp releases use different text: some include the numeric limit, while others only say
+/// that the context size was exceeded. In the latter case use the value already read from
+/// `/props`, or a conservative default when the endpoint does not expose it.
+fn context_retry_window(error: &str, reported_window: Option<usize>) -> Option<usize> {
+    if let Some(window) = context_from_error(error) {
+        return Some(window);
+    }
+    let lower = error.to_ascii_lowercase();
+    [
+        "context size has been exceeded",
+        "exceeds the available context size",
+        "exceeds available context size",
+        "context length exceeded",
+        "maximum context length",
+    ]
+    .iter()
+    .any(|message| lower.contains(message))
+    .then(|| reported_window.unwrap_or(4096))
 }
 
 /// The token count a refusal says the prompt was: "request (21362 tokens) exceeds …".
@@ -562,6 +588,11 @@ mod tests {
         let e = "Qwen: request failed (HTTP 400 Bad Request): request (21051 tokens) exceeds the available context size (8192 tokens), try increasing it";
         assert_eq!(context_from_error(e), Some(8192));
         assert_eq!(context_from_error("Qwen: HTTP 500"), None);
+        assert_eq!(context_retry_window(e, Some(4096)), Some(8192));
+        let current = "Qwen: request failed (HTTP 500 Internal Server Error): Context size has been exceeded.";
+        assert_eq!(context_retry_window(current, Some(4096)), Some(4096));
+        assert_eq!(context_retry_window(current, None), Some(4096));
+        assert_eq!(context_retry_window("Qwen: request failed (HTTP 500): model crashed", Some(4096)), None);
         assert_eq!(request_tokens(e), Some(21051));
         // The retry at a measured, denser ratio cuts harder than the estimate.
         let (s2, p2) = fit_to_window_at(&system, &prompt, 8192, 1.5);
