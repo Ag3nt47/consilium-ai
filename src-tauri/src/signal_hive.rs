@@ -183,10 +183,16 @@ impl Watch {
     }
 
     /// Sends waiting notices in order, stopping at the first failure so it is retried later.
-    /// Connection notices are worded from `snap` now; one with nothing left to say (only
-    /// connects, on a computer that doesn't answer Signal) is dropped.
+    /// Connection notices are worded from `snap` now. Before each try, a change for a computer
+    /// that is no longer paired, or whose state now says the opposite (a reconnect still
+    /// settling), is dropped, so a late send can't say "Mac disconnected" beside "Linked now:
+    /// 3 of 3". A notice with nothing left to say (only connects, on a computer that doesn't
+    /// answer Signal) is dropped.
     pub(crate) fn flush(&mut self, snap: &Snapshot, answers_signal: bool, mut send: impl FnMut(&str) -> bool) {
-        while let Some(notice) = self.unsent.front() {
+        while let Some(notice) = self.unsent.front_mut() {
+            if let Notice::Hive(changes) = notice {
+                changes.retain(|c| snap.members.iter().any(|m| m.id == c.id && m.connected == c.connected));
+            }
             let text = match notice {
                 Notice::Hive(changes) => message(snap, changes, answers_signal),
                 Notice::Backlog(text) => Some(text.clone()),
@@ -460,6 +466,22 @@ mod tests {
         watch.queue(vec![change("mac", false)], None);
         watch.queue(vec![change("mac", true)], None);
         watch.flush(&back, false, |t| panic!("nothing to say: {t}"));
+    }
+
+    #[test]
+    fn a_retried_notice_drops_changes_the_link_no_longer_shows() {
+        let mut watch = Watch::new(Instant::now());
+        watch.queue(vec![change("mac", false)], None);
+        watch.flush(&snap(&[("mac", false), ("laptop", true), ("pc", true)]), true, |_| false);
+        // Signal recovers while the Mac's reconnect is still settling: no stale disconnect.
+        let all_up = snap(&[("mac", true), ("laptop", true), ("pc", true)]);
+        watch.flush(&all_up, true, |t| panic!("stale notice: {t}"));
+        // An unpaired computer's unsent disconnect is dropped while another stays paired.
+        watch.queue(vec![change("mac", false), change("laptop", false)], None);
+        watch.flush(&snap(&[("mac", false), ("laptop", false)]), true, |_| false);
+        let sent = sent_by(&mut watch, &snap(&[("laptop", false)]), |_| true);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("laptop name disconnected") && !sent[0].contains("mac name"), "{sent:?}");
     }
 
     #[test]
