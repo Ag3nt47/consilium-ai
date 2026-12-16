@@ -153,7 +153,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-[data-theme] [data-reveal="hint"].chat-quick-hint {
+[data-theme] [data-reveal="hint"]:is(.chat-quick-hint, .hover-tip) {
   --rv-anchor-duration: 65ms;
   --rv-box-delay: 55ms;
   --rv-box-duration: 115ms;
@@ -176,6 +176,13 @@
   --rv-radius: 10px;
 }
 
+[data-theme] [data-reveal="hint"].hover-tip {
+  z-index: 10000;
+  max-inline-size: min(320px, calc(100vw - 12px));
+  white-space: pre-line;
+}
+
+.hover-tip[hidden],
 body:has(.chat-quick-hint) .hover-tip { display: none; }
 
 @media (prefers-reduced-motion: reduce) {

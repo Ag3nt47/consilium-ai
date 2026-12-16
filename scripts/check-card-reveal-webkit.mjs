@@ -48,7 +48,7 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   'import { createRoot } from "react-dom/client";',
   'import { api } from "/src/api";',
   'import App from "/src/App";',
-  'import { CARD_WRITING_STEP_MS } from "/src/card-writing";',
+  'import { CARD_WRITING_STEP_MS } from "/src/card-writing.mjs";',
   "const event = " + JSON.stringify(event) + ";",
   "const replyText = " + JSON.stringify(replyText) + ";",
   "const historyText = " + JSON.stringify(historyText) + ";",
@@ -159,6 +159,8 @@ async function checkQuickHints(page) {
   }
 
   await reply.hover();
+  await tooltip.locator(".card-writing-overlay").waitFor({ state: "visible" });
+  assert.equal(await tooltip.getAttribute("data-reveal-active"), "true", "hover reveals and types the chat hint");
   await checkShownAndDismiss();
   await page.mouse.move(0, 0);
   // Establish keyboard modality before focusing the control under test. The OS sets tab order.
@@ -168,6 +170,43 @@ async function checkQuickHints(page) {
   assert.equal(await keyboardFocused(), true, "the actual Reply button receives visible keyboard focus");
   await checkShownAndDismiss();
   assert.equal(await keyboardFocused(), true, "Escape preserves keyboard focus");
+}
+
+async function checkGlobalHoverHint(page, reduced) {
+  const title = "Inspect the selected connection before using it.";
+  await page.evaluate(text => {
+    const button = document.createElement("button");
+    button.id = "global-hint-example";
+    button.textContent = "Fixture connection";
+    button.title = text;
+    button.setAttribute("aria-describedby", "existing-tip");
+    button.style.cssText = "position:fixed;top:90px;left:30px;z-index:11000";
+    document.body.append(button);
+  }, title);
+  const button = page.getByRole("button", { name: "Fixture connection" });
+  const tooltip = page.locator("#consilium-hover-tip");
+  try {
+    await button.hover();
+    await tooltip.waitFor({ state: "visible" });
+    assert.equal(await tooltip.evaluate(node => getComputedStyle(node).position), "fixed");
+    assert.equal(await button.getAttribute("aria-describedby"), "existing-tip consilium-hover-tip");
+    assert.equal(await button.getAttribute("title"), "", "the browser tooltip is suppressed while the shared one is shown");
+    assert.equal(await page.getByRole("tooltip").count(), 1);
+    if (reduced) {
+      assert.equal(await tooltip.getAttribute("data-reveal-active"), null);
+      assert.equal(await tooltip.locator(".reveal-content").textContent(), title);
+    } else {
+      assert.equal(await tooltip.getAttribute("data-reveal-active"), "true");
+      assert.equal(await tooltip.locator(".card-writing-reserve").textContent(), title);
+      assert.equal(await tooltip.locator(".card-writing-overlay").getAttribute("aria-hidden"), "true");
+    }
+    await page.keyboard.press("Escape");
+    await tooltip.waitFor({ state: "hidden" });
+    assert.equal(await button.getAttribute("title"), title);
+    assert.equal(await button.getAttribute("aria-describedby"), "existing-tip");
+  } finally {
+    await button.evaluate(node => node.remove());
+  }
 }
 
 async function checkNewHumanAndSystemNotes(page) {
@@ -359,6 +398,7 @@ async function runCase(origin, theme, reduced, width = 1240) {
     assert.deepEqual(repeated, { count: 1, active: false }, "duplicate live receipt does not replay the reveal");
     const quickHints = theme === "glass" && !reduced;
     if (quickHints) await checkQuickHints(page);
+    if (theme === "glass") await checkGlobalHoverHint(page, reduced);
     const freshHumanAndSystem = boundsCase && width === 1920;
     if (freshHumanAndSystem) await checkNewHumanAndSystemNotes(page);
     const explainabilityBounds = boundsCase ? await checkExplainabilityBounds(page) : null;
