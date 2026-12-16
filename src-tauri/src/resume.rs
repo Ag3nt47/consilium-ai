@@ -25,7 +25,7 @@ impl From<&crate::store::Event> for Dispatch {
     fn from(event: &crate::store::Event) -> Self {
         let peer_receipt = event.sender == "human" && event.via.is_some()
             && event.source_event.is_some() && event.trigger.is_some()
-            && crate::signal_text::command_outcome(event).is_some();
+            && crate::signal_chat::signal_text::command_outcome(event).is_some();
         Self { id: event.id.clone(), seq: event.seq, peer_receipt }
     }
 }
