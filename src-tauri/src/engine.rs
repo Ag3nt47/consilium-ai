@@ -413,7 +413,14 @@ impl Engine {
                     match self.store.try_turn_lock(id) {
                         Some(l) => Arc::new(l),
                         // The other process is running this conversation's AIs; it reads this message.
-                        None => return Ok(event),
+                        None => {
+                            if event.signal_group.is_some() || event.trigger.is_some() {
+                                // A startup recovery in this process may also hold the turn lock.
+                                // It must see this message if the sender didn't join a live turn.
+                                self.mine.lock().unwrap().remove(&event.id);
+                            }
+                            return Ok(event);
+                        }
                     }
                 }
             };
@@ -999,6 +1006,7 @@ impl Engine {
             let signal = dispatch.comes_from_signal(&events);
             for target in &event.to {
                 if self.config.is_member(target) && !crate::switched::is_off(self.store.dir(), conv, target) {
+                    pending.dispatch_start.get_or_insert(event.seq);
                     let queue = pending.dispatches.entry(target.clone()).or_default();
                     if queue.is_empty() {
                         pending.targets.push(target.clone());
@@ -1264,13 +1272,35 @@ before posting your reply, your earlier work may already be partly on disk: chec
 `git diff` in the folders you were working in, continue from there instead of starting over, and \
 don't repeat changes that are already made.",
             );
-            let cursor = self.store.last_seq(&p.conversation);
             let mut running = self.running.lock().unwrap();
             if running.contains_key(&p.conversation) {
                 continue;
             }
+            // Keep the turn table locked from the repair snapshot until begin. A local send
+            // already in progress joins the resulting Council, and cross-process appends beyond
+            // this snapshot remain visible to the watcher.
+            let cursor = self.recover_signal_dispatches(&mut p)
+                .unwrap_or_else(|| self.store.last_seq(&p.conversation));
             self.begin(&mut running, p, Arc::new(lock), cursor);
         }
+    }
+
+    fn recover_signal_dispatches(&self, pending: &mut Pending) -> Option<u64> {
+        pending.dispatch_start?;
+        let events = self.store.load(&pending.conversation).ok()?;
+        let conversation = pending.conversation.clone();
+        let off = crate::switched::off(self.store.dir(), &conversation);
+        let recovered = {
+            let mine = self.mine.lock().unwrap();
+            pending.recover_signal_dispatches(&events, |event, agent| {
+                !mine.contains(&event.id) && self.config.is_member(agent) && !off.iter().any(|id| id == agent)
+            })
+        };
+        if recovered {
+            // Restoring a persisted human request has the same wake semantics as accepting it live.
+            let _ = crate::waiting::clear_conversation(self.store.dir(), &conversation);
+        }
+        Some(events.last().map_or(0, |event| event.seq))
     }
 
     /// Posts a terminal CI note, clears matching durable waits, and wakes those waiters. `announce`
@@ -2483,6 +2513,60 @@ mod tests {
             assert!(Dispatch::from(receipt).comes_from_signal(&events));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restart_recovers_signal_message_saved_before_its_dispatch_without_repeating_accepted_work() {
+        for first_finished in [false, true] {
+            let (app, term, dir) = pair(1);
+            let conversation = app.store.create("Interrupted Signal dispatch").unwrap().id;
+            let targets = vec!["gpt".into()];
+            let incoming = |group: &str, text: &str| {
+                app.store.append_human_with_context(
+                    &conversation, targets.clone(), text, vec![], Some("Signal"), None,
+                    DeliveryContext { trigger: None, signal_group: Some(group.into()) },
+                ).unwrap()
+            };
+            let first = incoming("group-a", "First request");
+            let pending = Pending::for_event(&conversation, targets.clone(), 1, &first);
+            let turn = pending.turn.clone();
+            term.journal.begin(pending);
+
+            let mut already_accepted = None;
+            if first_finished {
+                app.store.append_answer_with_trigger(
+                    &conversation, "gpt", vec![], "Already answered the first request", None,
+                    vec![first.id.clone()], Some(first.id.clone()),
+                ).unwrap();
+                // A dispatched request that completed without a visible answer must also stay
+                // closed when the journal repairs a different request.
+                let passed = incoming("group-a", "Already considered request");
+                let queued = Pending::for_event(&conversation, targets.clone(), 1, &passed).dispatches;
+                term.journal.dispatches(&conversation, &turn, &queued);
+                app.store.append(&conversation, "gpt", "system", vec![], "ChatGPT had nothing to add.").unwrap();
+                term.journal.dispatches(&conversation, &turn, &Dispatches::new());
+                already_accepted = Some(passed.id);
+            }
+
+            // Simulate a crash after Store committed this message, before Council or its turn
+            // journal recorded the new dispatch.
+            let second = incoming("group-b", "Second request");
+            let desktop = app.store.append(&conversation, "human", "message", targets, "Unqueued desktop note").unwrap();
+            app.resume_interrupted(Some(&conversation));
+            until_idle(&[&app, &term], &conversation).await;
+
+            let events = app.store.load(&conversation).unwrap();
+            let replies: Vec<_> = events.iter().filter(|event| event.sender == "gpt" && event.kind == "message").collect();
+            assert_eq!(replies.len(), 2);
+            assert_eq!(replies[0].trigger.as_deref(), Some(first.id.as_str()));
+            assert_eq!(replies[1].trigger.as_deref(), Some(second.id.as_str()));
+            assert!(replies[1].text.ends_with(second.text.as_str()));
+            assert!(replies.iter().all(|event| event.trigger.as_deref() != Some(desktop.id.as_str())));
+            if let Some(accepted) = already_accepted {
+                assert!(replies.iter().all(|event| event.trigger.as_deref() != Some(accepted.as_str())));
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

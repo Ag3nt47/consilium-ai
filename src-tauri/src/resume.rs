@@ -6,7 +6,7 @@
 //! when the turn ends normally or is stopped; anything left over at launch was interrupted.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -68,6 +68,12 @@ pub struct Pending {
     /// Exact journal events each agent has been dispatched to answer, in dispatch order.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(crate) dispatches: Dispatches,
+    /// An immutable boundary for journal repair. Earlier messages belong to previous turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dispatch_start: Option<u64>,
+    /// Dispatches already admitted in this turn, including ones that have left the queue.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    recorded_dispatches: HashMap<String, HashSet<String>>,
 }
 
 impl Pending {
@@ -76,14 +82,66 @@ impl Pending {
             conversation: conversation.into(), targets, rounds, attempts: 0,
             turn: uuid::Uuid::new_v4().to_string(), after: None, extra: HashMap::new(), pulled_in: 0,
             dispatches: HashMap::new(),
+            dispatch_start: None,
+            recorded_dispatches: HashMap::new(),
         }
     }
 
     pub(crate) fn for_event(conversation: &str, targets: Vec<String>, rounds: u32, event: &crate::store::Event) -> Self {
         let mut pending = Self::new(conversation, targets, rounds);
         let dispatch = Dispatch::from(event);
+        pending.dispatch_start = Some(event.seq);
         pending.dispatches.extend(pending.targets.iter().cloned().map(|id| (id, VecDeque::from([dispatch.clone()]))));
         pending
+    }
+
+    fn remember_dispatches(&mut self) {
+        for (agent, queue) in &self.dispatches {
+            self.recorded_dispatches.entry(agent.clone()).or_default()
+                .extend(queue.iter().map(|dispatch| dispatch.id.clone()));
+        }
+    }
+
+    /// Restores a Signal message committed to chat before its dispatch was written into the turn.
+    /// Previously admitted requests stay admitted even if their worker finished or passed.
+    pub(crate) fn recover_signal_dispatches(
+        &mut self,
+        events: &[crate::store::Event],
+        accepts: impl Fn(&crate::store::Event, &str) -> bool,
+    ) -> bool {
+        let Some(start) = self.dispatch_start else { return false; };
+        self.remember_dispatches();
+        let answered: HashSet<_> = events
+            .iter()
+            .filter(|event| event.seq > start && event.sender != "human" && event.kind == "message")
+            .filter_map(|event| Some((event.sender.as_str(), event.trigger.as_deref()?)))
+            .collect();
+        let mut recovered = false;
+        for event in events.iter().filter(|event| {
+            event.seq > start && event.sender == "human" && event.kind == "message"
+                && (event.signal_group.is_some() || event.trigger.is_some())
+        }) {
+            let dispatch = Dispatch::from(event);
+            if !dispatch.comes_from_signal(events) {
+                continue;
+            }
+            for agent in &event.to {
+                if !accepts(event, agent) || answered.contains(&(agent.as_str(), event.id.as_str())) {
+                    continue;
+                }
+                if !self.recorded_dispatches.entry(agent.clone()).or_default().insert(event.id.clone()) {
+                    continue;
+                }
+                let queue = self.dispatches.entry(agent.clone()).or_default();
+                let index = queue.iter().position(|queued| queued.seq > event.seq).unwrap_or(queue.len());
+                queue.insert(index, dispatch.clone());
+                if !self.targets.contains(agent) {
+                    self.targets.push(agent.clone());
+                }
+                recovered = true;
+            }
+        }
+        recovered
     }
 }
 
@@ -139,8 +197,9 @@ impl Journal {
         r
     }
 
-    pub fn begin(&self, p: Pending) {
+    pub fn begin(&self, mut p: Pending) {
         self.update(|items| {
+            p.remember_dispatches();
             items.insert(p.conversation.clone(), p);
             ((), true)
         })
@@ -198,6 +257,7 @@ impl Journal {
         self.update(|items| match items.get_mut(conversation).filter(|p| p.turn == turn) {
             Some(p) if p.dispatches != *dispatches => {
                 p.dispatches.clone_from(dispatches);
+                p.remember_dispatches();
                 let mut new_targets: Vec<_> = dispatches.keys().filter(|id| !p.targets.contains(id)).cloned().collect();
                 new_targets.sort();
                 p.targets.extend(new_targets);
