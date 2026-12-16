@@ -230,11 +230,7 @@ impl Engine {
     /// not wake the council again.
     pub(crate) fn recover_peer_receipt_dispatch(self: &Arc<Self>, event: &Event) -> Result<(), String> {
         let conversation = event.conversation.as_str();
-        if !Dispatch::from(event).is_peer_receipt()
-            || crate::peer_sync::is_mirror(conversation)
-            || event.ts > self.opened_at
-            || self.mine.lock().unwrap().contains(&event.id)
-        {
+        if !Dispatch::from(event).is_peer_receipt() || crate::peer_sync::is_mirror(conversation) {
             return Ok(());
         }
         let mut running = self.running.lock().unwrap();
@@ -256,6 +252,18 @@ impl Engine {
         {
             return Ok(());
         }
+        let off = crate::switched::off(self.store.dir(), conversation);
+        let targets: Vec<String> = saved.to.iter()
+            .filter(|agent| self.config.is_member(agent) && !off.contains(agent))
+            .cloned().collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        if event.ts > self.opened_at || self.mine.lock().unwrap().contains(&event.id) {
+            // A same-process retry must not launch a second worker or acknowledge admission
+            // before the initial dispatch has reached the durable journal.
+            return Err("The linked Signal receipt is waiting for durable dispatch.".into());
+        }
         if running.contains_key(conversation) || self.journal.has_pending(conversation) {
             return Err("The linked receipt is waiting for the current council turn to finish resuming.".into());
         }
@@ -268,13 +276,6 @@ impl Engine {
         }
         if self.journal.has_pending(conversation) {
             return Err("The linked receipt is waiting for the saved council turn to resume.".into());
-        }
-        let off = crate::switched::off(self.store.dir(), conversation);
-        let targets: Vec<String> = saved.to.iter()
-            .filter(|agent| self.config.is_member(agent) && !off.contains(agent))
-            .cloned().collect();
-        if targets.is_empty() {
-            return Ok(());
         }
         let cursor = events.last().map_or(saved.seq, |event| event.seq);
         let mut pending = Pending::for_event(conversation, targets, 1, saved);
@@ -456,6 +457,9 @@ impl Engine {
                 names.join(" and ")
             ));
         }
+        let dispatch = Dispatch::from(&event);
+        let require_saved = !targets.is_empty() && dispatch.is_peer_receipt()
+            && dispatch.comes_from_signal(&self.store.load(id)?);
         let mut tried: Option<String> = None;
         loop {
             let mut running = self.running.lock().unwrap();
@@ -466,6 +470,9 @@ impl Engine {
                     drop(running);
                     if council.join(&event, &targets, self.spawn.as_ref()) {
                         self.journal.join(id, &turn, &targets);
+                        if require_saved && !self.journal.peer_receipt_dispatched(id, &event.id) {
+                            return Err("The linked Signal receipt is waiting for durable dispatch.".into());
+                        }
                         return Ok(event);
                     }
                     // That turn has just ended; look again, since another may have replaced it.
@@ -487,6 +494,9 @@ impl Engine {
                                 // It must see this message if the sender didn't join a live turn.
                                 self.mine.lock().unwrap().remove(&event.id);
                             }
+                            if require_saved && !self.journal.peer_receipt_dispatched(id, &event.id) {
+                                return Err("The linked Signal receipt is waiting for the other process to save its dispatch.".into());
+                            }
                             return Ok(event);
                         }
                     }
@@ -495,7 +505,9 @@ impl Engine {
             if targets.is_empty() {
                 return Ok(event);
             }
-            self.begin(&mut running, Pending::for_event(id, targets, rounds, &event), lock, event.seq);
+            self.begin_from(
+                &mut running, Pending::for_event(id, targets, rounds, &event), lock, event.seq, None, require_saved,
+            )?;
             return Ok(event);
         }
     }
@@ -785,7 +797,7 @@ impl Engine {
     ) -> Result<(), String> {
         let saved = self.journal.begin_scoped(pending.clone(), previous_turn);
         if require_saved {
-            saved.map_err(|error| format!("couldn't persist the recovered Signal receipt dispatch: {error}"))?;
+            saved.map_err(|error| format!("couldn't persist the linked Signal receipt dispatch: {error}"))?;
         }
         let host = (self.make_host)(self, &pending);
         let turn = council::Turn {
@@ -2687,21 +2699,35 @@ mod tests {
         let peer_command = uuid::Uuid::new_v4().to_string();
         let suggestion = store.append_imported_with_trigger(
             &conversation, "gpt", "message", vec![], "```powershell\nGet-Date\n```", Some("Mac".into()),
-            Some(format!("ev:peer/{peer_command}")), Some(root.id), None,
+            Some(format!("ev:peer/{peer_command}")), Some(root.id.clone()), None,
         ).unwrap();
         let report = crate::runcmd::report("ChatGPT", &peer_command, 0, &crate::runcmd::Outcome {
             code: Some(0), output: "checked".into(), elapsed: Duration::ZERO, timed_out: false,
         }, false);
-        let receipt = store.append_human_with_context(
-            &conversation, targets, &report, vec![], Some("Mac"), Some("ev:peer/result"),
-            DeliveryContext { trigger: Some(suggestion.id), signal_group: None },
+        let first_owner = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+        let turns_path = dir.join("turns.json");
+        std::fs::create_dir(&turns_path).unwrap();
+        let failure = first_owner.send_with_delivery_context(
+            &conversation, &report, vec![], targets.clone(), 1, Some("Mac"), Some("ev:peer/result"),
+            DeliveryContext { trigger: Some(suggestion.id.clone()), signal_group: None },
+        ).unwrap_err();
+        assert!(failure.contains("couldn't persist the linked Signal receipt dispatch"));
+        assert!(!first_owner.busy(&conversation), "first delivery must not start a worker before the turn is saved");
+        let receipt = store.load(&conversation).unwrap().into_iter()
+            .find(|event| event.source_event.as_deref() == Some("ev:peer/result")).unwrap();
+        assert_eq!(receipt.trigger.as_deref(), Some(suggestion.id.as_str()));
+        assert!(!first_owner.journal.peer_receipt_dispatched(&conversation, &receipt.id));
+        assert!(first_owner.recover_peer_receipt_dispatch(&receipt).is_err(), "a same-process retry must still defer");
+        drop(first_owner);
+
+        let unrelated = store.append_human_with_context(
+            &conversation, targets, "Group B", vec![], Some("Signal"), None,
+            DeliveryContext { trigger: None, signal_group: Some("B=".into()) },
         ).unwrap();
-        assert!(!dir.join("turns.json").exists(), "the crash occurred before any Pending was saved");
         let app = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
-        std::fs::create_dir(dir.join("turns.json")).unwrap();
         assert!(app.recover_peer_receipt_dispatch(&receipt).is_err());
-        assert!(!app.busy(&conversation), "a failed admission write must not start the worker");
-        std::fs::remove_dir(dir.join("turns.json")).unwrap();
+        assert!(!app.busy(&conversation), "replay must also wait for durable admission");
+        std::fs::remove_dir(&turns_path).unwrap();
         app.recover_peer_receipt_dispatch(&receipt).unwrap();
         app.recover_peer_receipt_dispatch(&receipt).unwrap();
         until_idle(&[&app], &conversation).await;
@@ -2716,8 +2742,13 @@ mod tests {
         let replies: Vec<_> = events.iter().filter(|event| {
             event.sender == "gpt" && event.trigger.as_deref() == Some(receipt.id.as_str())
         }).collect();
+        assert_eq!(events.iter().filter(|event| event.source_event == receipt.source_event).count(), 1);
         assert_eq!(replies.len(), 1);
         assert!(Dispatch::from(replies[0]).comes_from_signal(&events));
+        assert!(replies[0].text.ends_with(&report));
+        assert!(!replies[0].text.contains(unrelated.text.as_str()));
+        assert_eq!(suggestion.trigger.as_deref(), Some(root.id.as_str()));
+        assert_eq!(root.signal_group.as_deref(), Some("A="));
         let _ = std::fs::remove_dir_all(dir);
     }
 
