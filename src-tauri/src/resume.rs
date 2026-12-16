@@ -17,15 +17,24 @@ pub const MAX_ATTEMPTS: u32 = 2;
 pub struct Dispatch {
     pub id: String,
     pub seq: u64,
+    #[serde(default)]
+    peer_receipt: bool,
 }
 
 impl From<&crate::store::Event> for Dispatch {
     fn from(event: &crate::store::Event) -> Self {
-        Self { id: event.id.clone(), seq: event.seq }
+        let peer_receipt = event.sender == "human" && event.via.is_some()
+            && event.source_event.is_some() && event.trigger.is_some()
+            && crate::signal_text::command_outcome(event).is_some();
+        Self { id: event.id.clone(), seq: event.seq, peer_receipt }
     }
 }
 
 impl Dispatch {
+    pub(crate) fn is_peer_receipt(&self) -> bool {
+        self.peer_receipt
+    }
+
     /// Follow exact earlier journal links, including the suggestion behind a command receipt.
     pub(crate) fn comes_from_signal(&self, events: &[crate::store::Event]) -> bool {
         let mut trigger = self.id.as_str();
@@ -102,6 +111,20 @@ impl Pending {
         }
     }
 
+    fn inherit_recovery_scope(&mut self, previous: &Self) {
+        self.dispatch_start = match (self.dispatch_start, previous.dispatch_start) {
+            (Some(next), Some(previous)) => Some(next.min(previous)),
+            (next, previous) => next.or(previous),
+        };
+        for (agent, recorded) in &previous.recorded_dispatches {
+            self.recorded_dispatches.entry(agent.clone()).or_default().extend(recorded.iter().cloned());
+        }
+        for (agent, queue) in &previous.dispatches {
+            self.recorded_dispatches.entry(agent.clone()).or_default()
+                .extend(queue.iter().map(|dispatch| dispatch.id.clone()));
+        }
+    }
+
     /// Restores a Signal message committed to chat before its dispatch was written into the turn.
     /// Previously admitted requests stay admitted even if their worker finished or passed.
     pub(crate) fn recover_signal_dispatches(
@@ -152,6 +175,42 @@ pub struct Journal {
     busy: Mutex<()>,
     #[cfg(test)]
     before_resume_filter: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_handoff_save: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct JournalState {
+    /// Kept after a turn ends so replay can distinguish a receipt that was admitted from
+    /// a receipt that made it into chat but never reached its initial dispatch.
+    #[serde(default, rename = "$peer_receipt_dispatches", skip_serializing_if = "PeerReceiptLedger::is_empty")]
+    peer_receipt_dispatches: PeerReceiptLedger,
+    #[serde(flatten)]
+    turns: HashMap<String, Pending>,
+}
+
+const PEER_RECEIPT_LEDGER: &str = "$peer_receipt_dispatches";
+
+/// The reserved entry is also readable as an inert legacy Pending. An older app may prune it
+/// on rollback, but it can still resume all of the real conversations in the same file.
+#[derive(Serialize, Deserialize)]
+struct PeerReceiptLedger {
+    conversation: String,
+    targets: Vec<String>,
+    rounds: u32,
+    admissions: HashMap<String, HashSet<String>>,
+}
+
+impl Default for PeerReceiptLedger {
+    fn default() -> Self {
+        Self { conversation: PEER_RECEIPT_LEDGER.into(), targets: vec![], rounds: 1, admissions: HashMap::new() }
+    }
+}
+
+impl PeerReceiptLedger {
+    fn is_empty(&self) -> bool {
+        self.admissions.is_empty()
+    }
 }
 
 impl Journal {
@@ -161,17 +220,19 @@ impl Journal {
             busy: Mutex::new(()),
             #[cfg(test)]
             before_resume_filter: Mutex::new(None),
+            #[cfg(test)]
+            before_handoff_save: Mutex::new(None),
         }
     }
 
-    fn read(&self) -> HashMap<String, Pending> {
+    fn read(&self) -> JournalState {
         std::fs::read_to_string(&self.path)
             .ok()
-            .and_then(|s| serde_json::from_str::<HashMap<String, Pending>>(&s).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
 
-    fn save(&self, items: &HashMap<String, Pending>) {
+    fn save(&self, items: &JournalState) {
         if let Ok(bytes) = serde_json::to_vec_pretty(items) {
             let _ = crate::store::write_atomic(&self.path, &bytes);
         }
@@ -180,6 +241,10 @@ impl Journal {
     /// Reads the journal fresh from disk, lets `f` change it, and saves it if `f` says it changed,
     /// all under the lock, so an entry another process wrote meanwhile is never lost.
     fn update<R>(&self, f: impl FnOnce(&mut HashMap<String, Pending>) -> (R, bool)) -> R {
+        self.update_state(|state| f(&mut state.turns))
+    }
+
+    fn update_state<R>(&self, f: impl FnOnce(&mut JournalState) -> (R, bool)) -> R {
         let _busy = self.busy.lock().unwrap();
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -197,17 +262,47 @@ impl Journal {
         r
     }
 
-    pub fn begin(&self, mut p: Pending) {
-        self.update(|items| {
+    #[cfg(test)]
+    pub fn begin(&self, p: Pending) {
+        self.begin_scoped(p, None);
+    }
+
+    /// Writes the next turn and any admitted peer receipts in one replacement. When catching up,
+    /// the previous turn stays on disk until that same write installs the replacement.
+    pub(crate) fn begin_scoped(&self, mut p: Pending, previous_turn: Option<&str>) {
+        self.update_state(|state| {
+            if let Some(previous) = state.turns.get(&p.conversation).filter(|old| previous_turn == Some(old.turn.as_str())) {
+                p.inherit_recovery_scope(previous);
+            }
             p.remember_dispatches();
-            items.insert(p.conversation.clone(), p);
+            state.remember_peer_receipts(&p.conversation, &p.dispatches);
+            state.turns.insert(p.conversation.clone(), p);
+            #[cfg(test)]
+            if previous_turn.is_some() {
+                if let Some(hook) = self.before_handoff_save.lock().unwrap().take() {
+                    hook();
+                }
+            }
             ((), true)
         })
     }
 
+    pub(crate) fn peer_receipt_dispatched(&self, conversation: &str, receipt: &str) -> bool {
+        let state = self.read();
+        state.peer_receipt_dispatches.admissions.get(conversation).is_some_and(|events| events.contains(receipt))
+            || state.turns.get(conversation).is_some_and(|pending| {
+                pending.recorded_dispatches.values().any(|events| events.contains(receipt))
+                    || pending.dispatches.values().any(|queue| queue.iter().any(|dispatch| dispatch.id == receipt))
+            })
+    }
+
+    pub(crate) fn has_pending(&self, conversation: &str) -> bool {
+        self.read().turns.contains_key(conversation)
+    }
+
     /// Conversations with a turn recorded as in progress.
     pub fn pending_conversations(&self) -> Vec<String> {
-        self.read().into_keys().collect()
+        self.read().turns.into_keys().collect()
     }
 
     /// An AI answered in this turn, so it isn't stuck: restarts from here count from zero again.
@@ -254,13 +349,14 @@ impl Journal {
     /// Saves the pending request before its worker proceeds. A superseded turn cannot rewrite
     /// the provenance of a later turn in the same conversation.
     pub(crate) fn dispatches(&self, conversation: &str, turn: &str, dispatches: &Dispatches) {
-        self.update(|items| match items.get_mut(conversation).filter(|p| p.turn == turn) {
+        self.update_state(|state| match state.turns.get_mut(conversation).filter(|p| p.turn == turn) {
             Some(p) if p.dispatches != *dispatches => {
                 p.dispatches.clone_from(dispatches);
                 p.remember_dispatches();
                 let mut new_targets: Vec<_> = dispatches.keys().filter(|id| !p.targets.contains(id)).cloned().collect();
                 new_targets.sort();
                 p.targets.extend(new_targets);
+                state.remember_peer_receipts(conversation, dispatches);
                 ((), true)
             }
             _ => ((), false),
@@ -316,6 +412,21 @@ impl Journal {
     #[cfg(test)]
     pub(crate) fn before_resume_filter_for_test(&self, hook: impl FnOnce() + Send + 'static) {
         *self.before_resume_filter.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_handoff_save_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_handoff_save.lock().unwrap() = Some(Box::new(hook));
+    }
+}
+
+impl JournalState {
+    fn remember_peer_receipts(&mut self, conversation: &str, dispatches: &Dispatches) {
+        let mut receipts = dispatches.values().flatten().filter(|dispatch| dispatch.is_peer_receipt()).peekable();
+        if receipts.peek().is_some() {
+            self.peer_receipt_dispatches.admissions.entry(conversation.into()).or_default()
+                .extend(receipts.map(|dispatch| dispatch.id.clone()));
+        }
     }
 }
 
@@ -384,6 +495,28 @@ mod tests {
         assert_eq!(resumed[0].turn, pending.turn);
         assert_eq!(resumed[0].extra, extra, "both extra answers and new recipients survive");
         assert_eq!(resumed[0].pulled_in, 2, "restart cannot reset the loop cap");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_admitted_peer_receipt_survives_stop_and_the_legacy_reader_can_still_resume_real_turns() {
+        let path = temp();
+        let journal = Journal::load(path.clone());
+        let mut pending = Pending::new("active", vec!["gpt".into()], 1);
+        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true };
+        pending.dispatches.insert("gpt".into(), VecDeque::from([receipt]));
+        journal.begin(pending.clone());
+        let legacy = serde_json::from_str::<HashMap<String, Pending>>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(legacy["active"].turn, pending.turn);
+        let reserved = &legacy[PEER_RECEIPT_LEDGER];
+        assert!(uuid::Uuid::parse_str(&reserved.conversation).is_err());
+        assert!(reserved.targets.is_empty());
+
+        journal.finish("active", &pending.turn);
+        let reopened = Journal::load(path.clone());
+        assert!(!reopened.has_pending("active"));
+        assert!(reopened.peer_receipt_dispatched("active", "receipt"));
+        assert!(!reopened.peer_receipt_dispatched("active", "another-receipt"));
         let _ = std::fs::remove_file(path);
     }
 
