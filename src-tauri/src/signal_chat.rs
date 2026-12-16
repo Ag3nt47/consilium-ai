@@ -1570,6 +1570,48 @@ mod tests {
     }
 
     #[test]
+    fn empty_seen_reply_keeps_its_turn_when_signal_status_arrives_mid_turn() {
+        let mut request = ev(1, "human", "message", "Check service", vec![]);
+        request.via = Some("Signal".into());
+        request.signal_group = Some("CLAUDE=".into());
+
+        let mut suggestion = ev(2, "claude", "message", "```sh\necho fixture\n```", vec![]);
+        suggestion.trigger = Some(request.id.clone());
+        let report = crate::runcmd::report(
+            "Claude",
+            &suggestion.id,
+            0,
+            &crate::runcmd::Outcome {
+                code: Some(0),
+                output: String::new(),
+                elapsed: Duration::ZERO,
+                timed_out: false,
+            },
+            false,
+        );
+        let mut result = ev(3, "human", "message", &report, vec![]);
+        result.trigger = Some(suggestion.id.clone());
+
+        let mut status = ev(4, "human", "message", "Status", vec![]);
+        status.via = Some("Signal".into());
+        status.signal_group = Some("MAIN=".into());
+
+        let mut reply = ev(5, "claude", "message", "Service checked", vec![]);
+        reply.trigger = Some(result.id.clone());
+        assert!(reply.seen.is_empty(), "a command-result turn need not answer a human request");
+
+        let events = vec![request, suggestion, result, status];
+        assert_eq!(reply_group(&events, &reply, &groups()), Some("CLAUDE="));
+
+        reply.trigger = None;
+        assert_eq!(
+            reply_group(&events, &reply, &groups()),
+            None,
+            "an unresolved empty-seen reply must not fall back to the newer Status group",
+        );
+    }
+
+    #[test]
     fn mirrored_trigger_resolves_exact_source_and_requires_a_configured_group() {
         let mut ingress = ev(10, "human", "message", "Origin", vec![]);
         ingress.via = Some("Signal".into());
