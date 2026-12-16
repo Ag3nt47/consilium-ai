@@ -22,3 +22,14 @@ export function workspacePreviewUrl(origin, route, revision) {
   const cleanRoute = route.replace(/^\/+/, "");
   return `${base}/${cleanRoute}?revision=${encodeURIComponent(revision)}`;
 }
+
+/** Preserve edits typed after Save was pressed while advancing the optimistic base revision. */
+export function reconcileWorkspaceSave(currentDraft, submittedDraft, savedContent) {
+  const typedDuringSave = currentDraft !== submittedDraft;
+  const draft = typedDuringSave ? currentDraft : savedContent;
+  return {
+    draft,
+    dirty: draft !== savedContent,
+    typedDuringSave,
+  };
+}

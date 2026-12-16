@@ -3,7 +3,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, IN_APP, onProjectWorkspaceSync, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
-import { openScopedWorkspaceFile, workspacePreviewUrl } from "./project-workspace-actions.mjs";
+import { openScopedWorkspaceFile, reconcileWorkspaceSave, workspacePreviewUrl } from "./project-workspace-actions.mjs";
 import WorkspaceMermaid from "./WorkspaceMermaid";
 import WorkspaceModel from "./WorkspaceModel";
 import WorkspaceModuleRenderer from "./WorkspaceModuleRenderer";
@@ -155,6 +155,7 @@ function WorkspacePreview({
   const [notice, setNotice] = useState<string | null>(null);
   const [view, setView] = useState<"source" | "split" | "preview" | "compare">("split");
   const dirtyRef = useRef(false);
+  const draftRef = useRef("");
   const baseRevisionRef = useRef("");
   const sharedRevisionRef = useRef("");
   const lastShareAttemptRef = useRef(0);
@@ -171,6 +172,7 @@ function WorkspacePreview({
     setError(null);
     setLoading(true);
     setDraft("");
+    draftRef.current = "";
     setRenderedDraft("");
     setSavedContent("");
     setBaseRevision("");
@@ -212,6 +214,7 @@ function WorkspacePreview({
         setPreview((current) => current?.revision === next.revision && current.path === next.path ? current : next);
         if (!dirtyRef.current) {
           setDraft(next.content);
+          draftRef.current = next.content;
           setRenderedDraft(next.content);
           setSavedContent(next.content);
           setBaseRevision(next.file_revision);
@@ -239,10 +242,11 @@ function WorkspacePreview({
 
   const save = async () => {
     if (!preview || !baseRevision || saving || !dirty) return;
+    const submitted = draftRef.current;
     setSaving(true);
     setNotice(null);
     try {
-      const result = await api.projectWorkspaceSave(conversation, preview.path, draft, baseRevision);
+      const result = await api.projectWorkspaceSave(conversation, preview.path, submitted, baseRevision);
       if (result.status === "conflict") {
         setPreview(result.current);
         setConflict(result.current);
@@ -251,16 +255,20 @@ function WorkspacePreview({
         return;
       }
       const next = result.preview;
+      const completion = reconcileWorkspaceSave(draftRef.current, submitted, next.content);
       setPreview(next);
-      setDraft(next.content);
-      setRenderedDraft(next.content);
       setSavedContent(next.content);
       setBaseRevision(next.file_revision);
       baseRevisionRef.current = next.file_revision;
-      setDirty(false);
-      dirtyRef.current = false;
+      setDraft(completion.draft);
+      draftRef.current = completion.draft;
+      if (!completion.typedDuringSave) {
+        setRenderedDraft(next.content);
+      }
+      setDirty(completion.dirty);
+      dirtyRef.current = completion.dirty;
       setConflict(null);
-      setNotice("Saved");
+      setNotice(completion.typedDuringSave ? "Saved the earlier draft; newer typing remains unsaved." : "Saved");
       onSaved(next.path, next.file_revision, Date.now());
     } catch (reason) {
       setNotice(String(reason));
@@ -273,6 +281,7 @@ function WorkspacePreview({
     if (!conflict) return;
     setPreview(conflict);
     setDraft(conflict.content);
+    draftRef.current = conflict.content;
     setRenderedDraft(conflict.content);
     setSavedContent(conflict.content);
     setBaseRevision(conflict.file_revision);
@@ -333,6 +342,7 @@ function WorkspacePreview({
           <span className={dirty ? "workspace-edit-dirty" : "workspace-edit-saved"}>{dirty ? "Unsaved" : "Saved"}</span>
           <button type="button" disabled={!dirty || saving} onClick={() => {
             setDraft(savedContent);
+            draftRef.current = savedContent;
             setRenderedDraft(savedContent);
             setDirty(false);
             dirtyRef.current = false;
@@ -364,6 +374,7 @@ function WorkspacePreview({
                 onChange={(event) => {
                   const next = event.currentTarget.value;
                   setDraft(next);
+                  draftRef.current = next;
                   const changed = next !== savedContent;
                   setDirty(changed);
                   dirtyRef.current = changed;
