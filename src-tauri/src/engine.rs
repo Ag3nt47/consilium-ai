@@ -2856,6 +2856,14 @@ mod tests {
         app.recover_peer_receipt_dispatch(&receipt).unwrap();
         app.recover_peer_receipt_dispatch(&receipt).unwrap();
         until_idle(&[&app], &conversation).await;
+        let journal_wait = std::time::Instant::now();
+        while app.journal.has_pending(&conversation) {
+            assert!(
+                journal_wait.elapsed() < Duration::from_secs(10),
+                "the completed replay never cleared its durable journal"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(!app.journal.has_pending(&conversation));
         assert!(app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
         assert!(!app.deferred_peer_receipts.lock().unwrap().contains(&receipt.id));
