@@ -14,6 +14,7 @@ const model = readFileSync(new URL("../src/WorkspaceModel.tsx", import.meta.url)
 const moduleRenderer = readFileSync(new URL("../src/WorkspaceModuleRenderer.tsx", import.meta.url), "utf8");
 const native = readFileSync(new URL("../src-tauri/src/project_workspace.rs", import.meta.url), "utf8");
 const nativeApp = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+const peerSync = readFileSync(new URL("../src-tauri/src/peer_sync.rs", import.meta.url), "utf8");
 const config = readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8");
 const prompt = readFileSync(new URL("../src-tauri/src/prompt.rs", import.meta.url), "utf8");
 
@@ -62,7 +63,8 @@ test("editable workspace saves are hash-guarded and conflicts keep both versions
   assert.doesNotMatch(panel, /navigate-to 'none'/);
   assert.match(panel, /name=\{preview\.kind === "html" \? "consilium-project-workspace-preview"/);
   assert.match(panel, /connect-src 'none'/);
-  assert.match(native, /rename_into_place\(&temporary, file\)/);
+  assert.match(native, /ReplaceFileW/);
+  assert.match(native, /replace_if_revision_with/);
   assert.doesNotMatch(native, /replace_file\(&temporary, file\)/);
 });
 
@@ -77,6 +79,12 @@ test("typing that arrives while a workspace save is pending remains unsaved", ()
     dirty: true,
     typedDuringSave: true,
   });
+});
+
+test("hidden workspace panes stay mounted so unsaved drafts survive layout toggles", () => {
+  assert.match(app, /projectWorkspaceMounted/);
+  assert.match(panel, /hidden=\{!visiblePaths\.has\(pane\.path\)\}/);
+  assert.match(panel, /<section className="project-workspace" aria-label="Project Workspace" hidden=\{hidden\}>/);
 });
 
 test("workspace attribution distinguishes human, declared AI, and external edits", () => {
@@ -106,10 +114,23 @@ test("linked workspaces sync only bounded open-file bundles and never overwrite 
   assert.match(native, /SYNC_FILE_COUNT: usize = 16/);
   assert.match(native, /does not walk the project tree/);
   assert.match(native, /join\("files"\)/);
-  assert.match(panel, /shareRetryMs = eco \? 30_000 : 15_000/);
-  assert.match(panel, /path\.startsWith\("@linked\/"\)/);
+  assert.match(panel, /Share this bounded file bundle with linked computers/);
+  assert.doesNotMatch(panel, /shareRetryMs/);
+  assert.match(nativeApp, /Linked workspace mirrors are read-only/);
+  assert.match(native, /requested\.trim\(\)\.starts_with\(LINKED_PREFIX\)/);
+  assert.match(peerSync, /replayed_workspace_transfer_cleans_chunks_without_reopening_the_pane/);
+  assert.match(peerSync, /do not reopen the pane or/);
   assert.match(panel, /linked asset\$\{notice\.omitted === 1 \? "" : "s"\} omitted/);
   assert.match(native, /opened\.path = requested\.to_string\(\)/);
+});
+
+test("model and Module fetches may read only the confined workspace protocol", () => {
+  const csp = JSON.parse(config).app.security.csp;
+  assert.match(csp, /connect-src[^;]*consilium-workspace:/);
+  assert.match(csp, /connect-src[^;]*http:\/\/consilium-workspace\.localhost/);
+  assert.match(csp, /img-src[^;]*consilium-workspace:/);
+  assert.match(moduleRenderer, /fetch\(url/);
+  assert.match(model, /fetch\(previewUrl/);
 });
 
 test("platform custom-protocol origins keep the token as a real path segment", () => {

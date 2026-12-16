@@ -157,8 +157,6 @@ function WorkspacePreview({
   const dirtyRef = useRef(false);
   const draftRef = useRef("");
   const baseRevisionRef = useRef("");
-  const sharedRevisionRef = useRef("");
-  const lastShareAttemptRef = useRef(0);
 
   useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
   useEffect(() => { baseRevisionRef.current = baseRevision; }, [baseRevision]);
@@ -196,21 +194,6 @@ function WorkspacePreview({
         if (!live) return;
         if (next.path !== pane.path) onResolved(pane.path, next.path);
         onObserved(next.path, next.file_revision, Date.now());
-        const shareRetryMs = eco ? 30_000 : 15_000;
-        const now = Date.now();
-        if (!next.path.startsWith("@linked/") && (
-          sharedRevisionRef.current !== next.revision
-          || now - lastShareAttemptRef.current >= shareRetryMs
-        )) {
-          sharedRevisionRef.current = next.revision;
-          lastShareAttemptRef.current = now;
-          void api.projectWorkspaceShare(conversation, next.path).catch(() => {
-            if (sharedRevisionRef.current === next.revision) {
-              sharedRevisionRef.current = "";
-              lastShareAttemptRef.current = 0;
-            }
-          });
-        }
         setPreview((current) => current?.revision === next.revision && current.path === next.path ? current : next);
         if (!dirtyRef.current) {
           setDraft(next.content);
@@ -440,6 +423,7 @@ function PaneCard({
   layout,
   agents,
   eco,
+  hidden,
   update,
 }: {
   conversation: string;
@@ -448,10 +432,13 @@ function PaneCard({
   layout: WorkspaceLayout;
   agents: readonly AgentInfo[];
   eco: boolean;
+  hidden: boolean;
   update: (change: LayoutUpdate) => void;
 }) {
   const selected = layout.selected === pane.path;
   const maximized = layout.maximized === pane.path;
+  const [sharing, setSharing] = useState(false);
+  const [shareNotice, setShareNotice] = useState<string | null>(null);
   const resolve = useCallback((requested: string, resolved: string) => {
     update((current) => resolveWorkspacePane(current, requested, resolved));
   }, [update]);
@@ -463,6 +450,7 @@ function PaneCard({
   }, [update]);
   return (
     <article
+      hidden={hidden}
       className={`project-workspace-pane${selected ? " selected" : ""}${maximized ? " maximized" : ""}`}
       onPointerDown={() => update((current) => ({ ...current, selected: pane.path }))}
     >
@@ -475,6 +463,7 @@ function PaneCard({
               Changed by {ownerName(pane.lastActor, agents)} {changeTime(pane.lastChangedAt)}
             </small>
           )}
+          {shareNotice && <small className="project-workspace-change" role="status">{shareNotice}</small>}
         </div>
         <div className="project-workspace-owners" aria-label="Pane collaborators">
           {pane.owners.map((owner) => (
@@ -485,6 +474,21 @@ function PaneCard({
           {pane.owners.length > 1 && <em>shared</em>}
         </div>
         <div className="project-workspace-pane-actions">
+          {!pane.path.startsWith("@linked/") && (
+            <button type="button" className="link" disabled={sharing}
+              title="Share this bounded file bundle with linked computers"
+              aria-label={`Share ${pane.path} with linked computers`}
+              onClick={(event) => {
+                event.stopPropagation();
+                setSharing(true);
+                setShareNotice(null);
+                void api.projectWorkspaceShare(conversation, pane.path).then((count) => {
+                  setShareNotice(count > 0
+                    ? `Shared with ${count} linked computer${count === 1 ? "" : "s"}`
+                    : "No linked computer needed this revision");
+                }).catch((reason) => setShareNotice(String(reason))).finally(() => setSharing(false));
+              }}>{sharing ? "Sharing…" : "Share"}</button>
+          )}
           <button type="button" className="link" title="Move pane left" aria-label={`Move ${pane.path} left`}
             onClick={(event) => { event.stopPropagation(); update((current) => moveWorkspacePane(current, pane.path, -1)); }}>←</button>
           <button type="button" className="link" title="Move pane right" aria-label={`Move ${pane.path} right`}
@@ -519,6 +523,7 @@ export function ProjectWorkspacePanel({
   layout,
   agents,
   eco,
+  hidden,
   update,
   openFile,
 }: {
@@ -527,13 +532,15 @@ export function ProjectWorkspacePanel({
   layout: WorkspaceLayout;
   agents: readonly AgentInfo[];
   eco: boolean;
+  hidden: boolean;
   update: (change: LayoutUpdate) => void;
   openFile: () => void;
 }) {
   const visible = visibleWorkspacePanes(layout);
+  const visiblePaths = new Set(visible.map((pane) => pane.path));
   const overflow = workspaceOverflowPanes(layout);
   return (
-    <section className="project-workspace" aria-label="Project Workspace">
+    <section className="project-workspace" aria-label="Project Workspace" hidden={hidden}>
       <header className="project-workspace-head">
         <div>
           <strong>Project Workspace</strong>
@@ -556,8 +563,8 @@ export function ProjectWorkspacePanel({
         </div>
       )}
       <div className={`project-workspace-grid tiles-${visible.length}`}>
-        {visible.map((pane) => (
-          <PaneCard key={`${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} update={update} />
+        {layout.panes.map((pane) => (
+          <PaneCard key={`${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} update={update} />
         ))}
       </div>
     </section>

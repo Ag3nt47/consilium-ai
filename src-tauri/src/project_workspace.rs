@@ -19,6 +19,7 @@ const ASSET_LIMIT: u64 = 12 * 1024 * 1024;
 const MODEL_LIMIT: u64 = 32 * 1024 * 1024;
 const SITE_SCAN_LIMIT: usize = 512;
 const SITE_SCAN_DEPTH: usize = 4;
+#[cfg(test)]
 const PROTOCOL: &str = "consilium-workspace";
 const SYNC_FILE_LIMIT: u64 = 8 * 1024 * 1024;
 const SYNC_TOTAL_LIMIT: u64 = 16 * 1024 * 1024;
@@ -111,6 +112,29 @@ struct ConversationRoot {
 fn roots() -> &'static RwLock<Roots> {
     static ROOTS: OnceLock<RwLock<Roots>> = OnceLock::new();
     ROOTS.get_or_init(|| RwLock::new(Roots::default()))
+}
+
+/// Expires every custom-protocol URL issued for one conversation. Assignment commands call this
+/// after changing or clearing the effective project so an iframe cannot keep reading its previous
+/// project while the UI is waiting to refresh.
+pub fn revoke_conversation(conversation: &str) {
+    let mut guard = roots()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(expired) = guard.by_conversation.remove(conversation) {
+        guard.by_token.remove(&expired.token);
+    }
+}
+
+/// The council default can be inherited by any conversation, so changing it expires all preview
+/// capabilities. Explicitly assigned conversations simply obtain an equivalent fresh token on
+/// their next refresh.
+pub fn revoke_all() {
+    let mut guard = roots()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.by_conversation.clear();
+    guard.by_token.clear();
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -884,6 +908,64 @@ fn bounded_read(mut file: File, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn preview_from_bytes(
+    conversation: &str,
+    root: &Path,
+    file: &Path,
+    bytes: Vec<u8>,
+) -> Result<Preview, String> {
+    let kind = preview_kind(file)
+        .or_else(|| (!extension(file).is_empty()).then_some("module"))
+        .ok_or_else(|| {
+            "This file has no extension for a workspace renderer to claim.".to_string()
+        })?;
+    let relative = relative(root, file);
+    let (content, url) = match kind {
+        "html" => (
+            String::from_utf8(bytes.clone())
+                .map_err(|_| "The HTML file is not valid UTF-8.".to_string())?,
+            Some(preview_route(conversation, root, &relative)),
+        ),
+        "image" | "svg" => (
+            format!(
+                "data:{};base64,{}",
+                mime(file),
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            ),
+            None,
+        ),
+        "model" | "step" | "module" => (
+            String::new(),
+            Some(preview_route(conversation, root, &relative)),
+        ),
+        _ => (
+            String::from_utf8(bytes.clone())
+                .map_err(|_| "The project file is not valid UTF-8 text.".to_string())?,
+            None,
+        ),
+    };
+    let file_revision = revision(&bytes);
+    Ok(Preview {
+        name: file
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| relative.clone()),
+        path: relative,
+        kind: kind.into(),
+        content,
+        url,
+        revision: if kind == "html" {
+            site_revision(root, &bytes)
+        } else if extension(file) == "gltf" {
+            gltf_revision(root, file, &bytes)
+        } else {
+            file_revision.clone()
+        },
+        file_revision,
+        size: bytes.len() as u64,
+    })
+}
+
 pub fn preview(conversation: &str, workspace: &Path, requested: &str) -> Result<Preview, String> {
     let root = canonical_root(workspace)?;
     // Register the conversation's effective root before opening the requested file. Even a failed
@@ -906,53 +988,73 @@ pub fn preview(conversation: &str, workspace: &Path, requested: &str) -> Result<
         ));
     }
     let file = opened.path;
-    let size = opened.size;
     let bytes = bounded_read(opened.file, limit)?;
-    let relative = relative(&root, &file);
-    let (content, url) = match kind {
-        "html" => (
-            String::from_utf8(bytes.clone())
-                .map_err(|_| "The HTML file is not valid UTF-8.".to_string())?,
-            Some(preview_route(conversation, &root, &relative)),
-        ),
-        "image" | "svg" => (
-            format!(
-                "data:{};base64,{}",
-                mime(&file),
-                base64::engine::general_purpose::STANDARD.encode(&bytes)
-            ),
-            None,
-        ),
-        "model" | "step" | "module" => (
-            String::new(),
-            Some(preview_route(conversation, &root, &relative)),
-        ),
-        _ => (
-            String::from_utf8(bytes.clone())
-                .map_err(|_| "The project file is not valid UTF-8 text.".to_string())?,
-            None,
-        ),
+    preview_from_bytes(conversation, &root, &file, bytes)
+}
+
+#[cfg(windows)]
+fn replace_project_file(replaced: &Path, replacement: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_WRITE_THROUGH};
+
+    let replaced: Vec<u16> = replaced.as_os_str().encode_wide().chain(Some(0)).collect();
+    let replacement: Vec<u16> = replacement
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // ReplaceFileW atomically carries forward the destination's ACLs, encryption, compression,
+    // named streams and other file identity metadata. Do not ignore ACL merge failures.
+    let result = unsafe {
+        ReplaceFileW(
+            replaced.as_ptr(),
+            replacement.as_ptr(),
+            std::ptr::null(),
+            REPLACEFILE_WRITE_THROUGH,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
     };
-    let file_revision = revision(&bytes);
-    Ok(Preview {
-        name: file
-            .file_name()
-            .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_else(|| relative.clone()),
-        path: relative,
-        kind: kind.into(),
-        content,
-        url,
-        revision: if kind == "html" {
-            site_revision(&root, &bytes)
-        } else if extension(&file) == "gltf" {
-            gltf_revision(&root, &file, &bytes)
-        } else {
-            file_revision.clone()
-        },
-        file_revision,
-        size,
-    })
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_project_file(replaced: &Path, replacement: &Path) -> std::io::Result<()> {
+    std::fs::rename(replacement, replaced)
+}
+
+fn replace_if_revision_with(
+    temporary: &Path,
+    file: &Path,
+    expected: &str,
+    mut replace: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<bool, String> {
+    let mut last = None;
+    for attempt in 0..5u64 {
+        // A Windows sharing violation can make replacement retryable. Recheck immediately before
+        // every attempt so an edit made during that wait becomes a conflict instead of being lost.
+        let still_current = std::fs::read(file)
+            .map(|current| revision(&current) == expected)
+            .map_err(|error| format!("Couldn't recheck the project file before saving: {error}"))?;
+        if !still_current {
+            let _ = std::fs::remove_file(temporary);
+            return Ok(false);
+        }
+        match replace(file, temporary) {
+            Ok(()) => return Ok(true),
+            Err(error) => last = Some(error),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+    }
+    let _ = std::fs::remove_file(temporary);
+    Err(format!(
+        "Couldn't atomically save the project file; the original was left unchanged: {}",
+        last.unwrap_or_else(|| std::io::Error::other("replacement failed"))
+    ))
 }
 
 fn write_if_revision(file: &Path, bytes: &[u8], expected: &str) -> Result<bool, String> {
@@ -987,25 +1089,9 @@ fn write_if_revision(file: &Path, bytes: &[u8], expected: &str) -> Result<bool, 
         return Err(error);
     }
 
-    // Recheck after the replacement is fully staged. This makes the normal AI/human race a
-    // conflict rather than replacing newer bytes. No portable filesystem API offers a true
-    // compare-and-swap rename, so this check is intentionally adjacent to the atomic replace.
-    let still_current = std::fs::read(file)
-        .map(|current| revision(&current) == expected)
-        .map_err(|error| format!("Couldn't recheck the project file before saving: {error}"))?;
-    if !still_current {
-        let _ = std::fs::remove_file(&temporary);
-        return Ok(false);
-    }
     // Project files never use the store's in-place fallback: if an atomic replacement is not
     // available, leave the live file untouched rather than truncating it before a short write.
-    if let Err(error) = crate::store::rename_into_place(&temporary, file) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(format!(
-            "Couldn't atomically save the project file; the original was left unchanged: {error}"
-        ));
-    }
-    Ok(true)
+    replace_if_revision_with(&temporary, file, expected, replace_project_file)
 }
 
 /// Saves an editable workspace file only when it still has the exact bytes the human loaded.
@@ -1017,6 +1103,9 @@ pub fn save(
     content: &str,
     base_revision: &str,
 ) -> Result<SaveResult, String> {
+    if requested.trim().starts_with(LINKED_PREFIX) {
+        return Err("Linked workspace mirrors are read-only.".into());
+    }
     if content.len() as u64 > TEXT_LIMIT {
         return Err("This edit is too large for the Project Workspace editor.".into());
     }
@@ -1039,7 +1128,9 @@ pub fn save(
         return preview(conversation, &root, &relative(&root, &file))
             .map(|current| SaveResult::Conflict { current });
     }
-    preview(conversation, &root, &relative(&root, &file))
+    // Return the bytes this save committed. Reopening here could misattribute a subsequent AI or
+    // application write as the human's saved revision; the live watcher will report it separately.
+    preview_from_bytes(conversation, &root, &file, content.as_bytes().to_vec())
         .map(|preview| SaveResult::Saved { preview })
 }
 
@@ -1386,6 +1477,22 @@ mod tests {
     }
 
     #[test]
+    fn linked_workspace_mirrors_are_never_editable() {
+        let root = fixture();
+        let error = save(
+            &conversation(),
+            &root,
+            "@linked/0123456789abcdef0123456789abcdef/notes.md",
+            "# changed",
+            "unused-revision",
+        )
+        .unwrap_err();
+        assert!(error.contains("read-only"));
+        assert_eq!(std::fs::read_to_string(root.join("notes.md")).unwrap(), "# Safe\n\nHello");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn protocol_serves_only_registered_local_assets_with_a_network_blocking_csp() {
         let root = fixture();
         let conversation = conversation();
@@ -1559,6 +1666,71 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_edit_during_a_replacement_retry_is_never_overwritten() {
+        let root = fixture();
+        let file = root.join("notes.md");
+        let expected = revision(&std::fs::read(&file).unwrap());
+        let temporary = root.join("staged.tmp");
+        std::fs::write(&temporary, "# Human draft").unwrap();
+        let mut attempts = 0;
+        let saved = replace_if_revision_with(&temporary, &file, &expected, |_, _| {
+            attempts += 1;
+            std::fs::write(&file, "# Newer AI edit").unwrap();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "synthetic sharing violation",
+            ))
+        })
+        .unwrap();
+        assert!(!saved);
+        assert_eq!(attempts, 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Newer AI edit");
+        assert!(!temporary.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_saved_response_describes_submitted_bytes_not_a_later_disk_edit() {
+        let root = fixture();
+        let conversation = conversation();
+        let file = root.join("notes.md");
+        std::fs::write(&file, "# Later external edit").unwrap();
+        let saved = preview_from_bytes(
+            &conversation,
+            &root,
+            &file,
+            b"# Submitted human edit".to_vec(),
+        )
+        .unwrap();
+        assert_eq!(saved.content, "# Submitted human edit");
+        assert_eq!(saved.file_revision, revision(b"# Submitted human edit"));
+        assert_ne!(
+            saved.file_revision,
+            revision(&std::fs::read(&file).unwrap())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clearing_a_conversation_project_expires_its_preview_token_immediately() {
+        let root = fixture();
+        let conversation = conversation();
+        let old = preview(&conversation, &root, "site/index.html")
+            .unwrap()
+            .url
+            .unwrap();
+        revoke_conversation(&conversation);
+        let expired = protocol(
+            tauri::http::Request::builder()
+                .uri(format!("{PROTOCOL}://localhost/{old}"))
+                .body(Vec::new())
+                .unwrap(),
+        );
+        assert_eq!(expired.status(), 404);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn code_files_and_oversized_edits_stay_read_only() {
         let root = fixture();
         let conversation = conversation();
@@ -1583,6 +1755,30 @@ mod tests {
         )
         .unwrap_err()
         .contains("too large"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changing_the_default_project_expires_every_preview_token() {
+        let root = fixture();
+        let first = preview(&conversation(), &root, "site/index.html")
+            .unwrap()
+            .url
+            .unwrap();
+        let second = preview(&conversation(), &root, "site/index.html")
+            .unwrap()
+            .url
+            .unwrap();
+        revoke_all();
+        for old in [first, second] {
+            let expired = protocol(
+                tauri::http::Request::builder()
+                    .uri(format!("{PROTOCOL}://localhost/{old}"))
+                    .body(Vec::new())
+                    .unwrap(),
+            );
+            assert_eq!(expired.status(), 404);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

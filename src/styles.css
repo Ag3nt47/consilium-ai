@@ -1020,6 +1020,11 @@ code {
   border-top: 1px solid var(--border);
 }
 
+.project-workspace[hidden],
+.project-workspace-pane[hidden] {
+  display: none !important;
+}
+
 .project-workspace-head {
   min-height: 42px;
   display: flex;
