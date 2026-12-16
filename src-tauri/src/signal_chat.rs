@@ -335,6 +335,7 @@ fn generated_notice(text: &str) -> bool {
         || text.starts_with("Consilium: Message received. Assigned to ")
         || text.starts_with("Consilium: Decision received and passed to ")
         || text.starts_with("Startup check on Consilium (")
+        || text.starts_with(crate::signal_hive::PREFIX)
 }
 
 /// REQUESTs in `events` not yet answered with "Approved:", "Denied:" or "Response to request:",
@@ -859,6 +860,7 @@ fn acknowledge_and_queue(msg: Incoming, receipt: &str, post: &mpsc::SyncSender<I
 fn post_messages(engine: &Arc<Engine>, cfg: &BridgeConfig, cfg_path: &Path, ready: &AtomicBool, incoming: mpsc::Receiver<Incoming>) {
     static ANNOUNCED: AtomicBool = AtomicBool::new(false);
     let mut out = Outbox::default();
+    let mut hive = crate::signal_hive::Watch::new(Instant::now());
     // Seed mirroring before the first accepted phone message is posted, so even a fast AI reply
     // arrives after the cursor. This may access desktop state, so it belongs on the posting worker.
     forward(engine, cfg, &mut out);
@@ -885,10 +887,46 @@ fn post_messages(engine: &Arc<Engine>, cfg: &BridgeConfig, cfg_path: &Path, read
                 } else {
                     let _ = send_group_receipt(cfg, &cfg.groups.main, notice::BACK_ONLINE);
                 }
+                report_hive_changes(cfg, &mut hive);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+/// Tells the council group when a linked computer connects to or disconnects from this one.
+fn report_hive_changes(cfg: &BridgeConfig, hive: &mut crate::signal_hive::Watch) {
+    let now = Instant::now();
+    if !hive.due(now) {
+        return;
+    }
+    match crate::link_handle() {
+        Some(link) => {
+            let snap = link.hive_snapshot();
+            let changes = hive.observe(&snap, now);
+            // Each computer reports its own queue: only it can see it.
+            let backlog = hive.backlog(&snap);
+            hive.queue(changes, backlog);
+        }
+        None => hive.forget_connection_notices(),
+    }
+    // A notice the phone didn't get stays queued and is tried again on the next check.
+    // The link is read afresh before every connection notice, the first included: it can
+    // change while an earlier notice is being sent.
+    // The responder is read under the same locks as each snapshot, so a handover or switch-off
+    // during an earlier send can't fall between the two readings.
+    let snapshot = || {
+        crate::link_handle()
+            .map(|link| link.hive_snapshot_and_responder())
+            .unwrap_or_else(|| (Default::default(), true))
+    };
+    hive.flush(snapshot, |text| match send_group_receipt(cfg, &cfg.groups.main, text) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("signal chat: couldn't report a hive mind change, will retry: {e}");
+            false
+        }
+    });
 }
 
 /// When the separate watchdog is enrolled, both subscribers can see the same phone message.
@@ -927,7 +965,16 @@ fn status_receipt(engine: &Arc<Engine>) -> String {
         .map(|c| crate::tasks::load(engine.store.dir(), &c.id))
         .unwrap_or_default();
     let usage = crate::usage::load(&engine.data);
-    receipt_text(&board, &usage, &engine.config.get().members)
+    // A local model that is switched off can't answer, so it isn't listed.
+    let members: Vec<String> = engine.config.get().members.into_iter()
+        .filter(|id| !crate::localpower::is_powered_off(id))
+        .collect();
+    let mut text = receipt_text(&board, &usage, &members);
+    if let Some(line) = crate::link_handle().and_then(|link| crate::signal_hive::receipt_line(&link.hive_snapshot())) {
+        text.push('\n');
+        text.push_str(&line);
+    }
+    text
 }
 
 fn receipt_text(board: &crate::tasks::Board, usage: &crate::usage::Snapshot, members: &[String]) -> String {
@@ -939,12 +986,14 @@ fn receipt_text(board: &crate::tasks::Board, usage: &crate::usage::Snapshot, mem
     text.push_str(&format!("\nTasks: {done} of {total} done ({pct}%)."));
     let left: Vec<String> = members
         .iter()
-        .map(|id| {
+        .filter_map(|id| {
             let name = crate::agents::by_id(id).map_or(id.as_str(), |a| a.name);
-            // The lowest remaining limit: the one that stops this AI first.
+            // The lowest remaining limit: the one that stops this AI first. An AI with nothing
+            // left can't answer until it resets, so it isn't listed.
             match usage.agents.get(id) {
-                Some(status) => format!("{name} {}%", status.remaining_percent),
-                None => format!("{name} not reported"),
+                Some(status) if status.remaining_percent == 0 => None,
+                Some(status) => Some(format!("{name} {}%", status.remaining_percent)),
+                None => Some(format!("{name} not reported")),
             }
         })
         .collect();
@@ -1668,16 +1717,18 @@ mod tests {
             board.tasks.push(serde_json::from_value(json!({"id": id, "title": "t", "status": status, "by": "claude", "updated": 0})).unwrap());
         }
         let mut usage = crate::usage::Snapshot::default();
-        for (id, pct) in [("claude", 34), ("gemini", 1), ("gpt", 56)] {
+        for (id, pct) in [("claude", 34), ("gemini", 1), ("gpt", 0)] {
             usage.agents.insert(id.into(), crate::agents::UsageStatus { remaining_percent: pct, windows: vec![], model: None, overall: None, resets_available: None });
         }
-        let members = vec!["claude".to_string(), "gemini".to_string(), "grok".to_string()];
+        // GPT has nothing left, so it is left out.
+        let members = vec!["claude".to_string(), "gpt".to_string(), "gemini".to_string(), "grok".to_string()];
         let text = receipt_text(&board, &usage, &members);
         assert_eq!(text, format!("{}\nTasks: 2 of 3 done (66%).\nUsage left: Claude 34%, Gemini 1%, Grok not reported.", notice::RECEIVED));
         assert!(generated_notice(&text), "the longer receipt must not echo back into the chat");
+        assert!(generated_notice("Consilium hive mind:\n🟢 Mac connected to PC."), "hive mind notices must not echo back either");
         assert_eq!(
             receipt_text(&crate::tasks::Board::default(), &Default::default(), &members),
-            format!("{}\nTasks: 0 of 0 done (0%).\nUsage left: Claude not reported, Gemini not reported, Grok not reported.", notice::RECEIVED)
+            format!("{}\nTasks: 0 of 0 done (0%).\nUsage left: Claude not reported, ChatGPT not reported, Gemini not reported, Grok not reported.", notice::RECEIVED)
         );
     }
 
