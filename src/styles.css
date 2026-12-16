@@ -1519,6 +1519,7 @@ pre {
 }
 
 .thinking-text {
+  flex: 1;
   min-width: 0;
   align-self: stretch;
   line-height: 18px;
@@ -1527,30 +1528,18 @@ pre {
 
 .thinking .pulse { margin-top: 5px; }
 
-/* Current task progress sits directly to the right of Explainability. */
-.thinking-slot.has-workers {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  grid-template-rows: auto;
-  align-items: start;
-  gap: 10px;
-  block-size: auto;
-  min-block-size: 104px;
-  max-block-size: none;
-}
-.thinking-slot.has-workers > .thinking {
-  width: auto;
-  max-width: none;
-  min-height: 0;
-}
+.thinking-slot.has-workers > .thinking { width: 100%; }
 .thinking-title { color: var(--text); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; margin-bottom: 4px; }
 /* Explainability color codes: one color per kind of work (see src/activity-colors.mjs). */
 .thinking { border-top: 2px solid var(--activity, var(--border)); }
 .thinking .pulse { background: var(--activity, var(--accent)); }
 .activity-lines { display: grid; gap: 2px; }
-.activity-line { min-width: 0; }
-.activity-agent { font-weight: 600; }
+.activity-line { display: flex; align-items: baseline; gap: 0.35em; min-width: 0; white-space: nowrap; }
+.activity-percent { flex: none; color: var(--accent); font-variant-numeric: tabular-nums; }
+.activity-agent { max-width: 40%; font-weight: 600; }
 .activity-task { color: color-mix(in srgb, var(--activity) 55%, var(--text)); }
+.activity-agent, .activity-task { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.activity-task .typed { white-space: inherit; }
 .activity-round { margin-top: 4px; font-size: 11px; }
 .agent-progress { min-width: 0; min-height: 0; max-block-size: 197px; display: flex; flex-direction: column; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 8px 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
 .agent-progress-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
@@ -1562,8 +1551,6 @@ pre {
 .agent-progress-task { min-width: 0; overflow-wrap: anywhere; }
 .agent-progress-value { color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; }
 @media (max-width: 760px) {
-  .thinking-slot.has-workers { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; max-block-size: none; }
-  .thinking-slot.has-workers > .thinking { max-block-size: none; }
   .agent-progress { max-block-size: 174px; }
 }
 

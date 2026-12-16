@@ -90,9 +90,9 @@ import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
-import { AgentProgress } from "./AgentProgress";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
+import { explainabilityRow, cycleWindow } from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
   EXPLAINABILITY_SETTLE_MS,
@@ -3098,23 +3098,33 @@ export default function App() {
     || peerProgress.some((entry) => entry.percent !== null);
   useExplainabilitySlotStability(thinkingSlotRef, hasProgress || hasReportedProgress, current);
   const activityLines = [
-    ...localProgress.map(({ id, activity }) => ({
+    ...localProgress.map(({ id, activity, task, percent }) => ({
       key: id,
       name: senderName(id, agents),
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "thinking",
-      label: activity?.label || "Thinking",
-      detail: activity?.detail,
+      ...explainabilityRow(task, percent, activity, "Thinking"),
     })),
-    ...peerProgress.map(({ id, node, computer, activity }) => ({
+    ...peerProgress.map(({ id, node, computer, activity, task, percent }) => ({
       key: `${id}@${node}`,
       name: `${senderName(id, agents)} (${computer})`,
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "working",
-      label: activity?.label || "Working",
-      detail: activity?.detail,
+      ...explainabilityRow(task, percent, activity, "Working"),
     })),
-  ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.label) }));
+  ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.colorLabel) }));
+  // Show at most three AIs at once; when more are active, page through them every few seconds.
+  const [activityStart, setActivityStart] = useState(0);
+  const activityOverflow = activityLines.length > 3;
+  useEffect(() => {
+    if (!activityOverflow) {
+      setActivityStart(0);
+      return;
+    }
+    const timer = window.setInterval(() => setActivityStart((start) => start + 3), 4000);
+    return () => window.clearInterval(timer);
+  }, [activityOverflow]);
+  const shownActivityLines = cycleWindow(activityLines, activityStart, 3);
   const leadActivityColor = activityLines[0]?.group.color;
   const seenByMessage = useMemo(() => receiptsByMessage(events), [events]);
   const latestHumanMessage = useMemo(
@@ -5141,20 +5151,23 @@ export default function App() {
                 <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
                 {activityLines.length > 0 ? (
                   <div className="activity-lines">
-                    {activityLines.map((activity) => (
-                      <span
-                        key={activity.key}
-                        className="activity-line"
-                        style={{ "--activity": activity.group.color } as CSSProperties}
-                        title={`${activity.name}: ${activity.group.label}`}
-                      >
-                        <span className="activity-agent" style={{ color: activity.nameColor }}>{activity.name}</span>
-                        {" · "}
-                        <span className="activity-task">
-                          <TypedText text={activity.detail ? `${activity.label} · ${activity.detail}` : activity.label} enabled />
+                    {shownActivityLines.map((activity) => {
+                      const description = activity.detail ? `${activity.label} · ${activity.detail}` : activity.label;
+                      return (
+                        <span
+                          key={activity.key}
+                          className="activity-line"
+                          style={{ "--activity": activity.group.color } as CSSProperties}
+                          title={`${activity.name} · ${activity.group.label} · ${description}`}
+                        >
+                          <span className="activity-agent" style={{ color: activity.nameColor }}>{activity.name}</span>
+                          {" · "}
+                          <span className="activity-task">
+                            <TypedText text={description} enabled />
+                          </span>{activity.percent != null && <>{" "}<span className="activity-percent">{activity.percent}%</span></>}
                         </span>
-                      </span>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <TypedText text="Working" enabled />
@@ -5165,7 +5178,6 @@ export default function App() {
               </div>
             </div>
           )}
-          {hasReportedProgress && <AgentProgress conversation={current} turn={turn} activities={activities} agents={agents} peers={progressPeers} />}
         </div>
 
         <footer className={`composer ${dropping ? "dropping" : ""}`}>
