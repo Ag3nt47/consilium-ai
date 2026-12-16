@@ -977,7 +977,7 @@ fn status_receipt(engine: &Arc<Engine>) -> String {
     let hive = crate::link_handle().and_then(|link| crate::signal_hive::receipt_line(&link.hive_snapshot()));
     receipt_text(&board, &usage, &members, hive.as_deref(), |id| {
         let agent = crate::agents::by_id(id)?;
-        if crate::agents::is_local(&agent) {
+        if crate::agents::is_local(agent) {
             // A model must be on here. A peer's advertised capability is not a power status.
             (crate::localpower::state(id) == Some("on")).then_some(ReceiptAi::Local(agent.name))
         } else {
