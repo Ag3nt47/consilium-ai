@@ -1093,7 +1093,7 @@ fn posting_follow_up(decision: bool, targets: &[String]) -> Option<String> {
 
 /// Send at most one new message before giving phone intake another turn.
 fn forward(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox) {
-    forward_with(&engine.store, &engine.data, &cfg.groups, out, |group, text, files| {
+    forward_with(&engine.store, &engine.data, &cfg.groups, out, crate::peer_sync::is_mirror, |group, text, files| {
         send_group_files(cfg, group, text, files)
     });
 }
@@ -1103,6 +1103,7 @@ fn forward_with(
     data: &Path,
     groups: &bridge::SignalGroups,
     out: &mut Outbox,
+    is_mirror: impl Fn(&str) -> bool,
     send: impl Fn(&str, &str, &[String]) -> Result<(), String>,
 ) {
     let convs = store.list();
@@ -1112,7 +1113,11 @@ fn forward_with(
     let running = crate::runcmd::running_keys();
     out.running_notices.retain(|key| running.contains(key));
     let answers = crate::link_answers_signal();
-    for conv in convs.into_iter().filter(|c| answers || !crate::peer_sync::is_mirror(&c.id)).take(10) {
+    let conversations = convs.into_iter().map(|c| {
+        let mirrored = is_mirror(&c.id);
+        (c, mirrored)
+    });
+    for (conv, mirrored) in conversations.filter(|(_, mirrored)| answers || !*mirrored).take(10) {
         if out.retry_after.get(&conv.id).is_some_and(|until| Instant::now() < *until) {
             continue;
         }
@@ -1127,7 +1132,9 @@ fn forward_with(
             }
         };
         let mut through = cursor;
-        for e in events.iter().filter(|e| e.seq > cursor) {
+        // The owner sends stored messages and receipts once. A mirror only knows about the
+        // transient running state of a command executing locally, handled below.
+        for e in events.iter().filter(|e| !mirrored && e.seq > cursor) {
             // Files attached in the app (by you or an AI) go to the phone with the message; files
             // that came from the phone aren't sent back.
             let from_phone = received_from_signal(e);
@@ -1457,7 +1464,7 @@ mod tests {
             frames.borrow_mut().push(group_send_params(group, text, files));
             Ok(())
         };
-        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
         store.append_human_with_context(
             &conv.id, vec![], "A different question in the Council group", vec![], Some("Signal"), None,
             DeliveryContext { signal_group: Some("MAIN=".into()), ..Default::default() },
@@ -1470,12 +1477,12 @@ mod tests {
             &conv.id, "claude", vec![], &source, None, vec![], Some(prompt.id),
         ).unwrap();
         let (_, _, guard) = runcmd::take(&store.load(&conv.id).unwrap(), &suggestion.id, 0).unwrap();
-        forward_with(&store, &root, &groups, &mut out, deliver);
-        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
         assert_eq!(frames.borrow().len(), 1, "a claim alone is not acceptance");
         runcmd::mark_started(&root.join("run-started"), &conv.id, &suggestion.id, 0).unwrap();
-        forward_with(&store, &root, &groups, &mut out, deliver);
-        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
         assert_eq!(frames.borrow().len(), 2, "send the accepted status once");
 
         let outcome = Outcome { code: Some(0), output: "private execution result".into(), elapsed: Duration::from_secs(1), timed_out: false };
@@ -1485,18 +1492,18 @@ mod tests {
             DeliveryContext { trigger: Some(suggestion.id.clone()), ..Default::default() },
         ).unwrap();
         drop(guard);
-        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
         let follow_up = format!("Health check finished.\n```{tag}\necho private_again\n```");
         let chained = store.append_answer_with_trigger(
             &conv.id, "claude", vec![], &follow_up, None, vec![], Some(result.id.clone()),
         ).unwrap();
-        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
         let chained_report = runcmd::report("Claude", &chained.id, 0, &outcome, false);
         store.append_human_with_context(
             &conv.id, vec!["claude".into()], &chained_report, vec![], None, None,
             DeliveryContext { trigger: Some(chained.id), ..Default::default() },
         ).unwrap();
-        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
         let files = store.files_dir(&conv.id);
         let attachment = crate::attach::save(&files, "known-route.txt", b"fixture").unwrap();
         let known_path = attachment.path.clone();
@@ -1504,13 +1511,16 @@ mod tests {
             &conv.id, "claude", "message", vec![], "Attached the fixture.", Some("Peer".into()),
             "ev:node-peer/known-file", Some(result.id.clone()), None, || Ok(vec![attachment]),
         ).unwrap();
-        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
         let unresolved = crate::attach::save(&files, "unknown-route.txt", b"fixture").unwrap();
         store.import_new_with_trigger(
             &conv.id, "claude", "message", vec![], "An older peer reply.", Some("Peer".into()),
             "ev:node-peer/unknown-file", None, None, || Ok(vec![unresolved]),
         ).unwrap();
-        forward_with(&store, &root, &groups, &mut out, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        let mut mirror_out = Outbox::default();
+        mirror_out.cursors.insert(conv.id.clone(), 0);
+        forward_with(&store, &root, &groups, &mut mirror_out, |_| true, deliver);
 
         let payloads = frames.into_inner();
         assert_eq!(payloads.len(), 6, "a reply with no verified origin must not send text or files");
