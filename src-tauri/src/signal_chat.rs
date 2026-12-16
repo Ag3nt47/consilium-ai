@@ -961,14 +961,14 @@ fn signal_conversation<T>(convs: &[T], id: impl Fn(&T) -> &str) -> Option<&T> {
 /// it never waits on an AI, the network or a usage refresh.
 fn status_receipt(engine: &Arc<Engine>) -> String {
     let convs = engine.store.list();
-    let board = signal_conversation(&convs, |c| c.id.as_str())
-        .map(|c| crate::tasks::load(engine.store.dir(), &c.id))
-        .unwrap_or_default();
+    let conversation = signal_conversation(&convs, |c| c.id.as_str());
+    let board = conversation.map(|c| crate::tasks::load(engine.store.dir(), &c.id)).unwrap_or_default();
+    let switched_off = conversation.map(|c| engine.switched_off(&c.id)).unwrap_or_default();
     let usage = crate::usage::load(&engine.data);
-    // A local model that is switched off can't answer, so it isn't listed.
-    let members: Vec<String> = engine.config.get().members.into_iter()
-        .filter(|id| !crate::localpower::is_powered_off(id))
-        .collect();
+    let council = engine.config.get();
+    let members = crate::usage::status_members(&council.members, &switched_off, &usage, |id| {
+        engine.is_available(id)
+    });
     let mut text = receipt_text(&board, &usage, &members);
     if let Some(line) = crate::link_handle().and_then(|link| crate::signal_hive::receipt_line(&link.hive_snapshot())) {
         text.push('\n');
@@ -977,7 +977,7 @@ fn status_receipt(engine: &Arc<Engine>) -> String {
     text
 }
 
-fn receipt_text(board: &crate::tasks::Board, usage: &crate::usage::Snapshot, members: &[String]) -> String {
+fn receipt_text(board: &crate::tasks::Board, usage: &crate::usage::Snapshot, members: &[&str]) -> String {
     let mut text = notice::RECEIVED.to_string();
     let total = board.tasks.len();
     let done = board.tasks.iter().filter(|t| t.status == crate::tasks::Status::Done).count();
@@ -986,14 +986,11 @@ fn receipt_text(board: &crate::tasks::Board, usage: &crate::usage::Snapshot, mem
     text.push_str(&format!("\nTasks: {done} of {total} done ({pct}%)."));
     let left: Vec<String> = members
         .iter()
-        .filter_map(|id| {
-            let name = crate::agents::by_id(id).map_or(id.as_str(), |a| a.name);
-            // The lowest remaining limit: the one that stops this AI first. An AI with nothing
-            // left can't answer until it resets, so it isn't listed.
+        .map(|&id| {
+            let name = crate::agents::by_id(id).map_or(id, |a| a.name);
             match usage.agents.get(id) {
-                Some(status) if status.remaining_percent == 0 => None,
-                Some(status) => Some(format!("{name} {}%", status.remaining_percent)),
-                None => Some(format!("{name} not reported")),
+                Some(status) => format!("{name} {}%", status.remaining_percent),
+                None => format!("{name} not reported"),
             }
         })
         .collect();
@@ -1711,24 +1708,27 @@ mod tests {
     }
 
     #[test]
-    fn receipt_shows_task_progress_and_each_members_usage_left() {
+    fn receipt_shows_task_progress_and_available_members_usage_left() {
         let mut board = crate::tasks::Board::default();
         for (id, status) in [(1, "done"), (2, "done"), (3, "doing")] {
             board.tasks.push(serde_json::from_value(json!({"id": id, "title": "t", "status": status, "by": "claude", "updated": 0})).unwrap());
         }
         let mut usage = crate::usage::Snapshot::default();
-        for (id, pct) in [("claude", 34), ("gemini", 1), ("gpt", 0)] {
+        for (id, pct) in [("claude", 34), ("gemini", 1), ("gpt", 0), ("deepseek", 50)] {
             usage.agents.insert(id.into(), crate::agents::UsageStatus { remaining_percent: pct, windows: vec![], model: None, overall: None, resets_available: None });
         }
-        // GPT has nothing left, so it is left out.
-        let members = vec!["claude".to_string(), "gpt".to_string(), "gemini".to_string(), "grok".to_string()];
+        let council = ["claude", "gpt", "gemini", "grok", "deepseek"].map(str::to_owned);
+        let switched_off = ["deepseek".into()];
+        let members = crate::usage::status_members(&council, &switched_off, &usage, |_| true);
         let text = receipt_text(&board, &usage, &members);
         assert_eq!(text, format!("{}\nTasks: 2 of 3 done (66%).\nUsage left: Claude 34%, Gemini 1%, Grok not reported.", notice::RECEIVED));
         assert!(generated_notice(&text), "the longer receipt must not echo back into the chat");
         assert!(generated_notice("Consilium hive mind:\n🟢 Mac connected to PC."), "hive mind notices must not echo back either");
+        let unread = crate::usage::Snapshot::default();
+        let members = crate::usage::status_members(&council, &switched_off, &unread, |id| id != "grok");
         assert_eq!(
-            receipt_text(&crate::tasks::Board::default(), &Default::default(), &members),
-            format!("{}\nTasks: 0 of 0 done (0%).\nUsage left: Claude not reported, ChatGPT not reported, Gemini not reported, Grok not reported.", notice::RECEIVED)
+            receipt_text(&crate::tasks::Board::default(), &unread, &members),
+            format!("{}\nTasks: 0 of 0 done (0%).\nUsage left: Claude not reported, ChatGPT not reported, Gemini not reported.", notice::RECEIVED)
         );
     }
 
