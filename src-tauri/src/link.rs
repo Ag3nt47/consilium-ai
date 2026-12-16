@@ -18,6 +18,7 @@
 //!   them all at once and keeps the one that answers first, so the fastest working route wins and
 //!   a failed route falls back to the next on the following attempt.
 
+use crate::conversation_cleanup::CleanupTarget;
 use crate::peer_protocol::{PacketKind, PeerPacket, ReplayDisposition, ReplayLedger};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -706,6 +707,7 @@ struct PeerState {
     down_since_ms: u64,
     outbox: VecDeque<PeerPacket>,
     supports_lan_notes: bool,
+    supports_conversation_cleanup: bool,
     /// From the peer's latest heartbeat: Signal is running there, and when it was last used.
     signal_on: bool,
     /// A separate clock: unrelated authenticated traffic cannot renew Signal readiness.
@@ -2084,13 +2086,32 @@ impl Link {
     }
 
     fn send_packet(&self, recipient: Option<&str>, connected_only: bool, kind: PacketKind, payload: Value) -> Result<String, String> {
-        let (me, peers) = {
+        self.send_packet_inner(recipient, connected_only, kind, payload, None)?
+            .ok_or_else(|| "No paired computers are connected.".into())
+    }
+
+    fn send_packet_inner(
+        &self,
+        recipient: Option<&str>,
+        connected_only: bool,
+        kind: PacketKind,
+        payload: Value,
+        cleanup: Option<&CleanupTarget>,
+    ) -> Result<Option<String>, String> {
+        let (me, peers, _cleanup_pairing) = {
             let cfg = self.0.cfg.lock().unwrap();
             let peers = cfg.peers.iter()
                 .filter(|peer| recipient.is_none_or(|id| peer.node_id == id))
                 .cloned()
                 .collect::<Vec<_>>();
-            (cfg.node_id.clone(), peers)
+            if let Some(target) = cleanup {
+                if !cfg.enabled || peers.first().is_none_or(|peer| cleanup_binding(peer) != target.binding) {
+                    return Ok(None);
+                }
+            }
+            // Hold the pairing through destructive request admission; unpair already takes
+            // these locks in the same order. Ordinary chat releases config before outbox I/O.
+            (cfg.node_id.clone(), peers, cleanup.map(|_| cfg))
         };
         if peers.is_empty() {
             return Err("no paired computers".into());
@@ -2107,7 +2128,14 @@ impl Link {
         if connected_only {
             prepared.retain(|(id, _, _)| states.get(id).is_some_and(|state| state.tx.is_some()));
         }
-        let first_id = prepared.first().ok_or("No paired computers are connected.")?.1.id.clone();
+        if cleanup.is_some() {
+            prepared.retain(|(id, _, _)| states.get(id).is_some_and(|state| {
+                state.supports_conversation_cleanup && !state.outbox.iter()
+                    .any(|queued| queued.kind == kind && queued.payload == payload)
+            }));
+        }
+        let Some((_, first, _)) = prepared.first() else { return Ok(None) };
+        let first_id = first.id.clone();
         if let Some((id, _)) = prepared.iter().find_map(|(id, _, _)| {
             let queued = states.get(id).map_or(0, |state| state.outbox.len());
             (queued >= OUTBOX_LIMIT).then_some((id, queued))
@@ -2135,7 +2163,7 @@ impl Link {
                 }
             }
         }
-        Ok(first_id)
+        Ok(Some(first_id))
     }
 
     /// An AI here (`our_ai`) was handed a message from `their_ai` on the computer shown as
@@ -2151,6 +2179,35 @@ impl Link {
     /// This computer's id among the linked computers.
     pub fn node_id(&self) -> String {
         self.0.cfg.lock().unwrap().node_id.clone()
+    }
+
+    pub(crate) fn cleanup_targets(&self) -> Vec<CleanupTarget> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let names: Vec<_> = cfg.peers.iter().map(|peer| (peer.node_id.clone(), peer.name.clone())).collect();
+        cfg.peers.iter().map(|peer| CleanupTarget {
+            id: peer.node_id.clone(),
+            name: nickname(&peer.node_id, &names),
+            binding: cleanup_binding(peer),
+        }).collect()
+    }
+
+    pub(crate) fn cleanup_target_is_paired(&self, target: &CleanupTarget) -> bool {
+        self.0.cfg.lock().unwrap().peers.iter()
+            .any(|peer| peer.node_id == target.id && cleanup_binding(peer) == target.binding)
+    }
+
+    pub(crate) fn cleanup_packet_binding(&self, packet: &PeerPacket) -> Option<String> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let peer = cfg.peers.iter().find(|peer| peer.node_id == packet.node_id)?;
+        let key = peer_key(peer).ok()?;
+        // Restore a durable packet only under its original trust relationship. Its wire age
+        // was validated on arrival; a restart must not discard an already saved request.
+        packet.validate(&peer.node_id, &key, packet.timestamp_ms).ok()?;
+        Some(cleanup_binding(peer))
+    }
+
+    pub(crate) fn send_cleanup_request(&self, target: &CleanupTarget, payload: Value) -> Result<(), String> {
+        self.send_packet_inner(Some(&target.id), true, PacketKind::Chat, payload, Some(target)).map(|_| ())
     }
 
     /// A reconnect must earn a new reconciliation receipt, even between UI polls.
@@ -2768,6 +2825,7 @@ impl Link {
             s.down_since_ms = 0;
             s.packets_in = 0;
             s.supports_lan_notes = false;
+            s.supports_conversation_cleanup = false;
             s.work_activities.clear();
             s.work_reported = None;
             s.reset_signal_report();
@@ -2859,6 +2917,7 @@ impl Link {
                             "git": GIT_SUMMARY.lock().unwrap().clone(),
                             "build": crate::build_id::Build::this(),
                             "lan_notes": true,
+                            "conversation_cleanup_v1": true,
                             "council": ai.council,
                             "read": ai.read,
                             "addrs": local_addrs(self.0.port),
@@ -2905,6 +2964,7 @@ impl Link {
                         s.git = packet.payload.get("git").and_then(Value::as_str).map(clean_status).filter(|g| !g.is_empty());
                         s.build = packet.payload.get("build").and_then(crate::build_id::Build::from_peer);
                         s.supports_lan_notes = packet.payload.get("lan_notes").and_then(Value::as_bool) == Some(true);
+                        s.supports_conversation_cleanup = packet.payload.get("conversation_cleanup_v1").and_then(Value::as_bool) == Some(true);
                         s.record_ai_report(&packet.payload);
                     }
                     if packet.payload.get("addrs").is_some() {
@@ -3302,6 +3362,16 @@ fn confirm(shared: &[u8], sender: &str, receiver: &str, sender_msg: &[u8], recei
 fn link_key(shared: &[u8], a: &str, b: &str) -> Vec<u8> {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     hmac(shared, format!("consilium-link-key-v1|{lo}|{hi}").as_bytes())
+}
+
+fn cleanup_binding(peer: &Peer) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"consilium cleanup pairing\0");
+    hash.update(peer.node_id.as_bytes());
+    hash.update([0]);
+    hash.update(peer.key.as_bytes());
+    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn peer_key(peer: &Peer) -> Result<Vec<u8>, String> {

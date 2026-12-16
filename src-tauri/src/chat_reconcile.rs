@@ -437,6 +437,9 @@ struct Frame {
     /// Owning computer's last journal activity time. Older builds omit it and do not auto-focus.
     #[serde(default)]
     updated: u64,
+    /// The owner's creation time when sending the probe that can first create a mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation_created: Option<u64>,
     /// Canonical ids (`ev:<node>/<id>`) of the human messages the sender has deleted. Carried by
     /// the owner's probe and the mirror's request, which hold no messages, so a deletion missed
     /// while a computer was offline or the link was off is applied on the next reconnect.
@@ -447,9 +450,10 @@ struct Frame {
 impl Frame {
     fn new(kind: &str, meta: crate::store::ConversationMeta, request: String, target: u64) -> Self {
         let updated = meta.updated;
+        let conversation_created = (kind == "chat_sync_probe").then_some(meta.created);
         Self { kind: kind.into(), conversation: meta.id, request, title: meta.title,
             title_version: meta.title_version, after: 0, through: 0, target, complete: false, events: vec![],
-            attachment_version: ATTACHMENT_VERSION, updated, retracted: vec![] }
+            attachment_version: ATTACHMENT_VERSION, updated, conversation_created, retracted: vec![] }
     }
 
     fn value(&self) -> Result<Value, String> {
@@ -976,7 +980,8 @@ fn repair_replayed_files(
     Ok(last)
 }
 
-fn local_mirror(sync: &Sync, node: &str, frame: &Frame) -> Result<Option<String>, String> {
+fn local_mirror(sync: &Sync, packet: &PeerPacket, frame: &Frame) -> Result<Option<String>, String> {
+    let node = &packet.node_id;
     let key = format!("{node}/{}", frame.conversation);
     let existing = sync.mirrors.lock().unwrap().map.get(&key).cloned();
     if let Some(local) = existing {
@@ -984,7 +989,10 @@ fn local_mirror(sync: &Sync, node: &str, frame: &Frame) -> Result<Option<String>
         return Ok(sync.store.meta(&local).is_ok().then_some(local));
     }
     if frame.kind != "chat_sync_probe" { return Ok(None); }
-    let local = sync.store.create(&frame.title)?.id;
+    let Some(meta) = sync.create_peer_mirror(packet, &frame.title, frame.conversation_created)? else {
+        return Ok(None);
+    };
+    let local = meta.id;
     {
         let mut mirrors = sync.mirrors.lock().unwrap();
         mirrors.map.insert(key.clone(), local.clone());
@@ -1138,7 +1146,7 @@ fn receive_with_history(
         }
         "chat_sync_probe" | "chat_sync_page" => {
             let _receiving = sync.reconciliation.receiving.lock().unwrap();
-            let Some(local) = local_mirror(sync, node, &frame)? else { return Ok(None) };
+            let Some(local) = local_mirror(sync, packet, &frame)? else { return Ok(None) };
             if frame.kind == "chat_sync_probe" {
                 expect_reconnect_focus(sync, node, session, &local, &frame.conversation, frame.updated);
             }
@@ -1544,6 +1552,44 @@ mod tests {
         PeerPacket { version: 1, id: uuid::Uuid::new_v4().to_string(), node_id: node.into(),
             timestamp_ms: 0, kind: PacketKind::Chat, seq: 0, payload,
             payload_sha256: String::new(), mac: String::new() }
+    }
+
+    #[test]
+    fn cleanup_cutoff_blocks_unmapped_chats_in_live_history_and_reconciliation() {
+        let (root, owner, mirror, id) = setup();
+        let meta = owner.store.meta(&id).unwrap();
+        let cutoff = meta.created;
+        let message = owner.store.append(&id, "human", "message", vec![], "Old chat").unwrap();
+        crate::conversation_cleanup::install_test_cutoff(&mirror.store, "owner-node", cutoff).unwrap();
+
+        let mut live = packet("owner-node", owner.outgoing(&message).unwrap());
+        live.seq = cutoff + 1;
+        live.timestamp_ms = cutoff + 2;
+        assert!(mirror.file(&live, "Mac").unwrap().is_none());
+
+        let mut history = owner.history(&id, None, "old-history").unwrap();
+        assert_eq!(history["conversation_created"].as_u64(), Some(cutoff));
+        history.as_object_mut().unwrap().remove("conversation_created");
+        let mut legacy = packet("owner-node", history.clone());
+        legacy.seq = cutoff;
+        legacy.timestamp_ms = cutoff + 2;
+        assert!(mirror.file(&legacy, "Mac").unwrap().is_none());
+
+        let probe = Frame::new("chat_sync_probe", meta, "old-probe".into(), message.seq);
+        let mut old_probe = packet("owner-node", probe.value().unwrap());
+        old_probe.seq = cutoff + 1;
+        old_probe.timestamp_ms = cutoff + 2;
+        receive(&mirror, &old_probe, "Mac", 1, |_| panic!("the old probe must be ignored")).unwrap();
+        assert!(mirror.store.list().is_empty());
+
+        let newer = owner.store.create_mirror("New chat", cutoff + 1).unwrap();
+        let probe = Frame::new("chat_sync_probe", newer, "new-probe".into(), 0);
+        receive(&mirror, &packet("owner-node", probe.value().unwrap()), "Mac", 1, |_| Ok(())).unwrap();
+        mirror.file(&packet("another-node", history), "PC").unwrap();
+        let chats = mirror.store.list();
+        assert_eq!(chats.len(), 2);
+        assert_eq!(chats.iter().find(|chat| chat.title == "New chat").unwrap().created, cutoff + 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn repair(owner: &Sync, mirror: &Sync, conversation: &str) -> Vec<Value> {

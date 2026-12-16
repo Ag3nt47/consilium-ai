@@ -1805,7 +1805,9 @@ impl Sync {
             })
             .ok();
         }
-        let title = self.store.meta(&e.conversation).map(|m| m.title).unwrap_or_default();
+        let (title, created) = self.store.meta(&e.conversation)
+            .map(|meta| (meta.title, meta.created))
+            .unwrap_or_default();
         let mut payload = serde_json::to_value(Shared {
             conversation: e.conversation.clone(),
             title,
@@ -1823,6 +1825,9 @@ impl Sync {
             board_sync: None,
         })
         .ok()?;
+        if created != 0 {
+            payload["conversation_created"] = Value::from(created);
+        }
         let node = self.me.lock().unwrap().clone();
         if let Some(source) = e.source_event.clone().or_else(|| (!node.is_empty()).then(|| format!("ev:{node}/{}", e.id))) {
             payload["source_event"] = Value::String(source);
@@ -1880,8 +1885,10 @@ impl Sync {
             return None;
         }
         earlier.reverse();
-        let title = self.store.meta(conversation).map(|m| m.title).unwrap_or_default();
-        serde_json::to_value(Shared {
+        let (title, created) = self.store.meta(conversation)
+            .map(|meta| (meta.title, meta.created))
+            .unwrap_or_default();
+        let mut payload = serde_json::to_value(Shared {
             conversation: conversation.to_string(),
             title,
             id: id.to_string(),
@@ -1897,7 +1904,22 @@ impl Sync {
             attachment_chunk: None,
             board_sync: None,
         })
-        .ok()
+        .ok()?;
+        if created != 0 {
+            payload["conversation_created"] = Value::from(created);
+        }
+        Some(payload)
+    }
+
+    fn create_peer_mirror(
+        &self, packet: &PeerPacket, title: &str, owner_created: Option<u64>,
+    ) -> Result<Option<crate::store::ConversationMeta>, String> {
+        // Older owners omitted the creation time. Their original sequence is seeded from wall
+        // time and survives outbox replay, unlike the transport timestamp, which is re-signed.
+        let created = owner_created.filter(|created| *created != 0).unwrap_or(packet.seq);
+        crate::conversation_cleanup::admit_mirror(&self.store, &packet.node_id, created, || {
+            self.store.create_mirror(title, created)
+        })
     }
 
     /// History packets for this computer's recent conversations that one of `peers` (node ids of
@@ -2103,7 +2125,11 @@ impl Sync {
             }
             None => {
                 let title = if shared.title.trim().is_empty() { "Conversation".to_string() } else { shared.title.clone() };
-                let meta = self.store.create(&title)?;
+                let created = packet.payload.get("conversation_created").and_then(Value::as_u64);
+                let Some(meta) = self.create_peer_mirror(packet, &title, created)? else {
+                    self.discard_attachments(&packet.node_id, &shared.attachments);
+                    return Ok(None);
+                };
                 m.map.insert(key.clone(), meta.id.clone());
                 if let Err(error) = self.save(&m) {
                     m.map.remove(&key);
@@ -2597,8 +2623,7 @@ fn replay_inbox() {
         let replayed = link.inbox();
         let mut failed = HashSet::new();
         for p in &replayed {
-            let name = link.peer_name(&p.node_id);
-            match s.file(p, &name) {
+            match file_received(s, link, p) {
                 Ok(Some(event)) => note_replayed(&event.conversation),
                 Ok(None) => {}
                 Err(_) => {
@@ -2796,11 +2821,22 @@ pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
     Ok(link.status().peers.len())
 }
 
+fn file_received(sync: &Sync, link: &crate::link::Link, packet: &PeerPacket) -> Result<Option<Event>, String> {
+    if crate::conversation_cleanup::is_control(packet) {
+        crate::conversation_cleanup::receive(&sync.store, link, packet)?;
+        return Ok(None);
+    }
+    sync.file(packet, &link.peer_name(&packet.node_id))
+}
+
 /// Files a packet that just arrived from a paired computer.
-pub fn receive(packet: &PeerPacket) -> Option<Event> {
-    let (s, link) = SYNC.get().zip(crate::link_handle())?;
+pub fn receive(packet: &PeerPacket) -> Result<Option<Event>, String> {
+    let Some((sync, link)) = SYNC.get().zip(crate::link_handle()) else { return Ok(None) };
     wait_for_replay();
-    s.file(packet, &link.peer_name(&packet.node_id)).ok().flatten()
+    let result = file_received(sync, link, packet);
+    // Cleanup controls have their own durable work journal. Retry a failed admission; ordinary
+    // chat continues with the existing replay behavior.
+    if crate::conversation_cleanup::is_control(packet) { result } else { Ok(result.ok().flatten()) }
 }
 
 pub(crate) fn lan_notes() -> Result<Vec<crate::lan_notes::Note>, String> {

@@ -24,6 +24,7 @@ import {
   CLAUDE_RESETS_SITE,
   IN_APP,
   onActivity,
+  onConversationsCleared,
   onEvent,
   onHistory,
   onInboxReplayed,
@@ -2681,6 +2682,11 @@ export default function App() {
         .catch(() => undefined);
       return () => { history(); retracted(); replayed(); };
     });
+    const unCleared = onConversationsCleared((ids) => {
+      if (disposed) return;
+      setCurrent((open) => open && ids.includes(open) ? null : open);
+      void refreshAfterEvent();
+    });
     const un2 = onTurn((t) => {
       if (t.conversation === currentRef.current) {
         turnUpdatesRef.current += 1;
@@ -2752,6 +2758,7 @@ export default function App() {
       disposed = true;
       un1.then((f) => f());
       unHistory.then((f) => f());
+      unCleared.then((f) => f());
       un2.then((f) => f());
       un3.then((f) => f());
       un4.then((f) => f());
@@ -2798,14 +2805,14 @@ export default function App() {
   }, [prefs.autoUpdate, updateHooks]);
 
   useEffect(() => {
-    if (!current) return;
-    let disposed = false;
     setPendingSnapshotWindow(null);
     setEvents([]);
     setTurn(null);
     setTurnStartTime(null);
     setActivities({});
     setRequestFloor(null);
+    if (!current) return;
+    let disposed = false;
     const newest = beginTranscriptRead(current);
     api.load(current)
       .then((loaded) => {
@@ -3882,43 +3889,74 @@ export default function App() {
     }
   }
 
-  // Bulk cleanup is deliberately protected by two separate in-app prompts. After the final one,
-  // the backend stops any turns still running before deleting the first conversation, so one old
-  // or stuck turn cannot make the confirmed cleanup appear to do nothing.
+  // Both confirmations show the computer list saved by the backend for this operation.
   const [deleteAllStep, setDeleteAllStep] = useState<0 | 1 | 2>(0);
+  const [deleteAllPlan, setDeleteAllPlan] = useState<Awaited<ReturnType<typeof api.prepareRemoveAll>> | null>(null);
   const [deleteAllText, setDeleteAllText] = useState("");
   const [deletingAll, setDeletingAll] = useState(false);
   const [deleteAllError, setDeleteAllError] = useState<string | null>(null);
   const deleteAllOperation = useRef<string | null>(null);
+
+  async function prepareDeleteAll() {
+    const operationId = (deleteAllOperation.current ??= crypto.randomUUID());
+    setDeleteAllStep(1);
+    setDeleteAllError(null);
+    try {
+      const plan = await api.prepareRemoveAll(operationId);
+      if (deleteAllOperation.current === operationId) setDeleteAllPlan(plan);
+    } catch (e) {
+      if (deleteAllOperation.current === operationId) {
+        setDeleteAllError(`Couldn't load the list of computers. ${e}`);
+      }
+    }
+  }
   function resetDeleteAll() {
+    deleteAllOperation.current = null;
     setDeleteAllStep(0);
+    setDeleteAllPlan(null);
     setDeleteAllText("");
     setDeleteAllError(null);
-    deleteAllOperation.current = null;
   }
   function closeDeleteAll() {
     if (!deletingAll) resetDeleteAll();
   }
   async function deleteAllConfirmed() {
-    if (deletingAll || deleteAllText.trim().toUpperCase() !== "DELETE") return;
+    const operationId = deleteAllOperation.current;
+    if (deletingAll || !operationId || !deleteAllPlan || deleteAllStep !== 2 || deleteAllText.trim().toUpperCase() !== "DELETE") return;
     setDeletingAll(true);
     setDeleteAllError(null);
     try {
-      deleteAllOperation.current ??= crypto.randomUUID();
-      const removed = await api.removeAll(deleteAllOperation.current);
-      const fresh = await api.create();
-      await refreshList();
-      setCurrent(fresh.id);
+      const removed = await api.removeAll(operationId);
+      const peerCount = deleteAllPlan.peers.length;
+      const summary = `${removed} conversation${removed === 1 ? "" : "s"} deleted`;
+      await newConversation().catch((e) => {
+        setError(`Couldn't open a new conversation. ${e}`);
+        void refreshList().catch(() => undefined);
+      });
       resetDeleteAll();
-      setToast(`${removed} conversation${removed === 1 ? "" : "s"} deleted`);
+      setToast(peerCount ? `${summary} here. Deletion requested on ${peerCount} linked computer${peerCount === 1 ? "" : "s"}.` : summary);
       setTimeout(() => setToast(null), 2500);
     } catch (e) {
-      await refreshList();
       setDeleteAllError(`Couldn't finish deleting conversations. Try again to continue the same deletion. ${e}`);
+      void refreshList().catch(() => undefined);
     } finally {
       setDeletingAll(false);
     }
   }
+  const deleteAllComputers = deleteAllPlan && (
+    <>
+      <ul style={{ margin: 0, overflowWrap: "anywhere" }}>
+        <li>This computer ({conversations.length} conversation{conversations.length === 1 ? "" : "s"})</li>
+        {deleteAllPlan.peers.map((peer) => <li key={peer.id}>{peer.name}</li>)}
+      </ul>
+      {deleteAllPlan.peers.length > 0 && (
+        <p className="muted small">
+          Offline computers will receive the deletion request when they reconnect.
+          Computers running an older version will apply it after they update and reconnect.
+        </p>
+      )}
+    </>
+  );
 
   // Restart dialog: confirmation prompt with computer picker and Restart All
   type RestartTarget = { id: string; name: string; connected: boolean; isSelf: boolean };
@@ -4345,9 +4383,9 @@ export default function App() {
         <button
           type="button"
           className="link danger-link delete-all-conversations"
-          title="Delete every conversation and its attachments"
-          onClick={() => setDeleteAllStep(1)}
-          disabled={!conversations.length}
+          title="Delete conversations from this computer and its linked computers"
+          onClick={prepareDeleteAll}
+          disabled={deleteAllStep !== 0 || deletingAll}
         >
           Delete all conversations…
         </button>
@@ -6060,19 +6098,30 @@ export default function App() {
               if (e.key === "Escape") closeDeleteAll();
             }}
           >
-            <h2 id="confirm-delete-all-title">Delete all conversations?</h2>
-            <p>
-              This will delete all <strong>{conversations.length}</strong> conversation{conversations.length === 1 ? "" : "s"},
-              including their messages, attachments, task boards and handoff notes.
-            </p>
-            <p className="muted small">A second confirmation is required before anything is deleted.</p>
+            <h2 id="confirm-delete-all-title">{deleteAllPlan ? "Delete all conversations?" : "Prepare to delete all conversations"}</h2>
+            {deleteAllPlan ? (
+              <>
+                <p>
+                  All conversation history, including messages, attachments and handoff notes, will be deleted from these computers.
+                </p>
+                {deleteAllComputers}
+                <p className="muted small">A second confirmation is required before anything is deleted.</p>
+              </>
+            ) : deleteAllError ? (
+              <p className="error small" role="alert">{deleteAllError}</p>
+            ) : (
+              <p role="status">Loading the list of computers…</p>
+            )}
             <div className="confirm-actions">
               <button className="btn" autoFocus onClick={closeDeleteAll} title="Keep every conversation">
                 Cancel
               </button>
-              <button className="btn danger" onClick={() => setDeleteAllStep(2)} title="Continue to the final confirmation">
-                Continue
-              </button>
+              {deleteAllPlan && (
+                <button className="btn danger" onClick={() => setDeleteAllStep(2)} title="Continue to the final confirmation">
+                  Continue
+                </button>
+              )}
+              {!deleteAllPlan && deleteAllError && <button className="btn" onClick={prepareDeleteAll}>Retry</button>}
             </div>
           </div>
         </div>
@@ -6091,9 +6140,10 @@ export default function App() {
           >
             <h2 id="final-delete-all-title">Permanently delete every conversation?</h2>
             <p>
-              <strong>Final confirmation:</strong> this can't be undone. Type <strong>DELETE</strong> to confirm.
-              A new empty conversation will open afterwards.
+              Type <strong>DELETE</strong> to permanently delete all conversations from these computers. This can't be undone.
             </p>
+            {deleteAllComputers}
+            <p className="muted small">A new empty conversation will open on this computer afterwards.</p>
             <input
               className="delete-all-input"
               autoFocus
@@ -6108,8 +6158,8 @@ export default function App() {
             />
             {deleteAllError && <p className="error small" role="alert">{deleteAllError}</p>}
             <div className="confirm-actions">
-              <button className="btn" disabled={deletingAll} onClick={closeDeleteAll} title="Keep every conversation">
-                Cancel
+              <button className="btn" disabled={deletingAll} onClick={closeDeleteAll}>
+                {deleteAllError ? "Close" : "Cancel"}
               </button>
               <button
                 className="btn danger"

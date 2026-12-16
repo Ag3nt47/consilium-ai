@@ -477,13 +477,21 @@ impl Store {
     }
 
     pub fn create(&self, title: &str) -> Result<ConversationMeta, String> {
-        let t = now_ms();
+        let now = now_ms();
+        self.create_at(title, now, now)
+    }
+
+    pub(crate) fn create_mirror(&self, title: &str, created: u64) -> Result<ConversationMeta, String> {
+        self.create_at(title, created, now_ms())
+    }
+
+    fn create_at(&self, title: &str, created: u64, updated: u64) -> Result<ConversationMeta, String> {
         let meta = ConversationMeta {
             id: uuid::Uuid::new_v4().to_string(),
             title: clean_title(title),
             title_version: None,
-            created: t,
-            updated: t,
+            created,
+            updated,
             workspace: None,
         };
         self.write_meta(&meta)?;

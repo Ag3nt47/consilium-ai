@@ -85,6 +85,8 @@ pub trait Ui: Send + Sync + 'static {
     fn activity(&self, activity: &AgentActivity);
     /// The one network-wide task board changed, regardless of which conversation caused it.
     fn task_board_changed(&self) {}
+    /// A linked bulk deletion removed these conversations from the local store.
+    fn conversations_cleared(&self, _ids: &[String]) {}
 }
 
 pub type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
