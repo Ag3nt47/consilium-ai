@@ -420,7 +420,7 @@ impl Council {
         let mut start = Vec::new();
         {
             let mut st = s.state.lock().unwrap();
-            if st.closed || s.cancel.is_cancelled() {
+            if st.closed || s.cancel.is_cancelled() || self.stop_record_pending() {
                 return JoinResult::Closed;
             }
             let dispatch = Dispatch::from(message);
@@ -504,37 +504,37 @@ impl Council {
         self.shared.stop_record_pending.load(Ordering::Acquire)
     }
 
-    /// The generation lock prevents another receipt from joining before cancellation.
-    pub(crate) fn stop(&self) -> Result<(), String> {
+    /// Persist receipt cancellations before the worker token can report a completed Stop.
+    fn record_and_cancel_stop(&self) -> Result<(), String> {
         let s = &self.shared;
         let state = s.state.lock().unwrap();
-        if s.cancel.is_cancelled() {
-            return Ok(());
+        if !s.cancel.is_cancelled() {
+            s.store.record_stopped_peer_receipts(&s.turn.conversation, state.peer_receipts.iter().cloned())?;
+            s.cancel.cancel();
         }
-        let recorded = s.store.record_stopped_peer_receipts(&s.turn.conversation, state.peer_receipts.iter().cloned());
-        s.cancel.cancel();
-        s.stop_record_pending.store(recorded.is_err(), Ordering::Release);
-        recorded
+        s.stop_record_pending.store(false, Ordering::Release);
+        Ok(())
     }
 
-    /// Retirement and the Stop grace timeout share this retry, while retaining the turn lease.
-    pub(crate) async fn wait_for_stop_record(self: &Arc<Self>, retry_every: Duration) {
+    /// Stop and retirement share this retry. The turn keeps its lease while storage is unavailable.
+    pub(crate) async fn complete_stop(self: &Arc<Self>, retry_every: Duration) {
         if !self.stop_record_pending() {
             return;
         }
-        let s = &self.shared;
-        let _retry = s.stop_record_retry.lock().await;
+        let _retry = self.shared.stop_record_retry.lock().await;
+        let mut reported = false;
         while self.stop_record_pending() {
-            let shared = s.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let receipts = shared.state.lock().unwrap().peer_receipts.clone();
-                if shared.store.record_stopped_peer_receipts(&shared.turn.conversation, receipts).is_ok() {
-                    shared.stop_record_pending.store(false, Ordering::Release);
-                }
-            }).await;
-            if self.stop_record_pending() {
-                tokio::time::sleep(retry_every).await;
+            let council = self.clone();
+            let error = match tokio::task::spawn_blocking(move || council.record_and_cancel_stop()).await {
+                Ok(Ok(())) => break,
+                Ok(Err(error)) => error,
+                Err(error) => error.to_string(),
+            };
+            if !reported {
+                eprintln!("couldn't record stopped Signal receipts: {error}");
+                reported = true;
             }
+            tokio::time::sleep(retry_every).await;
         }
     }
 
@@ -546,7 +546,7 @@ impl Council {
         let s = &self.shared;
         {
             let mut st = s.state.lock().unwrap();
-            if st.closed || s.cancel.is_cancelled() {
+            if st.closed || s.cancel.is_cancelled() || self.stop_record_pending() {
                 return false;
             }
             // Keyed apart from this computer's own AI of the same name, so "Claude (MacBook)"
@@ -568,7 +568,7 @@ impl Council {
         let mut start = Vec::new();
         {
             let mut st = s.state.lock().unwrap();
-            if st.closed || s.cancel.is_cancelled() {
+            if st.closed || s.cancel.is_cancelled() || self.stop_record_pending() {
                 return false;
             }
             let who = format!("{}@{}", message.sender, message.via.as_deref().unwrap_or("linked"));

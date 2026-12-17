@@ -1404,8 +1404,8 @@ async fn self_check(state: State<'_, AppState>) -> Result<Vec<engine::CheckResul
     Ok(engine::self_check(&state.engine).await)
 }
 
-/// Stops the AIs in a conversation. Returns at once; the conversation is free again as soon as
-/// they have shut down, and after STOP_GRACE at the latest.
+/// Requests Stop for a conversation and returns immediately. Workers stop after any exact
+/// Signal receipt cancellations have been saved.
 #[tauri::command]
 fn stop(state: State<AppState>, id: String) -> bool {
     state.engine.stop(&id)

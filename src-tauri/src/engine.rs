@@ -996,8 +996,7 @@ impl Engine {
         };
         let stopped = stopping.is_some();
         if let Some(live) = stopping {
-            live.token.cancelled().await;
-            live.council.wait_for_stop_record(WATCH_EVERY).await;
+            live.council.complete_stop(WATCH_EVERY).await;
             drop(live);
             self.release(&conv, &pending.turn);
         } else {
@@ -1436,15 +1435,7 @@ impl Engine {
             active.council.request_stop_record();
             (active.turn.clone(), active.council.clone())
         };
-        let stopping = council.clone();
-        match tokio::task::spawn_blocking(move || stopping.stop()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("couldn't record stopped Signal receipts: {error}"),
-            Err(error) => {
-                eprintln!("couldn't stop council workers: {error}");
-                return false;
-            }
-        }
+        council.complete_stop(WATCH_EVERY).await;
         let started = std::time::Instant::now();
         while started.elapsed() < grace {
             let still = self.running.lock().unwrap().get(conversation).is_some_and(|r| r.turn == turn);
@@ -1453,7 +1444,6 @@ impl Engine {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        council.wait_for_stop_record(WATCH_EVERY).await;
         self.release(conversation, &turn);
         true
     }
@@ -3524,24 +3514,32 @@ mod tests {
         std::fs::create_dir(&turns).unwrap();
         let stop_record = app.store.dir().join(format!("{conversation}.stopped-peer-receipts.json"));
         std::fs::create_dir(&stop_record).unwrap();
-        let original = app.running.lock().unwrap()[&conversation].turn.clone();
-        let token = app.running.lock().unwrap()[&conversation].token.clone();
+        let (original, token, council) = {
+            let running = app.running.lock().unwrap();
+            let active = &running[&conversation];
+            (active.turn.clone(), active.token.clone(), active.council.clone())
+        };
         let mut stopping = tokio::spawn({
             let app = app.clone();
             let conversation = conversation.clone();
             async move { app.stop_and_wait_for(&conversation, Duration::ZERO, None).await }
         });
-        tokio::time::timeout(Duration::from_secs(5), token.cancelled()).await.unwrap();
-        gate.release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !app.store.load(&conversation).unwrap().iter().any(|event| {
-                event.sender == "gpt" && event.text.starts_with("Stopped ")
-            }) {
+            while !council.stop_record_pending() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap();
-
         assert!(tokio::time::timeout(WATCH_EVERY * 2, &mut stopping).await.is_err());
+        assert!(!token.is_cancelled(), "Stop cannot cancel the provider before its receipt record is durable");
+        assert!(!app.store.load(&conversation).unwrap().iter().any(|event| {
+            event.sender == "gpt" && event.text.starts_with("Stopped ")
+        }));
+        assert!(matches!(
+            council.join_with_admission(&receipt, &["gpt".into()], app.spawn.as_ref(), |_| {
+                panic!("a pending Stop must reject admission")
+            }),
+            JoinResult::Closed
+        ));
         assert!(app.store.stopped_peer_receipts(&conversation).is_err());
         assert!(app.store.try_turn_lock(&conversation).is_none());
         let failure = {
@@ -3554,9 +3552,14 @@ mod tests {
         assert!(failure.contains("still recording stopped Signal receipts"));
 
         std::fs::remove_dir(&stop_record).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled()).await.unwrap();
+        assert!(app.store.stopped_peer_receipts(&conversation).unwrap().contains(&receipt.id));
+        gate.release.notify_one();
         assert!(tokio::time::timeout(Duration::from_secs(5), stopping).await.unwrap().unwrap());
         until_idle(&[&app], &conversation).await;
-        assert!(app.store.stopped_peer_receipts(&conversation).unwrap().contains(&receipt.id));
+        assert!(app.store.load(&conversation).unwrap().iter().any(|event| {
+            event.sender == "gpt" && event.text.starts_with("Stopped ")
+        }));
 
         std::fs::remove_dir(&turns).unwrap();
         std::fs::rename(&backup, &turns).unwrap();
@@ -3565,6 +3568,7 @@ mod tests {
         restarted.resume_interrupted(Some(&conversation));
         restarted.recover_peer_receipt_dispatch(&receipt).unwrap();
         assert!(!restarted.busy(&conversation));
+        assert!(!restarted.journal.has_pending(&conversation));
         let events = restarted.store.load(&conversation).unwrap();
         assert!(!events.iter().any(|event| event.trigger.as_deref() == Some(receipt.id.as_str())));
         let _ = std::fs::remove_dir_all(dir);
