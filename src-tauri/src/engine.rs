@@ -3498,14 +3498,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("consilium-stop-record-retry-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        let usage = crate::usage::Snapshot { at: store::now_ms(), ..Default::default() };
+        std::fs::write(dir.join("usage.json"), serde_json::to_vec(&usage).unwrap()).unwrap();
         let gate = GateEcho::new();
-        let app = manual_echo_engine(&dir, gate.clone());
+        let (spawn, mut tasks) = tokio::sync::mpsc::unbounded_channel::<Task>();
+        let app = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(move |task| {
+            spawn.send(task).unwrap();
+        })).unwrap().with_host(Box::new({
+            let gate = gate.clone();
+            move |_, _| gate.clone()
+        })));
         let conversation = app.store.create("Transient Stop record failure").unwrap().id;
         let (suggestion, report) = queued_peer_receipt(&app, &conversation);
         let receipt = app.send_with_delivery_context(
             &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/stop-retry"),
             DeliveryContext { trigger: Some(suggestion), signal_group: None },
         ).unwrap();
+        let turn_task = tokio::spawn(tasks.try_recv().unwrap());
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
 
         let turns = dir.join("turns.json");
@@ -3556,18 +3565,21 @@ mod tests {
         assert!(app.store.stopped_peer_receipts(&conversation).unwrap().contains(&receipt.id));
         gate.release.notify_one();
         assert!(tokio::time::timeout(Duration::from_secs(5), stopping).await.unwrap().unwrap());
-        until_idle(&[&app], &conversation).await;
+        // The worker can still update the journal after releasing the turn lock.
+        tokio::time::timeout(Duration::from_secs(5), turn_task).await.unwrap().unwrap();
         assert!(app.store.load(&conversation).unwrap().iter().any(|event| {
             event.sender == "gpt" && event.text.starts_with("Stopped ")
         }));
 
         std::fs::remove_dir(&turns).unwrap();
         std::fs::rename(&backup, &turns).unwrap();
+        assert_eq!(app.journal.pending(&conversation).unwrap().turn, original);
         drop(app);
         let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
         restarted.resume_interrupted(Some(&conversation));
         restarted.recover_peer_receipt_dispatch(&receipt).unwrap();
-        assert!(!restarted.busy(&conversation));
+        assert!(!restarted.running_here(&conversation), "recovery started a stopped turn");
+        assert!(!restarted.store.turn_locked(&conversation), "recovery left the turn lock held");
         assert!(!restarted.journal.has_pending(&conversation));
         let events = restarted.store.load(&conversation).unwrap();
         assert!(!events.iter().any(|event| event.trigger.as_deref() == Some(receipt.id.as_str())));
