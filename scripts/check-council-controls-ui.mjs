@@ -68,6 +68,26 @@ createRoot(document.getElementById("root")).render(React.createElement(App));
 await writeFile(join(output, "fixture.html"), fixture);
 
 const voiceFixturePath = "/__council_voice_review__.html";
+const localPowerFixturePath = "/__council_low_memory_review__.html";
+const localPowerFixture = `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div>
+<script type="module">
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { demoApi } from "/src/demo";
+import "/src/styles.css";
+window.lowMemoryChecks = [];
+window.confirm = () => true;
+demoApi.localPowerOn = async (id, force) => {
+  window.lowMemoryChecks.push({id, force});
+  return force
+    ? {state:"on"}
+    : {state:"off", short_by_mb:1536, detail:"The model needs 6.6 GB and 5.1 GB is free.", freed:[], top_apps:[]};
+};
+const { LocalPowerButton } = await import("/src/localpower");
+createRoot(document.getElementById("root")).render(React.createElement(LocalPowerButton, {
+  agent:{id:"fixture-model",name:"Fixture model",local_power:"off"}, onChanged:()=>{}, onError:message=>{throw Error(message);},
+}));
+</script></body></html>`;
 const voiceFixture = `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div>
 ${mockReleaseRuns}
 <script type="module">
@@ -186,7 +206,7 @@ const server = await createServer({
     configureServer(vite) {
       vite.middlewares.use(async (req,res,next) => {
         const path = req.url?.split("?")[0];
-        const html = path === fixturePath ? fixture : path === voiceFixturePath ? voiceFixture : null;
+        const html = path === fixturePath ? fixture : path === voiceFixturePath ? voiceFixture : path === localPowerFixturePath ? localPowerFixture : null;
         if (html === null) return next();
         try {
           // Reuse Vite's real HTML transforms (including its React development preamble).
@@ -290,6 +310,24 @@ try {
   await page.call("Page.enable");
   await page.call("Runtime.enable");
   await page.call("Fetch.enable",{patterns:[{urlPattern:"*",requestStage:"Request"}]});
+
+  await check("a low-memory model starts only after explicit approval", async () => {
+    await page.call("Page.navigate", {url:origin + localPowerFixturePath});
+    const button = '[aria-label="Turn On Fixture model"]';
+    await until(`document.querySelector(${literal(button)})`);
+    await click(button);
+    await until("document.querySelector('[role=alertdialog]')");
+    assert.deepEqual(await evaluate("window.lowMemoryChecks"), [{id:"fixture-model",force:false}]);
+    assert.equal(await evaluate("document.activeElement.textContent.trim()"), "Cancel");
+    await key("Escape", 27);
+    await until("!document.querySelector('[role=alertdialog]')");
+    assert.equal(await evaluate("window.lowMemoryChecks.length"), 1);
+    await click(button);
+    await until("document.querySelector('[role=alertdialog] .primary')");
+    await click("[role=alertdialog] .primary");
+    await until("window.lowMemoryChecks.length === 3");
+    assert.deepEqual(await evaluate("window.lowMemoryChecks.map(call=>call.force)"), [false,false,true]);
+  });
 
   await check("voice-mic-switches-modes-without-sending-the-draft",async()=>{
     await page.call("Page.navigate",{url:origin+voiceFixturePath});

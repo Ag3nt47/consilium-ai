@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { api, type AgentInfo } from "./api";
+import { useId, useState } from "react";
+import { createPortal } from "react-dom";
+import { api, type AgentInfo, type LocalPowerReport } from "./api";
 
 /** Whether this AI is a local model on this computer that is switched off (or still starting). */
 export function isLocalOffline(a: AgentInfo): boolean {
@@ -11,7 +12,6 @@ export function shortMemoryMessage(r: { detail: string; freed: string[]; top_app
   const lines = [r.detail];
   if (r.freed.length) lines.push("", "Already done to make room:", ...r.freed.map((f) => `• ${f}`));
   if (r.top_apps.length) lines.push("", "Using the most memory now:", ...r.top_apps.map((a) => `• ${a}`));
-  lines.push("", "Start it anyway?");
   return lines.join("\n");
 }
 
@@ -35,21 +35,24 @@ export function LocalPowerButton({
   conversation?: string | null;
 }) {
   const [busy, setBusy] = useState(false);
+  const [memoryWarning, setMemoryWarning] = useState<LocalPowerReport | null>(null);
+  const titleId = useId();
+  const detailsId = useId();
   if (!agent.local_power) return null;
   const on = agent.local_power === "on";
   const starting = busy || agent.local_power === "starting";
 
-  async function toggle() {
-    if (starting) return;
+  async function toggle(force = false) {
+    if (starting || (force && on)) return;
+    setMemoryWarning(null);
     setBusy(true);
     try {
       if (on) {
         await api.localPowerOff(agent.id, conversation);
       } else {
-        let r = await api.localPowerOn(agent.id, false, conversation);
-        if (r.state !== "on" && r.short_by_mb != null) {
-          if (!confirm(shortMemoryMessage(r))) return;
-          r = await api.localPowerOn(agent.id, true, conversation);
+        const report = await api.localPowerOn(agent.id, force, conversation);
+        if (report.state !== "on" && report.short_by_mb != null && !force) {
+          setMemoryWarning(report);
         }
       }
     } catch (e) {
@@ -61,7 +64,7 @@ export function LocalPowerButton({
   }
 
   const label = starting ? "Starting…" : on ? "Turn Off" : "Turn On";
-  return (
+  return <>
     <button
       type="button"
       className={`local-power-btn ${on ? "is-on" : "is-off"}${compact ? " compact" : ""}`}
@@ -69,7 +72,7 @@ export function LocalPowerButton({
         e.stopPropagation();
         void toggle();
       }}
-      disabled={starting}
+      disabled={starting || memoryWarning !== null}
       aria-pressed={on}
       aria-label={`${label} ${agent.name}`}
       title={
@@ -80,5 +83,32 @@ export function LocalPowerButton({
     >
       <span className="local-power-icon" aria-hidden="true">⏻</span> {label}
     </button>
-  );
+    {memoryWarning && createPortal(
+      <div className="modal-backdrop" onClick={() => setMemoryWarning(null)}>
+        <div
+          className="modal confirm-modal"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby={titleId}
+          aria-describedby={detailsId}
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setMemoryWarning(null);
+          }}
+        >
+          <h2 id={titleId}>Start {agent.name} with low memory?</h2>
+          <p id={detailsId} style={{ whiteSpace: "pre-line" }}>{shortMemoryMessage(memoryWarning)}</p>
+          <div className="confirm-actions">
+            <button type="button" className="btn" autoFocus onClick={() => setMemoryWarning(null)}>
+              Cancel
+            </button>
+            <button type="button" className="btn primary" onClick={() => void toggle(true)}>
+              Start anyway
+            </button>
+          </div>
+        </div>
+      </div>,
+      document.body,
+    )}
+  </>;
 }
