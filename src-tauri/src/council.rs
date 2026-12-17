@@ -17,7 +17,9 @@ use crate::store::{now_ms, Event, Store};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -109,8 +111,7 @@ struct State {
     dispatches: Dispatches,
     /// Native Signal receipts accepted by this turn, including those removed from its queue.
     peer_receipts: HashSet<String>,
-    /// Stop already canceled the workers but the independent receipt record still needs saving.
-    stop_record_pending: bool,
+
     /// An AI asked the human something: nobody starts a new answer until they reply.
     paused: bool,
     /// Raised each time the human sends a message into the running turn, so an AI that was about
@@ -203,6 +204,8 @@ struct Shared {
     host: Arc<dyn Host>,
     cancel: CancellationToken,
     state: Mutex<State>,
+    stop_record_pending: AtomicBool,
+    stop_record_retry: tokio::sync::Mutex<()>,
     wake: Notify,
     #[cfg(test)]
     before_worker_exit: Mutex<Option<WorkerExitGate>>,
@@ -389,7 +392,10 @@ impl Council {
             state.joined.insert(a.clone());
         }
         let shared = Arc::new(Shared {
-            turn, store, bench, host, cancel, state: Mutex::new(state), wake: Notify::new(),
+            turn, store, bench, host, cancel, state: Mutex::new(state),
+            stop_record_pending: AtomicBool::new(false),
+            stop_record_retry: tokio::sync::Mutex::new(()),
+            wake: Notify::new(),
             #[cfg(test)]
             before_worker_exit: Mutex::new(None),
         });
@@ -486,26 +492,50 @@ impl Council {
         JoinResult::Joined
     }
 
-    /// Records exact native receipts before stopping. The generation lock prevents a new
-    /// receipt from joining between this snapshot and cancellation.
+    /// Called with the engine's turn table locked so a replacement cannot overtake Stop.
+    pub(crate) fn request_stop_record(&self) {
+        let s = &self.shared;
+        if !s.cancel.is_cancelled() {
+            s.stop_record_pending.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn stop_record_pending(&self) -> bool {
+        self.shared.stop_record_pending.load(Ordering::Acquire)
+    }
+
+    /// The generation lock prevents another receipt from joining before cancellation.
     pub(crate) fn stop(&self) -> Result<(), String> {
         let s = &self.shared;
-        let mut state = s.state.lock().unwrap();
+        let state = s.state.lock().unwrap();
+        if s.cancel.is_cancelled() {
+            return Ok(());
+        }
         let recorded = s.store.record_stopped_peer_receipts(&s.turn.conversation, state.peer_receipts.iter().cloned());
-        state.stop_record_pending = recorded.is_err();
         s.cancel.cancel();
+        s.stop_record_pending.store(recorded.is_err(), Ordering::Release);
         recorded
     }
 
-    /// Retry a transient stop-record failure before the canceled turn releases ownership.
-    pub(crate) fn retry_stop_record(&self) -> Result<(), String> {
-        let s = &self.shared;
-        let mut state = s.state.lock().unwrap();
-        if state.stop_record_pending {
-            s.store.record_stopped_peer_receipts(&s.turn.conversation, state.peer_receipts.iter().cloned())?;
-            state.stop_record_pending = false;
+    /// Retirement and the Stop grace timeout share this retry, while retaining the turn lease.
+    pub(crate) async fn wait_for_stop_record(self: &Arc<Self>, retry_every: Duration) {
+        if !self.stop_record_pending() {
+            return;
         }
-        Ok(())
+        let s = &self.shared;
+        let _retry = s.stop_record_retry.lock().await;
+        while self.stop_record_pending() {
+            let shared = s.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let receipts = shared.state.lock().unwrap().peer_receipts.clone();
+                if shared.store.record_stopped_peer_receipts(&shared.turn.conversation, receipts).is_ok() {
+                    shared.stop_record_pending.store(false, Ordering::Release);
+                }
+            }).await;
+            if self.stop_record_pending() {
+                tokio::time::sleep(retry_every).await;
+            }
+        }
     }
 
     /// Another computer's AI said `message` in this conversation (see `peer_sync`). AIs waiting

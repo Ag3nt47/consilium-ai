@@ -899,6 +899,11 @@ impl Engine {
         handoff: Option<TurnHandoff<'_>>,
         require_saved: bool,
     ) -> Result<(), String> {
+        if running.get(&pending.conversation).is_some_and(|active| {
+            Arc::ptr_eq(&active.lock, &lock) && active.council.stop_record_pending()
+        }) {
+            return Err("The council is still recording stopped Signal receipts.".into());
+        }
         // Every start owns the conversation turn lock here. A failed handoff can leave a saved
         // predecessor behind, regardless of what finally starts the replacement turn.
         let previous = self.journal.pending(&pending.conversation)
@@ -952,7 +957,7 @@ impl Engine {
         live.council.run().await;
         // Messages from the other process that arrived as the turn was ending get a turn of their own,
         // before the conversation is let go.
-        if !live.token.is_cancelled() {
+        if !live.token.is_cancelled() && !live.council.stop_record_pending() {
             let (unanswered, cursor) = {
                 let c = live.cursor.lock().unwrap();
                 self.sent_elsewhere(&conv, *c)
@@ -974,19 +979,31 @@ impl Engine {
             }
         }
         let cursor = *live.cursor.lock().unwrap();
-        let stopped = live.token.is_cancelled();
-        if stopped {
-            if let Err(error) = live.council.retry_stop_record() {
-                eprintln!("couldn't retry recording stopped Signal receipts: {error}");
+        let (stopping, notify_idle) = {
+            let mut running = self.running.lock().unwrap();
+            if live.token.is_cancelled() || live.council.stop_record_pending() {
+                (Some(live), false)
+            } else {
+                // Keep the durable turn for the late scan, while releasing the OS lock before
+                // notifying the UI. A simultaneous Stop selects its owner under this same lock.
+                let removed = running.get(&conv).is_some_and(|active| active.turn == pending.turn);
+                if removed {
+                    running.remove(&conv);
+                }
+                drop(live);
+                (None, removed)
             }
-        }
-        drop(live);
-        if stopped {
+        };
+        let stopped = stopping.is_some();
+        if let Some(live) = stopping {
+            live.token.cancelled().await;
+            live.council.wait_for_stop_record(WATCH_EVERY).await;
+            drop(live);
             self.release(&conv, &pending.turn);
         } else {
-            // Keep the durable turn until the late scan either finds no remaining work or can
-            // atomically replace it. Releasing the runtime lock alone cannot strand a request.
-            self.release_running(&conv, &pending.turn);
+            if notify_idle {
+                self.ui.turn(TurnState::idle(&conv));
+            }
             self.schedule_auto_continue(&conv);
         }
         // A message sent from the other process just before the lock was let go found it still
@@ -1404,25 +1421,39 @@ impl Engine {
         false
     }
 
-    /// Stops this process's turn in `conversation`, if any, and waits for its AIs to shut down. One
-    /// that hasn't finished after STOP_GRACE is let go: the conversation is free again either way.
+    /// Stops this process's turn and gives its AIs time to shut down. Its lease remains held
+    /// until any exact Signal receipt cancellations are durable, even past the grace period.
     pub async fn stop_and_wait(&self, conversation: &str) -> bool {
-        let entry = self.running.lock().unwrap().get(conversation).cloned();
-        let Some(Running { turn, council, .. }) = entry else { return false };
-        if let Err(error) = council.stop() {
-            eprintln!("couldn't record stopped Signal receipts: {error}");
+        self.stop_and_wait_for(conversation, STOP_GRACE, None).await
+    }
+
+    async fn stop_and_wait_for(&self, conversation: &str, grace: Duration, expected_turn: Option<&str>) -> bool {
+        let (turn, council) = {
+            let running = self.running.lock().unwrap();
+            let Some(active) = running.get(conversation).filter(|active| expected_turn.is_none_or(|turn| active.turn == turn)) else {
+                return false;
+            };
+            active.council.request_stop_record();
+            (active.turn.clone(), active.council.clone())
+        };
+        let stopping = council.clone();
+        match tokio::task::spawn_blocking(move || stopping.stop()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("couldn't record stopped Signal receipts: {error}"),
+            Err(error) => {
+                eprintln!("couldn't stop council workers: {error}");
+                return false;
+            }
         }
         let started = std::time::Instant::now();
-        while started.elapsed() < STOP_GRACE {
+        while started.elapsed() < grace {
             let still = self.running.lock().unwrap().get(conversation).is_some_and(|r| r.turn == turn);
             if !still {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if let Err(error) = council.retry_stop_record() {
-            eprintln!("couldn't retry recording stopped Signal receipts: {error}");
-        }
+        council.wait_for_stop_record(WATCH_EVERY).await;
         self.release(conversation, &turn);
         true
     }
@@ -1804,7 +1835,11 @@ don't repeat changes that are already made.",
                 .collect();
             for (conv, turn, started, council, cursor) in &here {
                 if self.store.take_stop_request(conv, *started) {
-                    self.stop_and_wait(conv).await;
+                    // A retained Stop lease may wait for storage. Keep watching other turns.
+                    let (engine, conv, turn) = (self.clone(), conv.clone(), turn.clone());
+                    (self.spawn)(Box::pin(async move {
+                        engine.stop_and_wait_for(&conv, STOP_GRACE, Some(&turn)).await;
+                    }));
                     continue;
                 }
                 let mut c = cursor.lock().unwrap();
@@ -3460,7 +3495,8 @@ mod tests {
         let _ = watcher.await;
         assert!(app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
         let events = app.store.load(&conversation).unwrap();
-        let replies: Vec<_> = events.iter().filter(|event| event.sender == "gpt" && event.kind == "message")
+        let replies: Vec<_> = events.iter()
+            .filter(|event| event.sender == "gpt" && event.kind == "message" && event.source_event.is_none())
             .filter_map(|event| event.trigger.as_deref()).collect();
         let expected = if stop_before_repair { vec![receipt.id.as_str()] } else { vec![first.id.as_str(), receipt.id.as_str()] };
         assert_eq!(replies, expected);
@@ -3488,12 +3524,37 @@ mod tests {
         std::fs::create_dir(&turns).unwrap();
         let stop_record = app.store.dir().join(format!("{conversation}.stopped-peer-receipts.json"));
         std::fs::create_dir(&stop_record).unwrap();
+        let original = app.running.lock().unwrap()[&conversation].turn.clone();
         let token = app.running.lock().unwrap()[&conversation].token.clone();
-        assert!(app.stop(&conversation));
+        let mut stopping = tokio::spawn({
+            let app = app.clone();
+            let conversation = conversation.clone();
+            async move { app.stop_and_wait_for(&conversation, Duration::ZERO, None).await }
+        });
         tokio::time::timeout(Duration::from_secs(5), token.cancelled()).await.unwrap();
-        assert!(app.store.stopped_peer_receipts(&conversation).is_err());
-        std::fs::remove_dir(&stop_record).unwrap();
         gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !app.store.load(&conversation).unwrap().iter().any(|event| {
+                event.sender == "gpt" && event.text.starts_with("Stopped ")
+            }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+
+        assert!(tokio::time::timeout(WATCH_EVERY * 2, &mut stopping).await.is_err());
+        assert!(app.store.stopped_peer_receipts(&conversation).is_err());
+        assert!(app.store.try_turn_lock(&conversation).is_none());
+        let failure = {
+            let mut running = app.running.lock().unwrap();
+            assert_eq!(running[&conversation].turn, original);
+            let lock = running[&conversation].lock.clone();
+            let replacement = Pending::new(&conversation, vec!["gpt".into()], 1);
+            app.begin(&mut running, replacement, lock, receipt.seq).unwrap_err()
+        };
+        assert!(failure.contains("still recording stopped Signal receipts"));
+
+        std::fs::remove_dir(&stop_record).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(5), stopping).await.unwrap().unwrap());
         until_idle(&[&app], &conversation).await;
         assert!(app.store.stopped_peer_receipts(&conversation).unwrap().contains(&receipt.id));
 
