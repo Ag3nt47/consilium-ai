@@ -894,16 +894,16 @@ impl Engine {
         }
         let previous_turn = previous.as_ref().map(|previous| previous.turn.as_str()).or(previous_turn);
         let host = (self.make_host)(self, &pending);
-        let saved = self.journal.begin_scoped(pending.clone(), previous_turn);
-        let journaled = saved.is_ok();
-        if previous_turn.is_some() || saved.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) {
-            saved.map_err(|error| format!("couldn't persist the recovered council dispatch: {error}"))?;
-        } else if require_saved {
-            saved.map_err(|error| format!("couldn't persist the linked Signal receipt dispatch: {error}"))?;
-        }
-        if let Err(error) = lock.record_turn(&pending.turn) {
-            eprintln!("couldn't record council turn ownership: {error}");
-        }
+        self.journal.begin_scoped(pending.clone(), previous_turn).map_err(|error| {
+            let dispatch = if previous_turn.is_some() || error.kind() == std::io::ErrorKind::WouldBlock {
+                "the recovered council dispatch"
+            } else if require_saved {
+                "the linked Signal receipt dispatch"
+            } else {
+                "the council turn"
+            };
+            format!("couldn't persist {dispatch}: {error}")
+        })?;
         let turn = council::Turn {
             conversation: pending.conversation.clone(),
             targets: pending.targets.clone(),
@@ -929,11 +929,11 @@ impl Engine {
         // So this turn's AIs, and the next one's, know where everyone's usage stands.
         crate::usage::refresh_if_stale(self);
         let engine = self.clone();
-        (self.spawn)(Box::pin(async move { engine.run(pending, live, journaled).await }));
+        (self.spawn)(Box::pin(async move { engine.run(pending, live).await }));
         Ok(())
     }
 
-    async fn run(self: Arc<Self>, pending: Pending, live: Running, journaled: bool) {
+    async fn run(self: Arc<Self>, pending: Pending, live: Running) {
         let conv = pending.conversation.clone();
         live.council.run().await;
         // Messages from the other process that arrived as the turn was ending get a turn of their own,
@@ -982,11 +982,9 @@ impl Engine {
             return;
         }
         let Some(lock) = self.store.try_turn_lock(&conv) else { return };
-        // A different owner can take this work and stop before we regain the lock. Its
-        // ownership remains visible even after both stopped turns have removed their journals.
-        if lock.turn_replaced(&pending.turn).unwrap_or(false)
-            || (!stopped && journaled && self.journal.pending_matches(&conv, &pending.turn).is_ok_and(|matches| !matches))
-        {
+        // A different owner can take this work and stop before we regain the lock.
+        // Its atomic admission stays visible after it removes its pending turn.
+        if self.journal.owns_late_handoff(&conv, &pending.turn, stopped).is_ok_and(|owns| !owns) {
             return;
         }
 

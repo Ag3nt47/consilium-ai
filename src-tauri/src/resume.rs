@@ -209,10 +209,10 @@ pub struct Journal {
 
 #[derive(Default, Serialize, Deserialize)]
 struct JournalState {
-    /// Kept after a turn ends so replay can distinguish a receipt that was admitted from
-    /// a receipt that made it into chat but never reached its initial dispatch.
-    #[serde(default, rename = "$peer_receipt_dispatches", skip_serializing_if = "PeerReceiptLedger::is_empty")]
-    peer_receipt_dispatches: PeerReceiptLedger,
+    /// Kept after a turn ends so replays can distinguish durable admission from an interrupted
+    /// dispatch, and a late owner can tell whether another turn already replaced it.
+    #[serde(default, rename = "$peer_receipt_dispatches", skip_serializing_if = "TurnLedger::is_empty")]
+    turn_ledger: TurnLedger,
     #[serde(flatten)]
     turns: HashMap<String, Pending>,
 }
@@ -222,22 +222,27 @@ const PEER_RECEIPT_LEDGER: &str = "$peer_receipt_dispatches";
 /// The reserved entry is also readable as an inert legacy Pending. An older app may prune it
 /// on rollback, but it can still resume all of the real conversations in the same file.
 #[derive(Serialize, Deserialize)]
-struct PeerReceiptLedger {
+struct TurnLedger {
     conversation: String,
     targets: Vec<String>,
     rounds: u32,
     admissions: HashMap<String, HashSet<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    latest_turns: HashMap<String, String>,
 }
 
-impl Default for PeerReceiptLedger {
+impl Default for TurnLedger {
     fn default() -> Self {
-        Self { conversation: PEER_RECEIPT_LEDGER.into(), targets: vec![], rounds: 1, admissions: HashMap::new() }
+        Self {
+            conversation: PEER_RECEIPT_LEDGER.into(), targets: vec![], rounds: 1,
+            admissions: HashMap::new(), latest_turns: HashMap::new(),
+        }
     }
 }
 
-impl PeerReceiptLedger {
+impl TurnLedger {
     fn is_empty(&self) -> bool {
-        self.admissions.is_empty()
+        self.admissions.is_empty() && self.latest_turns.is_empty()
     }
 }
 
@@ -337,6 +342,7 @@ impl Journal {
             }
             p.remember_dispatches();
             state.remember_peer_receipts(&p.conversation, &p.dispatches);
+            state.turn_ledger.latest_turns.insert(p.conversation.clone(), p.turn.clone());
             state.turns.insert(p.conversation.clone(), p);
             #[cfg(test)]
             if previous_turn.is_some() {
@@ -358,7 +364,7 @@ impl Journal {
 
     pub(crate) fn peer_receipt_dispatched(&self, conversation: &str, receipt: &str) -> bool {
         let state = self.read();
-        state.peer_receipt_dispatches.admissions.get(conversation).is_some_and(|events| events.contains(receipt))
+        state.turn_ledger.admissions.get(conversation).is_some_and(|events| events.contains(receipt))
             || state.turns.get(conversation).is_some_and(|pending| {
                 pending.recorded_dispatches.values().any(|events| events.contains(receipt))
                     || pending.dispatches.values().any(|queue| queue.iter().any(|dispatch| dispatch.id == receipt))
@@ -379,9 +385,12 @@ impl Journal {
         Ok(self.read_checked()?.turns.remove(conversation))
     }
 
-    /// An unreadable journal is different from a turn whose saved entry was removed.
-    pub(crate) fn pending_matches(&self, conversation: &str, turn: &str) -> std::io::Result<bool> {
-        Ok(self.read_checked()?.turns.get(conversation).is_some_and(|pending| pending.turn == turn))
+    /// Checked under the conversation turn lock. The last admission survives completion or
+    /// Stop; a stopped predecessor can still catch up if no replacement took ownership.
+    pub(crate) fn owns_late_handoff(&self, conversation: &str, turn: &str, stopped: bool) -> std::io::Result<bool> {
+        let state = self.read_checked()?;
+        let still_latest = state.turn_ledger.latest_turns.get(conversation).is_none_or(|latest| latest == turn);
+        Ok(still_latest && (stopped || state.turns.get(conversation).is_some_and(|pending| pending.turn == turn)))
     }
 
     /// Conversations with a turn recorded as in progress.
@@ -513,7 +522,7 @@ impl JournalState {
     fn remember_peer_receipts(&mut self, conversation: &str, dispatches: &Dispatches) {
         let mut receipts = dispatches.values().flatten().filter(|dispatch| dispatch.is_peer_receipt()).peekable();
         if receipts.peek().is_some() {
-            self.peer_receipt_dispatches.admissions.entry(conversation.into()).or_default()
+            self.turn_ledger.admissions.entry(conversation.into()).or_default()
                 .extend(receipts.map(|dispatch| dispatch.id.clone()));
         }
     }
@@ -575,6 +584,36 @@ mod tests {
         let saved = journal.pending("c").unwrap();
         assert_eq!(saved.turn, next.turn);
         assert_eq!(saved.dispatch_start, Some(1));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_admission_leaves_late_ownership_and_the_previous_turn_intact() {
+        let path = temp();
+        let backup = path.with_extension("previous");
+        let journal = Journal::load(path.clone());
+        let previous = Pending::new("c", vec!["gpt".into()], 1);
+        journal.begin(previous.clone());
+        let next = Pending::new("c", vec!["gpt".into()], 1);
+        journal.before_handoff_save_for_test({
+            let path = path.clone();
+            let backup = backup.clone();
+            move || {
+                std::fs::rename(&path, &backup).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+        });
+        assert!(journal.begin_scoped(next.clone(), Some(&previous.turn)).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+
+        assert_eq!(journal.pending("c"), Some(previous.clone()));
+        assert!(journal.owns_late_handoff("c", &previous.turn, false).unwrap());
+        assert!(!journal.owns_late_handoff("c", &next.turn, true).unwrap());
+        journal.begin_scoped(next.clone(), Some(&previous.turn)).unwrap();
+        journal.finish("c", &next.turn);
+        assert!(!journal.owns_late_handoff("c", &previous.turn, true).unwrap());
+        assert!(journal.owns_late_handoff("c", &next.turn, true).unwrap());
         let _ = std::fs::remove_file(path);
     }
 

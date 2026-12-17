@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -296,26 +296,7 @@ enum TurnProbe {
 /// Held while this process runs a conversation's AIs. The operating system releases it when the
 /// file is closed, so a quit or crash can never leave a conversation locked.
 pub struct TurnLock {
-    file: fs::File,
-}
-
-impl TurnLock {
-    /// Remembers the owner across unlocks so a late predecessor can detect a replacement that
-    /// already finished or was stopped. A probe acquires the OS lock without changing ownership.
-    pub(crate) fn record_turn(&self, turn: &str) -> std::io::Result<()> {
-        let mut file = &self.file;
-        file.rewind()?;
-        file.write_all(turn.as_bytes())?;
-        file.set_len(turn.len() as u64)
-    }
-
-    pub(crate) fn turn_replaced(&self, turn: &str) -> std::io::Result<bool> {
-        let mut file = &self.file;
-        file.rewind()?;
-        let mut owner = String::new();
-        file.take(128).read_to_string(&mut owner)?;
-        Ok(!owner.is_empty() && owner != turn)
-    }
+    _file: fs::File,
 }
 
 #[derive(Debug)]
@@ -369,7 +350,7 @@ impl Store {
     pub fn try_turn_lock(&self, id: &str) -> Option<TurnLock> {
         Self::check(id).ok()?;
         match self.probe_turn_lock(id) {
-            TurnProbe::Free(file) => Some(TurnLock { file }),
+            TurnProbe::Free(file) => Some(TurnLock { _file: file }),
             TurnProbe::Held | TurnProbe::Unknown => None,
         }
     }
@@ -382,7 +363,7 @@ impl Store {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            let Ok(file) = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path) else {
+            let Ok(file) = OpenOptions::new().create(true).truncate(false).write(true).open(&path) else {
                 continue;
             };
             match file.try_lock() {
