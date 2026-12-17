@@ -932,10 +932,13 @@ async fn send_message(
     rounds: u32,
     interrupt: Option<bool>,
     attachments: Option<Vec<attach::Attachment>>,
+    use_local_fallback: Option<bool>,
 ) -> Result<Event, String> {
     // `interrupt` is accepted from older UIs and ignored: sending never interrupts.
     let _ = interrupt;
-    state.engine.send_with(&id, &text, attachments.unwrap_or_default(), targets, rounds)
+    state.engine.send_from_composer(
+        &id, &text, attachments.unwrap_or_default(), targets, rounds, use_local_fallback.unwrap_or(false),
+    )
 }
 
 /// Saves files (chosen, or dropped on the window) for the next message in `id`.

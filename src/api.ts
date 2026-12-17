@@ -807,8 +807,10 @@ const appApi = {
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
-  send: (id: string, text: string, targets: string[], rounds: number, interrupt = false, attachments: Attachment[] = []) =>
-    invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments }),
+  send: (
+    id: string, text: string, targets: string[], rounds: number,
+    interrupt = false, attachments: Attachment[] = [], useLocalFallback?: boolean,
+  ) => invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments, useLocalFallback }),
   /** Saves files (by path) for the next message; Consilium keeps its own copies. */
   attachFiles: (id: string, paths: string[]) => invoke<Attachment[]>("attach_files", { id, paths }),
   /** Saves pasted file contents (a screenshot, say) for the next message. */

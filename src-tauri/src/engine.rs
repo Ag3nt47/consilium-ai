@@ -378,6 +378,18 @@ impl Engine {
         self.send_via(id, text, attachments, targets, rounds, None)
     }
 
+    pub(crate) fn send_from_composer(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        targets: Vec<String>,
+        rounds: u32,
+        use_local_fallback: bool,
+    ) -> Result<Event, String> {
+        self.submit(id, text, attachments, targets, rounds, None, None, DeliveryContext::default(), use_local_fallback)
+    }
+
     pub fn send_via(
         self: &Arc<Self>,
         id: &str,
@@ -446,6 +458,22 @@ impl Engine {
         source_event: Option<&str>,
         context: DeliveryContext,
     ) -> Result<Event, String> {
+        self.submit(id, text, attachments, targets, rounds, via, source_event, context, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        targets: Vec<String>,
+        rounds: u32,
+        via: Option<&str>,
+        source_event: Option<&str>,
+        context: DeliveryContext,
+        use_local_fallback: bool,
+    ) -> Result<Event, String> {
         if crate::peer_sync::is_mirror(id) {
             // Another computer owns this conversation: it records the message and answers.
             if context.signal_group.is_some() {
@@ -491,9 +519,10 @@ impl Engine {
         let all_members = targets.len() == config.members.len() && targets.iter().all(|id| config.members.contains(id));
         let mixed_tiers = targets.iter().any(|id| agents::is_local_id(id))
             && targets.iter().any(|id| !agents::is_local_id(id));
-        // A local-only subset is an explicit selection. Mixed tiers and full-council
-        // sends can choose a single standby when their clouds are unavailable.
-        let rank_fallback = targets.len() > 1 && (all_members || mixed_tiers || context.signal_group.is_some());
+        // The composer remembers whole-council selection when quota or power removes Ask chips.
+        // Mixed tiers and whole-council sends can choose one standby when clouds are unavailable.
+        let rank_fallback = use_local_fallback
+            || (targets.len() > 1 && (all_members || mixed_tiers || context.signal_group.is_some()));
         // AIs switched off in this chat aren't asked, even when @mentioned.
         let off = crate::switched::off(self.store.dir(), id);
         let stopped: Vec<String> = targets.iter().filter(|t| off.contains(t)).cloned().collect();

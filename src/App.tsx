@@ -73,7 +73,7 @@ import { updateControl } from "./update-control.mjs";
 import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
 import { installHoverTips } from "./tooltip";
 import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX, wrappedFocusIndex } from "./feature-request.mjs";
-import { composerRoundCount, composerTargetIds } from "./composer-routing.mjs";
+import { composerRoundCount, composerTargetIds, isFullCouncilSelection } from "./composer-routing.mjs";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
 import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
@@ -3474,13 +3474,19 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localOfflineKey, targetSelectionKey]);
   // Exclude offline local models even before their saved selection has been reconciled.
-  const composerTargets = () => composerTargetIds(
-    members.map((member) => member.id),
-    targets,
-    true,
-    members.filter(isExhausted).map((member) => member.id),
-    localOfflineIds,
-  );
+  const composerTargets = () => {
+    const memberIds = members.map((member) => member.id);
+    return {
+      to: composerTargetIds(
+        memberIds,
+        targets,
+        true,
+        members.filter(isExhausted).map((member) => member.id),
+        localOfflineIds,
+      ),
+      useLocalFallback: isFullCouncilSelection(memberIds, targets, autoOff.current, autoLocalOff.current),
+    };
+  };
   const composerRounds = () => composerRoundCount(prefs.showComposerTools, discuss, rounds);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
 
@@ -3543,9 +3549,11 @@ export default function App() {
     // If the app's engine doesn't answer, say so instead of leaving the box empty and silent.
     const slow = window.setTimeout(() => setError("Your message is taking unusually long to send. It will appear here once Consilium accepts it."), 15000);
     try {
-      const to = composerTargets();
+      const { to, useLocalFallback } = composerTargets();
       ownSendRef.current = true;
-      const message = await api.send(id, withPersona(text, prefs.showComposerTools ? persona : ""), to, composerRounds(), false, files);
+      const message = await api.send(
+        id, withPersona(text, prefs.showComposerTools ? persona : ""), to, composerRounds(), false, files, useLocalFallback,
+      );
       showSentMessage(message);
       setError((e) => (e?.startsWith("Your message is taking") ? null : e));
     } catch (e) {
@@ -3560,10 +3568,10 @@ export default function App() {
 
   async function launchModule(prompt: string, attachments: Attachment[]) {
     if (!current) throw new Error("open a conversation first");
-    const to = composerTargets();
+    const { to, useLocalFallback } = composerTargets();
     ownSendRef.current = true;
     try {
-      await api.send(current, prompt, to, composerRounds(), false, attachments);
+      await api.send(current, prompt, to, composerRounds(), false, attachments, useLocalFallback);
     } catch (error) {
       ownSendRef.current = false;
       throw error;
@@ -3781,9 +3789,9 @@ export default function App() {
   sendTextRef.current = (text: string) => {
     if (!current) return;
     setHeard("");
-    const to = composerTargets();
+    const { to, useLocalFallback } = composerTargets();
     ownSendRef.current = true;
-    api.send(current, text, to, composerRounds()).then(showSentMessage).catch((e) => setError(String(e)));
+    api.send(current, text, to, composerRounds(), false, [], useLocalFallback).then(showSentMessage).catch((e) => setError(String(e)));
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
@@ -3881,8 +3889,9 @@ export default function App() {
     try {
       if (always) setCouncil(await api.saveApproval(request));
       const selected = composerTargets();
-      const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, decisionText(request, approved), to, composerRounds());
+      const direct = members.some((member) => member.id === requester);
+      const to = direct ? [requester] : selected.to;
+      await api.send(current, decisionText(request, approved), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -3902,8 +3911,9 @@ export default function App() {
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
       const selected = composerTargets();
-      const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, responseText(request, response), to, composerRounds());
+      const direct = members.some((member) => member.id === requester);
+      const to = direct ? [requester] : selected.to;
+      await api.send(current, responseText(request, response), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
     } catch (e) {
       setError(String(e));
       throw e;
@@ -4558,6 +4568,7 @@ export default function App() {
 
   const toggleTarget = (id: string) => {
     autoOff.current.delete(id);
+    autoLocalOff.current.delete(id);
     setTargets((t) => (t.includes(id) ? t.filter((x) => x !== id) : [...t, id]));
   };
 
