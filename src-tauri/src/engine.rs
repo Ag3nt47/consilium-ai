@@ -891,6 +891,9 @@ impl Engine {
         } else if require_saved {
             saved.map_err(|error| format!("couldn't persist the linked Signal receipt dispatch: {error}"))?;
         }
+        if let Err(error) = lock.record_turn(&pending.turn) {
+            eprintln!("couldn't record council turn ownership: {error}");
+        }
         let turn = council::Turn {
             conversation: pending.conversation.clone(),
             targets: pending.targets.clone(),
@@ -969,9 +972,11 @@ impl Engine {
             return;
         }
         let Some(lock) = self.store.try_turn_lock(&conv) else { return };
-        // Another owner can take these messages and stop their turn before we regain the lock.
-        // Only the owner of the saved predecessor can finish this late handoff.
-        if !stopped && journaled && self.journal.pending_matches(&conv, &pending.turn).is_ok_and(|matches| !matches) {
+        // A different owner can take this work and stop before we regain the lock. Its
+        // ownership remains visible even after both stopped turns have removed their journals.
+        if lock.turn_replaced(&pending.turn).unwrap_or(false)
+            || (!stopped && journaled && self.journal.pending_matches(&conv, &pending.turn).is_ok_and(|matches| !matches))
+        {
             return;
         }
 
@@ -2859,6 +2864,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn late_catch_up_does_not_restart_a_signal_request_another_owner_stopped() {
+        late_catch_up_respects_a_replacement_stop(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_catch_up_does_not_restart_a_stopped_replacement_when_both_owners_stopped() {
+        late_catch_up_respects_a_replacement_stop(true).await;
+    }
+
+    async fn late_catch_up_respects_a_replacement_stop(stop_first: bool) {
         let dir = std::env::temp_dir().join(format!("consilium-late-catch-up-stop-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
@@ -2893,6 +2907,16 @@ mod tests {
                 wait_for_stop.recv_timeout(Duration::from_secs(5)).unwrap();
             }
         }));
+        let first_stop = if stop_first {
+            let token = app.running.lock().unwrap()[&conversation].token.clone();
+            let app = app.clone();
+            let conversation = conversation.clone();
+            let stopping = tokio::spawn(async move { app.stop_and_wait(&conversation).await });
+            tokio::time::timeout(Duration::from_secs(5), token.cancelled()).await.unwrap();
+            Some(stopping)
+        } else {
+            None
+        };
         first_gate.release.notify_one();
         let second = tokio::time::timeout(Duration::from_secs(5), second).await.unwrap().unwrap();
         tokio::time::timeout(Duration::from_secs(5), other_gate.entered.notified()).await.unwrap();
@@ -2909,9 +2933,16 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), first_task).await.unwrap().unwrap();
         assert!(!app.busy(&conversation));
         assert!(!app.journal.has_pending(&conversation));
+        if let Some(stopping) = first_stop {
+            assert!(tokio::time::timeout(Duration::from_secs(5), stopping).await.unwrap().unwrap());
+        }
         let events = app.store.load(&conversation).unwrap();
-        assert!(events.iter().any(|event| event.sender == "gpt" && event.trigger.as_deref() == Some(first.id.as_str())));
-        assert!(events.iter().any(|event| event.sender == "gpt" && event.text.starts_with("Stopped ")));
+        let first_replied = events.iter().any(|event| {
+            event.sender == "gpt" && event.trigger.as_deref() == Some(first.id.as_str())
+        });
+        assert_eq!(first_replied, !stop_first);
+        assert_eq!(events.iter().filter(|event| event.sender == "gpt" && event.text.starts_with("Stopped ")).count(),
+            if stop_first { 2 } else { 1 });
         assert!(!events.iter().any(|event| event.trigger.as_deref() == Some(second.id.as_str())));
         let _ = std::fs::remove_dir_all(dir);
     }
