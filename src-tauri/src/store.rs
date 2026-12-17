@@ -52,6 +52,12 @@ pub fn rename_into_place(tmp: &Path, path: &Path) -> std::io::Result<()> {
 /// temporary name is unique to this write, so the app and the terminal saving the same file at
 /// once can't take each other's temporary file away.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_synced_with(path, data, replace_file)
+}
+
+fn write_synced_with(
+    path: &Path, data: &[u8], replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!("{name}.{}-{}.tmp", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]));
     let written = (|| {
@@ -61,7 +67,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         // after a save, and an unflushed file could come back as zeros.
         f.sync_all()
     })();
-    if let Err(e) = written.and_then(|_| replace_file(&tmp, path)) {
+    if let Err(e) = written.and_then(|_| replace(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -398,6 +404,39 @@ impl Store {
         text.trim().parse::<u64>().is_ok_and(|t| t >= since)
     }
 
+    fn stopped_peer_receipts_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.stopped-peer-receipts.json"))
+    }
+
+    /// Records the exact local peer receipts cancelled by Stop, even if the turn journal is unavailable.
+    pub(crate) fn record_stopped_peer_receipts(
+        &self, conversation: &str, receipts: impl IntoIterator<Item = String>,
+    ) -> Result<(), String> {
+        let mut receipts = receipts.into_iter().peekable();
+        if receipts.peek().is_none() {
+            return Ok(());
+        }
+        let _lock = self.lock_metadata(conversation)?;
+        let mut stopped = self.stopped_peer_receipts(conversation)?;
+        let previous_count = stopped.len();
+        stopped.extend(receipts);
+        if stopped.len() == previous_count {
+            return Ok(());
+        }
+        let data = serde_json::to_vec(&stopped).map_err(|error| error.to_string())?;
+        write_synced_with(&self.stopped_peer_receipts_path(conversation), &data, rename_into_place)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn stopped_peer_receipts(&self, conversation: &str) -> Result<HashSet<String>, String> {
+        Self::check(conversation)?;
+        match fs::read(self.stopped_peer_receipts_path(conversation)) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|error| error.to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     /// Size of the conversation's log, to notice cheaply when another process has added to it.
     pub fn log_len(&self, id: &str) -> u64 {
         fs::metadata(self.log_path(id)).map(|m| m.len()).unwrap_or(0)
@@ -610,6 +649,7 @@ impl Store {
         let _ = fs::remove_file(self.turn_lock_path(id));
         let _ = fs::remove_file(self.append_lock_path(id));
         let _ = fs::remove_file(self.stop_path(id));
+        let _ = fs::remove_file(self.stopped_peer_receipts_path(id));
         let _ = fs::remove_dir_all(self.files_dir(id));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks.json")));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks-reassignment.json")));
@@ -1761,6 +1801,30 @@ mod tests {
         assert!(!s.take_stop_request(&c.id, 0), "and used up");
         s.request_stop(&c.id).unwrap();
         assert!(s.take_stop_request(&c.id, 0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stopped_peer_receipts_survive_the_stop_request_and_merge_across_store_handles() {
+        let (store, dir) = temp_store();
+        let conversation = store.create("Stopped receipts").unwrap().id;
+        let path = store.stopped_peer_receipts_path(&conversation);
+        store.record_stopped_peer_receipts(&conversation, []).unwrap();
+        assert!(!path.exists());
+
+        store.request_stop(&conversation).unwrap();
+        store.record_stopped_peer_receipts(&conversation, ["first".into()]).unwrap();
+        assert!(store.take_stop_request(&conversation, 0));
+        let reopened = Store::new(dir.clone()).unwrap();
+        reopened.record_stopped_peer_receipts(&conversation, ["first".into(), "second".into()]).unwrap();
+        let stopped = store.stopped_peer_receipts(&conversation).unwrap();
+        assert_eq!(stopped, HashSet::from(["first".into(), "second".into()]));
+
+        let before = fs::read(&path).unwrap();
+        store.record_stopped_peer_receipts(&conversation, stopped).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        store.delete(&conversation).unwrap();
+        assert!(reopened.stopped_peer_receipts(&conversation).unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
