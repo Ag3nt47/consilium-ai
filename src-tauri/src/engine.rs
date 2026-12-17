@@ -167,8 +167,9 @@ async fn wait_for_agent_slot(
 }
 
 enum DeferredPeerReceipt {
-    // A live council or another process may already have taken responsibility for it.
+    // A local join succeeded, or the other owner retired its turn before our retry.
     InFlight,
+    WaitingForOwner(Event),
     InitialFailure(Event),
     AuthenticatedReplay(Event),
 }
@@ -176,13 +177,13 @@ enum DeferredPeerReceipt {
 impl DeferredPeerReceipt {
     fn retry_on_owner(&self) -> Option<&Event> {
         match self {
-            Self::InitialFailure(event) | Self::AuthenticatedReplay(event) => Some(event),
+            Self::WaitingForOwner(event) | Self::InitialFailure(event) | Self::AuthenticatedReplay(event) => Some(event),
             Self::InFlight => None,
         }
     }
 
     fn deferred_here(&self) -> bool {
-        matches!(self, Self::InFlight | Self::InitialFailure(_))
+        matches!(self, Self::InFlight | Self::WaitingForOwner(_) | Self::InitialFailure(_))
     }
 }
 
@@ -261,16 +262,16 @@ impl Engine {
             return Ok(());
         }
         let mut running = self.running.lock().unwrap();
-        let pending_retry = {
+        let (pending_retry, waiting_for_owner) = {
             let mut deferred = self.deferred_peer_receipts.lock().unwrap();
             if from_watcher && deferred.get(&event.id).and_then(DeferredPeerReceipt::retry_on_owner).is_none() {
                 return Ok(());
             }
             // A persisted, authenticated peer replay may only be offered once at startup. Keep
             // its retry data if another turn or a temporary I/O failure prevents admission.
-            deferred.entry(event.id.clone())
-                .or_insert_with(|| DeferredPeerReceipt::AuthenticatedReplay(event.clone()))
-                .deferred_here()
+            let receipt = deferred.entry(event.id.clone())
+                .or_insert_with(|| DeferredPeerReceipt::AuthenticatedReplay(event.clone()));
+            (receipt.deferred_here(), matches!(receipt, DeferredPeerReceipt::WaitingForOwner(_)))
         };
         if self.journal.peer_receipt_dispatched(conversation, &event.id) {
             self.deferred_peer_receipts.lock().unwrap().remove(&event.id);
@@ -318,13 +319,20 @@ impl Engine {
             // while the initial admission is still in progress.
             return Err("The linked Signal receipt is waiting for durable dispatch.".into());
         }
-        // Startup still resumes its recorded turn in order. A known first-admission failure
-        // can retry on this owner: begin_from will save the exact receipt with any unfinished
-        // Signal work from the idle predecessor while we hold the conversation lock.
-        if self.journal.pending(conversation).is_some_and(|previous| {
-            !pending_retry || previous.dispatch_start.is_none()
-        }) {
-            return Err("The linked receipt is waiting for the saved council turn to resume.".into());
+        // An authorized retry can recover an idle predecessor with exact Signal scopes. Legacy
+        // entries still need their normal resumption because they have no dispatch boundary.
+        match self.journal.pending_checked(conversation).map_err(|error| error.to_string())? {
+            Some(previous) if previous.dispatch_start.is_none() => {
+                return Err("The linked receipt is waiting for the saved council turn to resume.".into());
+            }
+            None if from_watcher && waiting_for_owner => {
+                // The other owner disposed of its turn. Do not automatically revive work it may
+                // have stopped after admitting it in memory. A saved predecessor proves recovery
+                // is still needed; the durable admission and exact reply checks above win first.
+                self.deferred_peer_receipts.lock().unwrap().insert(event.id.clone(), DeferredPeerReceipt::InFlight);
+                return Ok(());
+            }
+            _ => {}
         }
         let cursor = events.last().map_or(saved.seq, |event| event.seq);
         let mut pending = Pending::for_event(conversation, targets, 1, saved);
@@ -557,7 +565,9 @@ impl Engine {
                                 self.mine.lock().unwrap().remove(&event.id);
                             }
                             if require_saved && !self.journal.peer_receipt_dispatched(id, &event.id) {
-                                self.deferred_peer_receipts.lock().unwrap().insert(event.id.clone(), DeferredPeerReceipt::InFlight);
+                                self.deferred_peer_receipts.lock().unwrap().insert(
+                                    event.id.clone(), DeferredPeerReceipt::WaitingForOwner(event.clone()),
+                                );
                                 return Err("The linked Signal receipt is waiting for the other process to save its dispatch.".into());
                             }
                             return Ok(event);
@@ -2896,16 +2906,13 @@ mod tests {
         let first_task = tokio::spawn(tasks.try_recv().unwrap());
         tokio::time::timeout(Duration::from_secs(5), first_gate.entered.notified()).await.unwrap();
 
-        let (dispatched, second) = tokio::sync::oneshot::channel();
+        let (released, first_idle) = tokio::sync::oneshot::channel();
         let (resume_first, wait_for_stop) = std::sync::mpsc::channel();
-        *idle.at_release.lock().unwrap() = Some(Box::new({
-            let other = other.clone();
-            let conversation = conversation.clone();
-            move || {
-                let second = other.send_signal_message(&conversation, "Group B", vec![], targets, "B=").unwrap();
-                dispatched.send(second).unwrap();
+        *idle.at_release.lock().unwrap() = Some(Box::new(move || {
+            tokio::task::block_in_place(|| {
+                released.send(()).unwrap();
                 wait_for_stop.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
+            });
         }));
         let first_stop = if stop_first {
             let token = app.running.lock().unwrap()[&conversation].token.clone();
@@ -2918,7 +2925,8 @@ mod tests {
             None
         };
         first_gate.release.notify_one();
-        let second = tokio::time::timeout(Duration::from_secs(5), second).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), first_idle).await.unwrap().unwrap();
+        let second = other.send_signal_message(&conversation, "Group B", vec![], targets, "B=").unwrap();
         tokio::time::timeout(Duration::from_secs(5), other_gate.entered.notified()).await.unwrap();
         let other_cancel = other.running.lock().unwrap()[&conversation].token.clone();
         assert!(other.stop(&conversation));
@@ -2982,6 +2990,16 @@ mod tests {
         recover_failed_catch_up_handoff(HandoffRetry::OwnerWatch).await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn owner_watcher_recovers_an_older_replay_alongside_a_saved_signal_predecessor() {
+        recover_failed_catch_up_handoff(HandoffRetry::StartupReplayWatch).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn owner_watcher_recovers_a_receipt_the_other_process_could_not_save() {
+        recover_failed_catch_up_handoff(HandoffRetry::RemoteOwnerWatch).await;
+    }
+
     enum HandoffRetry {
         Restart,
         Signal,
@@ -2990,6 +3008,35 @@ mod tests {
         CouncilNote,
         PeerReceipt,
         OwnerWatch,
+        StartupReplayWatch,
+        RemoteOwnerWatch,
+    }
+
+    fn defer_test_peer_receipt(app: &Arc<Engine>, conversation: &str, targets: Vec<String>) -> (Event, String) {
+        let peer_command = uuid::Uuid::new_v4().to_string();
+        let root = app.store.append_human_with_context(
+            conversation, vec![], "Group C command request", vec![], Some("Signal"), None,
+            DeliveryContext { trigger: None, signal_group: Some("C=".into()) },
+        ).unwrap();
+        let suggestion = app.store.append_imported_with_trigger(
+            conversation, "gpt", "message", vec![], "Command suggestion", Some("Mac".into()),
+            Some(format!("ev:peer/{peer_command}")), Some(root.id.clone()), None,
+        ).unwrap();
+        let report = crate::runcmd::report("ChatGPT", &peer_command, 0, &crate::runcmd::Outcome {
+            code: Some(0), output: "checked".into(), elapsed: Duration::ZERO, timed_out: false,
+        }, false);
+        let source = format!("ev:peer/result-{peer_command}");
+        let failure = app.send_with_delivery_context(
+            conversation, &report, vec![], targets, 1, Some("Mac"), Some(&source),
+            DeliveryContext { trigger: Some(suggestion.id.clone()), signal_group: None },
+        ).unwrap_err();
+        let receipt = app.store.load(conversation).unwrap().into_iter()
+            .find(|event| event.source_event.as_deref() == Some(source.as_str())).unwrap();
+        assert_eq!(receipt.trigger.as_deref(), Some(suggestion.id.as_str()));
+        assert_eq!(suggestion.trigger.as_deref(), Some(root.id.as_str()));
+        assert_eq!(root.signal_group.as_deref(), Some("C="));
+        assert!(!app.journal.peer_receipt_dispatched(conversation, &receipt.id));
+        (receipt, failure)
     }
 
     async fn recover_failed_catch_up_handoff(retry: HandoffRetry) {
@@ -3029,6 +3076,17 @@ mod tests {
             )
             .unwrap();
 
+        let remote = matches!(retry, HandoffRetry::RemoteOwnerWatch)
+            .then(|| manual_echo_engine(&dir, Arc::new(Echo { delay: 1 })));
+        let remote_receipt = remote.as_ref().map(|remote| {
+            let (receipt, failure) = defer_test_peer_receipt(remote, &conversation, targets.clone());
+            assert!(failure.contains("waiting for the other process"));
+            assert!(matches!(
+                remote.deferred_peer_receipts.lock().unwrap().get(&receipt.id),
+                Some(DeferredPeerReceipt::WaitingForOwner(_))
+            ));
+            receipt
+        });
         let turns_path = dir.join("turns.json");
         let backup = dir.join("turns-before-failed-handoff.json");
         app.journal.before_handoff_save_for_test({
@@ -3057,30 +3115,9 @@ mod tests {
             "a worker ran even though its replacement journal was not durable"
         );
 
-        let mirrored_receipt = if matches!(retry, HandoffRetry::PeerReceipt | HandoffRetry::OwnerWatch) {
-            let peer_command = uuid::Uuid::new_v4().to_string();
-            let root = app.store.append_human_with_context(
-                &conversation, vec![], "Group C command request", vec![], Some("Signal"), None,
-                DeliveryContext { trigger: None, signal_group: Some("C=".into()) },
-            ).unwrap();
-            let suggestion = app.store.append_imported_with_trigger(
-                &conversation, "gpt", "message", vec![], "Command suggestion", Some("Mac".into()),
-                Some(format!("ev:peer/{peer_command}")), Some(root.id.clone()), None,
-            ).unwrap();
-            let report = crate::runcmd::report("ChatGPT", &peer_command, 0, &crate::runcmd::Outcome {
-                code: Some(0), output: "checked".into(), elapsed: Duration::ZERO, timed_out: false,
-            }, false);
-            let source = format!("ev:peer/result-{peer_command}");
-            let failure = app.send_with_delivery_context(
-                &conversation, &report, vec![], targets.clone(), 1, Some("Mac"), Some(&source),
-                DeliveryContext { trigger: Some(suggestion.id.clone()), signal_group: None },
-            ).unwrap_err();
+        let mirrored_receipt = if matches!(retry, HandoffRetry::PeerReceipt | HandoffRetry::OwnerWatch | HandoffRetry::StartupReplayWatch) {
+            let (receipt, failure) = defer_test_peer_receipt(&app, &conversation, targets.clone());
             assert!(failure.contains("couldn't persist"));
-            let receipt = app.store.load(&conversation).unwrap().into_iter()
-                .find(|event| event.source_event.as_deref() == Some(source.as_str())).unwrap();
-            assert_eq!(receipt.trigger.as_deref(), Some(suggestion.id.as_str()));
-            assert_eq!(suggestion.trigger.as_deref(), Some(root.id.as_str()));
-            assert_eq!(root.signal_group.as_deref(), Some("C="));
             assert!(matches!(
                 app.deferred_peer_receipts.lock().unwrap().get(&receipt.id),
                 Some(DeferredPeerReceipt::InitialFailure(_))
@@ -3088,17 +3125,30 @@ mod tests {
             if matches!(retry, HandoffRetry::PeerReceipt) {
                 assert!(app.recover_peer_receipt_dispatch(&receipt).is_err());
             }
-            assert!(!app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
             assert!(!app.busy(&conversation), "a receipt cannot run or acknowledge while writes fail");
             Some(receipt)
         } else {
-            None
+            remote_receipt
         };
 
+        let app = if matches!(retry, HandoffRetry::StartupReplayWatch) {
+            drop(app);
+            let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+            let receipt = mirrored_receipt.as_ref().unwrap();
+            assert!(restarted.recover_peer_receipt_dispatch(receipt).is_err());
+            assert!(matches!(
+                restarted.deferred_peer_receipts.lock().unwrap().get(&receipt.id),
+                Some(DeferredPeerReceipt::AuthenticatedReplay(_))
+            ));
+            restarted
+        } else {
+            remote.unwrap_or(app)
+        };
         std::fs::remove_dir(&turns_path).unwrap();
         std::fs::rename(&backup, &turns_path).unwrap();
         assert!(app.journal.has_pending(&conversation));
-        let watcher = matches!(retry, HandoffRetry::OwnerWatch).then(|| tokio::spawn(app.clone().watch(false)));
+        let watcher = matches!(retry, HandoffRetry::OwnerWatch | HandoffRetry::StartupReplayWatch | HandoffRetry::RemoteOwnerWatch)
+            .then(|| tokio::spawn(app.clone().watch(false)));
         let (app, third) = match retry {
             HandoffRetry::Restart => {
                 drop(app);
@@ -3136,7 +3186,7 @@ mod tests {
                 app.recover_peer_receipt_dispatch(&receipt).unwrap();
                 (app, Some(receipt))
             }
-            HandoffRetry::OwnerWatch => (app, mirrored_receipt),
+            HandoffRetry::OwnerWatch | HandoffRetry::StartupReplayWatch | HandoffRetry::RemoteOwnerWatch => (app, mirrored_receipt),
         };
         let requests: Vec<_> = [&first, &second].into_iter().chain(third.as_ref()).collect();
         until_scoped_replies_settled(&app, &conversation, &requests).await;

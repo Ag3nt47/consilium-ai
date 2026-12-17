@@ -372,7 +372,11 @@ impl Journal {
     /// Read under the conversation turn lock before a replacement reads its predecessor's
     /// recovery scope. The saved entry can outlive its worker if a handoff write fails.
     pub(crate) fn pending(&self, conversation: &str) -> Option<Pending> {
-        self.read().turns.remove(conversation)
+        self.pending_checked(conversation).ok().flatten()
+    }
+
+    pub(crate) fn pending_checked(&self, conversation: &str) -> std::io::Result<Option<Pending>> {
+        Ok(self.read_checked()?.turns.remove(conversation))
     }
 
     /// An unreadable journal is different from a turn whose saved entry was removed.
