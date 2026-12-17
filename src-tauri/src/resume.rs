@@ -14,6 +14,13 @@ use std::sync::Mutex;
 /// A turn is resumed at most this many times, so one that keeps failing can't loop forever.
 pub const MAX_ATTEMPTS: u32 = 2;
 
+/// The turn handing off work after its workers have finished.
+#[derive(Clone, Copy)]
+pub(crate) struct TurnHandoff<'a> {
+    pub turn: &'a str,
+    pub stopped: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Dispatch {
     pub id: String,
@@ -266,7 +273,8 @@ impl Journal {
 
     fn read_checked(&self) -> std::io::Result<JournalState> {
         match std::fs::read_to_string(&self.path) {
-            Ok(json) => serde_json::from_str(&json).map_err(std::io::Error::other),
+            Ok(json) => serde_json::from_str(&json)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(JournalState::default()),
             Err(error) => Err(error),
         }
@@ -292,52 +300,67 @@ impl Journal {
         saved
     }
 
-    /// Reads the journal fresh from disk, lets `f` change it, and saves it if `f` says it changed,
-    /// all under the lock, so an entry another process wrote meanwhile is never lost.
-    fn update<R>(&self, f: impl FnOnce(&mut HashMap<String, Pending>) -> (R, bool)) -> R {
+    fn update<R: Default>(&self, f: impl FnOnce(&mut HashMap<String, Pending>) -> (R, bool)) -> R {
         self.update_state(|state| f(&mut state.turns))
     }
 
-    fn update_state<R>(&self, f: impl FnOnce(&mut JournalState) -> (R, bool)) -> R {
-        self.update_with_save_result(f).0
+    fn update_state<R: Default>(&self, f: impl FnOnce(&mut JournalState) -> (R, bool)) -> R {
+        self.with_write_lock(|state| Ok(f(state))).unwrap_or_default()
     }
 
-    fn update_with_save_result<R>(
-        &self, f: impl FnOnce(&mut JournalState) -> (R, bool),
-    ) -> (R, std::io::Result<()>) {
+    /// Read, validate and atomically replace the same state under both journal locks.
+    fn with_write_lock<R>(
+        &self, update: impl FnOnce(&mut JournalState) -> std::io::Result<(R, bool)>,
+    ) -> std::io::Result<R> {
         let _busy = self.busy.lock().unwrap();
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.path.with_extension("json.lock"))
-            .and_then(|lock| {
-                lock.lock()?;
-                Ok(lock)
-            });
-        let mut items = self.read();
-        let (r, changed) = f(&mut items);
-        let result = if changed { lock.and_then(|_lock| self.save(&items)) } else { Ok(()) };
-        (r, result)
+            .open(self.path.with_extension("json.lock"))?;
+        lock.lock()?;
+        let mut items = self.read_checked()?;
+        let (result, changed) = update(&mut items)?;
+        if changed {
+            self.save(&items)?;
+        }
+        Ok(result)
     }
 
     #[cfg(test)]
     pub fn begin(&self, p: Pending) {
-        self.begin_scoped(p, None).unwrap();
+        self.begin_scoped(p, None, None).unwrap();
     }
 
-    /// Writes the next turn and any admitted peer receipts in one replacement. When catching up,
-    /// the previous turn stays on disk until that same write installs the replacement.
-    pub(crate) fn begin_scoped(&self, mut p: Pending, previous_turn: Option<&str>) -> std::io::Result<()> {
-        let (prepared, saved) = self.update_with_save_result(|state| {
-            if let Some(previous) = state.turns.get(&p.conversation).filter(|old| old.turn != p.turn) {
+    /// Installs the next turn and its admissions. Worker handoffs can replace only their own
+    /// latest turn, even when Stop already removed its Pending entry.
+    pub(crate) fn begin_scoped(
+        &self,
+        mut p: Pending,
+        previous_turn: Option<&str>,
+        handoff: Option<TurnHandoff<'_>>,
+    ) -> std::io::Result<()> {
+        let saved = self.with_write_lock(|state| {
+            let previous = state.turns.get(&p.conversation);
+            if let Some(handoff) = handoff {
+                let latest = state.turn_ledger.latest_turns.get(&p.conversation).map(String::as_str);
+                let active = previous.map(|pending| pending.turn.as_str());
+                let owns_pending = active == Some(handoff.turn) || (handoff.stopped && active.is_none());
+                if latest != Some(handoff.turn) || !owns_pending {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "the preceding council turn no longer owns the handoff",
+                    ));
+                }
+            }
+            if let Some(previous) = previous.filter(|old| old.turn != p.turn) {
                 if previous_turn == Some(previous.turn.as_str()) {
                     p.inherit_recovery_scope(previous);
                 } else if previous.dispatch_start.is_some() {
-                    return (Err(std::io::Error::new(
+                    return Err(std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
                         "the saved predecessor must be recovered before replacing its dispatches",
-                    )), false);
+                    ));
                 }
             }
             p.remember_dispatches();
@@ -345,16 +368,15 @@ impl Journal {
             state.turn_ledger.latest_turns.insert(p.conversation.clone(), p.turn.clone());
             state.turns.insert(p.conversation.clone(), p);
             #[cfg(test)]
-            if previous_turn.is_some() {
+            if previous_turn.is_some() || handoff.is_some() {
                 if let Some(hook) = self.before_handoff_save.lock().unwrap().take() {
                     hook();
                 }
             }
-            (Ok(()), true)
+            Ok(((), true))
         });
-        let saved = prepared.and(saved);
         #[cfg(test)]
-        if previous_turn.is_some() && saved.is_err() {
+        if (previous_turn.is_some() || handoff.is_some()) && saved.is_err() {
             if let Some(hook) = self.on_failed_handoff_save.lock().unwrap().as_mut() {
                 hook();
             }
@@ -383,14 +405,6 @@ impl Journal {
 
     pub(crate) fn pending_checked(&self, conversation: &str) -> std::io::Result<Option<Pending>> {
         Ok(self.read_checked()?.turns.remove(conversation))
-    }
-
-    /// Checked under the conversation turn lock. The last admission survives completion or
-    /// Stop; a stopped predecessor can still catch up if no replacement took ownership.
-    pub(crate) fn owns_late_handoff(&self, conversation: &str, turn: &str, stopped: bool) -> std::io::Result<bool> {
-        let state = self.read_checked()?;
-        let still_latest = state.turn_ledger.latest_turns.get(conversation).is_none_or(|latest| latest == turn);
-        Ok(still_latest && (stopped || state.turns.get(conversation).is_some_and(|pending| pending.turn == turn)))
     }
 
     /// Conversations with a turn recorded as in progress.
@@ -576,11 +590,11 @@ mod tests {
         let mut next = Pending::new("c", vec!["gpt".into()], 1);
         next.dispatch_start = Some(2);
 
-        let failure = journal.begin_scoped(next.clone(), Some("stale-turn")).unwrap_err();
+        let failure = journal.begin_scoped(next.clone(), Some("stale-turn"), None).unwrap_err();
         assert_eq!(failure.kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(journal.pending("c"), Some(old.clone()));
 
-        journal.begin_scoped(next.clone(), Some(&old.turn)).unwrap();
+        journal.begin_scoped(next.clone(), Some(&old.turn), None).unwrap();
         let saved = journal.pending("c").unwrap();
         assert_eq!(saved.turn, next.turn);
         assert_eq!(saved.dispatch_start, Some(1));
@@ -603,17 +617,63 @@ mod tests {
                 std::fs::create_dir(&path).unwrap();
             }
         });
-        assert!(journal.begin_scoped(next.clone(), Some(&previous.turn)).is_err());
+        let handoff = TurnHandoff { turn: &previous.turn, stopped: false };
+        assert!(journal.begin_scoped(next.clone(), Some(&previous.turn), Some(handoff)).is_err());
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&backup, &path).unwrap();
 
         assert_eq!(journal.pending("c"), Some(previous.clone()));
-        assert!(journal.owns_late_handoff("c", &previous.turn, false).unwrap());
-        assert!(!journal.owns_late_handoff("c", &next.turn, true).unwrap());
-        journal.begin_scoped(next.clone(), Some(&previous.turn)).unwrap();
+        journal.begin_scoped(next.clone(), Some(&previous.turn), Some(handoff)).unwrap();
         journal.finish("c", &next.turn);
-        assert!(!journal.owns_late_handoff("c", &previous.turn, true).unwrap());
-        assert!(journal.owns_late_handoff("c", &next.turn, true).unwrap());
+
+        let late = Pending::new("c", vec!["gpt".into()], 1);
+        let stale = TurnHandoff { turn: &previous.turn, stopped: true };
+        let error = journal.begin_scoped(late.clone(), None, Some(stale)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!journal.has_pending("c"));
+        let no_pending = TurnHandoff { turn: &next.turn, stopped: false };
+        let error = journal.begin_scoped(late.clone(), None, Some(no_pending)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let current = TurnHandoff { turn: &next.turn, stopped: true };
+        journal.begin_scoped(late.clone(), None, Some(current)).unwrap();
+        assert_eq!(journal.pending("c"), Some(late));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_transient_read_failure_cannot_let_a_stopped_turn_replace_a_retired_successor() {
+        let path = temp();
+        let journal = Journal::load(path.clone());
+        let original = Pending::new("c", vec!["gpt".into()], 1);
+        journal.begin(original.clone());
+        journal.finish("c", &original.turn);
+        let replacement = Pending::new("c", vec!["gpt".into()], 1);
+        journal.begin(replacement.clone());
+        journal.finish("c", &replacement.turn);
+        let retired_state = std::fs::read(&path).unwrap();
+
+        // Even a writable file cannot be replaced if its current state could not be read.
+        let unreadable = b"{partial";
+        std::fs::write(&path, unreadable).unwrap();
+        let next = Pending::new("c", vec!["gpt".into()], 1);
+        let failure = journal.begin_scoped(next.clone(), None, None).unwrap_err();
+        assert_eq!(failure.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), unreadable);
+
+        // The journal becomes readable again as the attempted handoff fails. Its latest owner
+        // is still the retired replacement rather than the stale stopped predecessor.
+        journal.on_failed_handoff_save_for_test({
+            let path = path.clone();
+            let retired_state = retired_state.clone();
+            move || std::fs::write(&path, &retired_state).unwrap()
+        });
+        let handoff = TurnHandoff { turn: &original.turn, stopped: true };
+        let failure = journal.begin_scoped(next.clone(), None, Some(handoff)).unwrap_err();
+        assert_eq!(failure.kind(), std::io::ErrorKind::InvalidData);
+        let failure = journal.begin_scoped(next, None, Some(handoff)).unwrap_err();
+        assert_eq!(failure.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read(&path).unwrap(), retired_state);
+        assert!(!journal.has_pending("c"));
         let _ = std::fs::remove_file(path);
     }
 

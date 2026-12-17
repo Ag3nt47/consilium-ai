@@ -15,7 +15,7 @@ use crate::config::{Access, Config};
 use crate::council::{self, Council};
 use crate::memory::{self, Memory};
 use crate::prompt;
-use crate::resume::{Dispatch, Dispatches, Journal, Pending};
+use crate::resume::{Dispatch, Dispatches, Journal, Pending, TurnHandoff};
 use crate::store::{self, DeliveryContext, Event, Store, TurnLock};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -882,7 +882,7 @@ impl Engine {
         mut pending: Pending,
         lock: Arc<TurnLock>,
         cursor: u64,
-        previous_turn: Option<&str>,
+        handoff: Option<TurnHandoff<'_>>,
         require_saved: bool,
     ) -> Result<(), String> {
         // Every start owns the conversation turn lock here. A failed handoff can leave a saved
@@ -892,10 +892,10 @@ impl Engine {
         if let Some(previous) = &previous {
             self.recover_signal_dispatches(&mut pending, Some(previous), Some(cursor))?;
         }
-        let previous_turn = previous.as_ref().map(|previous| previous.turn.as_str()).or(previous_turn);
+        let previous_turn = previous.as_ref().map(|previous| previous.turn.as_str()).or(handoff.map(|owner| owner.turn));
         let host = (self.make_host)(self, &pending);
-        self.journal.begin_scoped(pending.clone(), previous_turn).map_err(|error| {
-            let dispatch = if previous_turn.is_some() || error.kind() == std::io::ErrorKind::WouldBlock {
+        self.journal.begin_scoped(pending.clone(), previous_turn, handoff).map_err(|error| {
+            let dispatch = if handoff.is_some() || previous_turn.is_some() || error.kind() == std::io::ErrorKind::WouldBlock {
                 "the recovered council dispatch"
             } else if require_saved {
                 "the linked Signal receipt dispatch"
@@ -951,8 +951,8 @@ impl Engine {
                     next,
                     live.lock.clone(),
                     cursor,
-                    Some(&pending.turn),
-                    true,
+                    Some(TurnHandoff { turn: &pending.turn, stopped: false }),
+                    false,
                 ) {
                     Ok(()) => return,
                     Err(error) => eprintln!("council catch-up handoff: {error}"),
@@ -982,11 +982,6 @@ impl Engine {
             return;
         }
         let Some(lock) = self.store.try_turn_lock(&conv) else { return };
-        // A different owner can take this work and stop before we regain the lock.
-        // Its atomic admission stays visible after it removes its pending turn.
-        if self.journal.owns_late_handoff(&conv, &pending.turn, stopped).is_ok_and(|owns| !owns) {
-            return;
-        }
 
         let (late, last) = self.sent_elsewhere(&conv, cursor);
         let next = self.pending_for_messages(&conv, &late, pending.rounds);
@@ -996,14 +991,13 @@ impl Engine {
             self.journal.finish(&conv, &pending.turn);
             return;
         }
-        let previous = (!stopped).then_some(pending.turn.as_str());
         if let Err(error) = self.begin_from(
             &mut running,
             next,
             Arc::new(lock),
             last,
-            previous,
-            previous.is_some(),
+            Some(TurnHandoff { turn: &pending.turn, stopped }),
+            false,
         ) {
             eprintln!("late council catch-up handoff: {error}");
         }
