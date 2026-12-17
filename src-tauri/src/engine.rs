@@ -1523,8 +1523,17 @@ don't repeat changes that are already made.",
             // Keep the turn table locked from the repair snapshot until begin. A local send
             // already in progress joins the resulting Council, and cross-process appends beyond
             // this snapshot remain visible to the watcher.
-            let cursor = self.recover_signal_dispatches(&mut p, None, None)
-                .unwrap_or_else(|_| self.store.last_seq(&p.conversation));
+            let cursor = match self.recover_signal_dispatches(&mut p, None, None) {
+                Ok(cursor) => cursor,
+                Err(error) => {
+                    eprintln!("couldn't recover saved council dispatches: {error}");
+                    continue;
+                }
+            };
+            if p.targets.is_empty() && p.extra.is_empty() {
+                self.journal.finish(&p.conversation, &p.turn);
+                continue;
+            }
             if let Err(error) = self.begin(&mut running, p, Arc::new(lock), cursor) {
                 eprintln!("council turn resumption: {error}");
             }
@@ -1537,17 +1546,18 @@ don't repeat changes that are already made.",
         previous: Option<&Pending>,
         through: Option<u64>,
     ) -> Result<u64, String> {
-        if pending.dispatch_start.is_none() && previous.is_none() {
-            return Ok(self.store.last_seq(&pending.conversation));
+        let conversation = pending.conversation.clone();
+        if pending.dispatch_start.is_none() && previous.is_none() && pending.dispatches.is_empty() {
+            return Ok(self.store.last_seq(&conversation));
         }
-        let mut events = self.store.load(&pending.conversation)?;
+        let stopped_receipts = self.store.stopped_peer_receipts(&conversation)?;
+        pending.prune_stopped_peer_receipts(&stopped_receipts);
+        let mut events = self.store.load(&conversation)?;
         if let Some(through) = through {
             // Later appends still belong to the live watcher, including ordinary desktop messages.
             events.truncate(events.partition_point(|event| event.seq <= through));
         }
-        let conversation = pending.conversation.clone();
         let off = crate::switched::off(self.store.dir(), &conversation);
-        let stopped_receipts = self.store.stopped_peer_receipts(&conversation)?;
         let recovered = {
             let mine = self.mine.lock().unwrap();
             pending.recover_signal_dispatches(&events, previous, |event, agent, already_dispatched| {
@@ -1771,7 +1781,23 @@ don't repeat changes that are already made.",
                 let mut c = cursor.lock().unwrap();
                 let (messages, last) = self.sent_elsewhere(conv, *c);
                 let mut all = true;
+                let mut stopped_receipts = None;
                 for m in messages {
+                    if Dispatch::from(&m).is_peer_receipt() {
+                        let receipts = stopped_receipts.get_or_insert_with(|| self.store.stopped_peer_receipts(conv));
+                        match receipts {
+                            Ok(receipts) if receipts.contains(&m.id) => {
+                                *c = m.seq;
+                                continue;
+                            }
+                            Err(_) => {
+                                // Keep this receipt in the scan until its stop state is readable.
+                                all = false;
+                                break;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
                     let targets = self.addressed(m.to.clone(), &m.text);
                     let targets: Vec<String> = targets.into_iter().filter(|t| !crate::switched::is_off(self.store.dir(), conv, t)).collect();
                     if targets.is_empty() {
@@ -3233,6 +3259,81 @@ mod tests {
             code: Some(0), output: "checked".into(), elapsed: Duration::ZERO, timed_out: false,
         }, false);
         (suggestion.id, report)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_does_not_restore_a_stopped_receipt_from_a_surviving_pending_turn() {
+        let dir = std::env::temp_dir().join(format!("consilium-stop-resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        let gate = GateEcho::new();
+        let app = manual_echo_engine(&dir, gate.clone());
+        let conversation = app.store.create("Stopped receipt after restart").unwrap().id;
+        let (suggestion, report) = queued_peer_receipt(&app, &conversation);
+        let receipt = app.send_with_delivery_context(
+            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/saved-stop"),
+            DeliveryContext { trigger: Some(suggestion), signal_group: None },
+        ).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
+        assert!(app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
+        let saved = app.journal.pending(&conversation).unwrap();
+        assert_eq!(saved.dispatches["gpt"][0].id, receipt.id);
+
+        let turns = dir.join("turns.json");
+        let backup = dir.join("turns-before-stop.json");
+        std::fs::rename(&turns, &backup).unwrap();
+        std::fs::create_dir(&turns).unwrap();
+        let token = app.running.lock().unwrap()[&conversation].token.clone();
+        assert!(app.stop(&conversation));
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled()).await.unwrap();
+        assert!(app.store.stopped_peer_receipts(&conversation).unwrap().contains(&receipt.id));
+        gate.release.notify_one();
+        until_idle(&[&app], &conversation).await;
+        std::fs::remove_dir(&turns).unwrap();
+        std::fs::rename(&backup, &turns).unwrap();
+        assert!(app.journal.has_pending(&conversation));
+        drop(app);
+
+        let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+        restarted.resume_interrupted(Some(&conversation));
+        assert!(!restarted.busy(&conversation));
+        assert!(!restarted.journal.has_pending(&conversation));
+        let events = restarted.store.load(&conversation).unwrap();
+        assert!(!events.iter().any(|event| event.trigger.as_deref() == Some(receipt.id.as_str())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_watcher_advances_past_a_stopped_peer_receipt_without_joining_it() {
+        let dir = std::env::temp_dir().join(format!("consilium-stop-watch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        let gate = GateEcho::new();
+        let app = manual_echo_engine(&dir, gate.clone());
+        let conversation = app.store.create("Stopped receipt in live chat").unwrap().id;
+        let (suggestion, report) = queued_peer_receipt(&app, &conversation);
+        let first = app.send(&conversation, "Keep the live turn open", vec!["gpt".into()], 1).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
+        let receipt = app.store.append_human_with_context(
+            &conversation, vec!["gpt".into()], &report, vec![], Some("Mac"), Some("ev:peer/stopped-watch"),
+            DeliveryContext { trigger: Some(suggestion), signal_group: None },
+        ).unwrap();
+        app.store.record_stopped_peer_receipts(&conversation, [receipt.id.clone()]).unwrap();
+
+        let cursor = app.running.lock().unwrap()[&conversation].cursor.clone();
+        let watcher = tokio::spawn(app.clone().watch(false));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while *cursor.lock().unwrap() < receipt.seq {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        watcher.abort();
+        let _ = watcher.await;
+        gate.release.notify_one();
+        until_scoped_replies_settled(&app, &conversation, &[&first]).await;
+        let events = app.store.load(&conversation).unwrap();
+        assert!(!events.iter().any(|event| event.trigger.as_deref() == Some(receipt.id.as_str())));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
