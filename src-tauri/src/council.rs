@@ -73,6 +73,12 @@ pub trait Host: Send + Sync + 'static {
     fn dispatches(&self, _dispatches: &Dispatches) {}
 }
 
+pub(crate) enum JoinResult {
+    Joined,
+    Closed,
+    Deferred(String),
+}
+
 pub struct Turn {
     pub conversation: String,
     /// The AIs the human addressed.
@@ -388,34 +394,39 @@ impl Council {
         Council { shared, first: Mutex::new(who) }
     }
 
-    /// The human said `message` while the turn is running. Nobody is interrupted: every AI gets a
-    /// fresh set of answers, those waiting read it at once, one in the middle of an answer reads it
-    /// as soon as it has finished, and anyone in `targets` who isn't taking part joins in.
-    /// Returns false if the turn has already ended, so the message needs a turn of its own.
-    /// New workers use the process's injected executor, including from synchronous callers.
+    #[cfg(test)]
     pub fn join(&self, message: &Event, targets: &[String], spawn: &crate::engine::Spawn) -> bool {
+        matches!(self.join_with_admission(message, targets, spawn, |_| Ok(())), JoinResult::Joined)
+    }
+
+    /// A human message gives the active council a fresh answer budget. Native Signal receipts
+    /// enter its queue only after their exact dispatches have been committed.
+    pub(crate) fn join_with_admission(
+        &self,
+        message: &Event,
+        targets: &[String],
+        spawn: &crate::engine::Spawn,
+        admit: impl FnOnce(&Dispatches) -> Result<(), String>,
+    ) -> JoinResult {
         let s = &self.shared;
         let mut start = Vec::new();
         {
             let mut st = s.state.lock().unwrap();
             if st.closed || s.cancel.is_cancelled() {
-                return false;
+                return JoinResult::Closed;
             }
-            st.answered.clear();
-            st.extra.clear();
-            st.passed.clear();
-            st.pulled_in = 0;
-            s.host.extra_answers(&st.extra, st.pulled_in);
-            st.paused = false;
-            st.generation += 1;
-            let events = s.store.load(&s.turn.conversation).unwrap_or_default();
-            st.policy_blocked = policy_blocks(&events);
-            st.latest.insert(message.sender.clone(), message.seq);
             let dispatch = Dispatch::from(message);
+            let events = match s.store.load(&s.turn.conversation) {
+                Ok(events) => events,
+                Err(error) if dispatch.is_peer_receipt() => return JoinResult::Deferred(error),
+                Err(_) => Vec::new(),
+            };
             let signal = dispatch.comes_from_signal(&events);
+            let mut proposed = (signal && dispatch.is_peer_receipt()).then(|| st.dispatches.clone());
+            let dispatches = proposed.as_mut().unwrap_or(&mut st.dispatches);
             let mut changed = false;
             for target in targets {
-                let queue = st.dispatches.entry(target.clone()).or_default();
+                let queue = dispatches.entry(target.clone()).or_default();
                 if queue.contains(&dispatch) {
                     continue;
                 }
@@ -428,10 +439,26 @@ impl Council {
                     changed = true;
                 }
             }
-            if changed {
-                if signal && dispatch.is_peer_receipt() {
+            if let Some(proposed) = proposed {
+                if changed {
+                    if let Err(error) = admit(&proposed) {
+                        return JoinResult::Deferred(error);
+                    }
+                    st.dispatches = proposed;
                     st.peer_receipts.insert(dispatch.id.clone());
                 }
+                changed = false;
+            }
+            st.answered.clear();
+            st.extra.clear();
+            st.passed.clear();
+            st.pulled_in = 0;
+            s.host.extra_answers(&st.extra, st.pulled_in);
+            st.paused = false;
+            st.generation += 1;
+            st.policy_blocked = policy_blocks(&events);
+            st.latest.insert(message.sender.clone(), message.seq);
+            if changed {
                 s.host.dispatches(&st.dispatches);
             }
             // A human message always supersedes every external wait in this conversation. Keep
@@ -454,7 +481,7 @@ impl Council {
             spawn(Box::pin(worker(s.clone(), t, Some(message.seq.saturating_sub(1)))));
         }
         s.wake.notify_waiters();
-        true
+        JoinResult::Joined
     }
 
     /// Records exact native receipts before stopping. The generation lock prevents a new

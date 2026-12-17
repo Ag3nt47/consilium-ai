@@ -410,6 +410,7 @@ impl Journal {
             })
     }
 
+    #[cfg(test)]
     pub(crate) fn has_pending(&self, conversation: &str) -> bool {
         self.read().turns.contains_key(conversation)
     }
@@ -472,18 +473,47 @@ impl Journal {
 
     /// Saves the pending request before its worker proceeds. A superseded turn cannot rewrite
     /// the provenance of a later turn in the same conversation.
-    pub(crate) fn dispatches(&self, conversation: &str, turn: &str, dispatches: &Dispatches) {
-        self.update_state(|state| match state.turns.get_mut(conversation).filter(|p| p.turn == turn) {
+    pub(crate) fn dispatches(
+        &self,
+        conversation: &str,
+        turn: &str,
+        dispatches: &Dispatches,
+    ) -> std::io::Result<()> {
+        self.save_dispatches(conversation, turn, dispatches, false)
+    }
+
+    pub(crate) fn admit_peer_dispatches(
+        &self,
+        conversation: &str,
+        turn: &str,
+        dispatches: &Dispatches,
+    ) -> std::io::Result<()> {
+        self.save_dispatches(conversation, turn, dispatches, true)
+    }
+
+    fn save_dispatches(
+        &self,
+        conversation: &str,
+        turn: &str,
+        dispatches: &Dispatches,
+        reset_budget: bool,
+    ) -> std::io::Result<()> {
+        self.with_write_lock(|state| match state.turns.get_mut(conversation).filter(|p| p.turn == turn) {
             Some(p) if p.dispatches != *dispatches => {
                 p.dispatches.clone_from(dispatches);
                 p.remember_dispatches();
+                if reset_budget {
+                    p.extra.clear();
+                    p.pulled_in = 0;
+                }
                 let mut new_targets: Vec<_> = dispatches.keys().filter(|id| !p.targets.contains(id)).cloned().collect();
                 new_targets.sort();
                 p.targets.extend(new_targets);
                 state.remember_peer_receipts(conversation, dispatches);
-                ((), true)
+                Ok(((), true))
             }
-            _ => ((), false),
+            Some(_) => Ok(((), false)),
+            None => Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "the active council turn was replaced")),
         })
     }
 

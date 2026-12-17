@@ -12,7 +12,7 @@
 use crate::agents::{self, Agent};
 use crate::bench::{self, Bench};
 use crate::config::{Access, Config};
-use crate::council::{self, Council};
+use crate::council::{self, Council, JoinResult};
 use crate::memory::{self, Memory};
 use crate::prompt;
 use crate::resume::{Dispatch, Dispatches, Journal, Pending, TurnHandoff};
@@ -530,13 +530,24 @@ impl Engine {
                 Some(r) if tried.as_deref() != Some(r.turn.as_str()) => {
                     let (council, turn) = (r.council.clone(), r.turn.clone());
                     drop(running);
-                    if council.join(&event, &targets, self.spawn.as_ref()) {
-                        self.journal.join(id, &turn, &targets);
-                        if require_saved && !self.journal.peer_receipt_dispatched(id, &event.id) {
-                            self.deferred_peer_receipts.lock().unwrap().insert(event.id.clone(), DeferredPeerReceipt::InFlight);
-                            return Err("The linked Signal receipt is waiting for durable dispatch.".into());
+                    match self.join_turn(&council, id, &turn, &event, &targets) {
+                        JoinResult::Joined => {
+                            if require_saved && !self.journal.peer_receipt_dispatched(id, &event.id) {
+                                self.deferred_peer_receipts.lock().unwrap().insert(event.id.clone(), DeferredPeerReceipt::InFlight);
+                                return Err("The linked Signal receipt is waiting for durable dispatch.".into());
+                            }
+                            return Ok(event);
                         }
-                        return Ok(event);
+                        JoinResult::Deferred(error) => {
+                            self.mine.lock().unwrap().remove(&event.id);
+                            if require_saved {
+                                self.deferred_peer_receipts.lock().unwrap().insert(
+                                    event.id.clone(), DeferredPeerReceipt::InitialFailure(event.clone()),
+                                );
+                            }
+                            return Err(format!("The linked Signal receipt is waiting for durable dispatch: {error}"));
+                        }
+                        JoinResult::Closed => {}
                     }
                     // That turn has just ended; look again, since another may have replaced it.
                     tried = Some(turn);
@@ -674,11 +685,11 @@ impl Engine {
             let live = self.running.lock().unwrap().get(id).map(|r| (r.council.clone(), r.turn.clone()));
             if let Some((council, turn)) = live.filter(|(_, t)| tried.as_deref() != Some(t.as_str())) {
                 let taken = if event.sender == "human" {
-                    let joined = council.join(event, &members, self.spawn.as_ref());
-                    if joined {
-                        self.journal.join(id, &turn, &members);
+                    match self.join_turn(&council, id, &turn, event, &members) {
+                        JoinResult::Joined => true,
+                        JoinResult::Closed => false,
+                        JoinResult::Deferred(_) => return,
                     }
-                    joined
                 } else if !addressed.is_empty() {
                     council.mentioned(event, &addressed, self.spawn.as_ref())
                 } else {
@@ -754,6 +765,16 @@ impl Engine {
             }
             return;
         }
+    }
+
+    fn join_turn(&self, council: &Council, id: &str, turn: &str, event: &Event, targets: &[String]) -> JoinResult {
+        let joined = council.join_with_admission(event, targets, self.spawn.as_ref(), |dispatches| {
+            self.journal.admit_peer_dispatches(id, turn, dispatches).map_err(|error| error.to_string())
+        });
+        if matches!(joined, JoinResult::Joined) {
+            self.journal.join(id, turn, targets);
+        }
+        joined
     }
 
     /// The council members a message is for. A message that @mentions council members goes to
@@ -1804,12 +1825,12 @@ don't repeat changes that are already made.",
                         *c = m.seq;
                         continue;
                     }
-                    if !council.join(&m, &targets, self.spawn.as_ref()) {
-                        // The turn is ending; `run` gives this message a turn of its own.
+                    if !matches!(self.join_turn(council, conv, turn, &m, &targets), JoinResult::Joined) {
+                        // A closed turn leaves the message for catch-up. An uncommitted receipt
+                        // stays at this cursor until admission is durable.
                         all = false;
                         break;
                     }
-                    self.journal.join(conv, turn, &targets);
                     *c = m.seq;
                 }
                 if all {
@@ -2296,7 +2317,7 @@ checking what it would remove (list the folder first), so everything else still 
     }
 
     fn dispatches(&self, dispatches: &Dispatches) {
-        self.journal.dispatches(&self.conversation, &self.turn, dispatches);
+        let _ = self.journal.dispatches(&self.conversation, &self.turn, dispatches);
     }
 
     fn installed(&self, agent: &'static Agent) -> bool {
@@ -3367,22 +3388,32 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_peer_receipt_joined_during_a_journal_outage_stays_stopped_on_replay() {
-        let dir = std::env::temp_dir().join(format!("consilium-stopped-peer-receipt-{}", uuid::Uuid::new_v4()));
+    async fn a_live_council_retries_a_peer_receipt_only_after_durable_admission() {
+        deferred_live_receipt_can_recover(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_a_live_council_does_not_cancel_its_unadmitted_peer_receipt() {
+        deferred_live_receipt_can_recover(true).await;
+    }
+
+    async fn deferred_live_receipt_can_recover(stop_before_repair: bool) {
+        let dir = std::env::temp_dir().join(format!("consilium-deferred-live-receipt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
         let gate = GateEcho::new();
         let app = manual_echo_engine(&dir, gate.clone());
-        let conversation = app.store.create("Stopped peer receipt").unwrap().id;
+        let conversation = app.store.create("Deferred live receipt").unwrap().id;
         let (suggestion, report) = queued_peer_receipt(&app, &conversation);
-        app.send(&conversation, "Keep the live turn open", vec!["gpt".into()], 1).unwrap();
+        let first = app.send(&conversation, "Keep the live turn open", vec!["gpt".into()], 1).unwrap();
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
+        let original = app.running.lock().unwrap()[&conversation].turn.clone();
 
         let turns = dir.join("turns.json");
-        let backup = dir.join("turns-before-stop.json");
+        let backup = dir.join("turns-before-retry.json");
         std::fs::rename(&turns, &backup).unwrap();
         std::fs::create_dir(&turns).unwrap();
-        let source = "ev:peer/stopped-result";
+        let source = "ev:peer/deferred-live-result";
         let failure = app.send_with_delivery_context(
             &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some(source),
             DeliveryContext { trigger: Some(suggestion), signal_group: None },
@@ -3391,23 +3422,40 @@ mod tests {
         let receipt = app.store.load(&conversation).unwrap().into_iter()
             .find(|event| event.source_event.as_deref() == Some(source)).unwrap();
         assert!(!app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
-        let token = app.running.lock().unwrap()[&conversation].token.clone();
-        assert!(app.stop(&conversation));
-        tokio::time::timeout(Duration::from_secs(5), token.cancelled()).await.unwrap();
-        assert!(app.store.stopped_peer_receipts(&conversation).unwrap().contains(&receipt.id));
-        gate.release.notify_one();
-        until_idle(&[&app], &conversation).await;
+        assert!(matches!(
+            app.deferred_peer_receipts.lock().unwrap().get(&receipt.id),
+            Some(DeferredPeerReceipt::InitialFailure(_))
+        ));
+
+        if stop_before_repair {
+            let token = app.running.lock().unwrap()[&conversation].token.clone();
+            assert!(app.stop(&conversation));
+            tokio::time::timeout(Duration::from_secs(5), token.cancelled()).await.unwrap();
+            assert!(!app.store.stopped_peer_receipts(&conversation).unwrap().contains(&receipt.id));
+            gate.release.notify_one();
+            until_idle(&[&app], &conversation).await;
+        }
         std::fs::remove_dir(&turns).unwrap();
         std::fs::rename(&backup, &turns).unwrap();
-        app.recover_peer_receipt_dispatch(&receipt).unwrap();
-        assert!(!app.busy(&conversation));
-        drop(app);
-
-        let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
-        restarted.recover_peer_receipt_dispatch(&receipt).unwrap();
-        assert!(!restarted.busy(&conversation));
-        let events = restarted.store.load(&conversation).unwrap();
-        assert!(!events.iter().any(|event| event.trigger.as_deref() == Some(receipt.id.as_str())));
+        let watcher = tokio::spawn(app.clone().watch(false));
+        if !stop_before_repair {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !app.journal.peer_receipt_dispatched(&conversation, &receipt.id) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(app.running.lock().unwrap()[&conversation].turn, original);
+            gate.release.notify_one();
+        }
+        until_scoped_replies_settled(&app, &conversation, &[&receipt]).await;
+        watcher.abort();
+        let _ = watcher.await;
+        assert!(app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
+        let events = app.store.load(&conversation).unwrap();
+        let replies: Vec<_> = events.iter().filter(|event| event.sender == "gpt" && event.kind == "message")
+            .filter_map(|event| event.trigger.as_deref()).collect();
+        let expected = if stop_before_repair { vec![receipt.id.as_str()] } else { vec![first.id.as_str(), receipt.id.as_str()] };
+        assert_eq!(replies, expected);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3587,9 +3635,9 @@ mod tests {
                 // closed when the journal repairs a different request.
                 let passed = incoming("group-a", "Already considered request");
                 let queued = Pending::for_event(&conversation, targets.clone(), 1, &passed).dispatches;
-                term.journal.dispatches(&conversation, &turn, &queued);
+                term.journal.dispatches(&conversation, &turn, &queued).unwrap();
                 app.store.append(&conversation, "gpt", "system", vec![], "ChatGPT had nothing to add.").unwrap();
-                term.journal.dispatches(&conversation, &turn, &Dispatches::new());
+                term.journal.dispatches(&conversation, &turn, &Dispatches::new()).unwrap();
                 already_accepted = Some(passed.id);
             }
 
