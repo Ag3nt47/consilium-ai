@@ -109,6 +109,8 @@ struct State {
     dispatches: Dispatches,
     /// Native Signal receipts accepted by this turn, including those removed from its queue.
     peer_receipts: HashSet<String>,
+    /// Stop already canceled the workers but the independent receipt record still needs saving.
+    stop_record_pending: bool,
     /// An AI asked the human something: nobody starts a new answer until they reply.
     paused: bool,
     /// Raised each time the human sends a message into the running turn, so an AI that was about
@@ -488,10 +490,22 @@ impl Council {
     /// receipt from joining between this snapshot and cancellation.
     pub(crate) fn stop(&self) -> Result<(), String> {
         let s = &self.shared;
-        let state = s.state.lock().unwrap();
+        let mut state = s.state.lock().unwrap();
         let recorded = s.store.record_stopped_peer_receipts(&s.turn.conversation, state.peer_receipts.iter().cloned());
+        state.stop_record_pending = recorded.is_err();
         s.cancel.cancel();
         recorded
+    }
+
+    /// Retry a transient stop-record failure before the canceled turn releases ownership.
+    pub(crate) fn retry_stop_record(&self) -> Result<(), String> {
+        let s = &self.shared;
+        let mut state = s.state.lock().unwrap();
+        if state.stop_record_pending {
+            s.store.record_stopped_peer_receipts(&s.turn.conversation, state.peer_receipts.iter().cloned())?;
+            state.stop_record_pending = false;
+        }
+        Ok(())
     }
 
     /// Another computer's AI said `message` in this conversation (see `peer_sync`). AIs waiting

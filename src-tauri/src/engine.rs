@@ -975,6 +975,11 @@ impl Engine {
         }
         let cursor = *live.cursor.lock().unwrap();
         let stopped = live.token.is_cancelled();
+        if stopped {
+            if let Err(error) = live.council.retry_stop_record() {
+                eprintln!("couldn't retry recording stopped Signal receipts: {error}");
+            }
+        }
         drop(live);
         if stopped {
             self.release(&conv, &pending.turn);
@@ -1414,6 +1419,9 @@ impl Engine {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if let Err(error) = council.retry_stop_record() {
+            eprintln!("couldn't retry recording stopped Signal receipts: {error}");
         }
         self.release(conversation, &turn);
         true
@@ -3456,6 +3464,48 @@ mod tests {
             .filter_map(|event| event.trigger.as_deref()).collect();
         let expected = if stop_before_repair { vec![receipt.id.as_str()] } else { vec![first.id.as_str(), receipt.id.as_str()] };
         assert_eq!(replies, expected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_retries_a_transient_receipt_record_failure_before_retiring_the_turn() {
+        let dir = std::env::temp_dir().join(format!("consilium-stop-record-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        let gate = GateEcho::new();
+        let app = manual_echo_engine(&dir, gate.clone());
+        let conversation = app.store.create("Transient Stop record failure").unwrap().id;
+        let (suggestion, report) = queued_peer_receipt(&app, &conversation);
+        let receipt = app.send_with_delivery_context(
+            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/stop-retry"),
+            DeliveryContext { trigger: Some(suggestion), signal_group: None },
+        ).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
+
+        let turns = dir.join("turns.json");
+        let backup = dir.join("turns-before-stop.json");
+        std::fs::rename(&turns, &backup).unwrap();
+        std::fs::create_dir(&turns).unwrap();
+        let stop_record = app.store.dir().join(format!("{conversation}.stopped-peer-receipts.json"));
+        std::fs::create_dir(&stop_record).unwrap();
+        let token = app.running.lock().unwrap()[&conversation].token.clone();
+        assert!(app.stop(&conversation));
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled()).await.unwrap();
+        assert!(app.store.stopped_peer_receipts(&conversation).is_err());
+        std::fs::remove_dir(&stop_record).unwrap();
+        gate.release.notify_one();
+        until_idle(&[&app], &conversation).await;
+        assert!(app.store.stopped_peer_receipts(&conversation).unwrap().contains(&receipt.id));
+
+        std::fs::remove_dir(&turns).unwrap();
+        std::fs::rename(&backup, &turns).unwrap();
+        drop(app);
+        let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+        restarted.resume_interrupted(Some(&conversation));
+        restarted.recover_peer_receipt_dispatch(&receipt).unwrap();
+        assert!(!restarted.busy(&conversation));
+        let events = restarted.store.load(&conversation).unwrap();
+        assert!(!events.iter().any(|event| event.trigger.as_deref() == Some(receipt.id.as_str())));
         let _ = std::fs::remove_dir_all(dir);
     }
 
