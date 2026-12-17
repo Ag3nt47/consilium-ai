@@ -39,6 +39,9 @@ pub(crate) struct Snapshot {
     pub members: Vec<Member>,
     /// Most packets queued per computer before new sends are refused.
     pub queue_limit: usize,
+    /// Which run of the link this is: it changes each time the link is started, so an off/on
+    /// cycle that falls entirely between two readings is still seen as a switch-off.
+    pub run: u64,
 }
 
 impl Snapshot {
@@ -71,6 +74,8 @@ pub(crate) struct Watch {
     /// Notices the phone hasn't received yet, oldest first. A failed send stays here and is
     /// tried again on the next check.
     unsent: std::collections::VecDeque<Notice>,
+    /// The link run last seen switched on.
+    run: Option<u64>,
 }
 
 /// A notice waiting for the phone.
@@ -87,7 +92,7 @@ const MAX_UNSENT: usize = 8;
 
 impl Watch {
     pub(crate) fn new(now: Instant) -> Self {
-        Self { baseline: None, pending: HashMap::new(), quiet_until: now + STARTUP_QUIET, last_check: None, backed_up: Default::default(), quiet_on_return: false, unsent: Default::default() }
+        Self { baseline: None, pending: HashMap::new(), quiet_until: now + STARTUP_QUIET, last_check: None, backed_up: Default::default(), quiet_on_return: false, unsent: Default::default(), run: None }
     }
 
     /// Whether it is time to look at the link again.
@@ -104,6 +109,10 @@ impl Watch {
         if !snap.enabled || snap.members.is_empty() {
             self.link_switched_off();
             return Vec::new();
+        }
+        if self.restarted(snap) {
+            // Switched off and on again since the last reading: the same as seeing it off.
+            self.link_switched_off();
         }
         if std::mem::take(&mut self.quiet_on_return) {
             self.quiet_until = now + STARTUP_QUIET;
@@ -170,6 +179,14 @@ impl Watch {
         }
     }
 
+    /// Whether the link was restarted since the last reading that saw it on. Records this run.
+    fn restarted(&mut self, snap: &Snapshot) -> bool {
+        if !snap.enabled {
+            return false;
+        }
+        self.run.replace(snap.run).is_some_and(|run| run != snap.run)
+    }
+
     /// Switched off or nothing paired: the human did that, so it isn't news. Start quiet again
     /// when it comes back, and drop unsent connection notices.
     fn link_switched_off(&mut self) {
@@ -211,6 +228,14 @@ impl Watch {
                         // but no connection notice about them is current any more. Everything
                         // before `i` was a held connection notice, so after dropping them all
                         // the queue from the front is the unsent warnings, still in order.
+                        self.link_switched_off();
+                        i = 0;
+                        continue;
+                    }
+                    // `self.run` is read directly: `changes` still borrows `self.unsent`.
+                    if self.run.replace(snap.run).is_some_and(|run| run != snap.run) {
+                        // Switched off and on again since the last reading: these connection
+                        // notices belong to the previous run, and the quiet period starts over.
                         self.link_switched_off();
                         i = 0;
                         continue;
@@ -331,6 +356,7 @@ mod tests {
                 .map(|(id, connected)| Member { id: (*id).into(), name: format!("{id} name"), connected: *connected, queued: 0 })
                 .collect(),
             queue_limit: 5000,
+            run: 1,
         }
     }
 
@@ -624,6 +650,30 @@ mod tests {
         assert!(watch.observe(&snap(&[("mac", false)]), later).is_empty());
         assert!(watch.observe(&snap(&[("mac", false)]), later + SETTLE).is_empty(), "still in the quiet period");
         assert!(watch.observe(&snap(&[("mac", false)]), later + STARTUP_QUIET + SETTLE).is_empty(), "the quiet period folds the state into the baseline");
+    }
+
+    #[test]
+    fn an_off_on_cycle_between_readings_is_a_switch_off() {
+        let start = Instant::now();
+        let t = past_quiet(start);
+        // Seen by the retry: the queued disconnect is dropped, not sent.
+        let mut watch = Watch::new(start);
+        watch.observe(&snap(&[("mac", true)]), t);
+        watch.queue(vec![change("mac", false)], Some("backlog".into()));
+        let mut next = snap(&[("mac", false)]);
+        next.run = 2;
+        let sent = sent_by(&mut watch, &next, |_| true);
+        assert_eq!(sent, vec!["backlog".to_string()], "only the warning goes out");
+        let later = t + Duration::from_secs(20);
+        assert!(watch.observe(&next, later).is_empty());
+        assert!(watch.observe(&next, later + SETTLE).is_empty(), "the quiet period started over");
+        // Seen by a regular check: the full quiet period starts again.
+        let mut watch = Watch::new(start);
+        watch.observe(&snap(&[("mac", true)]), t);
+        let later = t + Duration::from_secs(20);
+        assert!(watch.observe(&next, later).is_empty());
+        assert!(watch.observe(&next, later + SETTLE).is_empty(), "still in the quiet period");
+        assert!(watch.observe(&next, later + STARTUP_QUIET + SETTLE).is_empty(), "folded into the baseline");
     }
 
     #[test]

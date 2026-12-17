@@ -949,6 +949,8 @@ struct Inner {
     port: u16,
     seq: AtomicU64,
     running: Mutex<Option<CancellationToken>>,
+    /// Counts link starts; changed under the `running` lock so readers see it with the token.
+    run: AtomicU64,
     error: Mutex<Option<String>>,
     wake_dial: Notify,
     stress_test_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1106,6 +1108,7 @@ impl Link {
             port,
             seq: AtomicU64::new(now_ms()),
             running: Mutex::new(None),
+            run: AtomicU64::new(0),
             error: Mutex::new(None),
             wake_dial: Notify::new(),
             stress_test_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1146,6 +1149,7 @@ impl Link {
             }
             let token = CancellationToken::new();
             *running = Some(token.clone());
+            self.0.run.fetch_add(1, Ordering::SeqCst);
             token
         };
         // Bind now, so a pairing code is only shown once the other computer can actually reach us.
@@ -1379,12 +1383,15 @@ impl Link {
     /// between them and leave a removed computer listed as disconnected. `between` lets tests
     /// land a switch-off or unpair right after the token read.
     fn hive_reading(&self, between: impl FnOnce()) -> (crate::signal_hive::Snapshot, bool) {
-        let token = self.0.running.lock().unwrap().clone().filter(|token| !token.is_cancelled());
+        let (token, run) = {
+            let running = self.0.running.lock().unwrap();
+            (running.clone().filter(|token| !token.is_cancelled()), self.0.run.load(Ordering::SeqCst))
+        };
         between();
         let (mut snap, mut answers) = {
             let cfg = self.0.cfg.lock().unwrap();
             let states = self.0.peers.lock().unwrap();
-            Self::hive_reading_from(&cfg, &states, token.is_some())
+            Self::hive_reading_from(&cfg, &states, token.is_some(), run)
         };
         let still_on = token.as_ref().is_some_and(|token| !token.is_cancelled()) && self.0.cfg.lock().unwrap().enabled;
         if snap.enabled && !still_on {
@@ -1398,6 +1405,7 @@ impl Link {
         cfg: &LinkConfig,
         states: &HashMap<String, PeerState>,
         running: bool,
+        run: u64,
     ) -> (crate::signal_hive::Snapshot, bool) {
         let answers = !cfg.enabled || answers_signal_from(cfg, states);
         let named: Vec<(String, String)> = cfg.peers.iter().map(|p| (p.node_id.clone(), p.name.clone())).collect();
@@ -1415,6 +1423,7 @@ impl Link {
                 })
                 .collect(),
             queue_limit: OUTBOX_LIMIT,
+            run,
         };
         (snap, answers)
     }
