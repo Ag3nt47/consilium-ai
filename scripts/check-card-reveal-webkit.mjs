@@ -17,6 +17,7 @@ const historyText = "Historical fixture reply stays still";
 const replyText = "Fresh fixture reply reserves its complete layout before the visual text is painted and remains readable when its content wraps at narrow widths.";
 const humanText = "Fresh fixture human message appears from the accepted send before its matching live event arrives.";
 const systemText = "Fresh fixture Consilium note shows the complete local status while its visual text writes into place.";
+const commandResult = "PowerShell fixture output remains visible after completion.";
 const activityDetail = "Long activity detail " + "UnbrokenFixtureTrace".repeat(12);
 const activityFixtures = [
   { id: "gpt", name: "ChatGPT", kind: "reading", label: "Inspecting the viewport", color: "#38bdf8", completed: 1 },
@@ -53,6 +54,7 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   "const replyText = " + JSON.stringify(replyText) + ";",
   "const historyText = " + JSON.stringify(historyText) + ";",
   "const systemText = " + JSON.stringify(systemText) + ";",
+  "const commandResult = " + JSON.stringify(commandResult) + ";",
   "const activityDetail = " + JSON.stringify(activityDetail) + ";",
   "const activityFixtures = " + JSON.stringify(activityFixtures) + ";",
   'const load = api.load;',
@@ -66,6 +68,8 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '  return fixture.ack;',
   '};',
   'fixture.emitSystem = () => fixture.callback({ ...event, id: "78b4af9f-4bdd-4b56-9923-88b2c3db6b66", seq: 99993, kind: "system", sender: "consilium", text: systemText, ts: Date.now() });',
+  'fixture.emitCommandResult = () => fixture.callback({ ...event, id: "d9b3c11a-bc83-4cd0-bc72-04d9fc45e959", seq: 100001, sender: "human", ts: Date.now(), text: ["Ran command from Claude\x27s message (edited by you) (exit 0, succeeded, 0.4 s):", "\x60\x60\x60text", commandResult, "\x60\x60\x60", "(command ref " + event.id + "#0)"].join("\\n") });',
+  'fixture.emitAfterCommand = () => fixture.callback({ ...event, id: "86d4f212-c454-44f4-b3c7-3e7cc9e9464f", seq: 100002, sender: "human", ts: Date.now(), text: "Review the next fixture task." });',
   'if (new URLSearchParams(location.search).has("bounds")) {',
   '  const stamp = Date.now();',
   '  api.running = async () => [event.conversation];',
@@ -170,6 +174,28 @@ async function checkQuickHints(page) {
   assert.equal(await keyboardFocused(), true, "the actual Reply button receives visible keyboard focus");
   await checkShownAndDismiss();
   assert.equal(await keyboardFocused(), true, "Escape preserves keyboard focus");
+}
+
+async function checkCompletedPowerShellPrompt(page) {
+  const prompt = page.locator("article.msg").filter({ hasText: replyText });
+  const details = prompt.locator("details.command-disclosure");
+  const code = prompt.locator(".command-box pre code");
+  await code.waitFor({ state: "visible" });
+  assert.equal(await details.count(), 0, "PowerShell remains expanded before a result arrives");
+
+  await page.evaluate(() => window.cardRevealFixture.emitCommandResult());
+  await details.waitFor({ state: "attached" });
+  assert.equal(await details.getAttribute("open"), null, "the PowerShell prompt collapses on its completion receipt");
+  assert.match(await details.locator("summary").innerText(), /PowerShell command.*Succeeded/);
+  const receipt = page.locator("article.msg").filter({ hasText: commandResult });
+  await receipt.getByText(commandResult, { exact: true }).waitFor({ state: "visible" });
+
+  await details.locator("summary").press("Enter");
+  await code.waitFor({ state: "visible" });
+  await page.evaluate(() => window.cardRevealFixture.emitAfterCommand());
+  await receipt.locator("details.command-disclosure").waitFor({ state: "attached" });
+  assert.equal(await receipt.locator("details.command-disclosure").getAttribute("open"), null,
+    "PowerShell output collapses after the conversation moves on");
 }
 
 async function checkGlobalHoverHint(page, reduced) {
@@ -402,6 +428,7 @@ async function runCase(origin, theme, reduced, width = 1240) {
     const freshHumanAndSystem = boundsCase && width === 1920;
     if (freshHumanAndSystem) await checkNewHumanAndSystemNotes(page);
     const explainabilityBounds = boundsCase ? await checkExplainabilityBounds(page) : null;
+    if (quickHints) await checkCompletedPowerShellPrompt(page);
     assert.deepEqual(errors, [], "no unhandled JavaScript errors");
     return { name, geometry: geometry(initial), frames: frames.length, typing, quickHints, freshHumanAndSystem, explainabilityBounds };
   } finally {

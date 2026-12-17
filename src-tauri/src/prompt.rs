@@ -1777,6 +1777,8 @@ mod tests {
             attachments: vec![],
             via: None,
             source_event: None,
+            trigger: None,
+            signal_group: None,
         }
     }
 

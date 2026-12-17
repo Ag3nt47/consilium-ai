@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.3.80
+
+- Show reported usage for active cloud AIs and list ready local AIs in the Signal status reply.
+  Report when individual Hive Mind peers connect or disconnect.
+- Keep AI replies on Signal and show concise command acceptance, progress and results. Command
+  text and raw output stay in Consilium.
+- Keep queued replies and chained command notices in their original Signal group. Replies whose
+  destination cannot be verified stay in Consilium.
+- Close PowerShell command boxes as soon as their run finishes. Review and edit pending local
+  shell suggestions before confirming the edited command.
+- Use the animated connector, expanding panel and typed text for hover descriptions and Council
+  member controls, with keyboard and reduced-motion support.
+- Check for human messages that still lack a recorded reply or task with `npm run chat:check`
+  and `npm run chat:watch` in a source checkout.
+
 ## 0.3.79
 
 - Repair large PeerLink backlogs: send acknowledgements ahead of replay traffic, keep incoming

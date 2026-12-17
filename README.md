@@ -62,6 +62,13 @@ consilium status
 consilium list
 ```
 
+From a source checkout, run `npm run chat:check -- --conversation UUID` for a one-time
+human-message coverage check or `npm run chat:watch -- --conversation UUID` for a running report.
+Omit `--conversation` to check the local profile, and use `--since` or `--after` to focus on a
+handoff. The report lists messages with no recorded reply or task and leaves the local profile
+untouched. A read receipt still needs a reply or a task. Older and copied replies without a recorded
+message link need review. Add `--show-text` to display the flagged messages locally.
+
 ## Data and permissions
 
 Consilium stores conversation history locally. Linked peers can receive shared conversation data, and a provider receives the context needed for a turn you send to it. Use only local endpoints for work that must stay offline. Agent access and automatic command execution depend on your settings. See [Privacy](PRIVACY.md) and [Security](SECURITY.md).
