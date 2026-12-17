@@ -671,6 +671,15 @@ fn get_council(state: State<AppState>) -> config::Council {
 }
 
 #[tauri::command]
+fn set_local_ai_preferences(
+    state: State<AppState>,
+    favorite: Option<String>,
+    order: Vec<String>,
+) -> Result<config::Council, String> {
+    state.engine.config.set_local_ai_preferences(favorite, order)
+}
+
+#[tauri::command]
 fn set_default_workspace(state: State<AppState>, folder: Option<String>) -> Result<Option<String>, String> {
     let workspace = state
         .engine
@@ -2704,6 +2713,7 @@ pub fn run() {
             get_default_workspace,
             set_default_access,
             get_council,
+            set_local_ai_preferences,
             get_memory,
             set_memory,
             list_conversations,

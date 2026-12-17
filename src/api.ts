@@ -288,6 +288,8 @@ export type Access = "chat" | "read" | "edit" | "own" | "unrestricted";
 
 export interface Council {
   members: string[];
+  local_ai_favorite?: string | null;
+  local_ai_fallback_order?: string[];
   access: Record<string, Access>;
   default_workspace: string | null;
   default_access: Access;
@@ -966,6 +968,8 @@ const appApi = {
   /** Asks every council member for a one-word reply, in parallel. Uses a little of each AI's allowance. */
   selfCheck: () => invoke<CheckResult[]>("self_check"),
   getCouncil: () => invoke<Council>("get_council"),
+  setLocalAiPreferences: (favorite: string | null, order: string[]) =>
+    invoke<Council>("set_local_ai_preferences", { favorite, order }),
   setDefaultAccess: (access: Access) => invoke<void>("set_default_access", { access }),
   setDefaultWorkspace: (folder: string | null) => invoke<string | null>("set_default_workspace", { folder }),
   getMemory: () => invoke<string>("get_memory"),

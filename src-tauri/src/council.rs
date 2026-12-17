@@ -59,6 +59,7 @@ pub trait Host: Send + Sync + 'static {
     fn thinking(&self, agents: Vec<String>, round: u32);
     /// Whether this AI is installed, so it can stand in for one that can't answer.
     fn installed(&self, agent: &'static Agent) -> bool;
+    fn local_ai_priority(&self) -> Vec<String> { Vec::new() }
     /// Whether a CI wait can be completed by the watcher this process is actually running.
     fn validate_ci_wait(&self, _commit: &str) -> Result<(), String> {
         Ok(())
@@ -150,7 +151,9 @@ fn alarm(s: &Arc<Shared>, failed: &'static Agent, why: &str) {
     if st.alarmed || st.paused || s.cancel.is_cancelled() || ALARMED.lock().unwrap().get(&key).is_some_and(|w| w == why) {
         return;
     }
-    if crate::switched::is_off(s.store.dir(), &s.turn.conversation, failed.id) {
+    let ranked = !s.host.local_ai_priority().is_empty();
+    if (ranked && agents::is_local(failed)) || crate::switched::is_off(s.store.dir(), &s.turn.conversation, failed.id) {
+        // Let the ordered stand-in take the failed local model's exact queued work.
         return;
     }
     let helpers: Vec<&'static Agent> = s
@@ -158,7 +161,10 @@ fn alarm(s: &Arc<Shared>, failed: &'static Agent, why: &str) {
         .members
         .iter()
         .filter(|m| **m != failed.id)
-        .filter_map(|m| agents::by_id(m))
+        .filter_map(|m| s.host.resolve_agent(m))
+        // The diagnostic alarm can wake cloud peers. When they are unavailable, the normal
+        // stand-in path starts one ranked local worker rather than waking the entire lane.
+        .filter(|a| !ranked || (!agents::is_local(a) && !s.bench.measured_exhausted(a.id, now)))
         .filter(|a| s.bench.until(a.id, now).is_none() && s.host.installed(a))
         .filter(|a| !st.policy_blocked.contains(a.id))
         .filter(|a| !crate::switched::is_off(s.store.dir(), &s.turn.conversation, a.id))
@@ -1102,6 +1108,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                         &format!("{} ran out of usage ({when}); the council carries on without it.", agent.name),
                     );
                 } else {
+                    if agents::is_local(agent)
+                        && !s.host.local_ai_priority().is_empty()
+                        && crate::apiagent::is_unreachable(&why)
+                    {
+                        s.bench.defer_local(&id, now);
+                    }
                     let off_here = crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id);
                     if !off_here {
                         if let Ok(e) = s.store.append_error_with_trigger(
@@ -1169,8 +1181,14 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                 let now = now_ms();
                 // An AI switched off in this chat never stands in for one that couldn't answer.
                 let policy_blocked = st.policy_blocked.clone();
+                let local_priority = s.host.local_ai_priority();
                 let available = |a: &'static agents::Agent| {
-                    !policy_blocked.contains(a.id) && s.bench.until(a.id, now).is_none()
+                    let ready_for_fallback = local_priority.is_empty() || if agents::is_local(a) {
+                        !crate::localpower::is_powered_off(a.id) && s.bench.local_unavailable_until(a.id, now).is_none()
+                    } else {
+                        !s.bench.measured_exhausted(a.id, now)
+                    };
+                    ready_for_fallback && !policy_blocked.contains(a.id) && s.bench.until(a.id, now).is_none()
                         && s.host.installed(a)
                         && !crate::switched::is_off(s.store.dir(), &s.turn.conversation, a.id)
                 };
@@ -1181,7 +1199,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                     .filter(|m| !st.joined.contains(*m))
                     .filter_map(|m| s.host.resolve_agent(m))
                     .collect();
-                let pick = pick_stand_in(&unjoined, available);
+                let pick = pick_stand_in(&unjoined, &local_priority, available);
                 if let Some(a) = pick {
                     if let Some(remaining) = st.dispatches.remove(&id) {
                         let queue = st.dispatches.entry(a.id.to_string()).or_default();
@@ -1230,6 +1248,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
 /// Cloud council members get one chance before an available local model takes over.
 fn pick_stand_in(
     unjoined: &[&'static agents::Agent],
+    local_priority: &[String],
     available: impl Fn(&'static agents::Agent) -> bool,
 ) -> Option<&'static agents::Agent> {
     unjoined
@@ -1237,7 +1256,8 @@ fn pick_stand_in(
         .copied()
         .filter(|a| !agents::is_local(a))
         .find(|a| available(a))
-        .or_else(|| unjoined.iter().copied().filter(|a| agents::is_local(a)).find(|a| available(a)))
+        .or_else(|| unjoined.iter().copied().filter(|a| agents::is_local(a) && available(a))
+            .min_by_key(|agent| crate::task_balance::local_rank(local_priority, agent.id)))
 }
 
 #[cfg(test)]
@@ -1285,13 +1305,14 @@ mod tests {
         allowance_updates: Mutex<Vec<(HashMap<String, u32>, usize)>>,
         asked: Mutex<Vec<(String, u32)>>,
         installed: HashSet<&'static str>,
-        local: Option<&'static Agent>,
+        locals: Vec<&'static Agent>,
+        local_priority: Vec<String>,
         ci_wait_error: Option<String>,
     }
 
     impl Host for Fake {
         fn resolve_agent(&self, id: &str) -> Option<&'static Agent> {
-            self.local.filter(|agent| agent.id == id).or_else(|| agents::by_id(id))
+            self.locals.iter().copied().find(|agent| agent.id == id).or_else(|| agents::by_id(id))
         }
 
         fn ask(&self, agent: &'static Agent, answer: u32, _rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
@@ -1329,6 +1350,9 @@ mod tests {
         fn installed(&self, agent: &'static Agent) -> bool {
             self.installed.contains(agent.id)
         }
+        fn local_ai_priority(&self) -> Vec<String> {
+            self.local_priority.clone()
+        }
         fn validate_ci_wait(&self, _commit: &str) -> Result<(), String> {
             self.ci_wait_error.clone().map_or(Ok(()), Err)
         }
@@ -1350,7 +1374,8 @@ mod tests {
             allowance_updates: Mutex::new(vec![]),
             asked: Mutex::new(vec![]),
             installed: ["gpt", "claude", "gemini"].into_iter().collect(),
-            local: None,
+            locals: vec![],
+            local_priority: vec![],
             ci_wait_error: None,
         }
     }
@@ -1998,15 +2023,56 @@ mod tests {
         let candidates = [agents::by_id("gpt").unwrap(), agents::by_id("claude").unwrap(), local];
         let mut exhausted = HashSet::new();
 
-        let first = pick_stand_in(&candidates, |a| !exhausted.contains(a.id)).unwrap();
+        let first = pick_stand_in(&candidates, &[], |a| !exhausted.contains(a.id)).unwrap();
         assert_eq!(first.id, "gpt");
         exhausted.insert(first.id);
-        let second = pick_stand_in(&candidates, |a| !exhausted.contains(a.id)).unwrap();
+        let second = pick_stand_in(&candidates, &[], |a| !exhausted.contains(a.id)).unwrap();
         assert_eq!(second.id, "claude");
         exhausted.insert(second.id);
-        let third = pick_stand_in(&candidates, |a| !exhausted.contains(a.id)).unwrap();
+        let third = pick_stand_in(&candidates, &[], |a| !exhausted.contains(a.id)).unwrap();
         assert_eq!(third.id, "localstandin", "each cloud is tried once before the custom local provider");
         assert!(agents::is_local(third));
+    }
+
+    #[tokio::test]
+    async fn ranked_local_stand_ins_run_in_order_after_cloud_exhaustion() {
+        let (store, conversation) = setup();
+        let local = |id: &str| crate::customai::test_agent(crate::customai::CustomAi {
+            id: id.into(),
+            name: id.into(),
+            base_url: "http://127.0.0.1:18080/v1".into(),
+            model: "test-local".into(),
+            local: true,
+            host: None,
+            launcher: None,
+        });
+        let missing = local("rankfixturemissing");
+        let preferred = local("rankfixturepreferred");
+        let fallback = local("rankfixturefallback");
+        let spare = local("rankfixturespare");
+        let mut host = fake(move |id, _, events| match id {
+            "gpt" => Err("quota exceeded".into()),
+            id if id == preferred.id => Err("connection refused".into()),
+            id if id == fallback.id => {
+                assert!(events.iter().any(|event| event.sender == "human" && event.text == "hello"));
+                Ok("Continued on the next local model".into())
+            }
+            _ => panic!("unexpected stand-in: {id}"),
+        });
+        host.locals = vec![spare, fallback, preferred, missing];
+        host.local_priority = ids(&[missing.id, preferred.id, fallback.id]);
+        host.installed.extend([spare.id, fallback.id, preferred.id]);
+        let host = Arc::new(host);
+        let bench = Arc::new(Bench::new());
+        let events = go_with_members(
+            &store, &conversation, host.clone(), &["gpt"], &[spare.id, fallback.id, preferred.id, missing.id, "gpt"],
+            1, bench.clone(),
+        ).await;
+        let asked = host.asked.lock().unwrap();
+        assert_eq!(asked.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["gpt", preferred.id, fallback.id]);
+        assert_eq!(said(&events), [(fallback.id.to_string(), "Continued on the next local model".to_string())]);
+        assert!(bench.local_unavailable_until(preferred.id, now_ms()).is_some());
+        assert!(bench.until(preferred.id, now_ms()).is_none(), "an endpoint failure is not quota exhaustion");
     }
 
     #[tokio::test]
@@ -2031,7 +2097,7 @@ mod tests {
             _ => panic!("unexpected stand-in: {id}"),
         });
         host.installed.insert(local.id);
-        host.local = Some(local);
+        host.locals.push(local);
         let host = Arc::new(host);
         let events = go_with_members(
             &store, &conversation, host.clone(), &["claude"], &["claude", "gpt", local.id],

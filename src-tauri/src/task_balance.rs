@@ -13,9 +13,13 @@ pub fn capacities(snapshot: &crate::usage::Snapshot, owners: &[String], now: u64
     }).collect()
 }
 
-/// Filter measured exhaustion before choosing the flagship/local tier.
-pub fn new_work_owners(owners: &[String], capacity: &HashMap<String, u8>) -> Vec<String> {
-    new_work_owners_with(owners, capacity, |owner| {
+pub(crate) fn local_rank(priority: &[String], id: &str) -> usize {
+    priority.iter().position(|agent| agent == id).unwrap_or(priority.len())
+}
+
+/// Filter measured exhaustion before choosing the cloud tier or assigning new work to a local.
+pub fn new_work_owners(owners: &[String], capacity: &HashMap<String, u8>, local_priority: &[String]) -> Vec<String> {
+    new_work_owners_with(owners, capacity, local_priority, |owner| {
         owner_agent(owner).map(|agent| (agent, crate::agents::is_local_id(agent)))
     })
 }
@@ -24,16 +28,20 @@ pub fn new_work_owners(owners: &[String], capacity: &HashMap<String, u8>) -> Vec
 fn new_work_owners_with<'a>(
     owners: &'a [String],
     capacity: &HashMap<String, u8>,
+    local_priority: &[String],
     resolve: impl Fn(&'a str) -> Option<(&'a str, bool)>,
 ) -> Vec<String> {
     let mut ready: Vec<_> = owners.iter().filter_map(|owner| {
         let (agent, local) = resolve(owner.as_str())?;
-        (capacity.get(agent).copied() != Some(0)).then_some((owner, local))
+        (capacity.get(agent).copied() != Some(0)).then_some((owner, agent, local))
     }).collect();
-    if ready.iter().any(|(_, local)| !*local) {
-        ready.retain(|(_, local)| !*local);
+    if ready.iter().any(|(_, _, local)| !*local) {
+        ready.retain(|(_, _, local)| !*local);
+    } else if !local_priority.is_empty() {
+        return ready.into_iter().min_by_key(|(_, agent, _)| local_rank(local_priority, agent))
+            .map(|(owner, _, _)| owner.clone()).into_iter().collect();
     }
-    ready.into_iter().map(|(owner, _)| owner.clone()).collect()
+    ready.into_iter().map(|(owner, _, _)| owner.clone()).collect()
 }
 
 /// Existing assignments count across every device. The selected work is counted only once.
@@ -232,7 +240,7 @@ mod tests {
         let board = Board { tasks: vec![task(1, None, Effort::Heavy)], next: 1 };
         let capacity = HashMap::from([("gpt".into(), 20), ("gemini".into(), 100)]);
         let eligible = crate::autocontinue::wake(&[], &board, &ready(), false, |id| id == "gemini");
-        let candidates = new_work_owners(&eligible.woken, &capacity);
+        let candidates = new_work_owners(&eligible.woken, &capacity, &[]);
         assert_eq!(queue(&board, &candidates, &capacity)[0].1, "gpt");
         assert!(!for_prompt(&board, &candidates, &capacity).contains("@gemini"));
     }
@@ -242,7 +250,7 @@ mod tests {
         let board = Board { tasks: vec![task(1, Some("gpt"), Effort::Heavy),
             task(2, None, Effort::Light)], next: 2 };
         let capacity = HashMap::from([("gpt".into(), 0), ("gemini".into(), 50)]);
-        let candidates = new_work_owners(&ready(), &capacity);
+        let candidates = new_work_owners(&ready(), &capacity, &[]);
         assert_eq!(candidates, vec!["gemini"]);
         let view = dispatch_board(&board, &candidates, &capacity);
         assert_eq!(view.tasks[0], board.tasks[0]);
@@ -273,6 +281,7 @@ mod readiness_tests {
         match owner {
             "gpt" | "gpt-laptop" => Some(("gpt", false)),
             "qwen" | "qwen-laptop" => Some(("qwen", true)),
+            "llama" | "llama-laptop" => Some(("llama", true)),
             _ => None,
         }
     }
@@ -282,31 +291,43 @@ mod readiness_tests {
         let owners = vec!["gpt".to_string(), "qwen".to_string()];
         let zero = HashMap::from([("gpt".into(), 0)]);
         assert_eq!(
-            new_work_owners_with(&owners, &zero, fixture_owner),
+            new_work_owners_with(&owners, &zero, &[], fixture_owner),
             vec!["qwen".to_string()],
         );
         let positive = HashMap::from([("gpt".into(), 1)]);
         assert_eq!(
-            new_work_owners_with(&owners, &positive, fixture_owner),
+            new_work_owners_with(&owners, &positive, &[], fixture_owner),
             vec!["gpt".to_string()],
         );
         let aliases = vec!["gpt-laptop".to_string(), "qwen-laptop".to_string()];
         assert_eq!(
-            new_work_owners_with(&aliases, &zero, fixture_owner),
+            new_work_owners_with(&aliases, &zero, &[], fixture_owner),
             vec!["qwen-laptop".to_string()],
         );
         let exhausted = HashMap::from([("gpt".into(), 0), ("qwen".into(), 0)]);
-        assert!(new_work_owners_with(&aliases, &exhausted, fixture_owner).is_empty());
+        assert!(new_work_owners_with(&aliases, &exhausted, &[], fixture_owner).is_empty());
+    }
+
+    #[test]
+    fn new_work_goes_to_one_ranked_local_and_keeps_alias_order() {
+        let owners = ["qwen", "llama-laptop", "llama", "gpt"].map(str::to_string);
+        let priority = ["unavailable-local", "llama", "qwen"].map(str::to_string);
+        let mut capacity = HashMap::from([("gpt".into(), 0)]);
+        assert_eq!(new_work_owners_with(&owners, &capacity, &priority, fixture_owner), ["llama-laptop"]);
+        capacity.insert("llama".into(), 0);
+        assert_eq!(new_work_owners_with(&owners, &capacity, &priority, fixture_owner), ["qwen"]);
+        capacity.insert("gpt".into(), 1);
+        assert_eq!(new_work_owners_with(&owners, &capacity, &priority, fixture_owner), ["gpt"]);
     }
 
     #[test]
     fn unknown_owners_remain_excluded() {
         let owners = vec!["gpt".to_string(), "unregisteredbalancefixture".to_string()];
         let zero = HashMap::from([("gpt".into(), 0)]);
-        assert!(new_work_owners(&owners, &zero).is_empty());
-        assert!(new_work_owners_with(&owners, &zero, fixture_owner).is_empty());
+        assert!(new_work_owners(&owners, &zero, &[]).is_empty());
+        assert!(new_work_owners_with(&owners, &zero, &[], fixture_owner).is_empty());
         let positive = HashMap::from([("gpt".into(), 1)]);
-        assert_eq!(new_work_owners(&owners, &positive), vec!["gpt".to_string()]);
+        assert_eq!(new_work_owners(&owners, &positive, &[]), vec!["gpt".to_string()]);
     }
 }
 

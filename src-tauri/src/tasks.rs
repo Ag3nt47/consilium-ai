@@ -401,7 +401,7 @@ pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Resu
     Ok(true)
 }
 
-/// Moves unfinished work away from AIs that have run out of usage. The caller supplies canonical
+/// Moves unfinished work away from unavailable AIs. The caller supplies canonical
 /// board-owner ids (plain local ids or `<agent>-<computer>` handles) and only ids it has already
 /// authenticated as ready. Work is spread over the least-loaded ready owners, with council order
 /// breaking ties, so repeated calls are deterministic and idempotent.
@@ -525,7 +525,7 @@ pub fn reassign_with_capacity(
         ));
     }
     let note = format!(
-        "Tasks: Consilium {} because the previous owner is out of usage. {}",
+        "Tasks: Consilium {} because the previous owner is unavailable. {}",
         changes.join("; "),
         board.progress()
     );

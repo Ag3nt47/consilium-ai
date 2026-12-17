@@ -60,6 +60,7 @@ import {
   type OfflineUpdateStatus,
 } from "./api";
 import { LocalPowerButton, isLocalOffline } from "./localpower";
+import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
@@ -1467,6 +1468,7 @@ function AgentDot({
   conversation,
   onControlsClose,
   pickerOpen,
+  localPriority,
 }: {
   agent: AgentInfo;
   onSetup: (a: AgentInfo) => void;
@@ -1488,6 +1490,7 @@ function AgentDot({
   /** Clears any nested picker state when the card's control tree closes. */
   onControlsClose?: () => void;
   pickerOpen?: boolean;
+  localPriority?: { position: number; favorite: boolean };
 }) {
   const card = useRef<HTMLDivElement>(null);
   const state = agentState(agent);
@@ -1516,6 +1519,12 @@ function AgentDot({
     >
       <span className={`dot ${dotClass}`} />
       <span className="agent-name">
+        {localPriority && (
+          <span className="agent-local-priority" title={`Backup position ${localPriority.position}${localPriority.favorite ? " · Favorite" : ""}`}>
+            <span aria-hidden="true">{localPriority.favorite ? "\u2605 " : ""}#{localPriority.position}</span>
+            <span className="visually-hidden">{localPriority.favorite ? "Favorite. " : ""}Backup position {localPriority.position}. </span>
+          </span>
+        )}
         {controls ? <CouncilControlTree agent={agent} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
         {exhausted && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
@@ -2195,6 +2204,9 @@ export default function App() {
   const agentNames = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, a.name])), [agents]);
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
+  const [showLocalAiPreferences, setShowLocalAiPreferences] = useState(false);
+  const localAiPreferencesTrigger = useRef<HTMLButtonElement>(null);
+  const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
   const [showFeatureRequest, setShowFeatureRequest] = useState(false);
   const [featureName, setFeatureName] = useState("");
@@ -2648,6 +2660,7 @@ export default function App() {
     // pair so access labels and council membership cannot briefly disagree.
     if (agentRefreshRef.current) return agentRefreshRef.current;
     setAgentsRefreshing(true);
+    const localAiRevision = localAiPreferencesRevision.current;
     const request = Promise.all([api.agents(), api.getCouncil()])
       .then(([nextAgents, nextCouncil]) => {
         // Keep the last known usage on screen until the fresh reading arrives.
@@ -2666,7 +2679,15 @@ export default function App() {
           saveCachedAgents(next);
           return next;
         });
-        setCouncil(nextCouncil);
+        setCouncil((current) => {
+          if (!current || localAiPreferencesRevision.current === localAiRevision) return nextCouncil;
+          // A provider refresh can outlast a local preference save. Keep the newer preference.
+          return {
+            ...nextCouncil,
+            local_ai_favorite: current.local_ai_favorite,
+            local_ai_fallback_order: current.local_ai_fallback_order,
+          };
+        });
         // Usage probes take several seconds; they update the meters when done without holding up
         // sign-in state or the refresh spinner.
         if (usageRefreshRef.current) return;
@@ -3265,6 +3286,29 @@ export default function App() {
   );
   const readyIds = useMemo(() => new Set(agents.filter((a) => a.available).map((a) => a.id)), [agents]);
   const members = useMemo(() => agents.filter((a) => a.member), [agents]);
+  const localAiFavorite = council?.local_ai_favorite ?? null;
+  const localAiOrder = council?.local_ai_fallback_order ?? [];
+  const orderedLocalAis = orderLocalAis(members.filter((agent) => agent.local_model), localAiFavorite, localAiOrder);
+  const localAiPositions = new Map(orderedLocalAis.map((agent, index) => [agent.id, index + 1]));
+
+  async function saveLocalAiPreferences(favorite: string | null, order: string[]) {
+    const knownLocalAis = new Set(agents.filter((agent) => agent.local_model).map((agent) => agent.id));
+    const next = await api.setLocalAiPreferences(
+      favorite && knownLocalAis.has(favorite) ? favorite : null,
+      order.filter((id) => knownLocalAis.has(id)),
+    );
+    localAiPreferencesRevision.current += 1;
+    setCouncil((current) => current ? {
+      ...current,
+      local_ai_favorite: next.local_ai_favorite,
+      local_ai_fallback_order: next.local_ai_fallback_order,
+    } : next);
+  }
+
+  function closeLocalAiPreferences() {
+    setShowLocalAiPreferences(false);
+    localAiPreferencesTrigger.current?.focus();
+  }
   // AIs switched off in this conversation with the Start/Stop button in their council box.
   const [offHere, setOffHere] = useState<string[]>([]);
   useEffect(() => {
@@ -4685,6 +4729,7 @@ export default function App() {
               isWorking && lastSignal && Date.now() - lastSignal > 25_000 && agentLoad !== undefined && agentLoad < 1,
             );
             const off = offHere.includes(a.id);
+            const localPosition = localAiPositions.get(a.id);
             return (
               <div key={a.id} style={{ opacity: off ? 0.55 : 1, minWidth: 0 }}>
                 <AgentDot
@@ -4700,6 +4745,10 @@ export default function App() {
                   isWorking={isWorking}
                   isFrozen={isFrozen}
                   load={agentLoad}
+                  localPriority={localPosition === undefined ? undefined : {
+                    position: localPosition,
+                    favorite: a.id === localAiFavorite,
+                  }}
                   pickerOpen={openModelPicker === a.id || openAccessPicker === a.id}
                   onControlsClose={() => {
                     setOpenModelPicker(null);
@@ -4903,6 +4952,18 @@ export default function App() {
             );
           })}
           </div>
+          {orderedLocalAis.length > 0 && (
+            <button
+              type="button"
+              className="link local-ai-preferences-trigger"
+              ref={localAiPreferencesTrigger}
+              disabled={!council}
+              aria-haspopup="dialog"
+              onClick={() => setShowLocalAiPreferences(true)}
+            >
+              Local AIs
+            </button>
+          )}
         </div>
         <div className="sidebar-foot">
         <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} />
@@ -5781,6 +5842,16 @@ export default function App() {
             </div>
           </form>
         </div>
+      )}
+      {showLocalAiPreferences && (
+        <LocalAiPreferences
+          agents={orderedLocalAis}
+          favorite={localAiFavorite}
+          order={localAiOrder}
+          customOrder={localAiOrder.length > 0}
+          onSave={saveLocalAiPreferences}
+          onClose={closeLocalAiPreferences}
+        />
       )}
       {showSettings && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
