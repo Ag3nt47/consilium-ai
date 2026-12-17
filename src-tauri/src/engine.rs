@@ -2918,6 +2918,10 @@ mod tests {
         };
         first_gate.release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), first_idle).await.unwrap().unwrap();
+        // Stop retains its cloned turn lock until the stop task returns.
+        if let Some(stopping) = first_stop {
+            assert!(tokio::time::timeout(Duration::from_secs(5), stopping).await.unwrap().unwrap());
+        }
         let second = other.send_signal_message(&conversation, "Group B", vec![], targets, "B=").unwrap();
         tokio::time::timeout(Duration::from_secs(5), other_gate.entered.notified()).await.unwrap();
         let other_cancel = other.running.lock().unwrap()[&conversation].token.clone();
@@ -2933,9 +2937,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), first_task).await.unwrap().unwrap();
         assert!(!app.busy(&conversation));
         assert!(!app.journal.has_pending(&conversation));
-        if let Some(stopping) = first_stop {
-            assert!(tokio::time::timeout(Duration::from_secs(5), stopping).await.unwrap().unwrap());
-        }
         let events = app.store.load(&conversation).unwrap();
         let first_replied = events.iter().any(|event| {
             event.sender == "gpt" && event.trigger.as_deref() == Some(first.id.as_str())
