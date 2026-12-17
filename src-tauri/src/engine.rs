@@ -262,7 +262,7 @@ impl Engine {
             return Ok(());
         }
         let mut running = self.running.lock().unwrap();
-        let (pending_retry, waiting_for_owner) = {
+        let pending_retry = {
             let mut deferred = self.deferred_peer_receipts.lock().unwrap();
             if from_watcher && deferred.get(&event.id).and_then(DeferredPeerReceipt::retry_on_owner).is_none() {
                 return Ok(());
@@ -271,7 +271,7 @@ impl Engine {
             // its retry data if another turn or a temporary I/O failure prevents admission.
             let receipt = deferred.entry(event.id.clone())
                 .or_insert_with(|| DeferredPeerReceipt::AuthenticatedReplay(event.clone()));
-            (receipt.deferred_here(), matches!(receipt, DeferredPeerReceipt::WaitingForOwner(_)))
+            receipt.deferred_here()
         };
         if self.journal.peer_receipt_dispatched(conversation, &event.id) {
             self.deferred_peer_receipts.lock().unwrap().remove(&event.id);
@@ -297,6 +297,7 @@ impl Engine {
             return Ok(());
         };
         if !Dispatch::from(saved).comes_from_signal(&events)
+            || self.store.stopped_peer_receipts(conversation)?.contains(&saved.id)
             || events.iter().any(|answer| {
                 answer.seq > saved.seq && answer.kind == "message" && answer.sender != "human"
                     && answer.sender != council::CONSILIUM && answer.trigger.as_deref() == Some(saved.id.as_str())
@@ -321,18 +322,10 @@ impl Engine {
         }
         // An authorized retry can recover an idle predecessor with exact Signal scopes. Legacy
         // entries still need their normal resumption because they have no dispatch boundary.
-        match self.journal.pending_checked(conversation).map_err(|error| error.to_string())? {
-            Some(previous) if previous.dispatch_start.is_none() => {
-                return Err("The linked receipt is waiting for the saved council turn to resume.".into());
-            }
-            None if from_watcher && waiting_for_owner => {
-                // The other owner disposed of its turn. Do not automatically revive work it may
-                // have stopped after admitting it in memory. A saved predecessor proves recovery
-                // is still needed; the durable admission and exact reply checks above win first.
-                self.deferred_peer_receipts.lock().unwrap().insert(event.id.clone(), DeferredPeerReceipt::InFlight);
-                return Ok(());
-            }
-            _ => {}
+        if self.journal.pending_checked(conversation).map_err(|error| error.to_string())?
+            .is_some_and(|previous| previous.dispatch_start.is_none())
+        {
+            return Err("The linked receipt is waiting for the saved council turn to resume.".into());
         }
         let cursor = events.last().map_or(saved.seq, |event| event.seq);
         let mut pending = Pending::for_event(conversation, targets, 1, saved);
@@ -1228,8 +1221,12 @@ impl Engine {
     fn pending_for_messages(&self, conv: &str, messages: &[Event], rounds: u32) -> Pending {
         let mut pending = Pending::new(conv, vec![], rounds);
         let events = if messages.len() > 1 { self.store.load(conv).unwrap_or_default() } else { vec![] };
+        let stopped = self.store.stopped_peer_receipts(conv);
         for event in messages {
             let dispatch = Dispatch::from(event);
+            if dispatch.is_peer_receipt() && !stopped.as_ref().is_ok_and(|receipts| !receipts.contains(&event.id)) {
+                continue;
+            }
             let signal = dispatch.comes_from_signal(&events);
             for target in &event.to {
                 if self.config.is_member(target) && !crate::switched::is_off(self.store.dir(), conv, target) {
@@ -1385,8 +1382,10 @@ impl Engine {
     /// that hasn't finished after STOP_GRACE is let go: the conversation is free again either way.
     pub async fn stop_and_wait(&self, conversation: &str) -> bool {
         let entry = self.running.lock().unwrap().get(conversation).cloned();
-        let Some(Running { turn, token, .. }) = entry else { return false };
-        token.cancel();
+        let Some(Running { turn, council, .. }) = entry else { return false };
+        if let Err(error) = council.stop() {
+            eprintln!("couldn't record stopped Signal receipts: {error}");
+        }
         let started = std::time::Instant::now();
         while started.elapsed() < STOP_GRACE {
             let still = self.running.lock().unwrap().get(conversation).is_some_and(|r| r.turn == turn);
@@ -1548,10 +1547,11 @@ don't repeat changes that are already made.",
         }
         let conversation = pending.conversation.clone();
         let off = crate::switched::off(self.store.dir(), &conversation);
+        let stopped_receipts = self.store.stopped_peer_receipts(&conversation)?;
         let recovered = {
             let mine = self.mine.lock().unwrap();
             pending.recover_signal_dispatches(&events, previous, |event, agent, already_dispatched| {
-                (already_dispatched || !mine.contains(&event.id))
+                !stopped_receipts.contains(&event.id) && (already_dispatched || !mine.contains(&event.id))
                     && self.config.is_member(agent) && !off.iter().any(|id| id == agent)
             })
         };
@@ -3217,6 +3217,97 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn owner_watcher_retries_a_single_authenticated_startup_replay() {
         first_peer_receipt_admission_can_replay_after_write_failure(true, true).await;
+    }
+
+    fn queued_peer_receipt(app: &Arc<Engine>, conversation: &str) -> (String, String) {
+        let command = uuid::Uuid::new_v4().to_string();
+        let root = app.store.append_human_with_context(
+            conversation, vec![], "Group A command request", vec![], Some("Signal"), None,
+            DeliveryContext { trigger: None, signal_group: Some("A=".into()) },
+        ).unwrap();
+        let suggestion = app.store.append_imported_with_trigger(
+            conversation, "gpt", "message", vec![], "Command suggestion", Some("Mac".into()),
+            Some(format!("ev:peer/{command}")), Some(root.id), None,
+        ).unwrap();
+        let report = crate::runcmd::report("ChatGPT", &command, 0, &crate::runcmd::Outcome {
+            code: Some(0), output: "checked".into(), elapsed: Duration::ZERO, timed_out: false,
+        }, false);
+        (suggestion.id, report)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn owner_watcher_recovers_a_receipt_after_a_lock_holder_releases_without_a_turn() {
+        let (app, holder, dir) = pair(1);
+        let conversation = app.store.create("Lock-only receipt deferral").unwrap().id;
+        let (suggestion, report) = queued_peer_receipt(&app, &conversation);
+        let lock = holder.store.try_turn_lock(&conversation).unwrap();
+        let source = "ev:peer/lock-only-result";
+        let failure = app.send_with_delivery_context(
+            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some(source),
+            DeliveryContext { trigger: Some(suggestion), signal_group: None },
+        ).unwrap_err();
+        assert!(failure.contains("other process"));
+        let receipt = app.store.load(&conversation).unwrap().into_iter()
+            .find(|event| event.source_event.as_deref() == Some(source)).unwrap();
+        assert!(!app.journal.has_pending(&conversation));
+        assert!(!app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
+        drop(lock);
+
+        let watcher = tokio::spawn(app.clone().watch(false));
+        until_scoped_replies_settled(&app, &conversation, &[&receipt]).await;
+        watcher.abort();
+        let _ = watcher.await;
+        assert!(app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
+        let events = app.store.load(&conversation).unwrap();
+        assert_eq!(events.iter().filter(|event| {
+            event.sender == "gpt" && event.trigger.as_deref() == Some(receipt.id.as_str())
+        }).count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_receipt_joined_during_a_journal_outage_stays_stopped_on_replay() {
+        let dir = std::env::temp_dir().join(format!("consilium-stopped-peer-receipt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        let gate = GateEcho::new();
+        let app = manual_echo_engine(&dir, gate.clone());
+        let conversation = app.store.create("Stopped peer receipt").unwrap().id;
+        let (suggestion, report) = queued_peer_receipt(&app, &conversation);
+        app.send(&conversation, "Keep the live turn open", vec!["gpt".into()], 1).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
+
+        let turns = dir.join("turns.json");
+        let backup = dir.join("turns-before-stop.json");
+        std::fs::rename(&turns, &backup).unwrap();
+        std::fs::create_dir(&turns).unwrap();
+        let source = "ev:peer/stopped-result";
+        let failure = app.send_with_delivery_context(
+            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some(source),
+            DeliveryContext { trigger: Some(suggestion), signal_group: None },
+        ).unwrap_err();
+        assert!(failure.contains("waiting for durable dispatch"));
+        let receipt = app.store.load(&conversation).unwrap().into_iter()
+            .find(|event| event.source_event.as_deref() == Some(source)).unwrap();
+        assert!(!app.journal.peer_receipt_dispatched(&conversation, &receipt.id));
+        let token = app.running.lock().unwrap()[&conversation].token.clone();
+        assert!(app.stop(&conversation));
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled()).await.unwrap();
+        assert!(app.store.stopped_peer_receipts(&conversation).unwrap().contains(&receipt.id));
+        gate.release.notify_one();
+        until_idle(&[&app], &conversation).await;
+        std::fs::remove_dir(&turns).unwrap();
+        std::fs::rename(&backup, &turns).unwrap();
+        app.recover_peer_receipt_dispatch(&receipt).unwrap();
+        assert!(!app.busy(&conversation));
+        drop(app);
+
+        let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+        restarted.recover_peer_receipt_dispatch(&receipt).unwrap();
+        assert!(!restarted.busy(&conversation));
+        let events = restarted.store.load(&conversation).unwrap();
+        assert!(!events.iter().any(|event| event.trigger.as_deref() == Some(receipt.id.as_str())));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn first_peer_receipt_admission_can_replay_after_write_failure(restart_before_retry: bool, use_watcher: bool) {

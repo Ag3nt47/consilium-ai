@@ -101,6 +101,8 @@ struct State {
     latest: HashMap<String, u64>,
     /// The exact events each worker was dispatched to answer.
     dispatches: Dispatches,
+    /// Native Signal receipts accepted by this turn, including those removed from its queue.
+    peer_receipts: HashSet<String>,
     /// An AI asked the human something: nobody starts a new answer until they reply.
     paused: bool,
     /// Raised each time the human sends a message into the running turn, so an AI that was about
@@ -330,6 +332,9 @@ impl Council {
         });
         let mut state = State {
             policy_blocked: policy_blocks(&events),
+            peer_receipts: dispatches.values().flatten()
+                .filter(|dispatch| dispatch.is_peer_receipt() && dispatch.comes_from_signal(&events))
+                .map(|dispatch| dispatch.id.clone()).collect(),
             dispatches,
             ..State::default()
         };
@@ -424,6 +429,9 @@ impl Council {
                 }
             }
             if changed {
+                if signal && dispatch.is_peer_receipt() {
+                    st.peer_receipts.insert(dispatch.id.clone());
+                }
                 s.host.dispatches(&st.dispatches);
             }
             // A human message always supersedes every external wait in this conversation. Keep
@@ -447,6 +455,16 @@ impl Council {
         }
         s.wake.notify_waiters();
         true
+    }
+
+    /// Records exact native receipts before stopping. The generation lock prevents a new
+    /// receipt from joining between this snapshot and cancellation.
+    pub(crate) fn stop(&self) -> Result<(), String> {
+        let s = &self.shared;
+        let state = s.state.lock().unwrap();
+        let recorded = s.store.record_stopped_peer_receipts(&s.turn.conversation, state.peer_receipts.iter().cloned());
+        s.cancel.cancel();
+        recorded
     }
 
     /// Another computer's AI said `message` in this conversation (see `peer_sync`). AIs waiting
