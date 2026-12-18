@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+## 0.3.80
+
+- Show reported usage for active cloud AIs and list ready local AIs in the Signal status reply.
+  Report when individual Hive Mind peers connect or disconnect.
+- Keep AI replies on Signal and show concise command acceptance, progress and results. Command
+  text and raw output stay in Consilium.
+- Keep queued replies and chained command notices in their original Signal group. Replies whose
+  destination cannot be verified stay in Consilium.
+- Close PowerShell command boxes as soon as their run finishes. Review and edit pending local
+  shell suggestions before confirming the edited command.
+- Use the animated connector, expanding panel and typed text for hover descriptions and Council
+  member controls, with keyboard and reduced-motion support.
+- Check for human messages that still lack a recorded reply or task with `npm run chat:check`
+  and `npm run chat:watch` in a source checkout.
+
+## 0.3.79
+
+- Repair large PeerLink backlogs: send acknowledgements ahead of replay traffic, keep incoming
+  delivery moving, bound each replay window, cache replay-ledger reads, ignore self-routes and
+  batch durable outbox writes. Rejected packets and outbox-save failures are now visible instead
+  of silently stalling sync.
+- Start Claude Code prompts with an immediate bounded stdin write, then stream the remainder under
+  the normal turn controls. This avoids the CLI's startup timeout on large conversations.
+- Reveal chat messages in short readable cards with keyboard hints and theme-specific motion, while
+  preserving the complete message and reduced-motion behavior.
+- Explain Claude Code failures that end before a final answer instead of reporting an empty turn.
+
+## 0.3.78
+
+- Show working AI names and activities as color-coded text in Explainability. Hide Ask chips for
+  local models while they are off or starting and restore them when the models are ready.
+- Glow on hover across the System Status card and expand it to show PC pressure, Wi-Fi and
+  Ethernet details together.
+- Keep receiving PeerLink messages while an outgoing write stalls and preserve their delivery
+  order when routes overlap.
+- Stop the Syncing indicator when a linked computer disconnects, and group repeated reconnect
+  notices during brief connection drops.
+
 ## 0.3.77
 
 - Let local offline AIs test, build and stage a clean committed Consilium update without GitHub.

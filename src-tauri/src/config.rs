@@ -4,7 +4,7 @@
 //! conversation that has a project folder; without one every AI runs in an empty folder.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -34,6 +34,12 @@ pub struct Council {
     /// `localpower`). A model the person later removes from the council isn't added back.
     #[serde(default)]
     pub local_joined: Vec<String>,
+    /// Preferred local model when an explicit fallback order has not been set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ai_favorite: Option<String>,
+    /// Local model IDs in the order they should take over automatic work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_ai_fallback_order: Vec<String>,
     #[serde(default)]
     pub access: HashMap<String, Access>,
     /// Model per AI, chosen in its council box (#29). An AI without one uses its CLI's default.
@@ -70,6 +76,21 @@ pub struct Council {
     pub auto_install_updates: bool,
 }
 
+impl Council {
+    pub fn local_ai_priority(&self) -> Vec<String> {
+        let mut priority = Vec::new();
+        if let Some(favorite) = &self.local_ai_favorite {
+            priority.push(favorite.clone());
+        }
+        for id in &self.local_ai_fallback_order {
+            if !priority.contains(id) {
+                priority.push(id.clone());
+            }
+        }
+        priority
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -79,6 +100,8 @@ impl Default for Council {
         Council {
             members: vec!["gpt".into(), "claude".into()],
             local_joined: Vec::new(),
+            local_ai_favorite: None,
+            local_ai_fallback_order: Vec::new(),
             access: HashMap::new(),
             models: HashMap::new(),
             default_workspace: None,
@@ -207,6 +230,28 @@ impl Config {
             *c = next;
         }
         Ok(())
+    }
+
+    pub fn set_local_ai_preferences(
+        &self,
+        favorite: Option<String>,
+        mut order: Vec<String>,
+    ) -> Result<Council, String> {
+        if favorite.iter().chain(&order).any(|id| !crate::agents::is_local_id(id)) {
+            return Err("Local AI preferences require known local models.".into());
+        }
+        let mut seen = HashSet::new();
+        order.retain(|id| seen.insert(id.clone()));
+
+        let mut current = self.current();
+        let mut next = current.clone();
+        next.local_ai_favorite = favorite;
+        next.local_ai_fallback_order = order;
+        if next != *current {
+            self.save(&next)?;
+            *current = next;
+        }
+        Ok(current.clone())
     }
 
     pub fn is_member(&self, agent: &str) -> bool {
@@ -358,6 +403,44 @@ mod tests {
         assert_eq!(again.get().members, vec!["gpt", "claude", "gemini"]);
         assert_eq!(again.access("gpt"), Access::Own);
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn local_preferences_survive_a_settings_write_and_support_legacy_profiles() {
+        let p = temp();
+        std::fs::write(&p, r#"{"members":["gpt"]}"#).unwrap();
+        let c = Config::load(p.clone());
+        let mut preferences = c.get();
+        assert!(preferences.local_ai_priority().is_empty());
+        preferences.local_ai_favorite = Some("small-coder".into());
+        assert_eq!(preferences.local_ai_priority(), ["small-coder"]);
+        preferences.local_ai_fallback_order = vec!["quick-local".into(), "small-coder".into()];
+        c.save(&preferences).unwrap();
+
+        c.set_reset_forecast(true).unwrap();
+        let saved = Config::load(p.clone()).get();
+        assert_eq!(saved.local_ai_favorite.as_deref(), Some("small-coder"));
+        assert_eq!(saved.local_ai_priority(), ["small-coder", "quick-local"]);
+        assert!(c.set_local_ai_preferences(Some("gpt".into()), vec![]).is_err());
+        assert_eq!(c.get().local_ai_priority(), saved.local_ai_priority());
+
+        c.set_local_ai_preferences(None, vec![]).unwrap();
+        assert!(Config::load(p.clone()).get().local_ai_priority().is_empty());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn local_fallback_favorite_always_leads_the_deduplicated_order() {
+        let mut preferences = Council {
+            local_ai_favorite: Some("favorite-a".into()),
+            local_ai_fallback_order: vec!["fallback-b".into(), "fallback-c".into()],
+            ..Council::default()
+        };
+        assert_eq!(preferences.local_ai_priority(), ["favorite-a", "fallback-b", "fallback-c"]);
+
+        preferences.local_ai_favorite = Some("fallback-b".into());
+        preferences.local_ai_fallback_order = vec!["favorite-a".into(), "fallback-b".into()];
+        assert_eq!(preferences.local_ai_priority(), ["fallback-b", "favorite-a"]);
     }
 
     #[test]

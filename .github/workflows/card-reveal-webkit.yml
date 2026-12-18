@@ -1,0 +1,74 @@
+name: Card reveal WebKit
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/card-reveal-webkit.yml"
+      - "package.json"
+      - "package-lock.json"
+      - "vite.config.ts"
+      - "scripts/check-card-reveal-webkit.mjs"
+      - "src/App.tsx"
+      - "src/CardReveal.tsx"
+      - "src/ChatQuickHints.tsx"
+      - "src/MaterialCard.tsx"
+      - "src/api.ts"
+      - "src/demo.ts"
+      - "src/card-reveal*.css"
+      - "src/card-writing.ts"
+      - "src/styles.css"
+      - "src/typed.tsx"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: card-reveal-webkit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  webkit:
+    name: WebKit browser (${{ matrix.runner }})
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+      - run: npm ci
+      - name: Install isolated Playwright and WebKit
+        shell: bash
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/consilium-webkit-browsers
+        run: |
+          set -euo pipefail
+          playwright_dir="$RUNNER_TEMP/consilium-playwright"
+          mkdir -p "$playwright_dir"
+          npm install --prefix "$playwright_dir" --no-package-lock --no-audit --no-fund --ignore-scripts playwright@1.66.0
+          if [ "$RUNNER_OS" = Linux ]; then
+            node "$playwright_dir/node_modules/playwright/cli.js" install --with-deps webkit
+          else
+            node "$playwright_dir/node_modules/playwright/cli.js" install webkit
+          fi
+      - name: Exercise fresh card reveals in the real App
+        env:
+          CONSILIUM_PLAYWRIGHT_MODULE: ${{ runner.temp }}/consilium-playwright/node_modules/playwright/index.mjs
+          CONSILIUM_CARD_REVEAL_REPORT: ${{ runner.temp }}/card-reveal-webkit/result.json
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/consilium-webkit-browsers
+        run: node scripts/check-card-reveal-webkit.mjs
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: card-reveal-webkit-${{ matrix.runner }}
+          path: ${{ runner.temp }}/card-reveal-webkit/result.json
+          if-no-files-found: ignore

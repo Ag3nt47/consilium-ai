@@ -251,6 +251,20 @@ pub enum ReplayDisposition {
 pub struct ReplayLedger {
     path: PathBuf,
     max_entries: usize,
+    cache: std::sync::Mutex<Option<LedgerCache>>,
+}
+
+/// The ledger as this process last read or wrote it, with the file's length and modification time
+/// at that moment. `with_lock` reuses it while the file is unchanged, so a receive burst no longer
+/// re-reads and re-parses the whole ledger twice per packet.
+#[derive(Debug)]
+struct LedgerCache {
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    entries: Vec<LedgerEntry>,
+}
+
+fn ledger_stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
 }
 
 impl ReplayLedger {
@@ -258,6 +272,7 @@ impl ReplayLedger {
         Self {
             path,
             max_entries: DEFAULT_LEDGER_ENTRIES,
+            cache: Default::default(),
         }
     }
 
@@ -265,6 +280,7 @@ impl ReplayLedger {
         Self {
             path,
             max_entries: max_entries.max(32),
+            cache: Default::default(),
         }
     }
 
@@ -340,16 +356,29 @@ impl ReplayLedger {
             .open(self.path.with_extension("lock"))
             .map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
-        let mut entries = read_ledger(&self.path)?;
-        action(&mut entries)
-    }
+        // Checked under the file lock, so another process can't append between the check and use.
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let stamp = ledger_stamp(&self.path);
+        let mut entries = match cache.take() {
+            Some(cached) if stamp.is_some() && cached.stamp == stamp => cached.entries,
+            _ => read_ledger(&self.path)?,
+        };
+        let result = action(&mut entries);
+        // After a failed write the file may differ from `entries`; leave the cache empty so the
+        // next call reads it again.
+        if result.is_ok() {
+            *cache = Some(LedgerCache { stamp: ledger_stamp(&self.path), entries });
+        }
+        result    }
 
     fn persist(&self, entries: &mut Vec<LedgerEntry>, entry: LedgerEntry) -> Result<(), String> {
         entries.push(entry);
         if entries.len() >= self.max_entries {
-            let compacted = latest_entries(entries, self.max_entries);
-            write_ledger(&self.path, &compacted)
-        } else {
+            // Compact to half capacity so a ledger of distinct ids isn't rewritten on every packet.
+            let compacted = latest_entries(entries, (self.max_entries / 2).max(1));
+            write_ledger(&self.path, &compacted)?;
+            *entries = compacted;
+            Ok(())        } else {
             append_ledger(&self.path, entries.last().expect("just appended"))
         }
     }
@@ -549,7 +578,7 @@ mod tests {
             assert!(ledger.commit(&frame).unwrap());
             last = Some(frame);
         }
-        assert_eq!(read_ledger(&path).unwrap().len(), 32);
+        assert_eq!(read_ledger(&path).unwrap().len(), 16);
         assert_eq!(
             ledger.begin(&last.unwrap()).unwrap(),
             ReplayDisposition::Duplicate
@@ -557,6 +586,45 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn ledger_cache_sees_writes_from_another_instance() {
+        let dir =
+            std::env::temp_dir().join(format!("consilium-peer-ledger-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seen.jsonl");
+        let frame = packet();
+        let first = ReplayLedger::with_capacity(path.clone(), 32);
+        let second = ReplayLedger::with_capacity(path, 32);
+        assert_eq!(first.begin(&frame).unwrap(), ReplayDisposition::New);
+        assert_eq!(second.begin(&frame).unwrap(), ReplayDisposition::Resume);
+        assert!(second.commit(&frame).unwrap());
+        assert_eq!(first.begin(&frame).unwrap(), ReplayDisposition::Duplicate);
+        assert!(!first.commit(&frame).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn full_ledger_compacts_to_half_capacity() {
+        let dir =
+            std::env::temp_dir().join(format!("consilium-peer-ledger-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seen.jsonl");
+        let ledger = ReplayLedger::with_capacity(path.clone(), 32);
+        for seq in 1..=33u64 {
+            let frame = PeerPacket::signed(
+                "mac-host",
+                NOW,
+                PacketKind::Chat,
+                seq,
+                json!({"seq": seq}),
+                KEY,
+            )
+            .unwrap();
+            assert_eq!(ledger.begin(&frame).unwrap(), ReplayDisposition::New);
+        }
+        assert_eq!(read_ledger(&path).unwrap().len(), 17);
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn malformed_mac_and_short_keys_are_rejected() {
         let mut frame = packet();

@@ -1,0 +1,394 @@
+use super::EthernetStatus;
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
+const DISCONNECTED: EthernetStatus = EthernetStatus {
+    connected: false,
+    link_mbps: None,
+};
+
+/// Report the fastest known active link. An unreadable adapter only makes the result unknown
+/// when no other adapter has a confirmed active link.
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
+fn summarize(links: impl IntoIterator<Item = Option<EthernetStatus>>) -> Option<EthernetStatus> {
+    let mut status = DISCONNECTED;
+    let mut unknown = false;
+    for link in links {
+        match link {
+            Some(link) if link.connected => {
+                status.connected = true;
+                if link.link_mbps > status.link_mbps {
+                    status.link_mbps = link.link_mbps;
+                }
+            }
+            None => unknown = true,
+            _ => {}
+        }
+    }
+    (status.connected || !unknown).then_some(status)
+}
+
+#[cfg(windows)]
+pub(super) fn probe() -> Option<EthernetStatus> {
+    use std::{ptr, slice};
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_TABLE2,
+    };
+
+    struct IfTable(*mut MIB_IF_TABLE2);
+
+    impl Drop for IfTable {
+        fn drop(&mut self) {
+            // SAFETY: GetIfTable2 returned this allocation; FreeMibTable releases it once.
+            unsafe { FreeMibTable(self.0.cast()) };
+        }
+    }
+
+    let mut raw = ptr::null_mut();
+    // SAFETY: raw points to valid storage for the table pointer returned by GetIfTable2.
+    if unsafe { GetIfTable2(&mut raw) } != NO_ERROR || raw.is_null() {
+        return None;
+    }
+    let table = IfTable(raw);
+    // SAFETY: The API returns a count followed by that many aligned MIB_IF_ROW2 records.
+    // Use the Table field address to account for padding without borrowing its one-entry stub.
+    let rows = unsafe {
+        let count = (*table.0).NumEntries as usize;
+        if count == 0 {
+            return Some(DISCONNECTED);
+        }
+        slice::from_raw_parts(ptr::addr_of!((*table.0).Table).cast(), count)
+    };
+    summarize(
+        rows.iter()
+            .filter(|row| windows_is_ethernet(row))
+            .map(windows_link),
+    )
+}
+
+#[cfg(windows)]
+fn windows_is_ethernet(row: &windows_sys::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2) -> bool {
+    use windows_sys::Win32::NetworkManagement::{
+        IpHelper::IF_TYPE_ETHERNET_CSMACD,
+        Ndis::{NdisPhysicalMedium802_3, NdisPhysicalMediumUnspecified},
+    };
+
+    const HARDWARE: u8 = 1 << 0;
+    const FILTER: u8 = 1 << 1;
+    const CONNECTOR: u8 = 1 << 2;
+    const ENDPOINT: u8 = 1 << 7;
+    let flags = row.InterfaceAndOperStatusFlags._bitfield;
+
+    row.Type == IF_TYPE_ETHERNET_CSMACD
+        && flags & (HARDWARE | CONNECTOR) == (HARDWARE | CONNECTOR)
+        && flags & (FILTER | ENDPOINT) == 0
+        && (row.PhysicalMediumType == NdisPhysicalMedium802_3
+            || row.PhysicalMediumType == NdisPhysicalMediumUnspecified)
+}
+
+#[cfg(windows)]
+fn windows_link(
+    row: &windows_sys::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2,
+) -> Option<EthernetStatus> {
+    use windows_sys::Win32::NetworkManagement::Ndis::{
+        IfOperStatusUnknown, IfOperStatusUp, MediaConnectStateConnected,
+        MediaConnectStateDisconnected,
+    };
+
+    const NOT_MEDIA_CONNECTED: u8 = 1 << 4;
+    if row.MediaConnectState == MediaConnectStateDisconnected
+        || row.InterfaceAndOperStatusFlags._bitfield & NOT_MEDIA_CONNECTED != 0
+    {
+        return Some(DISCONNECTED);
+    }
+    if row.OperStatus == IfOperStatusUnknown {
+        return None;
+    }
+    if row.OperStatus != IfOperStatusUp {
+        return Some(DISCONNECTED);
+    }
+    if row.MediaConnectState != MediaConnectStateConnected {
+        return None;
+    }
+
+    let link_mbps = [row.ReceiveLinkSpeed, row.TransmitLinkSpeed]
+        .into_iter()
+        .find(|bps| *bps != 0 && *bps != u64::MAX)
+        .map(|bps| bps as f64 / 1_000_000.0);
+    Some(EthernetStatus {
+        connected: true,
+        link_mbps,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn probe() -> Option<EthernetStatus> {
+    // Verbose ifconfig labels the kernel interface type and includes link media and carrier.
+    let output = super::run("/sbin/ifconfig", &["-a", "-v"])?;
+    parse_macos_ifconfig(&output)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_ifconfig(output: &str) -> Option<EthernetStatus> {
+    /// Apple Virtualization (Docker Desktop, UTM), bridges and Apple Silicon's internal `anpi`
+    /// links can report an Ethernet type without being a wired port.
+    fn virtual_interface(name: &str) -> bool {
+        ["vmenet", "bridge", "anpi"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    }
+
+    fn interface_header(line: &str) -> bool {
+        !line.starts_with(char::is_whitespace)
+            && line
+                .split_once(':')
+                .is_some_and(|(_, fields)| fields.trim_start().starts_with("flags="))
+    }
+
+    let mut lines = output.lines().peekable();
+    let mut has_types = false;
+    let mut links = Vec::new();
+    while let Some(header) = lines.find(|line| interface_header(line)) {
+        let name = header.split_once(':').map_or("", |(name, _)| name);
+        let mut kind = None;
+        let mut status = None;
+        let mut media = None;
+        while lines.peek().is_some_and(|line| !interface_header(line)) {
+            let Some((key, value)) = lines.next().and_then(|line| line.trim().split_once(':'))
+            else {
+                continue;
+            };
+            match key {
+                "type" => kind = Some(value.trim()),
+                "status" => status = Some(value.trim()),
+                "media" => media = Some(value.trim()),
+                _ => {}
+            }
+        }
+        has_types |= kind.is_some();
+        if matches!(kind, Some("Ethernet" | "USB Ethernet")) && !virtual_interface(name) {
+            let link = match status {
+                Some("active") => Some(EthernetStatus {
+                    connected: true,
+                    link_mbps: media.and_then(macos_link_speed),
+                }),
+                Some("inactive") => Some(DISCONNECTED),
+                _ => None,
+            };
+            links.push(link);
+        }
+    }
+    has_types.then(|| summarize(links)).flatten()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_link_speed(media: &str) -> Option<f64> {
+    // ifconfig shows active media in parentheses when it differs from the configured media.
+    let active = media.split_once('(').map_or(media, |(_, active)| active);
+    let media_type = active.split_whitespace().next()?.to_ascii_lowercase();
+    let (rate, _) = media_type.split_once("base")?;
+    let mbps = if let Some(gbps) = rate.strip_suffix('g') {
+        gbps.parse::<f64>().ok()? * 1_000.0
+    } else {
+        rate.parse().ok()?
+    };
+    (mbps.is_finite() && mbps > 0.0).then_some(mbps)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn probe() -> Option<EthernetStatus> {
+    use std::{fs, path::Path};
+
+    fn attribute(path: &Path, name: &str) -> Option<String> {
+        fs::read_to_string(path.join(name))
+            .ok()
+            .map(|text| text.trim().to_owned())
+    }
+
+    let mut links = Vec::new();
+    for entry in fs::read_dir("/sys/class/net").ok()? {
+        // Docker and Kubernetes add and remove veth links constantly, so one interface that
+        // vanishes mid-scan is skipped rather than hiding every other link's status.
+        let Some(path) = entry
+            .ok()
+            .and_then(|entry| entry.path().canonicalize().ok())
+        else {
+            continue;
+        };
+        // Resolve class links before excluding interfaces such as bridges, veth, and VPNs.
+        if !path.starts_with("/sys/devices") || path.starts_with("/sys/devices/virtual") {
+            continue;
+        }
+        let Some(kind) = attribute(&path, "type").and_then(|kind| kind.parse::<u16>().ok()) else {
+            continue;
+        };
+        if kind != libc::ARPHRD_ETHER
+            || path.join("phy80211").exists()
+            || path.join("wireless").exists()
+            || attribute(&path, "uevent").is_some_and(|uevent| {
+                uevent
+                    .lines()
+                    .any(|line| matches!(line, "DEVTYPE=wlan" | "DEVTYPE=wwan"))
+            })
+        {
+            continue;
+        }
+        let carrier = attribute(&path, "carrier");
+        let link = match carrier.as_deref() {
+            Some("1") => Some(EthernetStatus {
+                connected: true,
+                link_mbps: attribute(&path, "speed")
+                    .and_then(|speed| speed.parse::<u32>().ok())
+                    .filter(|speed| *speed != 0 && *speed != u32::MAX)
+                    .map(f64::from),
+            }),
+            Some("0") => Some(DISCONNECTED),
+            // The kernel may decline to expose carrier when the interface is disabled.
+            _ if attribute(&path, "flags")
+                .and_then(|flags| u32::from_str_radix(flags.trim_start_matches("0x"), 16).ok())
+                .is_some_and(|flags| flags & libc::IFF_UP as u32 == 0) =>
+            {
+                Some(DISCONNECTED)
+            }
+            _ => None,
+        };
+        links.push(link);
+    }
+    summarize(links)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub(super) fn probe() -> Option<EthernetStatus> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_disconnected_unknown_and_active_links() {
+        let gigabit = EthernetStatus {
+            connected: true,
+            link_mbps: Some(1_000.0),
+        };
+        let unknown_speed = EthernetStatus {
+            connected: true,
+            link_mbps: None,
+        };
+        assert_eq!(summarize([]), Some(DISCONNECTED));
+        assert_eq!(summarize([Some(DISCONNECTED), None]), None);
+        assert_eq!(summarize([None, Some(unknown_speed)]), Some(unknown_speed));
+        assert_eq!(
+            summarize([None, Some(unknown_speed), Some(gigabit), Some(DISCONNECTED)]),
+            Some(gigabit)
+        );
+    }
+
+    #[test]
+    fn reads_apple_ethernet_type_carrier_and_active_media() {
+        let output = "en0: flags=8863<UP,BROADCAST,RUNNING>\n\
+            \tmedia: autoselect\n\tstatus: active\n\ttype: Wi-Fi\n\
+            bridge0: flags=8863<UP,BROADCAST,RUNNING>\n\
+            \tmedia: autoselect (10Gbase-T <full-duplex>)\n\tstatus: active\n\
+            en3: flags=8863<UP,BROADCAST,RUNNING>\n\
+            \tmedia: autoselect (2500Base-T <full-duplex>)\n\tstatus: active\n\n\ttype: USB Ethernet\n";
+        assert_eq!(
+            parse_macos_ifconfig(output),
+            Some(EthernetStatus {
+                connected: true,
+                link_mbps: Some(2_500.0)
+            })
+        );
+        assert_eq!(
+            parse_macos_ifconfig(
+                "en3: flags=8822\n\tmedia: 1000baseT\n\tstatus: inactive\n\ttype: Ethernet\n"
+            ),
+            Some(DISCONNECTED)
+        );
+        assert_eq!(
+            parse_macos_ifconfig("en0: flags=8863\n\tstatus: active\n\ttype: Wi-Fi\n"),
+            Some(DISCONNECTED)
+        );
+        assert_eq!(
+            parse_macos_ifconfig("en3: flags=8822\n\ttype: Ethernet\n"),
+            None
+        );
+        assert_eq!(
+            parse_macos_ifconfig("en3: flags=8822\n\tstatus: active\n"),
+            None
+        );
+        // Virtual Ethernet-typed links never count as a wired connection.
+        assert_eq!(
+            parse_macos_ifconfig(
+                "vmenet0: flags=8863\n\tstatus: active\n\ttype: Ethernet\n\
+                 anpi0: flags=8863\n\tstatus: active\n\ttype: Ethernet\n\
+                 en0: flags=8863\n\tstatus: active\n\ttype: Wi-Fi\n"
+            ),
+            Some(DISCONNECTED)
+        );
+        assert_eq!(
+            macos_link_speed("autoselect (10Gbase-T <full-duplex>)"),
+            Some(10_000.0)
+        );
+        assert_eq!(macos_link_speed("autoselect (none)"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uses_hardware_type_and_media_state() {
+        use windows_sys::Win32::NetworkManagement::{
+            IpHelper::{IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, MIB_IF_ROW2, MIB_IF_ROW2_0},
+            Ndis::{
+                IfOperStatusUp, MediaConnectStateConnected, MediaConnectStateDisconnected,
+                MediaConnectStateUnknown, NdisPhysicalMedium802_3, NdisPhysicalMediumNative802_11,
+            },
+        };
+
+        let mut row = MIB_IF_ROW2 {
+            Type: IF_TYPE_ETHERNET_CSMACD,
+            PhysicalMediumType: NdisPhysicalMedium802_3,
+            InterfaceAndOperStatusFlags: MIB_IF_ROW2_0 {
+                _bitfield: 0b0000_0101,
+            },
+            OperStatus: IfOperStatusUp,
+            MediaConnectState: MediaConnectStateConnected,
+            ReceiveLinkSpeed: 2_500_000_000,
+            TransmitLinkSpeed: 1_000_000_000,
+            ..Default::default()
+        };
+        assert!(windows_is_ethernet(&row));
+        assert_eq!(
+            windows_link(&row),
+            Some(EthernetStatus {
+                connected: true,
+                link_mbps: Some(2_500.0)
+            })
+        );
+        row.ReceiveLinkSpeed = u64::MAX;
+        assert_eq!(windows_link(&row).unwrap().link_mbps, Some(1_000.0));
+        row.TransmitLinkSpeed = 0;
+        assert_eq!(
+            windows_link(&row),
+            Some(EthernetStatus {
+                connected: true,
+                link_mbps: None
+            })
+        );
+
+        row.MediaConnectState = MediaConnectStateDisconnected;
+        assert_eq!(windows_link(&row), Some(DISCONNECTED));
+        row.MediaConnectState = MediaConnectStateUnknown;
+        assert_eq!(windows_link(&row), None);
+        for flags in [0b0000_0100, 0b0000_0111, 0b1000_0101] {
+            row.InterfaceAndOperStatusFlags._bitfield = flags;
+            assert!(!windows_is_ethernet(&row));
+        }
+        row.InterfaceAndOperStatusFlags._bitfield = 0b0000_0101;
+        row.PhysicalMediumType = NdisPhysicalMediumNative802_11;
+        assert!(!windows_is_ethernet(&row));
+        row.PhysicalMediumType = NdisPhysicalMedium802_3;
+        row.Type = IF_TYPE_IEEE80211;
+        assert!(!windows_is_ethernet(&row));
+    }
+}

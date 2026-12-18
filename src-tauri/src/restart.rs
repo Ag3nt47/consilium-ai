@@ -267,13 +267,16 @@ mod handoff_tests {
     fn a_noncreator_drop_cannot_unlock_an_inherited_restart_lease() {
         let scratch = Scratch::new();
         let path = scratch.0.join("watchdog/exit.lock");
-        let mut inherited = lock_file(&path).unwrap();
-        let original = inherited.file.try_clone().unwrap();
-        inherited.creator_pid = inherited.creator_pid.wrapping_add(1);
+        let original = lock_file(&path).unwrap();
+        let inherited = RestartLease {
+            file: original.file.try_clone().unwrap(),
+            creator_pid: original.creator_pid.wrapping_add(1),
+        };
         drop(inherited);
         assert!(lock_file(&path).is_err());
+        // A parallel fork can inherit an open descriptor. The owner must unlock explicitly.
         drop(original);
-        assert!(lock_file(&path).is_ok());
+        lock_file(&path).expect("the creator's drop releases the lease");
     }
 
     #[cfg(unix)]

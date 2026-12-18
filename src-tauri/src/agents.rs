@@ -1,4 +1,4 @@
-﻿//! Local CLI agents: ChatGPT through OpenAI's Codex CLI, Claude through Anthropic's Claude Code CLI,
+//! Local CLI agents: ChatGPT through OpenAI's Codex CLI, Claude through Anthropic's Claude Code CLI,
 //! and Gemini through Google's Antigravity CLI (`agy`). Google stopped serving the Gemini CLI to
 //! personal accounts in June 2026; it is still used for Gemini when `agy` isn't installed, for
 //! company plans and API keys that keep access.
@@ -95,6 +95,18 @@ pub struct AgentInfo {
     pub available: bool,
     pub signed_in: Option<bool>,
     pub version: Option<String>,
+    /// The latest release on this exact installation's publisher channel, when it can be checked.
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    /// True only when the installed and publisher versions are both valid and the latter is newer.
+    #[serde(default)]
+    pub update_available: bool,
+    /// The release channel checked, or who owns an installation Consilium must not replace.
+    #[serde(default)]
+    pub update_source: Option<String>,
+    /// A bounded, non-sensitive explanation when an identified release channel could not be read.
+    #[serde(default)]
+    pub update_check_error: Option<String>,
     pub path: Option<String>,
     /// What to do if it isn't usable yet.
     pub hint: String,
@@ -829,6 +841,10 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         available: false,
         signed_in: None,
         version: None,
+        latest_version: None,
+        update_available: false,
+        update_source: None,
+        update_check_error: None,
         path: None,
         hint: install_hint.into(),
         benched_until: None,
@@ -848,6 +864,13 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         signed_in = signed_in_via(kind, &path).await;
     }
     info.version = version.and_then(|v| v.lines().next().map(str::to_string));
+    if let Some(version) = info.version.as_deref() {
+        let update = crate::agent_updates::check(kind, &path, version).await;
+        info.latest_version = update.latest_version;
+        info.update_available = update.update_available;
+        info.update_source = Some(update.source);
+        info.update_check_error = update.error;
+    }
     info.signed_in = signed_in;
     info.available = signed_in == Some(true);
     info.hint = if info.available { String::new() } else { login_hint.into() };
@@ -876,6 +899,10 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         available: false,
         signed_in: Some(false),
         version: None,
+        latest_version: None,
+        update_available: false,
+        update_source: None,
+        update_check_error: None,
         path: None,
         hint: if provider.local {
             format!("Start your model server at {} and press Check again.", provider.base_url)
@@ -1498,6 +1525,9 @@ async fn execute(
     activity: Option<ActivitySink>,
     mut elevated_commands: Vec<String>,
 ) -> Result<AgentReply, String> {
+    if kind == Kind::ClaudeCode && plan.input.is_empty() {
+        return Err(format!("{} received an empty prompt", tool_name(kind)));
+    }
     let spare = if kind == Kind::Antigravity { take_spare(path, dir, &plan.args) } else { None };
     let mut child = match spare {
         Some(c) => c,
@@ -1509,12 +1539,43 @@ async fn execute(
     };
     let pid = child.id();
     let _registered = crate::reaper::Registered::new(pid);
+    let mut watchdog = RunDeadline::new(std::time::Instant::now(), timeout);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
-    let input = plan.input;
+    let input = plan.input.into_bytes();
+    // Claude Code 2.1.326 gives a piped launcher only three seconds to produce its first byte.
+    // Starting the whole write in a detached runtime task made that first byte vulnerable to
+    // scheduler stalls during restart/catch-up. Put a small prefix in the fresh OS pipe here,
+    // before spawning readers or entering the event loop; the remainder can still stream in the
+    // background so a multi-megabyte council transcript cannot deadlock against provider output.
+    const STDIN_KICKSTART: usize = 4 * 1024;
+    let prefix_len = if kind == Kind::ClaudeCode {
+        input.len().min(STDIN_KICKSTART)
+    } else {
+        0
+    };
+    if prefix_len != 0 {
+        let prefix_result = {
+            let write = stdin.write_all(&input[..prefix_len]);
+            tokio::pin!(write);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err("stopped".to_string()),
+                _ = &mut deadline => Err(watchdog.message(std::time::Instant::now())),
+                result = &mut write => result
+                    .map_err(|e| format!("couldn't send the prompt to {}: {e}", tool_name(kind))),
+            }
+        };
+        if let Err(why) = prefix_result {
+            kill_tree(pid, &mut child).await;
+            return Err(why);
+        }
+    }
     let writer = tokio::spawn(async move {
-        let _ = stdin.write_all(input.as_bytes()).await;
+        let _ = stdin.write_all(&input[prefix_len..]).await;
         let _ = stdin.shutdown().await;
     });
     // Both readers report chunks to the watchdog as soon as they arrive. Structured provider
@@ -1524,9 +1585,6 @@ async fn execute(
     let (out_buf, out_task) = drain(stdout, chunk_tx.clone(), OutputPipe::Stdout);
     let (err_buf, err_task) = drain(stderr, chunk_tx.clone(), OutputPipe::Stderr);
     drop(chunk_tx);
-    let mut watchdog = RunDeadline::new(std::time::Instant::now(), timeout);
-    let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
     let mut recent_output = String::new();
     let mut activity_output = String::new();
     let mut watch_output = true;
@@ -1724,7 +1782,7 @@ async fn execute(
     let model = reply_model(kind, &stdout);
     let reply = match kind {
         Kind::Codex => std::fs::read_to_string(reply_file).unwrap_or_default(),
-        Kind::ClaudeCode => claude_reply(&stdout, &stderr, succeeded)?,
+        Kind::ClaudeCode => claude_reply(&stdout, &stderr, succeeded, access)?,
         Kind::GeminiCli => match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
             Ok(v) => {
                 if let Some(msg) = v["error"]["message"].as_str() {
@@ -2005,6 +2063,9 @@ fn is_transient_transport_error(stderr: &str) -> bool {
         "connection refused",
         "dns error",
         "failed to lookup address",
+        // Codex's ChatGPT-workspace lookup runs before the turn; a slow network right after a
+        // restart times it out ("workspace routing discovery timed out").
+        "workspace routing discovery timed out",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -3300,12 +3361,33 @@ fn antigravity_reply(stdout: &str, succeeded: bool) -> Result<String, String> {
     Ok(text)
 }
 
-fn claude_reply(stdout: &str, stderr: &str, succeeded: bool) -> Result<String, String> {
+fn claude_denial_message(access: Access, denials: &[serde_json::Value]) -> String {
+    const KNOWN_TOOLS: &[&str] = &["Bash", "Edit", "Glob", "Grep", "PowerShell", "Read", "TodoWrite", "Write"];
+    let mode = match access {
+        Access::Chat => "Chat",
+        Access::Read => "Read",
+        Access::Edit => "Edit",
+        Access::Own => "Own",
+        Access::Unrestricted => "Unrestricted",
+    };
+    // Only fixed display names may reach the conversation. Tool names and denial payloads are untrusted.
+    let tools: std::collections::BTreeSet<_> = denials
+        .iter()
+        .map(|denial| {
+            let name = denial["tool_name"].as_str();
+            KNOWN_TOOLS.iter().copied().find(|&tool| name == Some(tool)).unwrap_or("unknown tool")
+        })
+        .collect();
+    let tools = tools.into_iter().collect::<Vec<_>>().join(", ");
+    format!("{CLAUDE_TOOL_DENIED} Access mode is {mode}. Denied tools include {tools}.")
+}
+
+fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> Result<String, String> {
     let Some(result) = claude_result(stdout) else {
         return Ok(String::new());
     };
-    if result["permission_denials"].as_array().is_some_and(|actions| !actions.is_empty()) {
-        return Err(CLAUDE_TOOL_DENIED.into());
+    if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
+        return Err(claude_denial_message(access, denials));
     }
     let text = result["result"].as_str().unwrap_or_default().to_string();
     if result["is_error"].as_bool() == Some(true) {
@@ -3822,6 +3904,36 @@ mod plan_tests {
     }
 
     #[test]
+    fn claude_chat_tools_follow_the_attachment_directory() {
+        for (dir, tools) in [(None, ""), (Some(PathBuf::from("attachments")), "Read")] {
+            let files = crate::attach::Files {
+                dir,
+                extra_dirs: vec![PathBuf::from("recoverable")],
+                images: Vec::new(),
+            };
+            let plan = plan_with_files(
+                Kind::ClaudeCode,
+                Access::Chat,
+                Path::new("workspace"),
+                Path::new("reply"),
+                "SYS",
+                "P",
+                &files,
+            );
+            let args: Vec<String> = plan.args.iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert!(has(&args, &["--tools", tools]));
+            assert!(has(&args, &["--add-dir", "attachments"]) == files.dir.is_some());
+            assert!(!has(&args, &["--add-dir", "recoverable"]));
+            assert_eq!(
+                args.iter().filter(|arg| arg.as_str() == "--add-dir").count(),
+                usize::from(files.dir.is_some()),
+            );
+        }
+    }
+
+    #[test]
     fn non_chat_clis_can_read_recoverable_text_but_chat_cannot() {
         let files = crate::attach::Files {
             dir: Some(PathBuf::from("attachments")),
@@ -3870,6 +3982,40 @@ mod plan_tests {
     }
 
     #[test]
+    fn claude_denials_report_only_effective_access_and_recognized_tools() {
+        for (access, mode) in [
+            (Access::Chat, "Chat"),
+            (Access::Read, "Read"),
+            (Access::Edit, "Edit"),
+            (Access::Own, "Own"),
+            (Access::Unrestricted, "Unrestricted"),
+        ] {
+            for is_error in [false, true] {
+                let denied = serde_json::json!({
+                    "type": "result",
+                    "is_error": is_error,
+                    "result": "\x60\x60\x60powershell\nWrite-Output unexpected\n\x60\x60\x60",
+                    "permission_denials": [
+                        {"tool_name": "Read", "tool_input": {"file_path": "private path"}},
+                        {"tool_name": "Bash", "tool_input": {"command": "private command"}},
+                        {"tool_name": "Bash"},
+                        {"tool_name": "private custom name", "reason": "private reason"},
+                        {"tool_name": 42},
+                        null
+                    ],
+                }).to_string();
+                let streamed = format!("{{\"type\":\"assistant\",\"message\":{{}}}}\n{denied}");
+                for stdout in [&denied, &streamed] {
+                    assert_eq!(
+                        claude_reply(stdout, "private stderr", !is_error, access).unwrap_err(),
+                        format!("{CLAUDE_TOOL_DENIED} Access mode is {mode}. Denied tools include Bash, Read, unknown tool.")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn antigravity_reply_preserves_completed_answers_after_blocked_tools() {
         let streamed = r#"{"event":"step_update","step_update":{"text_delta":"Hello "}}
 {"event":"step_update","step_update":{"text_delta":"council"}}
@@ -3894,15 +4040,6 @@ mod plan_tests {
         let partial = r#"{"event":"step_update","step_update":{"text_delta":"Partial command content"}}
 {"event":"result","result":{"status":"ERROR","response":"Unfinished response","error":"NOT_FOUND (code 404): Requested entity was not found","denied_actions":[{"action":"command"}]}}"#;
         assert_eq!(antigravity_reply(partial, true).unwrap_err(), ANTIGRAVITY_TOOL_DENIED);
-        for is_error in [false, true] {
-            let denied = serde_json::json!({
-                "type": "result",
-                "is_error": is_error,
-                "result": "Partial command content",
-                "permission_denials": [{"tool_name":"Bash"}],
-            }).to_string();
-            assert_eq!(claude_reply(&denied, "", !is_error).unwrap_err(), CLAUDE_TOOL_DENIED);
-        }
         let failed = r#"{"event":"result","result":{"status":"ERROR","response":"","error":"authentication failed or timed out"}}"#;
         assert_eq!(antigravity_reply(failed, false).unwrap_err(), "authentication failed or timed out (ERROR)");
         let failed_after_text = r#"{"event":"step_update","step_update":{"text_delta":"Partial"}}
@@ -5096,6 +5233,11 @@ printf 'done' > "$out""#
         assert_eq!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.unwrap(), "hello from claude");
         let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":true,"result":"Not logged in"}'"#);
         assert_eq!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.unwrap_err(), "Not logged in");
+        let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":false,"result":"Partial reply","permission_denials":[{"tool_name":"Write"}]}'"#);
+        assert_eq!(
+            go(&p, Kind::ClaudeCode, Access::Edit, None, "s").await.unwrap_err(),
+            "Claude Code denied a tool call. Access mode is Chat. Denied tools include Write.",
+        );
     }
 
     #[tokio::test]
@@ -5175,9 +5317,9 @@ exit 7"#,
             ),
             (
                 Kind::ClaudeCode,
-                Access::Chat,
-                r#"{"type":"result","is_error":false,"result":"Partial command content","permission_denials":[{"tool_name":"Bash"}]}"#,
-                CLAUDE_TOOL_DENIED,
+                Access::Edit,
+                r#"{"type":"result","is_error":false,"result":"```bash\necho consilium-1709-denied-reply\n```","permission_denials":[{"tool_name":"Bash"}]}"#,
+                "Claude Code denied a tool call. Access mode is Edit. Denied tools include Bash.",
             ),
             (
                 Kind::Antigravity,
@@ -5231,6 +5373,8 @@ exit 7"#,
         assert!(error.contains("(killed by signal 15 (SIGTERM))"), "{error}");
         let in_stream = r#"{"type":"turn.failed","error":{"message":"error sending request for url (https://chatgpt.com/backend-api/codex/responses)"}}"#;
         assert!(is_codex_pre_turn_connect_error(&codex_run_error(false, "", in_stream, "", "exit 1").unwrap()));
+        let routing = r#"{"type":"error","message":"workspace routing discovery timed out"}"#;
+        assert!(is_codex_pre_turn_connect_error(&codex_run_error(false, "", routing, "", "exit 1").unwrap()));
         // Any turn item means the run may have done something: report it, never retry.
         let acted = r#"{"type":"turn.started"}
 {"type":"item.started","item":{"type":"command_execution","command":"touch x"}}"#;

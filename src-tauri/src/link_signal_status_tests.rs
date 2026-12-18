@@ -161,3 +161,21 @@ fn fresh_down_report_is_visible_separately_from_the_healthy_relay() {
     link.0.peers.lock().unwrap().get_mut("registered-pc").unwrap().reset_signal_report();
     assert!(link.signal_down_reports_at(received).is_empty());
 }
+
+#[test]
+fn hive_snapshot_reports_each_paired_computer_and_follows_the_link_switch() {
+    let (_dir, link, _receiver) = fixture();
+    link.0.cfg.lock().unwrap().peers.push(Peer {
+        node_id: "offline-mac".into(), name: "Computer offline-mac".into(), key: hex(&random_test_key()), addrs: vec![],
+    });
+    let snap = link.hive_snapshot();
+    assert!(snap.enabled);
+    let seen: Vec<_> = snap.members.iter().map(|m| (m.name.as_str(), m.connected)).collect();
+    assert_eq!(seen, [("Computer registered-pc", true), ("Computer offline-mac", false)]);
+
+    link.0.running.lock().unwrap().as_ref().unwrap().cancel();
+    assert!(!link.hive_snapshot().enabled, "a stopped link is not a hive of disconnected computers");
+    *link.0.running.lock().unwrap() = Some(CancellationToken::new());
+    link.0.cfg.lock().unwrap().enabled = false;
+    assert!(!link.hive_snapshot().enabled);
+}

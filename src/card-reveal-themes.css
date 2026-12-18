@@ -1,0 +1,390 @@
+/* Skin the shared reveal without moving its contents. */
+/* Netrunner */
+[data-theme="netrunner"] [data-reveal] {
+  --rv-signal: #2dd4bf;
+  --rv-grid:
+    repeating-linear-gradient(0deg, transparent 0 11px, rgb(0 240 255 / 3%) 11px 12px),
+    repeating-linear-gradient(90deg, transparent 0 11px, rgb(0 240 255 / 3%) 11px 12px);
+  --rv-anchor-duration: 85ms;
+  --rv-box-duration: 190ms;
+  --rv-box-delay: var(--rv-anchor-duration);
+  --rv-content-delay: 160ms;
+  --rv-ease: cubic-bezier(.2, .9, .3, 1);
+  --rv-anchor-height: 1.5px;
+  --rv-anchor-radius: 0;
+  --rv-anchor-origin: left center;
+  --rv-anchor-paint: linear-gradient(90deg, #00c4d2, #92f8ff);
+  --rv-anchor-shadow: 0 0 8px rgb(0 240 255 / 72%);
+  --rv-surface: var(--rv-grid), rgba(12, 18, 20, .86);
+  --rv-border: #377372;
+  --rv-radius: 2px;
+  --rv-shadow: inset 0 0 0 1px rgb(0 240 255 / 6%), 0 6px 22px rgb(0 0 0 / 38%);
+  --rv-backdrop: blur(12px);
+  --rv-shape: none;
+}
+
+[data-theme="netrunner"] [data-reveal][data-reveal-speaker="human"] { --rv-signal: #4ade80; }
+[data-theme="netrunner"] [data-reveal][data-reveal-speaker="system"] { --rv-signal: #fbbf24; }
+
+[data-theme="netrunner"] [data-reveal] > .reveal-decoration > .reveal-aperture > .reveal-surface::before {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  background:
+    linear-gradient(var(--rv-signal) 0 0) left top / 8px 1px,
+    linear-gradient(var(--rv-signal) 0 0) left top / 1px 8px,
+    linear-gradient(var(--rv-signal) 0 0) right bottom / 8px 1px,
+    linear-gradient(var(--rv-signal) 0 0) right bottom / 1px 8px;
+  background-repeat: no-repeat;
+  opacity: .86;
+}
+
+[data-theme="netrunner"] [data-reveal="command"] {
+  --rv-exit-rail: #2dd4bf;
+  --rv-surface: var(--rv-grid), rgba(7, 11, 13, .94);
+  --rv-shadow: inset 3px 0 var(--rv-exit-rail), 0 6px 22px rgb(0 0 0 / 38%);
+}
+
+[data-theme="netrunner"] [data-reveal-command-state="success"] { --rv-exit-rail: #4ade80; }
+[data-theme="netrunner"] :is([data-reveal-command-state="failed"], [data-reveal-command-state="denied"]) {
+  --rv-exit-rail: #ff5a80;
+}
+[data-theme="netrunner"] :is([data-reveal-command-state="running"], [data-reveal-command-state="unknown"]) {
+  --rv-exit-rail: #fbbf24;
+}
+
+[data-theme="netrunner"] [data-reveal="module"] {
+  --rv-anchor-height: 1px;
+  --rv-anchor-paint: #65f6ff;
+  --rv-shape: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
+}
+
+[data-theme="netrunner"] [data-reveal="module"] > .reveal-decoration::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 0;
+  block-size: 1px;
+  background: #00b8cd;
+  box-shadow: var(--rv-anchor-shadow);
+  transform-origin: var(--rv-anchor-origin);
+  opacity: 0;
+}
+
+[data-theme="netrunner"] [data-reveal="module"] > .reveal-decoration > .reveal-aperture > .reveal-surface::after {
+  content: "GENERATED UI";
+  position: absolute;
+  top: 1px;
+  inset-inline-start: 8px;
+  padding: 1px 8px;
+  background: #153c42;
+  color: #a8f8fa;
+  font: 700 8px/1.15 var(--mono);
+  letter-spacing: .1em;
+  clip-path: polygon(5px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
+}
+
+[data-theme="netrunner"] [data-reveal="module"] > .reveal-content > .material-head {
+  padding-block-start: 16px;
+}
+
+/* Retro '84 */
+[data-theme="retro84"] [data-reveal] {
+  --rv-signal: #ff2a85;
+  --rv-scanlines: repeating-linear-gradient(0deg, rgb(255 222 255 / 3%) 0 2px, transparent 2px 4px);
+  --rv-anchor-duration: 110ms;
+  --rv-box-duration: 220ms;
+  --rv-box-delay: var(--rv-anchor-duration);
+  --rv-content-delay: 160ms;
+  --rv-ease: cubic-bezier(.22, 1.15, .36, 1);
+  --rv-anchor-height: 3px;
+  --rv-anchor-radius: 1px;
+  --rv-anchor-origin: left center;
+  --rv-anchor-paint: linear-gradient(90deg, #ff2a85, #9d4edd 54%, #00f5d4);
+  --rv-anchor-shadow: 0 0 8px rgb(255 42 133 / 55%), 0 0 12px rgb(0 245 212 / 24%);
+  --rv-surface: var(--rv-scanlines), rgba(22, 11, 42, .90);
+  --rv-border: #a72e79;
+  --rv-radius: 3px;
+  --rv-shadow: inset 0 0 12px rgb(157 78 221 / 18%), 0 0 13px rgb(255 42 133 / 27%);
+  --rv-backdrop: none;
+  --rv-shape: polygon(0 6px, 3px 6px, 3px 3px, 6px 3px, 6px 0, calc(100% - 7px) 0, 100% 7px, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%);
+}
+
+[data-theme="retro84"] [data-reveal][data-reveal-speaker="human"] { --rv-signal: #00f5d4; }
+[data-theme="retro84"] [data-reveal][data-reveal-speaker="system"] { --rv-signal: #9d4edd; }
+
+[data-theme="retro84"] [data-reveal="command"] {
+  --rv-surface: var(--rv-scanlines), rgba(12, 6, 26, .95);
+  --rv-border: #259f9f;
+  --rv-shadow: inset 0 0 16px rgb(0 245 212 / 13%), 0 0 9px rgb(0 245 212 / 22%);
+}
+
+[data-theme="retro84"] [data-reveal="module"] {
+  --rv-anchor-paint: linear-gradient(90deg, #ff6b35, #ff2a85 55%, #7b2cbf);
+  --rv-surface: var(--rv-scanlines), linear-gradient(160deg, rgb(255 107 53 / 13%), rgb(255 42 133 / 8%) 48%, rgb(123 44 191 / 21%)), rgba(22, 11, 42, .90);
+}
+
+/* GlassOS */
+[data-theme="glass"] [data-reveal] {
+  --rv-signal: #007aff;
+  --rv-anchor-duration: 100ms;
+  --rv-box-duration: 260ms;
+  --rv-box-delay: var(--rv-anchor-duration);
+  --rv-content-delay: 160ms;
+  --rv-ease: cubic-bezier(.16, 1, .3, 1);
+  --rv-anchor-height: 4px;
+  --rv-anchor-radius: 999px;
+  --rv-anchor-origin: left center;
+  --rv-glass-tip: #a9cbf4;
+  --rv-anchor-paint: linear-gradient(90deg, rgb(179 207 248 / 42%), rgb(248 252 255 / 93%), var(--rv-glass-tip));
+  --rv-anchor-shadow: inset 0 1px rgb(255 255 255 / 67%), 0 0 9px rgb(204 228 255 / 35%);
+  --rv-surface: linear-gradient(143deg, rgb(255 255 255 / 13%), rgb(255 255 255 / 2%) 45%, rgb(136 159 207 / 6%)), rgba(30, 32, 38, .66);
+  --rv-border: rgba(157, 198, 255, .32);
+  --rv-radius: 18px;
+  --rv-shadow: inset 0 1px 0 rgb(255 255 255 / 21%), inset 1px 0 0 rgb(255 255 255 / 8%), 0 12px 32px rgb(0 0 0 / 27%);
+  --rv-backdrop: blur(26px) saturate(185%);
+  --rv-shape: none;
+}
+
+[data-theme="glass"] [data-reveal][data-reveal-speaker="human"] { --rv-signal: #34c759; }
+[data-theme="glass"] [data-reveal][data-reveal-speaker="system"] { --rv-signal: #5856d6; }
+
+[data-theme="netrunner"] [data-reveal] > .reveal-decoration > .reveal-aperture > .reveal-surface {
+  -webkit-backdrop-filter: blur(12px);
+}
+
+[data-theme="glass"] [data-reveal] > .reveal-decoration > .reveal-aperture > .reveal-surface {
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+}
+
+[data-theme="glass"] [data-reveal] > .reveal-decoration > .reveal-aperture > .reveal-surface::before {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border-radius: inherit;
+  background:
+    linear-gradient(92deg, transparent 9%, rgb(255 255 255 / 57%) 38%, transparent 82%) top / 100% 1px,
+    linear-gradient(180deg, rgb(255 255 255 / 24%), transparent 52%) left / 1px 100%;
+  background-repeat: no-repeat;
+}
+
+[data-theme="glass"] [data-reveal="command"] {
+  --rv-radius: 12px;
+  --rv-surface: linear-gradient(142deg, rgb(255 255 255 / 7%), transparent 42%), rgba(24, 26, 31, .78);
+}
+
+[data-theme="glass"] [data-reveal="module"] {
+  --rv-anchor-paint: linear-gradient(90deg, transparent, rgb(238 248 255 / 75%) 36%, #fff 50%, rgb(238 248 255 / 75%) 64%, transparent);
+}
+
+[data-theme] [data-reveal][data-reveal-speaker="human"] { --rv-anchor-origin: right center; }
+[data-theme] [data-reveal="module"] { --rv-anchor-origin: center; }
+
+/* Gate custom-property values so older WebKit retains usable rails and borders. */
+@supports (color: color-mix(in srgb, white, black)) {
+  [data-theme="netrunner"] [data-reveal] {
+    --rv-border: color-mix(in srgb, var(--rv-signal) 40%, #25393d);
+  }
+
+  [data-theme="retro84"] [data-reveal] {
+    --rv-border: color-mix(in srgb, var(--rv-signal) 55%, #47225e);
+  }
+
+  [data-theme="retro84"] [data-reveal="command"] {
+    --rv-border: color-mix(in srgb, #00f5d4 65%, #2d1745);
+  }
+
+  [data-theme="glass"] [data-reveal] {
+    --rv-glass-tip: color-mix(in srgb, var(--rv-signal) 38%, #eaf4ff);
+    --rv-border: color-mix(in srgb, var(--rv-signal) 23%, rgba(255, 255, 255, .25));
+  }
+}
+
+@media (prefers-color-scheme: light) {
+  [data-theme="glass"] [data-reveal]:not([data-reveal="command"]) {
+    --text: #111c2b;
+    --muted: #34465c;
+    --accent: #064e9f;
+    --accent-text: #fff;
+    --border: rgb(40 64 107 / 32%);
+    --panel: rgb(250 252 255 / 78%);
+    --panel-raised: #f6f9ff;
+    --bg-2: #e9f0fa;
+    --sender: #243b56;
+    --rv-surface: linear-gradient(146deg, rgb(255 255 255 / 29%), transparent 55%), rgba(255, 255, 255, .68);
+    --rv-border: #97b1d4;
+    --rv-shadow: inset 0 1px rgb(255 255 255 / 63%), 0 10px 28px rgb(0 14 37 / 17%);
+    color: var(--text);
+    color-scheme: light;
+  }
+
+  @supports (color: color-mix(in srgb, white, black)) {
+    [data-theme="glass"] [data-reveal]:not([data-reveal="command"]) {
+      --sender: color-mix(in srgb, var(--rv-signal) 40%, #172539);
+      --rv-border: color-mix(in srgb, var(--rv-signal) 32%, rgb(255 255 255 / 68%));
+    }
+  }
+
+  [data-theme="glass"] [data-reveal="command"] {
+    --text: #f3f5fa;
+    --muted: #a7b7ca;
+    --accent: #81b4ff;
+    --accent-text: #061126;
+    --border: rgb(255 255 255 / 24%);
+    --panel: #1a1d25;
+    --panel-raised: #242c3a;
+    --bg-2: #111720;
+    color: var(--text);
+    color-scheme: dark;
+  }
+}
+
+/* Ornaments are one-shot and remain inside the inert decoration. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) [data-reveal-active="true"]:not([data-reveal="module"]) > .reveal-decoration::after {
+    content: "";
+    position: absolute;
+    inset-block-start: 0;
+    block-size: 4px;
+    inline-size: 4px;
+    border-radius: 50%;
+    background: #b6faff;
+    box-shadow: 0 0 6px #00f0ff;
+    opacity: 0;
+    animation: card-reveal-trace-tip var(--rv-anchor-duration) ease-out var(--rv-reveal-offset) backwards;
+  }
+
+  [data-effects="on"][data-theme="retro84"] [data-reveal-active="true"]:not([data-reveal="module"]) > .reveal-decoration::after {
+    block-size: 5px;
+    inline-size: 5px;
+    border-radius: 1px;
+    background: #e6fff7;
+    box-shadow: -2px 0 5px #ff2a85, 2px 0 6px #00f5d4;
+  }
+
+  [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) [data-reveal-active="true"][data-reveal-speaker="human"] > .reveal-decoration::after {
+    animation-direction: reverse;
+  }
+
+  [data-effects="on"][data-theme="netrunner"] [data-reveal="module"][data-reveal-active="true"] > .reveal-decoration::before {
+    animation:
+      card-anchor-extend var(--rv-anchor-duration) ease-out var(--rv-reveal-offset) both,
+      card-anchor-settle 80ms ease-out calc(var(--rv-reveal-offset) + var(--rv-box-delay) + 40ms) forwards;
+  }
+
+  [data-effects="on"][data-theme="netrunner"] [data-reveal="module"][data-reveal-active="true"] > .reveal-decoration > .reveal-aperture::after {
+    content: "";
+    position: absolute;
+    inset: 1px;
+    border: 1px solid #64f5ff;
+    border-radius: inherit;
+    box-shadow: inset 0 0 20px rgb(0 240 255 / 24%);
+    opacity: 0;
+    animation: card-reveal-module-flash 180ms ease-out
+      calc(var(--rv-reveal-offset) + var(--rv-box-delay) + var(--rv-box-duration)) backwards;
+  }
+
+  [data-effects="on"][data-theme="retro84"] .command-box[data-reveal="command"][data-reveal-active="true"]:not(.shell) > .reveal-content > pre {
+    position: relative;
+  }
+
+  [data-effects="on"][data-theme="retro84"] .command-box[data-reveal="command"][data-reveal-active="true"]:not(.shell) > .reveal-content > pre > code .card-writing-overlay::after,
+  [data-effects="on"][data-theme="retro84"] .command-box[data-reveal="command"][data-reveal-active="true"]:not(.shell) > .reveal-content > pre > code:not(:has(.card-writing-overlay))::after {
+    content: "";
+    position: absolute;
+    display: inline;
+    inline-size: 0;
+    block-size: .48em;
+    margin-inline-start: .12em;
+    transform: translateY(.39em);
+    pointer-events: none;
+    box-shadow: .21em 0 0 .19em #00f5d4, .21em 0 7px .21em rgb(0 245 212 / 65%);
+    opacity: 0;
+    animation: card-reveal-crt-cursor 400ms steps(1, end)
+      calc(var(--rv-reveal-offset) + var(--rv-box-delay) + var(--rv-box-duration)) backwards;
+  }
+
+  [data-effects="on"][data-theme="retro84"] [data-reveal="module"][data-reveal-active="true"] > .reveal-decoration > .reveal-aperture > .reveal-surface::after {
+    content: "";
+    position: absolute;
+    inset: 1px 3px;
+    border-radius: inherit;
+    box-shadow: -2px 0 #ff2a85, 2px 0 #00f5d4;
+    opacity: 0;
+    animation: card-reveal-rgb-split 40ms steps(2, end)
+      calc(var(--rv-reveal-offset) + var(--rv-box-delay) + var(--rv-box-duration)) backwards;
+  }
+
+  [data-effects="on"][data-theme="glass"] [data-reveal="module"][data-reveal-active="true"] > .reveal-decoration > .reveal-aperture > .reveal-surface::after {
+    content: "";
+    position: absolute;
+    inset: 1px;
+    border-radius: inherit;
+    background: linear-gradient(110deg, transparent 34%, rgb(255 255 255 / 17%) 46%, rgb(255 255 255 / 36%) 51%, transparent 62%) 140% 0 / 260% 100% no-repeat;
+    opacity: 0;
+    animation: card-reveal-glass-sheen 350ms cubic-bezier(.16, 1, .3, 1)
+      calc(var(--rv-reveal-offset) + var(--rv-box-delay) + var(--rv-box-duration) * .6) backwards;
+  }
+}
+
+@keyframes card-reveal-trace-tip {
+  from { left: 0; opacity: 1; }
+  to { left: calc(100% - 4px); opacity: 1; }
+}
+
+@keyframes card-reveal-module-flash {
+  from { opacity: .95; }
+  to { opacity: 0; }
+}
+
+@keyframes card-reveal-crt-cursor {
+  0%, 75% { opacity: .9; }
+  100% { opacity: 0; }
+}
+
+@keyframes card-reveal-rgb-split {
+  0% { opacity: .85; transform: translateX(-1px); }
+  50% { opacity: .6; transform: translateX(1px); }
+  100% { opacity: 0; transform: none; }
+}
+
+@keyframes card-reveal-glass-sheen {
+  0% { background-position: 140% 0; opacity: 0; }
+  35% { opacity: .75; }
+  80% { opacity: .4; }
+  100% { background-position: -40% 0; opacity: 0; }
+}
+
+/* Match the live Explainability capsule without changing its layout or typing. */
+[data-theme] .thinking-slot > .thinking {
+  animation: none;
+  clip-path: none;
+}
+
+[data-theme="netrunner"] .thinking-slot > .thinking {
+  background-color: rgba(12, 18, 20, .86);
+  border-color: #377372;
+  border-color: color-mix(in srgb, var(--activity, #2dd4bf) 65%, #25393d);
+  border-radius: 8px;
+  box-shadow: inset 2px 0 var(--activity, #2dd4bf), 0 5px 18px rgb(0 0 0 / 36%);
+}
+
+[data-theme="retro84"] .thinking-slot > .thinking {
+  background:
+    repeating-linear-gradient(0deg, rgb(255 222 255 / 3%) 0 2px, transparent 2px 4px),
+    rgba(22, 11, 42, .90);
+  border-color: #a72e79;
+  border-color: color-mix(in srgb, var(--activity, #ff2a85) 63%, #47225e);
+  border-radius: 10px;
+  box-shadow: inset 0 0 10px rgb(157 78 221 / 17%), 0 0 9px rgb(255 42 133 / 25%);
+}
+
+[data-theme="glass"] .thinking-slot > .thinking {
+  background: linear-gradient(142deg, rgb(255 255 255 / 12%), transparent 65%), rgba(30, 32, 38, .66);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border-color: rgba(157, 198, 255, .32);
+  border-color: color-mix(in srgb, var(--activity, #007aff) 30%, rgba(255, 255, 255, .25));
+  border-radius: 18px;
+  box-shadow: inset 0 1px rgb(255 255 255 / 23%), 0 7px 23px rgb(1 9 22 / 31%);
+}
