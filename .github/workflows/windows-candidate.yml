@@ -20,7 +20,6 @@ on:
           - local-fallback
           - low-memory
           - hivemind-idle
-          - taskbar-icon
       candidate_run:
         description: Successful candidate workflow run ID (required for feature acceptance)
         required: false

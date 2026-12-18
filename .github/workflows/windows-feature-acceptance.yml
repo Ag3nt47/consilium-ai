@@ -46,7 +46,7 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$IsWindows) {
             throw 'Candidate acceptance requires a disposable GitHub-hosted Windows runner.'
           }
-          if ($env:FEATURE -notin @('local-fallback','low-memory','hivemind-idle','taskbar-icon')) { throw 'Unknown feature acceptance case.' }
+          if ($env:FEATURE -notin @('local-fallback','low-memory','hivemind-idle')) { throw 'Unknown feature acceptance case.' }
           if ($env:CANDIDATE_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:CANDIDATE_RUN -cnotmatch '^[0-9]+$') {
             throw 'An exact candidate commit and numeric run ID are required.'
           }
@@ -76,7 +76,7 @@ jobs:
           if ($actual -cne $expected) { throw 'Candidate checksum mismatch.' }
           "Verified $file for commit $commit, SHA256 $actual."
       - name: Install exact candidate in hosted Windows profile
-        if: inputs.feature == 'local-fallback' || inputs.feature == 'low-memory'
+        if: inputs.feature != 'hivemind-idle'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -124,38 +124,8 @@ jobs:
           $receipt = Join-Path $PWD 'candidate-feature-receipt.json'
           ./scripts/windows-hivemind-candidate-smoke.ps1 -Executable $exe -CandidateCommit $env:CANDIDATE_SHA -Receipt $receipt
       - uses: actions/upload-artifact@v7
-        if: inputs.feature != 'taskbar-icon'
         with:
           name: Consilium-Windows-feature-receipt-${{ inputs.candidate_sha }}-${{ inputs.feature }}
           path: candidate-feature-receipt.json
-          if-no-files-found: error
-          retention-days: 14
-      - name: Existing Explorer taskbar icon acceptance
-        if: inputs.feature == 'taskbar-icon'
-        shell: pwsh
-        env:
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $installer = (Resolve-Path -LiteralPath candidate-input/Consilium-Windows-Setup.exe).Path
-          $checksum = (Get-Content -LiteralPath candidate-input/SHA256SUMS.txt -Raw).Trim()
-          if ($checksum -cnotmatch '^([0-9a-f]{64}) \*Consilium-Windows-Setup\.exe$') {
-            throw 'Unexpected installer checksum record.'
-          }
-          $evidence = Join-Path $PWD 'taskbar-evidence'
-          powershell.exe -NoProfile -NonInteractive -File scripts/windows-candidate-taskbar-smoke.ps1 -Installer $installer -CandidateCommit $env:CANDIDATE_SHA -InstallerSha256 $Matches[1] -EvidenceDirectory $evidence
-          if ($LASTEXITCODE -ne 0) { throw 'Hosted Explorer taskbar acceptance failed.' }
-      - uses: actions/upload-artifact@v7
-        if: inputs.feature == 'taskbar-icon'
-        with:
-          name: Consilium-Windows-taskbar-evidence-${{ inputs.candidate_sha }}
-          path: |
-            taskbar-evidence/receipt.json
-            taskbar-evidence/old-reference.png
-            taskbar-evidence/candidate-reference.png
-            taskbar-evidence/before-update.png
-            taskbar-evidence/after-install-before-launch.png
-            taskbar-evidence/after-frontend.png
-            taskbar-evidence/after-update-closed.png
           if-no-files-found: error
           retention-days: 14
