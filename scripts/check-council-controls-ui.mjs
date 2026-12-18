@@ -68,6 +68,50 @@ createRoot(document.getElementById("root")).render(React.createElement(App));
 await writeFile(join(output, "fixture.html"), fixture);
 
 const voiceFixturePath = "/__council_voice_review__.html";
+const localPowerFixturePath = "/__council_low_memory_review__.html";
+const localPowerFixture = `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div>
+${mockReleaseRuns}
+<script type="module">
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { demoApi } from "/src/demo";
+import "/src/styles.css";
+localStorage.setItem("consilium.prefs", JSON.stringify({autoUpdate:false, bingWallpaper:false}));
+window.lowMemoryChecks = [];
+window.lowMemoryRace = null;
+window.confirm = () => true;
+const existingAgents = await demoApi.agents();
+const localModel = {
+  id:"fixture-model", name:"Fixture model", company:"Local", tool:"Ollama",
+  member:false, access:"chat", transport:"api", local_model:true, local_power:"off",
+  available:true, signed_in:true, version:null, path:null, usage:null, hint:"",
+};
+demoApi.agents = async () => {
+  const snapshot = {...localModel};
+  const race = window.lowMemoryRace;
+  if (race && snapshot.local_power === "starting" && !race.releaseStale) {
+    await new Promise(resolve => { race.releaseStale = resolve; });
+  } else if (race?.releaseStale && !race.releaseFresh) {
+    race.freshState = snapshot.local_power;
+    await new Promise(resolve => { race.releaseFresh = resolve; });
+  }
+  return [...existingAgents, snapshot];
+};
+demoApi.localPowerOn = async (id, force) => {
+  window.lowMemoryChecks.push({id, force});
+  const race = window.lowMemoryRace;
+  if (!force && race && !race.releasePower) {
+    localModel.local_power = "starting";
+    await new Promise(resolve => { race.releasePower = resolve; });
+  }
+  localModel.local_power = force ? "on" : "off";
+  return force
+    ? {state:"on"}
+    : {state:"off", short_by_mb:1536, detail:"The model needs 6.6 GB and 5.1 GB is free.", freed:[], top_apps:[]};
+};
+const { default: App } = await import("/src/App");
+createRoot(document.getElementById("root")).render(React.createElement(App));
+</script></body></html>`;
 const voiceFixture = `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div>
 ${mockReleaseRuns}
 <script type="module">
@@ -186,7 +230,7 @@ const server = await createServer({
     configureServer(vite) {
       vite.middlewares.use(async (req,res,next) => {
         const path = req.url?.split("?")[0];
-        const html = path === fixturePath ? fixture : path === voiceFixturePath ? voiceFixture : null;
+        const html = path === fixturePath ? fixture : path === voiceFixturePath ? voiceFixture : path === localPowerFixturePath ? localPowerFixture : null;
         if (html === null) return next();
         try {
           // Reuse Vite's real HTML transforms (including its React development preamble).
@@ -290,6 +334,89 @@ try {
   await page.call("Page.enable");
   await page.call("Runtime.enable");
   await page.call("Fetch.enable",{patterns:[{urlPattern:"*",requestStage:"Request"}]});
+
+  await check("low-memory approval stays inside Add AI and restores power-button focus", async () => {
+    await page.call("Page.navigate", {url:origin + localPowerFixturePath});
+    const add = '[aria-label="Add an AI or device"]';
+    const button = '[aria-label="Turn On Fixture model"]';
+    const poweredOn = '[aria-label="Turn Off Fixture model"]';
+    const warning = "[role=alertdialog]";
+    await until(`document.querySelector(${literal(add)})`);
+    await click(add);
+    await until("document.querySelector('.add-choice')");
+    await click(".add-choice");
+    await until(`document.querySelector(${literal(button)})`);
+    await evaluate(`document.querySelector(${literal(button)}).focus()`);
+    const openWarning = async () => {
+      await click(button);
+      await until(`document.querySelector(${literal(warning)})`);
+      assert.equal(await evaluate("document.activeElement.textContent.trim()"), "Cancel");
+    };
+    const openRacingWarning = async () => {
+      // The real native preflight posts a "turning on" note and triggers a status
+      // refresh. Capture its in-flight starting snapshot before the preflight ends.
+      const checkSetup = '[title="Check install and sign-in status"]';
+      await until(`document.querySelector(${literal(checkSetup + ":not(:disabled)")})`);
+      await evaluate("window.lowMemoryRace = {}");
+      await click(button);
+      await until("typeof window.lowMemoryRace.releasePower === 'function'");
+      await click(checkSetup);
+      await until("typeof window.lowMemoryRace.releaseStale === 'function'");
+      await evaluate("window.lowMemoryRace.releasePower()");
+      await until(`document.querySelector(${literal(warning)})`);
+      assert.equal(await evaluate("document.activeElement.textContent.trim()"), "Cancel");
+      await evaluate("window.lowMemoryRace.releaseStale()");
+      await until(`typeof window.lowMemoryRace.releaseFresh === 'function' &&
+        JSON.parse(localStorage.getItem('consilium.agents.v1')).find(agent =>
+          agent.id === 'fixture-model')?.local_power === 'starting'`);
+      assert.equal(await evaluate("window.lowMemoryRace.freshState"), "off");
+    };
+    const waitForDismissal = () => until(`!document.querySelector(${literal(warning)})
+      && document.querySelector('#add-ai-title')
+      && document.activeElement.matches(${literal(button)})`);
+
+    await openRacingWarning();
+    assert.deepEqual(await evaluate("window.lowMemoryChecks"), [{id:"fixture-model",force:false}]);
+    await key("Tab", 9);
+    assert.equal(await evaluate("document.activeElement.textContent.trim()"), "Start anyway");
+    await key("Tab", 9);
+    assert.equal(await evaluate("document.activeElement.textContent.trim()"), "Cancel");
+    await key("Escape", 27);
+    await waitForDismissal();
+    assert.equal(await evaluate(`document.querySelector(${literal(button)}).disabled`), false);
+    await evaluate("window.lowMemoryRace.releaseFresh()");
+    await until("JSON.parse(localStorage.getItem('consilium.agents.v1')).find(agent => agent.id === 'fixture-model')?.local_power === 'off'");
+    await waitForDismissal();
+    await evaluate("window.lowMemoryRace = null");
+    assert.equal(await evaluate("window.lowMemoryChecks.length"), 1);
+
+    await openWarning();
+    await click(`${warning} .confirm-actions .btn:not(.primary)`);
+    await waitForDismissal();
+    assert.equal(await evaluate("window.lowMemoryChecks.length"), 2);
+
+    await openWarning();
+    await evaluate(`document.querySelector(${literal(warning)}).parentElement.click()`);
+    await waitForDismissal();
+    assert.equal(await evaluate("window.lowMemoryChecks.length"), 3);
+
+    await openRacingWarning();
+    await click(`${warning} .primary`);
+    await until("window.lowMemoryChecks.length === 5");
+    await until(`!document.querySelector(${literal(warning)})
+      && document.querySelector('#add-ai-title')
+      && document.activeElement.matches(${literal(poweredOn)})`);
+    await evaluate("window.lowMemoryRace.releaseFresh()");
+    await until("JSON.parse(localStorage.getItem('consilium.agents.v1')).find(agent => agent.id === 'fixture-model')?.local_power === 'on'");
+    await until(`!document.querySelector(${literal(warning)})
+      && document.querySelector('#add-ai-title')
+      && document.activeElement.matches(${literal(poweredOn)})`);
+    await evaluate("window.lowMemoryRace = null");
+    assert.deepEqual(await evaluate("window.lowMemoryChecks.map(call=>call.force)"), [false,false,false,false,true]);
+
+    await key("Escape", 27);
+    await until(`!document.querySelector('#add-ai-title') && document.activeElement.matches(${literal(add)})`);
+  });
 
   await check("voice-mic-switches-modes-without-sending-the-draft",async()=>{
     await page.call("Page.navigate",{url:origin+voiceFixturePath});
@@ -408,6 +535,10 @@ try {
   const settingsTrigger = ".agent-gpt .council-name-trigger";
   const settingsPanel = ".council-control-panel";
   await check("council-card-hover-stays-open-across-the-gap-for-the-nested-model-picker", async () => {
+    // Hosted Windows can default to reduced motion. Test animated hover explicitly;
+    // the separate touch/reduced-motion case below still verifies the accessible variant.
+    await page.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+    assert.equal(await evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches"), false);
     await move(await center(".agent-gpt .dot"));
     await until("document.querySelector('.council-control-panel')");
     const animation = await evaluate("({ panel: getComputedStyle(document.querySelector('.council-control-panel')).animationName," +

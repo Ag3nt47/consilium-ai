@@ -1515,7 +1515,7 @@ function AgentDot({
   onUpdate: (a: AgentInfo) => void;
   onRetry: (a: AgentInfo) => void;
   /** Refresh after a local model is turned on or off. */
-  onPowerChanged?: () => void;
+  onPowerChanged?: () => void | Promise<void>;
   /** The open conversation, for local-model status notes. */
   conversation?: string | null;
   onError?: (message: string) => void;
@@ -2767,6 +2767,15 @@ export default function App() {
     agentRefreshRef.current = request;
     return request;
   }, []);
+
+  const refreshAgentsAfterPower = useCallback(async () => {
+    // The "turning on" note can start a status read that captures the model while it is
+    // starting. Once the on/off request settles, let that read finish and obtain a new
+    // snapshot. Coalescing with the old read can leave the card stuck at "Starting…".
+    const inFlight = agentRefreshRef.current;
+    if (inFlight) await inFlight;
+    await refreshAgents();
+  }, [refreshAgents]);
 
   const agentReadyScheduler = useRef<ReturnType<typeof createAgentReadyScheduler> | null>(null);
   useEffect(() => {
@@ -4824,7 +4833,7 @@ export default function App() {
                   onSetup={setupAgent}
                   onUpdate={(agent) => setupAgent(agent, "update")}
                   onRetry={retryAgent}
-                  onPowerChanged={refreshAgents}
+                  onPowerChanged={refreshAgentsAfterPower}
                   conversation={current}
                   onError={(e) => setError(e)}
                   check={checks[a.id]}
@@ -6433,7 +6442,7 @@ export default function App() {
                       {a.version ? ` · ${a.version}` : ""}
                     </span>
                     {a.local_power && (
-                      <LocalPowerButton agent={a} compact conversation={current} onChanged={refreshAgents} onError={(e) => setError(e)} />
+                      <LocalPowerButton agent={a} compact conversation={current} onChanged={refreshAgentsAfterPower} onError={(e) => setError(e)} />
                     )}
                     {a.custom && (
                       <button
