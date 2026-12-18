@@ -2648,8 +2648,8 @@ mod tests {
     }
 
 
-    #[test]
-    fn direct_requests_share_task_exclusion_without_using_pc_slots() {
+    #[tokio::test]
+    async fn direct_requests_share_task_exclusion_without_using_pc_slots() {
         let dir = std::env::temp_dir().join(format!("consilium-request-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
@@ -2670,7 +2670,13 @@ mod tests {
         assert!(note.contains(&crate::tasks::load(engine.store.dir(), &conv_b).progress()));
         assert!(try_agent_slot(&engine.agent_slot_dir, 1).unwrap().is_some());
         drop((first, second));
-        let (replacement, _) = host_b.reserve_work(agent, &[]).unwrap();
+        // Requests use the retrying admission path because the process-shared gate is
+        // intentionally nonblocking. A stale task lease still returns provider-only work and
+        // fails the task-bearing assertion below.
+        let cancel = CancellationToken::new();
+        let (replacement, _) = tokio::time::timeout(Duration::from_secs(2),
+            host_b.wait_for_work(agent, &[], &cancel))
+            .await.expect("released workload gate becomes available").unwrap();
         assert!(replacement.unwrap().claims().iter().any(|claim| claim.task.is_some()));
         drop((host_a, host_b, engine));
         std::fs::remove_dir_all(dir).unwrap();
