@@ -35,7 +35,7 @@ export function parseArguments(args) {
   assert(isAbsolute(options["--exe"] ?? ""), "Candidate executable must have an absolute path");
   assert(/^[0-9a-f]{40}$/.test(options["--candidate-commit"] ?? ""), "Expected exact full candidate SHA");
   assert(isAbsolute(options["--receipt"] ?? ""), "Receipt path must be absolute");
-  assert(["low-memory", "local-fallback"].includes(options["--case"]), "Unknown native UI acceptance case");
+  assert(["low-memory", "local-fallback", "process-inventory"].includes(options["--case"]), "Unknown native UI acceptance case");
   return { exe: options["--exe"], commit: options["--candidate-commit"], receipt: options["--receipt"], testCase: options["--case"] };
 }
 
@@ -62,6 +62,15 @@ export function fallbackFixtureSettings(baseUrl) {
       id, name: fallbackNames[index], base_url: baseUrl, model: "fixture-local",
       local: true, host: "local",
     })),
+  };
+}
+
+export function processFixtureSettings() {
+  return {
+    council: {
+      members: [], local_joined: [], auto_install_updates: false, auto_continue: false, auto_run_commands: false,
+    },
+    customAis: [],
   };
 }
 
@@ -542,6 +551,7 @@ async function main() {
     const modelPort = await listen(stub);
     const baseUrl = `http://127.0.0.1:${modelPort}/v1`;
     const lowMemory = options.testCase === "low-memory";
+    const processInventory = options.testCase === "process-inventory";
     const length = lowMemory ? sparseLength(totalmem()) : 0;
     if (lowMemory) {
       assert(/^[A-Za-z0-9_:\\.\/-]+$/.test(weights), "Fixture path cannot safely be used in the native launcher parser");
@@ -549,7 +559,8 @@ async function main() {
       // Even an unintended invocation would only create this marker and exit. It never loads weights.
       await writeFile(launcher, `@echo off\r\nrem --model ${weights}\r\n> "${marker}" echo called\r\nexit /b 99\r\n`, { flag: "wx" });
     }
-    const { council, customAis } = lowMemory ? fixtureSettings(baseUrl, launcher) : fallbackFixtureSettings(baseUrl);
+    const { council, customAis } = processInventory ? processFixtureSettings()
+      : lowMemory ? fixtureSettings(baseUrl, launcher) : fallbackFixtureSettings(baseUrl);
     await writeFile(join(data, "council.json"), JSON.stringify(council));
     await writeFile(join(data, "custom-ais.json"), JSON.stringify(customAis));
     const cdpPort = await unusedPort();
@@ -559,7 +570,9 @@ async function main() {
       NO_PROXY: [process.env.NO_PROXY, "127.0.0.1", "localhost"].filter(Boolean).join(","),
     };
     delete env.WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER;
-    let useAccessibility = false;
+    // The process table uses semantic native accessibility. Production WebView debugging
+    // is unnecessary for this case.
+    let useAccessibility = processInventory;
     const drivers = [];
     async function start() {
       child = spawn(exe, [], { cwd: fixturePath, env, windowsHide: false, stdio: "ignore" });
@@ -605,6 +618,13 @@ async function main() {
         sparse_weight_bytes: length, allocated_weight_bytes: 0, model_preflights: requests.length,
         launcher_invoked: false, keyboard_focus_and_dismissal: results,
       };
+    } else if (processInventory) {
+      const result = await runNativeAccessibility("process-inventory", child, exe, data, marker, fixturePath);
+      assert.equal(result.own_pid, child.pid, "Process inventory receipt does not identify the tested candidate");
+      await readFixtureCouncil(data, []);
+      assert(await absent(marker), "Unexpected fixture launch during read-only process acceptance");
+      assert.deepEqual(requests, [], "Unexpected model preflight during process acceptance");
+      evidence = { model_preflights: requests.length, process_inventory: result };
     } else {
       const assertSaved = (favorite, order) => assertFallbackSaved(data, requests, favorite, order);
       const results = useAccessibility

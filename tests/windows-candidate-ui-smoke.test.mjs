@@ -8,6 +8,7 @@ import {
   fallbackFixtureSettings,
   fixtureSettings,
   parseArguments,
+  processFixtureSettings,
   sparseLength,
   verifyLocalPreferencesAfterRestart,
 } from "../scripts/windows-candidate-ui-smoke.mjs";
@@ -18,6 +19,7 @@ test("native acceptance requires exact provenance and an explicit supported case
   const candidate = "a".repeat(40);
   const args = ["--exe", exe, "--candidate-commit", candidate, "--receipt", receipt, "--case", "low-memory"];
   assert.deepEqual(parseArguments(args), { exe, commit: candidate, receipt, testCase: "low-memory" });
+  assert.equal(parseArguments([...args.slice(0, -1), "process-inventory"]).testCase, "process-inventory");
   assert.throws(() => parseArguments([...args, "--case", "local-fallback"]), /Expected/);
   assert.throws(() => parseArguments(args.slice(0, -2)), /Unknown native UI/);
   assert.throws(() => parseArguments(["--exe", "relative.exe", ...args.slice(2)]), /absolute/);
@@ -43,6 +45,16 @@ test("fixture settings isolate the three preference cards and the single nonmemb
   assert(fallback.customAis.every((ai) => !ai.launcher));
   const gib = 1024 ** 3;
   for (const ram of [16, 32, 64].map((n) => n * gib)) assert(sparseLength(ram) > ram);
+});
+
+test("the process view fixture starts no Council workers or local models", () => {
+  const fixture = processFixtureSettings();
+  assert.deepEqual(fixture.customAis, []);
+  assert.deepEqual(fixture.council.members, []);
+  assert.deepEqual(fixture.council.local_joined, []);
+  for (const flag of ["auto_continue", "auto_install_updates", "auto_run_commands"]) {
+    assert.equal(fixture.council[flag], false);
+  }
 });
 
 test("CDP selects only the loopback Tauri page on the designated port", () => {

@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('low-memory','local-fallback','local-fallback-restart')][string]$Case,
+    [Parameter(Mandatory)][ValidateSet('low-memory','local-fallback','local-fallback-restart','process-inventory')][string]$Case,
     [Parameter(Mandatory)][int]$CandidatePid,
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Profile,
@@ -326,15 +326,190 @@ function Run-Fallback {
     @{ initial = $initial; starred = $starred; reordered = $reordered; reopened = $reopened }
 }
 
+function Get-ProcessDialog {
+    Find-Dialog 'Processes on this computer'
+}
+
+function Find-ProcessGrid {
+    $dialog = Get-ProcessDialog
+    if (!$dialog) { return }
+    $table = Find-Name 'Local process inventory' $dialog
+    if (!$table) { return }
+    $grid = $null
+    if (!$table.TryGetCurrentPattern([Windows.Automation.GridPattern]::Pattern, [ref]$grid)) {
+        throw 'Local process table does not expose its native grid pattern.'
+    }
+    if ($grid.Current.ColumnCount -ne 10) { throw 'Unexpected process inventory column count.' }
+    $grid
+}
+
+function Cell-Text($Grid, [int]$Row, [int]$Column) {
+    $cell = $Grid.GetItem($Row, $Column)
+    if (!$cell) { return '' }
+    if ($cell.Current.Name) { return $cell.Current.Name.Trim() }
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Text)
+    $names = foreach ($text in $cell.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) { $text.Current.Name }
+    ($names -join ' ').Trim()
+}
+
+function Read-ProcessPids($Grid) {
+    $count = $Grid.Current.RowCount
+    for ($i = 0; $i -lt $count; $i++) {
+        $pidText = Cell-Text $Grid $i 1
+        if ($pidText -match '^\d+$') { [long]$pidText }
+    }
+}
+
+function Read-OwnProcessRow {
+    $grid = Find-ProcessGrid
+    if (!$grid) { return }
+    $count = $grid.Current.RowCount
+    for ($i = 0; $i -lt $count; $i++) {
+        if ((Cell-Text $grid $i 1) -eq [string]$CandidatePid) {
+            return [pscustomobject]@{
+                name = Cell-Text $grid $i 0
+                cpu = Cell-Text $grid $i 3
+                average = Cell-Text $grid $i 4
+                memory = Cell-Text $grid $i 5
+                read_rate = Cell-Text $grid $i 6
+                write_rate = Cell-Text $grid $i 7
+                started = Cell-Text $grid $i 9
+            }
+        }
+    }
+}
+
+function Find-ProcessText([string]$Pattern) {
+    $dialog = Get-ProcessDialog
+    if (!$dialog) { return }
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Text)
+    foreach ($text in $dialog.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
+        if ($text.Current.Name -match $Pattern) { return $text.Current.Name }
+    }
+}
+
+function Read-ProcessCount {
+    $pattern = '(\d+) of (\d+) processes'
+    $text = Find-ProcessText $pattern
+    if (!$text) { return }
+    $match = [regex]::Match($text, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    [pscustomobject]@{ filtered = [int]$match.Groups[1].Value; total = [int]$match.Groups[2].Value }
+}
+
+function Set-ProcessSearch([string]$Value) {
+    $dialog = Get-ProcessDialog
+    $search = Find-Name 'Search processes' $dialog ([Windows.Automation.ControlType]::Edit)
+    if (!$search) { throw 'Process search input is unavailable.' }
+    Ensure-Foreground
+    $search.SetFocus()
+    [void](Wait-For { (Focus-Name) -eq 'Search processes' } 'process search focused')
+    Send-Key '^a'
+    if ($Value) { Send-Key $Value } else { Send-Key '{BACKSPACE}' }
+}
+
+function Assert-PidOrder([bool]$Ascending) {
+    [void](Wait-For {
+        $grid = Find-ProcessGrid
+        $count = Read-ProcessCount
+        if (!$grid -or !$count -or $count.filtered -ne $count.total) { return }
+        $pids = @(Read-ProcessPids $grid)
+        if ($pids.Count -lt 2 -or $pids.Count -ne $count.total) { return }
+        for ($i = 1; $i -lt $pids.Count; $i++) {
+            if (($Ascending -and $pids[$i] -lt $pids[$i-1]) -or
+                (!$Ascending -and $pids[$i] -gt $pids[$i-1])) { return }
+        }
+        return $true
+    } 'unfiltered native table in requested PID order' 40)
+}
+
+function Run-ProcessInventory {
+    Activate-Button 'System Status'
+    Activate-Button 'Processes'
+    [void](Wait-For { (Get-ProcessDialog) -and (Find-ProcessGrid) } 'read-only local process table' 90)
+    [void](Wait-For { (Focus-Name) -eq 'Search processes' } 'initial process search focus')
+    $columns = @('Process','PID','Parent PID','CPU','CPU avg.','Memory','Read/s','Write/s','Status','Started')
+    $dialog = Get-ProcessDialog
+    foreach ($column in $columns) {
+        if (!(Find-Button $column $dialog)) { throw "Missing sortable process column $column." }
+    }
+    $buttonCondition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+    foreach ($button in $dialog.FindAll([Windows.Automation.TreeScope]::Descendants, $buttonCondition)) {
+        if ($button.Current.Name -match '^(Allow|Stop|Block|Undo|Kill|Terminate)(\s|$)') {
+            throw 'The read-only process view exposed a process action.'
+        }
+    }
+    [void](Wait-For { Find-ProcessText 'Windows reports all process I/O' } 'Windows all-I/O explanation')
+    [void](Wait-For {
+        $legend = Find-ProcessText 'A dash means'
+        if ($legend -match 'comparable|not reported|unavailable') { return $legend }
+    } 'unknown measurement explanation')
+    [void](Wait-For { Find-ProcessText '\d+(\.\d+)?s interval' } 'observed process sample interval')
+
+    Set-ProcessSearch ([string]$CandidatePid)
+    $filtered = Wait-For {
+        $count = Read-ProcessCount
+        if ($count -and $count.filtered -gt 0 -and $count.filtered -lt $count.total -and (Read-OwnProcessRow)) {
+            return $count
+        }
+    } 'filter matching the actual candidate PID'
+    $initial = Read-OwnProcessRow
+    if (!$initial -or $initial.name -notmatch '^consilium(\.exe)?$') { throw 'The filtered row is not the tested Consilium process.' }
+    $own = Wait-For {
+        $row = Read-OwnProcessRow
+        if ($row -and $row.cpu -match '^\d+(\.\d+)?%$' -and $row.average -match '^\d+(\.\d+)?%$') { return $row }
+    } 'three observed CPU intervals for the actual candidate PID' 40
+    $dash = [string][char]0x2014
+    $bytes = '^\d+(\.\d+)? (B|KiB|MiB|GiB|TiB)$'
+    $rate = '^(' + $dash + '|\d+(\.\d+)? (B|KiB|MiB|GiB|TiB)/s)$'
+    if ($own.memory -notmatch $bytes -or $own.read_rate -notmatch $rate -or $own.write_rate -notmatch $rate -or
+        !$own.started -or $own.started -eq $dash) { throw 'The candidate resource columns have unexpected units or identity.' }
+    if ($initial.average -ne $dash -and $initial.average -notmatch '^\d+(\.\d+)?%$') {
+        throw 'Unexpected unavailable/average CPU presentation.'
+    }
+
+    Set-ProcessSearch ''
+    Activate-Button 'PID'
+    Assert-PidOrder $true
+    Activate-Button 'PID'
+    Assert-PidOrder $false
+    Activate-Button 'Back to System Status'
+    [void](Wait-For { !(Get-ProcessDialog) -and (Find-Dialog 'System Status') -and (Focus-Name) -eq 'Processes' } 'System Status overview and Processes focus')
+    Activate-Button 'Close'
+    [void](Wait-For { !(Find-Dialog 'System Status') -and (Focus-Name) -eq 'System Status' } 'System Status sidebar focus')
+    # Keep the receipt restricted to this candidate and aggregate counts, not host process names or PIDs.
+    @{
+        own_pid = $CandidatePid; own_process_present = $true; observed_total = $filtered.total
+        filtered_count = $filtered.filtered; columns = $columns; io_scope = 'all_io'
+        interval_reported = $true; memory_reported = $true; start_reported = $true
+        cpu_reported = $true; recent_cpu_reported = $true; initial_average_unavailable = ($initial.average -eq $dash)
+        pid_sort_ascending = $true; pid_sort_descending = $true
+        back_focus = $true; close_focus = $true; process_actions_present = $false
+    }
+}
+
 try {
     Ensure-Foreground
-    $results = if ($Case -eq 'low-memory') { @{ warnings = @(Run-LowMemory) } } else { Run-Fallback }
+    $results = if ($Case -eq 'low-memory') { @{ warnings = @(Run-LowMemory) } }
+        elseif ($Case -eq 'process-inventory') { Run-ProcessInventory }
+        else { Run-Fallback }
     $results | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Evidence -Encoding utf8
     Write-Output "PASS: native Windows UI Automation $Case"
 } catch {
     # The fixture has only synthetic data. A short inventory of accessible control types and
     # names helps diagnose browser accessibility differences without printing configuration.
     try {
+        if ($Case -eq 'process-inventory') {
+            $dialog = Get-ProcessDialog
+            Write-Host ("Process view present: {0}" -f [bool]$dialog)
+            if ($dialog) {
+                $table = Find-Name 'Local process inventory' $dialog
+                Write-Host ("Process table present: {0}" -f [bool]$table)
+                if ($table) { Write-Host ("Process table control type: {0}" -f $table.Current.ControlType.ProgrammaticName) }
+            }
+        } else {
         Write-Host ("Native focused control: {0}" -f (Focus-Name))
         $inventory = (Root).FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
         foreach ($item in $inventory) {
@@ -343,6 +518,7 @@ try {
                 $current.ControlType -eq [Windows.Automation.ControlType]::Window) {
                 Write-Host ("UIA {0}: {1}" -f $current.ControlType.ProgrammaticName, $current.Name)
             }
+        }
         }
     } catch {}
     throw
