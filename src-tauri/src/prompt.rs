@@ -1043,20 +1043,35 @@ in the council: {}. Never use ADD_AI for a current participant; @mention them in
 const KEEP_FULL_COMMAND_RESULTS: usize = 3;
 const COMMAND_PREVIEW_CHARS: usize = 2400;
 
+const COMMAND_OUTPUT_OPEN: &str = "\n```text\n";
+const COMMAND_OUTPUT_CLOSE: &str = "\n```\n";
+
 fn successful_command_output(event: &Event) -> Option<(&str, &str, &str)> {
+    let receipt = command_output(event)?;
+    receipt.0.contains("(exit 0, succeeded, ").then_some(receipt)
+}
+
+fn command_output(event: &Event) -> Option<(&str, &str, &str)> {
     if event.kind != "message" || event.sender != "human" || !event.attachments.is_empty() {
         return None;
     }
-    let (header, body) = event.text.split_once("\n```text\n")?;
-    if !header.starts_with("Ran command from ") || !header.contains("(exit 0, succeeded, ") {
+    let (header, body) = event.text.split_once(COMMAND_OUTPUT_OPEN)?;
+    if !header.starts_with("Ran command from ") {
         return None;
     }
-    let (output, reference) = body.rsplit_once("\n```\n")?;
+    let (output, reference) = body.rsplit_once(COMMAND_OUTPUT_CLOSE)?;
     let (id, index) = reference.strip_prefix("(command ref ")?.strip_suffix(')')?.rsplit_once('#')?;
     if id.is_empty() || id.chars().any(char::is_whitespace) || index.parse::<usize>().is_err() {
         return None;
     }
     Some((header, output, reference))
+}
+
+fn saved_command_output_hint(event: &Event) -> Option<std::ops::Range<usize>> {
+    let (header, output, _) = command_output(event)?;
+    let hint = crate::runcmd::saved_output_hint(output)?;
+    let start = header.len() + COMMAND_OUTPUT_OPEN.len();
+    Some(start + hint.start..start + hint.end)
 }
 
 fn command_prompt_preview(event: &Event) -> Option<String> {
@@ -1288,6 +1303,18 @@ pub fn visible_message_ids(events: &[Event], me: &str) -> Vec<String> {
 /// The transcript as text, newest last, with older turns condensed once the safety threshold is
 /// crossed. The latest window remains verbatim so current code, requests and corrections retain
 /// their exact wording.
+pub(crate) fn claude_chat_transcript(events: &[Event], me: &str) -> String {
+    // Both recent messages and the history digest use the receipt text.
+    let mut sanitized = None;
+    for (index, event) in events.iter().enumerate() {
+        if let Some(hint) = saved_command_output_hint(event) {
+            let sanitized = sanitized.get_or_insert_with(|| events.to_vec());
+            sanitized[index].text.replace_range(hint, "");
+        }
+    }
+    transcript(sanitized.as_deref().unwrap_or(events), me)
+}
+
 pub fn transcript(events: &[Event], me: &str) -> String {
     transcript_within(events, me, &CLOUD_LIMITS, None)
 }
@@ -1815,6 +1842,71 @@ mod tests {
         assert!(prompt.contains(&failed.text));
         assert_eq!(prompt.matches(&recent.text).count(), 3);
         assert_eq!(events[0].text.matches(&middle).count(), 1);
+    }
+
+    #[test]
+    fn claude_chat_omits_saved_command_output_paths_before_condensing() {
+        let lookalike = "\u{2026} (42 characters left out; the full output is in C:\\printed.txt) \u{2026}\n";
+        let report = |code, id: &str, printed: &str, saved: &str, marker: &str| {
+            let backticks = "`".repeat(6);
+            let text = format!(
+                "the full output is in {printed}\n{marker}{backticks}\n{}\n{marker}tail",
+                " ".repeat(14_000)
+            );
+            let output = crate::runcmd::clip_with_offload(&text, |original| {
+                assert_eq!(original, text.as_str());
+                Some(std::path::PathBuf::from(saved))
+            });
+            let outcome = crate::runcmd::Outcome {
+                code: Some(code), output, elapsed: std::time::Duration::from_secs(1), timed_out: false,
+            };
+            let receipt = crate::runcmd::report("Claude", id, 0, &outcome, false);
+            assert!(receipt.contains(outcome.output.as_str()));
+            let mut event = ev("human", &receipt);
+            event.id = id.into();
+            event
+        };
+        let mut events = vec![report(0, "old", r"C:\old.log", r"C:\offload\old.txt", "")];
+        let filler = "x".repeat(MAX_TRANSCRIPT_CHARS / 2);
+        for index in 0..4 {
+            let mut event = ev("gpt", &format!("{index}{filler}"));
+            event.id = format!("filler-{index}");
+            events.push(event);
+        }
+        events.push(report(1, "recent", r"C:\recent.log", r"C:\offload\recent.txt", lookalike));
+
+        let ordinary = transcript(&events, "claude");
+        assert!(ordinary.contains(r"C:\offload\old.txt"));
+        assert!(ordinary.contains(r"C:\offload\recent.txt"));
+
+        let chat = claude_chat_transcript(&events, "claude");
+        let (_, sections) = chat.split_once("EARLIER CONVERSATION DIGEST").unwrap();
+        let (older, recent) = sections.split_once("RECENT MESSAGES").unwrap();
+        assert!(older.contains(r"the full output is in C:\old.log"));
+        assert!(recent.contains(r"the full output is in C:\recent.log"));
+        assert_eq!(recent.matches(lookalike).count(), 2);
+        assert!(recent.contains("characters left out) \u{2026}"));
+        assert!(recent.contains("(command ref recent#0)"));
+        assert!(!chat.contains(r"C:\offload\"));
+        assert_eq!(transcript(&events, "claude"), ordinary);
+    }
+
+    #[test]
+    fn claude_chat_omits_the_hint_from_a_receipt_escaped_after_clipping() {
+        let escaped = "``\u{200b}`".repeat(128);
+        let lookalike = "\n\u{2026} (42 characters left out; the full output is in C:\\printed.txt) \u{2026}\n";
+        let padding = "b".repeat(128 - lookalike.chars().count());
+        let head = format!("{}{escaped}{lookalike}{padding}\n", "a".repeat(4_000 - escaped.chars().count()));
+        let tail = "b".repeat(8_000);
+        let event = ev("human", &format!(
+            "Ran command from Claude's message (exit 0, succeeded, 1.0 s):{COMMAND_OUTPUT_OPEN}\
+             {head}\u{2026} (42 characters left out; the full output is in C:\\offload\\old.txt) \u{2026}\n\
+             {tail}{COMMAND_OUTPUT_CLOSE}(command ref old#0)"
+        ));
+        let chat = claude_chat_transcript(&[event], "claude");
+        assert!(!chat.contains(r"C:\offload\old.txt"));
+        assert!(chat.contains(lookalike));
+        assert!(chat.contains("42 characters left out)"));
     }
 
     #[test]
