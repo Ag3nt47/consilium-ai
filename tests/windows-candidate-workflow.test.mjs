@@ -37,7 +37,27 @@ test("candidate installer is hashed, smoke-tested, and uploaded without publicat
   assert.match(workflow, /SHA256SUMS\.txt/);
   assert.match(workflow, /CANDIDATE_COMMIT\.txt/);
   assert.match(workflow, /windows-preview-instance-smoke\.ps1 -Installer \$installer\.Path/);
+  assert.match(workflow, /ProductName -ne \$expectedProduct/);
   assert.match(workflow, /ProductVersion -ne \$expected/);
   assert.match(workflow, /actions\/upload-artifact@v7/);
   assert.match(workflow, /retention-days: 14/);
+});
+
+test("the separate portable artifact copies the smoke-tested exact candidate executable", () => {
+  const collectAt = workflow.indexOf("- name: Collect and hash the verified portable candidate");
+  const firstUploadAt = workflow.indexOf("- uses: actions/upload-artifact@v7");
+  const collect = workflow.slice(collectAt, firstUploadAt);
+  assert.ok(collectAt > workflow.indexOf("- name: Verify installed candidate behavior"));
+  assert.ok(firstUploadAt > collectAt, "neither artifact can be available before hash parity is verified");
+  assert.ok(workflow.indexOf("name: Consilium-Windows-candidate-${{ needs.verify.outputs.sha }}") > firstUploadAt);
+  assert.ok(workflow.indexOf("name: Consilium-Windows-portable-candidate-${{ needs.verify.outputs.sha }}") > firstUploadAt);
+  assert.match(collect, /Get-Item -LiteralPath 'src-tauri\/target\/release\/consilium\.exe'/);
+  assert.match(collect, /Get-Item -LiteralPath \(Join-Path \$env:LOCALAPPDATA 'Consilium\/consilium\.exe'\)/);
+  assert.match(collect, /\$installedHash -cne \$builtHash/);
+  assert.match(collect, /Copy-Item -LiteralPath \$installed\.FullName -Destination \$out/);
+  assert.match(collect, /\$hash -cne \$builtHash/);
+  assert.match(collect, /Set-Content -LiteralPath candidate-portable\/SHA256SUMS\.txt/);
+  assert.match(collect, /Copy-Item -LiteralPath candidate\/CANDIDATE_COMMIT\.txt -Destination candidate-portable\/CANDIDATE_COMMIT\.txt/);
+  assert.match(workflow, /name: Consilium-Windows-candidate-\$\{\{ needs\.verify\.outputs\.sha \}\}\s+path: \|\s+candidate\/Consilium-Windows-Setup\.exe\s+candidate\/SHA256SUMS\.txt\s+candidate\/CANDIDATE_COMMIT\.txt\s+if-no-files-found: error\s+retention-days: 14/);
+  assert.match(workflow, /name: Consilium-Windows-portable-candidate-\$\{\{ needs\.verify\.outputs\.sha \}\}\s+path: \|\s+candidate-portable\/consilium\.exe\s+candidate-portable\/SHA256SUMS\.txt\s+candidate-portable\/CANDIDATE_COMMIT\.txt\s+if-no-files-found: error\s+retention-days: 14/);
 });
