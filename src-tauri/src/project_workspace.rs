@@ -451,7 +451,12 @@ pub(crate) fn release_html_draft(preview_token: &str, nonce: &str) {
 fn draft_nonce(query: Option<&str>) -> Result<Option<&str>, String> {
     let mut nonce = None;
     for pair in query.unwrap_or_default().split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let Some((key, value)) = pair.split_once('=') else {
+            if pair == "consilium-draft" {
+                return Err("Invalid HTML draft preview nonce.".into());
+            }
+            continue;
+        };
         if key != "consilium-draft" {
             continue;
         }
@@ -1302,7 +1307,7 @@ mod tests {
         let first = stage_fixture(&profile, &conversation, &root, &loaded, html).unwrap();
         let second = stage_fixture(&profile, &conversation, &root, &loaded, "<p>Second unsaved version</p>").unwrap();
         assert_ne!(first, second);
-        let first_route = format!("{route}?revision=live&consilium-draft={first}");
+        let first_route = format!("{route}?bare&revision=live&consilium-draft={first}");
         let second_route = format!("{route}?consilium-draft={second}");
         let served = fetch_route(&first_route);
         assert_eq!(served.status(), 200);
@@ -1336,6 +1341,8 @@ mod tests {
             format!("{token}/site/other.html?consilium-draft={second}"),
             format!("{foreign_route}?consilium-draft={second}"),
             format!("{token}/%2e%2e/outside.html?consilium-draft={second}"),
+            format!("{route}?consilium-draft"),
+            format!("{route}?consilium-draft="),
             format!("{route}?consilium-draft=invalid"),
             format!("{route}?consilium-draft={first}&consilium-draft={second}"),
         ] {
