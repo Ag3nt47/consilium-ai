@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const api = readFileSync(new URL("../src/api.ts", import.meta.url), "utf8");
 const backend = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+const engine = readFileSync(new URL("../src-tauri/src/engine.rs", import.meta.url), "utf8");
 
 test("the request tray starts minimized and follows auto-run", () => {
   assert.match(app, /const \[collapsed, setCollapsed\] = useState\(autoRun\);/);
@@ -47,11 +48,12 @@ test("an auto-run chat rechecks a newly visible local ordinary request", () => {
   assert.match(app, /const autoApprovalWakeKey = useMemo\(/);
   assert.match(app, /localAutoApprovalSignature\(events, unanswered, autoApproves, offHere\)/);
   assert.match(app, /if \(event\.sender === "human" \|\| event\.via \|\| off\.includes\(event\.sender\)\) continue;/);
-  assert.match(app, /if \(autoApprovalWoken\.current\.get\(current\) === autoApprovalWakeKey\) return;/,
+  assert.match(app, /autoApprovalWoken\.current\.get\(current\)\?\.signature === autoApprovalWakeKey\) return;/,
     "revisiting a chat must not ask again for the same requests");
-  assert.match(backend, /peer_sync::is_mirror\(&conversation\)\s*\|\| state\.engine\.busy\(&conversation\)/);
+  assert.match(backend, /state\.engine\.schedule_auto_run_recheck\(&conversation\)/);
+  assert.match(engine, /fn can_recheck_auto_run\(&self, conv: &str\)[\s\S]*?!crate::peer_sync::is_mirror\(conv\)/);
   assert.match(app, /pending\.has\(key\) && !requiresHumanApproval\(request\)/);
-  assert.match(app, /\[current, autoApprovalWakeKey\]/);
+  assert.match(app, /\[current, chatAutoRunFor, autoApproves, autoApprovalWakeKey\]/);
   assert.match(app, /api\.recheckChatAutoRun\(current\)/);
   assert.match(api, /recheckChatAutoRun: \(conversation: string\) => invoke<void>\("recheck_chat_auto_run"/);
   assert.match(backend, /fn recheck_chat_auto_run\(state: State<AppState>, conversation: String\)/);
@@ -60,10 +62,10 @@ test("an auto-run chat rechecks a newly visible local ordinary request", () => {
 
 function compileAutoApprovalEffect() {
   const wakeState = app.slice(app.indexOf("const autoApprovalWoken = useRef"));
-  const effect = wakeState.match(/useEffect\(\(\) => \{[\s\S]*?\}, \[current, autoApprovalWakeKey\]\);/)?.[0];
+  const effect = wakeState.match(/useEffect\(\(\) => \{[\s\S]*?\}, \[current, chatAutoRunFor, autoApproves, autoApprovalWakeKey\]\);/)?.[0];
   assert.ok(effect);
   return new Function(
-    "useEffect", "current", "autoApprovalWakeKey", "autoApprovalWoken", "api", "setError", effect,
+    "useEffect", "current", "chatAutoRunFor", "autoApproves", "autoApprovalWakeKey", "autoApprovalWoken", "api", "setError", effect,
   );
 }
 
@@ -77,7 +79,8 @@ test("a failed Auto-run recheck can retry on revisit without clearing a newer wa
       return new Promise((resolve, reject) => calls.push({ chat, resolve, reject }));
     },
   };
-  const visit = (key) => applyEffect((run) => run(), "sample-chat", key, cache, bridge, (error) => errors.push(error));
+  const visit = (key, on = true, loadedFor = "sample-chat") =>
+    applyEffect((run) => run(), "sample-chat", loadedFor, on, key, cache, bridge, (error) => errors.push(error));
 
   visit("first-request");
   visit("first-request");
@@ -97,6 +100,19 @@ test("a failed Auto-run recheck can retry on revisit without clearing a newer wa
   assert.equal(calls.length, 3);
   assert.equal(errors.length, 1);
   assert.ok(calls.every(({ chat }) => chat === "sample-chat"));
+
+  visit("third-request", true, "another-chat");
+  assert.equal(calls.length, 3, "a chat waits for its own setting before waking approvals");
+  visit("third-request");
+  visit("", false);
+  visit("third-request");
+  assert.equal(calls.length, 5, "enabling again permits a new wake of the same still-pending request");
+  calls[3].reject(new Error("stale wake from before Auto-run was disabled"));
+  calls[4].resolve();
+  await Promise.resolve();
+  visit("third-request");
+  assert.equal(calls.length, 5);
+  assert.equal(errors.length, 1);
 });
 
 test("a browser-preview chat can recheck a pending request without a native bridge", async () => {
@@ -108,12 +124,12 @@ test("a browser-preview chat can recheck a pending request without a native brid
     const cache = { current: new Map() };
     const errors = [];
     const applyEffect = compileAutoApprovalEffect();
-    const visit = () => applyEffect((run) => run(), "sample-chat", "pending-request:0", cache, bridge, (error) => errors.push(error));
+    const visit = () => applyEffect((run) => run(), "sample-chat", "sample-chat", true, "pending-request:0", cache, bridge, (error) => errors.push(error));
 
     visit();
     await Promise.resolve();
     visit();
-    assert.equal(cache.current.get("sample-chat"), "pending-request:0");
+    assert.equal(cache.current.get("sample-chat")?.signature, "pending-request:0");
     assert.deepEqual(errors, []);
   } finally {
     if (originalLocation) Object.defineProperty(globalThis, "location", originalLocation);

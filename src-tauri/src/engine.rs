@@ -214,9 +214,9 @@ pub struct Engine {
     /// Conversations whose Auto-continue check is running now. The window's recheck and the end
     /// of a turn can both schedule one a few milliseconds apart; only one may post an approval.
     continuing: InFlight,
-    /// Conversations with a 30-second recheck timer already pending, so repeated wake-ups share
-    /// one loop instead of starting another each time.
-    rechecking: InFlight,
+    /// One delayed Auto-continue check per conversation. A true value means that the check was
+    /// requested solely for Auto-run approvals and can be dropped when Auto-run is turned off.
+    rechecking: Mutex<HashMap<String, bool>>,
 }
 
 /// A set of conversation ids, each held by at most one caller at a time.
@@ -235,11 +235,6 @@ impl InFlight {
         let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
         held.insert(conv.to_string())
             .then(|| InFlightGuard { set: self, conv: conv.to_string() })
-    }
-
-    /// Takes `conv` without a guard; the caller must `release` it.
-    fn claim(&self, conv: &str) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(conv.to_string())
     }
 
     fn release(&self, conv: &str) {
@@ -287,7 +282,7 @@ impl Engine {
             agent_slot_dir: data.join("agent-slots"),
             agent_slot_limit,
             continuing: InFlight::default(),
-            rechecking: InFlight::default(),
+            rechecking: Mutex::default(),
         })
     }
 
@@ -1135,26 +1130,61 @@ impl Engine {
     /// the task board still has open work. See `autocontinue`.
     /// With Auto-continue off, the same call only runs the completion check.
     pub(crate) fn schedule_auto_continue(self: &Arc<Self>, conv: &str) {
-        let engine = self.clone();
-        let conv = conv.to_string();
-        let wait = crate::autocontinue::delay_secs(crate::auto_run::is_on(self.store.dir(), &conv));
-        (self.spawn)(Box::pin(async move {
-            tokio::time::sleep(Duration::from_secs(wait)).await;
-            engine.auto_continue(&conv);
-        }));
+        let wait = crate::autocontinue::delay_secs(crate::auto_run::is_on(self.store.dir(), conv));
+        self.schedule_auto_continue_after(conv, wait, crate::autocontinue::RECHECK_SECS, false);
     }
 
     /// Looks again later while a command box holds the next round back.
     fn recheck_auto_continue(self: &Arc<Self>, conv: &str) {
-        if !self.rechecking.claim(conv) {
-            return;
+        let wait = crate::autocontinue::RECHECK_SECS;
+        self.schedule_auto_continue_after(conv, wait, wait, false);
+    }
+
+    fn can_recheck_auto_run(&self, conv: &str) -> bool {
+        store::valid_id(conv)
+            && !crate::peer_sync::is_mirror(conv)
+            && crate::auto_run::is_on(self.store.dir(), conv)
+            && self.config.get().auto_continue
+            && self.store.meta(conv).is_ok()
+    }
+
+    /// The window owns this wake even if the terminal currently owns the conversation turn.
+    pub(crate) fn schedule_auto_run_recheck(self: &Arc<Self>, conv: &str) {
+        self.schedule_auto_run_recheck_after(conv, crate::autocontinue::AUTO_RUN_DELAY_SECS, crate::autocontinue::RECHECK_SECS);
+    }
+
+    fn schedule_auto_run_recheck_after(self: &Arc<Self>, conv: &str, delay: u64, retry: u64) {
+        if self.can_recheck_auto_run(conv) && !self.running_here(conv) {
+            self.schedule_auto_continue_after(conv, delay, retry, true);
+        }
+    }
+
+    fn schedule_auto_continue_after(self: &Arc<Self>, conv: &str, delay: u64, retry: u64, auto_run_only: bool) {
+        {
+            let mut pending = self.rechecking.lock().unwrap();
+            if let Some(existing) = pending.get_mut(conv) {
+                *existing &= auto_run_only;
+                return;
+            }
+            pending.insert(conv.to_string(), auto_run_only);
         }
         let engine = self.clone();
         let conv = conv.to_string();
         (self.spawn)(Box::pin(async move {
-            tokio::time::sleep(Duration::from_secs(crate::autocontinue::RECHECK_SECS)).await;
-            engine.rechecking.release(&conv);
-            engine.auto_continue(&conv);
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            loop {
+                // The other process can release its turn lock and exit before its own delayed
+                // task fires. Keep this process's one check alive until that lock is free.
+                if engine.can_recheck_auto_run(&conv) && !engine.running_here(&conv) && engine.store.turn_locked(&conv) {
+                    tokio::time::sleep(Duration::from_secs(retry)).await;
+                    continue;
+                }
+                let auto_run_only = engine.rechecking.lock().unwrap().remove(&conv).unwrap_or(true);
+                if engine.store.meta(&conv).is_ok() && (!auto_run_only || engine.can_recheck_auto_run(&conv)) {
+                    engine.auto_continue(&conv);
+                }
+                return;
+            }
         }));
     }
 
@@ -1244,7 +1274,13 @@ impl Engine {
     }
 
     fn auto_continue_once(self: &Arc<Self>, conv: &str) {
-        if self.busy(conv) {
+        if self.running_here(conv) {
+            return;
+        }
+        if self.store.turn_locked(conv) {
+            if self.can_recheck_auto_run(conv) {
+                self.schedule_auto_run_recheck(conv);
+            }
             return;
         }
         let config = self.config.get();
@@ -1352,7 +1388,16 @@ impl Engine {
             crate::autocontinue::Decision::Continue(note) => {
                 if !targets.is_empty() {
                     let note = format!("{note}\n{}", wake.tally());
-                    let _ = self.note_for_targets(conv, &note, targets);
+                    if auto_run && !crate::peer_sync::is_mirror(conv) {
+                        let through = events.last().map_or(0, |event| event.seq);
+                        match self.note_for_idle_auto_continue(conv, &note, targets, through) {
+                            Ok(true) => {}
+                            Ok(false) => self.schedule_auto_run_recheck(conv),
+                            Err(error) => eprintln!("auto-continue: {error}"),
+                        }
+                    } else {
+                        let _ = self.note_for_targets(conv, &note, targets);
+                    }
                 }
             }
             crate::autocontinue::Decision::Pause(note) => {
@@ -1880,6 +1925,26 @@ don't repeat changes that are already made.",
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(e) };
         self.begin(&mut running, Pending::for_event(conversation, targets, 1, &e), Arc::new(lock), e.seq)?;
         Ok(e)
+    }
+
+    /// Auto-approval notes are durable decision receipts. Take the conversation's turn lease
+    /// before appending one, so another process cannot accept the same request or strand it
+    /// behind a turn that starts between the idle probe and the note.
+    fn note_for_idle_auto_continue(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>, through: u64) -> Result<bool, String> {
+        let mut running = self.running.lock().unwrap();
+        if running.contains_key(conversation) {
+            return Ok(false);
+        }
+        let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(false) };
+        if self.store.last_seq(conversation) != through
+            || !self.can_recheck_auto_run(conversation)
+        {
+            return Ok(false);
+        }
+        let event = self.store.append(conversation, council::CONSILIUM, "system", targets.clone(), text)?;
+        self.ui.event(&event);
+        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &event), Arc::new(lock), event.seq)?;
+        Ok(true)
     }
 
     /// The AIs switched off in this conversation with the Stop button in their council box.
@@ -2661,9 +2726,6 @@ mod tests {
         assert!(set.enter("chat-b").is_some(), "other conversations are independent");
         drop(first);
         assert!(set.enter("chat-a").is_some(), "dropping the guard releases the conversation");
-        assert!(set.claim("chat-c") && !set.claim("chat-c"), "only one recheck timer per conversation");
-        set.release("chat-c");
-        assert!(set.claim("chat-c"));
     }
 
     use super::*;
@@ -4414,6 +4476,99 @@ mod tests {
         assert!(!app.busy(&conv));
         assert_eq!(said(&app, &conv).len(), 2, "the same approval is never redispatched");
         assert!(crate::auto_run::is_on(app.store.dir(), &conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gui_auto_run_recheck_survives_a_foreign_turn_and_approves_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("consilium-approval-wake-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"),
+            r#"{"members":["claude","gpt"],"auto_continue":true}"#).unwrap();
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let count = spawned.clone();
+        let scheduled = Arc::new(Mutex::new(None));
+        let first = scheduled.clone();
+        let app = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(move |task| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                *first.lock().unwrap() = Some(task);
+            } else {
+                tokio::spawn(task);
+            }
+        })).unwrap().with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+        // The terminal holds the real shared OS lease. Its runtime has no scheduled work, as
+        // when the terminal exits before any delayed auto-continue check could execute.
+        let term = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap());
+        let conv = app.store.create("foreign auto-run wake").unwrap().id;
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        let ordinary = app.store.append(&conv, "claude", "message", vec![], "REQUEST: continue this work?").unwrap();
+        let human_only = "[HUMAN_ONLY] Publish without review?";
+        let manual = app.store.append(&conv, "gpt", "message", vec![], &format!("REQUEST: {human_only}")).unwrap();
+        let approval = "Auto-continue: auto-approved because Auto-run this chat is on:\nApproved: continue this work?";
+        let external_lock = term.store.try_turn_lock(&conv).expect("terminal owns turn");
+        assert!(!app.note_for_idle_auto_continue(&conv, approval, vec!["claude".into()], manual.seq).unwrap());
+
+        // Short intervals keep the production scheduling path deterministic and inexpensive in CI.
+        app.schedule_auto_run_recheck_after(&conv, 0, 1);
+        app.schedule_auto_run_recheck(&conv);
+        app.schedule_auto_run_recheck(&conv);
+        let mut wake = scheduled.lock().unwrap().take().expect("GUI owns the scheduled wake");
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut wake).await.is_err(),
+            "the actual GUI task must keep waiting for the foreign lease");
+        assert_eq!(spawned.load(Ordering::SeqCst), 1, "duplicate wake-ups share one GUI timer");
+        assert!(app.rechecking.lock().unwrap().contains_key(&conv), "timer survives the foreign lease");
+        assert_eq!(app.store.last_seq(&conv), manual.seq, "no approval is posted before turn admission");
+        drop(external_lock);
+        tokio::spawn(wake);
+
+        let started = std::time::Instant::now();
+        loop {
+            let events = app.store.load(&conv).unwrap();
+            let replied = events.iter().any(|event| event.sender == "claude" && event.seq > manual.seq);
+            if replied && !app.busy(&conv) && app.journal.pending(&conv).is_none() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "GUI wake did not finish after terminal release");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // A CLI check which computed its decision from the old transcript must not append it
+        // after the GUI's approval and follow-up are already durable.
+        assert!(!term.note_for_idle_auto_continue(&conv, approval, vec!["claude".into()], manual.seq).unwrap());
+        app.auto_continue(&conv);
+        let events = app.store.load(&conv).unwrap();
+        let receipts: Vec<_> = events.iter().filter(|event| event.sender == council::CONSILIUM
+            && event.text.lines().any(|line| line == "Approved: continue this work?")).collect();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].text.contains(&ordinary.id));
+        assert!(!receipts[0].text.contains(human_only));
+        assert_eq!(events.iter().filter(|event| event.sender == "claude" && event.seq > manual.seq).count(), 1);
+        assert_eq!(crate::prompt::open_requests(&events, store::now_ms(), crate::prompt::STALE_REQUEST_MS)
+            .into_iter().map(|(_, text)| text).collect::<Vec<_>>(), vec![human_only.to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gui_auto_run_timer_retires_for_disabled_or_deleted_chats() {
+        let (app, _term, dir) = pair(1);
+        let disabled = app.store.create("disabled auto-run").unwrap().id;
+        let deleted = app.store.create("deleted auto-run").unwrap().id;
+        for conv in [&disabled, &deleted] {
+            crate::auto_run::set(app.store.dir(), conv, true).unwrap();
+            app.store.append(conv, "claude", "message", vec![], "REQUEST: continue this work?").unwrap();
+            app.schedule_auto_run_recheck_after(conv, 1, 1);
+        }
+        crate::auto_run::set(app.store.dir(), &disabled, false).unwrap();
+        app.store.delete(&deleted).unwrap();
+        let started = std::time::Instant::now();
+        while !app.rechecking.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "obsolete GUI timers did not retire");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!app.busy(&disabled));
+        assert_eq!(app.store.load(&disabled).unwrap().len(), 1);
+        assert!(app.store.meta(&deleted).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

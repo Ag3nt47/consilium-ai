@@ -4140,18 +4140,23 @@ export default function App() {
     [autoApproves, events, unanswered, offHere],
   );
   // The last wake key sent per chat, so switching back to a chat doesn't ask again for the same requests.
-  const autoApprovalWoken = useRef(new Map<string, string>());
+  const autoApprovalWoken = useRef(new Map<string, { signature: string }>());
   useEffect(() => {
-    if (!current || !autoApprovalWakeKey) return;
-    if (autoApprovalWoken.current.get(current) === autoApprovalWakeKey) return;
-    autoApprovalWoken.current.set(current, autoApprovalWakeKey);
+    if (!current || chatAutoRunFor !== current) return;
+    if (!autoApproves) {
+      autoApprovalWoken.current.delete(current);
+      return;
+    }
+    if (!autoApprovalWakeKey || autoApprovalWoken.current.get(current)?.signature === autoApprovalWakeKey) return;
+    const wake = { signature: autoApprovalWakeKey };
+    autoApprovalWoken.current.set(current, wake);
     // The backend delays the check like every other auto-approval, leaving time for a human Deny.
     api.recheckChatAutoRun(current).catch((err) => {
-      if (autoApprovalWoken.current.get(current) !== autoApprovalWakeKey) return;
+      if (autoApprovalWoken.current.get(current) !== wake) return;
       autoApprovalWoken.current.delete(current);
       setError(`Couldn't resume Auto-run approvals: ${err}`);
     });
-  }, [current, autoApprovalWakeKey]);
+  }, [current, chatAutoRunFor, autoApproves, autoApprovalWakeKey]);
   const [trayExpiryTick, setTrayExpiryTick] = useState(0);
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);
