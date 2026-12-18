@@ -98,10 +98,9 @@ jobs:
             throw 'Candidate SHA differs from the checked-out commit.'
           }
           New-Item -ItemType Directory -Path candidate -Force | Out-Null
-          $installer = Get-ChildItem -Path src-tauri/target -Recurse -Filter '*-setup.exe' |
-            Where-Object { $_.FullName -match '[\\/]bundle[\\/]' } |
-            Select-Object -First 1
-          if (-not $installer) { throw 'No Windows NSIS installer was built.' }
+          $installers = @(Get-ChildItem -LiteralPath src-tauri/target/release/bundle/nsis -File -Filter '*-setup.exe')
+          if ($installers.Count -ne 1) { throw 'Expected exactly one Windows NSIS installer.' }
+          $installer = $installers[0]
           $out = Join-Path $PWD 'candidate/Consilium-Windows-Setup.exe'
           Copy-Item -LiteralPath $installer.FullName -Destination $out
           $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -136,13 +135,25 @@ jobs:
           $builtHash = (Get-FileHash -LiteralPath $built.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           $installedHash = (Get-FileHash -LiteralPath $installed.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($installedHash -cne $builtHash) {
-            throw 'The smoke-tested installed executable differs from the candidate build.'
+            # Tauri patches the first bundle-type marker for NSIS, then restores the unbundled
+            # executable in target/release. Prove the installed copy differs only by that patch.
+            $builtBytes = [IO.File]::ReadAllBytes($built.FullName)
+            $marker = '__TAURI_BUNDLE_TYPE_VAR_UNK'
+            $nsisMarker = [Text.Encoding]::ASCII.GetBytes('__TAURI_BUNDLE_TYPE_VAR_NSS')
+            $markerOffset = [Text.Encoding]::Latin1.GetString($builtBytes).IndexOf($marker, [StringComparison]::Ordinal)
+            if ($markerOffset -lt 0) { throw 'Unbundled Tauri executable is missing its bundle-type marker.' }
+            [Array]::Copy($nsisMarker, 0, $builtBytes, $markerOffset, $nsisMarker.Length)
+            $expectedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($builtBytes)).ToLowerInvariant()
+            if ($installedHash -cne $expectedHash) {
+              throw 'The smoke-tested installed executable differs beyond the expected Tauri NSIS bundle marker.'
+            }
+            'Verified exact executable parity after the Tauri NSIS bundle-type patch.'
           }
           New-Item -ItemType Directory -Path candidate-portable -Force | Out-Null
           $out = Join-Path $PWD 'candidate-portable/consilium.exe'
           Copy-Item -LiteralPath $installed.FullName -Destination $out
           $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($hash -cne $builtHash) { throw 'The portable candidate copy differs from the verified executable.' }
+          if ($hash -cne $installedHash) { throw 'The portable candidate copy differs from the verified executable.' }
           "$hash *consilium.exe" |
             Set-Content -LiteralPath candidate-portable/SHA256SUMS.txt -Encoding ascii
           Copy-Item -LiteralPath candidate/CANDIDATE_COMMIT.txt -Destination candidate-portable/CANDIDATE_COMMIT.txt
