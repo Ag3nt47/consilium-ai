@@ -16,7 +16,8 @@ test("PC pressure and Wi-Fi share one System Status box", () => {
 
 test("AI chips above the chat box are always shown and decide who answers", () => {
   assert.doesNotMatch(app, /\{prefs\.showComposerTools && \(\s*<>\s*<span className="section-label">Ask<\/span>/);
-  assert.match(app, /const composerTargets = \(\) => composerTargetIds\(\s*members\.map\(\(member\) => member\.id\),\s*targets,\s*true,/);
+  assert.match(app, /const composerTargets = \(\) => \{\s*const memberIds = members\.map\(\(member\) => member\.id\);\s*return \{\s*to: composerTargetIds\(\s*memberIds,\s*targets,\s*true,/);
+  assert.match(app, /useLocalFallback: isFullCouncilSelection\(memberIds, targets, autoOff\.current, autoLocalOff\.current\)/);
 });
 
 test("the whole System Status box is one hover and click target", () => {

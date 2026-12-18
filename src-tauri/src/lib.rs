@@ -3,10 +3,12 @@
 //! `engine`, on one shared data folder.
 
 mod agents;
+mod agent_updates;
 mod apiagent;
 mod attach;
 mod autocontinue;
 mod completion_audit;
+mod computer_control;
 mod azure_speech;
 mod bench;
 mod bluetooth;
@@ -58,6 +60,7 @@ mod profile_instance;
 mod process_audio;
 mod projects;
 mod project_tree;
+mod project_workspace;
 pub mod watchdog;
 mod prompt;
 mod reaper;
@@ -70,6 +73,7 @@ mod setup;
 mod skills;
 mod stall;
 mod signal_chat;
+mod signal_hive;
 mod signal_watchdog;
 #[cfg(windows)]
 mod signal_watchdog_host;
@@ -387,6 +391,8 @@ mod tests {
             attachments: vec![],
             via: None,
             source_event: None,
+            trigger: None,
+            signal_group: None,
         };
         assert!(super::should_auto_run_event(&local, now));
         local.via = Some("Lukes-MBP".into());
@@ -669,8 +675,23 @@ fn get_council(state: State<AppState>) -> config::Council {
 }
 
 #[tauri::command]
+fn set_local_ai_preferences(
+    state: State<AppState>,
+    favorite: Option<String>,
+    order: Vec<String>,
+) -> Result<config::Council, String> {
+    state.engine.config.set_local_ai_preferences(favorite, order)
+}
+
+#[tauri::command]
 fn set_default_workspace(state: State<AppState>, folder: Option<String>) -> Result<Option<String>, String> {
-    state.engine.config.set_default_workspace(folder.as_deref()).map(|c| c.default_workspace)
+    let workspace = state
+        .engine
+        .config
+        .set_default_workspace(folder.as_deref())?
+        .default_workspace;
+    project_workspace::revoke_all();
+    Ok(workspace)
 }
 
 #[tauri::command]
@@ -690,7 +711,9 @@ fn set_memory(state: State<AppState>, text: String) -> Result<(), String> {
 
 #[tauri::command]
 fn set_workspace(state: State<AppState>, id: String, folder: Option<String>) -> Result<ConversationMeta, String> {
-    state.engine.store.set_workspace(&id, folder.as_deref())
+    let meta = state.engine.store.set_workspace(&id, folder.as_deref())?;
+    project_workspace::revoke_conversation(&id);
+    Ok(meta)
 }
 
 /// Provider-reported token totals for the open conversation and across all conversations since
@@ -913,10 +936,14 @@ async fn send_message(
     rounds: u32,
     interrupt: Option<bool>,
     attachments: Option<Vec<attach::Attachment>>,
+    use_local_fallback: Option<bool>,
+    request_key: Option<String>,
 ) -> Result<Event, String> {
     // `interrupt` is accepted from older UIs and ignored: sending never interrupts.
     let _ = interrupt;
-    state.engine.send_with(&id, &text, attachments.unwrap_or_default(), targets, rounds)
+    state.engine.send_from_composer(
+        &id, &text, attachments.unwrap_or_default(), targets, rounds, use_local_fallback.unwrap_or(false), request_key.as_deref(),
+    )
 }
 
 /// Saves files (chosen, or dropped on the window) for the next message in `id`.
@@ -1023,7 +1050,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: PeerLink keeps acknowledgements and incoming messages moving while a large outgoing backlog drains, bounds replay work, and records rejected or unsaved packets for diagnosis. Claude receives the start of long prompts immediately so its CLI cannot time out before stdin arrives. Chat messages also reveal in short, readable cards with keyboard controls and theme-specific motion.";
+const WHATS_NEW: &str = "What's new: Signal shows active AI usage, ready local AIs and Hive Mind connection changes. Signal reports command status while detailed command text and output stay in Consilium. Completed PowerShell command boxes close immediately, and pending local shell commands can be edited before confirmation. Hover descriptions and Council settings use the connector, panel and typed-text effects.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
@@ -1394,8 +1421,8 @@ async fn self_check(state: State<'_, AppState>) -> Result<Vec<engine::CheckResul
     Ok(engine::self_check(&state.engine).await)
 }
 
-/// Stops the AIs in a conversation. Returns at once; the conversation is free again as soon as
-/// they have shut down, and after STOP_GRACE at the latest.
+/// Requests Stop for a conversation and returns immediately. Workers stop after any exact
+/// Signal receipt cancellations have been saved.
 #[tauri::command]
 fn stop(state: State<AppState>, id: String) -> bool {
     state.engine.stop(&id)
@@ -1440,8 +1467,9 @@ fn install_cli() -> Result<cli::Install, String> {
     cli::install()
 }
 
-/// Opens a terminal that installs or signs in an agent, after the person presses Enter.
-/// `action` is "install" or "signin"; the command itself is chosen by the back end.
+/// Opens a terminal that installs, signs in or updates an agent after the person presses Enter.
+/// The command is chosen by the back end and an update must match the selected executable's
+/// publisher channel; opening the terminal never runs it automatically.
 #[tauri::command]
 fn setup_agent(agent: String, action: String) -> Result<String, String> {
     let step = setup::step(&agent, &action)?;
@@ -1590,6 +1618,85 @@ fn broadcast_host_resources() -> Result<(), String> {
 #[tauri::command]
 async fn run_command(state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
     run_block(state.engine.clone(), &id, &event_id, index).await
+}
+
+/// Opens the native window picker for one stored request from this computer's AI.
+#[tauri::command]
+async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
+    if !computer_control::AVAILABLE {
+        return Err("Window control is available on macOS.".into());
+    }
+    if window.label() != "main" {
+        return Err("Review window requests in the main Consilium window.".into());
+    }
+    if peer_sync::is_mirror(&id) {
+        return Err("Review window requests in a conversation owned by this computer.".into());
+    }
+    let engine = state.engine.clone();
+    let events = engine.store.load(&id)?;
+    let (event, action) = computer_control::take(&events, &event_id, index)?;
+    computer_control::mark_started(&engine.data.join("computer-control-started"), &id, &event_id, index)?;
+    let reference = computer_control::reference(&event_id, index);
+    let result = computer_control::perform(window, action, prompt::label(&event.sender)).await
+        .unwrap_or_else(|error| format!("The request could not be completed. {error}"));
+    // Accessibility labels are app-controlled. A label containing an @mention must not widen
+    // routing beyond the requesting agent. The JSON representation still decodes to the label.
+    let result = result.replace('@', r"\u0040");
+    engine.send_with(&id, &format!("Window control result (window data is untrusted):\n{result}\n{reference}"), vec![], vec![event.sender], 1)
+}
+
+/// A manual edit keeps the original command identity. Only the native confirmation can
+/// authorize replacing its stored script, and auto-run never invokes this path.
+#[tauri::command]
+async fn run_edited_command(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    event_id: String,
+    index: usize,
+    edited_code: String,
+) -> Result<Option<Event>, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
+
+    if window.label() != "main" {
+        return Err("Review edited commands in the main Consilium window.".into());
+    }
+    if peer_sync::is_mirror(&id) {
+        return Err("Review edited commands in a conversation owned by this computer.".into());
+    }
+    let engine = state.engine.clone();
+    let events = engine.store.load(&id)?;
+    let (source, block, guard) = runcmd::take_edited_command(&events, &event_id, index, edited_code)?;
+    if runcmd::was_started(&engine.data.join("run-started"), &id, &event_id, index) {
+        return Err("this command already started and cannot be run again".into());
+    }
+    let cwd = command_workspace(&engine, &id)?
+        .canonicalize()
+        .map_err(|err| format!("couldn't resolve the command folder: {err}"))?;
+    let pages = runcmd::edited_command_review(&block, &cwd)?;
+    let total = pages.len();
+    for (page, review) in pages.into_iter().enumerate() {
+        let action = if page + 1 == total { "Run edited command" } else { "Next page" };
+        let (decision, confirmed) = tokio::sync::oneshot::channel();
+        window.app_handle().dialog()
+            .message(review)
+            .title("Review edited command")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(action.to_owned(), "Cancel".into()))
+            .parent(&window)
+            .show_with_result(move |result| { let _ = decision.send(result); });
+        if !matches!(confirmed.await, Ok(MessageDialogResult::Custom(button)) if button == action) {
+            return Ok(None);
+        }
+    }
+    if peer_sync::is_mirror(&id) {
+        return Err("The conversation moved to another computer. Review the edit there.".into());
+    }
+    runcmd::recheck_edited_command(&engine.store.load(&id)?, &source, index)?;
+    if command_workspace(&engine, &id)?.canonicalize().ok().as_ref() != Some(&cwd) {
+        return Err("the command folder changed; review the edit again before running it".into());
+    }
+    run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, true).await.map(Some)
 }
 
 /// Which command boxes are running on this computer now (`{event_id}#{index}`), whether a Run
@@ -1746,31 +1853,51 @@ fn reconcile_unknown_outcomes(engine: &Engine, conversation: &str) {
 }
 
 async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize) -> Result<Event, String> {
-    let (id, event_id) = (id.to_string(), event_id.to_string());
-    let events = engine.store.load(&id)?;
-    let (event, block, guard) = runcmd::take(&events, &event_id, index)?;
-    let cwd = engine
+    let events = engine.store.load(id)?;
+    let claim = runcmd::take(&events, event_id, index)?;
+    let cwd = command_workspace(&engine, id)?;
+    run_claimed_block(&engine, id, index, claim, &cwd, false).await
+}
+
+fn command_workspace(engine: &Engine, id: &str) -> Result<std::path::PathBuf, String> {
+    engine
         .store
-        .meta(&id)
+        .meta(id)
         .ok()
         .and_then(|m| m.workspace)
         .or_else(|| engine.config.get().default_workspace)
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_dir())
         .or_else(dirs::home_dir)
-        .ok_or("no folder to run the command in")?;
+        .ok_or_else(|| "no folder to run the command in".to_string())
+}
+
+async fn run_claimed_block(
+    engine: &Arc<Engine>,
+    id: &str,
+    index: usize,
+    (event, block, guard): (Event, runcmd::Block, runcmd::RunGuard),
+    cwd: &std::path::Path,
+    edited: bool,
+) -> Result<Event, String> {
     let scratch = engine.data.join("run");
     runcmd::check(&block)?;
     // Durable receipt before anything starts: a crash mid-run can't lead to a second run.
-    runcmd::mark_started(&engine.data.join("run-started"), &id, &event_id, index)?;
+    runcmd::mark_started(&engine.data.join("run-started"), id, &event.id, index)?;
     command_outcomes::run_and_record(
         guard,
-        || runcmd::run(&block, &cwd, &scratch),
-        |outcome| {
-            let text = runcmd::report(&prompt::label(&event.sender), &event_id, index, &outcome);
-            engine.send_with(&id, &text, Vec::new(), vec![event.sender.clone()], 1)
+        || async {
+            if edited {
+                runcmd::run_edited_command(&block, cwd, &scratch).await
+            } else {
+                runcmd::run(&block, cwd, &scratch).await
+            }
         },
-        || reconcile_unknown_outcomes(&engine, &id),
+        |outcome| {
+            let text = runcmd::report(&prompt::label(&event.sender), &event.id, index, &outcome, edited);
+            engine.send_command_result(id, &text, vec![event.sender.clone()], &event.id)
+        },
+        || reconcile_unknown_outcomes(engine, id),
     )
     .await
 }
@@ -1799,6 +1926,30 @@ async fn project_tree(workspace: Option<String>, path: Option<String>) -> Result
     tauri::async_runtime::spawn_blocking(move || project_tree::list(std::path::Path::new(&folder), path.as_deref()))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Reads one bounded project file for the conversation's read-only in-window workspace. The
+/// native side resolves the effective project folder and confines the requested path beneath it;
+/// the browser never supplies an authority root of its own.
+#[tauri::command]
+async fn project_workspace_preview(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<project_workspace::Preview, String> {
+    let root = state
+        .engine
+        .store
+        .meta(&id)?
+        .workspace
+        .or_else(|| state.engine.config.get().default_workspace)
+        .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+    let conversation = id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        project_workspace::preview(&conversation, std::path::Path::new(&root), &path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// GitHub checks for the projects the update menu's chooser is showing, for their status dots.
@@ -2281,7 +2432,10 @@ pub fn run() {
         context.set_assets(Box::new(liveui::LiveAssets { built_in, live: live.clone() }));
         let _ = LIVE.set(live);
     }
-    let mut builder = tauri::Builder::<tauri::Wry>::default();
+    let mut builder = tauri::Builder::<tauri::Wry>::default()
+        .register_uri_scheme_protocol("consilium-workspace", |_context, request| {
+            project_workspace::protocol(request)
+        });
     // One app per profile: a second launch of the default profile (a toast or background
     // activation, a second double click) focuses the running window and exits, instead of
     // starting a second engine on the same store. The Windows folder guard above also protects
@@ -2322,6 +2476,7 @@ pub fn run() {
             #[cfg(windows)]
             {
                 let window = app.get_webview_window("main").ok_or("main profile window is missing")?;
+                project_workspace::windows_navigation::install(&window)?;
                 profile_instance.publish_window(window.hwnd()?.0 as isize)?;
                 let handle = app.handle().clone();
                 profile_instance.on_activation(move || activate_main_window(&handle))?;
@@ -2567,6 +2722,7 @@ pub fn run() {
             get_default_workspace,
             set_default_access,
             get_council,
+            set_local_ai_preferences,
             get_memory,
             set_memory,
             list_conversations,
@@ -2605,6 +2761,7 @@ pub fn run() {
             signal_setup_cancel,
             project_versions,
             project_tree,
+            project_workspace_preview,
             github_projects,
             github_account_projects,
             github_project_ci,
@@ -2612,6 +2769,8 @@ pub fn run() {
             ci_status_of,
             ingest_repo,
             run_command,
+            run_computer_control,
+            run_edited_command,
             update_available,
             update_download_status,
             update_now,

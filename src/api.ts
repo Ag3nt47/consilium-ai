@@ -47,6 +47,18 @@ export interface ProjectEntry {
   worktrees: string[];
 }
 
+/** One bounded, read-only project file shown in the in-window Project Workspace. */
+export interface ProjectWorkspacePreview {
+  path: string;
+  name: string;
+  kind: "html" | "markdown" | "image" | "svg" | "code";
+  /** Text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific custom-protocol origin. */
+  content: string;
+  url: string | null;
+  revision: string;
+  size: number;
+}
+
 /** A workflow a local module can launch through the ordinary council conversation. */
 export interface ModuleAction {
   id: string;
@@ -276,6 +288,8 @@ export type Access = "chat" | "read" | "edit" | "own" | "unrestricted";
 
 export interface Council {
   members: string[];
+  local_ai_favorite?: string | null;
+  local_ai_fallback_order?: string[];
   access: Record<string, Access>;
   default_workspace: string | null;
   default_access: Access;
@@ -315,6 +329,14 @@ export interface AgentInfo {
   available: boolean;
   signed_in: boolean | null;
   version: string | null;
+  /** Latest release on this exact installation's publisher channel, when identifiable. */
+  latest_version?: string | null;
+  /** True only when the publisher release is newer than this installed CLI. */
+  update_available?: boolean;
+  /** Release channel checked, or the owner of an installation Consilium must not replace. */
+  update_source?: string | null;
+  /** Bounded explanation when an identified release channel could not be checked. */
+  update_check_error?: string | null;
   path: string | null;
   /** Filled in separately from `api.usage()`, since usage probes are slow. */
   usage?: UsageStatus | null;
@@ -793,8 +815,10 @@ const appApi = {
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
-  send: (id: string, text: string, targets: string[], rounds: number, interrupt = false, attachments: Attachment[] = []) =>
-    invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments }),
+  send: (
+    id: string, text: string, targets: string[], rounds: number,
+    interrupt = false, attachments: Attachment[] = [], useLocalFallback?: boolean, requestKey?: string,
+  ) => invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments, useLocalFallback, requestKey }),
   /** Saves files (by path) for the next message; Consilium keeps its own copies. */
   attachFiles: (id: string, paths: string[]) => invoke<Attachment[]>("attach_files", { id, paths }),
   /** Saves pasted file contents (a screenshot, say) for the next message. */
@@ -836,6 +860,10 @@ const appApi = {
   linkLanNotes: () => invoke<LanNote[]>("link_lan_notes"),
   linkSendLanNote: (nodeId: string, text: string) => invoke<string>("link_send_lan_note", { nodeId, text }),
   runCommand: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_command", { id, eventId, index }),
+  /** Opens the native window picker for a stored action. Approval is made in the picker. */
+  runComputerControl: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_computer_control", { id, eventId, index }),
+  runEditedCommand: (id: string, eventId: string, index: number, editedCode: string) =>
+    invoke<ChatEvent | null>("run_edited_command", { id, eventId, index, editedCode }),
   /** Shows the system file picker; returns the chosen files. */
   pickFiles: async (): Promise<string[]> => {
     const r = await openDialog({ multiple: true, directory: false, title: "Attach files" });
@@ -865,6 +893,26 @@ const appApi = {
   requestPeerUpdate: () => invoke<number>("request_peer_update"),
   /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
+  projectWorkspacePreview: (id: string, path: string) =>
+    invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path }),
+  pickWorkspaceFile: async (workspace: string): Promise<string | null> => {
+    const r = await openDialog({
+      multiple: false,
+      directory: false,
+      defaultPath: workspace,
+      title: "Open a project file in the workspace",
+      filters: [{
+        name: "Workspace previews",
+        extensions: [
+          "html", "htm", "md", "markdown", "mdx", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico",
+          "txt", "json", "jsonl", "yaml", "yml", "toml", "xml", "csv", "tsv", "css", "scss", "less", "js", "mjs", "cjs", "jsx",
+          "ts", "tsx", "rs", "py", "rb", "go", "java", "kt", "kts", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "sh", "bash",
+          "zsh", "fish", "ps1", "cmd", "bat", "sql", "graphql", "vue", "svelte", "ini", "conf", "log", "diff", "patch",
+        ],
+      }],
+    });
+    return typeof r === "string" ? r : null;
+  },
   githubProjects: (root: string) => invoke<GithubProject[]>("github_projects", { root }),
   githubAccountProjects: (workspace: string | null) =>
     invoke<GithubAccountProject[]>("github_account_projects", { workspace }),
@@ -930,6 +978,8 @@ const appApi = {
   /** Asks every council member for a one-word reply, in parallel. Uses a little of each AI's allowance. */
   selfCheck: () => invoke<CheckResult[]>("self_check"),
   getCouncil: () => invoke<Council>("get_council"),
+  setLocalAiPreferences: (favorite: string | null, order: string[]) =>
+    invoke<Council>("set_local_ai_preferences", { favorite, order }),
   setDefaultAccess: (access: Access) => invoke<void>("set_default_access", { access }),
   setDefaultWorkspace: (folder: string | null) => invoke<string | null>("set_default_workspace", { folder }),
   getMemory: () => invoke<string>("get_memory"),
@@ -949,8 +999,8 @@ const appApi = {
     const r = await openDialog({ directory: true, multiple: false, title: "Choose the project folder for this conversation" });
     return typeof r === "string" ? r : null;
   },
-  /** Opens a terminal with the official install or sign-in command; the person presses Enter to run it. */
-  setup: (agent: string, action: "install" | "signin") => invoke<string>("setup_agent", { agent, action }),
+  /** Opens a terminal with the matching install, sign-in or update command; the person presses Enter to run it. */
+  setup: (agent: string, action: "install" | "signin" | "update") => invoke<string>("setup_agent", { agent, action }),
   /** Saves an API-key AI's key on this computer (empty removes it). The key is never returned. */
   setApiKey: (agent: string, key: string) => invoke<void>("set_api_key", { agent, key }),
   addCustomAi: (name: string, baseUrl: string, model: string, local: boolean, key: string) =>
