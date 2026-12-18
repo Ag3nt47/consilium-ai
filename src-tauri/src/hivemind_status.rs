@@ -185,12 +185,10 @@ impl Writer {
         if !self.due(snap, now) {
             return Ok(false);
         }
-        let tmp = dir.join(format!("{FILE}.tmp"));
         let mut value = snap.to_json(at_ms);
         value["writer_pid"] = json!(self.writer_pid);
         value["writer_started_ms"] = json!(self.writer_started_ms);
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&value)?)?;
-        std::fs::rename(&tmp, dir.join(FILE))?;
+        crate::store::write_atomic(&dir.join(FILE), &serde_json::to_vec_pretty(&value)?)?;
         self.last = Some(snap.key());
         self.written = Some(now);
         Ok(true)
