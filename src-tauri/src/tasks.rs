@@ -21,7 +21,7 @@ const MAX_PLAN_TASKS: usize = 100;
 const MAX_PLAN_BYTES: usize = 64 * 1024;
 /// Finished tasks shown to the AIs (the newest ones).
 const DONE_IN_PROMPT: usize = 5;
-const LOCAL_OPEN_IN_PROMPT: usize = 24;
+pub(crate) const LOCAL_OPEN_IN_PROMPT: usize = 24;
 const NETWORK_BOARD_FILE: &str = "network.tasks.json";
 const NETWORK_BOARD_ID: &str = "network-task-board-v1";
 const NETWORK_BOARD_VERSION: u32 = 1;
@@ -374,6 +374,84 @@ pub fn load(conversations: &Path, _conversation: &str) -> Board {
         .unwrap_or_default()
 }
 
+/// Inspect the persisted canonical board without migration or repair writes.
+pub(crate) fn read_canonical_board(conversations: &Path) -> Result<Board, String> {
+    let board_path = path(conversations, "");
+    let text = std::fs::read_to_string(&board_path)
+        .map_err(|error| format!("Could not read {}: {error}", board_path.display()))?;
+    let mut stored: StoredBoard = serde_json::from_str(&text)
+        .map_err(|error| format!("Could not read {}: {error}", board_path.display()))?;
+
+    if stored.version != NETWORK_BOARD_VERSION
+        || stored.id != NETWORK_BOARD_ID
+        || !stored.legacy_migrated
+    {
+        return Err("Canonical task board is not ready".into());
+    }
+
+    let saved_tasks = stored.board.tasks.clone();
+    rebuild_board(&mut stored);
+    if stored.board.tasks != saved_tasks {
+        return Err("Canonical task board disagrees with replica records".into());
+    }
+    Ok(stored.board)
+}
+
+#[cfg(test)]
+#[test]
+fn hivemind_board_probe_requires_canonical_data_without_writing() {
+    let dir = std::env::temp_dir().join(format!("consilium-board-status-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let board_path = path(&dir, "");
+
+    assert!(read_canonical_board(&dir).is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    std::fs::write(&board_path, b"invalid").unwrap();
+    assert!(read_canonical_board(&dir).is_err());
+    assert_eq!(std::fs::read(&board_path).unwrap(), b"invalid");
+
+    let unready = serde_json::to_vec(&StoredBoard::default()).unwrap();
+    std::fs::write(&board_path, &unready).unwrap();
+    assert!(read_canonical_board(&dir).is_err());
+    assert_eq!(std::fs::read(&board_path).unwrap(), unready);
+
+    migrate(&dir).unwrap();
+    let before = std::fs::read(&board_path).unwrap();
+    assert!(read_canonical_board(&dir).unwrap().tasks.is_empty());
+    assert_eq!(std::fs::read(&board_path).unwrap(), before);
+
+    let board = Board {
+        tasks: vec![Task {
+            id: 1,
+            title: "Working".into(),
+            owner: Some("gpt".into()),
+            status: Status::Doing,
+            priority: Priority::default(),
+            effort: Effort::default(),
+            note: None,
+            by: "gpt".into(),
+            updated: 1,
+        }],
+        next: 2,
+    };
+    replace(&dir, "", &board).unwrap();
+
+    let before = std::fs::read(&board_path).unwrap();
+    let read = read_canonical_board(&dir).unwrap();
+    assert_eq!(read.tasks.iter().filter(|task| matches!(task.status, Status::Doing)).count(), 1);
+    assert_eq!(std::fs::read(&board_path).unwrap(), before);
+
+    let mut inconsistent: StoredBoard = serde_json::from_slice(&before).unwrap();
+    inconsistent.board.tasks.clear();
+    let inconsistent = serde_json::to_vec(&inconsistent).unwrap();
+    std::fs::write(&board_path, &inconsistent).unwrap();
+    assert!(read_canonical_board(&dir).is_err());
+    assert_eq!(std::fs::read(&board_path).unwrap(), inconsistent);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Completes the one-time legacy import before an operation such as conversation deletion can
 /// remove a legacy board. This is also useful at startup, but every read and write calls the same
 /// migration defensively.
@@ -401,7 +479,7 @@ pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Resu
     Ok(true)
 }
 
-/// Moves unfinished work away from AIs that have run out of usage. The caller supplies canonical
+/// Moves unfinished work away from unavailable AIs. The caller supplies canonical
 /// board-owner ids (plain local ids or `<agent>-<computer>` handles) and only ids it has already
 /// authenticated as ready. Work is spread over the least-loaded ready owners, with council order
 /// breaking ties, so repeated calls are deterministic and idempotent.
@@ -525,7 +603,7 @@ pub fn reassign_with_capacity(
         ));
     }
     let note = format!(
-        "Tasks: Consilium {} because the previous owner is out of usage. {}",
+        "Tasks: Consilium {} because the previous owner is unavailable. {}",
         changes.join("; "),
         board.progress()
     );
@@ -1817,15 +1895,22 @@ fn split_reason(arg: &str) -> (String, Option<String>) {
 
 /// The board and how to change it, for an AI's instructions.
 pub fn for_prompt(board: &Board, agent: &str, compact: bool) -> String {
-    for_prompt_inner(board, agent, compact, &HashSet::new())
+    for_prompt_inner(board, agent, compact, &HashSet::new(), &HashSet::new())
 }
 
 pub fn for_prompt_excluding(board: &Board, agent: &str, compact: bool, hidden: &HashSet<u32>) -> String {
     if hidden.is_empty() { return for_prompt(board, agent, compact); }
-    for_prompt_inner(board, agent, compact, hidden)
+    for_prompt_inner(board, agent, compact, hidden, &HashSet::new())
 }
 
-fn for_prompt_inner(board: &Board, agent: &str, compact: bool, hidden: &HashSet<u32>) -> String {
+pub fn for_prompt_excluding_reserved(board: &Board, agent: &str, compact: bool,
+    hidden: &HashSet<u32>, reserved: &HashSet<u32>) -> String {
+    if reserved.is_empty() { return for_prompt_excluding(board, agent, compact, hidden); }
+    for_prompt_inner(board, agent, compact, hidden, reserved)
+}
+
+fn for_prompt_inner(board: &Board, agent: &str, compact: bool, hidden: &HashSet<u32>,
+    reserved: &HashSet<u32>) -> String {
     let mut s = String::from(
         "\n\nTASK BOARD (shared across chats and linked computers; human-editable). \
 For large work, split independent tasks by files and verification. Take high priority first; change only your or unassigned tasks. Claim once, hand off shared edits, and mark done only after commit and checks. Unfinished tasks remain; only done tasks may be removed. \
@@ -1845,10 +1930,11 @@ Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>`
     open.sort_by_key(|task| {
         let blocked = task.status == Status::Blocked;
         let priority = match task.owner.as_deref() {
-            Some(owner) if owner == agent && !blocked => 0,
-            None if !blocked => 1,
-            Some(owner) if owner == agent => 2,
-            _ => 3,
+            _ if reserved.contains(&task.id) => 0,
+            Some(owner) if owner == agent && !blocked => 1,
+            None if !blocked => 2,
+            Some(owner) if owner == agent => 3,
+            _ => 4,
         };
         (priority, blocked, task.priority, task.id)
     });
@@ -2262,6 +2348,33 @@ mod tests {
         let hosted = for_prompt(&board, "claude", false);
         assert!(hosted.contains("remaining details"));
         assert_eq!(hosted.lines().filter(|line| line.starts_with('#')).count(), 30);
+    }
+
+    #[test]
+    fn local_fallback_compact_prompt_keeps_a_reserved_task_below_the_normal_cutoff() {
+        let mut board = Board::default();
+        for id in 1..=30 {
+            board.tasks.push(Task {
+                id,
+                title: format!("Queued task {id}"),
+                owner: None,
+                status: Status::Todo,
+                priority: Priority::Normal,
+                effort: Effort::Normal,
+                note: None,
+                by: "human".into(),
+                updated: 0,
+            });
+        }
+        let prompt = for_prompt_excluding_reserved(
+            &board,
+            "qwenlite",
+            true,
+            &HashSet::new(),
+            &HashSet::from([30]),
+        );
+        assert!(prompt.contains("#30 [open] Queued task 30"));
+        assert_eq!(prompt.lines().filter(|line| line.starts_with('#')).count(), LOCAL_OPEN_IN_PROMPT);
     }
 
     #[test]

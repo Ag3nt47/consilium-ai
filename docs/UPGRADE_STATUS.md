@@ -1,16 +1,20 @@
 # Upgrade documents: status
 
-This is the canonical backlog for the six attached Word blueprints. Start with open pull requests,
-then pick an independent **in progress** or **next** item. Prioritize small app improvements and
-token efficiency ahead of larger upgrades. For each task, record its owner, scope, changed files,
-tests, blocker and next step. Mark an item complete only after implementation and verification.
-The attachments supply product requirements and example designs. Translate those examples into the
-existing Rust/Tauri/React app. Follow the user's current instructions for live operations, including
-keeping local model runners idle and leaving live Signal pairing deferred.
+This is the canonical backlog for the six Consilium blueprints and Aurelia. Finish existing
+Council-created work before choosing optional upgrades. Continue work the user directly assigned
+and any prerequisites the Council identifies for it. When choosing from this backlog, start with
+open pull requests, then pick an independent **in progress** or **next** item. Prioritize small app
+improvements and token efficiency ahead of larger upgrades. For each task, record its owner, scope,
+changed files, tests, blocker and next step.
+Mark an item complete only after implementation and verification.
+
+The Consilium attachments supply product requirements and example designs. Translate those
+examples into the existing Rust/Tauri/React app. Follow the user's current instructions for live
+operations, including keeping local model runners idle and leaving live Signal pairing deferred.
 
 Legend: ✅ built · 🔨 in progress · 🟡 partially verified · ⏭ next · 🕓 later · ⛔ not feasible as written (reason given)
 
-Run `node scripts/upgrade-progress.mjs` to report completed items and percentages across all six
+Run `node scripts/upgrade-progress.mjs` to report completed items and percentages across the upgrade
 documents. Each feasible ledger row counts equally. In-progress and partially verified rows count
 toward the total, and infeasible rows are listed separately.
 
@@ -248,6 +252,19 @@ Integration remains held; Mac TLS setup and physical split inference are pending
 The release checker keeps the newest update found during an active download and stages it after the
 active attempt finishes. A browser fixture verified that a failed download releases the queue.
 Native release downloads use a connection timeout and a read timeout for stalled transfers.
+
+## Document 7: Aurelia
+
+| Item | Status | Notes |
+|---|---|---|
+| Portfolio inventory and review | ✅ | Council task #877 completed the app portfolio audit. |
+| Wire Bus specification and fixture | ✅ | Council tasks #878 and #2067 completed the contracts and fixture. |
+| Windows prototype | ✅ | Council task #879 completed the reticle, semantic hover, OCR fallback and appointment workflow prototype. |
+| Consilium integration | 🟡 | Council task #880: the draft provider passed standalone Windows appointment exchange tests in PR #585. Live Council handoff, HUD disconnect verification and draft review remain pending. |
+| Cross-platform verification and benchmarking | 🕓 | Council task #881: Windows measurements continue; macOS acceptance and the matched cross-platform comparison remain deferred. |
+| Capability migration | 🟡 | Council task #882: the migration merged and cross-platform tests and a live JARVIS launch passed. Representative installed-profile migration and parity still require verification. |
+| Provider integration | 🟡 | Council task #883: the Palamedes provider merged; Consilium integration and installed outage acceptance remain pending. |
+| Tool Center and release staging | 🟡 | Council task #884: the Tool Center contracts merged; signed releases and installed rollback evidence remain pending. |
 
 ## Reliability and portability added during the upgrade
 

@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 /// How long an AI sits out when its CLI doesn't say when the limit resets.
 pub const DEFAULT_COOLDOWN_MS: u64 = 30 * 60 * 1000;
+const LOCAL_RETRY_MS: u64 = 60 * 1000;
 /// Reset times further away than this are capped, so a misread number can't bench an AI for good.
 const MAX_COOLDOWN_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -18,6 +19,8 @@ const MAX_COOLDOWN_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub struct Bench {
     /// Agent id → time (ms since the epoch) its usage limit resets.
     until: Mutex<HashMap<String, u64>>,
+    /// Endpoint failures are a short scheduling hold, independent of plan usage.
+    local_unavailable: Mutex<HashMap<String, u64>>,
     /// Agents whose reset time came from the AI itself (its CLI's error or its usage reading),
     /// not Consilium's default retry guess. Only these show a "back at" time.
     known: Mutex<HashSet<String>>,
@@ -112,7 +115,26 @@ impl Bench {
         }
     }
 
+    pub(crate) fn defer_local(&self, agent: &str, now: u64) {
+        self.local_unavailable.lock().unwrap().insert(agent.into(), now.saturating_add(LOCAL_RETRY_MS));
+    }
+
+    pub(crate) fn local_unavailable_until(&self, agent: &str, now: u64) -> Option<u64> {
+        let mut local = self.local_unavailable.lock().unwrap();
+        if local.get(agent).is_some_and(|&until| until <= now) {
+            local.remove(agent);
+        }
+        local.get(agent).copied()
+    }
+
+    pub(crate) fn measured_exhausted(&self, agent: &str, now: u64) -> bool {
+        self.data.as_ref().is_some_and(|data| {
+            crate::usage::capacity(&crate::usage::load(data), agent, now) == Some(0)
+        })
+    }
+
     pub fn clear(&self, agent: &str) {
+        self.local_unavailable.lock().unwrap().remove(agent);
         self.until.lock().unwrap().remove(agent);
         self.known.lock().unwrap().remove(agent);
         self.cleared.lock().unwrap().insert(agent.to_string());

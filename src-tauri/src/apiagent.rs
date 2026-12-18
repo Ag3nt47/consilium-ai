@@ -489,7 +489,7 @@ fn fit_to_window_at(system: &str, prompt: &str, ctx: usize, chars_per_token: f64
     (system, format!("{}{note}{tail}", first_chars(prompt, head)))
 }
 
-fn is_unreachable(error: &str) -> bool {
+pub(crate) fn is_unreachable(error: &str) -> bool {
     let e = error.to_lowercase();
     e.contains("connect") || e.contains("refused") || e.contains("unreachable")
 }

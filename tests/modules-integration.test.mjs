@@ -19,7 +19,7 @@ test("Modules is a first-class sidebar dialog backed by a registered typed comma
 
 test("module actions use ordinary attachments and council sends, not a manifest process runner", () => {
   assert.match(panel, /api\.attachFiles\(conversation, paths\)/);
-  assert.match(app, /api\.send\(current, prompt, to, composerRounds\(\), false, attachments\)/);
+  assert.match(app, /api\.send\(current, prompt, to, composerRounds\(\), false, attachments, useLocalFallback\)/);
   assert.doesNotMatch(registry, /std::process::Command|tokio::process::Command/);
   assert.match(registry, /deny_unknown_fields/);
   assert.match(registry, /symlink_metadata/);
@@ -32,6 +32,13 @@ test("connector status is visible but controls remain council workflows", () => 
   assert.match(panel, /module\.connector\.supported_updates\.join/);
   assert.match(panel, /moduleLaunchPrompt\(module, action\)/);
   assert.doesNotMatch(api, /moduleConnectorRun|module_connector_run/);
+});
+
+test("Angerona dispatch refreshes connector evidence before attachments or council launch", () => {
+  const run = panel.slice(panel.indexOf("async function run("), panel.indexOf("return (\n    <div className=\"modal-backdrop\""));
+  assert.match(run, /if \(module\.connector\?\.adapter === "angerona"\) \{[\s\S]*?await api\.modulesCatalog\(\)[\s\S]*?refreshedAngeronaAction\(freshCatalog, module, action\)/);
+  assert.ok(run.indexOf("refreshedAngeronaAction") < run.indexOf("api.attachFiles"));
+  assert.ok(run.indexOf("refreshedAngeronaAction") < run.indexOf("moduleLaunchPrompt"));
 });
 
 test("signed module package install, update, remove, and trust store are wired without shells", () => {

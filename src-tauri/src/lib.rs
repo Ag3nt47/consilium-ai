@@ -3,6 +3,7 @@
 //! `engine`, on one shared data folder.
 
 mod agents;
+mod agent_updates;
 mod apiagent;
 mod attach;
 mod autocontinue;
@@ -102,6 +103,7 @@ mod watchdog_sleep;
 mod usage;
 mod claude_resets;
 mod switched;
+mod hivemind_status;
 mod waiting;
 pub mod wallpaper;
 mod worktree;
@@ -545,6 +547,18 @@ fn chat_auto_run(state: State<AppState>, conversation: String) -> bool {
     auto_run::is_on(state.engine.store.dir(), &conversation)
 }
 
+/// Gives an already-enabled Auto-run chat another chance to approve an ordinary request.
+///
+/// The window calls this when it actually sees a pending local request. That closes the small
+/// race where the answer reaches the window after startup catch-up ran, or while the turn that
+/// produced it is still winding down. `auto_continue` replays durable approval receipts, so
+/// repeated calls are harmless and human-only/install/elevation requests remain manual.
+#[tauri::command]
+fn recheck_chat_auto_run(state: State<AppState>, conversation: String) {
+    // The GUI owns this check, even if a terminal process currently holds the turn lease.
+    state.engine.schedule_auto_run_recheck(&conversation);
+}
+
 /// The AIs switched off in one conversation.
 #[tauri::command]
 fn switched_off(state: State<AppState>, conversation: String) -> Vec<String> {
@@ -668,6 +682,15 @@ fn set_default_access(state: State<AppState>, access: Access) -> Result<(), Stri
 #[tauri::command]
 fn get_council(state: State<AppState>) -> config::Council {
     state.engine.config.get()
+}
+
+#[tauri::command]
+fn set_local_ai_preferences(
+    state: State<AppState>,
+    favorite: Option<String>,
+    order: Vec<String>,
+) -> Result<config::Council, String> {
+    state.engine.config.set_local_ai_preferences(favorite, order)
 }
 
 #[tauri::command]
@@ -923,10 +946,14 @@ async fn send_message(
     rounds: u32,
     interrupt: Option<bool>,
     attachments: Option<Vec<attach::Attachment>>,
+    use_local_fallback: Option<bool>,
+    request_key: Option<String>,
 ) -> Result<Event, String> {
     // `interrupt` is accepted from older UIs and ignored: sending never interrupts.
     let _ = interrupt;
-    state.engine.send_with(&id, &text, attachments.unwrap_or_default(), targets, rounds)
+    state.engine.send_from_composer(
+        &id, &text, attachments.unwrap_or_default(), targets, rounds, use_local_fallback.unwrap_or(false), request_key.as_deref(),
+    )
 }
 
 /// Saves files (chosen, or dropped on the window) for the next message in `id`.
@@ -1450,8 +1477,9 @@ fn install_cli() -> Result<cli::Install, String> {
     cli::install()
 }
 
-/// Opens a terminal that installs or signs in an agent, after the person presses Enter.
-/// `action` is "install" or "signin"; the command itself is chosen by the back end.
+/// Opens a terminal that installs, signs in or updates an agent after the person presses Enter.
+/// The command is chosen by the back end and an update must match the selected executable's
+/// publisher channel; opening the terminal never runs it automatically.
 #[tauri::command]
 fn setup_agent(agent: String, action: String) -> Result<String, String> {
     let step = setup::step(&agent, &action)?;
@@ -2544,6 +2572,27 @@ pub fn run() {
                 });
             }
             app.manage(AppState { engine, transcription, live });
+            // Publishes this computer's busy state for heartbeats and writes hivemind-status.json
+            // (see `hivemind_status`). No link means no file, which readers treat as unknown.
+            {
+                let engine = app.state::<AppState>().engine.clone();
+                std::thread::spawn(move || {
+                    let mut writer = hivemind_status::Writer::default();
+                    loop {
+                        let local = hivemind_status::gather(&engine.store);
+                        hivemind_status::publish_local(local.state());
+                        if let (Some(link), Some(dir)) = (link_handle(), data_dir()) {
+                            let now = std::time::Instant::now();
+                            let at = hivemind_status::now_ms();
+                            let snap = hivemind_status::snapshot(&local, &link.hivemind_peers(), now, at);
+                            if let Err(e) = writer.write(&dir, &snap, now, at) {
+                                eprintln!("hivemind status: {e}");
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                });
+            }
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
             let history_emitter = emitter.clone();
@@ -2704,6 +2753,7 @@ pub fn run() {
             get_default_workspace,
             set_default_access,
             get_council,
+            set_local_ai_preferences,
             get_memory,
             set_memory,
             list_conversations,
@@ -2773,6 +2823,7 @@ pub fn run() {
             set_ai_on,
             set_chat_auto_run,
             chat_auto_run,
+            recheck_chat_auto_run,
             switched_off,
             set_isolate_agents,
             set_auto_run_commands,
