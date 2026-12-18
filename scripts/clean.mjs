@@ -180,7 +180,7 @@ function inspectPath(path, device = null) {
   try {
     const st = device === null ? statSync(path) : lstatSync(path);
     // A source cleanup refuses links, mounted filesystems and incomplete scans.
-    if (device !== null && (st.dev !== device || (!st.isDirectory() && !st.isFile()))) return null;
+    if (device !== null && (st.dev !== device || (!st.isDirectory() && !st.isFile()) || (st.isFile() && st.nlink > 1))) return null;
     newestMtimeMs = st.mtimeMs;
     if (!st.isDirectory()) return { bytes: st.size, newestMtimeMs };
     bytes += st.size;
@@ -198,12 +198,12 @@ function inspectPath(path, device = null) {
           bytes += child.size;
           newestMtimeMs = Math.max(newestMtimeMs, child.mtimeMs);
         }
-      } catch {
-        if (device !== null) return null;
+      } catch (error) {
+        if (device !== null) throw error;
       }
     }
-  } catch {
-    if (device !== null) return null;
+  } catch (error) {
+    if (device !== null) throw error;
   }
   return { bytes, newestMtimeMs };
 }
@@ -212,17 +212,30 @@ function postUpdateOutput(rootDir, relative, git = runGit) {
   try {
     const root = realpathSync.native(rootDir);
     const path = join(root, relative);
+    let entry;
+    try {
+      entry = lstatSync(path);
+    } catch (error) {
+      if (error.code === "ENOENT") return { state: "missing" };
+      throw error;
+    }
+    if (!entry.isDirectory()) return { state: "protected" };
     const actual = realpathSync.native(path);
-    if ((OS === "win32" ? actual.toLowerCase() !== path.toLowerCase() : actual !== path) || !lstatSync(path).isDirectory()) return null;
+    if (OS === "win32" ? actual.toLowerCase() !== path.toLowerCase() : actual !== path) return { state: "protected" };
     // Ignore rules establish that this path is intended to be generated output.
     // Check the index as well so force-added files or nested tracked paths still win.
-    git(root, ["check-ignore", "--quiet", "--", relative]);
+    try {
+      git(root, ["check-ignore", "--quiet", "--", relative]);
+    } catch (error) {
+      if (error.status === 1) return { state: "protected" };
+      throw error;
+    }
     const trackedPath = `:(${OS === "win32" ? "icase," : ""}literal)${relative}`;
-    if (git(root, ["ls-files", "-z", "--", trackedPath])) return null;
+    if (git(root, ["ls-files", "-z", "--", trackedPath])) return { state: "protected" };
     const info = inspectPath(path, statSync(root).dev);
-    return info && { path, ...info };
+    return info ? { state: "output", path, ...info } : { state: "protected" };
   } catch {
-    return null;
+    return { state: "retry" };
   }
 }
 
@@ -262,9 +275,18 @@ export function runScheduledPostUpdate(dataDir, opts = {}) {
   opts.onCleanup?.(version);
   const result = runClean({ ...opts, postUpdate: true });
   const rootDir = opts.customRootDir || ROOT;
-  // A new output or failed removal will get another scheduled check for this version.
-  if (!opts.dryRun && !POST_UPDATE_OUTPUTS.some(([relative]) => postUpdateOutput(rootDir, relative, opts.git))) {
-    recordCleanedVersion(dataDir, version);
+  // Unreadable output is unresolved, whereas a known tracked or linked path is protected.
+  // Keep the old version when fresh output, failed removal or inspection still needs a retry.
+  if (!opts.dryRun && !POST_UPDATE_OUTPUTS.some(([relative]) => {
+    const { state } = postUpdateOutput(rootDir, relative, opts.git);
+    return state === "output" || state === "retry";
+  })) {
+    try {
+      recordCleanedVersion(dataDir, version);
+    } catch (error) {
+      // Cleanup itself may already have reclaimed space. Keep its result for reporting.
+      console.warn(`Could not record the post-update cleanup check: ${error.message}`);
+    }
   }
   // The regular scheduled pass may still be due on this invocation. It must
   // not apply its manual cleanup rules to paths inspected by the post-update pass.
@@ -283,6 +305,7 @@ export function findCleanableTargets(opts = {}) {
     all = false,
     postUpdate = false,
     skipCheckoutOutputs = false,
+    scheduled = false,
     target = false,
     repos = false,
     longRun = false,
@@ -303,13 +326,17 @@ export function findCleanableTargets(opts = {}) {
   const buildActive = opts.buildActive ?? (detected.buildActive || detected.testActive);
   const turnActive = opts.turnActive ?? detected.turnActive;
 
+  const addGuardedCheckoutOutput = (relative, category) => {
+    if (buildActive || detected.testActive) return;
+    const item = postUpdateOutput(rootDir, relative, opts.git);
+    if (item.state === "output" && nowMs - item.newestMtimeMs >= DEFAULT_MIN_AGE_MS) {
+      targets.push({ path: item.path, bytes: item.bytes, category, postUpdateOutput: relative });
+    }
+  };
+
   if (postUpdate) {
-    if (buildActive || detected.testActive) return targets;
     for (const [relative, category] of POST_UPDATE_OUTPUTS) {
-      const item = postUpdateOutput(rootDir, relative, opts.git);
-      if (item && nowMs - item.newestMtimeMs >= DEFAULT_MIN_AGE_MS) {
-        targets.push({ path: item.path, bytes: item.bytes, category, postUpdateOutput: relative });
-      }
+      addGuardedCheckoutOutput(relative, category);
     }
     return targets;
   }
@@ -401,14 +428,19 @@ export function findCleanableTargets(opts = {}) {
 
   // 3. Project repository artifacts.
   if (!skipCheckoutOutputs) {
-    const distDir = join(rootDir, "dist");
-    if (existsSync(distDir)) {
-      add(distDir, "frontend build (dist/)", { buildSensitive: true });
-    }
+    if (scheduled) {
+      addGuardedCheckoutOutput("dist", "frontend build (dist/)");
+      addGuardedCheckoutOutput("node_modules/.vite", "vite cache");
+    } else {
+      const distDir = join(rootDir, "dist");
+      if (existsSync(distDir)) {
+        add(distDir, "frontend build (dist/)", { buildSensitive: true });
+      }
 
-    const viteCache = join(rootDir, "node_modules", ".vite");
-    if (existsSync(viteCache)) {
-      add(viteCache, "vite cache", { buildSensitive: true });
+      const viteCache = join(rootDir, "node_modules", ".vite");
+      if (existsSync(viteCache)) {
+        add(viteCache, "vite cache", { buildSensitive: true });
+      }
     }
   }
 
@@ -544,14 +576,16 @@ export function newestConversation(dataDir) {
 export function cleanupNote({ reason, computer, result, freeBefore, freeAfter, warnings = [] }) {
   const worktrees = result.removed.filter((item) => item.worktreeOf).length;
   const caches = result.removed.filter((item) => /build cache/.test(item.category)).length;
+  const checkoutOutputs = result.removed.filter((item) => item.postUpdateOutput).length;
   if (reason !== "low-disk" && worktrees === 0 && result.totalBytes < NOTIFY_MIN_BYTES) return null;
   const why = reason === "low-disk" && freeBefore !== null
     ? `free disk space was down to ${formatBytes(freeBefore)}`
-    : "the scheduled upkeep was due";
+    : reason === "post-update" ? "Consilium was updated" : "the scheduled upkeep was due";
   const parts = [];
   if (worktrees) parts.push(`${worktrees} finished worktree(s), branches kept`);
   if (caches) parts.push(`${caches} idle build cache(s)`);
-  const other = result.count - worktrees - caches;
+  if (checkoutOutputs) parts.push(`${checkoutOutputs} idle generated output(s)`);
+  const other = result.count - worktrees - caches - checkoutOutputs;
   if (other > 0) parts.push(`${other} old snapshot(s) and temporary item(s)`);
   const did = result.count
     ? `Removed ${parts.join(", ")} and freed ${formatBytes(result.totalBytes)}.`
@@ -599,7 +633,7 @@ export function runClean(opts = {}) {
         } else {
           if (item.postUpdateOutput) {
             const current = postUpdateOutput(opts.customRootDir || ROOT, item.postUpdateOutput, opts.git);
-            if (!current || current.path !== item.path || (opts.nowMs ?? Date.now()) - current.newestMtimeMs < DEFAULT_MIN_AGE_MS) continue;
+            if (current.state !== "output" || current.path !== item.path || (opts.nowMs ?? Date.now()) - current.newestMtimeMs < DEFAULT_MIN_AGE_MS) continue;
             const { buildActive, testActive } = activity(opts.customProcessList);
             if ((opts.buildActive ?? buildActive) || testActive) continue;
           }
@@ -623,6 +657,18 @@ export function runClean(opts = {}) {
   if (prune) pruneWorktrees(prune, opts.git || runGit);
   console.log(`Clean complete: ${cleanedCount} items, reclaimed ${formatBytes(reclaimedBytes)}.`);
   return { count: cleanedCount, totalBytes: reclaimedBytes, targets, removed };
+}
+
+/** The transition cleanup and regular upkeep may both run during the same schedule check. */
+export function combineCleanupResults(transition, regular) {
+  if (!transition) return regular;
+  if (!regular) return transition;
+  return {
+    count: transition.count + regular.count,
+    totalBytes: transition.totalBytes + regular.totalBytes,
+    targets: [...transition.targets, ...regular.targets],
+    removed: [...transition.removed, ...regular.removed],
+  };
 }
 
 // Direct CLI invocation
@@ -690,13 +736,13 @@ branch is kept. Conversations and task boards are never touched.
   const freeBefore = freeDiskBytes(DATA);
   let reason = "requested";
   let skipCheckoutOutputs = false;
+  let postUpdateRun = null;
   if (dueAt >= 0) {
     const days = Number(argv[dueAt + 1]);
     if (!Number.isInteger(days) || days < 1 || days > 30) {
       console.error("--if-due takes a whole number of days from 1 to 30");
       process.exit(2);
     }
-    let postUpdateRun = null;
     let logging = false;
     if (longRun) {
       try {
@@ -719,17 +765,21 @@ branch is kept. Conversations and task boards are never touched.
     }
     reason = cleanupDue(DATA, days, Date.now(), freeBefore);
     if (!reason) {
-      if (!postUpdateRun) console.log(`The last scheduled cleanup was less than ${days} day(s) ago and the disk has room; nothing to do.`);
-      process.exit(0);
+      if (!postUpdateRun) {
+        console.log(`The last scheduled cleanup was less than ${days} day(s) ago and the disk has room; nothing to do.`);
+        process.exit(0);
+      }
+    } else {
+      if (!dryRun && !logging) logTo(DATA);
+      console.log(`Consilium scheduled cleanup, ${new Date().toISOString()} (${reason})`);
     }
-    if (!dryRun && !logging) logTo(DATA);
-    console.log(`Consilium scheduled cleanup, ${new Date().toISOString()} (${reason})`);
   }
 
-  const result = runClean({ dryRun, all, target, repos, worktrees, data, force, skipCheckoutOutputs });
-  if (dueAt >= 0 && !dryRun) markCleaned(DATA);
+  const regularRun = reason ? runClean({ dryRun, all, target, repos, worktrees, data, force, skipCheckoutOutputs, scheduled: dueAt >= 0 }) : null;
+  const result = combineCleanupResults(postUpdateRun, regularRun);
+  if (dueAt >= 0 && reason && !dryRun) markCleaned(DATA);
   if (args.has("--notify") && !dryRun) {
-    const note = { reason, computer: hostname().replace(/\.local$/, ""), result, freeBefore, freeAfter: freeDiskBytes(DATA) };
+    const note = { reason: reason ?? "post-update", computer: hostname().replace(/\.local$/, ""), result, freeBefore, freeAfter: freeDiskBytes(DATA) };
     // The health report walks every worktree again, so it is made only for a run worth reporting.
     const text = cleanupNote(note) && cleanupNote({ ...note, warnings: healthReport().warnings });
     if (text) {
