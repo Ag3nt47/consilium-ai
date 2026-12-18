@@ -15,6 +15,7 @@
     "clean": "node scripts/clean.mjs",
     "clean:all": "node scripts/clean.mjs --all",
     "clean:long-run": "node scripts/clean.mjs --long-run",
+    "clean:post-update": "node scripts/clean.mjs --post-update",
     "clean:schedule": "node scripts/schedule-clean.mjs install",
     "clean:unschedule": "node scripts/schedule-clean.mjs remove",
     "health": "node scripts/clean.mjs --report",

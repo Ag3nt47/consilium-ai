@@ -10,6 +10,7 @@
 //   node scripts/clean.mjs --worktrees  Finished agent worktrees (branches kept) and idle worktree build caches
 //   node scripts/clean.mjs --data     App-data upkeep: old session-safety snapshots and stray temporary files
 //   node scripts/clean.mjs --long-run Everything a council needs to keep running for days: safe clean, --worktrees, --data
+//   node scripts/clean.mjs --post-update Only old, generated output in this source checkout
 //   node scripts/clean.mjs --report   Health report: free disk, long conversations, worktrees; deletes nothing
 //   node scripts/clean.mjs --if-due 2 Do nothing unless the last --if-due run was 2 days ago or the disk is nearly full (for the schedule)
 //   node scripts/clean.mjs --notify   After a run that mattered, post a summary in the newest conversation for every linked computer
@@ -17,7 +18,8 @@
 //   node scripts/clean.mjs --dry-run  Lists files and bytes to clean without deleting
 
 import { execFileSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,6 +50,12 @@ const TEMP_FILE_PATTERNS = [
 
 // A full hour avoids mistaking a slow AI turn or release link for abandoned work.
 const DEFAULT_MIN_AGE_MS = 60 * 60 * 1000;
+const POST_UPDATE_OUTPUTS = [
+  ["dist", "frontend build"],
+  [".build-tmp", "UI test output"],
+  ["test-artifacts", "test artifacts"],
+  ["node_modules/.vite", "Vite cache"],
+];
 
 // Session-safety snapshots (copies of untracked files taken before Update Now) are kept for a
 // week, and the newest few are kept however old they are.
@@ -66,6 +74,7 @@ const LOW_DISK_BYTES = 15 * 1024 * 1024 * 1024;
 // plain "every N days" timer does not on any of the three systems.
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LAST_RUN_FILE = "clean-last-run.txt";
+const CLEANED_VERSION_FILE = "clean-observed-version.txt";
 const LOG_FILE = "clean.log";
 const LOG_MAX_BYTES = 512 * 1024;
 
@@ -144,26 +153,34 @@ function processList() {
 }
 
 function activity(processes = processList()) {
+  if (typeof processes === "function") processes = processes();
   // If process inspection fails, preserve anything that might be live.
-  if (processes === null) return { buildActive: true, turnActive: true };
+  if (processes === null) return { buildActive: true, turnActive: true, testActive: true };
   const lines = processes.split(/\r?\n/).filter(Boolean);
   const executable = (line) => line.trim().split(/\s+/, 1)[0].split(/[\\/]/).pop().replace(/\.exe$/i, "");
   const buildActive = lines.some((line) => {
     const exe = executable(line);
-    if (/^(cargo|rustc)$/.test(exe)) return true;
+    if (/^(cargo|rustc|vite)$/.test(exe)) return true;
     if (/^(bash|sh|zsh)$/.test(exe) && /stage[^\s]*\.sh/i.test(line)) return true;
     if (!/^(node|npm|npx|tauri|vite|tsc)$/.test(exe)) return false;
+    if (/(?:[\\/]vite[\\/]bin[\\/]vite\.js|[\\/]\.bin[\\/]vite(?:\.cmd)?)(?=["'\s]|$)/i.test(line)) return true;
     return /tauri(\.exe)?\s+build|stage-(update|ui)(\.mjs|\.sh)?|vite(\.js)?\s+(build|dev)|tsc(\.js)?\s+--noemit/i.test(line);
   });
   const turnActive = lines.some((line) => /^(consilium|codex|claude|agy)$/.test(executable(line)));
-  return { buildActive, turnActive };
+  const testActive = lines.some((line) =>
+    (/^(node|npm|npx)$/.test(executable(line)) && /(?:^|\s)--test(?:\s|=|$)|check-[^\s]+-ui\.mjs|browser-agent-progress\.mjs/i.test(line)) ||
+    (/^(powershell|pwsh)$/.test(executable(line)) && /windows-crash-guardian-smoke\.ps1/i.test(line)),
+  );
+  return { buildActive, turnActive, testActive };
 }
 
-function inspectPath(path) {
+function inspectPath(path, device = null) {
   let bytes = 0;
   let newestMtimeMs = 0;
   try {
-    const st = statSync(path);
+    const st = device === null ? statSync(path) : lstatSync(path);
+    // A source cleanup refuses links, mounted filesystems and incomplete scans.
+    if (device !== null && (st.dev !== device || (!st.isDirectory() && !st.isFile()) || (st.isFile() && st.nlink > 1))) return null;
     newestMtimeMs = st.mtimeMs;
     if (!st.isDirectory()) return { bytes: st.size, newestMtimeMs };
     bytes += st.size;
@@ -171,8 +188,9 @@ function inspectPath(path) {
     for (const entry of entries) {
       const full = join(path, entry.name);
       try {
-        if (entry.isDirectory()) {
-          const child = inspectPath(full);
+        if (entry.isDirectory() || device !== null) {
+          const child = inspectPath(full, device);
+          if (!child) return null;
           bytes += child.bytes;
           newestMtimeMs = Math.max(newestMtimeMs, child.newestMtimeMs);
         } else {
@@ -180,10 +198,99 @@ function inspectPath(path) {
           bytes += child.size;
           newestMtimeMs = Math.max(newestMtimeMs, child.mtimeMs);
         }
-      } catch {}
+      } catch (error) {
+        if (device !== null) throw error;
+      }
     }
-  } catch {}
+  } catch (error) {
+    if (device !== null) throw error;
+  }
   return { bytes, newestMtimeMs };
+}
+
+function postUpdateOutput(rootDir, relative, git = runGit) {
+  try {
+    const root = realpathSync.native(rootDir);
+    const path = join(root, relative);
+    let entry;
+    try {
+      entry = lstatSync(path);
+    } catch (error) {
+      if (error.code === "ENOENT") return { state: "missing" };
+      throw error;
+    }
+    if (!entry.isDirectory()) return { state: "protected" };
+    const actual = realpathSync.native(path);
+    if (OS === "win32" ? actual.toLowerCase() !== path.toLowerCase() : actual !== path) return { state: "protected" };
+    // Ignore rules establish that this path is intended to be generated output.
+    // Check the index as well so force-added files or nested tracked paths still win.
+    try {
+      git(root, ["check-ignore", "--quiet", "--", relative]);
+    } catch (error) {
+      if (error.status === 1) return { state: "protected" };
+      throw error;
+    }
+    const trackedPath = `:(${OS === "win32" ? "icase," : ""}literal)${relative}`;
+    if (git(root, ["ls-files", "-z", "--", trackedPath])) return { state: "protected" };
+    const info = inspectPath(path, statSync(root).dev);
+    return info ? { state: "output", path, ...info } : { state: "protected" };
+  } catch {
+    return { state: "retry" };
+  }
+}
+
+function observedVersion(dataDir, file) {
+  try {
+    const version = readFileSync(join(dataDir, file), "utf8").trim();
+    return /^\d+\.\d+\.\d+(?:[-+][0-9a-z.+-]+)?$/i.test(version) ? version : null;
+  } catch {
+    return null;
+  }
+}
+
+function recordCleanedVersion(dataDir, version) {
+  const stamp = join(dataDir, CLEANED_VERSION_FILE);
+  const temp = `${stamp}.${process.pid}-${randomUUID().replace(/-/g, "")}.tmp`;
+  try {
+    writeFileSync(temp, `${version}\n`, { flag: "wx" });
+    renameSync(temp, stamp);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+/** Existing schedules check the running app version without changing their regular cadence. */
+export function runScheduledPostUpdate(dataDir, opts = {}) {
+  const noTransition = { result: null, skipCheckoutOutputs: false };
+  const version = observedVersion(dataDir, "last-version.txt");
+  const before = observedVersion(dataDir, CLEANED_VERSION_FILE);
+  if (!version || before === version) return noTransition;
+  if (!before) {
+    if (!opts.dryRun) recordCleanedVersion(dataDir, version);
+    return noTransition;
+  }
+  const { buildActive, testActive } = activity(opts.customProcessList);
+  if ((opts.buildActive ?? buildActive) || testActive) return { result: null, skipCheckoutOutputs: true };
+
+  opts.onCleanup?.(version);
+  const result = runClean({ ...opts, postUpdate: true });
+  const rootDir = opts.customRootDir || ROOT;
+  // Unreadable output is unresolved, whereas a known tracked or linked path is protected.
+  // Keep the old version when fresh output, failed removal or inspection still needs a retry.
+  if (!opts.dryRun && !POST_UPDATE_OUTPUTS.some(([relative]) => {
+    const { state } = postUpdateOutput(rootDir, relative, opts.git);
+    return state === "output" || state === "retry";
+  })) {
+    try {
+      recordCleanedVersion(dataDir, version);
+    } catch (error) {
+      // Cleanup itself may already have reclaimed space. Keep its result for reporting.
+      console.warn(`Could not record the post-update cleanup check: ${error.message}`);
+    }
+  }
+  // The regular scheduled pass may still be due on this invocation. It must
+  // not apply its manual cleanup rules to paths inspected by the post-update pass.
+  return { result, skipCheckoutOutputs: true };
 }
 
 function formatBytes(bytes) {
@@ -196,6 +303,9 @@ function formatBytes(bytes) {
 export function findCleanableTargets(opts = {}) {
   const {
     all = false,
+    postUpdate = false,
+    skipCheckoutOutputs = false,
+    scheduled = false,
     target = false,
     repos = false,
     longRun = false,
@@ -213,8 +323,23 @@ export function findCleanableTargets(opts = {}) {
   const dataDir = customDataDir || DATA;
   const targets = [];
   const detected = activity(opts.customProcessList);
-  const buildActive = opts.buildActive ?? detected.buildActive;
+  const buildActive = opts.buildActive ?? (detected.buildActive || detected.testActive);
   const turnActive = opts.turnActive ?? detected.turnActive;
+
+  const addGuardedCheckoutOutput = (relative, category) => {
+    if (buildActive || detected.testActive) return;
+    const item = postUpdateOutput(rootDir, relative, opts.git);
+    if (item.state === "output" && nowMs - item.newestMtimeMs >= DEFAULT_MIN_AGE_MS) {
+      targets.push({ path: item.path, bytes: item.bytes, category, postUpdateOutput: relative });
+    }
+  };
+
+  if (postUpdate) {
+    for (const [relative, category] of POST_UPDATE_OUTPUTS) {
+      addGuardedCheckoutOutput(relative, category);
+    }
+    return targets;
+  }
 
   const add = (path, category, { aged = false, buildSensitive = false, turnSensitive = false, minAge = minAgeMs, extra = {} } = {}) => {
     if (buildSensitive && buildActive) return;
@@ -302,14 +427,21 @@ export function findCleanableTargets(opts = {}) {
   }
 
   // 3. Project repository artifacts.
-  const distDir = join(rootDir, "dist");
-  if (existsSync(distDir)) {
-    add(distDir, "frontend build (dist/)", { buildSensitive: true });
-  }
+  if (!skipCheckoutOutputs) {
+    if (scheduled) {
+      addGuardedCheckoutOutput("dist", "frontend build (dist/)");
+      addGuardedCheckoutOutput("node_modules/.vite", "vite cache");
+    } else {
+      const distDir = join(rootDir, "dist");
+      if (existsSync(distDir)) {
+        add(distDir, "frontend build (dist/)", { buildSensitive: true });
+      }
 
-  const viteCache = join(rootDir, "node_modules", ".vite");
-  if (existsSync(viteCache)) {
-    add(viteCache, "vite cache", { buildSensitive: true });
+      const viteCache = join(rootDir, "node_modules", ".vite");
+      if (existsSync(viteCache)) {
+        add(viteCache, "vite cache", { buildSensitive: true });
+      }
+    }
   }
 
   // Cargo target directory (cleaned when --all or --target is specified).
@@ -444,14 +576,16 @@ export function newestConversation(dataDir) {
 export function cleanupNote({ reason, computer, result, freeBefore, freeAfter, warnings = [] }) {
   const worktrees = result.removed.filter((item) => item.worktreeOf).length;
   const caches = result.removed.filter((item) => /build cache/.test(item.category)).length;
+  const checkoutOutputs = result.removed.filter((item) => item.postUpdateOutput).length;
   if (reason !== "low-disk" && worktrees === 0 && result.totalBytes < NOTIFY_MIN_BYTES) return null;
   const why = reason === "low-disk" && freeBefore !== null
     ? `free disk space was down to ${formatBytes(freeBefore)}`
-    : "the scheduled upkeep was due";
+    : reason === "post-update" ? "Consilium was updated" : "the scheduled upkeep was due";
   const parts = [];
   if (worktrees) parts.push(`${worktrees} finished worktree(s), branches kept`);
   if (caches) parts.push(`${caches} idle build cache(s)`);
-  const other = result.count - worktrees - caches;
+  if (checkoutOutputs) parts.push(`${checkoutOutputs} idle generated output(s)`);
+  const other = result.count - worktrees - caches - checkoutOutputs;
   if (other > 0) parts.push(`${other} old snapshot(s) and temporary item(s)`);
   const did = result.count
     ? `Removed ${parts.join(", ")} and freed ${formatBytes(result.totalBytes)}.`
@@ -497,6 +631,12 @@ export function runClean(opts = {}) {
           (opts.removeWorktree || removeWorktree)(item.worktreeOf, item.path, opts.git || runGit);
           prune = item.worktreeOf;
         } else {
+          if (item.postUpdateOutput) {
+            const current = postUpdateOutput(opts.customRootDir || ROOT, item.postUpdateOutput, opts.git);
+            if (current.state !== "output" || current.path !== item.path || (opts.nowMs ?? Date.now()) - current.newestMtimeMs < DEFAULT_MIN_AGE_MS) continue;
+            const { buildActive, testActive } = activity(opts.customProcessList);
+            if ((opts.buildActive ?? buildActive) || testActive) continue;
+          }
           (opts.remove || rmSync)(item.path, { recursive: true, force: true });
         }
         if (existsSync(item.path)) throw new Error("path still exists after removal");
@@ -519,6 +659,18 @@ export function runClean(opts = {}) {
   return { count: cleanedCount, totalBytes: reclaimedBytes, targets, removed };
 }
 
+/** The transition cleanup and regular upkeep may both run during the same schedule check. */
+export function combineCleanupResults(transition, regular) {
+  if (!transition) return regular;
+  if (!regular) return transition;
+  return {
+    count: transition.count + regular.count,
+    totalBytes: transition.totalBytes + regular.totalBytes,
+    targets: [...transition.targets, ...regular.targets],
+    removed: [...transition.removed, ...regular.removed],
+  };
+}
+
 // Direct CLI invocation
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   const argv = process.argv.slice(2);
@@ -534,6 +686,8 @@ Options:
   --worktrees Remove finished agent worktrees and idle worktree build caches
   --data      App-data upkeep: old session-safety snapshots, interrupted saves
   --long-run  Safe clean plus --worktrees and --data, for councils that run for days
+  --post-update  Remove this checkout's ignored build/test output idle for an hour
+                 (only combine with --dry-run)
   --report    Health report (disk, long conversations, worktrees); deletes nothing
   --if-due N  Run only when the last --if-due run was N or more days ago, or sooner when
               the disk is nearly full, and log to clean.log in the Consilium data folder
@@ -554,6 +708,14 @@ branch is kept. Conversations and task boards are never touched.
   }
 
   const dryRun = args.has("--dry-run");
+  if (args.has("--post-update")) {
+    if (argv.some((arg) => arg !== "--post-update" && arg !== "--dry-run")) {
+      console.error("--post-update only accepts --dry-run");
+      process.exit(2);
+    }
+    runClean({ dryRun, postUpdate: true });
+    process.exit(0);
+  }
   const all = args.has("--all");
   const target = args.has("--target");
   const repos = args.has("--repos");
@@ -573,25 +735,51 @@ branch is kept. Conversations and task boards are never touched.
   const dueAt = argv.indexOf("--if-due");
   const freeBefore = freeDiskBytes(DATA);
   let reason = "requested";
+  let skipCheckoutOutputs = false;
+  let postUpdateRun = null;
   if (dueAt >= 0) {
     const days = Number(argv[dueAt + 1]);
     if (!Number.isInteger(days) || days < 1 || days > 30) {
       console.error("--if-due takes a whole number of days from 1 to 30");
       process.exit(2);
     }
+    let logging = false;
+    if (longRun) {
+      try {
+        const transition = runScheduledPostUpdate(DATA, {
+          dryRun,
+          onCleanup(version) {
+            if (!dryRun) {
+              logTo(DATA);
+              logging = true;
+            }
+            console.log(`Consilium post-update cleanup for ${version}`);
+          },
+        });
+        postUpdateRun = transition.result;
+        skipCheckoutOutputs = transition.skipCheckoutOutputs;
+      } catch (error) {
+        skipCheckoutOutputs = true;
+        console.warn(`Could not record the post-update cleanup check: ${error.message}`);
+      }
+    }
     reason = cleanupDue(DATA, days, Date.now(), freeBefore);
     if (!reason) {
-      console.log(`The last scheduled cleanup was less than ${days} day(s) ago and the disk has room; nothing to do.`);
-      process.exit(0);
+      if (!postUpdateRun) {
+        console.log(`The last scheduled cleanup was less than ${days} day(s) ago and the disk has room; nothing to do.`);
+        process.exit(0);
+      }
+    } else {
+      if (!dryRun && !logging) logTo(DATA);
+      console.log(`Consilium scheduled cleanup, ${new Date().toISOString()} (${reason})`);
     }
-    logTo(DATA);
-    console.log(`Consilium scheduled cleanup, ${new Date().toISOString()} (${reason})`);
   }
 
-  const result = runClean({ dryRun, all, target, repos, worktrees, data, force });
-  if (dueAt >= 0 && !dryRun) markCleaned(DATA);
+  const regularRun = reason ? runClean({ dryRun, all, target, repos, worktrees, data, force, skipCheckoutOutputs, scheduled: dueAt >= 0 }) : null;
+  const result = combineCleanupResults(postUpdateRun, regularRun);
+  if (dueAt >= 0 && reason && !dryRun) markCleaned(DATA);
   if (args.has("--notify") && !dryRun) {
-    const note = { reason, computer: hostname().replace(/\.local$/, ""), result, freeBefore, freeAfter: freeDiskBytes(DATA) };
+    const note = { reason: reason ?? "post-update", computer: hostname().replace(/\.local$/, ""), result, freeBefore, freeAfter: freeDiskBytes(DATA) };
     // The health report walks every worktree again, so it is made only for a run worth reporting.
     const text = cleanupNote(note) && cleanupNote({ ...note, warnings: healthReport().warnings });
     if (text) {

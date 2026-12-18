@@ -32,6 +32,18 @@ fn npm() -> Option<std::path::PathBuf> {
     dirs_.into_iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
+/// Find the package manager beside the selected Node CLI. This keeps a Gemini update in the
+/// same global prefix instead of accidentally updating another npm found earlier on PATH.
+fn npm_next_to(exe: &Path) -> Option<std::path::PathBuf> {
+    let dir = exe.parent()?;
+    let names: &[&str] = if exe.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd")) {
+        &["npm.cmd", "npm"]
+    } else {
+        &["npm", "npm.cmd"]
+    };
+    names.iter().map(|name| dir.join(name)).find(|path| path.is_file())
+}
+
 /// A command that runs `exe` with its own folder first on PATH, so Node-based tools
 /// (`#!/usr/bin/env node`) find Node even when the person's terminal doesn't have it on PATH.
 fn with_own_path(exe: &Path, args: &str) -> String {
@@ -48,11 +60,41 @@ fn npm_install(package: &str) -> Result<String, String> {
     Ok(with_own_path(&npm, &format!("install -g {package}")))
 }
 
+fn update_step(kind: Kind, exe: &Path) -> Result<Step, String> {
+    let (title, command) = match crate::agent_updates::update_method(kind, exe)? {
+        crate::agent_updates::UpdateMethod::SelfUpdate => (
+            match kind {
+                Kind::Codex => "Update Codex",
+                Kind::ClaudeCode => "Update Claude Code",
+                Kind::Antigravity => "Update the Antigravity CLI",
+                Kind::GeminiCli | Kind::XaiApi | Kind::DeepSeekApi | Kind::CustomApi => {
+                    return Err("this CLI does not have a publisher-supported self-updater".into())
+                }
+            },
+            with_own_path(exe, "update"),
+        ),
+        crate::agent_updates::UpdateMethod::GeminiNpm => {
+            let npm = npm_next_to(exe).ok_or(
+                "No npm was found beside the selected Gemini CLI. Use the package manager that installed it.",
+            )?;
+            (
+                "Update the Gemini CLI",
+                with_own_path(&npm, "install -g @google/gemini-cli@latest"),
+            )
+        }
+    };
+    Ok(Step { title, command })
+}
+
 pub fn step(agent_id: &str, action: &str) -> Result<Step, String> {
     let agent = agents::by_id(agent_id).ok_or("unknown agent")?;
     let kind = agents::effective_kind(agent);
     let found = agents::find(kind);
     let windows = cfg!(windows);
+    if action == "update" {
+        let exe = found.ok_or_else(|| format!("{} isn't installed yet", agent.name))?;
+        return update_step(kind, &exe);
+    }
     let step = match (kind, action) {
         (Kind::Codex, "signin") => {
             let exe = found.ok_or("Codex isn't installed yet")?;
@@ -179,7 +221,7 @@ fn powershell_script(step: &Step) -> String {
         String::new()
     };
     format!(
-        "Write-Host 'Consilium setup: {title}'\nWrite-Host ''\nWrite-Host 'This will run:'\nWrite-Host '  {shown}'\nRead-Host 'Press Enter to continue, or close this window to cancel'\n$global:LASTEXITCODE = 0\n{cmd}\n{retry}Write-Host ''\nif ($LASTEXITCODE -ne 0) {{\n  Write-Host \"That didn't work (exit code $LASTEXITCODE). Send a picture of this window to Consilium so the council can fix it.\" -ForegroundColor Red\n}} else {{\n  Write-Host 'Done. Close this window and press refresh in Consilium.'\n}}\n"
+        "Write-Host 'Consilium setup: {title}'\nWrite-Host ''\nWrite-Host 'This will run:'\nWrite-Host '  {shown}'\nif ([Console]::IsInputRedirected) {{ return }}\ntry {{\n  $confirmation = Read-Host 'Press Enter to continue, or close this window to cancel' -ErrorAction Stop\n}} catch {{ return }}\nif ($null -eq $confirmation -or $confirmation -ne '') {{ return }}\n$global:LASTEXITCODE = 0\n{cmd}\n{retry}Write-Host ''\nif ($LASTEXITCODE -ne 0) {{\n  Write-Host \"That didn't work (exit code $LASTEXITCODE). Send a picture of this window to Consilium so the council can fix it.\" -ForegroundColor Red\n}} else {{\n  Write-Host 'Done. Close this window and press refresh in Consilium.'\n}}\n"
     )
 }
 
@@ -187,7 +229,7 @@ fn powershell_script(step: &Step) -> String {
 fn posix_script(step: &Step) -> String {
     let shown = step.command.replace('\'', r"'\''");
     format!(
-        "#!/bin/bash\nclear\necho 'Consilium setup: {title}'\necho\necho 'This will run:'\necho '  {shown}'\necho\nread -r -p 'Press Enter to continue, or close this window to cancel. ' _\n{cmd}\necho\necho 'Done. You can close this window and press refresh in Consilium.'\nrm -f \"$0\"\n",
+        "#!/bin/bash\nclear\necho 'Consilium setup: {title}'\necho\necho 'This will run:'\necho '  {shown}'\necho\nif [[ ! -t 0 ]] || ! IFS= read -r -p 'Press Enter to continue, or close this window to cancel. ' confirmation || [[ -n $confirmation ]]; then\n  rm -f \"$0\"\n  exit 1\nfi\n{cmd}\necho\necho 'Done. You can close this window and press refresh in Consilium.'\nrm -f \"$0\"\n",
         title = step.title.replace('\'', r"'\''"),
         cmd = step.command,
     )
@@ -238,9 +280,49 @@ mod tests {
         assert!(step("claude", "run-anything").is_err());
     }
 
+    #[test]
+    fn updates_keep_the_selected_publishers_channel_and_terminal_confirmation() {
+        let antigravity = update_step(Kind::Antigravity, Path::new("/opt/agy")).unwrap();
+        assert!(antigravity.command.ends_with(" update"));
+        let windows = powershell_script(&antigravity);
+        let command = windows.rfind(&antigravity.command).unwrap();
+        for gate in ["[Console]::IsInputRedirected", "-ErrorAction Stop", "$null -eq $confirmation"] {
+            assert!(windows.find(gate).unwrap() < command);
+        }
+
+        let bundled = Path::new("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex");
+        assert!(update_step(Kind::Codex, bundled).unwrap_err().contains("bundled"));
+    }
+
+    #[test]
+    fn gemini_update_requires_npm_beside_the_selected_launcher() {
+        let dir = std::env::temp_dir().join(format!("consilium-gemini-update-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let launcher = dir.join("gemini");
+        std::fs::write(&launcher, "/node_modules/@google/gemini-cli/dist/index.js").unwrap();
+        let missing_npm = update_step(Kind::GeminiCli, &launcher).unwrap_err();
+        let npm = dir.join("npm");
+        std::fs::write(&npm, "").unwrap();
+        let update = update_step(Kind::GeminiCli, &launcher).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(missing_npm.contains("No npm was found beside"));
+        assert_eq!(update.command, with_own_path(&npm, "install -g @google/gemini-cli@latest"));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn node_tools_run_with_their_own_folder_on_path() {
+    fn posix_terminal_setup_requires_input_and_preserves_its_path() {
+        let path = std::env::temp_dir().join(format!("consilium-confirm-{}", uuid::Uuid::new_v4()));
+        let step = Step { title: "Test confirmation", command: "exit 42".into() };
+        std::fs::write(&path, posix_script(&step)).unwrap();
+        let result = std::process::Command::new("/bin/bash")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(result.status.code(), Some(1));
         assert_eq!(with_own_path(Path::new("/x y/bin/gemini"), ""), r#"PATH='/x y/bin':"$PATH" '/x y/bin/gemini' "#);
     }
 

@@ -3,6 +3,7 @@
 //! `engine`, on one shared data folder.
 
 mod agents;
+mod agent_updates;
 mod apiagent;
 mod attach;
 mod autocontinue;
@@ -671,6 +672,15 @@ fn get_council(state: State<AppState>) -> config::Council {
 }
 
 #[tauri::command]
+fn set_local_ai_preferences(
+    state: State<AppState>,
+    favorite: Option<String>,
+    order: Vec<String>,
+) -> Result<config::Council, String> {
+    state.engine.config.set_local_ai_preferences(favorite, order)
+}
+
+#[tauri::command]
 fn set_default_workspace(state: State<AppState>, folder: Option<String>) -> Result<Option<String>, String> {
     let workspace = state
         .engine
@@ -923,10 +933,14 @@ async fn send_message(
     rounds: u32,
     interrupt: Option<bool>,
     attachments: Option<Vec<attach::Attachment>>,
+    use_local_fallback: Option<bool>,
+    request_key: Option<String>,
 ) -> Result<Event, String> {
     // `interrupt` is accepted from older UIs and ignored: sending never interrupts.
     let _ = interrupt;
-    state.engine.send_with(&id, &text, attachments.unwrap_or_default(), targets, rounds)
+    state.engine.send_from_composer(
+        &id, &text, attachments.unwrap_or_default(), targets, rounds, use_local_fallback.unwrap_or(false), request_key.as_deref(),
+    )
 }
 
 /// Saves files (chosen, or dropped on the window) for the next message in `id`.
@@ -1450,8 +1464,9 @@ fn install_cli() -> Result<cli::Install, String> {
     cli::install()
 }
 
-/// Opens a terminal that installs or signs in an agent, after the person presses Enter.
-/// `action` is "install" or "signin"; the command itself is chosen by the back end.
+/// Opens a terminal that installs, signs in or updates an agent after the person presses Enter.
+/// The command is chosen by the back end and an update must match the selected executable's
+/// publisher channel; opening the terminal never runs it automatically.
 #[tauri::command]
 fn setup_agent(agent: String, action: String) -> Result<String, String> {
     let step = setup::step(&agent, &action)?;
@@ -2704,6 +2719,7 @@ pub fn run() {
             get_default_workspace,
             set_default_access,
             get_council,
+            set_local_ai_preferences,
             get_memory,
             set_memory,
             list_conversations,

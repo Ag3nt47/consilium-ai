@@ -2264,6 +2264,15 @@ impl Link {
         !self.0.cfg.lock().unwrap().peers.is_empty()
     }
 
+    /// Enrolled peers eligible for durable delivery, including peers currently offline.
+    pub(crate) fn enabled_peer_names(&self) -> Vec<(String, String)> {
+        let cfg = self.0.cfg.lock().unwrap();
+        if !cfg.enabled {
+            return vec![];
+        }
+        cfg.peers.iter().map(|peer| (peer.node_id.clone(), peer.name.clone())).collect()
+    }
+
     /// The paired computer's nickname, for labelling what it sent. Unique among the paired
     /// computers, so two PCs both called "Desktop" show as "Desktop · 1a2b" and "Desktop · 9f8e".
     pub fn peer_name(&self, node_id: &str) -> String {
@@ -3797,6 +3806,26 @@ mod tests {
         assert_eq!(nickname("bbbb2222", &p), "desktop · bbbb");
         assert_eq!(nickname("cccc3333", &p), "MacBook 2");
         assert_eq!(nickname("dddd4444", &p), "linked computer · dddd");
+    }
+
+    #[test]
+    fn enabled_peer_names_include_offline_enrollment_but_exclude_disabled_links() {
+        let dir = std::env::temp_dir().join(format!("link-peer-names-{}", uuid::Uuid::new_v4()));
+        let link = Link::open(&dir, 0, Arc::new(|_: &PeerPacket| Ok(()))).unwrap();
+        {
+            let mut cfg = link.0.cfg.lock().unwrap();
+            cfg.enabled = true;
+            cfg.peers.push(Peer {
+                node_id: "fixture-node".into(), name: "Fixture Peer".into(),
+                key: hex(&[7u8; 32]), addrs: vec![],
+            });
+        }
+        assert!(link.connected_peer_ids().is_empty());
+        assert_eq!(link.enabled_peer_names(), [("fixture-node".to_string(), "Fixture Peer".to_string())]);
+        link.0.cfg.lock().unwrap().enabled = false;
+        assert!(link.enabled_peer_names().is_empty());
+        drop(link);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
