@@ -1,6 +1,7 @@
-import { useId, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, type AgentInfo, type LocalPowerReport } from "./api";
+import { wrappedFocusIndex } from "./feature-request.mjs";
 
 /** Whether this AI is a local model on this computer that is switched off (or still starting). */
 export function isLocalOffline(a: AgentInfo): boolean {
@@ -38,13 +39,28 @@ export function LocalPowerButton({
   const [memoryWarning, setMemoryWarning] = useState<LocalPowerReport | null>(null);
   const titleId = useId();
   const detailsId = useId();
-  if (!agent.local_power) return null;
+  const powerButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const on = agent.local_power === "on";
   const starting = busy || agent.local_power === "starting";
 
+  useLayoutEffect(() => {
+    if (memoryWarning || starting || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    // The opener is disabled while the warning or a power request is in progress.
+    if (document.activeElement === document.body) powerButton.current?.focus({ preventScroll: true });
+  }, [memoryWarning, starting]);
+
+  if (!agent.local_power) return null;
+
+  function dismissWarning() {
+    restoreFocus.current = true;
+    setMemoryWarning(null);
+  }
+
   async function toggle(force = false) {
     if (starting || (force && on)) return;
-    setMemoryWarning(null);
+    if (memoryWarning) dismissWarning();
     setBusy(true);
     try {
       if (on) {
@@ -66,6 +82,7 @@ export function LocalPowerButton({
   const label = starting ? "Starting…" : on ? "Turn Off" : "Turn On";
   return <>
     <button
+      ref={powerButton}
       type="button"
       className={`local-power-btn ${on ? "is-on" : "is-off"}${compact ? " compact" : ""}`}
       onClick={(e) => {
@@ -84,7 +101,10 @@ export function LocalPowerButton({
       <span className="local-power-icon" aria-hidden="true">⏻</span> {label}
     </button>
     {memoryWarning && createPortal(
-      <div className="modal-backdrop" onClick={() => setMemoryWarning(null)}>
+      <div className="modal-backdrop" onClick={(event) => {
+        event.stopPropagation();
+        dismissWarning();
+      }}>
         <div
           className="modal confirm-modal"
           role="alertdialog"
@@ -93,13 +113,26 @@ export function LocalPowerButton({
           aria-describedby={detailsId}
           onClick={(event) => event.stopPropagation()}
           onKeyDown={(event) => {
-            if (event.key === "Escape") setMemoryWarning(null);
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              dismissWarning();
+            }
+            if (event.key === "Tab") {
+              const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+              const next = wrappedFocusIndex(buttons.indexOf(document.activeElement as HTMLButtonElement), buttons.length, event.shiftKey);
+              if (next >= 0) {
+                event.preventDefault();
+                event.stopPropagation();
+                buttons[next].focus();
+              }
+            }
           }}
         >
           <h2 id={titleId}>Start {agent.name} with low memory?</h2>
           <p id={detailsId} style={{ whiteSpace: "pre-line" }}>{shortMemoryMessage(memoryWarning)}</p>
           <div className="confirm-actions">
-            <button type="button" className="btn" autoFocus onClick={() => setMemoryWarning(null)}>
+            <button type="button" className="btn" autoFocus onClick={dismissWarning}>
               Cancel
             </button>
             <button type="button" className="btn primary" onClick={() => void toggle(true)}>
