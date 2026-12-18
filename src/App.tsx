@@ -433,6 +433,34 @@ function requestText(line: string): string | null {
   return /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim() ?? null;
 }
 
+/**
+ * Stable identity of the ordinary local requests that should wake an already-enabled Auto-run
+ * chat. Depending on the request keys, rather than only whether one exists, also wakes when one
+ * request is resolved and another appears in the same event snapshot.
+ */
+function localAutoApprovalSignature(
+  events: ChatEvent[],
+  unanswered: readonly string[],
+  autoApproves: boolean,
+  off: readonly string[] = [],
+): string {
+  if (!autoApproves || !unanswered.length) return "";
+  const pending = new Set(unanswered);
+  const keys: string[] = [];
+  for (const event of events) {
+    // A linked computer approves its own AI requests. Rechecking those here would create two
+    // competing approval receipts when Auto-run is enabled at both ends. The backend also skips
+    // AIs switched off in this chat, so asking for them would only keep a recheck loop alive.
+    if (event.sender === "human" || event.via || off.includes(event.sender)) continue;
+    for (const [index, line] of event.text.split(/\r?\n/).entries()) {
+      const request = requestText(line);
+      const key = requestKey(event.id, index);
+      if (request && pending.has(key) && !requiresHumanApproval(request)) keys.push(key);
+    }
+  }
+  return keys.join("\n");
+}
+
 function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   const out = new Map<string, RequestResolution>();
   const waiting = new Map<string, string[]>();
@@ -4116,6 +4144,28 @@ export default function App() {
 
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
+  const autoApprovalWakeKey = useMemo(
+    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere),
+    [autoApproves, events, unanswered, offHere],
+  );
+  // The last wake key sent per chat, so switching back to a chat doesn't ask again for the same requests.
+  const autoApprovalWoken = useRef(new Map<string, { signature: string }>());
+  useEffect(() => {
+    if (!current || chatAutoRunFor !== current) return;
+    if (!autoApproves) {
+      autoApprovalWoken.current.delete(current);
+      return;
+    }
+    if (!autoApprovalWakeKey || autoApprovalWoken.current.get(current)?.signature === autoApprovalWakeKey) return;
+    const wake = { signature: autoApprovalWakeKey };
+    autoApprovalWoken.current.set(current, wake);
+    // The backend delays the check like every other auto-approval, leaving time for a human Deny.
+    api.recheckChatAutoRun(current).catch((err) => {
+      if (autoApprovalWoken.current.get(current) !== wake) return;
+      autoApprovalWoken.current.delete(current);
+      setError(`Couldn't resume Auto-run approvals: ${err}`);
+    });
+  }, [current, chatAutoRunFor, autoApproves, autoApprovalWakeKey]);
   const [trayExpiryTick, setTrayExpiryTick] = useState(0);
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);

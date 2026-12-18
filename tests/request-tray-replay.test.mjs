@@ -8,7 +8,7 @@ const path = new URL("../src/App.tsx", import.meta.url);
 const app = readFileSync(path, "utf8").replace(/\r\n/g, "\n");
 const functions = [
   "requestKey", "requestResponseTargets", "requestWords", "withdraws", "requiresHumanApproval", "requestText",
-  "answeredRequests", "pendingRequests",
+  "localAutoApprovalSignature", "answeredRequests", "pendingRequests",
 ];
 const source = functions.map((name) => {
   const declaration = app.match(new RegExp("^function " + name + "\\([\\s\\S]*?^}$", "m"));
@@ -19,8 +19,8 @@ const source = functions.map((name) => {
 const outputText = stripTypeScriptTypes(source);
 const STALE_AFTER_MS = 60_000;
 const now = 120_000;
-const { requestResponseTargets, answeredRequests, pendingRequests } = runInNewContext(
-  `${outputText}\n({ requestResponseTargets, answeredRequests, pendingRequests });`,
+const { requestResponseTargets, localAutoApprovalSignature, answeredRequests, pendingRequests } = runInNewContext(
+  `${outputText}\n({ requestResponseTargets, localAutoApprovalSignature, answeredRequests, pendingRequests });`,
   { STALE_AFTER_MS, Date: { now: () => now } },
 );
 
@@ -120,4 +120,30 @@ test("auto-run cannot resolve a human-only request but a direct human answer can
   answered = answeredRequests(events);
   assert.equal(answered.get("release:0"), "denied");
   assert.deepEqual(Array.from(pendingRequests(events, answered, 2)), []);
+});
+
+test("replacing one pending request with another changes the Auto-run wake key", () => {
+  const requestA = reply("request-a", 2, "REQUEST: approve A?");
+  const requestB = reply("request-b", 4, "REQUEST: approve B?");
+  const first = localAutoApprovalSignature([requestA], ["request-a:0"], true);
+  const second = localAutoApprovalSignature(
+    [requestA, receipt(3, "request-a", 0), requestB],
+    ["request-b:0"],
+    true,
+  );
+
+  assert.equal(first, "request-a:0");
+  assert.equal(second, "request-b:0");
+  assert.notEqual(second, first, "request B must trigger a fresh effect after request A resolves");
+});
+
+test("the Auto-run wake key ignores human, mirrored, switched-off and human-only requests", () => {
+  const ordinary = reply("ordinary", 2, "REQUEST: approve A?");
+  const mirrored = { ...reply("mirrored", 3, "REQUEST: approve B?"), via: "peer" };
+  const offline = { ...reply("offline", 4, "REQUEST: approve C?"), sender: "gemini" };
+  const pending = ["ordinary:0", "mirrored:0", "offline:0"];
+
+  assert.equal(localAutoApprovalSignature([ordinary, mirrored, offline], pending, true, ["gemini"]), "ordinary:0");
+  assert.equal(localAutoApprovalSignature([ordinary], ["ordinary:0"], false), "", "Auto-run off never wakes");
+  assert.equal(localAutoApprovalSignature([ordinary], [], true), "", "answered requests never wake");
 });
