@@ -71,6 +71,35 @@ async fn fixture(
 }
 
 #[tokio::test]
+async fn an_empty_claude_prompt_is_rejected_before_process_launch() {
+    let missing = std::env::temp_dir().join(format!(
+        "consilium-missing-claude-fixture-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let result = execute(
+        &missing,
+        Kind::ClaudeCode,
+        Access::Chat,
+        std::env::temp_dir().as_path(),
+        &missing.with_extension("reply"),
+        Plan {
+            args: vec![],
+            input: String::new(),
+        },
+        &CancellationToken::new(),
+        FIXTURE_IDLE,
+        None,
+        vec![],
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("an empty prompt must fail before process launch"),
+        Err(error) => error,
+    };
+    assert_eq!(error, "Claude Code CLI received an empty prompt");
+}
+
+#[tokio::test]
 async fn tool_progress_renews_the_deadline_without_a_ui_sink() {
     let reply = fixture("progress", FIXTURE_IDLE, &CancellationToken::new(), None)
         .await
@@ -114,6 +143,17 @@ async fn a_completed_claude_result_survives_a_cli_shutdown_hang() {
         .unwrap();
     assert_eq!(reply, "finished");
     assert!(started.elapsed() < FIXTURE_IDLE);
+}
+
+#[tokio::test]
+async fn a_denied_claude_read_discards_the_command_box() {
+    let error = fixture("read-denied", FIXTURE_IDLE, &CancellationToken::new(), None)
+        .await
+        .expect_err("a denied Read must not produce reply text");
+    assert_eq!(
+        error,
+        format!("{CLAUDE_TOOL_DENIED} Access mode is Chat. Denied tools include Read.")
+    );
 }
 
 #[tokio::test]

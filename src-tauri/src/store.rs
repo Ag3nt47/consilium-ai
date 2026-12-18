@@ -22,11 +22,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// reports "not the same device"); then the contents are written over `path` in place. `path` is
 /// never removed first, so a failed save leaves the old file, not none.
 pub fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    for attempt in 0..5u64 {
-        if fs::rename(tmp, path).is_ok() {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+    if rename_into_place(tmp, path).is_ok() {
+        return Ok(());
     }
     let data = fs::read(tmp)?;
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
@@ -36,10 +33,31 @@ pub fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Renames `tmp` over `path`, retrying briefly, and never falls back to rewriting `path` in
+/// place: a file whose old contents must survive an interrupted write (the peer inbox, whose
+/// packets the sender already counts as delivered) is either replaced whole or left as it was.
+pub fn rename_into_place(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..5u64 {
+        match fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 /// Writes `data` to a temporary file next to `path`, flushed to disk, and puts it in place. The
 /// temporary name is unique to this write, so the app and the terminal saving the same file at
 /// once can't take each other's temporary file away.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_synced_with(path, data, replace_file)
+}
+
+fn write_synced_with(
+    path: &Path, data: &[u8], replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!("{name}.{}-{}.tmp", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]));
     let written = (|| {
@@ -49,7 +67,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         // after a save, and an unflushed file could come back as zeros.
         f.sync_all()
     })();
-    if let Err(e) = written.and_then(|_| replace_file(&tmp, path)) {
+    if let Err(e) = written.and_then(|_| replace(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -117,7 +135,7 @@ pub struct Event {
     /// AIs this message proposes adding to the council, from `ADD_AI:` lines (agent ids).
     #[serde(default)]
     pub add_ai: Vec<String>,
-    /// Message ids handed to the sender: read receipts, or the human context of a scoped error.
+    /// Message ids handed to the sender, or the human context of a scoped reply, error or note.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen: Vec<String>,
     /// Token counts reported by the provider for the turn that produced this event.
@@ -132,6 +150,19 @@ pub struct Event {
     /// Source node and event identity for a message imported from a linked computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_event: Option<String>,
+    /// The exact event that dispatched this reply or produced this command result.
+    /// References use a local journal ID, or a linked source identity pending local resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    /// Exact incoming Signal group recorded by the authenticated listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_group: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct DeliveryContext {
+    pub trigger: Option<String>,
+    pub signal_group: Option<String>,
 }
 
 /// A title edit's deterministic order, independent of messages and conversation sorting.
@@ -373,6 +404,39 @@ impl Store {
         text.trim().parse::<u64>().is_ok_and(|t| t >= since)
     }
 
+    fn stopped_peer_receipts_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.stopped-peer-receipts.json"))
+    }
+
+    /// Records the exact local peer receipts cancelled by Stop, even if the turn journal is unavailable.
+    pub(crate) fn record_stopped_peer_receipts(
+        &self, conversation: &str, receipts: impl IntoIterator<Item = String>,
+    ) -> Result<(), String> {
+        let mut receipts = receipts.into_iter().peekable();
+        if receipts.peek().is_none() {
+            return Ok(());
+        }
+        let _lock = self.lock_metadata(conversation)?;
+        let mut stopped = self.stopped_peer_receipts(conversation)?;
+        let previous_count = stopped.len();
+        stopped.extend(receipts);
+        if stopped.len() == previous_count {
+            return Ok(());
+        }
+        let data = serde_json::to_vec(&stopped).map_err(|error| error.to_string())?;
+        write_synced_with(&self.stopped_peer_receipts_path(conversation), &data, rename_into_place)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn stopped_peer_receipts(&self, conversation: &str) -> Result<HashSet<String>, String> {
+        Self::check(conversation)?;
+        match fs::read(self.stopped_peer_receipts_path(conversation)) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|error| error.to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     /// Size of the conversation's log, to notice cheaply when another process has added to it.
     pub fn log_len(&self, id: &str) -> u64 {
         fs::metadata(self.log_path(id)).map(|m| m.len()).unwrap_or(0)
@@ -585,6 +649,7 @@ impl Store {
         let _ = fs::remove_file(self.turn_lock_path(id));
         let _ = fs::remove_file(self.append_lock_path(id));
         let _ = fs::remove_file(self.stop_path(id));
+        let _ = fs::remove_file(self.stopped_peer_receipts_path(id));
         let _ = fs::remove_dir_all(self.files_dir(id));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks.json")));
         let _ = fs::remove_file(self.dir.join(format!("{id}.tasks-reassignment.json")));
@@ -786,7 +851,25 @@ impl Store {
         via: Option<&str>,
         source_event: Option<&str>,
     ) -> Result<Event, String> {
-        self.append_full(id, "human", "message", to, text, None, attachments, vec![], via.map(String::from), false, source_event.map(String::from), None)
+        self.append_human_with_context(id, to, text, attachments, via, source_event, DeliveryContext::default())
+    }
+
+    /// The bridge and command runner add trusted routing information in the original journal write.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_human_with_context(
+        &self,
+        id: &str,
+        to: Vec<String>,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        via: Option<&str>,
+        source_event: Option<&str>,
+        context: DeliveryContext,
+    ) -> Result<Event, String> {
+        self.append_full(
+            id, "human", "message", to, text, None, attachments, vec![],
+            via.map(String::from), false, source_event.map(String::from), None, context,
+        )
     }
 
     /// A Consilium note written for the turn answering the human messages `about` (their event
@@ -806,6 +889,7 @@ impl Store {
             false,
             None,
             None,
+            DeliveryContext::default(),
         )
     }
 
@@ -818,7 +902,25 @@ impl Store {
         text: &str,
         usage: Option<TokenUsage>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None, None)
+        self.append_full(id, sender, kind, to, text, usage, vec![], vec![], None, false, None, None, DeliveryContext::default())
+    }
+
+    /// Persists the delivery trigger independently of the visible human context.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_answer_with_trigger(
+        &self,
+        id: &str,
+        sender: &str,
+        to: Vec<String>,
+        text: &str,
+        usage: Option<TokenUsage>,
+        about: Vec<String>,
+        trigger: Option<String>,
+    ) -> Result<Event, String> {
+        self.append_full(
+            id, sender, "message", to, text, usage, vec![], about, None, false, None, None,
+            DeliveryContext { trigger, signal_group: None },
+        )
     }
 
     /// A message copied from a linked computer. Its REQUEST lines get no buttons here: the
@@ -834,28 +936,64 @@ impl Store {
         via: Option<String>,
         source_event: Option<String>,
     ) -> Result<Event, String> {
-        self.append_full(id, sender, kind, to, text, None, vec![], vec![], via, true, source_event, None)
+        self.append_imported_with_trigger(id, sender, kind, to, text, via, source_event, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_imported_with_trigger(
+        &self,
+        id: &str,
+        sender: &str,
+        kind: &str,
+        to: Vec<String>,
+        text: &str,
+        via: Option<String>,
+        source_event: Option<String>,
+        trigger: Option<String>,
+        signal_group: Option<String>,
+    ) -> Result<Event, String> {
+        self.append_full(
+            id, sender, kind, to, text, None, vec![], vec![], via, true, source_event, None,
+            DeliveryContext { trigger, signal_group },
+        )
     }
 
 
     /// A provider error scoped to the human message in the request's transcript.
+    #[cfg(test)]
     pub fn append_request_error(&self, id: &str, sender: &str, text: &str, context: Vec<String>) -> Result<Event, String> {
-        self.append_full(id, sender, "error", vec![], text, None, vec![], context, None, false, None, None)
+        self.append_error_with_trigger(id, sender, text, None, context, None)
+    }
+
+    pub(crate) fn append_error_with_trigger(
+        &self,
+        id: &str,
+        sender: &str,
+        text: &str,
+        usage: Option<TokenUsage>,
+        context: Vec<String>,
+        trigger: Option<String>,
+    ) -> Result<Event, String> {
+        self.append_full(
+            id, sender, "error", vec![], text, usage, vec![], context, None, false, None, None,
+            DeliveryContext { trigger, signal_group: None },
+        )
     }
 
     /// Records the messages that were handed to an AI in one compact, hidden receipt event.
     pub fn append_seen(&self, id: &str, sender: &str, seen: Vec<String>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None, None)
+        self.append_full(id, sender, "seen", vec![], "", None, vec![], seen, None, false, None, None, DeliveryContext::default())
     }
 
     /// Records the provider usage for a deliberately hidden reply such as `WAIT:`. Reusing the
     /// hidden receipt kind keeps it out of the UI and AI transcript while usage reports still sum
     /// it. An empty `seen` list distinguishes it from a read receipt.
     pub fn append_hidden_usage(&self, id: &str, sender: &str, usage: Option<TokenUsage>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None, None)
+        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None, None, DeliveryContext::default())
     }
 
     /// Source lookup and append share the deletion lock. Files are copied only for a new source.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn import_once(
         &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
@@ -865,11 +1003,55 @@ impl Store {
         self.import_once_at(id, sender, kind, to, text, via, source, local_node, None, take)
     }
 
+    /// Appends a peer event after its caller durably recorded a pending source marker and checked
+    /// crash recovery. Unlike `import_once`, this path only rescans the log when the conversation
+    /// has deletions, so a lost receipt cannot resurrect a retracted peer message.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_new_with_trigger(
+        &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
+        via: Option<String>, source: &str, trigger: Option<String>, signal_group: Option<String>,
+        take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
+    ) -> Result<ImportResult, String> {
+        Self::check(id)?;
+        let text = crate::redact::scrub(text);
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        let retracted = self.retracted(id);
+        if !retracted.is_empty() {
+            if let Some(event) = read_events(&self.log_path(id)).into_iter()
+                .find(|event| event.source_event.as_deref() == Some(source))
+            {
+                if event.sender != sender || event.text.trim() != text.trim() {
+                    return Err("chat source identity changed its message".into());
+                }
+                if retracted.contains(&event.id) {
+                    return Ok(ImportResult::Deleted);
+                }
+                return Ok(ImportResult::Existing(event));
+            }
+        }
+        let attachments = take()?;
+        self.append_full_locked(id, sender, kind, to, &text, None, attachments, vec![],
+            via, true, Some(source.to_string()), None, DeliveryContext { trigger, signal_group }).map(ImportResult::Inserted)
+    }
+
     /// Historical imports retain their original time under the same deletion lock.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn import_once_at(
         &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
         via: Option<String>, source: &str, local_node: Option<&str>, timestamp: Option<u64>,
+        take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
+    ) -> Result<ImportResult, String> {
+        self.import_once_at_with_trigger(id, sender, kind, to, text, via, source, local_node, timestamp, None, None, take)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_once_at_with_trigger(
+        &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
+        via: Option<String>, source: &str, local_node: Option<&str>, timestamp: Option<u64>,
+        trigger: Option<String>, signal_group: Option<String>,
         take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
     ) -> Result<ImportResult, String> {
         Self::check(id)?;
@@ -893,7 +1075,7 @@ impl Store {
         }
         let attachments = take()?;
         self.append_full_locked(id, sender, kind, to, &text, None, attachments, vec![],
-            via, true, Some(source.to_string()), timestamp).map(ImportResult::Inserted)
+            via, true, Some(source.to_string()), timestamp, DeliveryContext { trigger, signal_group }).map(ImportResult::Inserted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -911,6 +1093,7 @@ impl Store {
         foreign: bool,
         source_event: Option<String>,
         timestamp: Option<u64>,
+        context: DeliveryContext,
     ) -> Result<Event, String> {
         Self::check(id)?;
         // Everything in a conversation is sent to every AI's provider, so secrets are masked first.
@@ -924,7 +1107,7 @@ impl Store {
             .open(self.append_lock_path(id))
             .map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
-        self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp)
+        self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp, context)
     }
 
     // The caller already holds append_lock_path(id); never acquire it again here.
@@ -943,6 +1126,7 @@ impl Store {
         foreign: bool,
         source_event: Option<String>,
         timestamp: Option<u64>,
+        context: DeliveryContext,
     ) -> Result<Event, String> {
         let mut f = OpenOptions::new()
             .create(true)
@@ -970,6 +1154,8 @@ impl Store {
             attachments,
             via,
             source_event,
+            trigger: context.trigger,
+            signal_group: context.signal_group,
         };
         let mut line = serde_json::to_string(&event).map_err(|e| e.to_string())?;
         line.push('\n');
@@ -1615,6 +1801,30 @@ mod tests {
         assert!(!s.take_stop_request(&c.id, 0), "and used up");
         s.request_stop(&c.id).unwrap();
         assert!(s.take_stop_request(&c.id, 0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stopped_peer_receipts_survive_the_stop_request_and_merge_across_store_handles() {
+        let (store, dir) = temp_store();
+        let conversation = store.create("Stopped receipts").unwrap().id;
+        let path = store.stopped_peer_receipts_path(&conversation);
+        store.record_stopped_peer_receipts(&conversation, []).unwrap();
+        assert!(!path.exists());
+
+        store.request_stop(&conversation).unwrap();
+        store.record_stopped_peer_receipts(&conversation, ["first".into()]).unwrap();
+        assert!(store.take_stop_request(&conversation, 0));
+        let reopened = Store::new(dir.clone()).unwrap();
+        reopened.record_stopped_peer_receipts(&conversation, ["first".into(), "second".into()]).unwrap();
+        let stopped = store.stopped_peer_receipts(&conversation).unwrap();
+        assert_eq!(stopped, HashSet::from(["first".into(), "second".into()]));
+
+        let before = fs::read(&path).unwrap();
+        store.record_stopped_peer_receipts(&conversation, stopped).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        store.delete(&conversation).unwrap();
+        assert!(reopened.stopped_peer_receipts(&conversation).unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

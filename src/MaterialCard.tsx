@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, IN_APP } from "./api";
+import { CardReveal, nestedRevealStyle } from "./CardReveal";
 import {
   materialDownload,
   materialPreviewDocument,
@@ -37,7 +38,7 @@ function LiveMaterialFrame({ material, className, title }: { material: MaterialD
   );
 }
 
-function MaterialActions({ material, source }: { material: MaterialDocument; source: string }) {
+function MaterialActions({ material, source, reveal, order }: { material: MaterialDocument; source: string; reveal: boolean; order: number }) {
   const [preview, setPreview] = useState(false);
   const [inlineLive, setInlineLive] = useState(false);
   const [windowOpen, setWindowOpen] = useState(false);
@@ -89,105 +90,114 @@ function MaterialActions({ material, source }: { material: MaterialDocument; sou
   }
 
   return (
-    <div className="material-card">
-      <div className="material-head">
-        <span className="material-title">{material.title}</span>
-        <span className="material-format">{material.format}</span>
-        <span className="material-actions">
-          <button type="button" className="btn small-btn" onClick={() => setPreview((shown) => !shown)}>
-            {preview ? "Hide preview" : isLink ? "Offline preview" : "Preview"}
-          </button>
-          <button type="button" className="btn small-btn" onClick={() => setWindowOpen(true)}>
-            Open window
-          </button>
-          {isLink && <>
-            <button type="button" className="btn small-btn" onClick={() => {
-              setInlineLive((loaded) => !loaded);
-              setPreview(true);
-            }}>
-              {inlineLive ? "Unload live" : "Load live"}
+    <div className="material-card" data-reveal="module" data-reveal-nested="true"
+      data-reveal-active={reveal ? "true" : undefined} style={nestedRevealStyle(order)}>
+      <CardReveal>
+        <div className="material-head">
+          <span className="material-title">{material.title}</span>
+          <span className="material-format">{material.format}</span>
+          <span className="material-actions">
+            <button type="button" className="btn small-btn" onClick={() => setPreview((shown) => !shown)}
+              data-chat-hint={preview ? "Hide the preview in this chat." : isLink ? "Preview the link here without loading the site." : "Show a preview of this material here in chat."}>
+              {preview ? "Hide preview" : isLink ? "Offline preview" : "Preview"}
             </button>
-            <button type="button" className="btn small-btn" onClick={() => void api.openExternalUrl(material.content).catch((error) => setNote(`Couldn't open link: ${error}`))}>
-              Open website
+            <button type="button" className="btn small-btn" onClick={() => setWindowOpen(true)}
+              data-chat-hint="Open this material in a larger preview window.">
+              Open window
             </button>
-          </>}
-          <button type="button" className="btn small-btn" onClick={() => void exportMaterial()}>
-            Export
-          </button>
-          <button type="button" className="btn small-btn copy" onClick={() => void copy()}>
-            Copy source
-          </button>
-        </span>
-      </div>
-      {note && <div className="material-note" role="status">{note}</div>}
-      {isLink && <div className="material-link-summary">
-        <span>{material.content}</span>
-        <small>External content stays offline until you choose Load live. Some sites may refuse to appear in a frame.</small>
-      </div>}
-      {preview && inlineLive && isLink ? (
-        <LiveMaterialFrame
-          className="material-preview material-live-frame"
-          material={material}
-          title={`Live website: ${material.title}`}
-        />
-      ) : preview && (
-        <iframe
-          className="material-preview"
-          title={`Preview: ${material.title}`}
-          sandbox=""
-          referrerPolicy="no-referrer"
-          loading="lazy"
-          srcDoc={previewDocument}
-          style={{ height: `${material.height}px` }}
-        />
-      )}
-      {windowOpen && createPortal(
-        <div className="material-window-backdrop" role="presentation" onMouseDown={(event) => {
-          if (event.target === event.currentTarget) {
-            setWindowLive(false);
-            setWindowOpen(false);
-          }
-        }}>
-          <section className="material-window" role="dialog" aria-modal="true" aria-label={material.title}>
-            <header>
-              <span className="material-title">{material.title}</span>
-              <span className="material-format">{material.format}</span>
-              {isLink && <button type="button" className="btn small-btn" onClick={() => setWindowLive((loaded) => !loaded)}>
-                {windowLive ? "Unload live" : "Load live"}
-              </button>}
-              <button type="button" className="btn small-btn" autoFocus onClick={() => {
-                setWindowLive(false);
-                setWindowOpen(false);
-              }}>Close</button>
-            </header>
-            {windowLive && isLink ? (
-              <LiveMaterialFrame
-                className="material-window-preview material-live-frame"
-                material={material}
-                title={`Live window: ${material.title}`}
-              />
-            ) : (
-              <iframe
-                className="material-window-preview"
-                title={`Window: ${material.title}`}
-                sandbox=""
-                referrerPolicy="no-referrer"
-                srcDoc={previewDocument}
-              />
-            )}
-          </section>
-        </div>,
-        document.body,
-      )}
+            {isLink && <>
+              <button type="button" className="btn small-btn"
+                data-chat-hint={inlineLive ? "Unload the live website from this preview." : "Load the live website in this preview."}
+                onClick={() => {
+                  setInlineLive((loaded) => !loaded);
+                  setPreview(true);
+                }}>
+                {inlineLive ? "Unload live" : "Load live"}
+              </button>
+              <button type="button" className="btn small-btn"
+                data-chat-hint="Open the linked website in your browser."
+                onClick={() => void api.openExternalUrl(material.content).catch((error) => setNote(`Couldn't open link: ${error}`))}>
+                Open website
+              </button>
+            </>}
+            <button type="button" className="btn small-btn" onClick={() => void exportMaterial()}>
+              Export
+            </button>
+            <button type="button" className="btn small-btn copy" onClick={() => void copy()} data-chat-hint="Copy the source of this material.">
+              Copy source
+            </button>
+          </span>
+        </div>
+        {note && <div className="material-note" role="status">{note}</div>}
+        {isLink && <div className="material-link-summary">
+          <span>{material.content}</span>
+          <small>External content stays offline until you choose Load live. Some sites may refuse to appear in a frame.</small>
+        </div>}
+        {preview && inlineLive && isLink ? (
+          <LiveMaterialFrame
+            className="material-preview material-live-frame"
+            material={material}
+            title={`Live website: ${material.title}`}
+          />
+        ) : preview && (
+          <iframe
+            className="material-preview"
+            title={`Preview: ${material.title}`}
+            sandbox=""
+            referrerPolicy="no-referrer"
+            loading="lazy"
+            srcDoc={previewDocument}
+            style={{ height: `${material.height}px` }}
+          />
+        )}
+        {windowOpen && createPortal(
+          <div className="material-window-backdrop" role="presentation" onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              setWindowLive(false);
+              setWindowOpen(false);
+            }
+          }}>
+            <section className="material-window" role="dialog" aria-modal="true" aria-label={material.title}>
+              <header>
+                <span className="material-title">{material.title}</span>
+                <span className="material-format">{material.format}</span>
+                {isLink && <button type="button" className="btn small-btn" onClick={() => setWindowLive((loaded) => !loaded)}>
+                  {windowLive ? "Unload live" : "Load live"}
+                </button>}
+                <button type="button" className="btn small-btn" autoFocus onClick={() => {
+                  setWindowLive(false);
+                  setWindowOpen(false);
+                }}>Close</button>
+              </header>
+              {windowLive && isLink ? (
+                <LiveMaterialFrame
+                  className="material-window-preview material-live-frame"
+                  material={material}
+                  title={`Live window: ${material.title}`}
+                />
+              ) : (
+                <iframe
+                  className="material-window-preview"
+                  title={`Window: ${material.title}`}
+                  sandbox=""
+                  referrerPolicy="no-referrer"
+                  srcDoc={previewDocument}
+                />
+              )}
+            </section>
+          </div>,
+          document.body,
+        )}
+      </CardReveal>
     </div>
   );
 }
 
 /** A closed material/strata fence. Invalid payloads stay inert and show a bounded error card. */
-export function MaterialCard({ source }: { source: string }) {
+export function MaterialCard({ source, reveal = false, order = 0 }: { source: string; reveal?: boolean; order?: number }) {
   const parsed = useMemo(() => parseMaterial(source), [source]);
   const [copied, setCopied] = useState(false);
-  if (parsed.ok) return <MaterialActions material={parsed.material} source={source} />;
+  if (parsed.ok) return <MaterialActions material={parsed.material} source={source} reveal={reveal} order={order} />;
   const copy = () => {
     void navigator.clipboard.writeText(source).then(() => {
       setCopied(true);
@@ -195,12 +205,17 @@ export function MaterialCard({ source }: { source: string }) {
     }).catch(() => undefined);
   };
   return (
-    <div className="material-card material-invalid" role="group" aria-label="Invalid generative material">
-      <div className="material-head">
-        <span className="material-title">Material couldn't be previewed</span>
-        <button type="button" className="btn small-btn copy" onClick={copy}>{copied ? "✓ Copied" : "Copy source"}</button>
-      </div>
-      <div className="material-error" role="alert">{parsed.error}</div>
+    <div className="material-card material-invalid" role="group" aria-label="Invalid generative material"
+      data-reveal="module" data-reveal-nested="true" data-reveal-active={reveal ? "true" : undefined} style={nestedRevealStyle(order)}>
+      <CardReveal>
+        <div className="material-head">
+          <span className="material-title">Material couldn't be previewed</span>
+          <button type="button" className="btn small-btn copy" onClick={copy} data-chat-hint="Copy the source of this material.">
+            {copied ? "✓ Copied" : "Copy source"}
+          </button>
+        </div>
+        <div className="material-error" role="alert">{parsed.error}</div>
+      </CardReveal>
     </div>
   );
 }

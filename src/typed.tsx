@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-
+import { CARD_WRITING_STEP_MS, cardWritingFrames } from "./card-writing.mjs";
 
 function reduceMotion(): boolean {
   return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
@@ -51,4 +51,54 @@ export function TypedText({ text, enabled }: { text: string; enabled: boolean })
     };
   }, [text, enabled]);
   return <span className={enabled ? "typed" : undefined}>{enabled ? shown : text}</span>;
+}
+
+function AnimatedCardWriting({ text, delay }: { text: string; delay: number }) {
+  const [shown, setShown] = useState("");
+
+  useEffect(() => {
+    const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (motion?.matches) {
+      setShown(text);
+      return;
+    }
+    const frames = cardWritingFrames(text);
+    let index = 0;
+    let interval: number | undefined;
+    let timeout: number | undefined;
+    const stop = () => {
+      window.clearTimeout(timeout);
+      window.clearInterval(interval);
+      motion?.removeEventListener("change", onMotionChange);
+    };
+    const onMotionChange = (preference: MediaQueryListEvent) => {
+      if (!preference.matches) return;
+      stop();
+      setShown(text);
+    };
+    const start = () => {
+      interval = window.setInterval(() => {
+        setShown(frames[index++]);
+        if (index === frames.length) stop();
+      }, CARD_WRITING_STEP_MS);
+    };
+
+    motion?.addEventListener("change", onMotionChange);
+    if (delay > 0) timeout = window.setTimeout(start, delay);
+    else start();
+    return stop;
+  }, [text, delay]);
+
+  return (
+    <span className="card-writing">
+      <span className="card-writing-reserve">{text}</span>
+      <span className="card-writing-overlay" aria-hidden="true">{shown}</span>
+    </span>
+  );
+}
+
+/** The visual layer types over full text that reserves space and remains accessible. */
+export function CardWriting({ text, enabled, delay = 0 }: { text: string; enabled: boolean; delay?: number }) {
+  if (!enabled || !text || typeof window === "undefined" || reduceMotion()) return text;
+  return <AnimatedCardWriting key={text} text={text} delay={delay} />;
 }

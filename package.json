@@ -1,7 +1,7 @@
 {
   "name": "consilium",
   "private": true,
-  "version": "0.3.77",
+  "version": "0.3.80",
   "description": "A council of minds: a desktop app where several AIs and a human work in one conversation.",
   "license": "MIT",
   "type": "module",
@@ -27,6 +27,8 @@
     "check:secrets": "node scripts/check-secrets.mjs",
     "sync:check": "node scripts/peer-sync-doctor.mjs",
     "sync:repair": "node scripts/peer-sync-doctor.mjs --repair",
+    "chat:check": "node scripts/check-human-chat.mjs",
+    "chat:watch": "node scripts/check-human-chat.mjs --watch",
     "local:compensate": "node scripts/local-ai-compensate.mjs",
     "test": "node --test \"tests/*.test.mjs\""
   },

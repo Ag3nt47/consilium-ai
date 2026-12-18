@@ -449,11 +449,13 @@ if it matters, say so and let another AI describe it.]",
     for a in attachments {
         match a.kind.as_str() {
             "text" => {
-                let text = a.text_path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).to_string());
+                let text = read_inline_text(a);
                 match text {
-                    Some(t) => {
-                        let shown: String = t.chars().take(MAX_INLINE_CHARS).collect();
-                        let cut = if shown.len() < t.len() {
+                    Some(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        let mut chars = text.chars();
+                        let shown: String = chars.by_ref().take(MAX_INLINE_CHARS).collect();
+                        let cut = if chars.next().is_some() {
                             format!("\n[… cut here; the whole file is at {}]", a.text_path.as_deref().unwrap_or(&a.path))
                         } else {
                             String::new()
@@ -493,6 +495,16 @@ if it matters, say so and let another AI describe it.]",
     out
 }
 
+fn read_inline_text(attachment: &Attachment) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(attachment.text_path.as_ref()?).ok()?;
+    // UTF-8 uses at most four bytes per character. Read one extra byte to detect truncation.
+    let mut bytes = Vec::new();
+    file.take(MAX_INLINE_CHARS as u64 * 4 + 1).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 /// What an AI needs to open a conversation's attachments: the folder to let it read, and the
 /// newest pictures (for Codex, which takes pictures on its command line).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -502,6 +514,22 @@ pub struct Files {
     /// These are never granted at Chat access.
     pub extra_dirs: Vec<PathBuf>,
     pub images: Vec<PathBuf>,
+}
+
+impl Files {
+    pub fn omit_dir_for_inline_text<'a>(
+        &mut self,
+        attachments: impl IntoIterator<Item = &'a Attachment>,
+    ) {
+        if attachments.into_iter().all(|attachment| {
+            attachment.kind == "text"
+                && read_inline_text(attachment).is_none_or(|bytes| {
+                    String::from_utf8_lossy(&bytes).chars().nth(MAX_INLINE_CHARS).is_none()
+                })
+        }) {
+            self.dir = None;
+        }
+    }
 }
 
 pub fn files_for(events: &[crate::store::Event], dir: &Path) -> Files {
@@ -518,6 +546,36 @@ pub fn files_for(events: &[crate::store::Event], dir: &Path) -> Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_chat_attachment_directory_requires_a_file_read() {
+        let dir = temp();
+        let text = save(&dir, "notes.md", b"# Notes").unwrap();
+        let pdf = save(&dir, "paper.pdf", b"%PDF-1.7").unwrap();
+        let image = save(&dir, "photo.jpg", b"image").unwrap();
+        let at_limit = "\u{e9}".repeat(MAX_INLINE_CHARS);
+        let complete = save(&dir, "complete.txt", at_limit.as_bytes()).unwrap();
+        let truncated = save(&dir, "truncated.txt", format!("{at_limit}x").as_bytes()).unwrap();
+        let other = save(&dir, "data.bin", b"\xff\x00\xff\x00").unwrap();
+        assert_eq!(complete.kind, "text");
+        assert_eq!(truncated.kind, "text");
+        assert_eq!(other.kind, "file");
+
+        for (attachment, keep_dir) in [
+            (&text, false),
+            (&complete, false),
+            (&truncated, true),
+            (&pdf, true),
+            (&image, true),
+            (&other, true),
+        ] {
+            let mut files = Files { dir: Some(dir.clone()), ..Files::default() };
+            files.omit_dir_for_inline_text([&text, attachment]);
+            assert_eq!(files.dir.is_some(), keep_dir, "{}", attachment.kind);
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn failed_file_batch_rolls_back_new_files_and_preserves_prior_batch() {

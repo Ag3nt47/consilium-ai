@@ -61,7 +61,14 @@ const PAIR_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIR_TTL_MS: u64 = 5 * 60 * 1000;
 const PAIR_ATTEMPTS: u32 = 3;
 const LINE_LIMIT: usize = 3 * 1024 * 1024;
-const OUTBOX_LIMIT: usize = 2000;
+/// Reliable packets queued per paired computer before new sends are refused. Session-scoped
+/// chat sync frames are dropped at each new session, so this holds real messages, task pages
+/// and files: room for a long outage or a newly paired computer's catch-up.
+const OUTBOX_LIMIT: usize = 5000;
+/// Unacknowledged reliable packets allowed on the wire per session; each ack releases the next.
+const SEND_WINDOW: usize = 64;
+/// If no ack arrives for this long, the in-flight set is cleared and the oldest packets resent.
+const WINDOW_STALL_MS: u64 = 30_000;
 const TRIAL_CHUNK_BYTES: usize = 8 * 1024;
 const TRIAL_CHUNKS: usize = 4;
 const TRIAL_INTERVAL: Duration = Duration::from_millis(75);
@@ -517,6 +524,16 @@ pub fn answers_signal(me: SignalCandidate, others: &[SignalCandidate]) -> bool {
         me.1 > active || (me.1 == active && me.0 < id)
     })
 }
+/// `answers_signal` over the connected, Signal-running peers in `peers`.
+fn answers_signal_from(cfg: &LinkConfig, peers: &HashMap<String, PeerState>) -> bool {
+    let fresh = now_ms().saturating_sub(DEAD_AFTER_MS);
+    let others: Vec<SignalCandidate> = peers
+        .iter()
+        .filter(|(_, s)| s.tx.is_some() && s.signal_on && s.last_seen_ms >= fresh)
+        .map(|(id, s)| (id.as_str(), s.active_ms))
+        .collect();
+    answers_signal((cfg.node_id.as_str(), LOCAL_ACTIVE_MS.load(Ordering::SeqCst)), &others)
+}
 /// The higher node id dials too once its peer has been unreachable this long.
 const BACKUP_DIAL_AFTER_MS: u64 = 2_500;
 const PAIR_ID: &[u8] = b"consilium-link-pair-v1";
@@ -552,6 +569,9 @@ pub struct PeerView {
     pub rtt_ms: Option<u64>,
     pub last_seen_ms: Option<u64>,
     pub queued: usize,
+    pub rejected: u64,
+    pub last_rejection: Option<String>,
+    pub peer_clock_gap_ms: Option<i64>,
     /// What the AIs on that computer are answering right now, e.g. "Claude in Plans".
     pub activity: Vec<String>,
     /// Conversation-scoped live task/plan progress from the peer's current heartbeat.
@@ -721,9 +741,58 @@ struct PeerState {
     /// Authenticated packets received on the current session, used to verify a route switch.
     packets_in: u64,
     route_updates: u64,
+    /// Frames that failed `validate` (clock, version, MAC...), kept so the failure is visible.
+    rejected: u64,
+    last_reject: Option<String>,
+    reject_generation: u64,
+    /// Peer packet timestamp minus our clock at the last rejection; positive means the peer is ahead.
+    clock_gap_ms: Option<i64>,
+    /// Acks removed packets since the last save; the heartbeat tick saves at most once per beat.
+    outbox_dirty: bool,
+    /// Outbox packet ids sent on this session and not yet acknowledged (at most `SEND_WINDOW`).
+    in_flight: std::collections::HashSet<String>,
+    /// When the window last moved (session start, an ack, or a stall reset).
+    window_moved_ms: u64,
+    /// Set while outbox saves keep failing, so the error is logged once per streak.
+    outbox_save_failing: bool,
 }
 
 impl PeerState {
+    /// Drops queued chat reconciliation frames left from an earlier session. They answer one
+    /// session's probe, and the receiver ignores them once that session ends, so replaying them
+    /// only fills the reliable queue: a stalled link once filled all 2000 slots with them and
+    /// then refused every new chat. A new session starts its reconciliation over.
+    fn drop_stale_reconcile_frames(&mut self) -> usize {
+        let before = self.outbox.len();
+        self.outbox.retain(|p| p.kind != PacketKind::Chat || !crate::peer_sync::is_reconcile_frame(&p.payload));
+        let dropped = before - self.outbox.len();
+        if dropped > 0 { self.outbox_dirty = true; }
+        dropped
+    }
+
+    /// Sends the oldest outbox packets not yet in flight, re-stamped so they are still fresh,
+    /// until `SEND_WINDOW` await acks. Bounds how far a heartbeat can sit behind replayed
+    /// frames when the peer reads slowly (#1666).
+    fn fill_window(&mut self, me: &str, key: &[u8], tx: &mpsc::UnboundedSender<String>) {
+        for p in self.outbox.iter() {
+            if self.in_flight.len() >= SEND_WINDOW { break; }
+            if self.in_flight.contains(&p.id) { continue; }
+            if let Ok(line) = p.resigned(now_ms(), key).and_then(|p| seal(me, key, &p)) {
+                if tx.send(line).is_err() { break; }
+                self.in_flight.insert(p.id.clone());
+            }
+        }
+    }
+    /// Returns true the first time this reason is seen in this session, so the caller logs it once.
+    fn record_rejection(&mut self, generation: u64, reason: &str, gap_ms: i64) -> bool {
+        if self.generation != generation { return false; }
+        self.rejected = self.rejected.saturating_add(1);
+        self.clock_gap_ms = Some(gap_ms);
+        let first = self.reject_generation != generation || self.last_reject.as_deref() != Some(reason);
+        self.reject_generation = generation;
+        self.last_reject = Some(reason.to_string());
+        first
+    }
     fn record_work_activities(&mut self, generation: u64, activities: Vec<crate::engine::AgentActivity>, received: Instant) {
         if self.generation != generation || self.tx.is_none() { return; }
         self.work_activities = activities;
@@ -870,6 +939,9 @@ struct Inner {
     cfg: Mutex<LinkConfig>,
     ledger: ReplayLedger,
     inbox_write: Mutex<()>,
+    /// Held from `ledger.begin` through dispatch. Without it, a route that won P1's commit could
+    /// still be about to dispatch it while an overlapping route commits and dispatches P2 first.
+    receive_order: Mutex<()>,
     pending: Mutex<Option<Pending>>,
     peers: Mutex<HashMap<String, PeerState>>,
     delivery: std::sync::mpsc::Sender<PeerPacket>,
@@ -877,6 +949,8 @@ struct Inner {
     port: u16,
     seq: AtomicU64,
     running: Mutex<Option<CancellationToken>>,
+    /// Counts link starts; changed under the `running` lock so readers see it with the token.
+    run: AtomicU64,
     error: Mutex<Option<String>>,
     wake_dial: Notify,
     stress_test_lock: Arc<tokio::sync::Mutex<()>>,
@@ -933,6 +1007,14 @@ pub struct DeliveryHealth {
     pub pending: usize,
     pub oldest_age_ms: u64,
     pub last_completed_ms: u64,
+}
+
+/// One stable prefix of the durable inbox. Packets that arrive after `through` are compacted
+/// separately, so startup replay never has to read the old multi-megabyte prefix a second time.
+pub(crate) struct InboxSnapshot {
+    pub(crate) packets: Vec<PeerPacket>,
+    through: u64,
+    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1024,6 +1106,7 @@ impl Link {
             inbox_path: dir.join("inbox.jsonl"),
             ledger: ReplayLedger::new(dir.join("sync_ledger.jsonl")),
             inbox_write: Mutex::new(()),
+            receive_order: Mutex::new(()),
             cfg_path,
             cfg: Mutex::new(cfg),
             pending: Mutex::new(None),
@@ -1033,6 +1116,7 @@ impl Link {
             port,
             seq: AtomicU64::new(now_ms()),
             running: Mutex::new(None),
+            run: AtomicU64::new(0),
             error: Mutex::new(None),
             wake_dial: Notify::new(),
             stress_test_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1073,6 +1157,7 @@ impl Link {
             }
             let token = CancellationToken::new();
             *running = Some(token.clone());
+            self.0.run.fetch_add(1, Ordering::SeqCst);
             token
         };
         // Bind now, so a pairing code is only shown once the other computer can actually reach us.
@@ -1167,13 +1252,7 @@ impl Link {
             return true;
         }
         let peers = self.0.peers.lock().unwrap();
-        let fresh = now_ms().saturating_sub(DEAD_AFTER_MS);
-        let others: Vec<SignalCandidate> = peers
-            .iter()
-            .filter(|(_, s)| s.tx.is_some() && s.signal_on && s.last_seen_ms >= fresh)
-            .map(|(id, s)| (id.as_str(), s.active_ms))
-            .collect();
-        answers_signal((cfg.node_id.as_str(), LOCAL_ACTIVE_MS.load(Ordering::SeqCst)), &others)
+        answers_signal_from(&cfg, &peers)
     }
 
     pub fn signal_relay_status(&self) -> SignalRelayStatus {
@@ -1293,6 +1372,70 @@ impl Link {
         (result, down)
     }
 
+    /// The hive mind as Signal reports it: whether the link is on, this computer's name, and
+    /// each paired computer's nickname and whether it is connected right now.
+    pub(crate) fn hive_snapshot(&self) -> crate::signal_hive::Snapshot {
+        self.hive_snapshot_and_responder().0
+    }
+
+    /// The hive snapshot and whether this computer answers Signal, read under the same locks,
+    /// so a switch-off or handover can't land between the two readings.
+    pub(crate) fn hive_snapshot_and_responder(&self) -> (crate::signal_hive::Snapshot, bool) {
+        self.hive_reading(|| {})
+    }
+
+    /// The running token is read first. A switch-off (or off-and-on) landing after that read
+    /// cancels it, so the check after the peers are read reports the link off instead of pairing
+    /// "link on" with sessions `stop()` already cleared. The config and peer sessions are then
+    /// read together under the config-to-peers lock order `unpair` uses, so an unpair can't land
+    /// between them and leave a removed computer listed as disconnected. `between` lets tests
+    /// land a switch-off or unpair right after the token read.
+    fn hive_reading(&self, between: impl FnOnce()) -> (crate::signal_hive::Snapshot, bool) {
+        let (token, run) = {
+            let running = self.0.running.lock().unwrap();
+            (running.clone().filter(|token| !token.is_cancelled()), self.0.run.load(Ordering::SeqCst))
+        };
+        between();
+        let (mut snap, mut answers) = {
+            let cfg = self.0.cfg.lock().unwrap();
+            let states = self.0.peers.lock().unwrap();
+            Self::hive_reading_from(&cfg, &states, token.is_some(), run)
+        };
+        let still_on = token.as_ref().is_some_and(|token| !token.is_cancelled()) && self.0.cfg.lock().unwrap().enabled;
+        if snap.enabled && !still_on {
+            snap.enabled = false;
+            answers = true;
+        }
+        (snap, answers)
+    }
+
+    fn hive_reading_from(
+        cfg: &LinkConfig,
+        states: &HashMap<String, PeerState>,
+        running: bool,
+        run: u64,
+    ) -> (crate::signal_hive::Snapshot, bool) {
+        let answers = !cfg.enabled || answers_signal_from(cfg, states);
+        let named: Vec<(String, String)> = cfg.peers.iter().map(|p| (p.node_id.clone(), p.name.clone())).collect();
+        let snap = crate::signal_hive::Snapshot {
+            enabled: cfg.enabled && running,
+            me: cfg.name.clone(),
+            members: cfg
+                .peers
+                .iter()
+                .map(|peer| crate::signal_hive::Member {
+                    id: peer.node_id.clone(),
+                    name: nickname(&peer.node_id, &named),
+                    connected: states.get(&peer.node_id).is_some_and(|state| state.tx.is_some()),
+                    queued: states.get(&peer.node_id).map_or(0, |state| state.outbox.len()),
+                })
+                .collect(),
+            queue_limit: OUTBOX_LIMIT,
+            run,
+        };
+        (snap, answers)
+    }
+
     pub(crate) fn connected_peer_ids(&self) -> Vec<String> {
         let cfg = self.0.cfg.lock().unwrap();
         let states = self.0.peers.lock().unwrap();
@@ -1374,7 +1517,7 @@ impl Link {
                         route_evidence: s.filter(|s| s.tx.is_some()).and_then(|s| s.route_evidence.clone()),
                         rtt_ms: s.filter(|s| s.tx.is_some()).and_then(|s| s.rtt_ms),
                         last_seen_ms: s.map(|s| s.last_seen_ms).filter(|&t| t > 0),
-                        queued: s.map_or(0, |s| s.outbox.len()),
+                        queued: s.map_or(0, |s| s.outbox.len()), rejected: s.map_or(0, |s| s.rejected), last_rejection: s.and_then(|s| s.last_reject.clone()), peer_clock_gap_ms: s.and_then(|s| s.clock_gap_ms),
                         // Only while connected: an old heartbeat's activity would be stale.
                         activity: s.filter(|s| s.tx.is_some()).map(|s| s.activity.clone()).unwrap_or_default(),
                         work_activities: s.map(|s| s.visible_work_activities(Instant::now())).unwrap_or_default(),
@@ -2079,9 +2222,12 @@ impl Link {
             }
             return Err(e);
         }
-        for (id, _, line) in prepared {
-            if let Some(tx) = states.get(&id).and_then(|s| s.tx.as_ref()) {
-                let _ = tx.send(line);
+        for (id, packet, line) in prepared {
+            // With the window full, this packet waits in the outbox behind older ones.
+            if let Some(s) = states.get_mut(&id).filter(|s| s.in_flight.len() < SEND_WINDOW) {
+                if let Some(tx) = s.tx.as_ref() {
+                    if tx.send(line).is_ok() { s.in_flight.insert(packet.id); }
+                }
             }
         }
         Ok(first_id)
@@ -2129,28 +2275,106 @@ impl Link {
     /// Packets received from paired computers, oldest first, each id once. Durable: written
     /// before the sender was told it arrived.
     pub fn inbox(&self) -> Vec<PeerPacket> {
-        let text = std::fs::read_to_string(&self.0.inbox_path).unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
-        text.lines()
-            .filter_map(|l| serde_json::from_str::<PeerPacket>(l).ok())
-            .filter(|p| seen.insert(p.id.clone()))
-            .collect()
+        self.inbox_snapshot().packets
     }
 
-    /// Keeps only the inbox packets `keep` accepts, so filed ones aren't re-read at every start.
-    /// Runs under the inbox writer's lock, so a packet stored meanwhile isn't lost.
-    pub fn retain_inbox(&self, keep: impl Fn(&PeerPacket) -> bool) -> Result<usize, String> {
+    /// Captures the inbox prefix offered to startup replay. The writer lock makes `through` a
+    /// stable boundary; live arrivals append after it and do not make compaction rescan the prefix.
+    pub(crate) fn inbox_snapshot(&self) -> InboxSnapshot {
         let _writing = self.0.inbox_write.lock().unwrap();
-        let mut kept = Vec::new();
-        let mut n = 0;
-        for p in self.inbox().into_iter().filter(|p| keep(p)) {
-            kept.extend(serde_json::to_vec(&p).map_err(|e| e.to_string())?);
-            kept.push(b'\n');
-            n += 1;
+        let bytes = match std::fs::read(&self.0.inbox_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return InboxSnapshot {
+                packets: vec![],
+                through: 0,
+                error: Some(format!("could not read peer inbox: {error}")),
+            },
+        };
+        let through = bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |index| index + 1);
+        let mut seen = std::collections::HashSet::new();
+        let mut packets = Vec::new();
+        let mut malformed = 0;
+        for line in bytes[..through].split(|byte| *byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            match serde_json::from_slice::<PeerPacket>(line) {
+                Ok(packet) if seen.insert(packet.id.clone()) => packets.push(packet),
+                Ok(_) => {}
+                Err(_) => malformed += 1,
+            }
         }
-        write_private(&self.0.inbox_path, &kept)?;
-        Ok(n)
+        let error = (malformed > 0).then(|| {
+            format!("peer inbox contains {malformed} unreadable record(s) in the replay prefix; original retained")
+        });
+        InboxSnapshot { packets, through: through as u64, error }
     }
+
+    /// Removes the successfully replayed prefix while preserving failed packets and every packet
+    /// appended after the snapshot. Only that new tail is read again. A decode error leaves the
+    /// entire inbox available for recovery, including packets the peer considers delivered.
+    pub(crate) fn retain_inbox_snapshot(
+        &self,
+        snapshot: InboxSnapshot,
+        failed: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        if let Some(error) = snapshot.error { return Err(error); }
+        let _writing = self.0.inbox_write.lock().unwrap();
+        let mut file = match std::fs::File::open(&self.0.inbox_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(format!("could not read peer inbox: {error}")),
+        };
+        let length = file.metadata().map_err(|error| format!("could not inspect peer inbox: {error}"))?.len();
+        if length < snapshot.through {
+            return Err("peer inbox changed before replay compaction".into());
+        }
+        file.seek(SeekFrom::Start(snapshot.through)).map_err(|error| error.to_string())?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).map_err(|error| format!("could not read peer inbox tail: {error}"))?;
+        let offered: std::collections::HashSet<String> =
+            snapshot.packets.iter().map(|packet| packet.id.clone()).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut kept = Vec::new();
+        let mut count = 0;
+        for packet in snapshot.packets.into_iter().filter(|packet| failed.contains(&packet.id)) {
+            if seen.insert(packet.id.clone()) {
+                kept.extend(serde_json::to_vec(&packet).map_err(|error| error.to_string())?);
+                kept.push(b'\n');
+                count += 1;
+            }
+        }
+        for line in tail.split(|byte| *byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            let packet = serde_json::from_slice::<PeerPacket>(line)
+                .map_err(|error| format!("peer inbox tail contains an unreadable record; original retained: {error}"))?;
+            if !offered.contains(&packet.id) && seen.insert(packet.id.clone()) {
+                kept.extend(serde_json::to_vec(&packet).map_err(|error| error.to_string())?);
+                kept.push(b'\n');
+                count += 1;
+            }
+        }
+        write_private_whole(&self.0.inbox_path, &kept)?;
+        Ok(count)
+    }
+    /// Saves the outbox if acks changed it since the last save; keeps it dirty on failure so the next beat retries.
+    fn flush_outbox(&self, node_id: &str) {
+        let mut states = self.0.peers.lock().unwrap();
+        if states.get_mut(node_id).is_some_and(|s| std::mem::take(&mut s.outbox_dirty)) {
+            let result = self.persist_outbox(&states);
+            if let Some(s) = states.get_mut(node_id) {
+                match result {
+                    Ok(()) => s.outbox_save_failing = false,
+                    Err(e) => {
+                        s.outbox_dirty = true;
+                        if !std::mem::replace(&mut s.outbox_save_failing, true) {
+                            eprintln!("link: could not save the outbox for {node_id}: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn persist_outbox(&self, states: &HashMap<String, PeerState>) -> Result<(), String> {
         let q: HashMap<&String, Vec<&PeerPacket>> =
             states.iter().filter(|(_, s)| !s.outbox.is_empty()).map(|(id, s)| (id, s.outbox.iter().collect())).collect();
@@ -2420,7 +2644,10 @@ impl Link {
         if let Some(p) = self.0.cfg.lock().unwrap().peers.iter().find(|p| p.node_id == node_id) {
             ports.extend(p.addrs.iter().filter_map(|a| a.parse::<SocketAddr>().ok()).map(|a| a.port()));
         }
-        let ok = |a: &SocketAddr| ports.contains(&a.port()) && route_ip_allowed(a.ip());
+        // Never learn this machine's own interface addresses as a route to the peer (#1666).
+        let own: Vec<_> = if_addrs::get_if_addrs().unwrap_or_default().into_iter()
+            .filter(|i| !i.is_loopback()).map(|i| i.ip()).collect();
+        let ok = |a: &SocketAddr| ports.contains(&a.port()) && route_ip_allowed(a.ip()) && !own.contains(&a.ip());
         let mut addrs: Vec<String> = hello
             .get("addrs")
             .and_then(Value::as_array)
@@ -2441,7 +2668,7 @@ impl Link {
         let mut cfg = self.0.cfg.lock().unwrap();
         if let Some(p) = cfg.peers.iter_mut().find(|p| p.node_id == node_id) {
             for old in p.addrs.clone() {
-                if !addrs.contains(&old) && addrs.len() < 12 {
+                if !addrs.contains(&old) && addrs.len() < 12 && !old.parse::<SocketAddr>().is_ok_and(|a| own.contains(&a.ip())) {
                     addrs.push(old);
                 }
             }
@@ -2682,12 +2909,14 @@ impl Link {
             s.work_reported = None;
             s.reset_signal_report();
             s.bluetooth_advertisement = None;
-            // Re-send everything not yet acknowledged, re-stamped so it is still fresh.
-            for p in &s.outbox {
-                if let Ok(line) = p.resigned(now_ms(), &key).and_then(|p| seal(&me, &key, &p)) {
-                    let _ = tx.send(line);
-                }
+            let stale = s.drop_stale_reconcile_frames();
+            if stale > 0 {
+                eprintln!("link: dropped {stale} chat sync frames for {} from an earlier session", peer.node_id);
             }
+            // Re-send the oldest unacknowledged packets; each ack releases the next (#1666).
+            s.in_flight.clear();
+            s.window_moved_ms = now_ms();
+            s.fill_window(&me, &key, &tx);
             s.generation
         };
         let current = |link: &Link| {
@@ -2706,23 +2935,37 @@ impl Link {
                 }
             }
         });
+        let (heartbeat_tx, mut heartbeat_rx) = mpsc::channel(1); let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<String>();
+        // Keep polling incoming frames while a partial write waits for the peer to read.
+        // The writer must retain its position across those reads.
+        let writer = async {
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    line = heartbeat_rx.recv() => line, line = ack_rx.recv() => line,
+                    line = rx.recv() => line,
+                };
+                let Some(line) = line else { break };
+                if !write_session_frame(&mut w, line, &token, SESSION_WRITE_IDLE).await {
+                    break;
+                }
+            }
+        };
+        tokio::pin!(writer);
         let mut beat = tokio::time::interval(HEARTBEAT);
         loop {
             tokio::select! {
                 _ = token.cancelled() => break,
-                line = rx.recv() => {
-                    let Some(line) = line else { break };
-                    if !write_session_frame(&mut w, line, &token, SESSION_WRITE_IDLE).await { break; }
-                }
+                _ = &mut writer => break,
                 frame = in_rx.recv() => {
                     let Some(Ok(Wire::Sealed { from, n, c })) = frame else { break };
                     if from != peer.node_id { break; }
                     let Ok(packet) = open(&from, &key, &n, &c) else { break };
-                    if packet.validate(&peer.node_id, &key, now_ms()).is_err() { continue; }
+                    if let Err(reason) = packet.validate(&peer.node_id, &key, now_ms()) { let gap = packet.timestamp_ms as i64 - now_ms() as i64; let first = self.0.peers.lock().unwrap().get_mut(&peer.node_id).is_some_and(|s| s.record_rejection(generation, &reason, gap)); if first { eprintln!("link: rejected a packet from {}: {reason} (peer clock {gap:+} ms vs ours)", peer.node_id); } continue; }
                     let active = self.0.peers.lock().unwrap().get_mut(&peer.node_id)
                         .is_some_and(|state| state.record_packet(generation, now_ms()));
                     if !active { break; }
-                    self.receive(&me, &key, &peer.node_id, generation, packet, &tx);
+                    self.receive(&me, &key, &peer.node_id, generation, packet, &ack_tx);
                 }
                 _ = beat.tick() => {
                     if !current(self) { break; }
@@ -2733,6 +2976,15 @@ impl Link {
                     let native_active = read_progress.as_ref().is_some_and(|progress|
                         progress.recent(Instant::now()) || !in_rx.is_empty());
                     if silent > DEAD_AFTER_MS && !native_active { break; }
+                    self.flush_outbox(&peer.node_id);
+                    if let Some(s) = self.0.peers.lock().unwrap().get_mut(&peer.node_id).filter(|s| s.generation == generation) {
+                        if !s.in_flight.is_empty() && now_ms().saturating_sub(s.window_moved_ms) > WINDOW_STALL_MS {
+                            eprintln!("link: no ack from {} for {} s; resending the oldest packets", peer.node_id, WINDOW_STALL_MS / 1000);
+                            s.in_flight.clear();
+                            s.window_moved_ms = now_ms();
+                            if let Some(tx) = s.tx.clone() { s.fill_window(&me, &key, &tx); }
+                        }
+                    }
                     let ai = local_ai_report(&peer.node_id);
                     let ping = PeerPacket::signed(
                         &me,
@@ -2755,7 +3007,7 @@ impl Link {
                         &key,
                     );
                     if let Ok(line) = ping.and_then(|p| seal(&me, &key, &p)) {
-                        if !write_session_frame(&mut w, line, &token, SESSION_WRITE_IDLE).await { break; }
+                        let _ = heartbeat_tx.try_send(line);
                     }
                 }
             }
@@ -2810,13 +3062,18 @@ impl Link {
                     if let Some(s) = states.get_mut(from) {
                         let before = s.outbox.len();
                         s.outbox.retain(|p| p.id != id);
-                        if s.outbox.len() != before {
-                            let _ = self.persist_outbox(&states);
+                        if s.outbox.len() != before { s.outbox_dirty = true; }
+                        if s.in_flight.remove(id) { s.window_moved_ms = now_ms(); }
+                        if s.generation == generation {
+                            if let Some(tx) = s.tx.clone() { s.fill_window(me, key, &tx); }
                         }
                     }
                 }
             }
             _ => {
+                // Released only after dispatch, so the commit winner hands P1 to the delivery worker
+                // before an overlapping route can commit and dispatch the next packet.
+                let ordered = self.0.receive_order.lock().unwrap_or_else(|p| p.into_inner());
                 let deliver = match self.0.ledger.begin(&packet) {
                     Ok(ReplayDisposition::Duplicate) => false,
                     Ok(_) => true,
@@ -2831,11 +3088,12 @@ impl Link {
                     match self.0.ledger.commit(&packet) {
                         // Two active routes can both reserve the same packet before either commits.
                         // The first successful commit owns the notification.
-                        Ok(true) => self.dispatch(packet.clone()),
+                        Ok(true) => { receive_pause(&*self.0 as *const _ as usize, &packet); self.dispatch(packet.clone()) }
                         Ok(false) => {}
                         Err(_) => return,
                     }
                 }
+                drop(ordered);
                 let ack = PeerPacket::signed(me, now_ms(), PacketKind::Acknowledgement, self.0.seq.fetch_add(1, Ordering::SeqCst), json!({ "ack": packet.id }), key);
                 if let Ok(line) = ack.and_then(|p| seal(me, key, &p)) {
                     let _ = tx.send(line);
@@ -2845,6 +3103,26 @@ impl Link {
     }
 }
 
+/// Test-only pause between `ledger.commit` and dispatch, so a test can hold the commit winner there.
+#[cfg(test)]
+static RECEIVE_PAUSE: std::sync::Mutex<Option<(usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn receive_pause(owner: usize, packet: &PeerPacket) {
+    let hook = {
+        let mut slot = RECEIVE_PAUSE.lock().unwrap_or_else(|p| p.into_inner());
+        if packet.seq == 1 && slot.as_ref().is_some_and(|(id, ..)| *id == owner) { slot.take() } else { None }
+    };
+    if let Some((_, reached, release)) = hook {
+        let _ = reached.send(());
+        let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn receive_pause(_: usize, _: &PeerPacket) {}
 async fn connect_with_source(endpoint: &str, source: Option<IpAddr>) -> std::io::Result<TcpStream> {
     let Some(source) = source else { return TcpStream::connect(endpoint).await };
     let target = tokio::net::lookup_host(endpoint).await?
@@ -3367,6 +3645,24 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     crate::store::replace_file(&tmp, path).map_err(|e| e.to_string())
 }
 
+/// Like `write_private`, but only ever renames the finished file into place. If the rename is
+/// refused, `path` keeps its old contents and the temporary file is removed. The inbox needs
+/// this: compaction runs on a background thread at startup, and a quit in the middle of an
+/// in-place rewrite could lose packets the sender already counts as delivered.
+pub(crate) fn write_private_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let written = (|| {
+        let mut f = open_private(&tmp, false)?;
+        f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
+        drop(f);
+        crate::store::rename_into_place(&tmp, path).map_err(|e| e.to_string())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 fn open_with_retry(options: &std::fs::OpenOptions, path: &Path) -> Result<std::fs::File, String> {
     let mut err = String::new();
     for i in 0..10 {
@@ -3583,6 +3879,90 @@ mod tests {
         assert!(session.is_cancelled());
         drop(state);
         assert!(!link.status().peers[0].connected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_hive_snapshot_and_responder_come_from_one_reading() {
+        let dir = std::env::temp_dir().join(format!("link-hive-responder-{}", uuid::Uuid::new_v4()));
+        let link = Link::open(&dir, free_port(), Arc::new(|_: &PeerPacket| Ok(()))).unwrap();
+        let id = "zz-busier-peer".to_string();
+        {
+            let mut cfg = link.0.cfg.lock().unwrap();
+            cfg.enabled = true;
+            cfg.peers.push(Peer {
+                node_id: id.clone(), name: "Mac".into(), key: "42".repeat(32), addrs: vec!["127.0.0.1:8470".into()],
+            });
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        link.0.peers.lock().unwrap().insert(id.clone(), PeerState {
+            tx: Some(tx), signal_on: true, last_seen_ms: now_ms(), active_ms: u64::MAX,
+            ..Default::default()
+        });
+        let (snap, answers) = link.hive_snapshot_and_responder();
+        assert!(snap.members[0].connected);
+        assert!(!answers, "a connected peer used more recently answers Signal");
+        assert_eq!(answers, link.answers_signal());
+
+        // Switched off: the same reading reports the link off and this computer answering,
+        // never a stale "follower" beside a connected member.
+        link.0.cfg.lock().unwrap().enabled = false;
+        let (snap, answers) = link.hive_snapshot_and_responder();
+        assert!(!snap.enabled);
+        assert!(answers);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_switch_off_between_the_hive_reads_reports_the_link_off() {
+        let dir = std::env::temp_dir().join(format!("link-hive-switch-off-{}", uuid::Uuid::new_v4()));
+        let link = Link::open(&dir, free_port(), Arc::new(|_: &PeerPacket| Ok(()))).unwrap();
+        let id = "zz-mac".to_string();
+        {
+            let mut cfg = link.0.cfg.lock().unwrap();
+            cfg.enabled = true;
+            cfg.peers.push(Peer {
+                node_id: id.clone(), name: "Mac".into(), key: "42".repeat(32), addrs: vec!["127.0.0.1:8470".into()],
+            });
+        }
+        *link.0.running.lock().unwrap() = Some(CancellationToken::new());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        link.0.peers.lock().unwrap().insert(id.clone(), PeerState {
+            tx: Some(tx), signal_on: true, last_seen_ms: now_ms(), active_ms: u64::MAX,
+            ..Default::default()
+        });
+        let (snap, _) = link.hive_snapshot_and_responder();
+        assert!(snap.enabled && snap.members[0].connected, "the Mac's reconnect is visible");
+
+        // Switched off after the enabled flag and running token were read but before the peers
+        // were: the reading must not pair "link on" with the sessions stop() just cleared.
+        let (snap, answers) = link.hive_reading(|| {
+            link.0.cfg.lock().unwrap().enabled = false;
+            link.stop();
+        });
+        assert!(!snap.members[0].connected, "stop() cleared the Mac's session");
+        assert!(!snap.enabled, "a cleared session is never reported as a disconnect while the link is on");
+        assert!(answers);
+
+        // Off and straight back on between the reads: the first token was cancelled, so the
+        // reading still reports the switch-off rather than a disconnect.
+        link.0.cfg.lock().unwrap().enabled = true;
+        *link.0.running.lock().unwrap() = Some(CancellationToken::new());
+        let (snap, _) = link.hive_reading(|| {
+            link.stop();
+            *link.0.running.lock().unwrap() = Some(CancellationToken::new());
+        });
+        assert!(!snap.enabled);
+
+        // Unpaired right after the token read: the config and sessions are read together, so the
+        // Mac is gone from both rather than listed as a disconnected member.
+        let (tx, _rx2) = mpsc::unbounded_channel();
+        link.0.peers.lock().unwrap().insert(id.clone(), PeerState {
+            tx: Some(tx), signal_on: true, last_seen_ms: now_ms(), active_ms: u64::MAX,
+            ..Default::default()
+        });
+        let (snap, _) = link.hive_reading(|| link.unpair(&id).unwrap());
+        assert!(snap.members.is_empty(), "an unpaired computer is never reported as disconnected");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4032,30 +4412,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn retain_inbox_drops_filed_packets() {
-        let dir = std::env::temp_dir().join(format!("link-retain-{}", uuid::Uuid::new_v4()));
-        let (link, _) = node(&dir, "retain");
-        let make = |id: &str| PeerPacket {
-            version: 1,
-            id: id.into(),
-            node_id: "node-x".into(),
-            timestamp_ms: 0,
-            kind: PacketKind::Chat,
-            seq: 0,
-            payload: json!({}),
-            payload_sha256: String::new(),
-            mac: String::new(),
-        };
-        let (first, second) = (make(&uuid::Uuid::new_v4().to_string()), make(&uuid::Uuid::new_v4().to_string()));
-        link.append_inbox(&first).unwrap();
-        link.append_inbox(&second).unwrap();
-        assert_eq!(link.retain_inbox(|p| p.id == second.id).unwrap(), 1);
-        assert_eq!(link.inbox(), vec![second.clone()]);
-        link.append_inbox(&first).unwrap();
-        assert_eq!(link.inbox(), vec![second, first], "appending still works after a trim");
+    #[test]
+    fn snapshot_compaction_keeps_failures_and_valid_new_tail_records() {
+        let dir = std::env::temp_dir().join(format!("link-snapshot-retain-{}", uuid::Uuid::new_v4()));
+        let (link, _) = node(&dir, "snapshot-retain");
+        let make = |text: &str, seq| PeerPacket::signed(
+            "node-peer", now_ms(), PacketKind::Chat, seq, json!({"text": text}), &[9; 32],
+        ).unwrap();
+        let (filed, failed, late) = (make("filed", 1), make("failed", 2), make("late", 3));
+        link.append_inbox(&filed).unwrap();
+        link.append_inbox(&failed).unwrap();
+        let snapshot = link.inbox_snapshot();
+        link.append_inbox(&filed).unwrap();
+        link.append_inbox(&late).unwrap();
+        let failures = std::collections::HashSet::from([failed.id.clone()]);
+
+        assert_eq!(link.retain_inbox_snapshot(snapshot, &failures).unwrap(), 2);
+        assert_eq!(link.inbox(), vec![failed, late],
+            "the filed packet is removed, including duplicate late arrivals");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn snapshot_compaction_leaves_the_inbox_unchanged_if_any_record_cannot_be_decoded() {
+        use std::io::Write as _;
+
+        for corrupt_prefix in [true, false] {
+            let dir = std::env::temp_dir().join(format!("link-snapshot-corrupt-{}", uuid::Uuid::new_v4()));
+            let (link, _) = node(&dir, "snapshot-corrupt");
+            let packet = PeerPacket::signed(
+                "node-peer", now_ms(), PacketKind::Chat, 1, json!({"text": "filed"}), &[9; 32],
+            ).unwrap();
+            link.append_inbox(&packet).unwrap();
+            let write_corruption = || {
+                std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap()
+                    .write_all(b"\xff\n").unwrap();
+            };
+            if corrupt_prefix { write_corruption(); }
+            let snapshot = link.inbox_snapshot();
+            assert_eq!(snapshot.packets, vec![packet]);
+            if !corrupt_prefix { write_corruption(); }
+            let original = std::fs::read(&link.0.inbox_path).unwrap();
+            assert!(link.retain_inbox_snapshot(snapshot, &Default::default()).is_err());
+            assert_eq!(std::fs::read(&link.0.inbox_path).unwrap(), original);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     pub(super) fn node(dir: &Path, name: &str) -> (Link, Arc<Mutex<Vec<PeerPacket>>>) {
         let got = Arc::new(Mutex::new(Vec::new()));
         let sink = got.clone();
@@ -4463,6 +4866,73 @@ mod tests {
         assert_eq!(receive.await.unwrap().unwrap(), "frame");
     }
 
+    #[tokio::test]
+    async fn a_blocked_outgoing_write_does_not_block_incoming_messages() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = std::env::temp_dir().join(format!("link-duplex-{}", uuid::Uuid::new_v4()));
+        let (local, received) = node(&dir, "local");
+        let (remote, _) = node(&dir, "remote");
+        trust_memory_pair(&local, &remote);
+        let (local_id, _) = local.me();
+        let (remote_id, _) = remote.me();
+        let peer = local.peer(&remote_id).unwrap();
+        let key = peer_key(&peer).unwrap();
+        let outbound = local.send(PacketKind::Chat, json!({"text": "queued message"})).unwrap();
+        let inbound = PeerPacket::signed(
+            &remote_id, now_ms(), PacketKind::Chat, 1, json!({"text": "incoming message"}), &key,
+        ).unwrap();
+        let line = seal(&remote_id, &key, &inbound).unwrap() + "\n";
+
+        let (stream, mut remote_stream) = tokio::io::duplex(1);
+        let stream: LinkStream = Box::new(stream);
+        let (read, write) = tokio::io::split(stream);
+        let evidence = memory_evidence("020000000001", "020000000002");
+        let token = CancellationToken::new();
+        let session_token = token.clone();
+        let session_key = key.clone();
+        let running = tokio::spawn(async move {
+            local.session(
+                peer, session_key, BufReader::new(read), write, evidence.remote_endpoint(),
+                evidence, None, session_token,
+            ).await
+        });
+        // Prove that a write has started, then leave that direction blocked.
+        let mut first_byte = [0];
+        tokio::time::timeout(Duration::from_secs(2), remote_stream.read_exact(&mut first_byte))
+            .await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), remote_stream.write_all(line.as_bytes()))
+            .await.unwrap().unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+            while received.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.is_ok();
+        let resumed = delivered && tokio::time::timeout(Duration::from_secs(2), async {
+            let stream = AsyncReadExt::chain(std::io::Cursor::new(first_byte), remote_stream);
+            let mut reader = BufReader::new(stream);
+            let mut got_outbound = false;
+            let mut got_ack = false;
+            while !got_outbound || !got_ack {
+                let Wire::Sealed { from, n, c } = read_wire(&mut reader).await.unwrap() else {
+                    panic!("expected an authenticated session frame");
+                };
+                assert_eq!(from, local_id);
+                let packet = open(&from, &key, &n, &c).unwrap();
+                got_outbound |= packet.id == outbound;
+                got_ack |= packet.kind == PacketKind::Acknowledgement
+                    && packet.payload["ack"].as_str() == Some(inbound.id.as_str());
+            }
+        }).await.is_ok();
+
+        token.cancel();
+        running.await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(delivered, "the authenticated message must be delivered while the write is blocked");
+        assert!(resumed, "the partial write must resume and acknowledge the incoming message");
+        assert_eq!(*received.lock().unwrap(), vec![inbound]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn redial_waits_for_the_pending_peer_handshake() {
         let dir = std::env::temp_dir().join(format!("link-single-dial-{}", uuid::Uuid::new_v4()));
@@ -4600,6 +5070,84 @@ mod tests {
         std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap().write_all(b"{\"cut_off\"").unwrap();
         link.append_inbox(&second).unwrap();
         assert_eq!(link.inbox(), vec![first, second]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_route_waits_for_the_commit_winner_to_dispatch() {
+        let dir = std::env::temp_dir().join(format!("link-pause-{}", uuid::Uuid::new_v4()));
+        let (link, got) = node(&dir, "pause");
+        let key = random_test_key();
+        let packet = |seq: u64| PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, seq, json!({ "text": seq }), &key).unwrap();
+        let (p1, p2) = (packet(1), packet(2));
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *RECEIVE_PAUSE.lock().unwrap() = Some((&*link.0 as *const _ as usize, reached_tx, release_rx));
+        // Route A wins P1's commit and is held just before dispatch.
+        let route_a = {
+            let (link, p1, key) = (link.clone(), p1.clone(), key.clone());
+            std::thread::spawn(move || {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                link.receive("node-me", &key, "node-peer", 1, p1, &tx);
+            })
+        };
+        reached_rx.recv_timeout(Duration::from_secs(10)).expect("route A reached the pause after committing P1");
+        // The commit winner must still hold the receive-order lock here.
+        let held = matches!(link.0.receive_order.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        // Route B delivers P1 (now a duplicate) and then P2 while route A is still held.
+        let route_b = {
+            let (link, key) = (link.clone(), key.clone());
+            std::thread::spawn(move || {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                link.receive("node-me", &key, "node-peer", 1, p1, &tx);
+                link.receive("node-me", &key, "node-peer", 1, p2, &tx);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = release_tx.send(());
+        route_a.join().unwrap();
+        route_b.join().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while got.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        *RECEIVE_PAUSE.lock().unwrap() = None;
+        assert!(held, "the commit winner must hold receive_order until it has dispatched");
+        let seqs: Vec<u64> = got.lock().unwrap().iter().map(|p| p.seq).collect();
+        assert_eq!(seqs, vec![1, 2], "an overlapping route must not dispatch P2 before the commit winner dispatches P1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn overlapping_routes_dispatch_each_packet_once_in_send_order() {
+        let dir = std::env::temp_dir().join(format!("link-order-{}", uuid::Uuid::new_v4()));
+        let (link, got) = node(&dir, "order");
+        let key = random_test_key();
+        let packets: Vec<PeerPacket> = (1..=200u64)
+            .map(|seq| PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, seq, json!({ "text": seq }), &key).unwrap())
+            .collect();
+        // Two live routes (say Ethernet and Wi-Fi) deliver the same stream at the same time.
+        let routes: Vec<_> = (0..2)
+            .map(|_| {
+                let (link, packets, key) = (link.clone(), packets.clone(), key.clone());
+                std::thread::spawn(move || {
+                    let (tx, _rx) = mpsc::unbounded_channel();
+                    for p in packets {
+                        link.receive("node-me", &key, "node-peer", 1, p, &tx);
+                    }
+                })
+            })
+            .collect();
+        for route in routes {
+            route.join().unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while got.lock().unwrap().len() < packets.len() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let seqs: Vec<u64> = got.lock().unwrap().iter().map(|p| p.seq).collect();
+        assert_eq!(seqs, (1..=200u64).collect::<Vec<_>>(), "each packet reaches the handler once, in send order");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4914,5 +5462,93 @@ mod tests {
         host.stop();
         joiner.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+
+    #[test]
+    fn rejections_are_counted_and_logged_once_per_reason_per_session() {
+        let mut s = PeerState::default();
+        s.generation = 7;
+        assert!(s.record_rejection(7, "peer packet timestamp is too far in the future", 60_000));
+        assert!(!s.record_rejection(7, "peer packet timestamp is too far in the future", 60_001));
+        assert!(s.record_rejection(7, "peer packet authentication failed", 0));
+        assert_eq!(s.rejected, 3);
+        assert_eq!(s.clock_gap_ms, Some(0));
+        s.generation = 8;
+        assert!(s.record_rejection(8, "peer packet authentication failed", 5), "a new session logs again");
+        assert_eq!(s.rejected, 4);
+    }
+
+    #[test]
+    fn a_stale_session_cannot_record_rejections() {
+        let mut s = PeerState::default();
+        s.generation = 2;
+        assert!(!s.record_rejection(1, "peer packet is outside the freshness window", -400_000));
+        assert_eq!(s.rejected, 0);
+        assert_eq!(s.clock_gap_ms, None);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    /// A fresh random 32-byte key per run (same construction as `tests::random_test_key`).
+    fn window_test_key() -> Vec<u8> {
+        uuid::Uuid::new_v4().as_bytes().iter().chain(uuid::Uuid::new_v4().as_bytes()).copied().collect()
+    }
+
+    #[test]
+    fn send_window_caps_in_flight_and_refills_in_order() {
+        let key = window_test_key();
+        let mut s = PeerState::default();
+        for seq in 1..=100u64 {
+            s.outbox.push_back(
+                PeerPacket::signed("mac-host", now_ms(), PacketKind::Chat, seq, json!({ "seq": seq }), &key).unwrap(),
+            );
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        s.fill_window("win-host", &key, &tx);
+        let mut sent = 0;
+        while rx.try_recv().is_ok() { sent += 1; }
+        assert_eq!(sent, SEND_WINDOW);
+        assert_eq!(s.in_flight.len(), SEND_WINDOW);
+        // Acking the oldest frees one slot; the next unsent packet (seq 65) goes out, nothing more.
+        let first = s.outbox.pop_front().unwrap();
+        assert!(s.in_flight.remove(&first.id));
+        s.fill_window("win-host", &key, &tx);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        let next = s.outbox.iter().find(|p| p.seq == 65).unwrap();
+        assert!(s.in_flight.contains(&next.id));
+        assert_eq!(s.in_flight.len(), SEND_WINDOW);
+    }
+
+    #[test]
+    fn a_new_session_drops_only_stale_chat_sync_frames() {
+        let key = window_test_key();
+        let mut s = PeerState::default();
+        let payloads = [
+            json!({ "kind": "chat_sync_request", "conversation": "c", "request": "r1" }),
+            json!({ "kind": "message", "text": "keep me" }),
+            json!({ "kind": "chat_sync_probe", "conversation": "c" }),
+            json!({ "kind": "chat_sync_ack", "conversation": "c" }),
+            json!({ "kind": "chat_sync_page", "conversation": "c" }),
+            json!({ "kind": "network_tasks_v2" }),
+        ];
+        for (seq, payload) in payloads.into_iter().enumerate() {
+            s.outbox.push_back(PeerPacket::signed("mac-host", now_ms(), PacketKind::Chat, seq as u64, payload, &key).unwrap());
+        }
+        assert_eq!(s.drop_stale_reconcile_frames(), 4);
+        let kept: Vec<_> = s.outbox.iter().map(|p| p.payload["kind"].as_str().unwrap().to_string()).collect();
+        assert_eq!(kept, ["message", "network_tasks_v2"]);
+        assert!(s.outbox_dirty, "the trimmed queue is saved on the next beat");
+        s.outbox_dirty = false;
+        assert_eq!(s.drop_stale_reconcile_frames(), 0);
+        assert!(!s.outbox_dirty);
     }
 }

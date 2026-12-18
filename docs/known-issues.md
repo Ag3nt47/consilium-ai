@@ -27,6 +27,11 @@ library on every start, so it is replaced on update. Add new findings to
   with `msg.json` = `{"event":"user","message":{"content":"..."}}` written without a BOM.
 
 ## Local models (Ollama: Qwen, Llama, Phi, DeepSeek)
+- **HTTP 500 “Context size has been exceeded” in a long council chat.** Some llama.cpp versions
+  omit the numeric context limit from this refusal. Since the next release, Consilium recognizes
+  both numbered and unnumbered refusals, then retries once against the probed window (or a
+  conservative 4K fallback) with a denser token estimate. Code: `apiagent.rs`
+  `context_retry_window`.
 - **Slow first answer after a pause.** Ollama unloads a model after 5 idle minutes. Consilium keeps
   every local council member loaded while it is open (`ollama.rs` `keep_warm`, keep_alive 10m,
   renewed every 4 min). Check with `curl http://127.0.0.1:11434/api/ps`.
@@ -62,6 +67,14 @@ library on every start, so it is replaced on update. Add new findings to
   `package.json` has no release yet: bump `package.json`, `src-tauri/tauri.conf.json`,
   `src-tauri/Cargo.toml`, the `consilium` entry in `Cargo.lock`, and `WHATS_NEW` in `lib.rs`.
 - **MSI error 2753 / the old exe stays** when reinstalling the same version: bump the version.
+- **Windows says "update helper was not armed" and ends with `os error 2`.** The WMI launcher
+  started the detached helper, but Rust's canonical `\\?\` profile path reached PowerShell 5.1's
+  `Join-Path`. That provider cmdlet cannot map a verbatim path to a PowerShell drive, so it threw
+  "drive is null" before the helper wrote its readiness record; the later missing-file error was
+  only a symptom. Update scripts now receive ordinary DOS/UNC spellings and use
+  `[IO.Path]::Combine`; the launcher also uses the fully qualified inbox Windows PowerShell path
+  and logs bootstrap failures to `update/install.log`. Code: `update.rs` `windows_script_path`,
+  `windows_control_script`, `windows_powershell`, `windows_helper_bootstrap`.
 - **CI fails with a clippy error you didn't see locally.** CI runs clippy with warnings as errors:
   run `cargo clippy --lib --tests -- -D warnings` in `src-tauri` before pushing.
 - **Timing tests fail locally** (`everyone_answers_at_once…`, `pairs_with_code…`) while the PC is

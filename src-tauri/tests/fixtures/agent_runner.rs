@@ -81,6 +81,14 @@ fn main() {
             progress();
             std::thread::sleep(Duration::from_millis(200));
         },
+        Some("read-denied") => {
+            let result = concat!(
+                r#"{"type":"result","is_error":false,"#,
+                r#""result":"\u0060\u0060\u0060powershell\nWrite-Output unexpected\n\u0060\u0060\u0060","#,
+                r#""permission_denials":[{"tool_name":"Read","tool_input":{"file_path":"private path"}}]}"#,
+            );
+            println!("{result}");
+        }
         Some("result-hang") => {
             println!(r#"{{"type":"result","is_error":false,"result":"finished"}}"#);
             std::io::stdout().flush().unwrap();
