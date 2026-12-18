@@ -535,6 +535,10 @@ try {
   const settingsTrigger = ".agent-gpt .council-name-trigger";
   const settingsPanel = ".council-control-panel";
   await check("council-card-hover-stays-open-across-the-gap-for-the-nested-model-picker", async () => {
+    // Hosted Windows can default to reduced motion. Test animated hover explicitly;
+    // the separate touch/reduced-motion case below still verifies the accessible variant.
+    await page.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+    assert.equal(await evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches"), false);
     await move(await center(".agent-gpt .dot"));
     await until("document.querySelector('.council-control-panel')");
     const animation = await evaluate("({ panel: getComputedStyle(document.querySelector('.council-control-panel')).animationName," +
