@@ -515,6 +515,9 @@ impl Engine {
         };
         let text = text.as_str();
         let targets = self.addressed(targets, text);
+        if use_local_fallback && targets.is_empty() && !prompt::mentions_other_computer(text) {
+            return Err("No council AI is available to answer. Select an available AI and try again.".into());
+        }
         let config = self.config.get();
         let all_members = targets.len() == config.members.len() && targets.iter().all(|id| config.members.contains(id));
         let mixed_tiers = targets.iter().any(|id| agents::is_local_id(id))
@@ -4813,6 +4816,49 @@ mod tests {
             ["roster-first"]
         );
         assert_eq!(select_tier_targets(&candidates, is_local, |_| false, &priority), candidates);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_automatic_composer_send_is_rejected_without_losing_manual_notes_or_mentions() {
+        let dir = std::env::temp_dir().join(format!("consilium-empty-council-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        let usage = crate::usage::Snapshot { at: store::now_ms(), ..Default::default() };
+        std::fs::write(dir.join("usage.json"), serde_json::to_vec(&usage).unwrap()).unwrap();
+        let (spawn, mut tasks) = tokio::sync::mpsc::unbounded_channel::<Task>();
+        let app = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(move |task| {
+            spawn.send(task).unwrap();
+        })).unwrap().with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+        let conversation = app.store.create("Council unavailable").unwrap().id;
+
+        // The Ask chips were removed automatically due to exhausted quota or local power.
+        for text in ["Please answer", "@claude please answer"] {
+            let error = app.send_from_composer(&conversation, text, vec![], vec![], 1, true).unwrap_err();
+            assert!(error.contains("No council AI is available"));
+        }
+        assert!(app.store.load(&conversation).unwrap().is_empty());
+        assert!(tasks.try_recv().is_err());
+
+        // A deliberately unaddressed human message remains a valid note.
+        let note = app.send_from_composer(&conversation, "Just a note", vec![], vec![], 1, false).unwrap();
+        assert!(note.to.is_empty());
+        assert_eq!(app.store.load(&conversation).unwrap().len(), 1);
+        assert!(tasks.try_recv().is_err());
+
+        // A qualified mention for a linked computer is routed by the receiving peer.
+        let remote = format!("@gpt-fixture-peer-{} please answer", uuid::Uuid::new_v4());
+        let relayed = app.send_from_composer(&conversation, &remote, vec![], vec![], 1, true).unwrap();
+        assert!(relayed.to.is_empty());
+        assert!(tasks.try_recv().is_err());
+
+        // An explicit mention is resolved before the automatic recipient guard.
+        let ask = app.send_from_composer(&conversation, "@gpt please answer", vec![], vec![], 1, true).unwrap();
+        assert_eq!(ask.to, ["gpt"]);
+        let turn = tokio::spawn(tasks.try_recv().unwrap());
+        tokio::time::timeout(Duration::from_secs(5), turn).await.unwrap().unwrap();
+        let events = app.store.load(&conversation).unwrap();
+        assert!(events.iter().any(|event| event.sender == "gpt" && event.trigger.as_deref() == Some(ask.id.as_str())));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
 }

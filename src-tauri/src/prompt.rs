@@ -1542,6 +1542,14 @@ pub fn mentioned_agents(text: &str) -> Vec<String> {
     dedup(mentions(text).into_iter().filter(|(_, c)| c.as_ref().is_none_or(|c| !here.is_empty() && slug(c) == here)).map(|(id, _)| id))
 }
 
+/// Whether the human explicitly addressed an AI on a different computer.
+pub(crate) fn mentions_other_computer(text: &str) -> bool {
+    let here = here();
+    mentions(text).into_iter().any(|(_, computer)| {
+        computer.is_some_and(|computer| here.is_empty() || slug(&computer) != here)
+    })
+}
+
 /// This computer's AIs addressed by handle in a message from another computer, such as
 /// "@claude-<this computer>". A plain "@claude" there means that computer's own Claude.
 pub fn mentioned_here(text: &str) -> Vec<String> {
