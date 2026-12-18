@@ -3268,6 +3268,9 @@ export default function App() {
   const projectWorkspaceVisible = Boolean(
     current && projectWorkspaceRoot && projectWorkspace.layout.panes.length && !projectWorkspace.layout.chatOnly,
   );
+  const projectWorkspaceMounted = Boolean(
+    current && projectWorkspaceRoot && projectWorkspace.layout.panes.length,
+  );
   const projectShellRef = useRef<HTMLDivElement>(null);
   const openProjectWorkspace = createProjectWorkspaceActions({
     conversation: current,
@@ -5332,7 +5335,7 @@ export default function App() {
             ? ({ "--workspace-chat-width": `${projectWorkspace.layout.chatPercent}%` } as CSSProperties)
             : undefined}
         >
-        {projectWorkspaceVisible && current && projectWorkspaceRoot && (
+        {projectWorkspaceMounted && current && projectWorkspaceRoot && (
           <>
             <ProjectWorkspacePanel
               conversation={current}
@@ -5340,10 +5343,11 @@ export default function App() {
               layout={projectWorkspace.layout}
               agents={agents}
               eco={adaptiveMode === "eco"}
+              hidden={!projectWorkspaceVisible}
               update={projectWorkspace.update}
               openFile={() => void openProjectWorkspace()}
             />
-            <div
+            {projectWorkspaceVisible && <div
               className="project-workspace-splitter"
               role="separator"
               aria-label="Resize Project Workspace and chat"
@@ -5362,7 +5366,7 @@ export default function App() {
                   chatPercent: Math.max(28, Math.min(72, layout.chatPercent + direction * 2)),
                 }));
               }}
-            />
+            />}
           </>
         )}
         <section className="chat-column" aria-label="Conversation and Explainability">

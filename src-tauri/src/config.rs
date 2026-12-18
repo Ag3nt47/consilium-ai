@@ -149,6 +149,15 @@ impl Config {
         self.current().clone()
     }
 
+    /// Read-only, strict lookup for project preview authorization. A missing or malformed
+    /// settings file must not authorize the previously cached default project.
+    pub(crate) fn saved_default_workspace(&self) -> Result<Option<String>, String> {
+        let file = std::fs::File::open(&self.path).map_err(|error| error.to_string())?;
+        let saved: Council = serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|error| error.to_string())?;
+        Ok(saved.default_workspace)
+    }
+
     pub fn access(&self, agent: &str) -> Access {
         let c = self.current();
         c.access.get(agent).copied().unwrap_or(c.default_access)

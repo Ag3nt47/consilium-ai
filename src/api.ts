@@ -47,17 +47,25 @@ export interface ProjectEntry {
   worktrees: string[];
 }
 
-/** One bounded, read-only project file shown in the in-window Project Workspace. */
+/** One bounded project file shown in the in-window Project Workspace. */
 export interface ProjectWorkspacePreview {
   path: string;
   name: string;
+  workspace_root: string;
   kind: "html" | "markdown" | "image" | "svg" | "code";
-  /** Text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific custom-protocol origin. */
+  /** Editable text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific protocol origin. */
   content: string;
   url: string | null;
+  /** Hash of this file alone, used to reject saves over a newer AI or external edit. */
+  file_revision: string;
+  /** Live-preview revision; HTML includes nearby site assets. */
   revision: string;
   size: number;
 }
+
+export type ProjectWorkspaceSaveResult =
+  | { status: "saved"; preview: ProjectWorkspacePreview }
+  | { status: "conflict"; current: ProjectWorkspacePreview };
 
 /** A workflow a local module can launch through the ordinary council conversation. */
 export interface ModuleAction {
@@ -893,8 +901,14 @@ const appApi = {
   requestPeerUpdate: () => invoke<number>("request_peer_update"),
   /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
-  projectWorkspacePreview: (id: string, path: string) =>
-    invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path }),
+  projectWorkspacePreview: (id: string, path: string, expectedWorkspace: string) =>
+    invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path, expectedWorkspace }),
+  projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string, expectedRoot: string) =>
+    invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision, expectedRoot }),
+  projectWorkspaceStageHtmlDraft: (id: string, path: string, content: string, expectedRoot: string, previewToken: string) =>
+    invoke<string>("project_workspace_stage_html_draft", { id, path, content, expectedRoot, previewToken }),
+  projectWorkspaceReleaseHtmlDraft: (previewToken: string, nonce: string) =>
+    invoke<void>("project_workspace_release_html_draft", { previewToken, nonce }),
   pickWorkspaceFile: async (workspace: string): Promise<string | null> => {
     const r = await openDialog({
       multiple: false,

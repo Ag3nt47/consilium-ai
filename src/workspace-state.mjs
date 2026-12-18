@@ -56,7 +56,7 @@ export function parseWorkspaceCommands(text) {
     const action = match[1].toLowerCase();
     const parsed = pathAndTitle(match[2]);
     if (!parsed.path) continue;
-    commands.push({ action: action === "close" ? "close" : "open", path: parsed.path, title: parsed.title });
+    commands.push({ action, path: parsed.path, title: parsed.title });
   }
   return commands;
 }
@@ -71,6 +71,11 @@ function sanitizePane(value) {
     path,
     title: typeof value?.title === "string" && value.title.trim() ? value.title.trim().slice(0, 120) : null,
     owners,
+    fileRevision: typeof value?.fileRevision === "string" && value.fileRevision ? value.fileRevision.slice(0, 128) : null,
+    lastActor: typeof value?.lastActor === "string" && value.lastActor ? value.lastActor.slice(0, 80) : null,
+    lastChangedAt: Math.max(0, Number(value?.lastChangedAt) || 0) || null,
+    pendingActor: typeof value?.pendingActor === "string" && value.pendingActor ? value.pendingActor.slice(0, 80) : null,
+    pendingAt: Math.max(0, Number(value?.pendingAt) || 0) || null,
   };
 }
 
@@ -126,9 +131,83 @@ export function openWorkspacePane(layout, path, owner, title = null) {
       owners: owner && !existing.owners.includes(owner) ? [...existing.owners, owner] : existing.owners,
     };
   } else {
-    panes.push({ path: normalized, title: title || null, owners: owner ? [owner] : [] });
+    panes.push({
+      path: normalized,
+      title: title || null,
+      owners: owner ? [owner] : [],
+      fileRevision: null,
+      lastActor: null,
+      lastChangedAt: null,
+      pendingActor: null,
+      pendingAt: null,
+    });
   }
   return { ...layout, panes, selected: normalized, chatOnly: false };
+}
+
+/** Records who says they changed a file. The next observed revision binds the claim to bytes. */
+export function declareWorkspaceChange(layout, path, actor, at, title = null) {
+  const opened = openWorkspacePane(layout, path, actor, title);
+  const normalized = normalizeWorkspacePath(path);
+  if (!normalized || !actor) return opened;
+  return {
+    ...opened,
+    panes: opened.panes.map((pane) => pane.path === normalized
+      ? { ...pane, pendingActor: actor, pendingAt: Math.max(0, Number(at) || 0) || null }
+      : pane),
+  };
+}
+
+/** Applies a revision seen by the live reader without guessing an AI when nobody claimed it. */
+export function observeWorkspaceRevision(layout, path, revision, observedAt) {
+  const normalized = normalizeWorkspacePath(path);
+  if (!normalized || !revision) return layout;
+  let changed = false;
+  const panes = layout.panes.map((pane) => {
+    if (pane.path !== normalized) return pane;
+    const pending = pane.pendingActor;
+    if (pane.fileRevision === revision && !pending) return pane;
+    changed = true;
+    if (!pane.fileRevision) {
+      return {
+        ...pane,
+        fileRevision: revision,
+        lastActor: pending || pane.lastActor,
+        lastChangedAt: pending ? (pane.pendingAt || observedAt) : pane.lastChangedAt,
+        pendingActor: null,
+        pendingAt: null,
+      };
+    }
+    return {
+      ...pane,
+      fileRevision: revision,
+      lastActor: pending || "external",
+      lastChangedAt: pending ? (pane.pendingAt || observedAt) : observedAt,
+      pendingActor: null,
+      pendingAt: null,
+    };
+  });
+  return changed ? { ...layout, panes } : layout;
+}
+
+/** A successful in-app save has exact authorship and does not wait for the polling reader. */
+export function recordWorkspaceRevision(layout, path, revision, actor, changedAt) {
+  const opened = openWorkspacePane(layout, path, actor);
+  const normalized = normalizeWorkspacePath(path);
+  if (!normalized || !revision || !actor) return opened;
+  return {
+    ...opened,
+    panes: opened.panes.map((pane) => pane.path === normalized
+      ? {
+        ...pane,
+        fileRevision: revision,
+        lastActor: actor,
+        lastChangedAt: Math.max(0, Number(changedAt) || 0) || null,
+        pendingActor: null,
+        pendingAt: null,
+      }
+      : pane),
+  };
 }
 
 export function closeWorkspacePane(layout, path) {
@@ -157,6 +236,11 @@ export function resolveWorkspacePane(layout, requested, resolved) {
     path: to,
     title: source.title || existing?.title || null,
     owners: [...new Set([...(existing?.owners ?? []), ...source.owners])],
+    fileRevision: source.fileRevision || existing?.fileRevision || null,
+    lastActor: source.lastActor || existing?.lastActor || null,
+    lastChangedAt: source.lastChangedAt || existing?.lastChangedAt || null,
+    pendingActor: source.pendingActor || existing?.pendingActor || null,
+    pendingAt: source.pendingAt || existing?.pendingAt || null,
   };
   const originalIndex = layout.panes.findIndex((pane) => pane.path === from);
   without.splice(Math.min(originalIndex, without.length), 0, merged);
@@ -188,7 +272,7 @@ export function applyWorkspaceEvents(layout, events) {
     for (const command of parseWorkspaceCommands(event.text)) {
       next = command.action === "close"
         ? closeWorkspacePane(next, command.path)
-        : openWorkspacePane(next, command.path, event.sender, command.title);
+        : declareWorkspaceChange(next, command.path, event.sender, event.ts, command.title);
     }
   }
   return lastSeq === next.lastSeq ? next : { ...next, lastSeq };
