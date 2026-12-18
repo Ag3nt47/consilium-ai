@@ -395,6 +395,17 @@ function requestKey(eventId: string, line: number): string {
   return `${eventId}:${line}`;
 }
 
+function requestResponseTargets(
+  events: ChatEvent[], key: string, requester: string, memberIds: readonly string[],
+  selected: { to: string[]; useLocalFallback: boolean },
+): { to: string[]; useLocalFallback: boolean } {
+  const eventId = key.slice(0, key.lastIndexOf(":"));
+  const linked = events.some((event) => event.id === eventId && !!event.via);
+  const direct = !linked && memberIds.includes(requester);
+  const to = direct ? [requester] : selected.to;
+  return { to, useLocalFallback: !direct && (selected.useLocalFallback || (linked && to.length === 0)) };
+}
+
 /**
  * Match each human button answer to the request cards that existed when it was sent.
  * Keeping event-specific keys means a later request with the same wording still gets fresh buttons.
@@ -3904,10 +3915,8 @@ export default function App() {
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
       if (always) setCouncil(await api.saveApproval(request));
-      const selected = composerTargets();
-      const direct = members.some((member) => member.id === requester);
-      const to = direct ? [requester] : selected.to;
-      await api.send(current, decisionText(request, approved), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
+      const { to, useLocalFallback } = requestResponseTargets(events, key, requester, members.map((member) => member.id), composerTargets());
+      await api.send(current, decisionText(request, approved), to, composerRounds(), false, [], useLocalFallback, key);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -3926,10 +3935,8 @@ export default function App() {
     setError(null);
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
-      const selected = composerTargets();
-      const direct = members.some((member) => member.id === requester);
-      const to = direct ? [requester] : selected.to;
-      await api.send(current, responseText(request, response), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
+      const { to, useLocalFallback } = requestResponseTargets(events, key, requester, members.map((member) => member.id), composerTargets());
+      await api.send(current, responseText(request, response), to, composerRounds(), false, [], useLocalFallback, key);
     } catch (e) {
       setError(String(e));
       throw e;

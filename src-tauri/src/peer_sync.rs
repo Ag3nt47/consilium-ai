@@ -354,7 +354,7 @@ struct ChatRouting {
     signal_group: Option<String>,
 }
 
-fn source_parts(source: &str) -> Option<(&str, &str)> {
+pub(crate) fn source_parts(source: &str) -> Option<(&str, &str)> {
     let (node, id) = source.strip_prefix("ev:")?.split_once('/')?;
     let valid_part = |value: &str, max| !value.is_empty() && value.len() <= max
         && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
