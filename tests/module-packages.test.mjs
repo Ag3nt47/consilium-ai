@@ -224,7 +224,7 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
     );
 
     // The signer accepts every adapter the app knows (parity with module_connectors::known).
-    for (const adapter of ["angerona", "jarvis", "optimus"]) {
+    for (const adapter of ["angerona", "angerona-mini-scanner", "jarvis", "optimus"]) {
       assert.equal(validateManifest(JSON.stringify({ ...baseManifest, connector: { adapter } })).connector.adapter, adapter);
     }
 

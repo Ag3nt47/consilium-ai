@@ -11,8 +11,8 @@ import { ciDotTitle, makeWorkspaceCiDots } from "./project-ci.mjs";
 import type { CiStatus } from "./projects";
 
 const OPEN_DELAY = 90;
-const CLOSE_DELAY = 320;
-const EXPAND_DELAY = 140;
+export const FOLDER_HOVER_CLOSE_MS = 320;
+export const FOLDER_HOVER_OPEN_MS = 140;
 
 /** Folder listings, kept while the menu stays open (hovering re-asks often). Opening the menu
  *  clears them, so a project cloned or created since the last look shows up. */
@@ -32,18 +32,22 @@ function listFolder(workspace: string, path?: string): Promise<ProjectEntry[]> {
 
 /** GitHub checks for published projects, one batch per folder level, kept two minutes. */
 const ciFor = makeWorkspaceCiDots((workspace, want) => api.ciStatusOf(workspace, want));
+const accountChecks = new Map<string, Promise<CiStatus>>();
 
 function baseName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
 export interface Pick {
-  path: string;
+  path: string | null;
   label: string;
 }
 
+type FolderEntry = ProjectEntry & { remote?: boolean; branch?: string };
+
 interface FolderProps {
-  workspace: string;
+  workspace: string | null;
+  accountWorkspace?: string | null;
   path?: string;
   /** For a project: its worktrees, which are all this level shows. */
   worktrees?: string[];
@@ -67,8 +71,9 @@ function moveFocus(list: HTMLElement | null, key: string) {
   rows[next].focus();
 }
 
-function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focus, back, autoFocus }: FolderProps) {
-  const [entries, setEntries] = useState<ProjectEntry[] | null>(null);
+function FolderPanel({ workspace, accountWorkspace, path, worktrees, depth, selected, toggle, focus, back, autoFocus }: FolderProps) {
+  const [entries, setEntries] = useState<FolderEntry[] | null>(null);
+  const [loadingAccount, setLoadingAccount] = useState(depth === 0);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<{ entry: ProjectEntry; byKey: boolean } | null>(null);
   const [ci, setCi] = useState<Map<string, CiStatus>>(new Map());
@@ -77,10 +82,36 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
 
   useEffect(() => {
     let live = true;
-    if (worktrees) {
+    if (depth === 0) {
+      const local: FolderEntry[] = workspace
+        ? [{ name: "Workspace folders", path: "", repo: false, github: null, has_children: true, worktrees: [] }]
+        : [];
+      setEntries(local);
+      setLoadingAccount(true);
+      setError(null);
+      api.githubAccountProjects(accountWorkspace ?? null)
+        .then((repositories) => {
+          if (!live) return;
+          setEntries([...local, ...repositories.map(({ github, path, branch }) => ({
+            name: github,
+            path: path ?? `https://github.com/${github}`,
+            repo: true,
+            github,
+            branch,
+            has_children: false,
+            worktrees: [],
+            remote: !path,
+          }))]);
+        })
+        .catch((error) => {
+          if (!live) return;
+          setError(error instanceof Error ? error.message : String(error));
+        })
+        .finally(() => live && setLoadingAccount(false));
+    } else if (worktrees) {
       // A project's level lists only its worktrees, never its source folders.
       setEntries(worktrees.map((wt) => ({ name: baseName(wt), path: wt, repo: true, github: null, has_children: false, worktrees: [] })));
-    } else {
+    } else if (workspace) {
       listFolder(workspace, path)
         .then((found) => live && setEntries(found))
         .catch((e) => live && setError(String(e)));
@@ -89,12 +120,12 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
       live = false;
       window.clearTimeout(timer.current);
     };
-  }, [workspace, path, worktrees]);
+  }, [depth, workspace, accountWorkspace, path, worktrees]);
 
   // Status dots: ask GitHub's checks for this level's published projects once it has loaded.
   useEffect(() => {
-    const published = entries?.filter((e) => e.github).map((e) => e.path) ?? [];
-    if (!published.length) return;
+    const published = entries?.filter((e) => e.github && e.branch === undefined).map((e) => e.path) ?? [];
+    if (!workspace || !published.length) return;
     let live = true;
     ciFor(workspace, published).then((found) => live && setCi(found)).catch(() => undefined);
     return () => {
@@ -103,21 +134,39 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
   }, [workspace, entries]);
 
   useEffect(() => {
-    if (autoFocus && entries?.length) list.current?.querySelector<HTMLElement>(".folder-row")?.focus();
+    if (autoFocus && entries?.length && !list.current?.contains(document.activeElement)) {
+      list.current?.querySelector<HTMLElement>(".folder-row")?.focus();
+    }
   }, [autoFocus, entries]);
 
-  const hover = (entry: ProjectEntry) => {
+  const checkAccountProject = (entry: FolderEntry) => {
+    if (!entry.github || entry.branch === undefined) return;
+    const key = entry.github;
+    let check = accountChecks.get(key);
+    if (!check) {
+      check = api.githubProjectCi(key, entry.branch);
+      accountChecks.set(key, check);
+    }
+    void check.then((status) => setCi((prev) => new Map(prev).set(entry.path, status))).catch(() => {
+      if (accountChecks.get(key) === check) accountChecks.delete(key);
+    });
+  };
+
+  const hover = (entry: FolderEntry) => {
     window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setOpen(entry.has_children ? { entry, byKey: false } : null), EXPAND_DELAY);
+    timer.current = window.setTimeout(() => {
+      setOpen(entry.has_children ? { entry, byKey: false } : null);
+      checkAccountProject(entry);
+    }, FOLDER_HOVER_OPEN_MS);
   };
 
   const label = (e: ProjectEntry) => e.github ?? e.name;
-  const pickOf = (e: ProjectEntry) => ({ path: e.path, label: label(e) });
-  // Only checkouts are projects. A plain folder is a container: activating it opens it.
+  const pickOf = (e: FolderEntry) => ({ path: e.remote ? null : e.path, label: label(e) });
+  // Activating a plain folder opens it. Repository rows focus the council.
   const expand = (e: ProjectEntry, byKey: boolean) => {
     if (e.has_children) setOpen({ entry: e, byKey });
   };
-  const choose = (e: ProjectEntry, add: boolean, byKey: boolean) => {
+  const choose = (e: FolderEntry, add: boolean, byKey: boolean) => {
     if (!e.repo) expand(e, byKey);
     else if (add) toggle(pickOf(e));
     else focus([pickOf(e)]);
@@ -128,7 +177,7 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
     list.current?.querySelector<HTMLElement>(`.folder-row[data-path="${CSS.escape(path ?? "")}"]`)?.focus();
   };
 
-  const onKey = (ev: ReactKeyboardEvent, e: ProjectEntry) => {
+  const onKey = (ev: ReactKeyboardEvent, e: FolderEntry) => {
     switch (ev.key) {
       case "ArrowDown": case "ArrowUp": case "Home": case "End":
         moveFocus(list.current, ev.key);
@@ -154,13 +203,15 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
 
   return (
     <div className="folder-panel" style={{ ["--depth" as string]: depth }} onMouseLeave={() => window.clearTimeout(timer.current)}>
-      <div className="folder-panel-head" id={`folder-head-${depth}`}>{path ? baseName(path) : "Projects"}</div>
+      <div className="folder-panel-head" id={`folder-head-${depth}`}>{depth === 0 ? "GitHub repositories" : path ? baseName(path) : "Workspace folders"}</div>
       <ul className="folder-list" role="menu" aria-labelledby={`folder-head-${depth}`} ref={list}>
-        {!entries && !error && <li className="folder-note" role="none">Loading…</li>}
+        {(!entries || loadingAccount) && !error && <li className="folder-note" role="none">Loading…</li>}
         {error && <li className="folder-note error" role="alert">{error}</li>}
-        {entries?.length === 0 && <li className="folder-note" role="none">No folders here</li>}
+        {entries && !error && !loadingAccount && (depth === 0 ? !entries.some((entry) => entry.github) : entries.length === 0) && (
+          <li className="folder-note" role="none">{depth === 0 ? "No repositories found" : "No folders here"}</li>
+        )}
         {entries?.map((e, i) => {
-          const picked = e.repo && selected.has(e.path);
+          const picked = e.repo && selected.has(pickOf(e).path ?? label(e));
           const expanded = open?.entry.path === e.path;
           return (
             <li key={e.path} role="none">
@@ -174,6 +225,7 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
                 className={`folder-row${expanded ? " open" : ""}${picked ? " picked" : ""}${e.repo ? " repo" : ""}`}
                 style={{ ["--i" as string]: Math.min(i, 12) }}
                 onMouseEnter={() => hover(e)}
+                onFocus={() => checkAccountProject(e)}
                 onKeyDown={(ev) => onKey(ev, e)}
                 onClick={(ev) => {
                   // On a project, a click on the tick box or Cmd/Ctrl/Shift-click adds to the
@@ -192,7 +244,7 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
                 }}
                 title={e.repo
                   ? `${e.path}${e.github ? `\nGitHub: ${e.github}` : ""}${ci.get(e.path) ? `\n${ciDotTitle(ci.get(e.path)!).split("\n")[0]}` : ""}\nClick or Enter to focus the council here; tick, Space or ⌘/Ctrl-click to choose several.`
-                  : `${e.path}\nClick, Enter or hover to open this folder.`}
+                  : `${e.path || workspace || e.name}\nClick, Enter or hover to open this folder.`}
               >
                 {e.repo
                   ? <span className={`folder-check${picked ? " on" : ""}`} aria-hidden>{picked ? "✓" : ""}</span>
@@ -200,9 +252,10 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
                 <span className={`folder-icon${e.repo ? " repo" : ""}`} aria-hidden>{e.repo ? "◆" : "▣"}</span>
                 <span className="folder-name">{e.name}</span>
                 {worktrees && <span className="folder-tag">worktree</span>}
-                {e.github && <span className="folder-tag gh">GitHub</span>}
+                {e.remote && <span className="folder-tag gh">GitHub only</span>}
+                {!e.remote && e.github && depth !== 0 && <span className="folder-tag gh">GitHub</span>}
                 {!!e.worktrees.length && <span className="folder-tag">+{e.worktrees.length}</span>}
-                {e.github && <CiDot status={ci.get(e.path)} />}
+                {e.github && <CiDot status={ci.get(e.path)} onDemand={e.branch !== undefined} />}
                 {e.has_children && <span className="folder-chevron" aria-hidden>‹</span>}
               </div>
             </li>
@@ -213,7 +266,7 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
         <div className="folder-cascade" key={open.entry.path}>
           <FolderPanel
             workspace={workspace}
-            path={open.entry.path}
+            path={open.entry.path || undefined}
             worktrees={open.entry.repo ? open.entry.worktrees : undefined}
             depth={depth + 1}
             selected={selected}
@@ -230,13 +283,13 @@ function FolderPanel({ workspace, path, worktrees, depth, selected, toggle, focu
 
 /** GitHub checks light at the right of a published project: green passing, red failing, amber
  *  running, grey while unknown. Its tooltip names the commit and any failed jobs. */
-function CiDot({ status }: { status?: CiStatus }) {
+function CiDot({ status, onDemand = false }: { status?: CiStatus; onDemand?: boolean }) {
   const state = status?.state ?? "loading";
   const word = { pass: "passing", fail: "failing", running: "running", none: "no checks", error: "unknown", loading: "loading" }[state];
   return (
     <span
       className={`folder-ci ci-${state}`}
-      title={status ? ciDotTitle(status) : "Reading GitHub checks…"}
+      title={status ? ciDotTitle(status) : onDemand ? "Hover or focus to check GitHub" : "Reading GitHub checks…"}
       role="img"
       aria-label={`GitHub checks ${word}`}
     />
@@ -246,6 +299,7 @@ function CiDot({ status }: { status?: CiStatus }) {
 export interface UpdateMenuProps {
   children: ReactNode;
   workspace: string | null;
+  accountWorkspace: string | null;
   /** False with no conversation or no council members: nothing could receive the request. */
   canAsk: boolean;
   /** Resolves once the council has the message; a rejection is shown in the menu. */
@@ -254,7 +308,7 @@ export interface UpdateMenuProps {
   onUpdateAll: () => Promise<void>;
 }
 
-export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onRequestConsiliumUpdate, onUpdateAll }: UpdateMenuProps) {
+export function UpdateMenu({ children, workspace, accountWorkspace, canAsk, onFocusProjects, onRequestConsiliumUpdate, onUpdateAll }: UpdateMenuProps) {
   const [open, setOpen] = useState(false);
   const [projects, setProjects] = useState<false | "hover" | "key">(false);
   const [selected, setSelected] = useState<Map<string, Pick>>(new Map());
@@ -289,11 +343,12 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
     if (!open) return;
     listings.clear();
     ciFor.clear();
+    accountChecks.clear();
   }, [open]);
   const leave = () => {
     window.clearTimeout(openTimer.current);
     window.clearTimeout(closeTimer.current);
-    closeTimer.current = window.setTimeout(() => close(), CLOSE_DELAY);
+    closeTimer.current = window.setTimeout(() => close(), FOLDER_HOVER_CLOSE_MS);
   };
 
   useEffect(() => () => {
@@ -317,8 +372,9 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
   const toggle = useCallback((pick: Pick) => {
     setSelected((prev) => {
       const next = new Map(prev);
-      if (next.has(pick.path)) next.delete(pick.path);
-      else next.set(pick.path, pick);
+      const key = pick.path ?? pick.label;
+      if (next.has(key)) next.delete(key);
+      else next.set(key, pick);
       return next;
     });
   }, []);
@@ -348,7 +404,7 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
       () => onFocusProjects(picks), () => setSelected(new Map()));
   }, [onFocusProjects, run]);
 
-  const chooserEnabled = Boolean(workspace && canAsk && !busy);
+  const chooserEnabled = canAsk && !busy;
   const leaveProjects = () => {
     setProjects(false);
     chooser.current?.focus();
@@ -394,7 +450,7 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
               e.preventDefault();
             }
           }}
-          title={workspace ? "Browse the workspace and focus the council on one or more projects" : "Choose a project folder first"}
+          title="Browse your GitHub repositories and focus the council on one or more projects"
         >
           <span className="update-menu-glyph" aria-hidden>❖</span>
           <span className="update-menu-text">
@@ -445,9 +501,9 @@ export function UpdateMenu({ children, workspace, canAsk, onFocusProjects, onReq
             {busy ?? failure}
           </div>
         )}
-        {open && projects && workspace && (
+        {open && projects && (
           <div className="folder-root">
-            <FolderPanel workspace={workspace} depth={0} selected={selected} toggle={toggle} focus={focus} back={leaveProjects} autoFocus={projects === "key"} />
+            <FolderPanel workspace={workspace} accountWorkspace={accountWorkspace} depth={0} selected={selected} toggle={toggle} focus={focus} back={leaveProjects} autoFocus={projects === "key"} />
             {selected.size > 0 && (
               <div className="folder-actions">
                 <button type="button" className="btn small" onClick={() => setSelected(new Map())}>Clear</button>

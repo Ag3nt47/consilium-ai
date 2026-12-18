@@ -30,6 +30,12 @@ export interface GithubProject {
   github: string;
 }
 
+export interface GithubAccountProject {
+  github: string;
+  branch: string;
+  path: string | null;
+}
+
 export interface ProjectEntry {
   name: string;
   path: string;
@@ -39,6 +45,18 @@ export interface ProjectEntry {
   has_children: boolean;
   /** For a main repository: its worktrees in the same folder. */
   worktrees: string[];
+}
+
+/** One bounded, read-only project file shown in the in-window Project Workspace. */
+export interface ProjectWorkspacePreview {
+  path: string;
+  name: string;
+  kind: "html" | "markdown" | "image" | "svg" | "code";
+  /** Text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific custom-protocol origin. */
+  content: string;
+  url: string | null;
+  revision: string;
+  size: number;
 }
 
 /** A workflow a local module can launch through the ordinary council conversation. */
@@ -52,7 +70,7 @@ export interface ModuleAction {
 
 export interface ModuleConnectorStatus {
   adapter: string;
-  state: "not_installed" | "installed" | "running";
+  state: "not_installed" | "installed" | "portable_ready" | "running";
   installed: boolean;
   running: boolean;
   version: string | null;
@@ -122,6 +140,7 @@ export interface InstalledModule {
   description: string;
   connector?: ModuleConnectorStatus | null;
   package?: InstalledModulePackage | null;
+  builtin?: boolean;
   actions: ModuleAction[];
 }
 
@@ -260,7 +279,7 @@ export interface ReconnectFocus {
 export interface ReconnectSyncStatus {
   node: string;
   peer: string;
-  phase: "syncing" | "complete" | "failed";
+  phase: "syncing" | "waiting" | "complete" | "failed";
   detail: string;
 }
 
@@ -269,6 +288,8 @@ export type Access = "chat" | "read" | "edit" | "own" | "unrestricted";
 
 export interface Council {
   members: string[];
+  local_ai_favorite?: string | null;
+  local_ai_fallback_order?: string[];
   access: Record<string, Access>;
   default_workspace: string | null;
   default_access: Access;
@@ -308,6 +329,14 @@ export interface AgentInfo {
   available: boolean;
   signed_in: boolean | null;
   version: string | null;
+  /** Latest release on this exact installation's publisher channel, when identifiable. */
+  latest_version?: string | null;
+  /** True only when the publisher release is newer than this installed CLI. */
+  update_available?: boolean;
+  /** Release channel checked, or the owner of an installation Consilium must not replace. */
+  update_source?: string | null;
+  /** Bounded explanation when an identified release channel could not be checked. */
+  update_check_error?: string | null;
   path: string | null;
   /** Filled in separately from `api.usage()`, since usage probes are slow. */
   usage?: UsageStatus | null;
@@ -473,6 +502,7 @@ export interface WifiStatus {
   percent: number;
   rssi_dbm?: number | null;
   link_mbps?: number | null;
+  ethernet?: { connected: boolean; link_mbps?: number | null } | null;
 }
 
 /** Authenticated capacity report from one linked computer. */
@@ -493,22 +523,6 @@ export type PeerResourceReport = {
   request_id?: string | null;
   model_capabilities?: { agent: string; model: string; runner: string }[];
 };
-
-export interface SecurityScanStatus {
-  installed: boolean;
-  verified: boolean;
-  tool_path: string;
-  enabled: boolean;
-  interval_hours: number;
-  auto_remove_malicious_extensions: boolean;
-  running: boolean;
-  last_started_ms: number;
-  last_finished_ms: number;
-  last_exit_code: number | null;
-  last_summary: string;
-  last_report: string | null;
-  paused_reason: string;
-}
 
 export interface TokenUsage {
   input_tokens: number;
@@ -780,6 +794,8 @@ export function buildCompare(b: Build, mine: Build): "newer" | "older" | "same" 
 
 const appApi = {
   agents: () => invoke<AgentInfo[]>("agents_status"),
+  /** null while the startup inbox replay runs; afterwards the conversations it added to. */
+  inboxReplayResult: () => invoke<string[] | null>("inbox_replay_result"),
   /** Keys (`eventId#index`) of command boxes running on this computer, including auto-run ones. */
   runningCommands: () => invoke<string[]>("running_commands"),
   /** Remaining plan usage per council member id; members that don't report it are absent. */
@@ -799,8 +815,10 @@ const appApi = {
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
-  send: (id: string, text: string, targets: string[], rounds: number, interrupt = false, attachments: Attachment[] = []) =>
-    invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments }),
+  send: (
+    id: string, text: string, targets: string[], rounds: number,
+    interrupt = false, attachments: Attachment[] = [], useLocalFallback?: boolean,
+  ) => invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments, useLocalFallback }),
   /** Saves files (by path) for the next message; Consilium keeps its own copies. */
   attachFiles: (id: string, paths: string[]) => invoke<Attachment[]>("attach_files", { id, paths }),
   /** Saves pasted file contents (a screenshot, say) for the next message. */
@@ -842,6 +860,10 @@ const appApi = {
   linkLanNotes: () => invoke<LanNote[]>("link_lan_notes"),
   linkSendLanNote: (nodeId: string, text: string) => invoke<string>("link_send_lan_note", { nodeId, text }),
   runCommand: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_command", { id, eventId, index }),
+  /** Opens the native window picker for a stored action. Approval is made in the picker. */
+  runComputerControl: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_computer_control", { id, eventId, index }),
+  runEditedCommand: (id: string, eventId: string, index: number, editedCode: string) =>
+    invoke<ChatEvent | null>("run_edited_command", { id, eventId, index, editedCode }),
   /** Shows the system file picker; returns the chosen files. */
   pickFiles: async (): Promise<string[]> => {
     const r = await openDialog({ multiple: true, directory: false, title: "Attach files" });
@@ -871,7 +893,31 @@ const appApi = {
   requestPeerUpdate: () => invoke<number>("request_peer_update"),
   /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
+  projectWorkspacePreview: (id: string, path: string) =>
+    invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path }),
+  pickWorkspaceFile: async (workspace: string): Promise<string | null> => {
+    const r = await openDialog({
+      multiple: false,
+      directory: false,
+      defaultPath: workspace,
+      title: "Open a project file in the workspace",
+      filters: [{
+        name: "Workspace previews",
+        extensions: [
+          "html", "htm", "md", "markdown", "mdx", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico",
+          "txt", "json", "jsonl", "yaml", "yml", "toml", "xml", "csv", "tsv", "css", "scss", "less", "js", "mjs", "cjs", "jsx",
+          "ts", "tsx", "rs", "py", "rb", "go", "java", "kt", "kts", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "sh", "bash",
+          "zsh", "fish", "ps1", "cmd", "bat", "sql", "graphql", "vue", "svelte", "ini", "conf", "log", "diff", "patch",
+        ],
+      }],
+    });
+    return typeof r === "string" ? r : null;
+  },
   githubProjects: (root: string) => invoke<GithubProject[]>("github_projects", { root }),
+  githubAccountProjects: (workspace: string | null) =>
+    invoke<GithubAccountProject[]>("github_account_projects", { workspace }),
+  githubProjectCi: (github: string, branch: string) =>
+    invoke<CiStatus>("github_project_ci", { github, branch }),
   /** GitHub checks for the chooser's project rows (their status dots). */
   ciStatusOf: (workspace: string, paths: string[]) => invoke<CiStatus[]>("ci_status_of", { workspace, paths }),
   /** Restarts Consilium on this computer, targeted linked computers, or all computers. */
@@ -932,6 +978,8 @@ const appApi = {
   /** Asks every council member for a one-word reply, in parallel. Uses a little of each AI's allowance. */
   selfCheck: () => invoke<CheckResult[]>("self_check"),
   getCouncil: () => invoke<Council>("get_council"),
+  setLocalAiPreferences: (favorite: string | null, order: string[]) =>
+    invoke<Council>("set_local_ai_preferences", { favorite, order }),
   setDefaultAccess: (access: Access) => invoke<void>("set_default_access", { access }),
   setDefaultWorkspace: (folder: string | null) => invoke<string | null>("set_default_workspace", { folder }),
   getMemory: () => invoke<string>("get_memory"),
@@ -953,8 +1001,8 @@ const appApi = {
     const r = await openDialog({ directory: true, multiple: false, title: "Choose the project folder for this conversation" });
     return typeof r === "string" ? r : null;
   },
-  /** Opens a terminal with the official install or sign-in command; the person presses Enter to run it. */
-  setup: (agent: string, action: "install" | "signin") => invoke<string>("setup_agent", { agent, action }),
+  /** Opens a terminal with the matching install, sign-in or update command; the person presses Enter to run it. */
+  setup: (agent: string, action: "install" | "signin" | "update") => invoke<string>("setup_agent", { agent, action }),
   /** Saves an API-key AI's key on this computer (empty removes it). The key is never returned. */
   setApiKey: (agent: string, key: string) => invoke<void>("set_api_key", { agent, key }),
   addCustomAi: (name: string, baseUrl: string, model: string, local: boolean, key: string) =>
@@ -977,13 +1025,6 @@ const appApi = {
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
   peerResources: () => invoke<Record<string, PeerResourceReport>>("get_peer_resources"),
-  securityScanStatus: () => invoke<SecurityScanStatus>("security_scan_status"),
-  securityScanSave: (settings: {
-    enabled: boolean;
-    interval_hours: number;
-    auto_remove_malicious_extensions?: boolean;
-  }) => invoke<SecurityScanStatus>("security_scan_save", { settings }),
-  securityScanRun: () => invoke<SecurityScanStatus>("security_scan_run"),
   messagingStatus: () => invoke<ConnectorStatus[]>("messaging_status"),
   signalRelayStatus: () => invoke<SignalRelayStatus>("signal_relay_status"),
   /** Messaging settings, phone number masked. */
@@ -1058,11 +1099,18 @@ export interface UpdateDownloadStatus {
 export const api: typeof appApi = IN_APP ? appApi : ({
   ...demoApi,
   conversationSyncStatus: async () => ({}),
+  inboxReplayResult: async () => [] as string[],
 } as unknown as typeof appApi);
 
 export function onConversationSyncChanged(fn: () => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen("conversation-sync-changed", fn);
+}
+
+/** The startup inbox replay finished; payload is the ids of the conversations it added to. */
+export function onInboxReplayed(fn: (conversations: string[]) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<string[]>("consilium://inbox-replayed", (msg) => fn(msg.payload));
 }
 
 export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn> {

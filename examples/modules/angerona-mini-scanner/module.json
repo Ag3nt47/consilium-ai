@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "angerona-mini-scanner",
+  "name": "Angerona Mini Scanner",
+  "version": "0.1.0",
+  "description": "Find the standalone Angerona Mini Scanner on GitHub and inspect the status of its verified Windows portable release.",
+  "connector": {
+    "adapter": "angerona-mini-scanner"
+  },
+  "actions": [
+    {
+      "id": "inspect-status",
+      "name": "Inspect status",
+      "description": "Report whether the verified Windows portable app is available or running.",
+      "prompt": "Read the Angerona Mini Scanner connector status supplied by Consilium. Report the staged release version, executable path if verified, and whether it is running. If the executable is unavailable, point to the official GitHub releases for Ag3nt47/Angerona-Mini-Scanner. Keep inspection read-only and leave the scanner unopened."
+    }
+  ]
+}

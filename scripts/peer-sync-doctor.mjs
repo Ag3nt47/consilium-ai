@@ -9,6 +9,70 @@ import { pathToFileURL } from "node:url";
 
 const APP_ID = "io.github.ag3nt47.consilium";
 const PORT = 8470;
+/// Keep in step with OUTBOX_LIMIT in src-tauri/src/link.rs.
+export const OUTBOX_LIMIT = 5000;
+/// A queue this full means the linked computer is not taking packets: say so before it fills.
+export const QUEUE_WARN_FRACTION = 0.5;
+export const QUEUE_PROBLEM_FRACTION = 0.8;
+/// A packet still queued this long is worth mentioning. On its own it doesn't prove delivery
+/// stopped: an old packet can sit behind a live session's replay window, so the doctor reports
+/// its age and kind instead of a verdict.
+export const OLD_MINUTES = 60;
+const RECONCILE_KINDS = new Set(["chat_sync_probe", "chat_sync_request", "chat_sync_page", "chat_sync_ack"]);
+
+/// Chat sync frames answer one connection's probe. The app drops queued ones itself when it
+/// reconnects (src-tauri link.rs drop_stale_reconcile_frames); a fresh one belongs to the
+/// current session, so the doctor can't tell from the queue alone whether one is stale.
+export function isReconcileFrame(packet) {
+  return packet?.kind === "chat" && RECONCILE_KINDS.has(packet?.payload?.kind);
+}
+
+/// Addresses of this computer's own interfaces, so a saved "route" to itself can be flagged.
+export function localAddresses(interfaces = os.networkInterfaces()) {
+  const addresses = new Set();
+  for (const list of Object.values(interfaces)) {
+    for (const entry of list || []) {
+      if (!entry.internal) addresses.add(entry.address);
+    }
+  }
+  return addresses;
+}
+
+/// "chat/message", "chat/chat_sync_probe", "heartbeat"...: what a queued packet is.
+export function frameKind(packet) {
+  const kind = typeof packet?.kind === "string" ? packet.kind : "unknown";
+  const inner = typeof packet?.payload?.kind === "string" ? packet.payload.kind : null;
+  return inner ? `${kind}/${inner}` : kind;
+}
+
+function routeHost(addr) {
+  if (typeof addr !== "string" || addr.includes("://")) return null;
+  const match = addr.match(/^\[?([^\]]+?)\]?:\d+$/);
+  return match ? match[1] : null;
+}
+
+/// Per linked computer: how full its queue is, what is in it and how old it is.
+export function inspectQueues(outbox, peers, now = Date.now(), ownAddresses = localAddresses()) {
+  const names = new Map(peers.map((peer) => [peer?.node_id, typeof peer?.name === "string" ? peer.name : "linked computer"]));
+  const routesByPeer = new Map(peers.map((peer) => [peer?.node_id, Array.isArray(peer?.addrs) ? peer.addrs : []]));
+  const ids = new Set([...names.keys(), ...Object.keys(outbox || {})]);
+  return [...ids].filter(Boolean).map((id) => {
+    const queue = Array.isArray(outbox?.[id]) ? outbox[id] : [];
+    const stamped = queue.filter((packet) => Number(packet?.timestamp_ms) > 0);
+    const oldest = stamped.reduce((a, b) => (Number(b.timestamp_ms) < Number(a.timestamp_ms) ? b : a), stamped[0]);
+    // Only the count leaves this function: the report must not carry saved addresses.
+    const selfRoutes = (routesByPeer.get(id) || []).filter((addr) => ownAddresses.has(routeHost(addr))).length;
+    return {
+      name: names.get(id) || "unpaired computer",
+      queued: queue.length,
+      fill: queue.length / OUTBOX_LIMIT,
+      syncFrames: queue.filter(isReconcileFrame).length,
+      oldestMinutes: oldest ? Math.max(0, Math.floor((now - Number(oldest.timestamp_ms)) / 60000)) : null,
+      oldestKind: oldest ? frameKind(oldest) : null,
+      selfRoutes,
+    };
+  });
+}
 
 export function defaultDataDir(platform = process.platform, env = process.env, home = os.homedir()) {
   if (env.CONSILIUM_DATA_DIR) return path.resolve(env.CONSILIUM_DATA_DIR);
@@ -44,6 +108,23 @@ export function inspectDurableState(dataDir) {
   const queued = queues.reduce((total, queue) => total + (Array.isArray(queue) ? queue.length : 0), 0);
   if (queues.some((queue) => !Array.isArray(queue))) problems.push("outbox.json has an invalid peer queue");
   if (queued > 0) warnings.push(`${queued} packet(s) are queued for authenticated retry`);
+  const queueHealth = inspectQueues(outbox.value && typeof outbox.value === "object" ? outbox.value : {}, peers);
+  for (const queue of queueHealth) {
+    const pct = Math.round(queue.fill * 100);
+    const line = `queue to ${queue.name}: ${queue.queued} of ${OUTBOX_LIMIT} (${pct}%)`
+      + (queue.oldestMinutes === null ? "" : `, oldest waiting ${queue.oldestMinutes} min (${queue.oldestKind})`);
+    if (queue.fill >= QUEUE_PROBLEM_FRACTION) problems.push(`${line}; new messages to it will soon be refused`);
+    else if (queue.fill >= QUEUE_WARN_FRACTION) warnings.push(`${line}; it is not taking packets fast enough`);
+    else if (queue.oldestMinutes !== null && queue.oldestMinutes >= OLD_MINUTES) {
+      warnings.push(`${line}; not acknowledged for over an hour (the computer may be offline; check again to see whether the queue moves)`);
+    }
+    if (queue.syncFrames > 0) {
+      warnings.push(`${queue.syncFrames} chat sync frame(s) queued for ${queue.name}; the app drops any left over when it reconnects`);
+    }
+    if (queue.selfRoutes > 0) {
+      warnings.push(`${queue.selfRoutes} saved route(s) for ${queue.name} point to this computer's own address`);
+    }
+  }
 
   let inboxRecords = 0;
   let invalidInboxRecords = 0;
@@ -74,6 +155,7 @@ export function inspectDurableState(dataDir) {
       routeCount: Array.isArray(peer?.addrs) ? peer.addrs.length : 0,
     })),
     queued,
+    queueHealth,
     inboxRecords,
     invalidInboxRecords,
     mirrorCount,
@@ -143,6 +225,8 @@ function args(argv) {
 async function main() {
   const options = args(process.argv.slice(2));
   const report = inspectDurableState(path.resolve(options.dataDir || defaultDataDir()));
+  // Read-only on the queue: a closed listener doesn't prove no app owns the profile, and the
+  // engine already drops stale sync frames when it reconnects (link.rs drop_stale_reconcile_frames).
   const listeningBefore = await listenerUp();
   const repair = options.repair ? await startIfNeeded(report) : null;
   const listening = repair?.started ?? listeningBefore;

@@ -17,20 +17,24 @@ function rule(selector) {
   return match[1];
 }
 
-test("the live explainability panel grows to fit all activity text and extends across the chat box when needed", () => {
+test("the live explainability panel spans the chat and keeps activity rows on one line", () => {
   const slot = rule(".thinking-slot");
   const thinking = rule(".thinking");
-  const workers = rule(".thinking-slot.has-workers");
+  const workers = rule(".thinking-slot.has-workers > .thinking");
   const text = rule(".thinking-text");
+  const row = rule(".activity-line");
+  const clippedText = rule(".activity-agent, .activity-task");
 
   assert.match(slot, /min-block-size:\s*56px/);
   assert.doesNotMatch(slot, /(^|[;\s])block-size:\s*56px/);
   assert.match(slot, /align-items:\s*flex-start/);
-  assert.match(workers, /align-items:\s*start/);
+  assert.match(workers, /width:\s*100%/);
   assert.match(thinking, /width:\s*fit-content/);
   assert.match(thinking, /max-width:\s*100%/);
   assert.doesNotMatch(text, /overflow:\s*(?:auto|scroll)/);
-  assert.match(text, /white-space:\s*normal/);
+  assert.match(row, /white-space:\s*nowrap/);
+  assert.match(clippedText, /text-overflow:\s*ellipsis/);
+  assert.match(rule(".activity-task .typed"), /white-space:\s*inherit/);
 });
 
 test("explainability slot floor grows monotonically while active and resists shrink jitter", () => {

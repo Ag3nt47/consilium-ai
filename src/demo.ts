@@ -7,7 +7,7 @@
 // state; `settings=1` opens Settings; `long=5000` puts that many invented earlier messages in
 // front of the script, to check a conversation the size a council reaches after days of work.
 // Nothing here touches the network or real conversations.
-import type { AgentInfo, ChatEvent, Conversation, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { AgentInfo, ChatEvent, Conversation, Council, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 
 const params = new URLSearchParams(location.search);
 // `scene=build` swaps in a six-AI council building an app together (the README's animated demo).
@@ -292,6 +292,18 @@ let demoLocalModels = [
   { id: "qwen", name: "Qwen", model: "qwen2.5-coder:3b", runner: "ollama", host: null as string | null },
 ];
 
+let demoLocalAiPreferences: Pick<Council, "local_ai_favorite" | "local_ai_fallback_order"> = {};
+
+function demoCouncil(): Council {
+  return {
+    members: isBuild ? ALL : ["gpt", "claude"],
+    access: {},
+    default_workspace: "/projects",
+    default_access: "edit",
+    ...demoLocalAiPreferences,
+  };
+}
+
 export const demoApi = {
   modulesCatalog: async () => ({
     directory: "~/Library/Application Support/io.github.ag3nt47.consilium/modules",
@@ -417,46 +429,19 @@ export const demoApi = {
     recommended_parallel_agents: 3,
     agents: { gpt: 6, claude: 11 },
   }),
-  wifiStatus: async () => ({ connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400 }),
-  securityScanStatus: async () => ({
-    installed: false,
-    verified: false,
-    tool_path: "~/Library/Application Support/Consilium/security/zero-breach/zero-breach-toolkit.py",
-    enabled: true,
-    interval_hours: 168,
-    auto_remove_malicious_extensions: true,
-    running: false,
-    last_started_ms: 0,
-    last_finished_ms: 0,
-    last_exit_code: null,
-    last_summary: "",
-    last_report: null,
-    paused_reason: "Waiting for the approved Zero Breach install.",
+  wifiStatus: async () => ({
+    connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400,
+    ethernet: { connected: true, link_mbps: 1000 },
   }),
-  securityScanSave: async (settings: {
-    enabled: boolean;
-    interval_hours: number;
-    auto_remove_malicious_extensions?: boolean;
-  }) => ({
-    installed: false,
-    verified: false,
-    tool_path: "~/Library/Application Support/Consilium/security/zero-breach/zero-breach-toolkit.py",
-    auto_remove_malicious_extensions: true,
-    ...settings,
-    running: false,
-    last_started_ms: 0,
-    last_finished_ms: 0,
-    last_exit_code: null,
-    last_summary: "",
-    last_report: null,
-    paused_reason: settings.enabled ? "Waiting for the approved Zero Breach install." : "Background scans are off.",
-  }),
-  securityScanRun: async () => { throw new Error("Zero Breach isn't installed in the demo"); },
   setMember: async () => undefined,
   setAccess: async () => undefined,
   setWorkspace: async () => conversations[0],
   pickFolder: async () => null,
-  getCouncil: async () => ({ members: isBuild ? ALL : ["gpt", "claude"], access: {}, default_workspace: "/projects", default_access: "edit" as const }),
+  getCouncil: async () => demoCouncil(),
+  setLocalAiPreferences: async (favorite: string | null, order: string[]) => {
+    demoLocalAiPreferences = { local_ai_favorite: favorite, local_ai_fallback_order: order };
+    return demoCouncil();
+  },
   setDefaultAccess: async () => undefined,
   setDefaultWorkspace: async () => "/projects",
   getMemory: async () => "- The human prefers short, direct answers (Claude, 2026-11-14)\n- Thumbnails are immutable per image id (ChatGPT, 2026-11-14)\n",
@@ -469,6 +454,7 @@ export const demoApi = {
   previewAttachment: async () => { throw new Error("Attachment previews are not available in the browser demo"); },
   openApp: async () => undefined,
   runCommand: async () => { throw new Error("Run works in the app, not the demo"); },
+  runEditedCommand: async () => { throw new Error("Run edited works in the app, not the demo"); },
   pickFiles: async () => [],
   setResetForecast: async () => undefined,
   setAutoContinue: async () => undefined,
@@ -648,7 +634,7 @@ export const demoApi = {
   releaseCheckRequested: async () => false,
   requestPeerUpdate: async () => 0,
   projectTree: async (_workspace: string | null, path?: string) =>
-    path
+    path && path !== _workspace
       ? [{ name: "src", path: `${path}/src`, repo: false, github: null, has_children: true, worktrees: [] }]
       : [
           { name: "consilium-ai", path: "/demo/consilium-ai", repo: true, github: "demo/consilium-ai", has_children: true, worktrees: ["/demo/consilium-fix"] },
@@ -659,6 +645,15 @@ export const demoApi = {
     { path: "/demo/consilium-ai", github: "demo/consilium-ai" },
     { path: "/demo/glass-tv", github: "demo/glass-tv" },
   ],
+  githubAccountProjects: async () => [
+    { path: "/demo/consilium-ai", github: "demo/consilium-ai", branch: "main" },
+    { path: "/demo/glass-tv", github: "demo/glass-tv", branch: "main" },
+    { path: null, github: "demo/remote-project", branch: "main" },
+  ],
+  githubProjectCi: async (github: string, branch: string) => ({
+    project: github, path: `https://github.com/${github}`, branch, commit: "9a2f1b0",
+    state: "pass", failed: [], runs: 2, url: null, detail: null, checked_at: Date.now(),
+  }),
   ciStatusOf: async (_workspace: string, paths: string[]) =>
     paths.map((path, i) => ({
       project: path.split("/").pop() ?? path, path, branch: "main", commit: i ? "4c1d2e9" : "9a2f1b0",

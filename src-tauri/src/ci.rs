@@ -78,13 +78,19 @@ fn run(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
     run_with_timeout(program, dir, args, GH_TIMEOUT)
 }
 
-fn run_with_timeout(program: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+fn quiet_command(program: &Path) -> Command {
     let mut command = Command::new(program);
+    command.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    command
+}
+
+fn run_with_timeout(program: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut command = quiet_command(program);
     let mut child = command
         .current_dir(dir)
         .args(args)
@@ -92,7 +98,6 @@ fn run_with_timeout(program: &Path, dir: &Path, args: &[&str], timeout: Duration
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -117,6 +122,24 @@ fn run_with_timeout(program: &Path, dir: &Path, args: &[&str], timeout: Duration
         let err = String::from_utf8_lossy(&out.stderr);
         Err(err.lines().next().unwrap_or("gh failed").trim().chars().take(160).collect())
     }
+}
+
+pub(crate) async fn github_output(data: &Path, args: &[&str]) -> Result<String, String> {
+    let gh = gh().ok_or("Install and sign in to the GitHub CLI.")?;
+    let mut command = tokio::process::Command::from(quiet_command(&gh));
+    command
+        .current_dir(data)
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(GH_TIMEOUT, command.output())
+        .await
+        .map_err(|_| "GitHub did not answer in time.")?
+        .map_err(|_| "Could not start the GitHub CLI.")?;
+    if !output.status.success() {
+        return Err("GitHub could not complete the request. Check the connection and GitHub CLI sign-in.".into());
+    }
+    String::from_utf8(output.stdout).map_err(|_| "GitHub returned an invalid response.".into())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -214,14 +237,7 @@ fn fetch(dir: &Path) -> CiStatus {
         }
     };
     let runs = newest_commit(&all);
-    status.state = summarize(&runs).into();
-    status.runs = runs.len();
-    status.commit = runs.first().map(|r| r.head_sha.chars().take(7).collect());
-    status.url = runs
-        .iter()
-        .find(|r| summarize(&[r]) == "fail")
-        .or(runs.first())
-        .map(|r| r.url.clone());
+    apply_run_summary(&mut status, &runs);
     if status.state == "fail" {
         for r in runs.iter().filter(|r| summarize(&[r]) == "fail") {
             let id = r.database_id.to_string();
@@ -239,6 +255,46 @@ fn fetch(dir: &Path) -> CiStatus {
         }
     }
     status
+}
+
+fn apply_run_summary(status: &mut CiStatus, runs: &[&Run]) {
+    status.state = summarize(runs).into();
+    status.runs = runs.len();
+    status.commit = runs.first().map(|run| run.head_sha.chars().take(7).collect());
+    status.url = runs.iter().find(|run| summarize(&[run]) == "fail")
+        .or(runs.first()).map(|run| run.url.clone());
+}
+
+pub async fn github_project_status(data: &Path, github: &str, branch: &str) -> Result<CiStatus, String> {
+    if !crate::project_tree::valid_slug(github) {
+        return Err("Invalid GitHub repository name.".into());
+    }
+    let mut status = CiStatus {
+        project: github.into(),
+        path: format!("https://github.com/{github}"),
+        branch: branch.into(),
+        commit: None,
+        state: "error".into(),
+        failed: Vec::new(),
+        runs: 0,
+        url: None,
+        detail: None,
+        checked_at: now_ms(),
+    };
+    let branch_arg = format!("--branch={branch}");
+    let json = github_output(data, &[
+        "run", "list", "--repo", &format!("github.com/{github}"), &branch_arg,
+        "--limit", "20", "--json", "databaseId,status,conclusion,headSha,workflowName,url",
+    ]).await;
+    match json.and_then(|answer| serde_json::from_str::<Vec<Run>>(&answer).map_err(|e| e.to_string())) {
+        Ok(all) => {
+            let runs = newest_commit(&all);
+            apply_run_summary(&mut status, &runs);
+            status.failed.extend(runs.iter().filter(|run| summarize(&[run]) == "fail").map(|run| run.workflow_name.clone()));
+        }
+        Err(detail) => status.detail = Some(detail),
+    }
+    Ok(status)
 }
 
 /// The project's checks, read from GitHub if the last read is older than a minute.

@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "optimus-status",
+  "name": "Optimus",
+  "version": "0.1.0",
+  "description": "Check the status of an existing Optimus installation and find the official GitHub releases.",
+  "connector": {
+    "adapter": "optimus"
+  },
+  "actions": [
+    {
+      "id": "inspect-status",
+      "name": "Inspect status",
+      "description": "Report the detected Optimus version and whether it is running.",
+      "prompt": "Use the supplied Optimus connector status. Report whether it is detected and running and give the installed version when available. The official releases are at https://github.com/Ag3nt47/Optimus/releases/latest. Keep inspection read-only."
+    }
+  ]
+}
