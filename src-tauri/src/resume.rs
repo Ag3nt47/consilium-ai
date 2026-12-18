@@ -27,6 +27,10 @@ pub struct Dispatch {
     pub seq: u64,
     #[serde(default)]
     peer_receipt: bool,
+    /// An unanswered request recovered across a stopped turn needs its own reply, even if it
+    /// was sent from the desktop and a later desktop request has already arrived.
+    #[serde(default)]
+    recovered: bool,
 }
 
 impl From<&crate::store::Event> for Dispatch {
@@ -34,13 +38,17 @@ impl From<&crate::store::Event> for Dispatch {
         let peer_receipt = event.sender == "human" && event.via.is_some()
             && event.source_event.is_some() && event.trigger.is_some()
             && crate::signal_chat::signal_text::command_outcome(event).is_some();
-        Self { id: event.id.clone(), seq: event.seq, peer_receipt }
+        Self { id: event.id.clone(), seq: event.seq, peer_receipt, recovered: false }
     }
 }
 
 impl Dispatch {
     pub(crate) fn is_peer_receipt(&self) -> bool {
         self.peer_receipt
+    }
+
+    pub(crate) fn requires_exact_reply(&self, events: &[crate::store::Event]) -> bool {
+        self.recovered || self.comes_from_signal(events)
     }
 
     /// Follow exact earlier journal links, including the suggestion behind a command receipt.
@@ -158,19 +166,26 @@ impl Pending {
         }
     }
 
-    /// Restores a Signal message committed to chat before its dispatch was written into the turn.
+    /// Restores unfinished exact dispatches from a previous live turn and any unanswered human
+    /// requests after a stopped cursor. Ordinary live desktop turns still coalesce their work.
     /// Previously admitted requests stay admitted even if their worker finished or passed.
-    pub(crate) fn recover_signal_dispatches(
+    pub(crate) fn recover_dispatches(
         &mut self,
         events: &[crate::store::Event],
         previous: Option<&Self>,
         accepts: impl Fn(&crate::store::Event, &str, bool) -> bool,
     ) -> bool {
+        let recovering_stopped = previous.is_some_and(|pending| pending.stopped);
         if let Some(stopped) = previous.filter(|pending| pending.stopped) {
             // Stop cancels everything through its late-scan cursor, but a new turn still owes
             // scoped requests filed after that cursor. Never inherit the stopped worker's queue.
             let cursor = stopped.after.or(stopped.dispatch_start).unwrap_or(0);
             self.dispatch_start = Some(cursor);
+            for dispatch in self.dispatches.values_mut().flatten() {
+                if dispatch.seq > cursor {
+                    dispatch.recovered = true;
+                }
+            }
         }
         let previous = previous.filter(|pending| !pending.stopped);
         if let Some(previous) = previous {
@@ -185,13 +200,13 @@ impl Pending {
             .collect();
         let mut recovered = false;
         if let Some(previous) = previous {
-            // A previous live turn can leave both queued and not-yet-admitted Signal work.
+            // A previous live turn can leave queued exact dispatches and not-yet-admitted Signal work.
             // Restore its unfinished queue while keeping consumed dispatches in the ledger.
             for (agent, queue) in &previous.dispatches {
                 for dispatch in queue {
                     let Some(event) = events.iter().find(|event| event.id == dispatch.id) else { continue; };
                     if accepts(event, agent, true) && !answered.contains(&(agent.as_str(), dispatch.id.as_str()))
-                        && dispatch.comes_from_signal(events)
+                        && dispatch.requires_exact_reply(events)
                     {
                         recovered |= self.insert_dispatch(agent, dispatch);
                     }
@@ -200,10 +215,12 @@ impl Pending {
         }
         for event in events.iter().filter(|event| {
             event.seq > start && event.sender == "human" && event.kind == "message"
-                && (event.signal_group.is_some() || event.trigger.is_some())
+                && (recovering_stopped || event.signal_group.is_some() || event.trigger.is_some())
         }) {
-            let dispatch = Dispatch::from(event);
-            if !dispatch.comes_from_signal(events) {
+            let mut dispatch = Dispatch::from(event);
+            if recovering_stopped {
+                dispatch.recovered = true;
+            } else if !dispatch.comes_from_signal(events) {
                 continue;
             }
             for agent in &event.to {
@@ -221,7 +238,8 @@ impl Pending {
 
     fn insert_dispatch(&mut self, agent: &str, dispatch: &Dispatch) -> bool {
         let queue = self.dispatches.entry(agent.into()).or_default();
-        if queue.iter().any(|queued| queued.id == dispatch.id) {
+        if let Some(queued) = queue.iter_mut().find(|queued| queued.id == dispatch.id) {
+            queued.recovered |= dispatch.recovered;
             return false;
         }
         let index = queue.iter().position(|queued| queued.seq > dispatch.seq).unwrap_or(queue.len());
@@ -747,9 +765,9 @@ mod tests {
 
         // An explicitly authorized older dispatch, such as a verified deferred receipt, stays
         // queued. It must not lower the stopped cursor and revive unrelated canceled requests.
-        assert!(successor.recover_signal_dispatches(&events, Some(&stopped), |_, _, _| true));
+        assert!(successor.recover_dispatches(&events, Some(&stopped), |_, _, _| true));
         assert_eq!(successor.dispatch_start, Some(at_stop.seq));
-        assert!(!successor.recover_signal_dispatches(&events, None, |_, _, _| true));
+        assert!(!successor.recover_dispatches(&events, None, |_, _, _| true));
         let queued: Vec<_> = successor.dispatches["gpt"].iter().map(|dispatch| dispatch.id.as_str()).collect();
         assert_eq!(queued, vec![explicit.id.as_str(), late.id.as_str()]);
         let _ = std::fs::remove_dir_all(dir);
@@ -900,7 +918,7 @@ mod tests {
         let path = temp();
         let journal = Journal::load(path.clone());
         let mut pending = Pending::new("active", vec!["gpt".into()], 1);
-        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true };
+        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true, recovered: false };
         pending.dispatches.insert("gpt".into(), VecDeque::from([receipt]));
         journal.begin(pending.clone());
         let legacy = serde_json::from_str::<HashMap<String, Pending>>(&std::fs::read_to_string(&path).unwrap()).unwrap();

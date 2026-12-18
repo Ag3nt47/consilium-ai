@@ -1079,12 +1079,12 @@ impl Engine {
             if let Some(snapshot) = &stopped_snapshot {
                 let events = snapshot.events.as_deref()
                     .ok_or("Could not recover the stopped cursor: the conversation is missing")?;
-                (_, recovered_stopped) = self.recover_signal_dispatches_in(
+                (_, recovered_stopped) = self.recover_dispatches_in(
                     &mut pending, Some(previous), Some(cursor), events,
                     &snapshot.stopped_receipts, &snapshot.mine,
                 );
             } else {
-                self.recover_signal_dispatches(&mut pending, Some(previous), Some(cursor))?;
+                self.recover_dispatches(&mut pending, Some(previous), Some(cursor))?;
             }
         }
         let previous_turn = previous.as_ref().map(|previous| previous.turn.as_str()).or(handoff.map(|owner| owner.turn));
@@ -1218,7 +1218,7 @@ impl Engine {
         let (late, last) = self.sent_elsewhere(&conv, cursor);
         let next = self.pending_for_messages(&conv, &late, pending.rounds);
         if next.targets.is_empty() || (late.iter().any(|m| self.answered(&conv, m.seq))
-            && !self.has_unanswered_signal_dispatches(&next))
+            && !self.has_unanswered_exact_dispatches(&next))
         {
             self.journal.finish(&conv, &pending.turn);
             return;
@@ -1575,16 +1575,16 @@ impl Engine {
         pending
     }
 
-    /// The previous worker can finish its own response after a newly queued Signal request.
+    /// The previous worker can finish its own response after a newly queued exact request.
     /// A later unrelated response cannot prove that the queued request was answered.
-    fn has_unanswered_signal_dispatches(&self, pending: &Pending) -> bool {
+    fn has_unanswered_exact_dispatches(&self, pending: &Pending) -> bool {
         let events = self.store.load(&pending.conversation).unwrap_or_default();
-        Self::has_unanswered_signal_dispatches_in(pending, &events)
+        Self::has_unanswered_exact_dispatches_in(pending, &events)
     }
 
-    fn has_unanswered_signal_dispatches_in(pending: &Pending, events: &[Event]) -> bool {
+    fn has_unanswered_exact_dispatches_in(pending: &Pending, events: &[Event]) -> bool {
         pending.dispatches.iter().any(|(agent, queue)| queue.iter().any(|dispatch| {
-            dispatch.comes_from_signal(events) && !events.iter().any(|event| {
+            dispatch.requires_exact_reply(events) && !events.iter().any(|event| {
                 event.seq > dispatch.seq && event.sender == *agent && event.kind == "message"
                     && event.trigger.as_deref() == Some(dispatch.id.as_str())
             })
@@ -1956,7 +1956,7 @@ don't repeat changes that are already made.",
             // Keep the turn table locked from the repair snapshot until begin. A local send
             // already in progress joins the resulting Council, and cross-process appends beyond
             // this snapshot remain visible to the watcher.
-            let cursor = match self.recover_signal_dispatches(&mut p, None, None) {
+            let cursor = match self.recover_dispatches(&mut p, None, None) {
                 Ok(cursor) => cursor,
                 Err(error) => {
                     eprintln!("couldn't recover saved council dispatches: {error}");
@@ -2003,20 +2003,17 @@ don't repeat changes that are already made.",
             drop(lock);
             return Ok(());
         };
-        let (late, last) = Self::sent_elsewhere_with_mine(events, cursor, &snapshot.mine);
-        let mut next = self.pending_for_messages_in(&conversation, &late, pending.rounds, events, Some(&snapshot.stopped_receipts));
-        if next.targets.is_empty()
-            || (late.iter().any(|message| Self::answered_in(events, message.seq))
-                && !Self::has_unanswered_signal_dispatches_in(&next, events))
-        {
+        let last = events.last().map_or(cursor, |event| event.seq.max(cursor));
+        let mut next = Pending::new(&conversation, vec![], pending.rounds);
+        let (_, recovered) = self.recover_dispatches_in(
+            &mut next, Some(&pending), Some(last), events, &snapshot.stopped_receipts, &snapshot.mine,
+        );
+        if next.targets.is_empty() {
             self.journal.finish_checked(&conversation, &pending.turn).map_err(|error| error.to_string())?;
             drop(lock);
             return Ok(());
         }
 
-        let (_, recovered) = self.recover_signal_dispatches_in(
-            &mut next, Some(&pending), Some(last), events, &snapshot.stopped_receipts, &snapshot.mine,
-        );
         let host = (self.make_host)(self, &next);
         let handoff = TurnHandoff { turn: &pending.turn, stopped: true };
         self.journal.begin_scoped(next.clone(), Some(&pending.turn), Some(handoff))
@@ -2031,7 +2028,7 @@ don't repeat changes that are already made.",
         Ok(())
     }
 
-    fn recover_signal_dispatches(
+    fn recover_dispatches(
         &self,
         pending: &mut Pending,
         previous: Option<&Pending>,
@@ -2045,7 +2042,7 @@ don't repeat changes that are already made.",
         let events = self.store.load(&conversation)?;
         let (cursor, recovered) = {
             let mine = self.mine.lock().unwrap();
-            self.recover_signal_dispatches_in(pending, previous, through, &events, &stopped_receipts, &mine)
+            self.recover_dispatches_in(pending, previous, through, &events, &stopped_receipts, &mine)
         };
         if recovered {
             let _ = crate::waiting::clear_conversation(self.store.dir(), &conversation);
@@ -2053,7 +2050,7 @@ don't repeat changes that are already made.",
         Ok(cursor)
     }
 
-    fn recover_signal_dispatches_in(
+    fn recover_dispatches_in(
         &self, pending: &mut Pending, previous: Option<&Pending>, through: Option<u64>,
         events: &[Event], stopped_receipts: &HashSet<String>, mine: &HashSet<String>,
     ) -> (u64, bool) {
@@ -2065,7 +2062,7 @@ don't repeat changes that are already made.",
             events
         };
         let off = crate::switched::off(self.store.dir(), &pending.conversation);
-        let recovered = pending.recover_signal_dispatches(events, previous, |event, agent, already_dispatched| {
+        let recovered = pending.recover_dispatches(events, previous, |event, agent, already_dispatched| {
             !stopped_receipts.contains(&event.id) && (already_dispatched || !mine.contains(&event.id))
                 && self.config.is_member(agent) && !off.iter().any(|id| id == agent)
         });
@@ -3834,6 +3831,67 @@ mod tests {
         let replies: Vec<_> = events.iter().filter(|event| event.sender == "gpt" && event.kind == "message")
             .map(|event| event.trigger.as_deref()).collect();
         assert_eq!(replies, vec![Some(second.id.as_str()), Some(third.id.as_str()), Some(fourth.id.as_str())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_desktop_admission_is_recovered_by_the_next_desktop_request() {
+        verify_failed_desktop_admission_recovery(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_desktop_join_cannot_replace_the_recovered_stopped_requests() {
+        verify_failed_desktop_admission_recovery(true).await;
+    }
+
+    async fn verify_failed_desktop_admission_recovery(join_third: bool) {
+        let (dir, fixture, stopped, late_signal) = stopped_signal_cursor_fixture();
+        let conversation = stopped.conversation.clone();
+        fixture.store.retract(&conversation, &late_signal.id).unwrap();
+        let gate = GateEcho::new();
+        let app = manual_echo_engine(&dir, gate.clone());
+        let saved = app.journal.pending(&conversation).unwrap();
+        assert!(saved.stopped);
+
+        // Persist an ordinary request in the chat but fail the stopped recovery snapshot.
+        // The durable predecessor must survive, and the failed local request must be eligible
+        // for the next successful turn instead of staying below its new watcher cursor.
+        let receipts = app.store.dir().join(format!("{conversation}.stopped-peer-receipts.json"));
+        std::fs::create_dir(&receipts).unwrap();
+        let targets = vec!["gpt".into()];
+        assert!(app.send(&conversation, "Desktop A", targets.clone(), 1).is_err());
+        assert!(!app.busy(&conversation));
+        assert_eq!(app.journal.pending(&conversation), Some(saved.clone()));
+        let first = app.store.load(&conversation).unwrap().into_iter()
+            .find(|event| event.sender == "human" && event.text == "Desktop A").unwrap();
+        assert!(!app.mine.lock().unwrap().contains(&first.id));
+        std::fs::remove_dir(&receipts).unwrap();
+
+        let second = app.send(&conversation, "Desktop B", targets.clone(), 1).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
+        let events = app.store.load(&conversation).unwrap();
+        let successor = app.journal.pending(&conversation).unwrap();
+        assert_ne!(successor.turn, saved.turn);
+        let queue = &successor.dispatches["gpt"];
+        assert_eq!(queue.iter().map(|dispatch| dispatch.id.as_str()).collect::<Vec<_>>(),
+            vec![first.id.as_str(), second.id.as_str()]);
+        assert!(queue.iter().all(|dispatch| dispatch.requires_exact_reply(&events)));
+
+        // A further ordinary join must not coalesce away an exact recovered predecessor.
+        let third = join_third.then(|| app.send(&conversation, "Desktop C", targets, 1).unwrap());
+        gate.release.notify_one();
+        let mut requests = vec![&first, &second];
+        requests.extend(third.iter());
+        until_scoped_replies_settled(&app, &conversation, &requests).await;
+        let events = app.store.load(&conversation).unwrap();
+        let replies: Vec<_> = events.iter().filter(|event| event.sender == "gpt" && event.kind == "message")
+            .collect();
+        assert_eq!(replies.len(), requests.len());
+        for (reply, request) in replies.iter().zip(requests) {
+            assert_eq!(reply.trigger.as_deref(), Some(request.id.as_str()));
+            let expected = format!("heard: {}", request.text);
+            assert!(reply.text.ends_with(expected.as_str()), "wrong request reached the provider");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
