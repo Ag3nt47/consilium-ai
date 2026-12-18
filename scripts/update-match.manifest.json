@@ -16,12 +16,18 @@
   "pendingPorts": {
     "frontend": {
       "src/App.tsx": {
-        "maxMatches": 2,
+        "maxMatches": 3,
         "task": "#2469",
-        "reason": "The first window controller uses the native macOS Accessibility picker and adapter. Windows and Linux are pending."
+        "reason": "Native human-approved window controllers on macOS and Windows; Linux is pending."
       }
     },
-    "backend": {}
+    "backend": {
+      "src-tauri/src/computer_control.rs": {
+        "maxChecks": 10,
+        "task": "#2469",
+        "reason": "Native macOS Accessibility and Windows UI Automation adapters; Linux is pending."
+      }
+    }
   },
   "frontend": {
     "src/App.tsx": {
@@ -92,7 +98,7 @@
       "src-tauri/src/project_workspace.rs": 3,
       "src-tauri/src/localpower.rs": 11,
       "src-tauri/src/projects.rs": 1,
-      "src-tauri/src/prompt.rs": 3,
+      "src-tauri/src/prompt.rs": 4,
       "src-tauri/src/reaper.rs": 11,
       "src-tauri/src/repo.rs": 1,
       "src-tauri/src/restart.rs": 19,
@@ -132,7 +138,7 @@
       "src-tauri/src/claude_resets.rs": "Platform subprocess handling.",
       "src-tauri/src/cli.rs": "OS shell quoting, terminal path handling, and native update-helper dispatch.",
       "src-tauri/src/command_outcomes.rs": "Command outcome tests select a harmless command for the local shell.",
-      "src-tauri/src/computer_control.rs": "Human-approved window control via macOS Accessibility. Windows and Linux return an unavailable result while #2469 ports are pending.",
+      "src-tauri/src/computer_control.rs": "Human-approved window control via macOS Accessibility and Windows UI Automation; Linux returns an unavailable result while #2469 remains pending.",
       "src-tauri/src/follow.rs": "Peer build matching: macOS release check, Windows installer download, Linux source build.",
       "src-tauri/src/hivemind_status.rs": "Windows uses GetProcessTimes for precise process creation time. macOS and Linux use sysinfo process start time.",
       "src-tauri/src/lib.rs": "OS startup modules, per-profile single-instance activation, startup receipts, global shortcut modifier, and window close/reopen.",
@@ -152,7 +158,7 @@
       "src-tauri/src/project_workspace.rs": "Cross-platform confined file previews, with a scoped WebView2 frame-navigation adapter.",
       "src-tauri/src/localpower.rs": "Local model server start/stop: process groups and launcher ownership checks on Unix, process trees on Windows.",
       "src-tauri/src/projects.rs": "Platform subprocess flags.",
-      "src-tauri/src/prompt.rs": "OS shell tag and elevation capability prompt.",
+      "src-tauri/src/prompt.rs": "OS shell tag, elevation capability and the Windows native empty-edit typing constraint.",
       "src-tauri/src/reaper.rs": "Per-OS child process reaping.",
       "src-tauri/src/repo.rs": "Platform subprocess flags.",
       "src-tauri/src/restart.rs": "OS-native relaunch and update-handoff helpers.",

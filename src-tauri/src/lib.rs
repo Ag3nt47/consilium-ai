@@ -1634,7 +1634,7 @@ async fn run_command(state: State<'_, AppState>, id: String, event_id: String, i
 #[tauri::command]
 async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
     if !computer_control::AVAILABLE {
-        return Err("Window control is available on macOS.".into());
+        return Err("Window control is available on Windows and macOS.".into());
     }
     if window.label() != "main" {
         return Err("Review window requests in the main Consilium window.".into());

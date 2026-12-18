@@ -106,7 +106,7 @@ import {
 } from "./explainability-layout.mjs";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
-const WINDOW_CONTROL = OS === "mac" && IN_APP;
+const WINDOW_CONTROL = (OS === "mac" || OS === "windows") && IN_APP;
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
@@ -785,7 +785,7 @@ function commandRunHint(code: string): string {
     : "Run this now in the project folder. The output goes back to the AI that suggested it.";
 }
 
-/** A single, locally requested input or screenshot operation. It never exposes an Auto-run button. */
+/** A single, locally requested action on a selected window. It never exposes an Auto-run button. */
 function ComputerControlBox({ event, fence, index, actions }: { event: ChatEvent; fence: Fence; index: number; actions?: ControlActions }) {
   const key = `${event.id}#${index}`;
   const label = computerControlLabel(fence.code);
@@ -803,7 +803,7 @@ function ComputerControlBox({ event, fence, index, actions }: { event: ChatEvent
           ) : actions ? (
             <>
               <button type="button" className="btn small-btn approve" disabled={running} onClick={() => actions.allow(event.id, index)}
-                title="Choose an app, then confirm the window in the macOS dialog.">
+                title="Choose a window, then confirm the action in the native dialog.">
                 {running ? "Reviewing…" : "Choose window…"}
               </button>
               <button type="button" className="btn small-btn deny" disabled={running} onClick={() => actions.deny(event.id, index, event.sender)}>
@@ -1069,7 +1069,7 @@ function TrayControl({ item, controls }: {
       <div className="computer-control-summary"><strong>{label.title}</strong><span>{label.detail}</span></div>
       <span className="request-actions">
         <button type="button" className="btn small-btn approve" disabled={running} onClick={() => controls.allow(item.event.id, item.index)}
-          title="Choose an app, then confirm the window in the macOS dialog.">
+          title="Choose a window, then confirm the action in the native dialog.">
           {running ? "Reviewing…" : "Choose window…"}
         </button>
         <button type="button" className="btn small-btn deny" disabled={running} onClick={() => controls.deny(item.event.id, item.index, item.event.sender)}>
