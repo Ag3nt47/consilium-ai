@@ -103,6 +103,7 @@ mod watchdog_sleep;
 mod usage;
 mod claude_resets;
 mod switched;
+mod hivemind_status;
 mod waiting;
 pub mod wallpaper;
 mod worktree;
@@ -546,6 +547,18 @@ fn chat_auto_run(state: State<AppState>, conversation: String) -> bool {
     auto_run::is_on(state.engine.store.dir(), &conversation)
 }
 
+/// Gives an already-enabled Auto-run chat another chance to approve an ordinary request.
+///
+/// The window calls this when it actually sees a pending local request. That closes the small
+/// race where the answer reaches the window after startup catch-up ran, or while the turn that
+/// produced it is still winding down. `auto_continue` replays durable approval receipts, so
+/// repeated calls are harmless and human-only/install/elevation requests remain manual.
+#[tauri::command]
+fn recheck_chat_auto_run(state: State<AppState>, conversation: String) {
+    // The GUI owns this check, even if a terminal process currently holds the turn lease.
+    state.engine.schedule_auto_run_recheck(&conversation);
+}
+
 /// The AIs switched off in one conversation.
 #[tauri::command]
 fn switched_off(state: State<AppState>, conversation: String) -> Vec<String> {
@@ -934,11 +947,12 @@ async fn send_message(
     interrupt: Option<bool>,
     attachments: Option<Vec<attach::Attachment>>,
     use_local_fallback: Option<bool>,
+    request_key: Option<String>,
 ) -> Result<Event, String> {
     // `interrupt` is accepted from older UIs and ignored: sending never interrupts.
     let _ = interrupt;
     state.engine.send_from_composer(
-        &id, &text, attachments.unwrap_or_default(), targets, rounds, use_local_fallback.unwrap_or(false),
+        &id, &text, attachments.unwrap_or_default(), targets, rounds, use_local_fallback.unwrap_or(false), request_key.as_deref(),
     )
 }
 
@@ -2072,6 +2086,15 @@ fn system_pressure() -> pressure::SystemPressure {
     pressure::sample()
 }
 
+/// Reads the cached local System Status process sample without refreshing OS processes.
+#[tauri::command]
+async fn process_inventory(window: tauri::WebviewWindow) -> Result<pressure::ProcessInventory, String> {
+    if window.label() != "main" {
+        return Err("Open the process inventory in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(pressure::process_inventory).await.map_err(|error| error.to_string())?
+}
+
 /// Samples Wi-Fi link quality (0-100%, red to green) for the bar under PC pressure.
 #[tauri::command]
 async fn wifi_status() -> Result<wifi::WifiStatus, String> {
@@ -2558,6 +2581,27 @@ pub fn run() {
                 });
             }
             app.manage(AppState { engine, transcription, live });
+            // Publishes this computer's busy state for heartbeats and writes hivemind-status.json
+            // (see `hivemind_status`). No link means no file, which readers treat as unknown.
+            {
+                let engine = app.state::<AppState>().engine.clone();
+                std::thread::spawn(move || {
+                    let mut writer = hivemind_status::Writer::default();
+                    loop {
+                        let local = hivemind_status::gather(&engine.store);
+                        hivemind_status::publish_local(local.state());
+                        if let (Some(link), Some(dir)) = (link_handle(), data_dir()) {
+                            let now = std::time::Instant::now();
+                            let at = hivemind_status::now_ms();
+                            let snap = hivemind_status::snapshot(&local, &link.hivemind_peers(), now, at);
+                            if let Err(e) = writer.write(&dir, &snap, now, at) {
+                                eprintln!("hivemind status: {e}");
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                });
+            }
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
             let history_emitter = emitter.clone();
@@ -2748,6 +2792,7 @@ pub fn run() {
             get_local_models,
             set_local_model_host,
             system_pressure,
+            process_inventory,
             wifi_status,
             messaging_status,
             signal_relay_status,
@@ -2790,6 +2835,7 @@ pub fn run() {
             set_ai_on,
             set_chat_auto_run,
             chat_auto_run,
+            recheck_chat_auto_run,
             switched_off,
             set_isolate_agents,
             set_auto_run_commands,

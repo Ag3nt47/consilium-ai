@@ -7,9 +7,10 @@
 // state; `settings=1` opens Settings; `long=5000` puts that many invented earlier messages in
 // front of the script, to check a conversation the size a council reaches after days of work.
 // Nothing here touches the network or real conversations.
-import type { AgentInfo, ChatEvent, Conversation, Council, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 
 const params = new URLSearchParams(location.search);
+let demoProcessGeneration = 0;
 // `scene=build` swaps in a six-AI council building an app together (the README's animated demo).
 export const demoScene = params.get("scene") === "build" ? "build" : "default";
 export const demoStep = Math.max(0, Math.min(demoScene === "build" ? 99 : 5, Number(params.get("step") ?? 99)));
@@ -429,6 +430,19 @@ export const demoApi = {
     recommended_parallel_agents: 3,
     agents: { gpt: 6, claude: 11 },
   }),
+  processInventory: async (): Promise<ProcessInventory> => ({
+    generation: ++demoProcessGeneration,
+    sampled_at_ms: Date.now(),
+    interval_ms: 2000,
+    io_scope: "disk_io",
+    processes: [
+      { pid: 101, parent_pid: 1, name: "Consilium", start_time_secs: 1794564000, cpu_percent: 2.4, cpu_interval_ms: 2000, memory_bytes: 178257920, io_read_bytes: 16384, io_write_bytes: 8192, io_interval_ms: 4000, status: "Run" },
+      { pid: 202, parent_pid: 101, name: "Local model server", start_time_secs: 1794564100, cpu_percent: 18.2, cpu_interval_ms: 2000, memory_bytes: 2147483648, io_read_bytes: 2097152, io_write_bytes: 0, io_interval_ms: 2000, status: "Run" },
+      { pid: 303, parent_pid: 1, name: "Background service", start_time_secs: 1794560000, cpu_percent: null, cpu_interval_ms: null, memory_bytes: 41943040, io_read_bytes: null, io_write_bytes: null, io_interval_ms: null, status: "Sleep" },
+      { pid: 315, parent_pid: 303, name: "Finished worker", start_time_secs: 1794564200, cpu_percent: null, cpu_interval_ms: null, memory_bytes: null, io_read_bytes: null, io_write_bytes: null, io_interval_ms: null, status: "Zombie" },
+      { pid: 404, parent_pid: null, name: "System process", start_time_secs: null, cpu_percent: null, cpu_interval_ms: null, memory_bytes: null, io_read_bytes: null, io_write_bytes: null, io_interval_ms: null, status: null },
+    ],
+  }),
   wifiStatus: async () => ({
     connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400,
     ethernet: { connected: true, link_mbps: 1000 },
@@ -617,6 +631,7 @@ export const demoApi = {
   // Calls the app gained after demo mode was written; harmless no-ops in the browser preview.
   chatAutoRun: async () => false,
   setChatAutoRun: async (_c: string, on: boolean) => on,
+  recheckChatAutoRun: async (_conversation: string) => undefined,
   switchedOff: async () => [] as string[],
   setAiOn: async () => [] as string[],
   setModel: async () => undefined,

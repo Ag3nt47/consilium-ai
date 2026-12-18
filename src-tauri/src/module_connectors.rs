@@ -55,6 +55,19 @@ struct AngeronaInstallation {
     runtime: Option<PathBuf>,
     process_paths: Vec<PathBuf>,
     version: Option<String>,
+    source: Option<AngeronaSourceCheckout>,
+}
+
+#[derive(Debug, Clone)]
+struct AngeronaSourceCheckout {
+    root: PathBuf,
+    runtime_version: Option<String>,
+}
+
+impl ConnectorStatus {
+    pub(crate) fn angerona_source_only(&self) -> bool {
+        self.adapter == ANGERONA && self.installed && self.executable.is_none()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -153,25 +166,32 @@ fn verified_portable_file(path: &Path, expected_size: u64, expected_digest: &[u8
 }
 
 fn angerona_status() -> ConnectorStatus {
-    let candidates = angerona_candidates();
-    let runtime = candidates
-        .iter()
-        .find_map(|entry| angerona_installation(entry.clone(), std::env::consts::OS)?.runtime);
-    let processes = process_inventory(runtime.as_deref());
-    angerona_status_with(candidates, &processes, std::env::consts::OS)
+    let installation = detect_angerona(angerona_candidates(), std::env::consts::OS);
+    let processes = process_inventory(installation.as_ref().and_then(|installed| installed.runtime.as_deref()));
+    angerona_status_for(installation, &processes, std::env::consts::OS)
 }
 
+#[cfg(test)]
 fn angerona_status_with(
-    mut candidates: Vec<PathBuf>,
+    candidates: Vec<PathBuf>,
     processes: &[ProcessObservation],
     platform: &str,
 ) -> ConnectorStatus {
+    angerona_status_for(detect_angerona(candidates, platform), processes, platform)
+}
+
+fn detect_angerona(mut candidates: Vec<PathBuf>, platform: &str) -> Option<AngeronaInstallation> {
     deduplicate_paths(&mut candidates);
     // Candidate roots are fixed in this adapter. The manifest cannot add a launcher, package root,
-    // update endpoint, or process name.
-    let installation = candidates
-        .into_iter()
-        .find_map(|entry| angerona_installation(entry, platform));
+    // update endpoint, or process name. Protected Windows entries always come before source evidence.
+    candidates.into_iter().find_map(|entry| angerona_installation(entry, platform))
+}
+
+fn angerona_status_for(
+    installation: Option<AngeronaInstallation>,
+    processes: &[ProcessObservation],
+    platform: &str,
+) -> ConnectorStatus {
     let running = installation
         .as_ref()
         .is_some_and(|installed| angerona_running(installed, processes, platform));
@@ -183,7 +203,8 @@ fn angerona_status_with(
     } else {
         "not_installed"
     };
-    let supported_updates = if platform == "windows" {
+    let source = installation.as_ref().and_then(|installed| installed.source.as_ref());
+    let supported_updates = if platform == "windows" && source.is_none() {
         vec![
             "Signed Angerona releases through the protected installed updater".into(),
             "Curated defensive tools through Angerona's governed updater".into(),
@@ -202,27 +223,35 @@ fn angerona_status_with(
         version: installation
             .as_ref()
             .and_then(|installed| installed.version.clone()),
-        executable: installation
-            .as_ref()
+        executable: installation.as_ref().filter(|installed| installed.source.is_none())
             .map(|installed| installed.entry.display().to_string()),
-        supported_controls: vec![
-            "inspect-status".into(),
-            "open".into(),
-            "safe-stop".into(),
-            "review-updates".into(),
-        ],
-        supported_updates,
-        note: if installed {
-            "Controls are council workflows. Angerona retains its own STOP, update review, package custody, and activation safeguards."
+        supported_controls: if source.is_some() {
+            vec!["inspect-status".into()]
         } else {
-            "No supported Angerona installation entry was detected. Controls must not install Angerona or guess a launcher."
-        }
-        .into(),
+            vec!["inspect-status".into(), "open".into(), "safe-stop".into(), "review-updates".into()]
+        },
+        supported_updates,
+        note: if let Some(source) = source {
+            let source_version = installation.as_ref().and_then(|installed| installed.version.as_deref());
+            let runtime_evidence = match (source.runtime_version.as_deref(), source_version) {
+                (Some(runtime), Some(source)) if runtime != source => format!("Runtime distribution metadata reports v{runtime}, which differs from source v{source}."),
+                (Some(runtime), _) => format!("Runtime distribution metadata reports v{runtime}."),
+                (None, _) => "Runtime distribution version could not be established.".into(),
+            };
+            format!("Detected the supported source checkout at {}. The displayed version is source metadata. {runtime_evidence} This is read-only discovery; opening, stopping and update workflows remain held. Running is reported only for the observed source Python interpreter invoking Angerona.", source.root.display())
+        } else if installed {
+            "Controls are council workflows. Angerona retains its own STOP, update review, package custody, and activation safeguards.".into()
+        } else {
+            "No supported Angerona installation entry was detected. Controls must not install Angerona or guess a launcher.".into()
+        },
     }
 }
 
 fn angerona_installation(entry: PathBuf, platform: &str) -> Option<AngeronaInstallation> {
     if platform == "windows" {
+        if entry.file_name().is_some_and(|name| name.eq_ignore_ascii_case(OsStr::new("start-angerona.bat"))) {
+            return angerona_windows_source_installation(entry);
+        }
         if !ordinary_angerona_windows_file(&entry)
             || !entry
                 .parent()?
@@ -248,6 +277,7 @@ fn angerona_installation(entry: PathBuf, platform: &str) -> Option<AngeronaInsta
             entry,
             runtime: None,
             process_paths,
+            source: None,
         });
     }
 
@@ -265,7 +295,103 @@ fn angerona_installation(entry: PathBuf, platform: &str) -> Option<AngeronaInsta
         runtime: Some(runtime),
         process_paths: Vec::new(),
         version,
+        source: None,
     })
+}
+
+/// The source checkout is discovery evidence only. Its mutable batch and interpreter are never
+/// returned as executable authority, and all inputs are fixed descendants of the adapter root.
+fn angerona_windows_source_installation(entry: PathBuf) -> Option<AngeronaInstallation> {
+    let root = entry.parent()?.to_path_buf();
+    if !root.file_name()?.eq_ignore_ascii_case(OsStr::new("AngeronaSuite"))
+        || !ordinary_source_path(&root, &entry, true)
+    {
+        return None;
+    }
+    let project = root.join("pyproject.toml");
+    let package = root.join("src/angerona/__init__.py");
+    let module = root.join("src/angerona/__main__.py");
+    let runtime = root.join("venv").join("Scripts").join("pythonw.exe");
+    if [&project, &package, &module, &runtime].into_iter().any(|path| !ordinary_source_path(&root, path, true)) {
+        return None;
+    }
+    let version = angerona_source_version(&project)?;
+    let runtime_version = angerona_windows_source_runtime_version(&root);
+    Some(AngeronaInstallation {
+        entry,
+        runtime: Some(runtime),
+        process_paths: Vec::new(),
+        version: Some(version),
+        source: Some(AngeronaSourceCheckout { root, runtime_version }),
+    })
+}
+
+/// Refuse symlinks and reparse points throughout the source path, including its parents.
+fn ordinary_source_path(root: &Path, path: &Path, file: bool) -> bool {
+    if !root.is_absolute() || !path.starts_with(root) { return false; }
+    let Ok(canonical_root) = std::fs::canonicalize(root) else { return false };
+    let Ok(canonical_path) = std::fs::canonicalize(path) else { return false };
+    if !canonical_path.starts_with(&canonical_root) { return false; }
+    path.ancestors().enumerate().all(|(index, component)| {
+        std::fs::symlink_metadata(component).is_ok_and(|metadata| {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                // FILE_ATTRIBUTE_REPARSE_POINT includes junctions and other redirects.
+                if metadata.file_attributes() & 0x400 != 0 { return false; }
+            }
+            !metadata.file_type().is_symlink() && if index == 0 && file {
+                metadata.is_file()
+            } else {
+                metadata.is_dir()
+            }
+        })
+    })
+}
+
+/// The supported checkout has a static [project] name and version. Do not interpret TOML values
+/// as code or accept version evidence from any other table or package.
+fn angerona_source_version(project: &Path) -> Option<String> {
+    let text = String::from_utf8(bounded_regular_file(project, MAX_METADATA_BYTES)?).ok()?;
+    let mut in_project = false;
+    let mut name = None;
+    let mut version = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_project = line == "[project]";
+        } else if in_project {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let slot = match key.trim() {
+                "name" => &mut name,
+                "version" => &mut version,
+                _ => continue,
+            };
+            if slot.is_some() { return None; }
+            *slot = Some(value.trim().strip_prefix('"')?.strip_suffix('"')?);
+        }
+    }
+    if name != Some("angerona") { return None; }
+    stable_version(version?)
+}
+
+fn angerona_windows_source_runtime_version(root: &Path) -> Option<String> {
+    let packages = root.join("venv/Lib/site-packages");
+    if !ordinary_source_path(root, &packages, false) { return None; }
+    let entries = std::fs::read_dir(packages).ok()?.take(4097).collect::<Result<Vec<_>, _>>().ok()?;
+    if entries.len() > 4096 { return None; }
+    let mut versions = Vec::new();
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("angerona-") || !name.ends_with(".dist-info") { continue; }
+        let metadata = entry.path().join("METADATA");
+        if !ordinary_source_path(root, &metadata, true) { continue; }
+        if let Some(version) = dist_metadata_version(&metadata, "angerona") {
+            versions.push(version);
+        }
+    }
+    versions.sort();
+    versions.dedup();
+    (versions.len() == 1).then(|| versions.remove(0))
 }
 
 fn angerona_running(
@@ -273,7 +399,7 @@ fn angerona_running(
     processes: &[ProcessObservation],
     platform: &str,
 ) -> bool {
-    if platform == "windows" {
+    if platform == "windows" && installed.source.is_none() {
         return processes.iter().any(|process| {
             angerona_windows_process_name(&process.name)
                 && process.executable.as_ref().is_some_and(|executable| {
@@ -992,6 +1118,7 @@ fn angerona_candidates() -> Vec<PathBuf> {
                 candidates.push(root.join("Angerona.exe"));
             }
         }
+        candidates.push(PathBuf::from(r"D:\local-security-ai\AngeronaSuite").join("start-angerona.bat"));
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1201,6 +1328,25 @@ mod tests {
             format!("Metadata-Version: 2.4\nName: angerona\nVersion: {version}\n\n"),
         )
         .unwrap();
+        (launcher, runtime)
+    }
+
+    fn packaged_angerona_windows_source(root: &Path) -> (PathBuf, PathBuf) {
+        std::fs::create_dir_all(root).unwrap();
+        let checkout = std::fs::canonicalize(root).unwrap().join("AngeronaSuite");
+        let launcher = checkout.join("start-angerona.bat");
+        let runtime = checkout.join("venv").join("Scripts").join("pythonw.exe");
+        let package = checkout.join("src/angerona");
+        let metadata = checkout.join("venv/Lib/site-packages/angerona-1.15.1.dist-info/METADATA");
+        for dir in [runtime.parent().unwrap(), &package, metadata.parent().unwrap()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&launcher, b"fixture launcher, never executed").unwrap();
+        std::fs::write(&runtime, b"fixture interpreter, never executed").unwrap();
+        std::fs::write(package.join("__init__.py"), b"__version__ = '1.16.1'").unwrap();
+        std::fs::write(package.join("__main__.py"), b"fixture module").unwrap();
+        std::fs::write(checkout.join("pyproject.toml"), b"[project]\nname = \"angerona\"\nversion = \"1.16.1\"\n").unwrap();
+        std::fs::write(metadata, b"Metadata-Version: 2.4\nName: angerona\nVersion: 1.15.1\n\n").unwrap();
         (launcher, runtime)
     }
 
@@ -1441,13 +1587,14 @@ mod tests {
     fn angerona_live_status_is_internally_consistent() {
         let result = status("angerona").unwrap();
         assert_eq!(result.adapter, "angerona");
-        assert_eq!(result.installed, result.executable.is_some());
+        assert_eq!(result.installed, result.executable.is_some() || result.angerona_source_only());
         assert_eq!(result.running, result.state == "running");
         assert_eq!(result.installed, result.state != "not_installed");
-        assert!(result
-            .supported_controls
-            .iter()
-            .any(|control| control == "safe-stop"));
+        if result.angerona_source_only() {
+            assert_eq!(result.supported_controls, ["inspect-status"]);
+        } else {
+            assert!(result.supported_controls.iter().any(|control| control == "safe-stop"));
+        }
         println!("Angerona connector live status: {result:?}");
     }
 
@@ -1473,6 +1620,66 @@ mod tests {
             .supported_updates
             .iter()
             .any(|scope| scope.contains("Signed Angerona releases")));
+    }
+
+    #[test]
+    fn windows_angerona_source_is_status_only_and_reports_distinct_versions() {
+        let directory = temp_directory();
+        let (entry, runtime) = packaged_angerona_windows_source(&directory);
+        let source = angerona_status_with(vec![entry.clone()], &[], "windows");
+        assert_eq!(source.state, "installed");
+        assert_eq!(source.version.as_deref(), Some("1.16.1"));
+        assert!(source.angerona_source_only());
+        assert_eq!(source.executable, None);
+        assert_eq!(source.supported_controls, ["inspect-status"]);
+        assert!(source.note.contains("v1.15.1, which differs from source v1.16.1"));
+        assert!(source.note.contains("source checkout"));
+        assert!(source.supported_updates.iter().any(|scope| scope.contains("source updates")));
+
+        let mut process = ProcessObservation {
+            name: "pythonw.exe".into(), executable: Some(runtime.clone()),
+            command: vec![runtime.display().to_string(), "-m".into(), "unrelated".into()],
+        };
+        assert!(!angerona_status_with(vec![entry.clone()], &[process.clone()], "windows").running);
+        process.command[2] = "angerona".into();
+        let running = angerona_status_with(vec![entry.clone()], &[process.clone()], "windows");
+        assert_eq!(running.state, "running");
+        assert!(running.angerona_source_only());
+        process.executable = Some(directory.join("foreign-pythonw.exe"));
+        assert!(!angerona_status_with(vec![entry.clone()], &[process], "windows").running);
+
+        let protected = packaged_angerona_windows(&directory, "1.17.0");
+        let installed = angerona_status_with(vec![protected.clone(), entry.clone()], &[], "windows");
+        assert_eq!(installed.executable, Some(protected.display().to_string()));
+        assert_eq!(installed.version.as_deref(), Some("1.17.0"));
+        assert!(installed.supported_controls.iter().any(|control| control == "open"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn windows_angerona_source_rejects_wrong_project_or_missing_runtime() {
+        let directory = temp_directory();
+        let (entry, runtime) = packaged_angerona_windows_source(&directory);
+        let project = entry.parent().unwrap().join("pyproject.toml");
+        std::fs::write(&project, b"[project]\nname = \"other\"\nversion = \"1.16.1\"\n").unwrap();
+        assert!(!angerona_status_with(vec![entry.clone()], &[], "windows").installed);
+        std::fs::write(&project, b"[project]\nname = \"angerona\"\nversion = \"1.16.1\"\n").unwrap();
+        std::fs::remove_file(runtime).unwrap();
+        assert!(!angerona_status_with(vec![entry], &[], "windows").installed);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_angerona_source_rejects_linked_runtime_even_in_same_filesystem() {
+        let directory = temp_directory();
+        let (entry, runtime) = packaged_angerona_windows_source(&directory);
+        let foreign = directory.join("foreign-pythonw.exe");
+        std::fs::write(&foreign, b"fixture interpreter").unwrap();
+        std::fs::remove_file(&runtime).unwrap();
+        std::os::unix::fs::symlink(&foreign, runtime).unwrap();
+        assert!(!angerona_status_with(vec![entry], &[], "windows").installed);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

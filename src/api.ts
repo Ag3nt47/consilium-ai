@@ -496,6 +496,29 @@ export interface SystemPressure {
   agents?: Record<string, number>;
 }
 
+/** Read-only local process sample from the existing host pressure sampler. */
+export interface ProcessInventoryRow {
+  pid: number;
+  parent_pid: number | null;
+  name: string;
+  start_time_secs: number | null;
+  cpu_percent: number | null;
+  cpu_interval_ms: number | null;
+  memory_bytes: number | null;
+  io_read_bytes: number | null;
+  io_write_bytes: number | null;
+  io_interval_ms: number | null;
+  status: string | null;
+}
+
+export interface ProcessInventory {
+  generation: number;
+  sampled_at_ms: number;
+  interval_ms: number | null;
+  io_scope: "all_io" | "disk_io";
+  processes: ProcessInventoryRow[];
+}
+
 /** Wi-Fi link quality for the sidebar bar; percent is 0-100 (red below 25, green above 75). */
 export interface WifiStatus {
   connected: boolean;
@@ -817,8 +840,8 @@ const appApi = {
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
   send: (
     id: string, text: string, targets: string[], rounds: number,
-    interrupt = false, attachments: Attachment[] = [], useLocalFallback?: boolean,
-  ) => invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments, useLocalFallback }),
+    interrupt = false, attachments: Attachment[] = [], useLocalFallback?: boolean, requestKey?: string,
+  ) => invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments, useLocalFallback, requestKey }),
   /** Saves files (by path) for the next message; Consilium keeps its own copies. */
   attachFiles: (id: string, paths: string[]) => invoke<Attachment[]>("attach_files", { id, paths }),
   /** Saves pasted file contents (a screenshot, say) for the next message. */
@@ -989,6 +1012,8 @@ const appApi = {
   setAiOn: (conversation: string, agent: string, on: boolean) => invoke<string[]>("set_ai_on", { conversation, agent, on }),
   setChatAutoRun: (conversation: string, on: boolean) => invoke<boolean>("set_chat_auto_run", { conversation, on }),
   chatAutoRun: (conversation: string) => invoke<boolean>("chat_auto_run", { conversation }),
+  /** Replays pending ordinary local requests after an Auto-run wake-up race. */
+  recheckChatAutoRun: (conversation: string) => invoke<void>("recheck_chat_auto_run", { conversation }),
   switchedOff: (conversation: string) => invoke<string[]>("switched_off", { conversation }),
   setAccess: (agent: string, access: Access) => invoke<void>("set_access", { agent, access }),
   setModel: (agent: string, model: string | null) => invoke<void>("set_model", { agent, model }),
@@ -1019,6 +1044,8 @@ const appApi = {
     invoke<void>("set_local_model_host", { id, host }),
   /** Samples host PC CPU and memory pressure (0-100%). */
   systemPressure: () => invoke<SystemPressure>("system_pressure"),
+  /** Reads the latest local process sample without starting another OS process scan. */
+  processInventory: () => invoke<ProcessInventory>("process_inventory"),
   /** Samples Wi-Fi link quality (0-100%). */
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),

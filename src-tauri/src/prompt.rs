@@ -1542,6 +1542,25 @@ pub fn mentioned_agents(text: &str) -> Vec<String> {
     dedup(mentions(text).into_iter().filter(|(_, c)| c.as_ref().is_none_or(|c| !here.is_empty() && slug(c) == here)).map(|(id, _)| id))
 }
 
+/// Raw computer names and their displayed, disambiguated nicknames both identify enrolled peers.
+pub(crate) fn names_enrolled_computer(computer: &str, peers: &[(String, String)]) -> bool {
+    let computer = slug(computer);
+    !computer.is_empty() && peers.iter().any(|(node, name)| {
+        slug(name) == computer || slug(&crate::link::nickname(node, peers)) == computer
+    })
+}
+
+/// Whether the human explicitly addressed an AI on a different enrolled computer.
+pub(crate) fn mentions_other_computer(text: &str, peers: &[(String, String)]) -> bool {
+    if peers.is_empty() {
+        return false;
+    }
+    let here = here();
+    mentions(text).into_iter().any(|(_, computer)| {
+        computer.is_some_and(|computer| slug(&computer) != here && names_enrolled_computer(&computer, peers))
+    })
+}
+
 /// This computer's AIs addressed by handle in a message from another computer, such as
 /// "@claude-<this computer>". A plain "@claude" there means that computer's own Claude.
 pub fn mentioned_here(text: &str) -> Vec<String> {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { builtinModuleReleaseUrl, moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "../src/module-launch.mjs";
+import { builtinModuleReleaseUrl, moduleActionAllowed, moduleFileName, moduleLaunchPrompt, refreshedAngeronaAction, validateModuleFiles } from "../src/module-launch.mjs";
 
 test("module file rules cover required, single and extension-constrained inputs", () => {
   const rule = { required: true, multiple: false, extensions: ["pdf", "zip"] };
@@ -64,6 +64,37 @@ test("Mini Scanner portable evidence stays readable in the council prompt", () =
   const prompt = moduleLaunchPrompt(module, action);
   const line = prompt.split("\n").find((line) => line.startsWith("CONNECTOR EVIDENCE: "));
   assert.equal(JSON.parse(line.slice("CONNECTOR EVIDENCE: ".length)).state, "portable_ready");
+});
+
+test("Angerona source checkout permits only a read-only inspection prompt", () => {
+  const source = {
+    id: "angerona", name: "Angerona", version: "0.1.0",
+    connector: {
+      adapter: "angerona", state: "installed", installed: true, executable: null,
+      version: "1.16.1", supported_controls: ["inspect-status"],
+      note: "Detected source checkout. Runtime distribution metadata reports v1.15.1.",
+    },
+  };
+  const inspect = { id: "inspect-status", name: "Inspect status", prompt: "An untrusted custom launch instruction." };
+  const open = { id: "open", name: "Open Angerona", prompt: "Open the detected entry." };
+  assert.equal(moduleActionAllowed(source, inspect), true);
+  assert.equal(moduleActionAllowed(source, open), false);
+  assert.throws(() => moduleLaunchPrompt(source, open), /status inspection only/);
+  const prompt = moduleLaunchPrompt(source, inspect);
+  assert.match(prompt, /SOURCE STATUS: .*Runtime distribution metadata reports v1\.15\.1/);
+  assert.match(prompt, /Do not launch, stop, install, repair or update Angerona\./);
+  assert.doesNotMatch(prompt, /untrusted custom launch instruction/);
+
+  const protectedInstall = { ...source, connector: { ...source.connector, executable: "C:\\Program Files\\Angerona\\Angerona.exe" } };
+  assert.equal(moduleActionAllowed(protectedInstall, open), true);
+  assert.match(moduleLaunchPrompt(protectedInstall, open), /Open the detected entry\.$/);
+  assert.throws(() => refreshedAngeronaAction({ modules: [{ ...source, actions: [inspect] }] }, protectedInstall, open), /status inspection only/);
+  const fresh = { ...protectedInstall, actions: [{ ...open, prompt: "Revalidated open workflow." }] };
+  const checked = refreshedAngeronaAction({ modules: [fresh] }, protectedInstall, open);
+  assert.equal(checked.module, fresh);
+  assert.equal(checked.action.prompt, "Revalidated open workflow.");
+  const other = { ...source, connector: { ...source.connector, adapter: "jarvis" } };
+  assert.equal(moduleActionAllowed(other, open), true);
 });
 
 test("only the built-in Optimus status card has a first-party releases link", () => {

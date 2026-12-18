@@ -70,7 +70,7 @@ const AUTO_APPROVED: &str = "auto-approved because Auto-run this chat is on";
 
 /// The request named by an explicit human decision. Unrelated human messages do not answer a
 /// request: the request tray keeps its buttons until it sees one of these same three prefixes.
-fn decided_request(text: &str) -> Option<&str> {
+pub(crate) fn decided_request(text: &str) -> Option<&str> {
     let first = text.trim().lines().next()?.trim();
     for prefix in ["Approved:", "Denied:", "Response to request:"] {
         if first.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {

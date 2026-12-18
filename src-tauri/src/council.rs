@@ -441,10 +441,10 @@ impl Council {
             let mut changed = false;
             for target in targets {
                 let queue = dispatches.entry(target.clone()).or_default();
-                if queue.contains(&dispatch) {
+                if queue.iter().any(|waiting| waiting.id == dispatch.id) {
                     continue;
                 }
-                if signal || queue.iter().any(|waiting| waiting.comes_from_signal(&events)) {
+                if signal || queue.iter().any(|waiting| waiting.requires_exact_reply(&events)) {
                     queue.push_back(dispatch.clone());
                     changed = true;
                 } else if queue.back().is_none_or(|waiting| waiting.seq < dispatch.seq) {
@@ -814,7 +814,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 if dispatch.is_none() {
                     break;
                 }
-                // Signal can queue two independent requests for the same worker.
+                // Exact dispatches can queue independent requests for the same worker.
                 st.answered.remove(&id);
             }
             let n = st.answered.get(&id).copied().unwrap_or(0) + 1;
@@ -827,7 +827,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         let mut events = s.store.load(&s.turn.conversation).unwrap_or_default();
         last_seen = Some(events.last().map_or(0, |e| e.seq));
         if let Some(dispatch) = &dispatch {
-            if dispatch.comes_from_signal(&events) {
+            if dispatch.requires_exact_reply(&events) {
                 events.retain(|event| event.seq <= dispatch.seq);
             }
         }
@@ -1204,7 +1204,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                     if let Some(remaining) = st.dispatches.remove(&id) {
                         let queue = st.dispatches.entry(a.id.to_string()).or_default();
                         for dispatch in remaining {
-                            if !queue.contains(&dispatch) {
+                            if !queue.iter().any(|waiting| waiting.id == dispatch.id) {
                                 queue.push_back(dispatch);
                             }
                         }
