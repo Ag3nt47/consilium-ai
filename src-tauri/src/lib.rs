@@ -546,6 +546,18 @@ fn chat_auto_run(state: State<AppState>, conversation: String) -> bool {
     auto_run::is_on(state.engine.store.dir(), &conversation)
 }
 
+/// Gives an already-enabled Auto-run chat another chance to approve an ordinary request.
+///
+/// The window calls this when it actually sees a pending local request. That closes the small
+/// race where the answer reaches the window after startup catch-up ran, or while the turn that
+/// produced it is still winding down. `auto_continue` replays durable approval receipts, so
+/// repeated calls are harmless and human-only/install/elevation requests remain manual.
+#[tauri::command]
+fn recheck_chat_auto_run(state: State<AppState>, conversation: String) {
+    // The GUI owns this check, even if a terminal process currently holds the turn lease.
+    state.engine.schedule_auto_run_recheck(&conversation);
+}
+
 /// The AIs switched off in one conversation.
 #[tauri::command]
 fn switched_off(state: State<AppState>, conversation: String) -> Vec<String> {
@@ -2789,6 +2801,7 @@ pub fn run() {
             set_ai_on,
             set_chat_auto_run,
             chat_auto_run,
+            recheck_chat_auto_run,
             switched_off,
             set_isolate_agents,
             set_auto_run_commands,

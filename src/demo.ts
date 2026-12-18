@@ -617,6 +617,7 @@ export const demoApi = {
   // Calls the app gained after demo mode was written; harmless no-ops in the browser preview.
   chatAutoRun: async () => false,
   setChatAutoRun: async (_c: string, on: boolean) => on,
+  recheckChatAutoRun: async (_conversation: string) => undefined,
   switchedOff: async () => [] as string[],
   setAiOn: async () => [] as string[],
   setModel: async () => undefined,
