@@ -255,14 +255,14 @@ Native release downloads use a connection timeout and a read timeout for stalled
 
 | Item | Status | Notes |
 |---|---|---|
-| Portfolio inventory and review | ✅ | |
-| Wire Bus specification and fixture | ✅ | |
-| Windows prototype | 🔨 | |
-| Consilium integration | ⏭ | |
-| Cross-platform verification and benchmarking | 🕓 | |
-| Capability migration | 🕓 | |
-| Provider integration | 🕓 | |
-| Tool Center and release staging | 🕓 | |
+| Portfolio inventory and review | ✅ | Council task #877 completed the app portfolio audit. |
+| Wire Bus specification and fixture | ✅ | Council tasks #878 and #2067 completed the contracts and fixture. |
+| Windows prototype | ✅ | Council task #879 completed the reticle, semantic hover, OCR fallback and appointment workflow prototype. |
+| Consilium integration | 🟡 | Council task #880: the draft provider passed standalone Windows appointment exchange tests in PR #585. Live Council handoff, HUD disconnect verification and draft review remain pending. |
+| Cross-platform verification and benchmarking | 🕓 | Council task #881: Windows measurements continue; macOS acceptance and the matched cross-platform comparison remain deferred. |
+| Capability migration | 🟡 | Council task #882: the migration merged and cross-platform tests and a live JARVIS launch passed. Representative installed-profile migration and parity still require verification. |
+| Provider integration | 🟡 | Council task #883: the Palamedes provider merged; Consilium integration and installed outage acceptance remain pending. |
+| Tool Center and release staging | 🟡 | Council task #884: the Tool Center contracts merged; signed releases and installed rollback evidence remain pending. |
 
 ## Reliability and portability added during the upgrade
 
