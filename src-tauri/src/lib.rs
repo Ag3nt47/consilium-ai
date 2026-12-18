@@ -105,6 +105,8 @@ mod claude_resets;
 mod switched;
 mod waiting;
 pub mod wallpaper;
+#[cfg(windows)]
+mod windows_taskbar;
 mod worktree;
 
 use config::Access;
@@ -1388,6 +1390,8 @@ fn ui_loaded() -> Option<String> {
     }
     let live = LIVE.get()?;
     live.confirm();
+    #[cfg(windows)]
+    windows_taskbar::refresh_once(IDENTIFIER);
     live.version()
 }
 
@@ -2330,6 +2334,8 @@ fn activate_main_window(handle: &AppHandle) {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    windows_taskbar::set_app_id(IDENTIFIER);
     // Admit one GUI per physical folder before any assets or engine code touch it. The
     // default-profile Tauri guard below also interoperates with builds predating this lock.
     #[cfg(windows)]
