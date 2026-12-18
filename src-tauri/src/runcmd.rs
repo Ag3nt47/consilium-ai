@@ -1,11 +1,11 @@
 //! Run buttons on AI-suggested commands.
 //!
 //! An AI writes a fenced code block tagged as a shell (```bash, ```powershell, ```cmd …). The
-//! screen shows it as a command box with Run, Deny and Copy. Run comes here with only the
-//! message id and the block's position: the command text is read back from the stored message,
-//! so the screen can never run text that no AI actually wrote. Each block runs at most once; the
-//! human's "Ran command …" or "Denied command …" message carries a reference line that marks it
-//! handled, which survives restarts.
+//! screen shows it as a command box with Run, Deny and Copy. Run reads the stored suggestion
+//! using the message id and block position. Edit on a local shell command sends the revised script
+//! through native review before it can run under the original block's identity.
+//! Each block runs at most once. The human's "Ran command …" or "Denied command …" message
+//! carries a reference line that marks it handled across restarts.
 //!
 //! The command runs in the conversation's project folder, with no terminal to type into, and the
 //! output goes back to the AI that suggested it as the human's message. Admin rights use the
@@ -43,13 +43,12 @@ pub fn fenced_blocks(text: &str) -> Vec<Block> {
         let t = line.trim();
         match open.take() {
             None => {
-                if let Some(rest) = t.strip_prefix("```") {
-                    let lang = rest.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                if let Some(lang) = fenced_block_start(t) {
                     open = Some((lang, Vec::new()));
                 }
             }
             Some((lang, mut body)) => {
-                if t == "```" {
+                if fenced_block_end(t) {
                     out.push(Block { lang, code: body.join("\n"), closed: true });
                 } else {
                     body.push(line);
@@ -62,6 +61,18 @@ pub fn fenced_blocks(text: &str) -> Vec<Block> {
         out.push(Block { lang, code: body.join("\n"), closed: false });
     }
     out
+}
+
+/// The language on a line that starts a block the desktop command runner indexes.
+/// Signal uses this too so its phone copy cannot reveal any part of a runnable block.
+pub(crate) fn fenced_block_start(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("```")?;
+    Some(rest.split_whitespace().next().unwrap_or("").to_ascii_lowercase())
+}
+
+/// Whether a line closes a block the desktop command runner indexes.
+pub(crate) fn fenced_block_end(line: &str) -> bool {
+    line.trim() == "```"
 }
 
 /// The shell a block's language tag asks for, if it is one Run supports.
@@ -424,6 +435,14 @@ impl Drop for CommandRunning {
 }
 
 pub async fn run(block: &Block, cwd: &Path, scratch: &Path) -> Result<Outcome, String> {
+    run_script(block, cwd, scratch, false).await
+}
+
+pub(crate) async fn run_edited_command(block: &Block, cwd: &Path, scratch: &Path) -> Result<Outcome, String> {
+    run_script(block, cwd, scratch, true).await
+}
+
+async fn run_script(block: &Block, cwd: &Path, scratch: &Path, edited: bool) -> Result<Outcome, String> {
     check(block)?;
     COMMANDS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _running = CommandRunning;
@@ -436,7 +455,13 @@ pub async fn run(block: &Block, cwd: &Path, scratch: &Path) -> Result<Outcome, S
         let _ = std::fs::set_permissions(scratch, std::fs::Permissions::from_mode(0o700));
     }
     let file: PathBuf = scratch.join(format!("{}.{}", uuid::Uuid::new_v4(), plan.ext));
-    std::fs::write(&file, &plan.script).map_err(|e| format!("couldn't prepare the command: {e}"))?;
+    let script = if edited && shell == Shell::Pwsh {
+        // Windows PowerShell interprets a BOM-less script in the legacy system encoding.
+        format!("\u{feff}{}", plan.script)
+    } else {
+        plan.script
+    };
+    std::fs::write(&file, script).map_err(|e| format!("couldn't prepare the command: {e}"))?;
     let path = file.to_string_lossy().to_string();
     let applescript = format!(
         "do shell script \"cd {} && /bin/bash {} 2>&1\" with administrator privileges",
@@ -507,7 +532,7 @@ fn kill_tree(pid: u32) {
 }
 
 /// The human's message reporting a run back to the AI that suggested it.
-pub fn report(who: &str, event_id: &str, index: usize, outcome: &Outcome) -> String {
+pub fn report(who: &str, event_id: &str, index: usize, outcome: &Outcome, edited: bool) -> String {
     let status = if outcome.timed_out {
         format!("stopped after {} minutes without finishing", TIMEOUT.as_secs() / 60)
     } else {
@@ -518,15 +543,15 @@ pub fn report(who: &str, event_id: &str, index: usize, outcome: &Outcome) -> Str
         }
     };
     let output = if outcome.output.trim().is_empty() { "(no output)".to_string() } else { outcome.output.replace("```", "``\u{200b}`") };
+    let edit_note = if edited { " (edited by you)" } else { "" };
     format!(
-        "Ran command from {who}'s message ({status}, {:.1} s):\n```text\n{output}\n```\n{}",
+        "Ran command from {who}'s message{edit_note} ({status}, {:.1} s):\n```text\n{output}\n```\n{}",
         outcome.elapsed.as_secs_f64(),
         reference(event_id, index)
     )
 }
 
-/// Finds block `index` of AI message `event_id`, checking it can still be run, and claims it.
-pub fn take(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Block, RunGuard), String> {
+fn source_block<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
     let event = events.iter().find(|e| e.id == event_id).ok_or("that message isn't in this conversation")?;
     if event.sender == "human" || (event.kind != "message" && event.kind != "error") {
         return Err("only commands an AI suggested can be run from here".into());
@@ -536,12 +561,122 @@ pub fn take(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Bl
         return Err(format!("this command is for {computer} and runs there, not on this computer"));
     }
     let block = fenced_blocks(&event.text).into_iter().nth(index).ok_or("that command box isn't in the message")?;
-    check(&block)?;
+    Ok((event, block))
+}
+
+fn check_pending(events: &[Event], event_id: &str, index: usize) -> Result<(), String> {
     if handled(events, event_id, index) {
         return Err("this command was already run or denied".into());
     }
+    Ok(())
+}
+
+/// Finds block `index` of AI message `event_id`, checking it can still be run, and claims it.
+pub fn take(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Block, RunGuard), String> {
+    let (event, block) = source_block(events, event_id, index)?;
+    check(&block)?;
+    check_pending(events, event_id, index)?;
     let guard = claim(&format!("{event_id}#{index}")).ok_or("this command is already running")?;
     Ok((event.clone(), block, guard))
+}
+
+fn edited_source<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
+    let (event, block) = source_block(events, event_id, index)?;
+    if event.sender == crate::council::CONSILIUM || !block.closed || shell_for(&block.lang).is_none() {
+        return Err("only a closed shell command suggested by a local AI can be edited".into());
+    }
+    Ok((event, block))
+}
+
+pub(crate) fn take_edited_command(
+    events: &[Event],
+    event_id: &str,
+    index: usize,
+    edited_code: String,
+) -> Result<(Event, Block, RunGuard), String> {
+    if edited_code.len() > 32 * 1024 {
+        return Err("the edited script exceeds the 32 KiB command review limit".into());
+    }
+    let (event, mut block) = edited_source(events, event_id, index)?;
+    block.code = edited_code;
+    check(&block)?;
+    check_pending(events, event_id, index)?;
+    let guard = claim(&format!("{event_id}#{index}")).ok_or("this command is already running")?;
+    Ok((event.clone(), block, guard))
+}
+
+/// Recheck the source after native confirmation while the original claim is still held.
+pub(crate) fn recheck_edited_command(events: &[Event], source: &Event, index: usize) -> Result<(), String> {
+    let (event, _) = edited_source(events, &source.id, index)?;
+    if event.text != source.text || event.sender != source.sender {
+        return Err("the suggested command changed. Open its editor again to review the new request".into());
+    }
+    check_pending(events, &source.id, index)
+}
+
+/// Native message dialogs have no scrollable text area, so display the script over bounded pages.
+/// Visible text stays readable. Format controls, bidi marks and invisible whitespace become
+/// unambiguous code points in the review rather than altering the appearance of adjacent code.
+pub(crate) fn edited_command_review(block: &Block, cwd: &Path) -> Result<Vec<String>, String> {
+    const MAX_REVIEW_ROWS: usize = 512;
+    const ROWS_PER_PAGE: usize = 8;
+    let shell = match shell_for(&block.lang) {
+        Some(Shell::Posix) => "Terminal",
+        Some(Shell::Zsh) => "zsh",
+        Some(Shell::Pwsh) => "PowerShell",
+        Some(Shell::Cmd) => "Command Prompt",
+        None => return Err("only shell commands can be reviewed".into()),
+    };
+    let folder = cwd.to_str().ok_or("the folder cannot be shown in the native review")?;
+    let mut rows = Vec::new();
+    append_review_rows(&mut rows, "Folder | ", folder);
+    for (index, line) in block.code.split('\n').enumerate() {
+        append_review_rows(&mut rows, &format!("{:04} | ", index + 1), line);
+        if rows.len() > MAX_REVIEW_ROWS {
+            return Err("the edited script exceeds the 64-page command review limit".into());
+        }
+    }
+    let total = rows.len().div_ceil(ROWS_PER_PAGE);
+    Ok(rows
+        .chunks(ROWS_PER_PAGE)
+        .enumerate()
+        .map(|(index, page)| {
+            let status = if index + 1 == total { "End of command." } else { "Review continues on the next page." };
+            format!(
+                "{shell} review, page {} of {total}\n\n> continues a line. ⟪U+…⟫ shows an invisible character.\n\n{}\n\n{status}",
+                index + 1,
+                page.join("\n")
+            )
+        })
+        .collect())
+}
+
+fn append_review_rows(rows: &mut Vec<String>, label: &str, line: &str) {
+    const BODY_COLUMNS: usize = 50;
+    let trailing_space = line.trim_end_matches(' ').len();
+    let mut row = label.to_owned();
+    let mut length = 0;
+    for (offset, ch) in line.char_indices() {
+        let mut buffer = [0; 4];
+        let display = if matches!(ch, '⟪' | '⟫')
+            || (ch.is_whitespace() && ch != ' ')
+            || (ch == ' ' && offset >= trailing_space)
+            || (!matches!(ch, '\\' | '\'' | '"') && ch.escape_debug().count() > 1)
+        {
+            format!("⟪U+{:04X}⟫", ch as u32)
+        } else {
+            ch.encode_utf8(&mut buffer).to_owned()
+        };
+        let width: usize = display.chars().map(|ch| if ch.is_ascii() { 1 } else { 2 }).sum();
+        if length + width > BODY_COLUMNS {
+            rows.push(row);
+            row = "     > ".into();
+            length = 0;
+        }
+        row.push_str(&display);
+        length += width;
+    }
+    rows.push(row);
 }
 
 #[cfg(test)]
@@ -563,6 +698,147 @@ mod tests {
             "id": id, "seq": 1, "ts": 0, "conversation": "c", "sender": sender, "kind": "message", "to": [], "text": text
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn an_edit_is_bound_to_a_closed_local_ai_shell_box() {
+        let body = "```text\nexample\n```\n```pwsh\nWrite-Output 'original'\n```";
+        let source = ev("edited-source", "claude", body);
+        let (event, block) = edited_source(std::slice::from_ref(&source), &source.id, 1).unwrap();
+        assert_eq!(event.id, source.id);
+        assert_eq!(block.code, "Write-Output 'original'");
+        assert!(edited_source(std::slice::from_ref(&source), &source.id, 0).is_err());
+        let human = ev("edited-human", "human", body);
+        assert!(edited_source(std::slice::from_ref(&human), &human.id, 1).is_err());
+        let system = ev("edited-system", crate::council::CONSILIUM, body);
+        assert!(edited_source(std::slice::from_ref(&system), &system.id, 1).is_err());
+        let mut remote = source.clone();
+        remote.via = Some("Mac".into());
+        assert!(edited_source(std::slice::from_ref(&remote), &remote.id, 1).is_err());
+        let cut_off = ev("edited-cut-off", "claude", "```pwsh\nWrite-Output 'cut off'");
+        assert!(edited_source(std::slice::from_ref(&cut_off), &cut_off.id, 0).is_err());
+    }
+
+    #[test]
+    fn an_edit_rechecks_denial_deletion_and_source_changes_after_review() {
+        let source = ev("edited-review", "claude", "```powershell\nWrite-Output 'original'\n```");
+        assert!(recheck_edited_command(std::slice::from_ref(&source), &source, 0).is_ok());
+        let denial = ev("edited-denied", "human", &format!("Denied command from Claude's message.\n{}", reference(&source.id, 0)));
+        assert!(recheck_edited_command(&[source.clone(), denial], &source, 0).is_err());
+        let changed = ev(&source.id, "claude", "```powershell\nWrite-Output 'replaced'\n```");
+        assert!(recheck_edited_command(&[changed], &source, 0).is_err());
+        assert!(recheck_edited_command(&[], &source, 0).is_err());
+    }
+
+    #[test]
+    fn edited_review_displays_every_line_and_makes_hidden_characters_explicit() {
+        let folder = Path::new("C:\\Projet Études");
+        let code = "Write-Output 'é & here'\n\n  Write-Output 'last'\nWrite-Output 'a\u{202e}b'\t ";
+        let block = Block { lang: "pwsh".into(), code: code.into(), closed: true };
+        let review = edited_command_review(&block, folder).unwrap();
+        assert_eq!(review.len(), 1);
+        assert!(review[0].contains("C:\\Projet Études"));
+        assert!(review[0].contains("0001 | Write-Output 'é & here'\n0002 | \n0003 |   Write-Output 'last'\n"));
+        assert!(review[0].contains("a⟪U+202E⟫b"));
+        assert!(review[0].contains("⟪U+0009⟫") && review[0].contains("⟪U+0020⟫"));
+        assert!(!review[0].contains('\u{202e}') && !review[0].contains('\t'));
+        assert!(review[0].ends_with("End of command."));
+    }
+
+    #[test]
+    fn edited_review_paginates_without_truncating_long_lines_or_contents() {
+        let folder = Path::new("C:\\Project path");
+        let prefix = "Write-Output '";
+        let code = format!("{prefix}{}first-end'\n{}Write-Output 'last-page-marker'", "é".repeat(40), "Write-Output 'data'\n".repeat(18));
+        let mut block = Block { lang: "pwsh".into(), code, closed: true };
+        let pages = edited_command_review(&block, folder).unwrap();
+        assert!(pages.len() > 1);
+        assert!(pages[0].contains("     > "));
+        let first_line: String = pages[0].lines()
+            .skip_while(|line| !line.starts_with("0001 | "))
+            .map_while(|line| line.strip_prefix("0001 | ").or_else(|| line.strip_prefix("     > ")))
+            .collect();
+        assert_eq!(Some(first_line.as_str()), block.code.lines().next());
+        assert!(pages[0].ends_with("Review continues on the next page."));
+        assert!(pages.last().unwrap().contains("last-page-marker"));
+        assert!(pages.last().unwrap().ends_with("End of command."));
+        assert!(pages.iter().all(|page| page.encode_utf16().count() < 768));
+        block.code = "a\n".repeat(513);
+        assert!(edited_command_review(&block, folder).is_err());
+    }
+
+    #[test]
+    fn an_edited_run_claims_the_same_original_box_and_uses_the_edited_script() {
+        let source = ev("edited-shared-claim", "claude", "```ps1\nWrite-Output 'original'\n```");
+        let events = [source];
+        let id = &events[0].id;
+        let edited = "Write-Output 'edited'\nWrite-Output 'another line'";
+        let taken = take_edited_command(&events, id, 0, edited.into());
+        if std::env::consts::OS != "windows" {
+            assert!(taken.is_err(), "an edited PowerShell block can only run on Windows");
+            return;
+        }
+        let (event, block, claim) = taken.unwrap();
+        assert_eq!(event.id, *id);
+        assert_eq!(block.code, edited);
+        assert_eq!(plan(Shell::Pwsh, &block.code, "windows").unwrap().script, edited);
+        assert!(take(&events, id, 0).is_err(), "the original cannot run while edit review holds the claim");
+        drop(claim);
+        assert_eq!(fenced_blocks(&events[0].text)[0].code, "Write-Output 'original'");
+        assert!(take_edited_command(&events, id, 0, " ".into()).is_err());
+        assert!(take(&events, id, 0).is_ok(), "canceling the edit leaves the original request pending");
+    }
+
+    #[test]
+    fn edited_command_keeps_the_local_shell_and_uses_its_platform_gate() {
+        let os = std::env::consts::OS;
+        for (lang, shell, label, windows) in [
+            ("ps1", Shell::Pwsh, "PowerShell", true),
+            ("cmd", Shell::Cmd, "Command Prompt", true),
+            ("bash", Shell::Posix, "Terminal", false),
+            ("zsh", Shell::Zsh, "zsh", false),
+        ] {
+            let text = format!("```{lang}\necho original\n```");
+            let source = ev("edited-shell-source", "claude", &text);
+            let result = take_edited_command(std::slice::from_ref(&source), &source.id, 0, "echo edited".into());
+            if windows == (os == "windows") {
+                let (event, block, _guard) = result.unwrap();
+                assert_eq!(event.sender, source.sender);
+                assert_eq!(block.lang, lang);
+                assert_eq!(shell_for(&block.lang), Some(shell));
+                assert!(edited_command_review(&block, Path::new("project")).unwrap()[0]
+                    .starts_with(&format!("{label} review")));
+            } else {
+                assert!(result.is_err(), "{lang} is unavailable on {os}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edited_powershell_script_is_read_as_utf8_by_windows_powershell() {
+        if std::env::consts::OS != "windows" {
+            return;
+        }
+        let script = Block { lang: "powershell".into(), code: "[int][char]'é'".into(), closed: true };
+        let dir = std::env::temp_dir().join(format!("edited-powershell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let scratch = dir.join("scratch");
+        let outcome = run_edited_command(&script, &dir, &scratch).await;
+        let _ = std::fs::remove_dir(&scratch);
+        let _ = std::fs::remove_dir(&dir);
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.code, Some(0));
+        assert_eq!(outcome.output, "233");
+    }
+
+    #[test]
+    fn an_edited_report_retains_the_original_receipt_without_echoing_the_script() {
+        let outcome = Outcome { code: Some(0), output: "hello".into(), elapsed: Duration::from_secs(1), timed_out: false };
+        let result = report("Claude", "edited-result", 2, &outcome, true);
+        assert!(result.starts_with(crate::autocontinue::RAN));
+        assert!(result.contains("(edited by you) (exit 0, succeeded, "));
+        assert!(result.ends_with(&reference("edited-result", 2)));
+        assert!(handled(&[ev("edited-result-receipt", "human", &result)], "edited-result", 2));
     }
 
     #[test]
@@ -720,7 +996,7 @@ mod tests {
         let o = run(&block, &dir, &dir.join("scratch")).await.unwrap();
         assert_eq!(o.code, Some(3));
         assert!(o.output.contains("out") && o.output.contains("err"));
-        let text = report("Claude", "e1", 0, &o);
+        let text = report("Claude", "e1", 0, &o, false);
         assert!(text.contains("exit 3, failed") && text.ends_with(&reference("e1", 0)));
         let _ = std::fs::remove_dir_all(&dir);
     }

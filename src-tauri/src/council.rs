@@ -12,11 +12,14 @@
 use crate::agents::{self, Agent, AgentReply};
 use crate::bench::{self, Bench};
 use crate::prompt;
+use crate::resume::{Dispatch, Dispatches};
 use crate::store::{now_ms, Event, Store};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -68,6 +71,14 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Persists granted answer slots before a worker can consume them.
     fn extra_answers(&self, _extra: &HashMap<String, u32>, _pulled_in: usize) {}
+    /// Persists actual dispatch requests while the generation lock still protects them.
+    fn dispatches(&self, _dispatches: &Dispatches) {}
+}
+
+pub(crate) enum JoinResult {
+    Joined,
+    Closed,
+    Deferred(String),
 }
 
 pub struct Turn {
@@ -96,6 +107,11 @@ struct State {
     passed: HashSet<String>,
     /// Sequence number of the newest message from each sender.
     latest: HashMap<String, u64>,
+    /// The exact events each worker was dispatched to answer.
+    dispatches: Dispatches,
+    /// Native Signal receipts accepted by this turn, including those removed from its queue.
+    peer_receipts: HashSet<String>,
+
     /// An AI asked the human something: nobody starts a new answer until they reply.
     paused: bool,
     /// Raised each time the human sends a message into the running turn, so an AI that was about
@@ -188,6 +204,8 @@ struct Shared {
     host: Arc<dyn Host>,
     cancel: CancellationToken,
     state: Mutex<State>,
+    stop_record_pending: AtomicBool,
+    stop_record_retry: tokio::sync::Mutex<()>,
     wake: Notify,
     #[cfg(test)]
     before_worker_exit: Mutex<Option<WorkerExitGate>>,
@@ -273,12 +291,14 @@ pub struct Council {
 }
 
 impl Council {
+    #[cfg(test)]
     pub fn new(turn: Turn, store: Arc<Store>, bench: Arc<Bench>, host: Arc<dyn Host>, cancel: CancellationToken) -> Self {
         Self::new_after(turn, store, bench, host, cancel, None)
     }
 
     /// Starts or resumes a turn whose answer accounting begins after `after`. The complete
     /// conversation remains visible; an earlier turn's answers don't consume this turn's budget.
+    #[cfg(test)]
     pub fn new_after(
         turn: Turn,
         store: Arc<Store>,
@@ -287,10 +307,16 @@ impl Council {
         cancel: CancellationToken,
         after: Option<u64>,
     ) -> Self {
-        Self::new_with_allowance(turn, store, bench, host, cancel, after, (HashMap::new(), 0))
+        let events = store.load(&turn.conversation).unwrap_or_default();
+        let dispatches = events.iter().rev().find(|event| starts_turn(event))
+            .filter(|event| after.is_none_or(|after| event.seq >= after))
+            .map(|event| turn.targets.iter().cloned().map(|id| (id, VecDeque::from([Dispatch::from(event)]))).collect())
+            .unwrap_or_default();
+        Self::new_with_allowance(turn, store, bench, host, cancel, after, (HashMap::new(), 0), dispatches)
     }
 
     /// Restores the durable answer grants and the turn's use of its mention cap.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_allowance(
         turn: Turn,
         store: Arc<Store>,
@@ -299,14 +325,28 @@ impl Council {
         cancel: CancellationToken,
         after: Option<u64>,
         allowance: (HashMap<String, u32>, usize),
+        mut dispatches: Dispatches,
     ) -> Self {
         let events = store.load(&turn.conversation).unwrap_or_default();
         let done = match after {
             Some(_) => progress_after(&events, after),
             None => progress(&events),
         };
+        // A crash can leave the journal's pending request after its answer has been appended.
+        // The response proves that dispatch was completed, even if another message came after it.
+        dispatches.retain(|agent, queue| {
+            queue.retain(|request| !events.iter().any(|event| {
+                event.sender.as_str() == agent.as_str() && event.kind == "message" && event.seq > request.seq
+                    && event.trigger.as_deref() == Some(request.id.as_str())
+            }));
+            !queue.is_empty()
+        });
         let mut state = State {
             policy_blocked: policy_blocks(&events),
+            peer_receipts: dispatches.values().flatten()
+                .filter(|dispatch| dispatch.is_peer_receipt() && dispatch.comes_from_signal(&events))
+                .map(|dispatch| dispatch.id.clone()).collect(),
+            dispatches,
             ..State::default()
         };
         for e in events.iter().filter(|e| e.kind == "message" || starts_turn(e)) {
@@ -341,7 +381,7 @@ impl Council {
         // An AI switched off in this chat isn't asked, even when a turn recorded before it was
         // switched off resumes after a restart.
         who.retain(|(a, _)| {
-            !done.passed.contains(a)
+            (!done.passed.contains(a) || state.dispatches.contains_key(a))
                 && !state.policy_blocked.contains(a)
                 && agents::by_id(a).is_some()
                 && !crate::switched::is_off(store.dir(), &turn.conversation, a)
@@ -352,25 +392,70 @@ impl Council {
             state.joined.insert(a.clone());
         }
         let shared = Arc::new(Shared {
-            turn, store, bench, host, cancel, state: Mutex::new(state), wake: Notify::new(),
+            turn, store, bench, host, cancel, state: Mutex::new(state),
+            stop_record_pending: AtomicBool::new(false),
+            stop_record_retry: tokio::sync::Mutex::new(()),
+            wake: Notify::new(),
             #[cfg(test)]
             before_worker_exit: Mutex::new(None),
         });
         Council { shared, first: Mutex::new(who) }
     }
 
-    /// The human said `message` while the turn is running. Nobody is interrupted: every AI gets a
-    /// fresh set of answers, those waiting read it at once, one in the middle of an answer reads it
-    /// as soon as it has finished, and anyone in `targets` who isn't taking part joins in.
-    /// Returns false if the turn has already ended, so the message needs a turn of its own.
-    /// New workers use the process's injected executor, including from synchronous callers.
+    #[cfg(test)]
     pub fn join(&self, message: &Event, targets: &[String], spawn: &crate::engine::Spawn) -> bool {
+        matches!(self.join_with_admission(message, targets, spawn, |_| Ok(())), JoinResult::Joined)
+    }
+
+    /// A human message gives the active council a fresh answer budget. Native Signal receipts
+    /// enter its queue only after their exact dispatches have been committed.
+    pub(crate) fn join_with_admission(
+        &self,
+        message: &Event,
+        targets: &[String],
+        spawn: &crate::engine::Spawn,
+        admit: impl FnOnce(&Dispatches) -> Result<(), String>,
+    ) -> JoinResult {
         let s = &self.shared;
         let mut start = Vec::new();
         {
             let mut st = s.state.lock().unwrap();
-            if st.closed || s.cancel.is_cancelled() {
-                return false;
+            if st.closed || s.cancel.is_cancelled() || self.stop_record_pending() {
+                return JoinResult::Closed;
+            }
+            let dispatch = Dispatch::from(message);
+            let events = match s.store.load(&s.turn.conversation) {
+                Ok(events) => events,
+                Err(error) if dispatch.is_peer_receipt() => return JoinResult::Deferred(error),
+                Err(_) => Vec::new(),
+            };
+            let signal = dispatch.comes_from_signal(&events);
+            let mut proposed = (signal && dispatch.is_peer_receipt()).then(|| st.dispatches.clone());
+            let dispatches = proposed.as_mut().unwrap_or(&mut st.dispatches);
+            let mut changed = false;
+            for target in targets {
+                let queue = dispatches.entry(target.clone()).or_default();
+                if queue.contains(&dispatch) {
+                    continue;
+                }
+                if signal || queue.iter().any(|waiting| waiting.comes_from_signal(&events)) {
+                    queue.push_back(dispatch.clone());
+                    changed = true;
+                } else if queue.back().is_none_or(|waiting| waiting.seq < dispatch.seq) {
+                    queue.clear();
+                    queue.push_back(dispatch.clone());
+                    changed = true;
+                }
+            }
+            if let Some(proposed) = proposed {
+                if changed {
+                    if let Err(error) = admit(&proposed) {
+                        return JoinResult::Deferred(error);
+                    }
+                    st.dispatches = proposed;
+                    st.peer_receipts.insert(dispatch.id.clone());
+                }
+                changed = false;
             }
             st.answered.clear();
             st.extra.clear();
@@ -379,8 +464,11 @@ impl Council {
             s.host.extra_answers(&st.extra, st.pulled_in);
             st.paused = false;
             st.generation += 1;
-            st.policy_blocked = policy_blocks(&s.store.load(&s.turn.conversation).unwrap_or_default());
+            st.policy_blocked = policy_blocks(&events);
             st.latest.insert(message.sender.clone(), message.seq);
+            if changed {
+                s.host.dispatches(&st.dispatches);
+            }
             // A human message always supersedes every external wait in this conversation. Keep
             // this under the generation lock so an old in-flight WAIT cannot race it back in.
             let _ = crate::waiting::clear_conversation(s.store.dir(), &s.turn.conversation);
@@ -401,7 +489,53 @@ impl Council {
             spawn(Box::pin(worker(s.clone(), t, Some(message.seq.saturating_sub(1)))));
         }
         s.wake.notify_waiters();
-        true
+        JoinResult::Joined
+    }
+
+    /// Called with the engine's turn table locked so a replacement cannot overtake Stop.
+    pub(crate) fn request_stop_record(&self) {
+        let s = &self.shared;
+        if !s.cancel.is_cancelled() {
+            s.stop_record_pending.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn stop_record_pending(&self) -> bool {
+        self.shared.stop_record_pending.load(Ordering::Acquire)
+    }
+
+    /// Persist receipt cancellations before the worker token can report a completed Stop.
+    fn record_and_cancel_stop(&self) -> Result<(), String> {
+        let s = &self.shared;
+        let state = s.state.lock().unwrap();
+        if !s.cancel.is_cancelled() {
+            s.store.record_stopped_peer_receipts(&s.turn.conversation, state.peer_receipts.iter().cloned())?;
+            s.cancel.cancel();
+        }
+        s.stop_record_pending.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Stop and retirement share this retry. The turn keeps its lease while storage is unavailable.
+    pub(crate) async fn complete_stop(self: &Arc<Self>, retry_every: Duration) {
+        if !self.stop_record_pending() {
+            return;
+        }
+        let _retry = self.shared.stop_record_retry.lock().await;
+        let mut reported = false;
+        while self.stop_record_pending() {
+            let council = self.clone();
+            let error = match tokio::task::spawn_blocking(move || council.record_and_cancel_stop()).await {
+                Ok(Ok(())) => break,
+                Ok(Err(error)) => error,
+                Err(error) => error.to_string(),
+            };
+            if !reported {
+                eprintln!("couldn't record stopped Signal receipts: {error}");
+                reported = true;
+            }
+            tokio::time::sleep(retry_every).await;
+        }
     }
 
     /// Another computer's AI said `message` in this conversation (see `peer_sync`). AIs waiting
@@ -412,7 +546,7 @@ impl Council {
         let s = &self.shared;
         {
             let mut st = s.state.lock().unwrap();
-            if st.closed || s.cancel.is_cancelled() {
+            if st.closed || s.cancel.is_cancelled() || self.stop_record_pending() {
                 return false;
             }
             // Keyed apart from this computer's own AI of the same name, so "Claude (MacBook)"
@@ -434,7 +568,7 @@ impl Council {
         let mut start = Vec::new();
         {
             let mut st = s.state.lock().unwrap();
-            if st.closed || s.cancel.is_cancelled() {
+            if st.closed || s.cancel.is_cancelled() || self.stop_record_pending() {
                 return false;
             }
             let who = format!("{}@{}", message.sender, message.via.as_deref().unwrap_or("linked"));
@@ -566,6 +700,19 @@ fn finish_thinking(s: &Shared, st: &mut State, id: &str) {
     emit_thinking(s, st);
 }
 
+fn finish_dispatch(s: &Shared, st: &mut State, id: &str, dispatch: Option<&Dispatch>) {
+    let Some(dispatch) = dispatch else { return; };
+    if let Some(queue) = st.dispatches.get_mut(id) {
+        if let Some(index) = queue.iter().position(|waiting| waiting == dispatch) {
+            queue.remove(index);
+            if queue.is_empty() {
+                st.dispatches.remove(id);
+            }
+            s.host.dispatches(&st.dispatches);
+        }
+    }
+}
+
 fn about(ms: u64) -> String {
     let mins = ms.div_ceil(60_000);
     match (mins / 60, mins % 60) {
@@ -629,10 +776,11 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 {
                     let mut st = s.state.lock().unwrap();
                     let budget = rounds + st.extra.get(&id).copied().unwrap_or(0);
-                    if st.paused || st.stopped.contains(&id) || st.answered.get(&id).copied().unwrap_or(0) >= budget {
+                    let dispatched = st.dispatches.contains_key(&id);
+                    if st.paused || st.stopped.contains(&id) || (!dispatched && st.answered.get(&id).copied().unwrap_or(0) >= budget) {
                         break false;
                     }
-                    if st.latest.iter().any(|(who, seq)| who != &id && *seq > seen) {
+                    if dispatched || st.latest.iter().any(|(who, seq)| who != &id && *seq > seen) {
                         st.waiting.remove(&id);
                         break true;
                     }
@@ -652,28 +800,40 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 break;
             }
         }
-        let (n, asked_in, mine) = {
+        let (n, asked_in, mine, dispatch) = {
             let mut st = s.state.lock().unwrap();
-            let n = st.answered.get(&id).copied().unwrap_or(0) + 1;
-            if n > rounds + st.extra.get(&id).copied().unwrap_or(0) {
-                break;
+            let dispatch = st.dispatches.get(&id).and_then(VecDeque::front).cloned();
+            let budget = rounds + st.extra.get(&id).copied().unwrap_or(0);
+            if st.answered.get(&id).copied().unwrap_or(0) >= budget {
+                if dispatch.is_none() {
+                    break;
+                }
+                // Signal can queue two independent requests for the same worker.
+                st.answered.remove(&id);
             }
+            let n = st.answered.get(&id).copied().unwrap_or(0) + 1;
             let generation = st.generation;
             st.thinking.push((id.clone(), n, generation));
             emit_thinking(&s, &st);
             let mine = st.own_cancel.entry(id.clone()).or_insert_with(|| s.cancel.child_token()).clone();
-            (n, st.generation, mine)
+            (n, st.generation, mine, dispatch)
         };
-        let events = s.store.load(&s.turn.conversation).unwrap_or_default();
+        let mut events = s.store.load(&s.turn.conversation).unwrap_or_default();
         last_seen = Some(events.last().map_or(0, |e| e.seq));
+        if let Some(dispatch) = &dispatch {
+            if dispatch.comes_from_signal(&events) {
+                events.retain(|event| event.seq <= dispatch.seq);
+            }
+        }
         let already_seen: HashSet<&str> = events
             .iter()
             .filter(|event| event.kind == "seen" && event.sender == id)
             .flat_map(|event| event.seen.iter().map(String::as_str))
             .collect();
-        let newly_seen: Vec<String> = prompt::visible_message_ids(&events, &id)
-            .into_iter()
+        let visible = prompt::visible_message_ids(&events, &id);
+        let newly_seen: Vec<String> = visible.iter()
             .filter(|message| !already_seen.contains(message.as_str()))
+            .cloned()
             .collect();
         // Other computers' AIs whose messages this AI is reading now: once it answers, that is
         // its half of the handshake with each (see `link::Link::acknowledge`).
@@ -694,12 +854,24 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             }
         }
         let request_context = policy_context(&events);
-        // The human message this answer works from: tasks it adds belong to that message even if
-        // the human sends a newer one before the answer finishes.
-        let answering: Vec<String> = events.iter().rev()
-            .find(|e| e.sender == "human" && e.kind == "message")
-            .map(|e| vec![e.id.clone()])
-            .unwrap_or_default();
+        // Delivery provenance comes from dispatch, even if the bounded transcript omitted it.
+        // The human context used for receipts and deletion remains limited to visible requests.
+        let trigger = dispatch.as_ref().map(|cause| cause.id.clone());
+        let human_context: Vec<String> = dispatch.iter()
+            .filter(|cause| visible.contains(&cause.id))
+            .filter(|cause| events.iter().any(|event| {
+                event.id == cause.id && crate::completion_audit::is_human_request(event)
+            }))
+            .map(|cause| cause.id.clone())
+            .collect();
+        // Keep the task board's existing delete-message association when this was a later round
+        // without a directly dispatched human request.
+        let task_context = if human_context.is_empty() {
+            events.iter().rev().find(|e| e.sender == "human" && e.kind == "message")
+                .map(|e| vec![e.id.clone()]).unwrap_or_default()
+        } else {
+            human_context.clone()
+        };
         let (result, _workload) = match s.host.ask(agent, n, rounds, events, mine).await {
             Ok(completed) => (Ok(completed.reply), completed.workload),
             Err(error) => (Err(error), None),
@@ -717,9 +889,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 answered_again(&s.turn.conversation, &id);
                 let Some(prompt::WaitReply::Ci(commit)) = prompt::wait_reply(&reply.text) else { unreachable!() };
                 if let Err(why) = s.host.validate_ci_wait(&commit) {
-                    if let Ok(e) = s.store.append_with_usage(&s.turn.conversation, &id, "error", vec![], &why, reply.usage) {
+                    if let Ok(e) = s.store.append_error_with_trigger(
+                        &s.turn.conversation, &id, &why, reply.usage, vec![], trigger,
+                    ) {
                         s.host.event(&e);
                         let mut st = s.state.lock().unwrap();
+                        finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
                         if st.generation == asked_in {
                             *st.answered.entry(id.clone()).or_default() += 1;
                         }
@@ -736,9 +911,14 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     s.host.event(&e);
                 }
                 let mut st = s.state.lock().unwrap();
+                finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
                 // A reply begun before the newest human message cannot put the AI back to sleep.
                 if st.generation == asked_in {
                     *st.answered.entry(id.clone()).or_default() += 1;
+                    if st.dispatches.contains_key(&id) {
+                        finish_thinking(&s, &mut st, &id);
+                        continue;
+                    }
                     if let Err(why) = crate::waiting::set_ci(s.store.dir(), &s.turn.conversation, &id, &commit) {
                         drop(st);
                         note_as(&s, CONSILIUM, &format!("Couldn't save {}'s CI wait: {why}", agent.name));
@@ -756,9 +936,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 s.bench.clear(&id);
                 answered_again(&s.turn.conversation, &id);
                 let Some(prompt::WaitReply::Invalid(why)) = prompt::wait_reply(&reply.text) else { unreachable!() };
-                if let Ok(e) = s.store.append_with_usage(&s.turn.conversation, &id, "error", vec![], &why, reply.usage) {
+                if let Ok(e) = s.store.append_error_with_trigger(
+                    &s.turn.conversation, &id, &why, reply.usage, vec![], trigger,
+                ) {
                     s.host.event(&e);
                     let mut st = s.state.lock().unwrap();
+                    finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
                     if st.generation == asked_in {
                         *st.answered.entry(id.clone()).or_default() += 1;
                     }
@@ -778,10 +961,13 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     s.host.event(&e);
                 }
                 let mut st = s.state.lock().unwrap();
+                finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
                 // A pass on what came before the human's newest message doesn't count.
                 if st.generation == asked_in {
                     *st.answered.entry(id.clone()).or_default() += 1;
-                    st.passed.insert(id.clone());
+                    if !st.dispatches.contains_key(&id) {
+                        st.passed.insert(id.clone());
+                    }
                 }
                 finish_thinking(&s, &mut st, &id);
                 drop(st);
@@ -791,7 +977,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 s.bench.clear(&id);
                 answered_again(&s.turn.conversation, &id);
                 let to = prompt::mentioned_agents(&reply.text);
-                let Ok(ev) = s.store.append_with_usage(&s.turn.conversation, &id, "message", to.clone(), &reply.text, reply.usage)
+                let Ok(ev) = s.store.append_answer_with_trigger(
+                    &s.turn.conversation, &id, to.clone(), &reply.text, reply.usage, human_context, trigger,
+                )
                 else {
                     finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
                     break;
@@ -805,7 +993,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                         note_as(&s, &id, &note);
                     }
                     if let Some(note) = s.host.tasks(agent, &reply.text) {
-                        if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, answering.clone()) {
+                        if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
                             s.host.event(&e);
                         }
                     }
@@ -813,6 +1001,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 let mut start = Vec::new();
                 {
                     let mut st = s.state.lock().unwrap();
+                    finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
                     // A local AI's explicit @mention wakes that participant in this conversation.
                     let _ = crate::waiting::clear_agents(s.store.dir(), &s.turn.conversation, &to);
                     // An answer begun before the human's newest message doesn't use up the
@@ -822,7 +1011,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     }
                     finish_thinking(&s, &mut st, &id);
                     st.latest.insert(id.clone(), ev.seq);
-                    if !ev.requests.is_empty() {
+                    // A question for one Signal group can't suspend a separate request queued
+                    // for the same worker by another group.
+                    if !ev.requests.is_empty() && !st.dispatches.contains_key(&id) {
                         st.paused = true;
                     }
                     // @mentioned members get another answer, and join in if they aren't taking part.
@@ -886,8 +1077,8 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     if crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id) {
                         None
                     } else {
-                        s.store.append_request_error(
-                            &s.turn.conversation, &id, &format!("{}: {why}", agent.name), request_context,
+                        s.store.append_error_with_trigger(
+                            &s.turn.conversation, &id, &format!("{}: {why}", agent.name), None, request_context, trigger,
                         ).ok()
                     }
                 };
@@ -913,7 +1104,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 } else {
                     let off_here = crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id);
                     if !off_here {
-                        if let Ok(e) = s.store.append(&s.turn.conversation, &id, "error", vec![], &format!("{} couldn't answer: {why}", agent.name)) {
+                        if let Ok(e) = s.store.append_error_with_trigger(
+                            &s.turn.conversation, &id, &format!("{} couldn't answer: {why}", agent.name), None, human_context, trigger,
+                        ) {
                             s.host.event(&e);
                         }
                         alarm(&s, agent, &why);
@@ -957,12 +1150,14 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             // A mention can grant an answer after answer() decides to leave but before this
             // worker leaves `live`. Check under the same lock used to grant or start workers.
             let budget = s.turn.rounds + st.extra.get(&id).copied().unwrap_or(0);
-            let unread = last_seen.is_some_and(|seen| st.latest.iter().any(|(who, seq)| who != &id && *seq > seen));
+            let dispatched = st.dispatches.contains_key(&id);
+            let unread = dispatched
+                || last_seen.is_some_and(|seen| st.latest.iter().any(|(who, seq)| who != &id && *seq > seen));
             if outcome == AnswerOutcome::Finished
                 && !s.cancel.is_cancelled()
                 && !st.paused
                 && !st.stopped.contains(&id)
-                && st.answered.get(&id).copied().unwrap_or(0) < budget
+                && (dispatched || st.answered.get(&id).copied().unwrap_or(0) < budget)
                 && unread
                 && !crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id)
             {
@@ -988,6 +1183,15 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                     .collect();
                 let pick = pick_stand_in(&unjoined, available);
                 if let Some(a) = pick {
+                    if let Some(remaining) = st.dispatches.remove(&id) {
+                        let queue = st.dispatches.entry(a.id.to_string()).or_default();
+                        for dispatch in remaining {
+                            if !queue.contains(&dispatch) {
+                                queue.push_back(dispatch);
+                            }
+                        }
+                        s.host.dispatches(&st.dispatches);
+                    }
                     st.live.insert(a.id.to_string());
                     st.joined.insert(a.id.to_string());
                     Some(Some(a))
@@ -1376,12 +1580,54 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), done).await.expect("the fresh message is answered").unwrap();
 
         assert!(!store.is_waiting(&c, "gpt"), "the stale WAIT cannot race the human message back in");
-        assert!(said(&store.load(&c).unwrap()).iter().any(|(_, text)| text == "answered the follow-up"));
+        let events = store.load(&c).unwrap();
+        let reply = events.iter().find(|e| e.text == "answered the follow-up").unwrap();
+        assert_eq!(reply.seen, vec![human.id.clone()]);
+        assert_eq!(reply.trigger.as_deref(), Some(human.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_queued_command_follow_up_keeps_its_trigger_after_an_unrelated_message_is_already_filed() {
+        use crate::store::DeliveryContext;
+
+        let (store, c) = setup();
+        let request = store.append_human_with_context(
+            &c, ids(&["gpt"]), "Group A request", vec![], Some("Signal"), None,
+            DeliveryContext { trigger: None, signal_group: Some("group-a".into()) },
+        ).unwrap();
+        let suggestion = store.append_answer_with_trigger(
+            &c, "gpt", vec![], "A command suggestion", None, vec![request.id.clone()], Some(request.id),
+        ).unwrap();
+        let receipt = store.append_human_with_context(
+            &c, ids(&["gpt"]), "Ran command from ChatGPT's message", vec![], None, None,
+            DeliveryContext { trigger: Some(suggestion.id.clone()), signal_group: None },
+        ).unwrap();
+        let unrelated = store.append_human_with_context(
+            &c, ids(&["claude"]), "Group B request", vec![], Some("Signal"), None,
+            DeliveryContext { trigger: None, signal_group: Some("group-b".into()) },
+        ).unwrap();
+        let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt", "claude"]) };
+        let expected_last = receipt.id.clone();
+        let host = Arc::new(fake(move |_, _, events| {
+            assert_eq!(events.last().unwrap().id, expected_last);
+            assert!(events.iter().all(|event| event.id != unrelated.id));
+            Ok("follow-up to the command receipt".into())
+        }));
+        let council = Council::new_with_allowance(
+            turn, store.clone(), Arc::new(Bench::new()), host, CancellationToken::new(), None,
+            (HashMap::new(), 0), HashMap::from([("gpt".into(), VecDeque::from([Dispatch::from(&receipt)]))]),
+        );
+        council.run().await;
+        let events = store.load(&c).unwrap();
+        let reply = events.iter().find(|event| event.text == "follow-up to the command receipt").unwrap();
+        assert!(reply.seen.is_empty(), "command receipts are not ordinary human requests");
+        assert_eq!(reply.trigger.as_deref(), Some(receipt.id.as_str()));
     }
 
     #[tokio::test]
     async fn an_explicit_ai_mention_clears_and_wakes_that_waiter() {
         let (store, c) = setup();
+        let question = store.load(&c).unwrap()[0].id.clone();
         crate::waiting::set_ci(store.dir(), &c, "claude", "abc1234").unwrap();
         let host = Arc::new(fake(|id, _, _| {
             Ok(if id == "gpt" { "@claude check the result" } else { "checked" }.into())
@@ -1391,6 +1637,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), council.run()).await.expect("the mention is answered");
         assert!(!store.is_waiting(&c, "claude"));
         assert!(host.asked.lock().unwrap().iter().any(|(id, _)| id == "claude"));
+        let messages = store.load(&c).unwrap();
+        let gpt = messages.iter().find(|e| e.kind == "message" && e.sender == "gpt").unwrap();
+        let claude = messages.iter().find(|e| e.kind == "message" && e.sender == "claude").unwrap();
+        assert_eq!(gpt.seen, vec![question]);
+        assert!(claude.seen.is_empty(), "a peer mention does not answer the human's message");
     }
 
     #[tokio::test]
@@ -1761,6 +2012,7 @@ mod tests {
     #[tokio::test]
     async fn local_stand_in_continues_the_same_turn_with_chat_context() {
         let (store, conversation) = setup();
+        let question = store.load(&conversation).unwrap()[0].id.clone();
         let local = crate::customai::test_agent(crate::customai::CustomAi {
             id: "localcontext".into(),
             name: "Local Context".into(),
@@ -1786,6 +2038,8 @@ mod tests {
             1, Arc::new(Bench::new()),
         ).await;
         assert_eq!(said(&events), vec![(local.id.into(), "Continued locally".into())]);
+        let reply = events.iter().find(|e| e.sender == local.id && e.kind == "message").unwrap();
+        assert_eq!(reply.seen, vec![question]);
         let asked = host.asked.lock().unwrap();
         assert_eq!(asked.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["claude", "gpt", local.id]);
     }
@@ -1942,7 +2196,7 @@ mod tests {
             let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members };
             let pulled_in = if include_unstarted { 2 } else { 1 };
             let council = Council::new_with_allowance(
-                turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(), Some(boundary), (extra.clone(), pulled_in),
+                turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(), Some(boundary), (extra.clone(), pulled_in), HashMap::new(),
             );
             tokio::time::timeout(Duration::from_secs(5), council.run()).await.expect("the restored turn ends");
             let mut asked = host.asked.lock().unwrap().clone();

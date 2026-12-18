@@ -34,12 +34,12 @@ fn is_check_note(e: &Event) -> bool {
 
 /// A message the human actually wrote: not an Approve/Deny answer or a command box's report,
 /// which Consilium sends in the human's name.
-fn is_human_request(e: &Event) -> bool {
+pub(crate) fn is_human_request(e: &Event) -> bool {
     if e.sender != "human" || e.kind != "message" {
         return false;
     }
     let t = e.text.trim_start();
-    !(t.is_empty()
+    !((t.is_empty() && e.attachments.is_empty())
         || t.starts_with(crate::autocontinue::RAN)
         || t.starts_with(crate::autocontinue::DENIED)
         || t.starts_with("Approved:")

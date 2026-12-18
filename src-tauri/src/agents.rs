@@ -1,4 +1,4 @@
-﻿//! Local CLI agents: ChatGPT through OpenAI's Codex CLI, Claude through Anthropic's Claude Code CLI,
+//! Local CLI agents: ChatGPT through OpenAI's Codex CLI, Claude through Anthropic's Claude Code CLI,
 //! and Gemini through Google's Antigravity CLI (`agy`). Google stopped serving the Gemini CLI to
 //! personal accounts in June 2026; it is still used for Gemini when `agy` isn't installed, for
 //! company plans and API keys that keep access.
@@ -3877,6 +3877,36 @@ mod plan_tests {
     }
 
     #[test]
+    fn claude_chat_tools_follow_the_attachment_directory() {
+        for (dir, tools) in [(None, ""), (Some(PathBuf::from("attachments")), "Read")] {
+            let files = crate::attach::Files {
+                dir,
+                extra_dirs: vec![PathBuf::from("recoverable")],
+                images: Vec::new(),
+            };
+            let plan = plan_with_files(
+                Kind::ClaudeCode,
+                Access::Chat,
+                Path::new("workspace"),
+                Path::new("reply"),
+                "SYS",
+                "P",
+                &files,
+            );
+            let args: Vec<String> = plan.args.iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert!(has(&args, &["--tools", tools]));
+            assert!(has(&args, &["--add-dir", "attachments"]) == files.dir.is_some());
+            assert!(!has(&args, &["--add-dir", "recoverable"]));
+            assert_eq!(
+                args.iter().filter(|arg| arg.as_str() == "--add-dir").count(),
+                usize::from(files.dir.is_some()),
+            );
+        }
+    }
+
+    #[test]
     fn non_chat_clis_can_read_recoverable_text_but_chat_cannot() {
         let files = crate::attach::Files {
             dir: Some(PathBuf::from("attachments")),
@@ -3937,7 +3967,7 @@ mod plan_tests {
                 let denied = serde_json::json!({
                     "type": "result",
                     "is_error": is_error,
-                    "result": "Partial command content",
+                    "result": "\x60\x60\x60powershell\nWrite-Output unexpected\n\x60\x60\x60",
                     "permission_denials": [
                         {"tool_name": "Read", "tool_input": {"file_path": "private path"}},
                         {"tool_name": "Bash", "tool_input": {"command": "private command"}},
@@ -5261,7 +5291,7 @@ exit 7"#,
             (
                 Kind::ClaudeCode,
                 Access::Edit,
-                r#"{"type":"result","is_error":false,"result":"Partial command content","permission_denials":[{"tool_name":"Bash"}]}"#,
+                r#"{"type":"result","is_error":false,"result":"```bash\necho consilium-1709-denied-reply\n```","permission_denials":[{"tool_name":"Bash"}]}"#,
                 "Claude Code denied a tool call. Access mode is Edit. Denied tools include Bash.",
             ),
             (

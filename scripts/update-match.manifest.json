@@ -14,7 +14,13 @@
     ]
   },
   "pendingPorts": {
-    "frontend": {},
+    "frontend": {
+      "src/App.tsx": {
+        "maxMatches": 2,
+        "task": "#2469",
+        "reason": "The first window controller uses the native macOS Accessibility picker and adapter. Windows and Linux are pending."
+      }
+    },
     "backend": {}
   },
   "frontend": {
@@ -66,6 +72,7 @@
       "src-tauri/src/claude_resets.rs": 1,
       "src-tauri/src/cli.rs": 16,
       "src-tauri/src/command_outcomes.rs": 1,
+      "src-tauri/src/computer_control.rs": 3,
       "src-tauri/src/follow.rs": 28,
       "src-tauri/src/lib.rs": 39,
       "src-tauri/src/linux_update.rs": 14,
@@ -81,6 +88,7 @@
       "src-tauri/src/process_audio/mod.rs": 18,
       "src-tauri/src/process_audio/native.rs": 3,
       "src-tauri/src/profile_instance_unix.rs": 3,
+      "src-tauri/src/project_workspace.rs": 3,
       "src-tauri/src/localpower.rs": 11,
       "src-tauri/src/projects.rs": 1,
       "src-tauri/src/prompt.rs": 3,
@@ -123,6 +131,7 @@
       "src-tauri/src/claude_resets.rs": "Platform subprocess handling.",
       "src-tauri/src/cli.rs": "OS shell quoting, terminal path handling, and native update-helper dispatch.",
       "src-tauri/src/command_outcomes.rs": "Command outcome tests select a harmless command for the local shell.",
+      "src-tauri/src/computer_control.rs": "Human-approved window control via macOS Accessibility. Windows and Linux return an unavailable result while #2469 ports are pending.",
       "src-tauri/src/follow.rs": "Peer build matching: macOS release check, Windows installer download, Linux source build.",
       "src-tauri/src/lib.rs": "OS startup modules, per-profile single-instance activation, startup receipts, global shortcut modifier, and window close/reopen.",
       "src-tauri/src/linux_update.rs": "Linux portable, AppImage, deb, and rpm update transactions with confirmed-start rollback.",
@@ -138,6 +147,7 @@
       "src-tauri/src/process_audio/mod.rs": "Windows WASAPI loopback audio capture with cross-platform stub.",
       "src-tauri/src/process_audio/native.rs": "Native Windows WASAPI implementation.",
       "src-tauri/src/profile_instance_unix.rs": "Unix per-profile file admission and per-user duplicate-launch activation sockets.",
+      "src-tauri/src/project_workspace.rs": "Cross-platform confined file previews, with a scoped WebView2 frame-navigation adapter.",
       "src-tauri/src/localpower.rs": "Local model server start/stop: process groups and launcher ownership checks on Unix, process trees on Windows.",
       "src-tauri/src/projects.rs": "Platform subprocess flags.",
       "src-tauri/src/prompt.rs": "OS shell tag and elevation capability prompt.",
