@@ -2695,6 +2695,8 @@ pub fn run() {
             stall::start(app.handle().clone(), app.state::<AppState>().engine.clone(), data.clone());
             // Keeps the council's local models (Ollama) loaded, so they answer without a cold start.
             ollama::keep_warm(app.state::<AppState>().engine.config.clone());
+            // Turns on the top-ranked local model when every cloud AI is out, and off again after.
+            tauri::async_runtime::spawn(engine::local_fallback_loop(app.state::<AppState>().engine.clone()));
             // Starts Gemini's Antigravity for the most recent chat's folder, ready for its first answer.
             {
                 let engine = app.state::<AppState>().engine.clone();

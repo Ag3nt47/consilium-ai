@@ -2524,6 +2524,39 @@ async fn refresh_git_summary(path: PathBuf) {
     }
 }
 
+fn access_name(access: Access) -> &'static str {
+    match access {
+        Access::Chat => "Chat",
+        Access::Read => "Read",
+        Access::Edit => "Edit",
+        Access::Own => "Own",
+        Access::Unrestricted => "Unrestricted",
+    }
+}
+
+/// Tells an AI that its access was lowered to Chat because the conversation has no project folder.
+fn no_folder_note(configured: Access) -> String {
+    format!(
+        "This conversation has no project folder, so you are running with Chat access even though the human \
+set you to {}. You can't read project files with your own tools here. If you need files, use a command box, \
+or ask the human to choose a project folder for this conversation.",
+        access_name(configured)
+    )
+}
+
+/// Adds the reason to a tool denial that only happened because access was lowered to Chat.
+fn explain_lowered_access(error: String, lowered_from: Option<Access>) -> String {
+    match lowered_from {
+        Some(configured) if error.contains("denied a tool call") => format!(
+            "{error} This conversation has no project folder, so it ran with Chat access instead of {}. \
+Choose a project folder for this conversation to use {} access.",
+            access_name(configured),
+            access_name(configured)
+        ),
+        _ => error,
+    }
+}
+
 /// Whether this turn can follow a prompt path to recover a clipped cloud message.
 fn can_recover_cloud_message(local_process: bool, access: Access, workspace: Option<&Path>) -> bool {
     local_process && access != Access::Chat && workspace.is_some()
@@ -2550,6 +2583,9 @@ impl council::Host for RealHost {
             if workspace.is_some() { configured_access } else { Access::Chat },
             workspace.is_some(),
         );
+        // Without a project folder every AI runs at Chat, whatever access it is set to. Say so,
+        // to the AI and in any denial, rather than letting a higher setting fail silently.
+        let lowered_from = (workspace.is_none() && configured_access != Access::Chat).then_some(configured_access);
         // The model chosen in this AI's council box (#29), read fresh like the folder.
         let chosen_model = settings.models.get(agent.id).cloned();
         // Keep project notes and shared memory compact for local models' smaller context windows.
@@ -2577,6 +2613,10 @@ impl council::Host for RealHost {
             read_attachments,
         };
         let mut system = prompt::system(agent.id, answer, rounds, &ctx);
+        if let Some(configured) = lowered_from {
+            system.push_str("\n\n");
+            system.push_str(&no_folder_note(configured));
+        }
         // Values that change between turns go after the transcript (see prompt::with_live_status),
         // so the system prompt and transcript prefix stay cacheable from one turn to the next.
         let mut live = prompt::linked_computers_note(&ctx);
@@ -2793,7 +2833,8 @@ checking what it would remove (list the folder first), so everything else still 
                 chosen_model.as_deref(),
                 local_window,
             )
-            .await;
+            .await
+            .map_err(|error| explain_lowered_access(error, lowered_from));
             drop(permit);
             if let Some(path) = summary_path {
                 refresh_git_summary(path).await;
@@ -5188,6 +5229,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_denial_says_when_a_missing_folder_lowered_access() {
+        let denial = "Claude Code denied a tool call. Access mode is Chat. Denied tools include Read.".to_string();
+        let explained = explain_lowered_access(denial.clone(), Some(Access::Unrestricted));
+        assert!(explained.starts_with(&denial));
+        assert!(explained.contains("no project folder") && explained.contains("instead of Unrestricted"));
+        assert_eq!(explain_lowered_access(denial.clone(), None), denial, "a chat set to Chat needs no reason");
+        assert_eq!(explain_lowered_access("Not logged in".into(), Some(Access::Edit)), "Not logged in");
+        assert!(no_folder_note(Access::Unrestricted).contains("set you to Unrestricted"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stored_claude_read_denial_cannot_run_a_command() {
         let (app, _term, dir) = pair(1);
@@ -5795,6 +5847,35 @@ mod tests {
         assert_eq!(select_tier_targets(&candidates, is_local, |_| false, &priority), candidates);
     }
 
+    #[test]
+    fn local_fallback_powers_on_the_top_ranked_model_only_when_every_cloud_ai_is_out() {
+        let members = vec!["gpt".to_string(), "claude".into(), "small".into(), "big".into()];
+        let priority = vec!["big".to_string(), "small".into()];
+        let is_local = |id: &str| id == "small" || id == "big";
+        let none = |_: &str| false;
+        let all = |_: &str| true;
+        let step = |cloud: &dyn Fn(&str) -> bool, local: &dyn Fn(&str) -> bool, can: &dyn Fn(&str) -> bool, auto: &[String], idle| {
+            local_fallback_step(&members, &priority, is_local, cloud, local, can, auto, idle)
+        };
+        // Every cloud AI out, no local model on: the top-ranked one is switched on.
+        assert_eq!(step(&none, &none, &all, &[], true), FallbackStep::PowerOn("big".into()));
+        // ...or the next one if the top one can't start.
+        assert_eq!(step(&none, &none, &|id| id == "small", &[], true), FallbackStep::PowerOn("small".into()));
+        // A local model already on covers the turn.
+        assert_eq!(step(&none, &|id| id == "small", &all, &[], true), FallbackStep::Nothing);
+        // A cloud AI is still working: leave the local models alone.
+        assert_eq!(step(&|id| id == "claude", &none, &all, &[], true), FallbackStep::Nothing);
+        // A cloud AI is back: switch off only what the fallback started, and only when idle.
+        let auto = vec!["big".to_string()];
+        assert_eq!(step(&|id| id == "gpt", &all, &all, &auto, true), FallbackStep::PowerOff(auto.clone()));
+        assert_eq!(step(&|id| id == "gpt", &all, &all, &auto, false), FallbackStep::Nothing);
+        // No ranking means the human hasn't opted in.
+        assert_eq!(
+            local_fallback_step(&members, &[], is_local, none, none, all, &[], true),
+            FallbackStep::Nothing
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn empty_automatic_composer_send_is_rejected_without_losing_manual_notes_or_mentions() {
         let dir = std::env::temp_dir().join(format!("consilium-empty-council-{}", uuid::Uuid::new_v4()));
@@ -5874,6 +5955,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+}
+
+/// What the local fallback (#3341) should do next.
+#[derive(Debug, PartialEq)]
+enum FallbackStep {
+    PowerOn(String),
+    PowerOff(Vec<String>),
+    Nothing,
+}
+
+/// When every cloud AI in the council is out and no local model is ready, power on the
+/// top-ranked local model that is off. Once a cloud AI is back and the council is idle, power off
+/// the models this fallback started itself (`auto_on`), never ones the human switched on.
+fn local_fallback_step(
+    members: &[String],
+    priority: &[String],
+    is_local: impl Fn(&str) -> bool,
+    cloud_ready: impl Fn(&str) -> bool,
+    local_ready: impl Fn(&str) -> bool,
+    can_power_on: impl Fn(&str) -> bool,
+    auto_on: &[String],
+    idle: bool,
+) -> FallbackStep {
+    // Without a local ranking the human hasn't opted into local fallback.
+    if priority.is_empty() {
+        return FallbackStep::Nothing;
+    }
+    let (local, cloud): (Vec<&String>, Vec<&String>) = members.iter().partition(|id| is_local(id));
+    if cloud.iter().any(|id| cloud_ready(id)) {
+        return if idle && !auto_on.is_empty() {
+            FallbackStep::PowerOff(auto_on.to_vec())
+        } else {
+            FallbackStep::Nothing
+        };
+    }
+    // A local-only council, or a local model already ready: nothing to switch on.
+    if cloud.is_empty() || local.iter().any(|id| local_ready(id)) {
+        return FallbackStep::Nothing;
+    }
+    local
+        .into_iter()
+        .filter(|id| can_power_on(id))
+        .min_by_key(|id| crate::task_balance::local_rank(priority, id))
+        .map_or(FallbackStep::Nothing, |id| FallbackStep::PowerOn(id.clone()))
+}
+
+/// How often the local fallback looks again, and how long it waits after a model fails to start.
+const LOCAL_FALLBACK_EVERY: Duration = Duration::from_secs(60);
+const LOCAL_FALLBACK_RETRY_MS: u64 = 30 * 60_000;
+
+/// Runs the local fallback for the life of the app (see `local_fallback_step`).
+pub async fn local_fallback_loop(engine: Arc<Engine>) {
+    let mut auto_on: Vec<String> = Vec::new();
+    let mut failed: HashMap<String, u64> = HashMap::new();
+    loop {
+        tokio::time::sleep(LOCAL_FALLBACK_EVERY).await;
+        // The human may have switched a model off themselves; it's theirs again.
+        auto_on.retain(|id| crate::localpower::is_on(id));
+        let now = store::now_ms();
+        failed.retain(|_, until| *until > now);
+        let config = engine.config.get();
+        let priority = config.local_ai_priority();
+        let bench = &engine.bench;
+        let installed = |id: &str| agents::by_id(id).is_some_and(agents::installed);
+        let step = local_fallback_step(
+            &config.members,
+            &priority,
+            agents::is_local_id,
+            |id| installed(id) && bench.until(id, now).is_none() && !bench.measured_exhausted(id, now),
+            |id| installed(id) && !crate::localpower::is_powered_off(id) && bench.local_unavailable_until(id, now).is_none(),
+            |id| crate::localpower::is_powered_off(id)
+                && bench.local_unavailable_until(id, now).is_none()
+                && !failed.contains_key(id),
+            &auto_on,
+            engine.running_ids().is_empty(),
+        );
+        let newest = engine.store.list().into_iter().max_by_key(|m| m.updated).map(|m| m.id);
+        let say = |text: &str| {
+            if let Some(conversation) = newest.as_deref() {
+                let _ = engine.note(conversation, text);
+            }
+        };
+        match step {
+            FallbackStep::PowerOn(id) => {
+                let name = crate::localpower::display_name(&id);
+                say(&format!("Every cloud AI is out right now, so Consilium is turning on local model {name} to keep working."));
+                let result = crate::localpower::turn_on(&id, false).await;
+                say(&crate::localpower::status_note(&name, &result));
+                match result {
+                    Ok(_) => auto_on.push(id),
+                    Err(_) => {
+                        failed.insert(id, now + LOCAL_FALLBACK_RETRY_MS);
+                    }
+                }
+            }
+            FallbackStep::PowerOff(ids) => {
+                for id in ids {
+                    let name = crate::localpower::display_name(&id);
+                    let off = id.clone();
+                    let result = tokio::task::spawn_blocking(move || crate::localpower::turn_off(&off))
+                        .await
+                        .map_err(|e| e.to_string());
+                    say(&format!("A cloud AI is back, so Consilium turned off local model {name}, which it had turned on as a fallback."));
+                    if result.is_ok() {
+                        auto_on.retain(|other| other != &id);
+                    }
+                }
+            }
+            FallbackStep::Nothing => {}
+        }
+    }
 }
 
 fn ranked_provider_ready(bench: &Bench, id: &str, now: u64) -> bool {

@@ -3386,10 +3386,21 @@ fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> 
     let Some(result) = claude_result(stdout) else {
         return Ok(String::new());
     };
-    if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
-        return Err(claude_denial_message(access, denials));
-    }
     let text = result["result"].as_str().unwrap_or_default().to_string();
+    if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
+        let note = claude_denial_message(access, denials);
+        // A blocked file read doesn't make the rest of the answer unsafe, so keep that answer
+        // with a note. Any other denied tool, an error, or a reply with command boxes (which could
+        // retry the denied action through the human's terminal) still discards the reply.
+        let only_reads = denials.iter().all(|denial| {
+            matches!(denial["tool_name"].as_str(), Some("Read" | "Grep" | "Glob"))
+        });
+        let has_command_box = text.contains("```") || text.contains("~~~");
+        if only_reads && result["is_error"].as_bool() != Some(true) && !text.trim().is_empty() && !has_command_box {
+            return Ok(format!("{note}\n\n{text}"));
+        }
+        return Err(note);
+    }
     if result["is_error"].as_bool() == Some(true) {
         return Err(tail(if text.is_empty() { stderr } else { &text }));
     }
@@ -5238,6 +5249,18 @@ printf 'done' > "$out""#
             go(&p, Kind::ClaudeCode, Access::Edit, None, "s").await.unwrap_err(),
             "Claude Code denied a tool call. Access mode is Chat. Denied tools include Write.",
         );
+        // A denied file read keeps the answer, with a note naming the denial.
+        let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":false,"result":"Answer without the file","permission_denials":[{"tool_name":"Read"}]}'"#);
+        assert_eq!(
+            go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.unwrap(),
+            "Claude Code denied a tool call. Access mode is Chat. Denied tools include Read.\n\nAnswer without the file",
+        );
+        // ...but not when the answer carries a command box: that could retry the read another way.
+        let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":false,"result":"```powershell\\nGet-Content x\\n```","permission_denials":[{"tool_name":"Read"}]}'"#);
+        assert!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.is_err());
+        // ...nor when a read and a write were both denied.
+        let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":false,"result":"Partial","permission_denials":[{"tool_name":"Read"},{"tool_name":"Write"}]}'"#);
+        assert!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.is_err());
     }
 
     #[tokio::test]
