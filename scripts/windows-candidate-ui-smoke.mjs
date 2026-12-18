@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { totalmem } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const fixtureId = "memoryfixture";
 const fixtureName = "Memory fixture";
@@ -180,17 +180,35 @@ async function waitFor(read, description, timeoutMs = 20_000) {
 }
 
 async function attach(port, child) {
-  const endpoint = await waitFor(async () => {
-    assert(child.exitCode === null, "Candidate exited before opening its WebView");
-    let response;
-    try {
-      response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) });
-      if (!response.ok) return null;
-    } catch {
-      return null;
-    }
-    return chooseCdpTarget(await response.json(), port);
-  }, "candidate WebView debugging endpoint", 60_000);
+  let observation = "No HTTP response from the loopback debugging port";
+  let endpoint;
+  try {
+    endpoint = await waitFor(async () => {
+      assert(child.exitCode === null, "Candidate exited before opening its WebView");
+      let response;
+      try {
+        response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) });
+        if (!response.ok) {
+          observation = "Debugging endpoint HTTP status " + response.status;
+          return null;
+        }
+      } catch {
+        return null;
+      }
+      const targets = await response.json();
+      observation = "Debugging targets: " + JSON.stringify(targets.map((target) => {
+        let host = "";
+        let socketHost = "";
+        try { host = new URL(target.url).hostname; } catch {}
+        try { socketHost = new URL(target.webSocketDebuggerUrl).hostname; } catch {}
+        return { type: target.type, host, socketHost };
+      }));
+      return chooseCdpTarget(targets, port);
+    }, "candidate WebView debugging endpoint", 30_000);
+  } catch (error) {
+    console.log("WebView CDP observation:", observation);
+    throw error;
+  }
   const socket = new WebSocket(endpoint);
   await new Promise((resolveOpen, reject) => {
     const timer = setTimeout(() => reject(new Error("WebView debugging connection timed out")), 5000);
@@ -236,6 +254,57 @@ async function attach(port, child) {
     call,
     close: () => socket.close(),
   };
+}
+
+function webviewProcessObservation(child, port) {
+  try {
+    // Report whether the browser process inherited the debugging flag, without printing
+    // process command lines or touching the machine's WebView policy.
+    return powershell(String.raw`
+      $tree = @([int]$env:CONSILIUM_FIXTURE_PID)
+      $inventory = @(Get-CimInstance Win32_Process)
+      do {
+        $before = $tree.Count
+        foreach ($item in $inventory) {
+          if ($item.ParentProcessId -in $tree -and $item.ProcessId -notin $tree) {
+            $tree += $item.ProcessId
+          }
+        }
+      } while ($tree.Count -gt $before)
+      $inventory | Where-Object { $_.ProcessId -in $tree -and $_.Name -like 'msedgewebview2*' } |
+        ForEach-Object { [pscustomobject]@{
+          pid = $_.ProcessId
+          debug_flag = $_.CommandLine -like "*--remote-debugging-port=$env:CONSILIUM_FIXTURE_CDP*"
+          renderer = $_.CommandLine -like '*--type=renderer*'
+        } } | ConvertTo-Json -Compress
+    `, { CONSILIUM_FIXTURE_PID: String(child.pid), CONSILIUM_FIXTURE_CDP: String(port) });
+  } catch {
+    return "WebView process inventory unavailable";
+  }
+}
+
+async function runNativeAccessibility(testCase, child, exe, data, marker, fixturePath) {
+  const script = fileURLToPath(new URL("./windows-candidate-uia.ps1", import.meta.url));
+  const evidence = join(fixturePath, `uia-${testCase}.json`);
+  const driver = spawn("powershell.exe", [
+    "-NoProfile", "-NonInteractive", "-STA", "-File", script,
+    "-Case", testCase, "-CandidatePid", String(child.pid), "-Exe", exe,
+    "-Profile", data, "-Marker", marker, "-Evidence", evidence,
+  ], { windowsHide: true, stdio: "inherit" });
+  await new Promise((resolveDriver, reject) => {
+    const timer = setTimeout(() => {
+      driver.kill();
+      reject(new Error("Native UI Automation timed out: " + testCase));
+    }, 240_000);
+    driver.once("exit", (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolveDriver();
+      else reject(new Error("Native UI Automation failed: " + testCase));
+    });
+    driver.once("error", (error) => { clearTimeout(timer); reject(error); });
+  });
+  // Windows PowerShell 5.1 writes a UTF-8 BOM.
+  return JSON.parse((await readFile(evidence, "utf8")).replace(/^\uFEFF/, ""));
 }
 
 // All selectors are fixed above. Serialize them as JS string literals for CDP expressions.
@@ -486,21 +555,33 @@ async function main() {
     const cdpPort = await unusedPort();
     const env = {
       ...process.env, CONSILIUM_DATA: data, WEBVIEW2_USER_DATA_FOLDER: webview,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${cdpPort} --remote-debugging-address=127.0.0.1`,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${cdpPort} --remote-debugging-address=127.0.0.1 --force-renderer-accessibility`,
       NO_PROXY: [process.env.NO_PROXY, "127.0.0.1", "localhost"].filter(Boolean).join(","),
     };
     delete env.WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER;
+    let useAccessibility = false;
+    const drivers = [];
     async function start() {
       child = spawn(exe, [], { cwd: fixturePath, env, windowsHide: false, stdio: "ignore" });
       await new Promise((resolveSpawn, reject) => {
         child.once("spawn", resolveSpawn);
         child.once("error", reject);
       });
-      page = await attach(cdpPort, child);
+      if (!useAccessibility) {
+        try {
+          page = await attach(cdpPort, child);
+        } catch (error) {
+          if (child.exitCode !== null) throw error;
+          console.log("CDP unavailable; continuing with native UI Automation:", error.message);
+          console.log("Candidate WebView processes:", webviewProcessObservation(child, cdpPort));
+          useAccessibility = true;
+        }
+      }
+      drivers.push(useAccessibility ? "windows-uia" : "cdp");
     }
     async function stop() {
       assert.equal(child.exitCode, null, "Candidate exited before normal window close");
-      page.close();
+      page?.close();
       page = undefined;
       await closeCandidate(child);
       await waitFor(async () => {
@@ -516,7 +597,9 @@ async function main() {
     let evidence;
     if (lowMemory) {
       await assertNoLaunch(marker, data, requests, 0);
-      const results = await exerciseWarnings(realUi(page), (attempt) => assertNoLaunch(marker, data, requests, attempt));
+      const results = useAccessibility
+        ? (await runNativeAccessibility("low-memory", child, exe, data, marker, fixturePath)).warnings
+        : await exerciseWarnings(realUi(page), (attempt) => assertNoLaunch(marker, data, requests, attempt));
       await assertNoLaunch(marker, data, requests, 3);
       evidence = {
         sparse_weight_bytes: length, allocated_weight_bytes: 0, model_preflights: requests.length,
@@ -524,17 +607,23 @@ async function main() {
       };
     } else {
       const assertSaved = (favorite, order) => assertFallbackSaved(data, requests, favorite, order);
-      const results = await exerciseLocalPreferences(realUi(page), assertSaved);
+      const results = useAccessibility
+        ? await runNativeAccessibility("local-fallback", child, exe, data, marker, fixturePath)
+        : await exerciseLocalPreferences(realUi(page), assertSaved);
+      await assertSaved(favoriteId, backupOrder);
       await stop();
       await start();
-      const restarted = await verifyLocalPreferencesAfterRestart(realUi(page), assertSaved);
+      const restarted = useAccessibility
+        ? (await runNativeAccessibility("local-fallback-restart", child, exe, data, marker, fixturePath)).restarted
+        : await verifyLocalPreferencesAfterRestart(realUi(page), assertSaved);
+      await assertSaved(favoriteId, backupOrder);
       evidence = { model_preflights: requests.length, preference_rows: { ...results, restarted } };
     }
     await stop();
     assert.equal(await sha256(exe), executableHash, "Candidate executable changed during acceptance");
     receipt = {
       status: "passed", candidate_commit: options.commit, executable_sha256: executableHash,
-      case: options.testCase, ...evidence,
+      case: options.testCase, drivers, ...evidence,
     };
   } finally {
     page?.close();

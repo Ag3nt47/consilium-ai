@@ -1,0 +1,321 @@
+param(
+    [Parameter(Mandatory)][ValidateSet('low-memory','local-fallback','local-fallback-restart')][string]$Case,
+    [Parameter(Mandatory)][int]$CandidatePid,
+    [Parameter(Mandatory)][string]$Exe,
+    [Parameter(Mandatory)][string]$Profile,
+    [Parameter(Mandatory)][string]$Marker,
+    [Parameter(Mandatory)][string]$Evidence
+)
+
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+    throw 'Native UI Automation requires the disposable hosted Windows runner.'
+}
+$roaming = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+if (!$roaming -or (Test-Path -LiteralPath (Join-Path $roaming 'consilium\messaging.json'))) {
+    throw 'Unexpected shared Signal configuration.'
+}
+$candidate = Get-Process -Id $CandidatePid
+if ($candidate.Path -ne $Exe) { throw 'The candidate process executable does not match.' }
+
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CandidateUiInput {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Point { public int X, Y; }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+}
+'@
+
+function Wait-For([scriptblock]$Read, [string]$Description, [int]$Seconds = 25) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            $value = & $Read
+            if ($value) { return $value }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            # React can replace a button while a new snapshot is being published.
+        }
+        Start-Sleep -Milliseconds 150
+    } while ($timer.Elapsed.TotalSeconds -lt $Seconds)
+    throw "Timed out waiting for $Description."
+}
+
+$window = Wait-For {
+    $candidate.Refresh()
+    if ($candidate.HasExited) { throw 'Candidate exited before native UI Automation attached.' }
+    if ($candidate.MainWindowHandle -ne [IntPtr]::Zero -and $candidate.MainWindowTitle -eq 'Consilium') {
+        return $candidate.MainWindowHandle
+    }
+} 'candidate main window' 60
+
+function Root {
+    $candidate.Refresh()
+    if ($candidate.HasExited -or $candidate.MainWindowHandle -ne $window) {
+        throw 'The original candidate window is gone.'
+    }
+    [Windows.Automation.AutomationElement]::FromHandle($window)
+}
+
+function Find-Name([string]$Name, $ScopeRoot = $null, $Type = $null) {
+    if ($null -eq $ScopeRoot) { $ScopeRoot = Root }
+    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
+    if ($null -ne $Type) {
+        $typeCondition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $Type)
+        $condition = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@($condition, $typeCondition))
+    }
+    $ScopeRoot.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+}
+
+function Find-Button([string]$Name, $ScopeRoot = $null) {
+    Find-Name $Name $ScopeRoot ([Windows.Automation.ControlType]::Button)
+}
+
+function Focus-Name {
+    $element = [Windows.Automation.AutomationElement]::FocusedElement
+    if ($element) { return $element.Current.Name }
+}
+
+function Ensure-Foreground {
+    if ([CandidateUiInput]::GetForegroundWindow() -ne $window) {
+        [void][CandidateUiInput]::ShowWindowAsync($window, 9)
+        [void][CandidateUiInput]::SetForegroundWindow($window)
+        if ([CandidateUiInput]::GetForegroundWindow() -ne $window) {
+            $shell = New-Object -ComObject WScript.Shell
+            [void]$shell.AppActivate($CandidatePid)
+        }
+    }
+    [void](Wait-For { [CandidateUiInput]::GetForegroundWindow() -eq $window } 'candidate foreground window' 5)
+}
+
+function Send-Key([string]$Key) {
+    Ensure-Foreground
+    [Windows.Forms.SendKeys]::SendWait($Key)
+}
+
+function Activate-Element($Button) {
+    $name = $Button.Current.Name
+    Ensure-Foreground
+    $Button.SetFocus()
+    [void](Wait-For { (Focus-Name) -ceq $name } "focus on $name" 5)
+    Send-Key '{ENTER}'
+}
+
+function Activate-Button([string]$Name) {
+    $button = Wait-For {
+        $element = Find-Button $Name
+        if ($element -and $element.Current.IsEnabled) { return $element }
+    } "button $Name" 90
+    Activate-Element $button
+}
+
+function Activate-AddAiChoice {
+    $button = Wait-For {
+        $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+        foreach ($element in (Root).FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
+            if ($element.Current.IsEnabled -and $element.Current.Name -match '^Add an AI(\s+Set up a provider|$)') {
+                return $element
+            }
+        }
+    } 'Add an AI choice'
+    Activate-Element $button
+}
+
+function Assert-NoLauncher {
+    if (Test-Path -LiteralPath $Marker) { throw 'The inert fixture launcher ran during dismissal.' }
+}
+
+function Warning-Report {
+    $heading = 'Start Memory fixture with low memory?'
+    [void](Wait-For { (Find-Name $heading) -and (Find-Button 'Cancel') -and (Find-Button 'Start anyway') } 'native memory warning')
+    $pattern = 'needs about ([\d.]+) GB of free memory and ([\d.]+) GB is free'
+    $text = Wait-For {
+        $all = (Root).FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+        foreach ($item in $all) {
+            foreach ($value in @($item.Current.Name, $item.Current.HelpText)) {
+                if ($value -match $pattern) { return $value }
+            }
+        }
+    } 'native warning memory figures'
+    $match = [regex]::Match($text, $pattern)
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $need = [double]::Parse($match.Groups[1].Value, $culture)
+    $free = [double]::Parse($match.Groups[2].Value, $culture)
+    if ($need -le $free) { throw 'The report did not show a real memory shortfall.' }
+    [void](Wait-For { (Focus-Name) -eq 'Cancel' } 'Cancel initial focus')
+    @{ needGB = $need; availableGB = $free }
+}
+
+function Dismissed-Warning {
+    [void](Wait-For {
+        $power = Find-Button 'Turn On Memory fixture'
+        !(Find-Name 'Start Memory fixture with low memory?') -and
+            (Find-Name 'Add an AI') -and $power -and $power.Current.IsEnabled -and
+            (Focus-Name) -eq 'Turn On Memory fixture'
+    } 'parent Add AI dialog retained and offline power button refocused')
+    Assert-NoLauncher
+}
+
+function Click-Backdrop {
+    Ensure-Foreground
+    # The modal covers the WebView client. Its warning heading and actions are centred.
+    # Click a client corner outside all three actual accessible controls.
+    $rect = New-Object CandidateUiInput+Rect
+    $origin = New-Object CandidateUiInput+Point
+    if (![CandidateUiInput]::GetClientRect($window, [ref]$rect) -or
+        ![CandidateUiInput]::ClientToScreen($window, [ref]$origin)) { throw 'Cannot locate candidate client area.' }
+    $targets = @((Find-Name 'Start Memory fixture with low memory?'), (Find-Button 'Cancel'), (Find-Button 'Start anyway'))
+    $point = @(($origin.X + 8), ($origin.Y + 8))
+    foreach ($target in $targets) {
+        if (!$target -or $target.Current.BoundingRectangle.Contains([double]$point[0], [double]$point[1])) {
+            throw 'Could not find a client corner outside the memory warning.'
+        }
+    }
+    if (![CandidateUiInput]::SetCursorPos($point[0], $point[1])) { throw 'Could not position native mouse.' }
+    [CandidateUiInput]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    [CandidateUiInput]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+}
+
+function Run-LowMemory {
+    Activate-Button 'Add an AI or device'
+    Activate-AddAiChoice
+    $results = @()
+    foreach ($method in @('Escape', 'Cancel', 'backdrop')) {
+        Activate-Button 'Turn On Memory fixture'
+        $report = Warning-Report
+        if ($method -eq 'Escape') {
+            foreach ($key in @('{TAB}', '{TAB}', '+{TAB}', '+{TAB}')) {
+                $expected = if ((Focus-Name) -eq 'Cancel') { 'Start anyway' } else { 'Cancel' }
+                Send-Key $key
+                [void](Wait-For { (Focus-Name) -eq $expected } "Tab focus on $expected")
+            }
+            Send-Key '{ESC}'
+        } elseif ($method -eq 'Cancel') {
+            Activate-Button 'Cancel'
+        } else {
+            Click-Backdrop
+        }
+        Dismissed-Warning
+        $report.method = $method
+        $results += $report
+    }
+    Send-Key '{ESC}'
+    [void](Wait-For { !(Find-Name 'Add an AI') -and (Focus-Name) -eq 'Add an AI or device' } 'Add AI dialog dismissed and opener refocused')
+    $results
+}
+
+function Toggle-State($Button, [string]$Name) {
+    $pattern = $null
+    if ($Button.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+        return $pattern.Current.ToggleState -eq [Windows.Automation.ToggleState]::On
+    }
+    # Chromium versions that expose aria-pressed as an ordinary button may instead
+    # provide the changing title as its accessible description.
+    if ($Button.Current.HelpText -ceq "Clear $Name as favorite") { return $true }
+    if ($Button.Current.HelpText -ceq "Make $Name your favorite") { return $false }
+    throw 'The native favorite control does not expose its pressed state.'
+}
+
+function Read-LocalRows {
+    $list = Find-Name 'Local AI backup order'
+    if (!$list) { return }
+    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::ListItem)
+    $rows = $list.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
+    if ($rows.Count -ne 3) { return }
+    foreach ($row in $rows) {
+        $names = @($row.Current.Name)
+        foreach ($element in $row.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+            if ($element.Current.Name) { $names += $element.Current.Name }
+        }
+        $name = @('Fixture coder','Fixture backup one','Fixture backup two') | Where-Object { Find-Name $_ $row }
+        $rankMatch = [regex]::Match(($names -join ' '), 'Backup position\s*(\d+)')
+        if (@($name).Count -ne 1 -or !$rankMatch.Success -or
+            !(Find-Name 'Off' $row)) { return }
+        $rank = [int]$rankMatch.Groups[1].Value
+        $favorite = Find-Button "Favorite $name" $row
+        if (!$favorite) { return }
+        [pscustomobject]@{ name = [string]$name; rank = $rank; favorite = (Toggle-State $favorite $name); state = 'Off' }
+    }
+}
+
+function Expect-LocalRows([string[]]$Names, [string]$Favorite = '') {
+    $rows = Wait-For {
+        $actual = @(Read-LocalRows)
+        if ($actual.Count -ne $Names.Count) { return }
+        for ($i = 0; $i -lt $Names.Count; $i++) {
+            if ($actual[$i].name -cne $Names[$i] -or $actual[$i].rank -ne ($i + 1) -or
+                $actual[$i].favorite -ne ($Names[$i] -ceq $Favorite)) { return }
+        }
+        return ,$actual
+    } 'numbered local AI rows, favorite state, and offline status' 40
+    $rows
+}
+
+function Assert-Saved([string]$Favorite, [string[]]$Order) {
+    $saved = Get-Content -LiteralPath (Join-Path $Profile 'council.json') -Raw | ConvertFrom-Json
+    if ([string]$saved.local_ai_favorite -cne $Favorite -or
+        (@($saved.local_ai_fallback_order) -join '|') -cne ($Order -join '|')) {
+        throw 'The saved local AI favorite or order differs from the displayed rows.'
+    }
+}
+
+function Close-LocalPreferences {
+    Activate-Button 'Done'
+    [void](Wait-For { !(Find-Name 'Local AI backup order') -and (Focus-Name) -eq 'Local AIs' } 'Local AIs control refocused')
+}
+
+function Run-Fallback {
+    $favoriteName = 'Fixture backup two'
+    $favoriteId = 'fixturebackuptwo'
+    $order = @('fixturebackuptwo','fixturebackupone','fixturecoder')
+    $orderNames = @('Fixture backup two','Fixture backup one','Fixture coder')
+    Activate-Button 'Local AIs'
+    if ($Case -eq 'local-fallback-restart') {
+        $restarted = @(Expect-LocalRows $orderNames $favoriteName)
+        Assert-Saved $favoriteId $order
+        Close-LocalPreferences
+        return @{ restarted = $restarted }
+    }
+    $initial = @(Expect-LocalRows @('Fixture coder','Fixture backup one','Fixture backup two'))
+    Assert-Saved '' @()
+    Activate-Button 'Favorite Fixture backup two'
+    $starred = @(Expect-LocalRows @('Fixture backup two','Fixture coder','Fixture backup one') $favoriteName)
+    Assert-Saved $favoriteId @()
+    Activate-Button 'Move Fixture backup one up'
+    $reordered = @(Expect-LocalRows $orderNames $favoriteName)
+    Assert-Saved $favoriteId $order
+    Close-LocalPreferences
+    Activate-Button 'Local AIs'
+    $reopened = @(Expect-LocalRows $orderNames $favoriteName)
+    Assert-Saved $favoriteId $order
+    Close-LocalPreferences
+    @{ initial = $initial; starred = $starred; reordered = $reordered; reopened = $reopened }
+}
+
+try {
+    Ensure-Foreground
+    $results = if ($Case -eq 'low-memory') { @{ warnings = @(Run-LowMemory) } } else { Run-Fallback }
+    $results | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Evidence -Encoding utf8
+    Write-Output "PASS: native Windows UI Automation $Case"
+} catch {
+    # The fixture has only synthetic data. A short inventory of accessible control types and
+    # names helps diagnose browser accessibility differences without printing configuration.
+    try {
+        $inventory = (Root).FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+        foreach ($item in $inventory | Select-Object -First 120) {
+            $current = $item.Current
+            if ($current.Name) { Write-Host ("UIA {0}: {1}" -f $current.ControlType.ProgrammaticName, $current.Name) }
+        }
+    } catch {}
+    throw
+}
