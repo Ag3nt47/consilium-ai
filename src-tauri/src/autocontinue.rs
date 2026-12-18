@@ -15,7 +15,9 @@
 //!   waiting on a build, or every AI being out of usage, looks like. In a chat where the human
 //!   turned on "Auto-run this chat" (`auto_run`) it takes `AUTO_RUN_IDLE_ROUNDS`, and a command
 //!   box reporting back during a round counts as progress, since commands there report back by
-//!   themselves. Without this idle stop, repeated "still waiting" answers would burn usage.
+//!   themselves. Without this idle stop, repeated "still waiting" answers would burn usage;
+//! - when `DENIED_ROUNDS` automatic rounds in a row got only tool-denial errors from the AIs:
+//!   the same access would be denied again, so it waits for the human to change something.
 //!
 //! The decision is worked out from the conversation and its board alone, so it survives restarts.
 //! Any message from the human starts the count again; the human's Stop button never continues.
@@ -466,6 +468,16 @@ fn decide_with_request_cutoff(
         ));
     }
     let rounds: Vec<&&Event> = notes.iter().filter(|n| !n.text.starts_with(&format!("{PREFIX} paused"))).collect();
+    // Another round can't get past a denied tool: the same access gets the same denial. Pause
+    // instead of retrying in a loop, in auto-run chats too, until the human changes something.
+    if denied_rounds(since_human) >= DENIED_ROUNDS {
+        return Decision::Pause(format!(
+            "{PREFIX} paused: in the last {DENIED_ROUNDS} rounds every AI reply was a denied tool call, so another \
+             round would fail the same way. Check the AI's access and this conversation's project folder, then send \
+             any message to carry on. {} task(s) are still open.",
+            open.len()
+        ));
+    }
     if !auto_run && rounds.len() >= MAX_ROUNDS {
         return Decision::Pause(format!(
             "{PREFIX} paused after {MAX_ROUNDS} rounds on its own. {} task(s) are still open; send any message to carry on.",
@@ -513,6 +525,35 @@ fn decide_with_request_cutoff(
          (a build, GitHub's checks, a reset), say so in one line and change nothing.",
         open.len()
     ))
+}
+
+/// Automatic rounds in a row whose AI replies were all tool denials before auto-continue pauses.
+pub const DENIED_ROUNDS: usize = 2;
+
+/// How many of the newest automatic rounds, in a row, got only tool-denial errors from the AIs.
+fn denied_rounds(since_human: &[Event]) -> usize {
+    let mut count = 0;
+    let mut replies = 0;
+    let mut all_denied = true;
+    for e in since_human.iter().rev() {
+        if is_auto_note(e) && !e.text.contains(AUTO_APPROVED) {
+            if e.text.starts_with(&format!("{PREFIX} paused")) {
+                break;
+            }
+            if replies == 0 || !all_denied {
+                break;
+            }
+            count += 1;
+            replies = 0;
+            continue;
+        }
+        if e.sender == CONSILIUM || e.sender == "human" || !matches!(e.kind.as_str(), "message" | "error") {
+            continue;
+        }
+        replies += 1;
+        all_denied &= e.kind == "error" && e.text.contains("denied a tool call");
+    }
+    count
 }
 
 #[cfg(test)]
@@ -610,6 +651,28 @@ mod tests {
             assert_eq!(targets(&[], &local, &members, false), members);
             assert!(matches!(decide(&[], &local, false), Decision::Continue(_)));
         }
+    }
+
+    #[test]
+    fn repeated_tool_denials_pause_instead_of_looping() {
+        // The board keeps changing (another AI's progress), so the idle rule alone wouldn't stop it.
+        let b = board(Status::Doing, 1_000);
+        let denied = "Claude couldn't answer: Claude Code denied a tool call. Access mode is Chat. Denied tools include Read.";
+        let note = |seq, ts| ev(seq, ts, CONSILIUM, "system", &format!("{PREFIX} (round {seq}): 1 task(s) still open"), vec![]);
+        let one_round = vec![
+            ev(1, 1, "human", "message", "go", vec![]),
+            note(2, 2),
+            ev(3, 3, "claude", "error", denied, vec![]),
+        ];
+        assert!(matches!(decide(&one_round, &b, true), Decision::Continue(_)), "one denial may be a fluke");
+        let mut two_rounds = one_round.clone();
+        two_rounds.extend([note(4, 4), ev(5, 5, "claude", "error", denied, vec![])]);
+        assert!(matches!(decide(&two_rounds, &b, true), Decision::Pause(n) if n.contains("denied tool call")));
+        assert!(matches!(decide(&two_rounds, &b, false), Decision::Pause(n) if n.contains("denied tool call")));
+        // A real answer in the latest round means the AIs are getting somewhere.
+        let mut answered = two_rounds.clone();
+        answered.push(ev(6, 6, "gpt", "message", "Here is the fix.", vec![]));
+        assert!(matches!(decide(&answered, &b, true), Decision::Continue(_)));
     }
 
     #[test]
