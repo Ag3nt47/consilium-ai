@@ -78,6 +78,7 @@ import { demoApi } from "/src/demo";
 import "/src/styles.css";
 localStorage.setItem("consilium.prefs", JSON.stringify({autoUpdate:false, bingWallpaper:false}));
 window.lowMemoryChecks = [];
+window.lowMemoryRace = null;
 window.confirm = () => true;
 const existingAgents = await demoApi.agents();
 const localModel = {
@@ -85,10 +86,25 @@ const localModel = {
   member:false, access:"chat", transport:"api", local_model:true, local_power:"off",
   available:true, signed_in:true, version:null, path:null, usage:null, hint:"",
 };
-demoApi.agents = async () => [...existingAgents, {...localModel}];
+demoApi.agents = async () => {
+  const snapshot = {...localModel};
+  const race = window.lowMemoryRace;
+  if (race && snapshot.local_power === "starting" && !race.releaseStale) {
+    await new Promise(resolve => { race.releaseStale = resolve; });
+  } else if (race?.releaseStale && !race.releaseFresh) {
+    race.freshState = snapshot.local_power;
+    await new Promise(resolve => { race.releaseFresh = resolve; });
+  }
+  return [...existingAgents, snapshot];
+};
 demoApi.localPowerOn = async (id, force) => {
   window.lowMemoryChecks.push({id, force});
-  if (force) localModel.local_power = "on";
+  const race = window.lowMemoryRace;
+  if (!force && race && !race.releasePower) {
+    localModel.local_power = "starting";
+    await new Promise(resolve => { race.releasePower = resolve; });
+  }
+  localModel.local_power = force ? "on" : "off";
   return force
     ? {state:"on"}
     : {state:"off", short_by_mb:1536, detail:"The model needs 6.6 GB and 5.1 GB is free.", freed:[], top_apps:[]};
@@ -336,11 +352,30 @@ try {
       await until(`document.querySelector(${literal(warning)})`);
       assert.equal(await evaluate("document.activeElement.textContent.trim()"), "Cancel");
     };
+    const openRacingWarning = async () => {
+      // The real native preflight posts a "turning on" note and triggers a status
+      // refresh. Capture its in-flight starting snapshot before the preflight ends.
+      const checkSetup = '[title="Check install and sign-in status"]';
+      await until(`document.querySelector(${literal(checkSetup + ":not(:disabled)")})`);
+      await evaluate("window.lowMemoryRace = {}");
+      await click(button);
+      await until("typeof window.lowMemoryRace.releasePower === 'function'");
+      await click(checkSetup);
+      await until("typeof window.lowMemoryRace.releaseStale === 'function'");
+      await evaluate("window.lowMemoryRace.releasePower()");
+      await until(`document.querySelector(${literal(warning)})`);
+      assert.equal(await evaluate("document.activeElement.textContent.trim()"), "Cancel");
+      await evaluate("window.lowMemoryRace.releaseStale()");
+      await until(`typeof window.lowMemoryRace.releaseFresh === 'function' &&
+        JSON.parse(localStorage.getItem('consilium.agents.v1')).find(agent =>
+          agent.id === 'fixture-model')?.local_power === 'starting'`);
+      assert.equal(await evaluate("window.lowMemoryRace.freshState"), "off");
+    };
     const waitForDismissal = () => until(`!document.querySelector(${literal(warning)})
       && document.querySelector('#add-ai-title')
       && document.activeElement.matches(${literal(button)})`);
 
-    await openWarning();
+    await openRacingWarning();
     assert.deepEqual(await evaluate("window.lowMemoryChecks"), [{id:"fixture-model",force:false}]);
     await key("Tab", 9);
     assert.equal(await evaluate("document.activeElement.textContent.trim()"), "Start anyway");
@@ -348,6 +383,11 @@ try {
     assert.equal(await evaluate("document.activeElement.textContent.trim()"), "Cancel");
     await key("Escape", 27);
     await waitForDismissal();
+    assert.equal(await evaluate(`document.querySelector(${literal(button)}).disabled`), false);
+    await evaluate("window.lowMemoryRace.releaseFresh()");
+    await until("JSON.parse(localStorage.getItem('consilium.agents.v1')).find(agent => agent.id === 'fixture-model')?.local_power === 'off'");
+    await waitForDismissal();
+    await evaluate("window.lowMemoryRace = null");
     assert.equal(await evaluate("window.lowMemoryChecks.length"), 1);
 
     await openWarning();
@@ -360,11 +400,18 @@ try {
     await waitForDismissal();
     assert.equal(await evaluate("window.lowMemoryChecks.length"), 3);
 
-    await openWarning();
+    await openRacingWarning();
     await click(`${warning} .primary`);
+    await until("window.lowMemoryChecks.length === 5");
     await until(`!document.querySelector(${literal(warning)})
       && document.querySelector('#add-ai-title')
       && document.activeElement.matches(${literal(poweredOn)})`);
+    await evaluate("window.lowMemoryRace.releaseFresh()");
+    await until("JSON.parse(localStorage.getItem('consilium.agents.v1')).find(agent => agent.id === 'fixture-model')?.local_power === 'on'");
+    await until(`!document.querySelector(${literal(warning)})
+      && document.querySelector('#add-ai-title')
+      && document.activeElement.matches(${literal(poweredOn)})`);
+    await evaluate("window.lowMemoryRace = null");
     assert.deepEqual(await evaluate("window.lowMemoryChecks.map(call=>call.force)"), [false,false,false,false,true]);
 
     await key("Escape", 27);

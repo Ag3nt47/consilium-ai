@@ -29,7 +29,7 @@ export function LocalPowerButton({
   conversation = null,
 }: {
   agent: AgentInfo;
-  onChanged: () => void;
+  onChanged: () => void | Promise<void>;
   onError: (message: string) => void;
   compact?: boolean;
   /** The open conversation, where Consilium posts each on/off status note. */
@@ -37,12 +37,17 @@ export function LocalPowerButton({
 }) {
   const [busy, setBusy] = useState(false);
   const [memoryWarning, setMemoryWarning] = useState<LocalPowerReport | null>(null);
+  const [reportedPower, setReportedPower] = useState<LocalPowerReport["state"] | null>(null);
+  const requestRevision = useRef(0);
   const titleId = useId();
   const detailsId = useId();
   const powerButton = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
-  const on = agent.local_power === "on";
-  const starting = busy || agent.local_power === "starting";
+  // The completed power command is newer than a status read taken during its preflight.
+  // Keep its result until the post-command status refresh settles.
+  const power = reportedPower ?? agent.local_power;
+  const on = power === "on";
+  const starting = busy || power === "starting";
 
   useLayoutEffect(() => {
     if (memoryWarning || starting || !restoreFocus.current) return;
@@ -60,22 +65,29 @@ export function LocalPowerButton({
 
   async function toggle(force = false) {
     if (starting || (force && on)) return;
+    const revision = ++requestRevision.current;
     if (memoryWarning) dismissWarning();
     setBusy(true);
     try {
-      if (on) {
-        await api.localPowerOff(agent.id, conversation);
-      } else {
-        const report = await api.localPowerOn(agent.id, force, conversation);
-        if (report.state !== "on" && report.short_by_mb != null && !force) {
-          setMemoryWarning(report);
-        }
+      const report = on
+        ? await api.localPowerOff(agent.id, conversation)
+        : await api.localPowerOn(agent.id, force, conversation);
+      setReportedPower(report.state);
+      if (!on && report.state !== "on" && report.short_by_mb != null && !force) {
+        setMemoryWarning(report);
       }
     } catch (e) {
       onError(String(e));
     } finally {
       setBusy(false);
-      onChanged();
+      try {
+        await onChanged();
+      } catch (e) {
+        onError(String(e));
+      } finally {
+        // A second click may have completed while the older refresh was in flight.
+        if (requestRevision.current === revision) setReportedPower(null);
+      }
     }
   }
 
