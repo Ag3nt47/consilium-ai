@@ -136,6 +136,8 @@ pub fn revoke_all() {
 pub struct Preview {
     pub path: String,
     pub name: String,
+    /// Canonical effective project folder when this preview was loaded.
+    pub workspace_root: String,
     /// `html`, `markdown`, `image`, `svg`, or `code`.
     pub kind: String,
     /// Editable text or a data URL. For HTML, `url` is a tokenized protocol route for its assets.
@@ -162,6 +164,21 @@ fn canonical_root(workspace: &Path) -> Result<PathBuf, String> {
         return Err("The conversation's project folder is not a folder.".into());
     }
     Ok(root)
+}
+
+/// Serializes workspace saves and assignment changes in this profile, even across app/CLI
+/// processes. Keep the lock file in profile data (outside the user's project) and never unlink it.
+pub(crate) fn lock_edits(profile: &Path) -> Result<File, String> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(profile.join("project-workspace.lock"))
+        .map_err(|error| format!("Couldn't open the Project Workspace save lock: {error}"))?;
+    lock.lock()
+        .map_err(|error| format!("Couldn't lock Project Workspace edits: {error}"))?;
+    Ok(lock)
 }
 
 struct ConfinedFile {
@@ -484,6 +501,7 @@ fn preview_from_bytes(
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_else(|| relative.clone()),
+        workspace_root: root.to_string_lossy().into_owned(),
         path: relative,
         kind: kind.into(),
         content,
@@ -498,12 +516,27 @@ fn preview_from_bytes(
     })
 }
 
-pub fn preview(conversation: &str, workspace: &Path, requested: &str) -> Result<Preview, String> {
+#[cfg(test)]
+fn preview(conversation: &str, workspace: &Path, requested: &str) -> Result<Preview, String> {
     let root = canonical_root(workspace)?;
+    preview_in_root(conversation, &root, requested)
+}
+
+/// A late preview from a previously selected project must not become the basis of a new edit.
+pub(crate) fn preview_scoped(conversation: &str, workspace: &Path, expected_workspace: &Path, requested: &str) -> Result<Preview, String> {
+    let root = canonical_root(workspace)?;
+    let _ = token_for(conversation, &root);
+    if canonical_root(expected_workspace)? != root {
+        return Err("The conversation's project folder changed. Open the file again.".into());
+    }
+    preview_in_root(conversation, &root, requested)
+}
+
+fn preview_in_root(conversation: &str, root: &Path, requested: &str) -> Result<Preview, String> {
     // Register the conversation's effective root before opening the requested file. Even a failed
     // refresh after project reassignment must expire the old iframe URL.
-    let _ = token_for(conversation, &root);
-    let opened = confined_file(&root, Path::new(requested.trim()))?;
+    let _ = token_for(conversation, root);
+    let opened = confined_file(root, Path::new(requested.trim()))?;
     let kind = preview_kind(&opened.path).ok_or_else(|| {
         "This file type has no read-only workspace renderer yet. Open HTML, Markdown, an image/SVG, or a text/code file.".to_string()
     })?;
@@ -519,7 +552,7 @@ pub fn preview(conversation: &str, workspace: &Path, requested: &str) -> Result<
     }
     let file = opened.path;
     let bytes = bounded_read(opened.file, limit)?;
-    preview_from_bytes(conversation, &root, &file, bytes)
+    preview_from_bytes(conversation, root, &file, bytes)
 }
 
 #[cfg(windows)]
@@ -624,21 +657,33 @@ fn write_if_revision(file: &Path, bytes: &[u8], expected: &str) -> Result<bool, 
     replace_if_revision_with(&temporary, file, expected, replace_project_file)
 }
 
-/// Saves an editable workspace file only when it still has the exact bytes the human loaded.
-/// Conflicts are ordinary results so the editor can present both versions without losing either.
+/// Resolve the effective folder only after acquiring the profile lease. The expected folder is
+/// the exact canonical root returned with the loaded preview, not a user-supplied authority root.
+/// The lease serializes Consilium edits through the last revision comparison and replacement.
+/// Other apps do not share that lease, so a write between the last comparison and replacement
+/// is still possible. Detected revision conflicts are ordinary results for the human to review.
 pub fn save(
+    profile: &Path,
     conversation: &str,
-    workspace: &Path,
+    expected_root: &Path,
     requested: &str,
     content: &str,
     base_revision: &str,
+    current_workspace: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<SaveResult, String> {
     if content.len() as u64 > TEXT_LIMIT {
         return Err("This edit is too large for the Project Workspace editor.".into());
     }
-    let root = canonical_root(workspace)?;
+    let _lock = lock_edits(profile)?;
+    let root = canonical_root(&current_workspace()?)?;
+    if root.as_path() != expected_root {
+        return Err("The conversation's project folder changed. Open the file again before saving.".into());
+    }
     let opened = confined_file(&root, Path::new(requested.trim()))?;
     let file = opened.path;
+    if relative(&root, &file) != requested {
+        return Err("The project file path changed. Open it again before saving.".into());
+    }
     let kind = preview_kind(&file)
         .ok_or_else(|| "This file type is not editable in the Project Workspace.".to_string())?;
     if !matches!(kind, "html" | "markdown") {
@@ -648,11 +693,11 @@ pub fn save(
     }
     let current = bounded_read(opened.file, TEXT_LIMIT)?;
     if revision(&current) != base_revision {
-        return preview(conversation, &root, &relative(&root, &file))
+        return preview_in_root(conversation, &root, &relative(&root, &file))
             .map(|current| SaveResult::Conflict { current });
     }
     if !write_if_revision(&file, content.as_bytes(), base_revision)? {
-        return preview(conversation, &root, &relative(&root, &file))
+        return preview_in_root(conversation, &root, &relative(&root, &file))
             .map(|current| SaveResult::Conflict { current });
     }
     // Return the bytes this save committed. Reopening here could misattribute a subsequent AI or
@@ -863,6 +908,11 @@ mod tests {
         format!("workspace-test-{}", uuid::Uuid::new_v4())
     }
 
+    fn save_fixture(conversation: &str, workspace: &Path, requested: &str, content: &str, base_revision: &str) -> Result<SaveResult, String> {
+        let root = canonical_root(workspace)?;
+        save(workspace, conversation, &root, requested, content, base_revision, || Ok(root.clone()))
+    }
+
     #[test]
     fn previews_supported_files_and_registers_a_stable_html_route() {
         let root = fixture();
@@ -905,6 +955,14 @@ mod tests {
             assert!(preview(&conversation, &root, "escape.md")
                 .unwrap_err()
                 .contains("outside"));
+            let loaded = preview(&conversation, &root, "notes.md").unwrap();
+            let other = root.join("other.md");
+            std::fs::write(&other, &loaded.content).unwrap();
+            std::fs::remove_file(root.join("notes.md")).unwrap();
+            std::os::unix::fs::symlink(&other, root.join("notes.md")).unwrap();
+            assert!(save_fixture(&conversation, &root, "notes.md", "# Different file", &loaded.file_revision)
+                .unwrap_err().contains("project file path changed"));
+            assert_eq!(std::fs::read_to_string(other).unwrap(), loaded.content);
         }
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_file(outside).unwrap();
@@ -1008,7 +1066,7 @@ mod tests {
         let root = fixture();
         let conversation = conversation();
         let markdown = preview(&conversation, &root, "notes.md").unwrap();
-        let saved = save(
+        let saved = save_fixture(
             &conversation,
             &root,
             "notes.md",
@@ -1022,7 +1080,7 @@ mod tests {
         assert_eq!(saved.content, "# Revised\n\nHuman edit");
 
         let html = preview(&conversation, &root, "site/index.html").unwrap();
-        let saved = save(
+        let saved = save_fixture(
             &conversation,
             &root,
             "site/index.html",
@@ -1038,12 +1096,12 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_external_edit_is_returned_as_a_conflict_and_never_overwritten() {
+    fn an_external_edit_detected_before_save_is_returned_as_a_conflict() {
         let root = fixture();
         let conversation = conversation();
         let loaded = preview(&conversation, &root, "notes.md").unwrap();
         std::fs::write(root.join("notes.md"), "# AI version\n\nKeep me").unwrap();
-        let result = save(
+        let result = save_fixture(
             &conversation,
             &root,
             "notes.md",
@@ -1060,6 +1118,101 @@ mod tests {
             "# AI version\n\nKeep me"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_workspace_saves_with_the_same_revision_return_one_save_and_one_conflict() {
+        use std::sync::{mpsc, Arc, Barrier};
+        use std::time::Duration;
+
+        let root = fixture();
+        let profile = fixture();
+        let first = conversation();
+        let second = conversation();
+        let loaded = preview(&first, &root, "notes.md").unwrap();
+        let admission = lock_edits(&profile).unwrap();
+        let (resolving, waiting) = mpsc::channel();
+        let start = Arc::new(Barrier::new(3));
+        let workers: Vec<_> = [(first, "# First draft"), (second, "# Second draft")]
+            .into_iter()
+            .map(|(conversation, draft)| {
+                let root = root.clone();
+                let profile = profile.clone();
+                let loaded = loaded.clone();
+                let resolving = resolving.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    save(&profile, &conversation, Path::new(&loaded.workspace_root), "notes.md", draft,
+                        &loaded.file_revision, || {
+                            resolving.send(()).unwrap();
+                            Ok(root)
+                        },
+                    ).unwrap()
+                })
+            })
+            .collect();
+        start.wait();
+        assert!(waiting.recv_timeout(Duration::from_millis(100)).is_err(), "both saves must wait for the profile lease before resolving the project");
+        drop(admission);
+        let results: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+        let saved: Vec<_> = results.iter().filter_map(|result| match result {
+            SaveResult::Saved { preview } => Some(preview),
+            _ => None,
+        }).collect();
+        let conflicts: Vec<_> = results.iter().filter_map(|result| match result {
+            SaveResult::Conflict { current } => Some(current),
+            _ => None,
+        }).collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].content, saved[0].content);
+        assert_eq!(conflicts[0].file_revision, saved[0].file_revision);
+        assert_eq!(std::fs::read_to_string(root.join("notes.md")).unwrap(), saved[0].content);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn a_save_waiting_during_project_reassignment_rejects_the_old_root() {
+        use std::sync::{mpsc, Arc, Barrier};
+        use std::time::Duration;
+
+        let first = fixture();
+        let second = fixture();
+        let profile = fixture();
+        let store = crate::store::Store::new(profile.join("conversations")).unwrap();
+        let conversation = store.create("Workspace changes").unwrap().id;
+        store.set_workspace(&conversation, first.to_str()).unwrap();
+        let loaded = preview(&conversation, &first, "notes.md").unwrap();
+        let admission = lock_edits(&profile).unwrap();
+        let (resolving, waiting) = mpsc::channel();
+        let start = Arc::new(Barrier::new(2));
+        let worker = std::thread::spawn({
+            let profile = profile.clone();
+            let conversation = conversation.clone();
+            let start = start.clone();
+            move || {
+                start.wait();
+                save(&profile, &conversation, Path::new(&loaded.workspace_root), "notes.md",
+                    "# Old project draft", &loaded.file_revision, || {
+                        resolving.send(()).unwrap();
+                        let store = crate::store::Store::new(profile.join("conversations")).unwrap();
+                        Ok(PathBuf::from(store.meta(&conversation)?.workspace.unwrap()))
+                    })
+            }
+        });
+        start.wait();
+        assert!(waiting.recv_timeout(Duration::from_millis(100)).is_err(), "resolve the live project after admission, never before waiting");
+        store.set_workspace(&conversation, second.to_str()).unwrap();
+        drop(admission);
+        assert!(worker.join().unwrap().unwrap_err().contains("project folder changed"));
+        assert!(preview_scoped(&conversation, &second, &first, "notes.md").unwrap_err().contains("project folder changed"));
+        for root in [first, second] {
+            assert_eq!(std::fs::read_to_string(root.join("notes.md")).unwrap(), "# Safe\n\nHello");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        std::fs::remove_dir_all(profile).unwrap();
     }
 
     #[test]
@@ -1133,7 +1286,7 @@ mod tests {
         let conversation = conversation();
         std::fs::write(root.join("tool.rs"), "fn main() {}\n").unwrap();
         let code = preview(&conversation, &root, "tool.rs").unwrap();
-        assert!(save(
+        assert!(save_fixture(
             &conversation,
             &root,
             "tool.rs",
@@ -1143,7 +1296,7 @@ mod tests {
         .unwrap_err()
         .contains("Only HTML and Markdown"));
         let markdown = preview(&conversation, &root, "notes.md").unwrap();
-        assert!(save(
+        assert!(save_fixture(
             &conversation,
             &root,
             "notes.md",

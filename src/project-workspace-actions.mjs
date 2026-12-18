@@ -10,10 +10,22 @@ export async function openScopedWorkspaceFile({
   const chosen = await pick(root);
   if (!chosen) return "cancelled";
   if (!isCurrent(conversation, root)) return "stale";
-  const resolved = await preview(conversation, chosen);
+  const resolved = await preview(conversation, chosen, root);
   if (!isCurrent(conversation, root)) return "stale";
   commit(resolved);
   return "opened";
+}
+
+/** Apply a save's result and callbacks only while its original editor generation is live. */
+export async function completeScopedWorkspaceSave({ save, isCurrent, apply, fail, settle }) {
+  try {
+    const result = await save();
+    if (isCurrent()) apply(result);
+  } catch (error) {
+    if (isCurrent()) fail(error);
+  } finally {
+    if (isCurrent()) settle();
+  }
 }
 
 /** Append a tokenized route to Tauri's platform-aware custom-protocol origin. */

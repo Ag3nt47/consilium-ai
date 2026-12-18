@@ -681,14 +681,14 @@ fn set_local_ai_preferences(
 }
 
 #[tauri::command]
-fn set_default_workspace(state: State<AppState>, folder: Option<String>) -> Result<Option<String>, String> {
-    let workspace = state
-        .engine
-        .config
-        .set_default_workspace(folder.as_deref())?
-        .default_workspace;
-    project_workspace::revoke_all();
-    Ok(workspace)
+async fn set_default_workspace(state: State<'_, AppState>, folder: Option<String>) -> Result<Option<String>, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = project_workspace::lock_edits(&engine.data)?;
+        let workspace = engine.config.set_default_workspace(folder.as_deref())?.default_workspace;
+        project_workspace::revoke_all();
+        Ok(workspace)
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -707,10 +707,14 @@ fn set_memory(state: State<AppState>, text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_workspace(state: State<AppState>, id: String, folder: Option<String>) -> Result<ConversationMeta, String> {
-    let meta = state.engine.store.set_workspace(&id, folder.as_deref())?;
-    project_workspace::revoke_conversation(&id);
-    Ok(meta)
+async fn set_workspace(state: State<'_, AppState>, id: String, folder: Option<String>) -> Result<ConversationMeta, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = project_workspace::lock_edits(&engine.data)?;
+        let meta = engine.store.set_workspace(&id, folder.as_deref())?;
+        project_workspace::revoke_conversation(&id);
+        Ok(meta)
+    }).await.map_err(|error| error.to_string())?
 }
 
 /// Provider-reported token totals for the open conversation and across all conversations since
@@ -1932,23 +1936,21 @@ async fn project_workspace_preview(
     state: State<'_, AppState>,
     id: String,
     path: String,
+    expected_workspace: Option<String>,
 ) -> Result<project_workspace::Preview, String> {
-    let root = state
-        .engine
-        .store
-        .meta(&id)?
-        .workspace
-        .or_else(|| state.engine.config.get().default_workspace)
-        .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
-    let conversation = id.clone();
+    let engine = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        project_workspace::preview(&conversation, std::path::Path::new(&root), &path)
+        let root = engine.store.meta(&id)?.workspace
+            .or_else(|| engine.config.get().default_workspace)
+            .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+        let expected = expected_workspace.as_deref().unwrap_or(&root);
+        project_workspace::preview_scoped(&id, std::path::Path::new(&root), std::path::Path::new(expected), &path)
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
-/// Saves an editable workspace file without replacing a newer edit made by an AI or another app.
+/// Saves an editable workspace file after a revision check under the Consilium edit lease.
 #[tauri::command]
 async fn project_workspace_save(
     state: State<'_, AppState>,
@@ -1956,22 +1958,21 @@ async fn project_workspace_save(
     path: String,
     content: String,
     base_revision: String,
+    expected_root: String,
 ) -> Result<project_workspace::SaveResult, String> {
-    let root = state
-        .engine
-        .store
-        .meta(&id)?
-        .workspace
-        .or_else(|| state.engine.config.get().default_workspace)
-        .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
-    let conversation = id.clone();
+    let engine = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
         project_workspace::save(
-            &conversation,
-            std::path::Path::new(&root),
+            &engine.data,
+            &id,
+            std::path::Path::new(&expected_root),
             &path,
             &content,
             &base_revision,
+            || engine.store.meta(&id)?.workspace
+                .or_else(|| engine.config.get().default_workspace)
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
         )
     })
     .await

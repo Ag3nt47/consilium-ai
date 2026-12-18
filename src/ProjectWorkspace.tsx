@@ -3,7 +3,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, IN_APP, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
-import { openScopedWorkspaceFile, reconcileWorkspaceSave, workspacePreviewUrl } from "./project-workspace-actions.mjs";
+import { completeScopedWorkspaceSave, openScopedWorkspaceFile, reconcileWorkspaceSave, workspacePreviewUrl } from "./project-workspace-actions.mjs";
 import {
   applyWorkspaceEvents,
   closeWorkspacePane,
@@ -127,6 +127,7 @@ function WorkspacePreview({
   const dirtyRef = useRef(false);
   const draftRef = useRef("");
   const baseRevisionRef = useRef("");
+  const editorScope = useRef<{ conversation: string; root: string; path: string } | null>(null);
 
   useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
   useEffect(() => { baseRevisionRef.current = baseRevision; }, [baseRevision]);
@@ -136,6 +137,8 @@ function WorkspacePreview({
   }, [draft, eco]);
 
   useLayoutEffect(() => {
+    const scope = { conversation, root, path: pane.path };
+    editorScope.current = scope;
     setPreview(null);
     setError(null);
     setLoading(true);
@@ -151,17 +154,23 @@ function WorkspacePreview({
     setConflict(null);
     setNotice(null);
     setView("split");
+    return () => {
+      if (editorScope.current === scope) editorScope.current = null;
+    };
   }, [conversation, root, pane.path]);
 
   useEffect(() => {
+    const scope = editorScope.current;
+    if (!scope) return;
     let live = true;
     let running = false;
+    const isCurrent = () => live && editorScope.current === scope;
     const refresh = async () => {
       if (running) return;
       running = true;
       try {
-        const next = await api.projectWorkspacePreview(conversation, pane.path);
-        if (!live) return;
+        const next = await api.projectWorkspacePreview(scope.conversation, scope.path, scope.root);
+        if (!isCurrent()) return;
         if (next.path !== pane.path) onResolved(pane.path, next.path);
         onObserved(next.path, next.file_revision, Date.now());
         setPreview((current) => current?.revision === next.revision && current.path === next.path ? current : next);
@@ -179,10 +188,10 @@ function WorkspacePreview({
         }
         setError(null);
       } catch (reason) {
-        if (live) setError(String(reason));
+        if (isCurrent()) setError(String(reason));
       } finally {
         running = false;
-        if (live) setLoading(false);
+        if (isCurrent()) setLoading(false);
       }
     };
     void refresh();
@@ -194,40 +203,42 @@ function WorkspacePreview({
   }, [conversation, eco, onObserved, onResolved, pane.path, root]);
 
   const save = async () => {
-    if (!preview || !baseRevision || saving || !dirty) return;
+    const scope = editorScope.current;
+    if (!scope || !preview || preview.path !== scope.path || !baseRevision || saving || !dirty || conflict) return;
     const submitted = draftRef.current;
     setSaving(true);
     setNotice(null);
-    try {
-      const result = await api.projectWorkspaceSave(conversation, preview.path, submitted, baseRevision);
-      if (result.status === "conflict") {
-        setPreview(result.current);
-        setConflict(result.current);
-        setView("compare");
-        setNotice("A newer edit is on disk. Review both versions before choosing what to keep.");
-        return;
-      }
-      const next = result.preview;
-      const completion = reconcileWorkspaceSave(draftRef.current, submitted, next.content);
-      setPreview(next);
-      setSavedContent(next.content);
-      setBaseRevision(next.file_revision);
-      baseRevisionRef.current = next.file_revision;
-      setDraft(completion.draft);
-      draftRef.current = completion.draft;
-      if (!completion.typedDuringSave) {
-        setRenderedDraft(next.content);
-      }
-      setDirty(completion.dirty);
-      dirtyRef.current = completion.dirty;
-      setConflict(null);
-      setNotice(completion.typedDuringSave ? "Saved the earlier draft; newer typing remains unsaved." : "Saved");
-      onSaved(next.path, next.file_revision, Date.now());
-    } catch (reason) {
-      setNotice(String(reason));
-    } finally {
-      setSaving(false);
-    }
+    await completeScopedWorkspaceSave({
+      save: () => api.projectWorkspaceSave(scope.conversation, scope.path, submitted, baseRevision, preview.workspace_root),
+      isCurrent: () => editorScope.current === scope,
+      apply: (result) => {
+        if (result.status === "conflict") {
+          setPreview(result.current);
+          setConflict(result.current);
+          setView("compare");
+          setNotice("A newer edit is on disk. Review both versions before choosing what to keep.");
+          return;
+        }
+        const next = result.preview;
+        const completion = reconcileWorkspaceSave(draftRef.current, submitted, next.content);
+        setPreview(next);
+        setSavedContent(next.content);
+        setBaseRevision(next.file_revision);
+        baseRevisionRef.current = next.file_revision;
+        setDraft(completion.draft);
+        draftRef.current = completion.draft;
+        if (!completion.typedDuringSave) {
+          setRenderedDraft(next.content);
+        }
+        setDirty(completion.dirty);
+        dirtyRef.current = completion.dirty;
+        setConflict(null);
+        setNotice(completion.typedDuringSave ? "Saved the earlier draft; newer typing remains unsaved." : "Saved");
+        onSaved(next.path, next.file_revision, Date.now());
+      },
+      fail: (reason) => setNotice(String(reason)),
+      settle: () => setSaving(false),
+    });
   };
 
   const useNewer = () => {
@@ -516,7 +527,7 @@ export function ProjectWorkspacePanel({
       )}
       <div className={`project-workspace-grid tiles-${visible.length}`}>
         {layout.panes.map((pane) => (
-          <PaneCard key={`${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} update={update} />
+          <PaneCard key={`${conversation}\u0000${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} update={update} />
         ))}
       </div>
     </section>

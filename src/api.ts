@@ -51,6 +51,7 @@ export interface ProjectEntry {
 export interface ProjectWorkspacePreview {
   path: string;
   name: string;
+  workspace_root: string;
   kind: "html" | "markdown" | "image" | "svg" | "code";
   /** Editable text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific protocol origin. */
   content: string;
@@ -900,10 +901,10 @@ const appApi = {
   requestPeerUpdate: () => invoke<number>("request_peer_update"),
   /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
-  projectWorkspacePreview: (id: string, path: string) =>
-    invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path }),
-  projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string) =>
-    invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision }),
+  projectWorkspacePreview: (id: string, path: string, expectedWorkspace: string) =>
+    invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path, expectedWorkspace }),
+  projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string, expectedRoot: string) =>
+    invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision, expectedRoot }),
   pickWorkspaceFile: async (workspace: string): Promise<string | null> => {
     const r = await openDialog({
       multiple: false,

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  completeScopedWorkspaceSave,
   openScopedWorkspaceFile,
   reconcileWorkspaceSave,
   workspacePreviewUrl,
@@ -46,7 +47,7 @@ test("project-scoped AI instructions describe open and non-destructive close com
   assert.match(prompt, /WORKSPACE: update <project-relative path>/);
   assert.match(prompt, /WORKSPACE: close <project-relative path>/);
   assert.match(prompt, /close the pane without deleting the file/);
-  assert.match(prompt, /show both versions if another edit arrived first/);
+  assert.match(prompt, /show both versions when a newer revision is detected before replacement/);
 });
 
 test("editable workspace saves are hash-guarded and conflicts keep both versions", () => {
@@ -75,6 +76,54 @@ test("typing that arrives while a workspace save is pending remains unsaved", ()
     dirty: true,
     typedDuringSave: true,
   });
+});
+
+test("late saves cannot change a different or reopened editor generation", async () => {
+  assert.match(panel, /editorScope\.current = scope/);
+  assert.match(panel, /if \(editorScope\.current === scope\) editorScope\.current = null/);
+  assert.match(panel, /isCurrent: \(\) => editorScope\.current === scope/);
+  assert.match(panel, /api\.projectWorkspaceSave\(scope\.conversation, scope\.path, submitted, baseRevision, preview\.workspace_root\)/);
+  for (const destination of [
+    { conversation: "b", root: "/project-a", path: "book.md" },
+    { conversation: "a", root: "/project-b", path: "book.md" },
+    { conversation: "a", root: "/project-a", path: "other.md" },
+    { conversation: "a", root: "/project-a", path: "book.md" },
+    null,
+  ]) {
+    const scope = { conversation: "a", root: "/project-a", path: "book.md" };
+    for (const failed of [false, true]) {
+      let active = scope;
+      let finish;
+      let reject;
+      const pending = new Promise((resolve, fail) => { finish = resolve; reject = fail; });
+      const callbacks = [];
+      const saving = completeScopedWorkspaceSave({
+        save: () => pending,
+        isCurrent: () => active === scope,
+        apply: (result) => callbacks.push(result),
+        fail: (error) => callbacks.push(error),
+        settle: () => callbacks.push("settled"),
+      });
+      active = destination;
+      if (failed) reject(new Error("old save failed"));
+      else finish({ status: "saved", preview: { path: "book.md" } });
+      await saving;
+      assert.deepEqual(callbacks, [], "stale save must not alter preview, conflict, attribution, or saving state");
+    }
+  }
+});
+
+test("a current workspace save still applies its conflict and settles its own editor", async () => {
+  const conflict = { status: "conflict", current: { path: "book.md", content: "# AI draft" } };
+  const callbacks = [];
+  await completeScopedWorkspaceSave({
+    save: async () => conflict,
+    isCurrent: () => true,
+    apply: (result) => callbacks.push(result),
+    fail: (error) => callbacks.push(error),
+    settle: () => callbacks.push("settled"),
+  });
+  assert.deepEqual(callbacks, [conflict, "settled"]);
 });
 
 test("hidden workspace panes stay mounted so unsaved drafts survive layout toggles", () => {

@@ -893,7 +893,7 @@ the human explicitly clicks Load live to embed it in a sandboxed chat frame, or 
     );
     if ctx.workspace.is_some() {
         s.push_str(
-            "\n\nProject Workspace: to show a real project file beside chat, put `WORKSPACE: open <project-relative path> [as <title>]` on its own line. After changing a file with your normal tools, put `WORKSPACE: update <project-relative path>` on its own line so the live pane reloads and credits the change to you. Use `WORKSPACE: close <project-relative path>` to close the pane without deleting the file. The human can edit HTML and Markdown/book files in place; saves use the loaded file hash and show both versions if another edit arrived first. Images/SVG and text/code files remain read-only. Do not put these directives inside a code fence.",
+            "\n\nProject Workspace: to show a real project file beside chat, put `WORKSPACE: open <project-relative path> [as <title>]` on its own line. After changing a file with your normal tools, put `WORKSPACE: update <project-relative path>` on its own line so the live pane reloads and credits the change to you. Use `WORKSPACE: close <project-relative path>` to close the pane without deleting the file. The human can edit HTML and Markdown/book files in place. Saves use the loaded file hash and show both versions when a newer revision is detected before replacement. Images/SVG and text/code files remain read-only. Do not put these directives inside a code fence.",
         );
     }
     if matches!(ctx.access, Access::Own | Access::Unrestricted) {
@@ -1744,7 +1744,7 @@ mod tests {
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
         assert!(s.contains("Project Workspace:") && s.contains("WORKSPACE: open <project-relative path>"));
         assert!(s.contains("WORKSPACE: close <project-relative path>")
-            && s.contains("saves use the loaded file hash")
+            && s.contains("Saves use the loaded file hash")
             && s.contains("text/code files remain read-only"));
         assert!(s.contains("use your CLI's native task plan"));
         assert!(s.contains("never invent a percentage or post repeated progress messages"));

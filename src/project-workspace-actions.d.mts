@@ -1,10 +1,10 @@
-import type { ProjectWorkspacePreview } from "./api";
+import type { ProjectWorkspacePreview, ProjectWorkspaceSaveResult } from "./api";
 
 export function openScopedWorkspaceFile(options: {
   conversation: string;
   root: string;
   pick: (root: string) => Promise<string | null>;
-  preview: (conversation: string, path: string) => Promise<ProjectWorkspacePreview>;
+  preview: (conversation: string, path: string, root: string) => Promise<ProjectWorkspacePreview>;
   isCurrent: (conversation: string, root: string) => boolean;
   commit: (preview: ProjectWorkspacePreview) => void;
 }): Promise<"opened" | "cancelled" | "stale">;
@@ -16,3 +16,11 @@ export function reconcileWorkspaceSave(currentDraft: string, submittedDraft: str
   dirty: boolean;
   typedDuringSave: boolean;
 };
+
+export function completeScopedWorkspaceSave(options: {
+  save: () => Promise<ProjectWorkspaceSaveResult>;
+  isCurrent: () => boolean;
+  apply: (result: ProjectWorkspaceSaveResult) => void;
+  fail: (error: unknown) => void;
+  settle: () => void;
+}): Promise<void>;
