@@ -95,7 +95,7 @@ function powershell(script, variables = {}) {
   }).trim();
 }
 
-function assertHostedRunner() {
+export function assertHostedRunner() {
   assert(process.platform === "win32" && process.env.RUNNER_OS === "Windows"
     && process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted"
     && isAbsolute(process.env.RUNNER_TEMP ?? ""),
@@ -150,7 +150,7 @@ async function listen(server) {
   return server.address().port;
 }
 
-async function closeServer(server) {
+export async function closeServer(server) {
   if (!server?.listening) return;
   server.closeAllConnections();
   await new Promise((resolveClose) => server.close(resolveClose));
@@ -163,13 +163,13 @@ async function unusedPort() {
   return port;
 }
 
-async function sha256(path) {
+export async function sha256(path) {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path)) hash.update(chunk);
   return hash.digest("hex");
 }
 
-async function waitFor(read, description, timeoutMs = 20_000) {
+export async function waitFor(read, description, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   do {
     const value = await read();
@@ -498,7 +498,7 @@ async function assertFallbackSaved(data, requests, favorite, order) {
   assert.deepEqual(settings.local_ai_fallback_order ?? [], order, "Saved fallback order did not match the UI");
 }
 
-async function closeCandidate(child) {
+export async function closeCandidate(child) {
   if (child.exitCode !== null) return;
   // Close the actual child Windows GUI in the usual way so its isolated crash guardian disarms.
   powershell(String.raw`
