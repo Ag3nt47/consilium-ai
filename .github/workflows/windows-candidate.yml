@@ -127,12 +127,6 @@ jobs:
             throw "Expected Consilium $expected, found $($installed.VersionInfo.ProductVersion)."
           }
           "Verified installed Windows candidate behavior for Consilium $expected."
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Consilium-Windows-candidate-${{ needs.verify.outputs.sha }}
-          path: candidate/
-          if-no-files-found: error
-          retention-days: 14
       - name: Collect and hash the verified portable candidate
         shell: pwsh
         run: |
@@ -154,7 +148,19 @@ jobs:
           Copy-Item -LiteralPath candidate/CANDIDATE_COMMIT.txt -Destination candidate-portable/CANDIDATE_COMMIT.txt
       - uses: actions/upload-artifact@v7
         with:
+          name: Consilium-Windows-candidate-${{ needs.verify.outputs.sha }}
+          path: |
+            candidate/Consilium-Windows-Setup.exe
+            candidate/SHA256SUMS.txt
+            candidate/CANDIDATE_COMMIT.txt
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
           name: Consilium-Windows-portable-candidate-${{ needs.verify.outputs.sha }}
-          path: candidate-portable/
+          path: |
+            candidate-portable/consilium.exe
+            candidate-portable/SHA256SUMS.txt
+            candidate-portable/CANDIDATE_COMMIT.txt
           if-no-files-found: error
           retention-days: 14
