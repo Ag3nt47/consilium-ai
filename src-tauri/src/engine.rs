@@ -2659,10 +2659,15 @@ mod tests {
         let host_a = RealHost::new(&engine, &Pending::new(&conv_a, vec!["gpt".into()], 1));
         let host_b = RealHost::new(&engine, &Pending::new(&conv_b, vec!["gpt".into()], 1));
         let agent = agents::by_id("gpt").unwrap();
-        let (first, _) = host_a.reserve_work(agent, &[]).unwrap();
+        let cancel = CancellationToken::new();
+        let (first, _) = tokio::time::timeout(Duration::from_secs(2),
+            host_a.wait_for_work(agent, &[], &cancel))
+            .await.expect("first workload gate becomes available").unwrap();
         let first = first.unwrap();
         assert!(first.claims().iter().any(|claim| claim.task.is_some()));
-        let (second, note) = host_b.reserve_work(agent, &[]).unwrap();
+        let (second, note) = tokio::time::timeout(Duration::from_secs(2),
+            host_b.wait_for_work(agent, &[], &cancel))
+            .await.expect("second workload gate becomes available").unwrap();
         let second = second.unwrap();
         assert!(second.claims().iter().all(|claim| claim.task.is_none()));
         assert!(note.contains("Tasks running in other requests: #1"));
@@ -2673,7 +2678,6 @@ mod tests {
         // Requests use the retrying admission path because the process-shared gate is
         // intentionally nonblocking. A stale task lease still returns provider-only work and
         // fails the task-bearing assertion below.
-        let cancel = CancellationToken::new();
         let (replacement, _) = tokio::time::timeout(Duration::from_secs(2),
             host_b.wait_for_work(agent, &[], &cancel))
             .await.expect("released workload gate becomes available").unwrap();
