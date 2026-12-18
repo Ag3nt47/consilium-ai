@@ -577,11 +577,10 @@ impl Engine {
                         Some(l) => Arc::new(l),
                         // The other process is running this conversation's AIs; it reads this message.
                         None => {
-                            if event.signal_group.is_some() || event.trigger.is_some() {
-                                // A startup recovery in this process may also hold the turn lock.
-                                // It must see this message if the sender didn't join a live turn.
-                                self.mine.lock().unwrap().remove(&event.id);
-                            }
+                            // Startup or stopped-turn recovery in this process may also hold the
+                            // turn lock. Any addressed message not admitted here belongs to its
+                            // watcher or late scan, including ordinary desktop requests.
+                            self.mine.lock().unwrap().remove(&event.id);
                             if require_saved && !self.journal.peer_receipt_dispatched(id, &event.id) {
                                 self.deferred_peer_receipts.lock().unwrap().insert(
                                     event.id.clone(), DeferredPeerReceipt::WaitingForOwner(event.clone()),
@@ -3389,6 +3388,43 @@ mod tests {
         let replies: Vec<_> = events.iter().filter(|event| event.sender == "gpt" && event.kind == "message")
             .map(|event| event.trigger.as_deref()).collect();
         assert_eq!(replies, vec![Some(second.id.as_str())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_local_desktop_request_during_stopped_revalidation_is_dispatched_once() {
+        let (dir, app, first, second) = stopped_signal_cursor_fixture();
+        let conversation = first.conversation.clone();
+        app.store.retract(&conversation, &second.id).unwrap();
+        let (lease_held, recovery_paused) = tokio::sync::oneshot::channel();
+        let (resume, wait_for_resume) = std::sync::mpsc::channel();
+        let mut lease_held = Some(lease_held);
+        app.journal.after_pending_read_for_test(move |ok| {
+            if let Some(lease_held) = lease_held.take() {
+                assert!(ok);
+                lease_held.send(()).unwrap();
+                wait_for_resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        let recovering = tokio::task::spawn_blocking({
+            let app = app.clone();
+            let conversation = conversation.clone();
+            move || app.resume_interrupted(Some(&conversation))
+        });
+        tokio::time::timeout(Duration::from_secs(5), recovery_paused).await.unwrap().unwrap();
+        assert!(app.store.try_turn_lock(&conversation).is_none());
+        assert!(!app.running_here(&conversation));
+
+        // The same Engine can append and return before recovery has a live council to join.
+        let request = app.send(&conversation, "Late desktop request", vec!["gpt".into()], 1).unwrap();
+        assert!(!app.mine.lock().unwrap().contains(&request.id), "the request was not admitted locally");
+        resume.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), recovering).await.unwrap().unwrap();
+        until_scoped_replies_settled(&app, &conversation, &[&request]).await;
+        let events = app.store.load(&conversation).unwrap();
+        let replies: Vec<_> = events.iter().filter(|event| event.sender == "gpt" && event.kind == "message")
+            .map(|event| event.trigger.as_deref()).collect();
+        assert_eq!(replies, vec![Some(request.id.as_str())]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
