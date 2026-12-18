@@ -228,10 +228,59 @@ pub fn agent_line(info: &crate::agents::AgentInfo, benched_until: Option<u64>, n
     if info.signed_in == Some(false) {
         return line(Mark::Bad, format!("{name}: not signed in. {}", info.hint).trim_end().to_string());
     }
+    let installed = info
+        .version
+        .as_deref()
+        .map(|version| format!("{} {version}", info.tool));
     if let Some(until) = benched_until.filter(|&u| u > now) {
-        return line(Mark::Warn, format!("{name}: out of usage until {}.", crate::usage::when(until, now)));
+        let update = info.update_available.then(|| {
+            format!(
+                " {} is available; choose Update on its council card.",
+                info.latest_version.as_deref().unwrap_or("A newer release")
+            )
+        });
+        return line(
+            Mark::Warn,
+            format!(
+                "{name}: out of usage until {}.{}{}",
+                crate::usage::when(until, now),
+                installed.as_deref().map(|v| format!(" {v}.")).unwrap_or_default(),
+                update.unwrap_or_default(),
+            ),
+        );
     }
-    line(Mark::Ok, format!("{name}: ready."))
+    if info.update_available {
+        let installed = installed.as_deref().unwrap_or(&info.tool);
+        let latest = info.latest_version.as_deref().unwrap_or("a newer release");
+        return line(
+            Mark::Warn,
+            format!(
+                "{name}: ready; {installed} is behind {latest}. Choose Update on its council card to open the matching publisher updater."
+            ),
+        );
+    }
+    if let Some(error) = &info.update_check_error {
+        return line(
+            Mark::Warn,
+            format!(
+                "{name}: ready{}; latest version could not be checked: {error}.",
+                installed.as_deref().map(|v| format!(" ({v})")).unwrap_or_default(),
+            ),
+        );
+    }
+    let source = info
+        .update_source
+        .as_deref()
+        .map(|source| format!("; {source}"))
+        .unwrap_or_default();
+    line(
+        Mark::Ok,
+        format!(
+            "{name}: ready{}{}.",
+            installed.as_deref().map(|v| format!(" ({v}")).unwrap_or_default(),
+            if installed.is_some() { format!("{source})") } else { source },
+        ),
+    )
 }
 
 pub fn ci_line(s: &crate::ci::CiStatus) -> Option<Line> {

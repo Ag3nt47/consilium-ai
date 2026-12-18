@@ -61,6 +61,7 @@ import {
   type OfflineUpdateStatus,
 } from "./api";
 import { LocalPowerButton, isLocalOffline } from "./localpower";
+import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
@@ -73,7 +74,7 @@ import { updateControl } from "./update-control.mjs";
 import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
 import { installHoverTips } from "./tooltip";
 import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX, wrappedFocusIndex } from "./feature-request.mjs";
-import { composerRoundCount, composerTargetIds } from "./composer-routing.mjs";
+import { composerRoundCount, composerTargetIds, isFullCouncilSelection } from "./composer-routing.mjs";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
 import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
@@ -1455,6 +1456,7 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
 function AgentDot({
   agent,
   onSetup,
+  onUpdate,
   onRetry,
   check,
   forecast,
@@ -1468,9 +1470,11 @@ function AgentDot({
   conversation,
   onControlsClose,
   pickerOpen,
+  localPriority,
 }: {
   agent: AgentInfo;
   onSetup: (a: AgentInfo) => void;
+  onUpdate: (a: AgentInfo) => void;
   onRetry: (a: AgentInfo) => void;
   /** Refresh after a local model is turned on or off. */
   onPowerChanged?: () => void;
@@ -1489,6 +1493,7 @@ function AgentDot({
   /** Clears any nested picker state when the card's control tree closes. */
   onControlsClose?: () => void;
   pickerOpen?: boolean;
+  localPriority?: { position: number; favorite: boolean };
 }) {
   const card = useRef<HTMLDivElement>(null);
   const state = agentState(agent);
@@ -1508,7 +1513,11 @@ function AgentDot({
     ? "Stalled: no provider activity for 25 seconds"
     : isWorking
     ? "Generating response…"
-    : agent.hint || `${agent.tool} ${agent.version ?? ""}`;
+    : agent.update_available
+    ? `${agent.tool} ${agent.version ?? ""}; ${agent.latest_version} available from ${agent.update_source ?? "the publisher"}`
+    : agent.update_check_error
+    ? `${agent.tool} ${agent.version ?? ""}; latest version not checked: ${agent.update_check_error}`
+    : agent.hint || `${agent.tool} ${agent.version ?? ""}${agent.update_source ? ` · ${agent.update_source}` : ""}`;
   return (
     <div
       ref={card}
@@ -1517,6 +1526,12 @@ function AgentDot({
     >
       <span className={`dot ${dotClass}`} />
       <span className="agent-name">
+        {localPriority && (
+          <span className="agent-local-priority" title={`Backup position ${localPriority.position}${localPriority.favorite ? " · Favorite" : ""}`}>
+            <span aria-hidden="true">{localPriority.favorite ? "\u2605 " : ""}#{localPriority.position}</span>
+            <span className="visually-hidden">{localPriority.favorite ? "Favorite. " : ""}Backup position {localPriority.position}. </span>
+          </span>
+        )}
         {controls ? <CouncilControlTree agent={agent} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
         {exhausted && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
@@ -1564,7 +1579,17 @@ function AgentDot({
       ) : isWorking ? (
         <span className="agent-state" style={{ color: "var(--accent)" }}>Working…</span>
       ) : state === "ready" ? (
-        <span className="agent-state">{label}</span>
+        agent.update_available ? (
+          <button
+            className="link setup-link agent-update-link"
+            onClick={() => onUpdate(agent)}
+            title={`Open the matching ${agent.name} updater for ${agent.latest_version}; the terminal waits for your approval`}
+          >
+            Update · {agent.latest_version}
+          </button>
+        ) : (
+          <span className="agent-state">{label}</span>
+        )
       ) : state === "benched" ? (
         <span className="agent-state benched" title="It ran out of usage. The council carries on without it until its limit resets.">
           <span className="agent-reset" title={agent.reset_known && agent.benched_until ? `Out of usage · back ${resetTime(agent.benched_until)}` : "Out of usage"}>
@@ -2196,6 +2221,9 @@ export default function App() {
   const agentNames = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, a.name])), [agents]);
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
+  const [showLocalAiPreferences, setShowLocalAiPreferences] = useState(false);
+  const localAiPreferencesTrigger = useRef<HTMLButtonElement>(null);
+  const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
   const [showFeatureRequest, setShowFeatureRequest] = useState(false);
   const [featureName, setFeatureName] = useState("");
@@ -2649,6 +2677,7 @@ export default function App() {
     // pair so access labels and council membership cannot briefly disagree.
     if (agentRefreshRef.current) return agentRefreshRef.current;
     setAgentsRefreshing(true);
+    const localAiRevision = localAiPreferencesRevision.current;
     const request = Promise.all([api.agents(), api.getCouncil()])
       .then(([nextAgents, nextCouncil]) => {
         // Keep the last known usage on screen until the fresh reading arrives.
@@ -2667,7 +2696,15 @@ export default function App() {
           saveCachedAgents(next);
           return next;
         });
-        setCouncil(nextCouncil);
+        setCouncil((current) => {
+          if (!current || localAiPreferencesRevision.current === localAiRevision) return nextCouncil;
+          // A provider refresh can outlast a local preference save. Keep the newer preference.
+          return {
+            ...nextCouncil,
+            local_ai_favorite: current.local_ai_favorite,
+            local_ai_fallback_order: current.local_ai_fallback_order,
+          };
+        });
         // Usage probes take several seconds; they update the meters when done without holding up
         // sign-in state or the refresh spinner.
         if (usageRefreshRef.current) return;
@@ -3272,6 +3309,29 @@ export default function App() {
   );
   const readyIds = useMemo(() => new Set(agents.filter((a) => a.available).map((a) => a.id)), [agents]);
   const members = useMemo(() => agents.filter((a) => a.member), [agents]);
+  const localAiFavorite = council?.local_ai_favorite ?? null;
+  const localAiOrder = council?.local_ai_fallback_order ?? [];
+  const orderedLocalAis = orderLocalAis(members.filter((agent) => agent.local_model), localAiFavorite, localAiOrder);
+  const localAiPositions = new Map(orderedLocalAis.map((agent, index) => [agent.id, index + 1]));
+
+  async function saveLocalAiPreferences(favorite: string | null, order: string[]) {
+    const knownLocalAis = new Set(agents.filter((agent) => agent.local_model).map((agent) => agent.id));
+    const next = await api.setLocalAiPreferences(
+      favorite && knownLocalAis.has(favorite) ? favorite : null,
+      order.filter((id) => knownLocalAis.has(id)),
+    );
+    localAiPreferencesRevision.current += 1;
+    setCouncil((current) => current ? {
+      ...current,
+      local_ai_favorite: next.local_ai_favorite,
+      local_ai_fallback_order: next.local_ai_fallback_order,
+    } : next);
+  }
+
+  function closeLocalAiPreferences() {
+    setShowLocalAiPreferences(false);
+    localAiPreferencesTrigger.current?.focus();
+  }
   // AIs switched off in this conversation with the Start/Stop button in their council box.
   const [offHere, setOffHere] = useState<string[]>([]);
   useEffect(() => {
@@ -3437,13 +3497,19 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localOfflineKey, targetSelectionKey]);
   // Exclude offline local models even before their saved selection has been reconciled.
-  const composerTargets = () => composerTargetIds(
-    members.map((member) => member.id),
-    targets,
-    true,
-    members.filter(isExhausted).map((member) => member.id),
-    localOfflineIds,
-  );
+  const composerTargets = () => {
+    const memberIds = members.map((member) => member.id);
+    return {
+      to: composerTargetIds(
+        memberIds,
+        targets,
+        true,
+        members.filter(isExhausted).map((member) => member.id),
+        localOfflineIds,
+      ),
+      useLocalFallback: isFullCouncilSelection(memberIds, targets, autoOff.current, autoLocalOff.current),
+    };
+  };
   const composerRounds = () => composerRoundCount(prefs.showComposerTools, discuss, rounds);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
 
@@ -3506,9 +3572,11 @@ export default function App() {
     // If the app's engine doesn't answer, say so instead of leaving the box empty and silent.
     const slow = window.setTimeout(() => setError("Your message is taking unusually long to send. It will appear here once Consilium accepts it."), 15000);
     try {
-      const to = composerTargets();
+      const { to, useLocalFallback } = composerTargets();
       ownSendRef.current = true;
-      const message = await api.send(id, withPersona(text, prefs.showComposerTools ? persona : ""), to, composerRounds(), false, files);
+      const message = await api.send(
+        id, withPersona(text, prefs.showComposerTools ? persona : ""), to, composerRounds(), false, files, useLocalFallback,
+      );
       showSentMessage(message);
       setError((e) => (e?.startsWith("Your message is taking") ? null : e));
     } catch (e) {
@@ -3523,10 +3591,10 @@ export default function App() {
 
   async function launchModule(prompt: string, attachments: Attachment[]) {
     if (!current) throw new Error("open a conversation first");
-    const to = composerTargets();
+    const { to, useLocalFallback } = composerTargets();
     ownSendRef.current = true;
     try {
-      await api.send(current, prompt, to, composerRounds(), false, attachments);
+      await api.send(current, prompt, to, composerRounds(), false, attachments, useLocalFallback);
     } catch (error) {
       ownSendRef.current = false;
       throw error;
@@ -3744,9 +3812,9 @@ export default function App() {
   sendTextRef.current = (text: string) => {
     if (!current) return;
     setHeard("");
-    const to = composerTargets();
+    const { to, useLocalFallback } = composerTargets();
     ownSendRef.current = true;
-    api.send(current, text, to, composerRounds()).then(showSentMessage).catch((e) => setError(String(e)));
+    api.send(current, text, to, composerRounds(), false, [], useLocalFallback).then(showSentMessage).catch((e) => setError(String(e)));
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
@@ -3844,8 +3912,9 @@ export default function App() {
     try {
       if (always) setCouncil(await api.saveApproval(request));
       const selected = composerTargets();
-      const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, decisionText(request, approved), to, composerRounds());
+      const direct = members.some((member) => member.id === requester);
+      const to = direct ? [requester] : selected.to;
+      await api.send(current, decisionText(request, approved), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -3865,8 +3934,9 @@ export default function App() {
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
       const selected = composerTargets();
-      const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, responseText(request, response), to, composerRounds());
+      const direct = members.some((member) => member.id === requester);
+      const to = direct ? [requester] : selected.to;
+      await api.send(current, responseText(request, response), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
     } catch (e) {
       setError(String(e));
       throw e;
@@ -4542,9 +4612,10 @@ export default function App() {
     refreshList();
   }
 
-  async function setupAgent(a: AgentInfo) {
+  async function setupAgent(a: AgentInfo, action?: "install" | "signin" | "update") {
     try {
-      const title = await api.setup(a.id, agentState(a) === "missing" ? "install" : "signin");
+      const chosen = action ?? (agentState(a) === "missing" ? "install" : "signin");
+      const title = await api.setup(a.id, chosen);
       setToast(`${title}: follow the steps in the terminal window, then press refresh`);
       setTimeout(() => setToast(null), 6000);
     } catch (e) {
@@ -4558,6 +4629,7 @@ export default function App() {
 
   const toggleTarget = (id: string) => {
     autoOff.current.delete(id);
+    autoLocalOff.current.delete(id);
     setTargets((t) => (t.includes(id) ? t.filter((x) => x !== id) : [...t, id]));
   };
 
@@ -4729,11 +4801,13 @@ export default function App() {
               isWorking && lastSignal && Date.now() - lastSignal > 25_000 && agentLoad !== undefined && agentLoad < 1,
             );
             const off = offHere.includes(a.id);
+            const localPosition = localAiPositions.get(a.id);
             return (
               <div key={a.id} style={{ opacity: off ? 0.55 : 1, minWidth: 0 }}>
                 <AgentDot
                   agent={a}
                   onSetup={setupAgent}
+                  onUpdate={(agent) => setupAgent(agent, "update")}
                   onRetry={retryAgent}
                   onPowerChanged={refreshAgents}
                   conversation={current}
@@ -4744,6 +4818,10 @@ export default function App() {
                   isWorking={isWorking}
                   isFrozen={isFrozen}
                   load={agentLoad}
+                  localPriority={localPosition === undefined ? undefined : {
+                    position: localPosition,
+                    favorite: a.id === localAiFavorite,
+                  }}
                   pickerOpen={openModelPicker === a.id || openAccessPicker === a.id}
                   onControlsClose={() => {
                     setOpenModelPicker(null);
@@ -4751,6 +4829,22 @@ export default function App() {
                     setPickerAnchorRect(null);
                   }}
                   controls={<>
+                  {a.update_available && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="council-control-action update"
+                      disabled={isWorking}
+                      onClick={() => void setupAgent(a, "update")}
+                      title={isWorking ? `Wait for ${a.name}'s current turn to finish before updating` : `Open the matching publisher updater for ${a.latest_version}`}
+                    >
+                      <span className="council-control-icon update" aria-hidden="true">{"↑"}</span>
+                      <span className="council-control-text">
+                        <b>Update CLI</b>
+                        <small>{a.version ?? "installed"} → {a.latest_version}</small>
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="council-control-action power"
@@ -4947,6 +5041,18 @@ export default function App() {
             );
           })}
           </div>
+          {orderedLocalAis.length > 0 && (
+            <button
+              type="button"
+              className="link local-ai-preferences-trigger"
+              ref={localAiPreferencesTrigger}
+              disabled={!council}
+              aria-haspopup="dialog"
+              onClick={() => setShowLocalAiPreferences(true)}
+            >
+              Local AIs
+            </button>
+          )}
         </div>
         <div className="sidebar-foot">
         <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} />
@@ -5826,6 +5932,16 @@ export default function App() {
           </form>
         </div>
       )}
+      {showLocalAiPreferences && (
+        <LocalAiPreferences
+          agents={orderedLocalAis}
+          favorite={localAiFavorite}
+          order={localAiOrder}
+          customOrder={localAiOrder.length > 0}
+          onSave={saveLocalAiPreferences}
+          onClose={closeLocalAiPreferences}
+        />
+      )}
       {showSettings && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
@@ -6364,6 +6480,18 @@ export default function App() {
                         Add {a.name}
                       </button>
                     </li>
+                    {a.update_available && (
+                      <li className="optional-step">
+                        {a.tool} {a.version ?? ""} · {a.latest_version} available
+                        <button
+                          title={`Open ${a.name}'s matching publisher updater; the terminal waits for your approval`}
+                          className="link"
+                          onClick={() => setupAgent(a, "update")}
+                        >
+                          Update
+                        </button>
+                      </li>
+                    )}
                     {portal?.plan && (
                       <li className="optional-step">
                         Optional: review higher provider limits

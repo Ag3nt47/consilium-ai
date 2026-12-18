@@ -288,6 +288,8 @@ export type Access = "chat" | "read" | "edit" | "own" | "unrestricted";
 
 export interface Council {
   members: string[];
+  local_ai_favorite?: string | null;
+  local_ai_fallback_order?: string[];
   access: Record<string, Access>;
   default_workspace: string | null;
   default_access: Access;
@@ -327,6 +329,14 @@ export interface AgentInfo {
   available: boolean;
   signed_in: boolean | null;
   version: string | null;
+  /** Latest release on this exact installation's publisher channel, when identifiable. */
+  latest_version?: string | null;
+  /** True only when the publisher release is newer than this installed CLI. */
+  update_available?: boolean;
+  /** Release channel checked, or the owner of an installation Consilium must not replace. */
+  update_source?: string | null;
+  /** Bounded explanation when an identified release channel could not be checked. */
+  update_check_error?: string | null;
   path: string | null;
   /** Filled in separately from `api.usage()`, since usage probes are slow. */
   usage?: UsageStatus | null;
@@ -807,8 +817,10 @@ const appApi = {
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
-  send: (id: string, text: string, targets: string[], rounds: number, interrupt = false, attachments: Attachment[] = []) =>
-    invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments }),
+  send: (
+    id: string, text: string, targets: string[], rounds: number,
+    interrupt = false, attachments: Attachment[] = [], useLocalFallback?: boolean,
+  ) => invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments, useLocalFallback }),
   /** Saves files (by path) for the next message; Consilium keeps its own copies. */
   attachFiles: (id: string, paths: string[]) => invoke<Attachment[]>("attach_files", { id, paths }),
   /** Saves pasted file contents (a screenshot, say) for the next message. */
@@ -968,6 +980,8 @@ const appApi = {
   /** Asks every council member for a one-word reply, in parallel. Uses a little of each AI's allowance. */
   selfCheck: () => invoke<CheckResult[]>("self_check"),
   getCouncil: () => invoke<Council>("get_council"),
+  setLocalAiPreferences: (favorite: string | null, order: string[]) =>
+    invoke<Council>("set_local_ai_preferences", { favorite, order }),
   setDefaultAccess: (access: Access) => invoke<void>("set_default_access", { access }),
   setDefaultWorkspace: (folder: string | null) => invoke<string | null>("set_default_workspace", { folder }),
   getMemory: () => invoke<string>("get_memory"),
@@ -987,8 +1001,8 @@ const appApi = {
     const r = await openDialog({ directory: true, multiple: false, title: "Choose the project folder for this conversation" });
     return typeof r === "string" ? r : null;
   },
-  /** Opens a terminal with the official install or sign-in command; the person presses Enter to run it. */
-  setup: (agent: string, action: "install" | "signin") => invoke<string>("setup_agent", { agent, action }),
+  /** Opens a terminal with the matching install, sign-in or update command; the person presses Enter to run it. */
+  setup: (agent: string, action: "install" | "signin" | "update") => invoke<string>("setup_agent", { agent, action }),
   /** Saves an API-key AI's key on this computer (empty removes it). The key is never returned. */
   setApiKey: (agent: string, key: string) => invoke<void>("set_api_key", { agent, key }),
   addCustomAi: (name: string, baseUrl: string, model: string, local: boolean, key: string) =>
