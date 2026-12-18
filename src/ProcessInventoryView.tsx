@@ -70,7 +70,7 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
     };
   }, []);
 
-  const sample = samples.at(-1);
+  const sample = samples[samples.length - 1];
   const rows = useMemo(() => selectProcessRows(processRowsWithRecentCpu(samples), query, sort.key, sort.direction),
     [samples, query, sort]);
 

@@ -21,7 +21,7 @@ export function createProcessInventoryReader(read) {
 
 /** Hold only three distinct observations from this open process view. */
 export function rememberProcessSample(previous, sample) {
-  const last = previous.at(-1);
+  const last = previous[previous.length - 1];
   if (last?.generation === sample.generation) return previous;
   if (last && sample.generation < last.generation) return [sample];
   return [...previous.slice(-2), sample];
@@ -33,7 +33,7 @@ function processIdentity(row) {
 
 /** Weight CPU averages by the observed intervals; never carry data across PID reuse. */
 export function processRowsWithRecentCpu(samples) {
-  const latest = samples.at(-1);
+  const latest = samples[samples.length - 1];
   if (!latest) return [];
   const recent = samples.slice(-3);
   const validIntervals = recent.length === 3
