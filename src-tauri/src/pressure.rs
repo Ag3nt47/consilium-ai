@@ -5,9 +5,10 @@
 //! fresh observation every two seconds.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
-use sysinfo::{Pid, ProcessesToUpdate, System};
+use std::time::Instant;
+use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System, MINIMUM_CPU_UPDATE_INTERVAL};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemPressure {
@@ -33,25 +34,61 @@ pub struct SystemPressure {
     pub agents: BTreeMap<String, u8>,
 }
 
-pub fn sample() -> SystemPressure {
-    static HOST: OnceLock<Mutex<Option<System>>> = OnceLock::new();
-    sample_with(HOST.get_or_init(|| Mutex::new(None)), System::new_all)
+#[derive(Default)]
+struct HostSampler {
+    system: Option<System>,
+    generation: u64,
+    observation: Option<ProcessObservation>,
+    // Reuse the allocation and record the OS-reported identities before each refresh.
+    // A missing PID or changed start time has no comparable CPU/I/O baseline.
+    previous_processes: HashSet<(Pid, u64)>,
 }
 
-fn sample_with(host: &Mutex<Option<System>>, initialize: impl FnOnce() -> Result<System, sysinfo::Error>) -> SystemPressure {
-    let mut host = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if host.is_none() {
-        *host = initialize().ok();
+struct ProcessObservation {
+    at: Instant,
+    at_ms: u64,
+    interval_ms: Option<u64>,
+}
+
+static HOST: OnceLock<Mutex<HostSampler>> = OnceLock::new();
+
+pub fn sample() -> SystemPressure {
+    sample_with(HOST.get_or_init(|| Mutex::new(HostSampler::default())), System::new_all)
+}
+
+fn sample_with(host: &Mutex<HostSampler>, initialize: impl FnOnce() -> Result<System, sysinfo::Error>) -> SystemPressure {
+    let mut sampler = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if sampler.system.is_none() {
+        sampler.system = initialize().ok();
     }
-    let Some(host) = host.as_mut() else {
+    let HostSampler { system, generation, observation, previous_processes } = &mut *sampler;
+    let Some(host) = system.as_mut() else {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let mut unavailable = from_parts(0, 0, 0, cores, 0);
         unavailable.label = "Unavailable".into();
         return unavailable;
     };
+    previous_processes.clear();
+    if observation.is_some() {
+        previous_processes.extend(host.processes().iter().filter_map(|(pid, process)| {
+            let start = process.start_time();
+            (start != 0 && process.thread_kind().is_none()).then_some((*pid, start))
+        }));
+    }
     host.refresh_cpu_all();
     host.refresh_memory();
     host.refresh_processes(ProcessesToUpdate::All, true);
+    let now = Instant::now();
+    let interval_ms = observation.as_ref()
+        .map(|previous| now.saturating_duration_since(previous.at))
+        .filter(|elapsed| *elapsed >= MINIMUM_CPU_UPDATE_INTERVAL)
+        .map(|elapsed| elapsed.as_millis() as u64);
+    *observation = Some(ProcessObservation {
+        at: now,
+        at_ms: crate::store::now_ms(),
+        interval_ms,
+    });
+    *generation = generation.saturating_add(1);
 
     let cpu_percent = bounded(host.global_cpu_usage() as f64);
     // On Apple Silicon this is the unified physical-memory pool. Available memory is preferable to
@@ -71,6 +108,80 @@ fn sample_with(host: &Mutex<Option<System>>, initialize: impl FnOnce() -> Result
     p.available_memory_mb = host.available_memory() / (1024 * 1024);
     p.agents = per_agent(host, cores);
     p
+}
+
+/// The last ordinary System Status sample, read without another OS process refresh.
+/// No process arguments, environment, executable paths or account data are serialized.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ProcessInventory {
+    pub generation: u64,
+    pub sampled_at_ms: u64,
+    pub interval_ms: Option<u64>,
+    pub io_scope: &'static str,
+    pub processes: Vec<ProcessInventoryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ProcessInventoryEntry {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    /// Unix seconds as reported by the OS, or None if unavailable.
+    pub start_time_secs: Option<u64>,
+    /// Percentage of the whole machine, not percentage of one logical CPU.
+    pub cpu_percent: Option<f32>,
+    pub memory_bytes: Option<u64>,
+    /// Byte deltas over the last comparable sample interval. Windows reports all I/O.
+    pub io_read_bytes: Option<u64>,
+    pub io_write_bytes: Option<u64>,
+    pub status: Option<String>,
+}
+
+pub fn process_inventory() -> Result<ProcessInventory, String> {
+    let sampler = HOST.get_or_init(|| Mutex::new(HostSampler::default()));
+    let sampler = sampler.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    inventory_from(&sampler)
+}
+
+fn inventory_from(sampler: &HostSampler) -> Result<ProcessInventory, String> {
+    let (Some(host), Some(observed)) = (&sampler.system, &sampler.observation) else {
+        return Err("The first System Status sample is not available yet.".into());
+    };
+    let cores = host.cpus().len().max(1) as f32;
+    let mut processes: Vec<_> = host.processes().iter()
+        // sysinfo can also enumerate Linux tasks. Do not list threads as separate processes.
+        .filter(|(_, process)| process.thread_kind().is_none())
+        .map(|(pid, process)| {
+            let start = process.start_time();
+            let comparable = observed.interval_ms.is_some()
+                && sampler.previous_processes.contains(&(*pid, start));
+            let cpu = process.cpu_usage() / cores;
+            let memory = process.memory();
+            let io = process.disk_usage();
+            ProcessInventoryEntry {
+                pid: pid.as_u32(),
+                parent_pid: process.parent().map(|parent| parent.as_u32()),
+                name: process.name().to_string_lossy().chars().filter(|c| !c.is_control()).take(160).collect(),
+                start_time_secs: (start != 0).then_some(start),
+                cpu_percent: (comparable && cpu.is_finite()).then_some(cpu.clamp(0.0, 100.0)),
+                memory_bytes: (memory != 0).then_some(memory),
+                io_read_bytes: comparable.then_some(io.read_bytes),
+                io_write_bytes: comparable.then_some(io.written_bytes),
+                status: match process.status() {
+                    ProcessStatus::Unknown(_) => None,
+                    known => Some(format!("{known:?}")),
+                },
+            }
+        })
+        .collect();
+    processes.sort_unstable_by_key(|process| process.pid);
+    Ok(ProcessInventory {
+        generation: sampler.generation,
+        sampled_at_ms: observed.at_ms,
+        interval_ms: observed.interval_ms,
+        io_scope: if cfg!(windows) { "all_io" } else { "disk_io" },
+        processes,
+    })
 }
 
 /// Which AI a CLI process belongs to, from its name or command line.
@@ -204,19 +315,63 @@ mod tests {
 
     #[test]
     fn failed_initialization_is_conservative_and_a_later_sample_can_recover() {
-        let host = Mutex::new(None);
+        let host = Mutex::new(HostSampler::default());
         let unavailable = sample_with(&host, || Err(sysinfo::Error::Unsupported));
         assert_eq!(unavailable.label, "Unavailable");
         assert_eq!(unavailable.hardware_profile, "conservative");
         assert_eq!(unavailable.adaptive_mode, "eco");
         assert_eq!(unavailable.recommended_parallel_agents, 1);
         assert!(unavailable.agents.is_empty());
-        assert!(host.lock().unwrap().is_none());
+        assert!(host.lock().unwrap().system.is_none());
 
         let recovered = sample_with(&host, System::new_all);
         assert!(recovered.total_memory_mb > 0);
         let cached = sample_with(&host, || { panic!("the live sampler must be reused") });
         assert_eq!(cached.total_memory_mb, recovered.total_memory_mb);
+    }
+
+    #[test]
+    fn inventory_reuses_the_status_sample_and_requires_a_comparable_process_identity() {
+        let host = Mutex::new(HostSampler::default());
+        assert!(inventory_from(&host.lock().unwrap()).is_err());
+        sample_with(&host, System::new_all);
+        let first = inventory_from(&host.lock().unwrap()).unwrap();
+        assert_eq!(first.generation, 1);
+        assert!(first.interval_ms.is_none());
+        assert!(!first.processes.is_empty());
+        let expected_process_count = host.lock().unwrap().system.as_ref().unwrap()
+            .processes().values().filter(|process| process.thread_kind().is_none()).count();
+        assert_eq!(first.processes.len(), expected_process_count);
+        assert!(first.processes.iter().all(|row| {
+            row.cpu_percent.is_none() && row.io_read_bytes.is_none() && row.io_write_bytes.is_none()
+        }));
+        assert_eq!(inventory_from(&host.lock().unwrap()).unwrap(), first);
+        let self_pid = std::process::id();
+        let self_row = first.processes.iter().find(|row| row.pid == self_pid).unwrap();
+        assert!(self_row.memory_bytes.is_some());
+        let json = serde_json::to_value(self_row).unwrap();
+        let fields: HashSet<_> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(fields, HashSet::from([
+            "pid", "parent_pid", "name", "start_time_secs", "cpu_percent", "memory_bytes",
+            "io_read_bytes", "io_write_bytes", "status",
+        ]));
+
+        std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL + std::time::Duration::from_millis(20));
+        sample_with(&host, || panic!("inventory must reuse the live sampler"));
+        let second = inventory_from(&host.lock().unwrap()).unwrap();
+        assert_eq!(second.generation, 2);
+        assert!(second.interval_ms.is_some());
+        let current = second.processes.iter().find(|row| row.pid == self_pid).unwrap();
+        if self_row.start_time_secs.is_some() && self_row.start_time_secs == current.start_time_secs {
+            assert!(current.cpu_percent.is_some_and(|cpu| (0.0..=100.0).contains(&cpu)));
+            assert!(current.io_read_bytes.is_some() && current.io_write_bytes.is_some());
+        }
+        // A recycled or unidentifiable PID may have a memory measurement, but no delta.
+        let mut state = host.lock().unwrap();
+        state.previous_processes.retain(|(pid, _)| pid.as_u32() != self_pid);
+        let changed = inventory_from(&state).unwrap();
+        let row = changed.processes.iter().find(|row| row.pid == self_pid).unwrap();
+        assert!(row.cpu_percent.is_none() && row.io_read_bytes.is_none() && row.io_write_bytes.is_none());
     }
 
     #[test]

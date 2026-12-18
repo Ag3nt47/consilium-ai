@@ -2086,6 +2086,15 @@ fn system_pressure() -> pressure::SystemPressure {
     pressure::sample()
 }
 
+/// Reads the cached local System Status process sample without refreshing OS processes.
+#[tauri::command]
+async fn process_inventory(window: tauri::WebviewWindow) -> Result<pressure::ProcessInventory, String> {
+    if window.label() != "main" {
+        return Err("Open the process inventory in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(pressure::process_inventory).await.map_err(|error| error.to_string())?
+}
+
 /// Samples Wi-Fi link quality (0-100%, red to green) for the bar under PC pressure.
 #[tauri::command]
 async fn wifi_status() -> Result<wifi::WifiStatus, String> {
@@ -2781,6 +2790,7 @@ pub fn run() {
             get_local_models,
             set_local_model_host,
             system_pressure,
+            process_inventory,
             wifi_status,
             messaging_status,
             signal_relay_status,
