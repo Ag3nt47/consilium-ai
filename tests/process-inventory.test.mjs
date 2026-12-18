@@ -8,8 +8,9 @@ import {
 
 function row(pid, fields = {}) {
   return {
-    pid, parent_pid: 1, name: "Worker", start_time_secs: 100, cpu_percent: 4,
-    memory_bytes: 1024, io_read_bytes: 1000, io_write_bytes: 0, status: "Run", ...fields,
+    pid, parent_pid: 1, name: "Worker", start_time_secs: 100, cpu_percent: 4, cpu_interval_ms: 2000,
+    memory_bytes: 1024, io_read_bytes: 1000, io_read_interval_ms: 2000, io_write_bytes: null,
+    io_write_interval_ms: null, status: "Run", ...fields,
   };
 }
 
@@ -45,24 +46,31 @@ test("I/O values use the actual sample interval and do not turn missing measurem
   assert.equal(processIoRate(null, 2000), null);
   assert.equal(processIoRate(10, null), null);
   assert.equal(processIoRate(10, 0), null);
+  const rows = [row(1, { io_read_bytes: 8000, io_read_interval_ms: 8000 }),
+    row(2, { io_read_bytes: 4000, io_read_interval_ms: 2000 }),
+    row(3, { io_read_bytes: null, io_read_interval_ms: null })];
+  assert.deepEqual(selectProcessRows(rows, "", "io_read_bytes", "desc").map((entry) => entry.pid), [2, 1, 3]);
+  assert.deepEqual(selectProcessRows(rows, "", "io_read_bytes", "asc").map((entry) => entry.pid), [1, 2, 3]);
 });
 
 test("recent CPU averages weight three distinct observed intervals for an unchanged process identity", () => {
-  const first = sample(10, 1000, [row(1, { cpu_percent: 10 }), row(2), row(3, { start_time_secs: null })]);
-  const second = sample(12, 2000, [row(1, { cpu_percent: 20 }), row(2), row(3, { start_time_secs: null })]);
-  const third = sample(13, 3000, [row(1, { cpu_percent: 30 }), row(2, { start_time_secs: 200 }), row(3, { start_time_secs: null })]);
+  const first = sample(10, 1000, [row(1, { cpu_percent: 10, cpu_interval_ms: 1000 }), row(2), row(3, { start_time_secs: null })]);
+  const second = sample(12, 2000, [row(1, { cpu_percent: 20, cpu_interval_ms: 4000 }), row(2), row(3, { start_time_secs: null })]);
+  const third = sample(13, 3000, [row(1, { cpu_percent: 30, cpu_interval_ms: 3000 }), row(2, { start_time_secs: 200 }), row(3, { start_time_secs: null })]);
   let history = rememberProcessSample([], first);
   history = rememberProcessSample(history, second);
   assert.equal(rememberProcessSample(history, second), history, "reading the cache twice is the same observation");
   assert.equal(processRowsWithRecentCpu(history)[0].recent_cpu_percent, null);
   history = rememberProcessSample(history, third);
   const display = processRowsWithRecentCpu(history);
-  assert.equal(display[0].recent_cpu_percent, (10 * 1000 + 20 * 2000 + 30 * 3000) / 6000);
+  assert.equal(display[0].recent_cpu_percent, (10 * 1000 + 20 * 4000 + 30 * 3000) / 8000);
   assert.equal(display[1].recent_cpu_percent, null, "PID reuse cannot inherit the predecessor's CPU");
   assert.equal(display[2].recent_cpu_percent, null, "unknown start time cannot establish identity");
   const fourth = sample(14, 2000, [row(1, { cpu_percent: null })]);
   assert.deepEqual(rememberProcessSample(history, fourth).map((entry) => entry.generation), [12, 13, 14]);
   assert.equal(processRowsWithRecentCpu(rememberProcessSample(history, fourth))[0].recent_cpu_percent, null);
+  const unconfirmed = sample(15, 2000, [row(1, { cpu_percent: 40, cpu_interval_ms: null })]);
+  assert.equal(processRowsWithRecentCpu(rememberProcessSample(history, unconfirmed))[0].recent_cpu_percent, null);
   assert.deepEqual(rememberProcessSample(history, first), [first], "a sampler restart resets local history");
 });
 

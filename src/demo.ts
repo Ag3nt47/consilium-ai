@@ -436,11 +436,11 @@ export const demoApi = {
     interval_ms: 2000,
     io_scope: "disk_io",
     processes: [
-      { pid: 101, parent_pid: 1, name: "Consilium", start_time_secs: 1794564000, cpu_percent: 2.4, memory_bytes: 178257920, io_read_bytes: 16384, io_write_bytes: 8192, status: "Run" },
-      { pid: 202, parent_pid: 101, name: "Local model server", start_time_secs: 1794564100, cpu_percent: 18.2, memory_bytes: 2147483648, io_read_bytes: 2097152, io_write_bytes: 0, status: "Run" },
-      { pid: 303, parent_pid: 1, name: "Background service", start_time_secs: 1794560000, cpu_percent: 0, memory_bytes: 41943040, io_read_bytes: 0, io_write_bytes: 0, status: "Sleep" },
-      { pid: 315, parent_pid: 303, name: "Finished worker", start_time_secs: 1794564200, cpu_percent: 0, memory_bytes: 0, io_read_bytes: 0, io_write_bytes: 0, status: "Zombie" },
-      { pid: 404, parent_pid: null, name: "System process", start_time_secs: null, cpu_percent: null, memory_bytes: null, io_read_bytes: null, io_write_bytes: null, status: null },
+      { pid: 101, parent_pid: 1, name: "Consilium", start_time_secs: 1794564000, cpu_percent: 2.4, cpu_interval_ms: 2000, memory_bytes: 178257920, io_read_bytes: 16384, io_read_interval_ms: 2000, io_write_bytes: 8192, io_write_interval_ms: 4000, status: "Run" },
+      { pid: 202, parent_pid: 101, name: "Local model server", start_time_secs: 1794564100, cpu_percent: 18.2, cpu_interval_ms: 2000, memory_bytes: 2147483648, io_read_bytes: 2097152, io_read_interval_ms: 2000, io_write_bytes: null, io_write_interval_ms: null, status: "Run" },
+      { pid: 303, parent_pid: 1, name: "Background service", start_time_secs: 1794560000, cpu_percent: null, cpu_interval_ms: null, memory_bytes: 41943040, io_read_bytes: null, io_read_interval_ms: null, io_write_bytes: null, io_write_interval_ms: null, status: "Sleep" },
+      { pid: 315, parent_pid: 303, name: "Finished worker", start_time_secs: 1794564200, cpu_percent: null, cpu_interval_ms: null, memory_bytes: null, io_read_bytes: null, io_read_interval_ms: null, io_write_bytes: null, io_write_interval_ms: null, status: "Zombie" },
+      { pid: 404, parent_pid: null, name: "System process", start_time_secs: null, cpu_percent: null, cpu_interval_ms: null, memory_bytes: null, io_read_bytes: null, io_read_interval_ms: null, io_write_bytes: null, io_write_interval_ms: null, status: null },
     ],
   }),
   wifiStatus: async () => ({

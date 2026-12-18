@@ -78,10 +78,10 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
     <>
       <h2 id={titleId}>Processes on this computer</h2>
       <p className="muted small process-inventory-explanation">
-        CPU is the share of the whole computer. Memory is resident RAM. I/O rates describe observed counter changes over the sample interval.
+        CPU is the share of the whole computer. Memory is resident RAM. Each rate uses the full interval between measurable counter changes.
         {" "}{sample?.io_scope === "all_io" ? "Windows reports all process I/O." : sample ? "This host reports disk I/O." : ""}
         {" "}CPU avg. uses three observed intervals for the same process.
-        {" "}A dash means no comparable measurement is available.
+        {" "}A dash means no comparable measurement is available, including unchanged counters with unconfirmed freshness.
       </p>
       <div className="process-inventory-toolbar">
         <label htmlFor={searchId} className="process-inventory-search">
@@ -132,8 +132,8 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
                   <td>{row.cpu_percent === null ? "—" : `${row.cpu_percent.toFixed(2)}%`}</td>
                   <td>{row.recent_cpu_percent === null ? "—" : `${row.recent_cpu_percent.toFixed(2)}%`}</td>
                   <td>{formatBytes(row.memory_bytes)}</td>
-                  <td>{formatBytes(processIoRate(row.io_read_bytes, sample.interval_ms), true)}</td>
-                  <td>{formatBytes(processIoRate(row.io_write_bytes, sample.interval_ms), true)}</td>
+                  <td>{formatBytes(processIoRate(row.io_read_bytes, row.io_read_interval_ms), true)}</td>
+                  <td>{formatBytes(processIoRate(row.io_write_bytes, row.io_write_interval_ms), true)}</td>
                   <td title={row.status?.toLowerCase() === "zombie" ? "The OS reports a terminated process awaiting its parent." : undefined}>
                     {processStatusLabel(row.status)}
                   </td>

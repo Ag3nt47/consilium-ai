@@ -39,26 +39,57 @@ struct HostSampler {
     system: Option<System>,
     generation: u64,
     observation: Option<ProcessObservation>,
-    // Reuse the allocation and record the OS-reported identities before each refresh.
-    // A missing PID or changed start time has no comparable CPU/I/O baseline.
-    previous_processes: HashMap<(Pid, u64), ProcessCounters>,
+    // Preserve the last measurable counter change for each live process identity.
+    process_counters: HashMap<(Pid, u64), ProcessCounterTrack>,
 }
 
-#[derive(Clone, Copy)]
-struct ProcessCounters {
-    cpu_ms: u64,
-    read_bytes: u64,
-    written_bytes: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CounterDelta {
+    amount: u64,
+    interval_ms: u64,
 }
 
-impl From<&Process> for ProcessCounters {
-    fn from(process: &Process) -> Self {
-        let io = process.disk_usage();
-        Self {
-            cpu_ms: process.accumulated_cpu_time(),
-            read_bytes: io.total_read_bytes,
-            written_bytes: io.total_written_bytes,
+#[derive(Default)]
+struct CounterTrack {
+    baseline: Option<(u64, Instant)>,
+    latest: Option<CounterDelta>,
+}
+
+impl CounterTrack {
+    fn observe(&mut self, current: u64, now: Instant) {
+        self.latest = None;
+        if let Some((previous, at)) = self.baseline {
+            // sysinfo may leave a failed refresh's cumulative counter unchanged. An
+            // equal value does not establish freshness. Retain the older timestamp
+            // so a later increase is measured over the entire comparable span.
+            if current == previous {
+                return;
+            }
+            let elapsed = now.saturating_duration_since(at);
+            let interval_ms = elapsed.as_millis() as u64;
+            if let Some(amount) = current.checked_sub(previous).filter(|_| interval_ms > 0 && elapsed >= MINIMUM_CPU_UPDATE_INTERVAL) {
+                self.latest = Some(CounterDelta { amount, interval_ms });
+            }
         }
+        // Zero may be an unsupported counter. A decrease or zero starts a new
+        // baseline without claiming a measurement across the reset.
+        self.baseline = (current != 0).then_some((current, now));
+    }
+}
+
+#[derive(Default)]
+struct ProcessCounterTrack {
+    cpu: CounterTrack,
+    read: CounterTrack,
+    write: CounterTrack,
+}
+
+impl ProcessCounterTrack {
+    fn observe(&mut self, process: &Process, now: Instant) {
+        let io = process.disk_usage();
+        self.cpu.observe(process.accumulated_cpu_time(), now);
+        self.read.observe(io.total_read_bytes, now);
+        self.write.observe(io.total_written_bytes, now);
     }
 }
 
@@ -79,25 +110,24 @@ fn sample_with(host: &Mutex<HostSampler>, initialize: impl FnOnce() -> Result<Sy
     if sampler.system.is_none() {
         sampler.system = initialize().ok();
     }
-    let HostSampler { system, generation, observation, previous_processes } = &mut *sampler;
+    let HostSampler { system, generation, observation, process_counters } = &mut *sampler;
     let Some(host) = system.as_mut() else {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let mut unavailable = from_parts(0, 0, 0, cores, 0);
         unavailable.label = "Unavailable".into();
         return unavailable;
     };
-    previous_processes.clear();
-    if observation.is_some() {
-        previous_processes.extend(
-            host.processes().iter()
-                .filter(|(_, process)| process.start_time() != 0 && process.thread_kind().is_none())
-                .map(|(pid, process)| ((*pid, process.start_time()), ProcessCounters::from(process))),
-        );
-    }
     host.refresh_cpu_all();
     host.refresh_memory();
     host.refresh_processes(ProcessesToUpdate::All, true);
     let now = Instant::now();
+    // Remove exited/recycled processes before comparing any new observations.
+    process_counters.retain(|(pid, start), _| host.process(*pid).is_some_and(|p| p.start_time() == *start && p.thread_kind().is_none()));
+    for (pid, process) in host.processes() {
+        if process.start_time() != 0 && process.thread_kind().is_none() {
+            process_counters.entry((*pid, process.start_time())).or_default().observe(process, now);
+        }
+    }
     let interval_ms = observation.as_ref()
         .map(|previous| now.saturating_duration_since(previous.at))
         .filter(|elapsed| *elapsed >= MINIMUM_CPU_UPDATE_INTERVAL)
@@ -149,10 +179,13 @@ pub struct ProcessInventoryEntry {
     pub start_time_secs: Option<u64>,
     /// Percentage of the whole machine, not percentage of one logical CPU.
     pub cpu_percent: Option<f32>,
+    pub cpu_interval_ms: Option<u64>,
     pub memory_bytes: Option<u64>,
-    /// Byte deltas over the last comparable sample interval. Windows reports all I/O.
+    /// Byte deltas and their individual comparable intervals. Windows reports all I/O.
     pub io_read_bytes: Option<u64>,
+    pub io_read_interval_ms: Option<u64>,
     pub io_write_bytes: Option<u64>,
+    pub io_write_interval_ms: Option<u64>,
     pub status: Option<String>,
 }
 
@@ -160,34 +193,6 @@ pub fn process_inventory() -> Result<ProcessInventory, String> {
     let sampler = HOST.get_or_init(|| Mutex::new(HostSampler::default()));
     let sampler = sampler.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     inventory_from(&sampler)
-}
-
-// A zero cumulative baseline can mean the process has never recorded activity or the
-// OS did not supply a counter. Wait for a positive baseline before claiming a delta.
-// Deriving from totals also prevents a failed sysinfo refresh from replaying its old delta.
-fn observed_delta(previous: u64, current: u64) -> Option<u64> {
-    if previous == 0 {
-        return None;
-    }
-    current.checked_sub(previous)
-}
-
-fn interval_measurements(
-    previous: Option<ProcessCounters>,
-    current: ProcessCounters,
-    interval_ms: Option<u64>,
-    cores: usize,
-) -> (Option<f32>, Option<u64>, Option<u64>) {
-    let Some((previous, interval)) = previous.zip(interval_ms).filter(|(_, interval)| *interval > 0) else {
-        return (None, None, None);
-    };
-    let cpu_percent = observed_delta(previous.cpu_ms, current.cpu_ms)
-        .map(|cpu| (100.0 * cpu as f64 / (interval as f64 * cores.max(1) as f64)).clamp(0.0, 100.0) as f32);
-    (
-        cpu_percent,
-        observed_delta(previous.read_bytes, current.read_bytes),
-        observed_delta(previous.written_bytes, current.written_bytes),
-    )
 }
 
 fn inventory_from(sampler: &HostSampler) -> Result<ProcessInventory, String> {
@@ -201,21 +206,22 @@ fn inventory_from(sampler: &HostSampler) -> Result<ProcessInventory, String> {
         .map(|(pid, process)| {
             let start = process.start_time();
             let memory = process.memory();
-            let (cpu_percent, io_read_bytes, io_write_bytes) = interval_measurements(
-                sampler.previous_processes.get(&(*pid, start)).copied(),
-                ProcessCounters::from(process),
-                observed.interval_ms,
-                cores,
-            );
+            let tracked = sampler.process_counters.get(&(*pid, start));
+            let cpu = tracked.and_then(|track| track.cpu.latest);
+            let read = tracked.and_then(|track| track.read.latest);
+            let write = tracked.and_then(|track| track.write.latest);
             ProcessInventoryEntry {
                 pid: pid.as_u32(),
                 parent_pid: process.parent().map(|parent| parent.as_u32()),
                 name: process.name().to_string_lossy().chars().filter(|c| !c.is_control()).take(160).collect(),
                 start_time_secs: (start != 0).then_some(start),
-                cpu_percent,
+                cpu_percent: cpu.map(|delta| (100.0 * delta.amount as f64 / (delta.interval_ms as f64 * cores as f64)).clamp(0.0, 100.0) as f32),
+                cpu_interval_ms: cpu.map(|delta| delta.interval_ms),
                 memory_bytes: (memory != 0).then_some(memory),
-                io_read_bytes,
-                io_write_bytes,
+                io_read_bytes: read.map(|delta| delta.amount),
+                io_read_interval_ms: read.map(|delta| delta.interval_ms),
+                io_write_bytes: write.map(|delta| delta.amount),
+                io_write_interval_ms: write.map(|delta| delta.interval_ms),
                 status: match process.status() {
                     ProcessStatus::Unknown(_) => None,
                     known => Some(format!("{known:?}")),
@@ -402,8 +408,8 @@ mod tests {
         let json = serde_json::to_value(self_row).unwrap();
         let fields: HashSet<_> = json.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(fields, HashSet::from([
-            "pid", "parent_pid", "name", "start_time_secs", "cpu_percent", "memory_bytes",
-            "io_read_bytes", "io_write_bytes", "status",
+            "pid", "parent_pid", "name", "start_time_secs", "cpu_percent", "cpu_interval_ms", "memory_bytes",
+            "io_read_bytes", "io_read_interval_ms", "io_write_bytes", "io_write_interval_ms", "status",
         ]));
 
         std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL + std::time::Duration::from_millis(20));
@@ -415,31 +421,43 @@ mod tests {
         assert!(current.cpu_percent.is_none_or(|cpu| (0.0..=100.0).contains(&cpu)));
         let mut state = host.lock().unwrap();
         if let Some(start) = current.start_time_secs {
-            let current_counters = ProcessCounters::from(state.system.as_ref().unwrap().process(Pid::from_u32(self_pid)).unwrap());
-            let previous = state.previous_processes.get(&(Pid::from_u32(self_pid), start)).copied();
-            assert_eq!(
-                (current.cpu_percent, current.io_read_bytes, current.io_write_bytes),
-                interval_measurements(previous, current_counters, second.interval_ms, state.system.as_ref().unwrap().cpus().len())
-            );
+            let tracked = state.process_counters.get(&(Pid::from_u32(self_pid), start)).unwrap();
+            assert_eq!(current.cpu_interval_ms, tracked.cpu.latest.map(|delta| delta.interval_ms));
+            assert_eq!(current.io_read_bytes, tracked.read.latest.map(|delta| delta.amount));
+            assert_eq!(current.io_write_bytes, tracked.write.latest.map(|delta| delta.amount));
         }
+        assert_eq!(current.cpu_percent.is_some(), current.cpu_interval_ms.is_some());
+        assert_eq!(current.io_read_bytes.is_some(), current.io_read_interval_ms.is_some());
+        assert_eq!(current.io_write_bytes.is_some(), current.io_write_interval_ms.is_some());
         // A recycled or unidentifiable PID may have a memory measurement, but no delta.
-        state.previous_processes.retain(|(pid, _), _| pid.as_u32() != self_pid);
+        state.process_counters.retain(|(pid, _), _| pid.as_u32() != self_pid);
         let changed = inventory_from(&state).unwrap();
         let row = changed.processes.iter().find(|row| row.pid == self_pid).unwrap();
         assert!(row.cpu_percent.is_none() && row.io_read_bytes.is_none() && row.io_write_bytes.is_none());
     }
 
     #[test]
-    fn cumulative_process_counters_avoid_stale_deltas_and_unavailable_baselines() {
-        let before = ProcessCounters { cpu_ms: 100, read_bytes: 400, written_bytes: 0 };
-        let after = ProcessCounters { cpu_ms: 150, read_bytes: 400, written_bytes: 900 };
-        assert_eq!(interval_measurements(Some(before), after, Some(250), 2), (Some(10.0), Some(0), None));
-        // A failed update can leave cached totals unchanged. Never re-use the old positive delta.
-        assert_eq!(interval_measurements(Some(after), after, Some(1000), 2), (Some(0.0), Some(0), Some(0)));
-        let reset = ProcessCounters { cpu_ms: 5, read_bytes: 10, written_bytes: 1 };
-        assert_eq!(interval_measurements(Some(after), reset, Some(500), 2), (None, None, None));
-        assert_eq!(interval_measurements(None, after, Some(500), 2), (None, None, None));
-        assert_eq!(interval_measurements(Some(before), after, None, 2), (None, None, None));
+    fn cumulative_counters_use_the_full_span_across_unknown_refreshes() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let mut counter = CounterTrack::default();
+        let mut observe = |value, seconds| {
+            counter.observe(value, now + Duration::from_secs(seconds));
+            counter.latest
+        };
+        assert_eq!(observe(0, 0), None);
+        assert_eq!(observe(100, 1), None);
+        assert_eq!(observe(150, 2), Some(CounterDelta { amount: 50, interval_ms: 1000 }));
+        // Failed refresh and real idle activity both leave an ambiguous equal value.
+        assert_eq!(observe(150, 3), None);
+        assert_eq!(observe(150, 4), None);
+        assert_eq!(observe(300, 5), Some(CounterDelta { amount: 150, interval_ms: 3000 }));
+        assert_eq!(observe(5, 6), None);
+        assert_eq!(observe(25, 7), Some(CounterDelta { amount: 20, interval_ms: 1000 }));
+        assert_eq!(observe(0, 8), None);
+        assert_eq!(observe(20, 9), None);
+        assert_eq!(observe(25, 9), None, "an instantaneous change is not a measurable rate");
+        assert_eq!(observe(50, 10), Some(CounterDelta { amount: 25, interval_ms: 1000 }));
     }
 
     #[test]

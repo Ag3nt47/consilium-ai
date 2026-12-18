@@ -37,24 +37,31 @@ export function processRowsWithRecentCpu(samples) {
   if (!latest) return [];
   const recent = samples.slice(-3);
   const validIntervals = recent.length === 3
-    && new Set(recent.map((sample) => sample.generation)).size === 3
-    && recent.every((sample) => Number.isFinite(sample.interval_ms) && sample.interval_ms > 0);
+    && new Set(recent.map((sample) => sample.generation)).size === 3;
   const byIdentity = validIntervals
     ? recent.map((sample) => new Map(sample.processes.filter((row) => processIdentity(row) !== null)
-      .map((row) => [processIdentity(row), row.cpu_percent])))
+      .map((row) => [processIdentity(row), row])))
     : [];
   return latest.processes.map((row) => {
     const id = processIdentity(row);
     let recent_cpu_percent = null;
     if (id !== null && validIntervals) {
-      const values = byIdentity.map((cpu) => cpu.get(id));
-      if (values.every((value) => Number.isFinite(value))) {
-        const total = recent.reduce((sum, sample) => sum + sample.interval_ms, 0);
-        recent_cpu_percent = values.reduce((sum, value, index) => sum + value * recent[index].interval_ms, 0) / total;
+      const values = byIdentity.map((processes) => processes.get(id));
+      if (values.every((value) => Number.isFinite(value?.cpu_percent)
+          && Number.isFinite(value.cpu_interval_ms) && value.cpu_interval_ms > 0)) {
+        const total = values.reduce((sum, value) => sum + value.cpu_interval_ms, 0);
+        recent_cpu_percent = values.reduce((sum, value) => sum + value.cpu_percent * value.cpu_interval_ms, 0) / total;
       }
     }
     return { ...row, recent_cpu_percent };
   });
+}
+
+function sortValue(row, key) {
+  if (key === "status" && row.status !== null) return processStatusLabel(row.status);
+  if (key === "io_read_bytes") return processIoRate(row.io_read_bytes, row.io_read_interval_ms);
+  if (key === "io_write_bytes") return processIoRate(row.io_write_bytes, row.io_write_interval_ms);
+  return row[key];
 }
 
 /** Filter without dropping unmeasured processes, and sort unavailable values last in either direction. */
@@ -65,8 +72,8 @@ export function selectProcessRows(rows, query, key, direction) {
     return [row.name || "Unknown", String(row.pid), row.parent_pid === null ? "" : String(row.parent_pid), processStatusLabel(row.status)]
       .some((value) => value.toLowerCase().includes(search));
   }).sort((left, right) => {
-    const a = key === "status" && left.status !== null ? processStatusLabel(left.status) : left[key];
-    const b = key === "status" && right.status !== null ? processStatusLabel(right.status) : right[key];
+    const a = sortValue(left, key);
+    const b = sortValue(right, key);
     if (a === null && b !== null) return 1;
     if (a !== null && b === null) return -1;
     const order = typeof a === "string" && typeof b === "string" ? a.localeCompare(b, undefined, { sensitivity: "base" })
