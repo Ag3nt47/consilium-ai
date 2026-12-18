@@ -3648,6 +3648,9 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(5), stopping).await.unwrap().unwrap());
         // The worker can still update the journal after releasing the turn lock.
         tokio::time::timeout(Duration::from_secs(5), turn_task).await.unwrap().unwrap();
+        // The join above proves the worker finished; separately wait for every owner-visible
+        // lock to settle before replacing the journal and simulating a fresh process.
+        until_idle(&[&app], &conversation).await;
         assert!(app.store.load(&conversation).unwrap().iter().any(|event| {
             event.sender == "gpt" && event.text.starts_with("Stopped ")
         }));
