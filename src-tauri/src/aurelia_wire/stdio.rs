@@ -1,5 +1,8 @@
 use super::replay::ReplyCache;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -47,7 +50,7 @@ fn serve_instance(
             ));
         }
 
-        let reply = serde_json::from_slice::<Value>(&frame)
+        let reply = parse_frame_with_unique_names(&frame)
             .ok()
             .and_then(|exchange| {
                 let fields = exchange.as_object()?;
@@ -70,6 +73,69 @@ fn serve_instance(
                 cache.receive(fields.get("request")?, decision, delivery, now())
             });
         write_frame(&mut writer, reply.as_ref().unwrap_or(&Value::Null))?;
+    }
+}
+
+fn parse_frame_with_unique_names(frame: &[u8]) -> serde_json::Result<Value> {
+    // Canonical JSON requires unique object property names. Check the complete frame before
+    // deserializing into Value, which would otherwise discard earlier occurrences of a key.
+    serde_json::from_slice::<UniqueObjectNames>(frame)?;
+    serde_json::from_slice(frame)
+}
+
+struct UniqueObjectNames;
+
+impl<'de> Deserialize<'de> for UniqueObjectNames {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueObjectNames {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("JSON with unique object property names")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        let mut names = HashSet::new();
+        while let Some(name) = map.next_key::<String>()? {
+            if !names.insert(name) {
+                return Err(de::Error::custom("duplicate JSON object property"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
     }
 }
 
@@ -144,6 +210,46 @@ mod tests {
             "retry did not return the original reply"
         );
         assert!(replies[5].is_null(), "another delivery reused the grant");
+    }
+
+    #[test]
+    fn rejects_duplicate_object_names_before_approval_or_replay() {
+        let instance = Uuid::new_v4();
+        let exchange = exchange_for(instance);
+        let valid = exchange.to_string();
+        let duplicate_request = format!(r#"{{"request":null,{}"#, &valid[1..]);
+        let duplicate_decision = valid.replacen(
+            r#""decision":"approved""#,
+            r#""decision":"denied","decision":"approved""#,
+            1,
+        );
+        let duplicate_place = valid.replacen(
+            r#""place":"#,
+            r#""place":"Unapproved Place","pl\u0061ce":"#,
+            1,
+        );
+        let escaped_place = valid.replacen(r#""place":"#, r#""pl\u0061ce":"#, 1);
+
+        // Each duplicate is indistinguishable from the approved exchange after ordinary
+        // Value parsing, including the escaped property name within the appointment array.
+        for frame in [&duplicate_request, &duplicate_decision, &duplicate_place] {
+            assert_ne!(frame, &valid);
+            assert_eq!(fixture(frame), exchange);
+        }
+        assert_ne!(escaped_place, valid);
+
+        let input = format!(
+            "{duplicate_request}\n{duplicate_decision}\n{duplicate_place}\n{escaped_place}\n{valid}\n{duplicate_place}\n"
+        );
+        let replies = exchange_frames(&input, instance);
+        assert_eq!(replies.len(), 7);
+        assert!(replies[1..4].iter().all(Value::is_null));
+        assert!(
+            replies[4].is_object(),
+            "unique escaped property was rejected"
+        );
+        assert_eq!(replies[5], replies[4], "the valid replay lost its receipt");
+        assert!(replies[6].is_null(), "duplicate property reused a receipt");
     }
 
     #[test]
