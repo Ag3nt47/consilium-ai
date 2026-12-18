@@ -11,7 +11,7 @@ import {
   type ModulePackageInspection,
   type TrustedPublisher,
 } from "./api";
-import { builtinModuleReleaseUrl, moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "./module-launch.mjs";
+import { builtinModuleReleaseUrl, moduleActionAllowed, moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "./module-launch.mjs";
 
 type Launch = (prompt: string, attachments: Attachment[]) => Promise<void>;
 
@@ -232,6 +232,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
   }
 
   async function run(module: InstalledModule, action: ModuleAction) {
+    if (!moduleActionAllowed(module, action)) return setActionError("The detected Angerona source checkout supports status inspection only.");
     const key = actionKey(module, action);
     const paths = picked[key] ?? [];
     const issue = validateModuleFiles(paths, action.files);
@@ -478,7 +479,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
               </div>
             )}
             <div className="module-actions">
-              {module.actions.map((action) => {
+              {module.actions.filter((action) => moduleActionAllowed(module, action)).map((action) => {
                 const key = actionKey(module, action);
                 const paths = picked[key] ?? [];
                 const actionBusy = running === key;

@@ -3,4 +3,5 @@ import type { InstalledModule, ModuleAction, ModuleFiles } from "./api";
 export function moduleFileName(path: string): string;
 export function validateModuleFiles(paths: string[], rule: ModuleFiles | null): string | null;
 export function builtinModuleReleaseUrl(id: string): string | null;
+export function moduleActionAllowed(module: InstalledModule, action: ModuleAction): boolean;
 export function moduleLaunchPrompt(module: InstalledModule, action: ModuleAction): string;
