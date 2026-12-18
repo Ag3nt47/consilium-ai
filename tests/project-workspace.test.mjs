@@ -36,16 +36,33 @@ test("HTML previews have local assets but no Tauri or network authority", () => 
 });
 
 test("native preview route is registered and bounded by the conversation project", () => {
-  assert.match(nativeApp, /register_uri_scheme_protocol\("consilium-workspace"/);
+  assert.match(nativeApp, /register_asynchronous_uri_scheme_protocol\("consilium-workspace"/);
   assert.match(nativeApp, /project_workspace_preview/);
   assert.match(nativeApp, /\.meta\(&id\)/);
   assert.match(native, /TEXT_LIMIT: u64 = 2 \* 1024 \* 1024/);
   assert.match(native, /ASSET_LIMIT: u64 = 12 \* 1024 \* 1024/);
 });
 
+test("protocol assets validate the persisted project in the bound profile before opening files", () => {
+  const store = readFileSync(new URL("../src-tauri/src/store.rs", import.meta.url), "utf8");
+  const settings = readFileSync(new URL("../src-tauri/src/config.rs", import.meta.url), "utf8");
+  assert.match(nativeApp, /context\.app_handle\(\)\.try_state::<AppState>\(\)/);
+  assert.match(nativeApp, /responder\.respond\(project_workspace::protocol\(engine\.as_deref\(\), request\)\)/);
+  assert.match(native, /File::open\(profile\.join\("project-workspace\.lock"\)\)[\s\S]*?try_lock_shared\(\)/);
+  assert.match(native, /store\.saved_workspace\(conversation\)\?[\s\S]*?config\.saved_default_workspace\(\)\?/);
+  assert.match(native, /binding\.profile\.as_path\(\) != profile/);
+  assert.match(native, /current_workspace\(&binding\.conversation\)\.and_then\(\|workspace\| canonical_root\(&workspace\)\)/);
+  const readMeta = store.slice(store.indexOf("fn saved_workspace("), store.indexOf("pub fn rename("));
+  assert.match(readMeta, /fs::File::open\(self\.meta_path\(id\)\)/);
+  assert.doesNotMatch(readMeta, /recover_meta\(|write_meta\(/);
+  const readDefault = settings.slice(settings.indexOf("fn saved_default_workspace("), settings.indexOf("pub fn access("));
+  assert.match(readDefault, /std::fs::File::open\(&self\.path\)/);
+  assert.doesNotMatch(readDefault, /self\.current\(|self\.save\(/);
+});
+
 test("project preview admission and deletion share the edit lease; reading never renews a stale token", () => {
   const admission = native.slice(native.indexOf("fn admit_preview("), native.indexOf("fn read_admitted_preview("));
-  assert.match(admission, /let _lock = lock_edits\(profile\)\?;[\s\S]*?current_workspace\(\)[\s\S]*?token_for\(conversation, &root\)/);
+  assert.match(admission, /let _lock = lock_edits\(profile\)\?;[\s\S]*?current_workspace\(\)[\s\S]*?token_for\(profile, conversation, &root\)/);
   const reading = native.slice(native.indexOf("fn read_admitted_preview("), native.indexOf("const HTML_CSP"));
   assert.match(reading, /preview_in_root\(&admission\.token, &admission\.root, requested\)/);
   const fileRead = native.slice(native.indexOf("fn preview_in_root("), native.indexOf("fn replace_project_file("));

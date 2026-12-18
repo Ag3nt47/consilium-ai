@@ -2503,8 +2503,11 @@ pub fn run() {
         let _ = LIVE.set(live);
     }
     let mut builder = tauri::Builder::<tauri::Wry>::default()
-        .register_uri_scheme_protocol("consilium-workspace", |_context, request| {
-            project_workspace::protocol(request)
+        .register_asynchronous_uri_scheme_protocol("consilium-workspace", |context, request, responder| {
+            let engine = context.app_handle().try_state::<AppState>().map(|state| state.engine.clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(project_workspace::protocol(engine.as_deref(), request));
+            });
         });
     // One app per profile: a second launch of the default profile (a toast or background
     // activation, a second double click) focuses the running window and exits, instead of
