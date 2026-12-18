@@ -43,6 +43,18 @@ test("native preview route is registered and bounded by the conversation project
   assert.match(native, /ASSET_LIMIT: u64 = 12 \* 1024 \* 1024/);
 });
 
+test("project preview admission and deletion share the edit lease; reading never renews a stale token", () => {
+  const admission = native.slice(native.indexOf("fn admit_preview("), native.indexOf("fn read_admitted_preview("));
+  assert.match(admission, /let _lock = lock_edits\(profile\)\?;[\s\S]*?current_workspace\(\)[\s\S]*?token_for\(conversation, &root\)/);
+  const reading = native.slice(native.indexOf("fn read_admitted_preview("), native.indexOf("const HTML_CSP"));
+  assert.match(reading, /preview_in_root\(&admission\.token, &admission\.root, requested\)/);
+  const fileRead = native.slice(native.indexOf("fn preview_in_root("), native.indexOf("fn replace_project_file("));
+  assert.doesNotMatch(fileRead, /token_for\(/);
+  assert.match(nativeApp, /project_workspace::preview_scoped\(\s*&engine\.data, &id,[\s\S]*?\|\| engine\.store\.meta\(&id\)/);
+  assert.match(nativeApp, /async fn delete_conversation\([\s\S]*?lock_edits\(&engine\.data\)\?[\s\S]*?engine\.store\.delete\(&id\)[\s\S]*?revoke_conversation\(&id\)/);
+  assert.match(nativeApp, /async fn delete_all_conversations\([\s\S]*?lock_edits\(&engine\.data\)\?[\s\S]*?engine\.store\.delete_many\(&ids\)[\s\S]*?revoke_conversation\(id\)/);
+});
+
 test("project-scoped AI instructions describe open and non-destructive close commands", () => {
   assert.match(prompt, /WORKSPACE: open <project-relative path>/);
   assert.match(prompt, /WORKSPACE: update <project-relative path>/);

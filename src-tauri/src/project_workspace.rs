@@ -375,13 +375,13 @@ fn token_for(conversation: &str, root: &Path) -> String {
     token
 }
 
-fn preview_route(conversation: &str, root: &Path, relative: &str) -> String {
+fn preview_route(token: &str, relative: &str) -> String {
     let encoded = relative
         .split('/')
         .map(percent_encode_segment)
         .collect::<Vec<_>>()
         .join("/");
-    format!("{}/{encoded}", token_for(conversation, root))
+    format!("{token}/{encoded}")
 }
 
 /// Register immutable HTML bytes behind a live preview capability. The nonce is a query parameter
@@ -554,7 +554,7 @@ fn bounded_read(mut file: File, limit: u64) -> Result<Vec<u8>, String> {
 }
 
 fn preview_from_bytes(
-    conversation: &str,
+    token: &str,
     root: &Path,
     file: &Path,
     bytes: Vec<u8>,
@@ -567,7 +567,7 @@ fn preview_from_bytes(
         "html" => (
             String::from_utf8(bytes.clone())
                 .map_err(|_| "The HTML file is not valid UTF-8.".to_string())?,
-            Some(preview_route(conversation, root, &relative)),
+            Some(preview_route(token, &relative)),
         ),
         "image" | "svg" => (
             format!(
@@ -607,23 +607,68 @@ fn preview_from_bytes(
 #[cfg(test)]
 fn preview(conversation: &str, workspace: &Path, requested: &str) -> Result<Preview, String> {
     let root = canonical_root(workspace)?;
-    preview_in_root(conversation, &root, requested)
+    let token = token_for(conversation, &root);
+    preview_in_root(&token, &root, requested)
+}
+
+struct PreviewAdmission {
+    root: PathBuf,
+    token: String,
+}
+
+/// Resolve the live assignment and issue its capability in the same critical section as project
+/// changes and revocation. File reads and asset hashing can run later without minting another token.
+fn admit_preview(
+    profile: &Path,
+    conversation: &str,
+    expected_workspace: Option<&Path>,
+    current_workspace: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PreviewAdmission, String> {
+    let _lock = lock_edits(profile)?;
+    let root = match current_workspace().and_then(|workspace| canonical_root(&workspace)) {
+        Ok(root) => root,
+        Err(error) => {
+            revoke_conversation(conversation);
+            return Err(error);
+        }
+    };
+    // Even a late or failed preview must expire the previous project's token.
+    let token = token_for(conversation, &root);
+    if let Some(expected) = expected_workspace {
+        if canonical_root(expected)? != root {
+            return Err("The conversation's project folder changed. Open the file again.".into());
+        }
+    }
+    Ok(PreviewAdmission { root, token })
+}
+
+fn read_admitted_preview(conversation: &str, admission: &PreviewAdmission, requested: &str) -> Result<Preview, String> {
+    let is_current = || roots().read().ok().is_some_and(|guard| {
+        guard.by_conversation.get(conversation).is_some_and(|live| live.root == admission.root && live.token == admission.token)
+    });
+    if !is_current() {
+        return Err("This workspace preview has expired. Open the file again.".into());
+    }
+    let preview = preview_in_root(&admission.token, &admission.root, requested)?;
+    if !is_current() {
+        return Err("This workspace preview has expired. Open the file again.".into());
+    }
+    Ok(preview)
 }
 
 /// A late preview from a previously selected project must not become the basis of a new edit.
-pub(crate) fn preview_scoped(conversation: &str, workspace: &Path, expected_workspace: &Path, requested: &str) -> Result<Preview, String> {
-    let root = canonical_root(workspace)?;
-    let _ = token_for(conversation, &root);
-    if canonical_root(expected_workspace)? != root {
-        return Err("The conversation's project folder changed. Open the file again.".into());
-    }
-    preview_in_root(conversation, &root, requested)
+pub(crate) fn preview_scoped(
+    profile: &Path,
+    conversation: &str,
+    expected_workspace: Option<&Path>,
+    requested: &str,
+    current_workspace: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<Preview, String> {
+    let admission = admit_preview(profile, conversation, expected_workspace, current_workspace)?;
+    read_admitted_preview(conversation, &admission, requested)
 }
 
-fn preview_in_root(conversation: &str, root: &Path, requested: &str) -> Result<Preview, String> {
-    // Register the conversation's effective root before opening the requested file. Even a failed
-    // refresh after project reassignment must expire the old iframe URL.
-    let _ = token_for(conversation, root);
+fn preview_in_root(token: &str, root: &Path, requested: &str) -> Result<Preview, String> {
     let opened = confined_file(root, Path::new(requested.trim()))?;
     let kind = preview_kind(&opened.path).ok_or_else(|| {
         "This file type has no read-only workspace renderer yet. Open HTML, Markdown, an image/SVG, or a text/code file.".to_string()
@@ -640,7 +685,7 @@ fn preview_in_root(conversation: &str, root: &Path, requested: &str) -> Result<P
     }
     let file = opened.path;
     let bytes = bounded_read(opened.file, limit)?;
-    preview_from_bytes(conversation, root, &file, bytes)
+    preview_from_bytes(token, root, &file, bytes)
 }
 
 #[cfg(windows)]
@@ -767,6 +812,7 @@ pub fn save(
     if root.as_path() != expected_root {
         return Err("The conversation's project folder changed. Open the file again before saving.".into());
     }
+    let token = token_for(conversation, &root);
     let opened = confined_file(&root, Path::new(requested.trim()))?;
     let file = opened.path;
     if relative(&root, &file) != requested {
@@ -781,16 +827,16 @@ pub fn save(
     }
     let current = bounded_read(opened.file, TEXT_LIMIT)?;
     if revision(&current) != base_revision {
-        return preview_in_root(conversation, &root, &relative(&root, &file))
+        return preview_in_root(&token, &root, &relative(&root, &file))
             .map(|current| SaveResult::Conflict { current });
     }
     if !write_if_revision(&file, content.as_bytes(), base_revision)? {
-        return preview_in_root(conversation, &root, &relative(&root, &file))
+        return preview_in_root(&token, &root, &relative(&root, &file))
             .map(|current| SaveResult::Conflict { current });
     }
     // Return the bytes this save committed. Reopening here could misattribute a subsequent AI or
     // application write as the human's saved revision; the live watcher will report it separately.
-    preview_from_bytes(conversation, &root, &file, content.as_bytes().to_vec())
+    preview_from_bytes(&token, &root, &file, content.as_bytes().to_vec())
         .map(|preview| SaveResult::Saved { preview })
 }
 
@@ -879,45 +925,23 @@ fn skip_html_space(text: &str, offset: usize) -> usize {
     offset + text.as_bytes()[offset..].iter().take_while(|byte| html_space(**byte)).count()
 }
 
-/// Recognize a literal leading start tag with a full name and balanced attribute quotes.
-/// A head-shaped substring in a comment, script or another tag never qualifies.
-fn leading_tag_end(text: &str, offset: usize, name: &str) -> Option<usize> {
-    let tail = text.get(offset..)?;
-    let prefix = tail.get(..name.len() + 1)?;
-    if !prefix.starts_with('<') || !prefix[1..].eq_ignore_ascii_case(name) {
-        return None;
-    }
-    let boundary = *tail.as_bytes().get(prefix.len())?;
-    if !html_space(boundary) && boundary != b'>' && boundary != b'/' {
-        return None;
-    }
-    let mut quote = None;
-    for (index, byte) in tail.bytes().enumerate().skip(prefix.len()) {
-        match (quote, byte) {
-            (Some(open), value) if value == open => quote = None,
-            (None, b'\'' | b'"') => quote = Some(byte),
-            (None, b'<') => return None,
-            (None, b'>') => return Some(offset + index + 1),
-            _ => {}
-        }
-    }
-    None
-}
-
 fn html_guard_offset(text: &str) -> usize {
     let bom = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
     let start = skip_html_space(text, bom);
-    let mut offset = bom;
-    // Preserve a genuine leading doctype (standards mode). Do not skip a malformed declaration
-    // containing an earlier `>` inside quotes, because the HTML tokenizer may end it there.
-    if let Some(end) = leading_tag_end(text, start, "!doctype") {
-        if text[start..end].find('>').is_some_and(|first| start + first + 1 == end) {
-            offset = end;
-        }
+    let Some(end) = text[start..].find('>').map(|end| start + end) else { return bom };
+    let mut tokens = text[start..end]
+        .split(|character: char| character.is_ascii() && html_space(character as u8))
+        .filter(|token| !token.is_empty());
+    // Only the standard leading HTML doctype may precede our guard. No user tag, comment,
+    // attribute or quoted declaration is trusted to find a safe insertion point.
+    if tokens.next().is_some_and(|token| token.eq_ignore_ascii_case("<!doctype"))
+        && tokens.next().is_some_and(|token| token.eq_ignore_ascii_case("html"))
+        && tokens.next().is_none()
+    {
+        end + 1
+    } else {
+        bom
     }
-    let first = skip_html_space(text, offset);
-    let head = skip_html_space(text, leading_tag_end(text, first, "html").unwrap_or(first));
-    leading_tag_end(text, head, "head").unwrap_or(offset)
 }
 
 fn protect_html(bytes: Vec<u8>, token: &str) -> Result<Vec<u8>, String> {
@@ -1262,7 +1286,16 @@ mod tests {
         assert!(protected.find("MutationObserver").unwrap() < protected.find("window.projectScript").unwrap());
         let normal = "<!DOCTYPE html><html lang=\"en\"><head data-note=\">\"><title>Saved</title></head><body>OK</body></html>";
         let protected = String::from_utf8(protect_html(normal.as_bytes().to_vec(), "fixture-token").unwrap()).unwrap();
-        assert!(protected.starts_with("<!DOCTYPE html><html lang=\"en\"><head data-note=\">\"><meta"));
+        assert!(protected.starts_with("<!DOCTYPE html><meta"));
+        assert!(protected.contains(normal.strip_prefix("<!DOCTYPE html>").unwrap()));
+        let malformed = r#"<!doctype html><html x=a"><script>window.untrustedFirst=true;</script><head x="b"><title>Malformed</title></head>"#;
+        let protected = String::from_utf8(protect_html(malformed.as_bytes().to_vec(), "fixture-token").unwrap()).unwrap();
+        assert!(protected.starts_with("<!doctype html><meta"));
+        assert!(protected.find("MutationObserver").unwrap() < protected.find("window.untrustedFirst").unwrap());
+        let invalid_doctype = r#"<!doctype html PUBLIC "broken><script>window.untrustedFirst=true;</script>"#;
+        let protected = String::from_utf8(protect_html(invalid_doctype.as_bytes().to_vec(), "fixture-token").unwrap()).unwrap();
+        assert!(protected.starts_with("<meta"));
+        assert!(protected.find("MutationObserver").unwrap() < protected.find("window.untrustedFirst").unwrap());
     }
 
     #[test]
@@ -1480,12 +1513,86 @@ mod tests {
         store.set_workspace(&conversation, second.to_str()).unwrap();
         drop(admission);
         assert!(worker.join().unwrap().unwrap_err().contains("project folder changed"));
-        assert!(preview_scoped(&conversation, &second, &first, "notes.md").unwrap_err().contains("project folder changed"));
+        assert!(preview_scoped(&profile, &conversation, Some(&first), "notes.md", || Ok(second.clone())).unwrap_err().contains("project folder changed"));
         for root in [first, second] {
             assert_eq!(std::fs::read_to_string(root.join("notes.md")).unwrap(), "# Safe\n\nHello");
             std::fs::remove_dir_all(root).unwrap();
         }
         std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn a_paused_preview_cannot_restore_a_revoked_project_token() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _serial = isolated_roots();
+        let first = fixture();
+        let second = fixture();
+        let profile = fixture();
+        let store = crate::store::Store::new(profile.join("conversations")).unwrap();
+        let conversation = store.create("Preview assignment race").unwrap().id;
+        store.set_workspace(&conversation, first.to_str()).unwrap();
+        let opened = preview_scoped(&profile, &conversation, Some(&first), "site/index.html", || Ok(first.clone())).unwrap();
+        let old_route = opened.url.unwrap();
+        let (resolved, observed) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let previewing = std::thread::spawn({
+            let profile = profile.clone();
+            let conversation = conversation.clone();
+            let first = first.clone();
+            move || admit_preview(&profile, &conversation, Some(&first), || {
+                let store = crate::store::Store::new(profile.join("conversations")).unwrap();
+                let root = PathBuf::from(store.meta(&conversation)?.workspace.unwrap());
+                resolved.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(root)
+            }).unwrap()
+        });
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (attempting, attempted) = mpsc::channel();
+        let (assigned, assignment_done) = mpsc::channel();
+        let assigning = std::thread::spawn({
+            let profile = profile.clone();
+            let conversation = conversation.clone();
+            let second = second.clone();
+            move || {
+                attempting.send(()).unwrap();
+                let _lock = lock_edits(&profile).unwrap();
+                let store = crate::store::Store::new(profile.join("conversations")).unwrap();
+                store.set_workspace(&conversation, second.to_str()).unwrap();
+                revoke_conversation(&conversation);
+                assigned.send(()).unwrap();
+            }
+        });
+        attempted.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(assignment_done.recv_timeout(Duration::from_millis(100)).is_err(),
+            "an assignment must wait while the previous root lookup is admitting its preview token");
+        resume.send(()).unwrap();
+        let admission = previewing.join().unwrap();
+        assigning.join().unwrap();
+        assert_eq!(admission.token, old_route.split('/').next().unwrap());
+        assert_eq!(fetch_route(&old_route).status(), 404);
+
+        // Finish exactly the old admission after the replacement root is already live. Neither
+        // a stale read nor a stale expected-root request may register the old capability again.
+        let replacement = preview_scoped(&profile, &conversation, Some(&second), "site/index.html", || Ok(second.clone())).unwrap();
+        let replacement_route = replacement.url.unwrap();
+        // Model I/O admitted before reassignment which finishes after the token was revoked.
+        // Reading bytes can only construct the captured, expired route, never mint a fresh one.
+        let late_read = preview_in_root(&admission.token, &admission.root, "site/index.html").unwrap();
+        assert_eq!(late_read.url.as_deref(), Some(old_route.as_str()));
+        assert!(read_admitted_preview(&conversation, &admission, "site/index.html").unwrap_err().contains("expired"));
+        assert!(preview_scoped(&profile, &conversation, Some(&first), "site/index.html", || Ok(second.clone())).unwrap_err().contains("folder changed"));
+        assert_eq!(fetch_route(&old_route).status(), 404);
+        assert_eq!(fetch_route(&replacement_route).status(), 200);
+
+        // Losing the project or conversation also invalidates an existing token on refresh.
+        assert!(preview_scoped(&profile, &conversation, None, "site/index.html", || Err("no such conversation".into())).is_err());
+        assert_eq!(fetch_route(&replacement_route).status(), 404);
+        for root in [first, second, profile] {
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
@@ -1520,7 +1627,7 @@ mod tests {
         let file = root.join("notes.md");
         std::fs::write(&file, "# Later external edit").unwrap();
         let saved = preview_from_bytes(
-            &conversation,
+            &token_for(&conversation, &canonical_root(&root).unwrap()),
             &root,
             &file,
             b"# Submitted human edit".to_vec(),
