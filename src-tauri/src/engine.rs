@@ -4526,7 +4526,7 @@ mod tests {
         let started = std::time::Instant::now();
         loop {
             let events = app.store.load(&conv).unwrap();
-            let replied = events.iter().any(|event| event.sender == "claude" && event.seq > manual.seq);
+            let replied = events.iter().any(|event| event.kind == "message" && event.sender == "claude" && event.seq > manual.seq);
             if replied && !app.busy(&conv) && app.journal.pending(&conv).is_none() {
                 break;
             }
@@ -4543,7 +4543,9 @@ mod tests {
         assert_eq!(receipts.len(), 1);
         assert!(receipts[0].text.contains(&ordinary.id));
         assert!(!receipts[0].text.contains(human_only));
-        assert_eq!(events.iter().filter(|event| event.sender == "claude" && event.seq > manual.seq).count(), 1);
+        // The council also appends a Claude `seen` receipt before asking its provider.
+        // Count actual replies, so the fixture still fails if the provider runs twice.
+        assert_eq!(events.iter().filter(|event| event.kind == "message" && event.sender == "claude" && event.seq > manual.seq).count(), 1);
         assert_eq!(crate::prompt::open_requests(&events, store::now_ms(), crate::prompt::STALE_REQUEST_MS)
             .into_iter().map(|(_, text)| text).collect::<Vec<_>>(), vec![human_only.to_string()]);
         let _ = std::fs::remove_dir_all(dir);
