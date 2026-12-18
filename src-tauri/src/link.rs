@@ -833,6 +833,9 @@ impl PeerState {
             self.busy_report_sent = Some((generation, sent_ms));
         }
         self.busy_report = received_ms.checked_sub(sent_ms)
+            .and_then(|transit_ms| {
+                transit_ms.checked_add(payload.get("busy_age_ms")?.as_u64()?)
+            })
             .map(Duration::from_millis)
             .filter(|age| *age <= crate::hivemind_status::PEER_FRESH)
             .and_then(|age| received.checked_sub(age))
@@ -1706,16 +1709,18 @@ impl Link {
         if let Some(s) = states.get(node_id) {
             if let Some(tx) = &s.tx {
                 let ai = local_ai_report(node_id);
+                let sent_ms = now_ms();
+                let (busy, busy_age_ms) = crate::hivemind_status::local_wire();
                 let ping = PeerPacket::signed(
                     &me,
-                    now_ms(),
+                    sent_ms,
                     PacketKind::Heartbeat,
                     self.0.seq.fetch_add(1, Ordering::SeqCst),
                     json!({
                         "ping": now_ms(),
                         "signal": SIGNAL_ON.load(Ordering::SeqCst),
                         "active": LOCAL_ACTIVE_MS.load(Ordering::SeqCst),
-                        "working": local_activity(), "busy": crate::hivemind_status::local_wire(),
+                        "working": local_activity(), "busy": busy, "busy_age_ms": busy_age_ms,
                         "work_activities": work_activities,
                         "git": GIT_SUMMARY.lock().unwrap().clone(),
                         "build": crate::build_id::Build::this(),
@@ -3050,16 +3055,18 @@ impl Link {
                         }
                     }
                     let ai = local_ai_report(&peer.node_id);
+                    let sent_ms = now_ms();
+                    let (busy, busy_age_ms) = crate::hivemind_status::local_wire();
                     let ping = PeerPacket::signed(
                         &me,
-                        now_ms(),
+                        sent_ms,
                         PacketKind::Heartbeat,
                         self.0.seq.fetch_add(1, Ordering::SeqCst),
                         json!({
                             "ping": now_ms(),
                             "signal": SIGNAL_ON.load(Ordering::SeqCst),
                             "active": LOCAL_ACTIVE_MS.load(Ordering::SeqCst),
-                            "working": local_activity(), "busy": crate::hivemind_status::local_wire(),
+                            "working": local_activity(), "busy": busy, "busy_age_ms": busy_age_ms,
                             "work_activities": local_work_activities(),
                             "git": GIT_SUMMARY.lock().unwrap().clone(),
                             "build": crate::build_id::Build::this(),
@@ -4082,8 +4089,8 @@ mod tests {
         let mut state = PeerState { tx: Some(tx), generation: 4, ..Default::default() };
         let received = Instant::now() + PEER_FRESH;
         let now = 20_000;
-        let idle = json!({"busy": "idle"});
-        let busy = json!({"busy": "busy"});
+        let idle = json!({"busy": "idle", "busy_age_ms": 0});
+        let busy = json!({"busy": "busy", "busy_age_ms": 0});
 
         state.record_busy_report(4, 8, now, &busy, received, now);
         assert_eq!(state.busy_report, Some((State::Busy, received)));
@@ -4130,6 +4137,35 @@ mod tests {
 
         state.record_busy_report(5, 2, next_now, &json!({}), next_received, next_now);
         assert!(state.busy_report.is_none());
+
+        let sample = json!({"busy": "idle", "busy_age_ms": 9_000});
+        let at_limit = next_received + Duration::from_secs(1);
+        state.record_busy_report(5, 3, next_now, &sample, at_limit, next_now + 1_000);
+        assert_eq!(
+            state.busy_report,
+            Some((State::Idle, next_received - Duration::from_secs(9)))
+        );
+
+        let late = at_limit + Duration::from_millis(1);
+        let late_ms = next_now + 1_001;
+        state.record_busy_report(5, 4, next_now, &sample, late, late_ms);
+        assert!(state.busy_report.is_none());
+
+        for (index, invalid) in [
+            json!({"busy": "idle"}),
+            json!({"busy": "idle", "busy_age_ms": null}),
+            json!({"busy": "idle", "busy_age_ms": -1}),
+            json!({"busy": "idle", "busy_age_ms": "9000"}),
+            json!({"busy": "idle", "busy_age_ms": 1.5}),
+            json!({"busy": "idle", "busy_age_ms": 10_001}),
+            json!({"busy": "idle", "busy_age_ms": u64::MAX}),
+        ].iter().enumerate() {
+            let seq = 5 + index as u64 * 2;
+            state.record_busy_report(5, seq, late_ms, &busy, late, late_ms);
+            assert_eq!(state.busy_report, Some((State::Busy, late)));
+            state.record_busy_report(5, seq + 1, late_ms, invalid, late, late_ms);
+            assert!(state.busy_report.is_none());
+        }
     }
 
     fn work_activity(conversation: &str, agent: &str, updated_at: u64) -> Value {

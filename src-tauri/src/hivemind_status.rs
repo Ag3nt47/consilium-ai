@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const FILE: &str = "hivemind-status.json";
-/// A peer's busy report counts only this long after its signed heartbeat arrived.
+/// A work observation stays fresh for this long, including heartbeat transit.
 pub const PEER_FRESH: Duration = Duration::from_secs(10);
 /// An unchanged status is rewritten this often, so readers can treat an older file as unknown.
 pub const REWRITE_EVERY: Duration = Duration::from_secs(30);
@@ -56,9 +56,19 @@ pub fn publish_local(state: State) {
     }
 }
 
-pub fn local_wire() -> &'static str {
+fn wire_report(report: Option<(State, Instant)>, now: Instant) -> (&'static str, Option<u64>) {
+    let Some((state, observed)) = report else {
+        return (State::Unknown.as_str(), None);
+    };
+    let Some(age) = now.checked_duration_since(observed).filter(|age| *age <= PEER_FRESH) else {
+        return (State::Unknown.as_str(), None);
+    };
+    (state.as_str(), Some(age.as_nanos().div_ceil(1_000_000) as u64))
+}
+
+pub fn local_wire() -> (&'static str, Option<u64>) {
     let report = LOCAL.lock().ok().and_then(|report| *report);
-    report_state(report, Instant::now()).as_str()
+    wire_report(report, Instant::now())
 }
 
 /// What this computer knows about its own work.
@@ -118,7 +128,7 @@ pub struct Snapshot {
     pub state: State,
     pub local: State,
     pub detail: Local,
-    /// Node, state, and when its last report arrived (wall clock, ms).
+    /// Node, state, and estimated observation time (wall clock, ms).
     pub peers: Vec<(String, State, Option<u64>)>,
 }
 
@@ -274,6 +284,20 @@ mod tests {
 
     fn peer(connected: bool, report: Option<(State, Instant)>) -> Peer {
         Peer { node: "mac".into(), connected, report }
+    }
+
+    #[test]
+    fn hivemind_wire_reports_observation_age() {
+        let now = Instant::now();
+        let sample = Some((State::Idle, now));
+        assert_eq!(wire_report(None, now), ("unknown", None));
+        assert_eq!(wire_report(sample, now + Duration::from_nanos(1)), ("idle", Some(1)));
+        assert_eq!(wire_report(sample, now + Duration::from_secs(9)), ("idle", Some(9_000)));
+        assert_eq!(wire_report(sample, now + PEER_FRESH), ("idle", Some(10_000)));
+        assert_eq!(
+            wire_report(sample, now + PEER_FRESH + Duration::from_millis(1)),
+            ("unknown", None)
+        );
     }
 
     #[test]
