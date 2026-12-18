@@ -46,7 +46,7 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$IsWindows) {
             throw 'Candidate acceptance requires a disposable GitHub-hosted Windows runner.'
           }
-          if ($env:FEATURE -notin @('local-fallback','low-memory','hivemind-idle')) { throw 'Unknown feature acceptance case.' }
+          if ($env:FEATURE -notin @('local-fallback','low-memory','process-inventory','hivemind-idle')) { throw 'Unknown feature acceptance case.' }
           if ($env:CANDIDATE_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:CANDIDATE_RUN -cnotmatch '^[0-9]+$') {
             throw 'An exact candidate commit and numeric run ID are required.'
           }
@@ -95,8 +95,8 @@ jobs:
           $candidate = Get-Item -LiteralPath $exe
           if ($candidate.VersionInfo.ProductName -ne 'Consilium') { throw 'Unexpected installed executable product.' }
           "Verified installed feature-test binary SHA256 $((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash)."
-      - name: Local AI and low-memory acceptance
-        if: inputs.feature == 'local-fallback' || inputs.feature == 'low-memory'
+      - name: Native UI feature acceptance
+        if: inputs.feature == 'local-fallback' || inputs.feature == 'low-memory' || inputs.feature == 'process-inventory'
         shell: pwsh
         env:
           FEATURE: ${{ inputs.feature }}

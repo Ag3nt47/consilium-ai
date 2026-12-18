@@ -19,6 +19,7 @@ on:
           - build-candidate
           - local-fallback
           - low-memory
+          - process-inventory
           - hivemind-idle
       candidate_run:
         description: Successful candidate workflow run ID (required for feature acceptance)

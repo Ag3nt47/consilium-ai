@@ -457,11 +457,30 @@ function Run-ProcessInventory {
     } 'filter matching the actual candidate PID'
     $initial = Read-OwnProcessRow
     if (!$initial -or $initial.name -notmatch '^consilium(\.exe)?$') { throw 'The filtered row is not the tested Consilium process.' }
-    $own = Wait-For {
-        $row = Read-OwnProcessRow
-        if ($row -and $row.cpu -match '^\d+(\.\d+)?%$' -and $row.average -match '^\d+(\.\d+)?%$') { return $row }
-    } 'three observed CPU intervals for the actual candidate PID' 40
     $dash = [string][char]0x2014
+    $percent = '^\d+(\.\d+)?%$'
+    $cpuReported = $false
+    $averageReported = $false
+    $own = $initial
+    $observation = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            $row = Read-OwnProcessRow
+            if ($row) {
+                $own = $row
+                if (($row.cpu -ne $dash -and $row.cpu -notmatch $percent) -or
+                    ($row.average -ne $dash -and $row.average -notmatch $percent)) {
+                    throw 'The observed CPU columns must contain a percentage or unavailable measurement.'
+                }
+                $cpuReported = $cpuReported -or ($row.cpu -match $percent)
+                $averageReported = $averageReported -or ($row.average -match $percent)
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            # A live table sample can replace an accessible row between observations.
+        }
+        if ($cpuReported -and $averageReported) { break }
+        Start-Sleep -Milliseconds 750
+    } while ($observation.Elapsed.TotalSeconds -lt 60)
     $bytes = '^\d+(\.\d+)? (B|KiB|MiB|GiB|TiB)$'
     $rate = '^(' + $dash + '|\d+(\.\d+)? (B|KiB|MiB|GiB|TiB)/s)$'
     if ($own.memory -notmatch $bytes -or $own.read_rate -notmatch $rate -or $own.write_rate -notmatch $rate -or
@@ -484,7 +503,7 @@ function Run-ProcessInventory {
         own_pid = $CandidatePid; own_process_present = $true; observed_total = $filtered.total
         filtered_count = $filtered.filtered; columns = $columns; io_scope = 'all_io'
         interval_reported = $true; memory_reported = $true; start_reported = $true
-        cpu_reported = $true; recent_cpu_reported = $true; initial_average_unavailable = ($initial.average -eq $dash)
+        cpu_reported = $cpuReported; recent_cpu_reported = $averageReported; initial_average_unavailable = ($initial.average -eq $dash)
         pid_sort_ascending = $true; pid_sort_descending = $true
         back_focus = $true; close_focus = $true; process_actions_present = $false
     }
