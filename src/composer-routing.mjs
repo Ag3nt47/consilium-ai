@@ -14,6 +14,14 @@ export function composerTargetIds(memberIds, selectedIds, controlsVisible, exhau
   return memberIds.filter((id) => !exhausted.has(id) && !forcedOff.has(id));
 }
 
+/** Automatic omissions still belong to the selection when deciding if the whole Council was asked. */
+export function isFullCouncilSelection(memberIds, selectedIds, autoOff, autoLocalOff) {
+  const selected = new Set(selectedIds);
+  return memberIds.length > 0 && memberIds.every((id) =>
+    selected.has(id) || autoOff.has(id) || autoLocalOff.has(id),
+  );
+}
+
 /** Hidden Discuss state must never silently turn an ordinary compact-mode message into a debate. */
 export function composerRoundCount(controlsVisible, discuss, rounds) {
   return controlsVisible && discuss ? rounds : 1;

@@ -43,7 +43,7 @@ pub mod notice {
         "Consilium: Sorry, your message couldn't be added to the chat. Please send it again, or open Consilium on the computer.";
     /// There is no conversation to post into.
     pub const NO_CONVERSATION: &str =
-        "Consilium: Your message arrived, but there is no conversation open in Consilium. Start one on the computer, then send it again.";
+        "Consilium: Your message arrived. Open a conversation owned by this computer in Consilium, then send it again.";
     /// Signal reconnected after Consilium started or restarted.
     pub const BACK_ONLINE: &str =
         "Consilium: Back online. Messages you send here reach the council again.";
@@ -334,7 +334,9 @@ fn generated_notice(text: &str) -> bool {
         | "Consilium: Message received. Please wait for the AI response.")
         || text.starts_with("Consilium: Message received. Assigned to ")
         || text.starts_with("Consilium: Decision received and passed to ")
+        || text.starts_with(signal_text::COMMAND_NOTICE_PREFIX)
         || text.starts_with("Startup check on Consilium (")
+        || text.starts_with(crate::signal_hive::PREFIX)
 }
 
 /// REQUESTs in `events` not yet answered with "Approved:", "Denied:" or "Response to request:",
@@ -360,11 +362,10 @@ pub fn pending_requests(events: &[Event]) -> Vec<(String, String)> {
 }
 
 #[path = "signal_text.rs"]
-mod signal_text;
+pub(crate) mod signal_text;
 
 fn phone_text(text: &str) -> String {
-    // Redact complete values before the formatter shortens script labels.
-    signal_text::summarize_powershell(&crate::redact::scrub(text))
+    crate::redact::scrub(&signal_text::without_shell_output(text))
 }
 
 /// The text sent to Signal for one conversation event, or None when it isn't worth sending.
@@ -372,7 +373,7 @@ pub fn outbound_text(e: &Event) -> Option<String> {
     let name = match e.sender.as_str() {
         "human" => {
             // A message received from Signal should not be echoed back to the phone
-            if e.via.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("signal")) {
+            if received_from_signal(e) {
                 return None;
             }
             "You".to_string()
@@ -390,9 +391,12 @@ pub fn outbound_text(e: &Event) -> Option<String> {
         return None;
     }
     let phone_body = phone_text(body);
-    let body = phone_body.as_str();
+    let body = phone_body.trim();
+    if body.is_empty() {
+        return None;
+    }
     let mut msg = if name == "Consilium" {
-        format!("[Consilium]\n{}", crate::redact::scrub(body))
+        format!("[Consilium]\n{body}")
     } else if name == "You" {
         if !e.to.is_empty() {
             let targets: Vec<String> = e
@@ -400,9 +404,9 @@ pub fn outbound_text(e: &Event) -> Option<String> {
                 .iter()
                 .map(|t| crate::agents::by_id(t).map_or(t.clone(), |a| a.name.to_string()))
                 .collect();
-            format!("You (to {}): {}", targets.join(", "), crate::redact::scrub(body))
+            format!("You (to {}): {body}", targets.join(", "))
         } else {
-            format!("You: {}", crate::redact::scrub(body))
+            format!("You: {body}")
         }
     } else {
         bridge::format_outbound_notification(&name, body)
@@ -730,8 +734,8 @@ struct Outbox {
     /// Cursors for active conversations: conversation ID -> highest seq mirrored.
     cursors: HashMap<String, u64>,
     retry_after: HashMap<String, Instant>,
-    /// Human events Consilium created from phone messages, and where each came from.
-    origins: HashMap<String, Origin>,
+    /// One in-progress notice per active command, discarded when its claim is released.
+    running_notices: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -859,6 +863,7 @@ fn acknowledge_and_queue(msg: Incoming, receipt: &str, post: &mpsc::SyncSender<I
 fn post_messages(engine: &Arc<Engine>, cfg: &BridgeConfig, cfg_path: &Path, ready: &AtomicBool, incoming: mpsc::Receiver<Incoming>) {
     static ANNOUNCED: AtomicBool = AtomicBool::new(false);
     let mut out = Outbox::default();
+    let mut hive = crate::signal_hive::Watch::new(Instant::now());
     // Seed mirroring before the first accepted phone message is posted, so even a fast AI reply
     // arrives after the cursor. This may access desktop state, so it belongs on the posting worker.
     forward(engine, cfg, &mut out);
@@ -885,10 +890,46 @@ fn post_messages(engine: &Arc<Engine>, cfg: &BridgeConfig, cfg_path: &Path, read
                 } else {
                     let _ = send_group_receipt(cfg, &cfg.groups.main, notice::BACK_ONLINE);
                 }
+                report_hive_changes(cfg, &mut hive);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+/// Tells the council group when a linked computer connects to or disconnects from this one.
+fn report_hive_changes(cfg: &BridgeConfig, hive: &mut crate::signal_hive::Watch) {
+    let now = Instant::now();
+    if !hive.due(now) {
+        return;
+    }
+    match crate::link_handle() {
+        Some(link) => {
+            let snap = link.hive_snapshot();
+            let changes = hive.observe(&snap, now);
+            // Each computer reports its own queue: only it can see it.
+            let backlog = hive.backlog(&snap);
+            hive.queue(changes, backlog);
+        }
+        None => hive.forget_connection_notices(),
+    }
+    // A notice the phone didn't get stays queued and is tried again on the next check.
+    // The link is read afresh before every connection notice, the first included: it can
+    // change while an earlier notice is being sent.
+    // The responder is read under the same locks as each snapshot, so a handover or switch-off
+    // during an earlier send can't fall between the two readings.
+    let snapshot = || {
+        crate::link_handle()
+            .map(|link| link.hive_snapshot_and_responder())
+            .unwrap_or_else(|| (Default::default(), true))
+    };
+    hive.flush(snapshot, |text| match send_group_receipt(cfg, &cfg.groups.main, text) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("signal chat: couldn't report a hive mind change, will retry: {e}");
+            false
+        }
+    });
 }
 
 /// When the separate watchdog is enrolled, both subscribers can see the same phone message.
@@ -914,43 +955,74 @@ fn receive_from_watchdog_inbox(_data: Option<&Path>, _cfg: &BridgeConfig, direct
     direct
 }
 
-/// The conversation phone messages are posted to: the first local one, else the first of any.
+/// Use a conversation this bridge owns so its incoming Signal group is recorded with the message.
 fn signal_conversation<T>(convs: &[T], id: impl Fn(&T) -> &str) -> Option<&T> {
-    convs.iter().find(|c| !crate::peer_sync::is_mirror(id(c))).or_else(|| convs.first())
+    convs.iter().find(|c| !crate::peer_sync::is_mirror(id(c)))
 }
 
-/// The immediate receipt: task progress and each AI's usage left, read from small local files so
-/// it never waits on an AI, the network or a usage refresh.
+/// The immediate receipt uses the current council switches, local power and PeerLink state, and
+/// the last recorded plan usage. It does not start an AI or wait on a provider.
 fn status_receipt(engine: &Arc<Engine>) -> String {
     let convs = engine.store.list();
-    let board = signal_conversation(&convs, |c| c.id.as_str())
-        .map(|c| crate::tasks::load(engine.store.dir(), &c.id))
-        .unwrap_or_default();
+    let conversation = signal_conversation(&convs, |c| c.id.as_str());
+    let board = conversation.map(|c| crate::tasks::load(engine.store.dir(), &c.id)).unwrap_or_default();
+    let switched_off = conversation.map(|c| engine.switched_off(&c.id)).unwrap_or_default();
     let usage = crate::usage::load(&engine.data);
-    receipt_text(&board, &usage, &engine.config.get().members)
+    let council = engine.config.get();
+    let members = crate::usage::status_members(&council.members, &switched_off, &usage, |id| {
+        engine.is_available(id)
+    });
+    let hive = crate::link_handle().and_then(|link| crate::signal_hive::receipt_line(&link.hive_snapshot()));
+    receipt_text(&board, &usage, &members, hive.as_deref(), |id| {
+        let agent = crate::agents::by_id(id)?;
+        if crate::agents::is_local(agent) {
+            // A model must be on here. A peer's advertised capability is not a power status.
+            (crate::localpower::state(id) == Some("on")).then_some(ReceiptAi::Local(agent.name))
+        } else {
+            Some(ReceiptAi::Provider(agent.name))
+        }
+    })
 }
 
-fn receipt_text(board: &crate::tasks::Board, usage: &crate::usage::Snapshot, members: &[String]) -> String {
+enum ReceiptAi {
+    Provider(&'static str),
+    Local(&'static str),
+}
+
+fn receipt_text(
+    board: &crate::tasks::Board,
+    usage: &crate::usage::Snapshot,
+    members: &[&str],
+    hive: Option<&str>,
+    ai: impl Fn(&str) -> Option<ReceiptAi>,
+) -> String {
     let mut text = notice::RECEIVED.to_string();
     let total = board.tasks.len();
     let done = board.tasks.iter().filter(|t| t.status == crate::tasks::Status::Done).count();
     // An empty board reads 0%, the same figure the board itself shows.
     let pct = (done * 100).checked_div(total).unwrap_or(0);
     text.push_str(&format!("\nTasks: {done} of {total} done ({pct}%)."));
-    let left: Vec<String> = members
-        .iter()
-        .map(|id| {
-            let name = crate::agents::by_id(id).map_or(id.as_str(), |a| a.name);
-            // The lowest remaining limit: the one that stops this AI first.
-            match usage.agents.get(id) {
-                Some(status) => format!("{name} {}%", status.remaining_percent),
-                None => format!("{name} not reported"),
+    let mut left = Vec::new();
+    let mut local = Vec::new();
+    for &id in members {
+        match ai(id) {
+            Some(ReceiptAi::Provider(name)) => {
+                if let Some(status) = usage.agents.get(id) {
+                    left.push(format!("{name} {}%", status.remaining_percent));
+                }
             }
-        })
-        .collect();
+            Some(ReceiptAi::Local(name)) => local.push(name),
+            None => {}
+        }
+    }
     if !left.is_empty() {
         text.push_str(&format!("\nUsage left: {}.", left.join(", ")));
     }
+    if !local.is_empty() {
+        text.push_str(&format!("\nActive local AIs: {}.", local.join(", ")));
+    }
+    text.push('\n');
+    text.push_str(hive.unwrap_or("Hive mind: disconnected."));
     text
 }
 
@@ -1000,14 +1072,8 @@ fn deliver(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox, msg: Inco
     if text.is_empty() && attachments.is_empty() {
         return Some(notice::NOT_POSTED.to_string());
     }
-    match engine.send_via(&conv.id, &text, attachments, targets, 1, Some("Signal")) {
-        Ok(e) => {
-            out.origins.insert(e.id.clone(), msg.origin);
-            if out.origins.len() > 500 {
-                out.origins.clear();
-            }
-            posting_follow_up(decision, &e.to)
-        }
+    match engine.send_signal_message(&conv.id, &text, attachments, targets, &msg.group) {
+        Ok(e) => posting_follow_up(decision, &e.to),
         Err(e) => {
             eprintln!("signal chat: couldn't post the phone message: {e}");
             Some(notice::NOT_POSTED.to_string())
@@ -1027,16 +1093,35 @@ fn posting_follow_up(decision: bool, targets: &[String]) -> Option<String> {
 
 /// Send at most one new message before giving phone intake another turn.
 fn forward(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox) {
-    let convs = engine.store.list();
+    forward_with(&engine.store, &engine.data, &cfg.groups, out, crate::peer_sync::is_mirror, |group, text, files| {
+        send_group_files(cfg, group, text, files)
+    });
+}
+
+fn forward_with(
+    store: &crate::store::Store,
+    data: &Path,
+    groups: &bridge::SignalGroups,
+    out: &mut Outbox,
+    is_mirror: impl Fn(&str) -> bool,
+    send: impl Fn(&str, &str, &[String]) -> Result<(), String>,
+) {
+    let convs = store.list();
     if convs.is_empty() {
         return;
     }
+    let running = crate::runcmd::running_keys();
+    out.running_notices.retain(|key| running.contains(key));
     let answers = crate::link_answers_signal();
-    for conv in convs.into_iter().filter(|c| answers || !crate::peer_sync::is_mirror(&c.id)).take(10) {
+    let conversations = convs.into_iter().map(|c| {
+        let mirrored = is_mirror(&c.id);
+        (c, mirrored)
+    });
+    for (conv, mirrored) in conversations.filter(|(_, mirrored)| answers || !*mirrored).take(10) {
         if out.retry_after.get(&conv.id).is_some_and(|until| Instant::now() < *until) {
             continue;
         }
-        let events = engine.store.load(&conv.id).unwrap_or_default();
+        let events = store.load(&conv.id).unwrap_or_default();
         let newest = events.last().map_or(0, |e| e.seq);
         let cursor = match out.cursors.get(&conv.id) {
             Some(&c) => c,
@@ -1046,20 +1131,14 @@ fn forward(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox) {
                 continue;
             }
         };
-        if newest <= cursor {
-            out.retry_after.remove(&conv.id);
-            continue;
-        }
         let mut through = cursor;
-        let mut last_human: Option<&Event> = events.iter().rev().find(|e| e.seq <= cursor && e.sender == "human");
-        for e in events.iter().filter(|e| e.seq > cursor) {
-            if e.sender == "human" {
-                last_human = Some(e);
-            }
+        // The owner sends stored messages and receipts once. A mirror only knows about the
+        // transient running state of a command executing locally, handled below.
+        for e in events.iter().filter(|e| !mirrored && e.seq > cursor) {
             // Files attached in the app (by you or an AI) go to the phone with the message; files
             // that came from the phone aren't sent back.
-            let from_phone = e.via.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("signal"));
-            let dir = engine.store.files_dir(&conv.id);
+            let from_phone = received_from_signal(e);
+            let dir = store.files_dir(&conv.id);
             let files: Vec<String> = if from_phone {
                 vec![]
             } else {
@@ -1070,19 +1149,27 @@ fn forward(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox) {
                     .map(|a| a.path.clone())
                     .collect()
             };
-            let text = match outbound_text(e) {
+            let outcome = signal_text::command_outcome(e);
+            let command = outcome.and_then(|(id, index, _)| command_result_source(&events, e, id, index));
+            if outcome.is_none() && e.sender == "human" && command_report_text(&e.text) {
+                through = e.seq;
+                continue;
+            }
+            let text = match outcome.map(|(_, index, status)| status.notice(command.map(|(_, shell)| shell), index))
+                .or_else(|| outbound_text(e)) {
                 Some(t) => t,
                 None if !files.is_empty() && e.sender == "human" => format!("You: (sent {} file(s))", files.len()),
+                None if !files.is_empty() && e.kind == "message" => {
+                    let name = crate::agents::by_id(&e.sender).map_or(e.sender.as_str(), |agent| agent.name);
+                    bridge::format_outbound_notification(name, &format!("(sent {} file(s))", files.len()))
+                }
                 None => {
                     through = e.seq;
                     continue;
                 }
             };
-            // Keep replies in the group that asked. The council group is the default for
-            // desktop messages and for mirrored conversations with no local origin record.
-            let origin = last_human.and_then(|h| out.origins.get(&h.id));
-            if let Some(group) = outbound_group(&cfg.groups, origin) {
-                match send_group_files(cfg, group, &text, &files) {
+            if let Some(group) = reply_group(&events, e, groups) {
+                match send(group, &text, &files) {
                     Ok(()) => {
                         out.cursors.insert(conv.id.clone(), e.seq);
                         out.retry_after.remove(&conv.id);
@@ -1095,18 +1182,120 @@ fn forward(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox) {
                 }
                 return;
             }
+            eprintln!("signal chat: withheld a message with no verified destination (event {}).", e.id);
             through = e.seq;
         }
-        out.cursors.insert(conv.id, newest);
+        out.cursors.insert(conv.id.clone(), newest);
+        out.retry_after.remove(&conv.id);
+
+        // A saved result takes precedence. The durable start receipt distinguishes an accepted
+        // run from a transient claim while someone is denying or validating a suggestion.
+        for key in &running {
+            if out.running_notices.contains(key) {
+                continue;
+            }
+            let Some((id, index)) = key.rsplit_once('#') else { continue };
+            let Ok(index) = index.parse::<usize>() else { continue };
+            let Some((suggestion, shell)) = find_command(&events, id, index) else { continue };
+            if suggestion.via.is_some()
+                || !crate::runcmd::was_started(&data.join("run-started"), &conv.id, id, index)
+                || !crate::runcmd::is_running(id, index)
+                || crate::runcmd::handled(&events, id, index)
+            {
+                continue;
+            }
+            let Some(group) = reply_group(&events, suggestion, groups) else { continue };
+            let text = signal_text::CommandStatus::InProgress.notice(Some(shell), index);
+            match send(group, &text, &[]) {
+                Ok(()) => { out.running_notices.insert(key.clone()); }
+                Err(error) => {
+                    eprintln!("signal chat: couldn't send command status to the Signal group: {error}");
+                    out.retry_after.insert(conv.id.clone(), Instant::now() + Duration::from_secs(10));
+                }
+            }
+            return;
+        }
     }
 }
 
-fn outbound_group<'a>(groups: &'a bridge::SignalGroups, origin: Option<&Origin>) -> Option<&'a str> {
-    let group = match origin {
-        Some(Origin::Agent(agent)) => groups.agents.get(agent)?,
-        _ => &groups.main,
+fn find_command<'a>(events: &'a [Event], id: &str, index: usize) -> Option<(&'a Event, crate::runcmd::Shell)> {
+    let suggestion = events.iter().find(|e| e.id == id)?;
+    command_shell(suggestion, index).map(|shell| (suggestion, shell))
+}
+
+fn command_shell(suggestion: &Event, index: usize) -> Option<crate::runcmd::Shell> {
+    if suggestion.sender == "human" || !matches!(suggestion.kind.as_str(), "message" | "error") {
+        return None;
+    }
+    let block = crate::runcmd::fenced_blocks(&suggestion.text).into_iter().nth(index)?;
+    if !block.closed { return None; }
+    crate::runcmd::shell_for(&block.lang)
+}
+
+fn trigger_event<'a>(events: &'a [Event], trigger: &str) -> Option<&'a Event> {
+    if trigger.starts_with("ev:") {
+        events.iter().find(|e| e.source_event.as_deref() == Some(trigger))
+    } else {
+        events.iter().find(|e| e.id == trigger)
+    }
+}
+
+fn command_result_source<'a>(
+    events: &'a [Event],
+    receipt: &Event,
+    id: &str,
+    index: usize,
+) -> Option<(&'a Event, crate::runcmd::Shell)> {
+    let Some(trigger) = receipt.trigger.as_deref() else {
+        // Local denial and crash-recovery notices still carry the exact local command reference.
+        return (receipt.via.is_none() && receipt.source_event.is_none())
+            .then(|| find_command(events, id, index)).flatten();
     };
-    (!group.is_empty()).then_some(group.as_str())
+    let suggestion = trigger_event(events, trigger)?;
+    let source_id = suggestion.source_event.as_deref()
+        .and_then(|source| source.strip_prefix("ev:"))
+        .and_then(|source| source.rsplit_once('/'))
+        .map(|(_, id)| id);
+    if suggestion.id != id && source_id != Some(id) {
+        return None;
+    }
+    command_shell(suggestion, index).map(|shell| (suggestion, shell))
+}
+
+fn received_from_signal(event: &Event) -> bool {
+    event.via.as_deref().is_some_and(|via| via.eq_ignore_ascii_case("signal"))
+}
+
+fn command_report_text(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with(crate::autocontinue::RAN) || text.starts_with(crate::autocontinue::DENIED)
+}
+
+/// Trace the recorded dispatch and any command receipts back to a known ingress event.
+fn reply_group<'a>(events: &'a [Event], reply: &'a Event, groups: &'a bridge::SignalGroups) -> Option<&'a str> {
+    let mut event = reply;
+    let mut visited = HashSet::new();
+    while visited.insert(event.id.as_str()) {
+        if let Some((id, index, _)) = signal_text::command_outcome(event) {
+            event = command_result_source(events, event, id, index)?.0;
+        } else if let Some(trigger) = event.trigger.as_deref() {
+            event = trigger_event(events, trigger)?;
+        } else if event.sender == "human" && event.kind == "message" {
+            if received_from_signal(event) {
+                let group = event.signal_group.as_deref().filter(|group| !group.is_empty())?;
+                return (group == groups.main || groups.agents.values().any(|candidate| candidate == group))
+                    .then_some(group);
+            }
+            return (event.via.is_none()
+                && event.source_event.is_none()
+                && event.signal_group.is_none()
+                && !command_report_text(&event.text)
+                && !groups.main.is_empty()).then_some(groups.main.as_str());
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1114,7 +1303,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phone_summaries_preserve_stored_commands_and_results() {
+    fn phone_copy_keeps_prose_and_leaves_stored_commands_and_results_intact() {
         let source = concat!(
             "Checking service health.\n",
             "```powershell\n# Task: Check service health\nGet-Service\n```\n",
@@ -1128,11 +1317,12 @@ mod tests {
         ] {
             let event = ev(1, sender, kind, source, vec![]);
             let phone = outbound_text(&event).unwrap();
-            assert!(phone.contains("[PowerShell script: Check service health]"));
+            assert!(phone.contains("Checking service health."));
             assert!(!phone.contains("Get-Service"));
+            assert!(!phone.contains("# Task: Check service health"));
             assert!(phone.contains("REQUEST: Continue?"));
             assert!(phone.contains("TASK: take Health check"));
-            assert!(phone.contains("```text\n3 passed\n```"));
+            assert!(!phone.contains("3 passed"));
             assert_eq!(event.text, source);
             let blocks = crate::runcmd::fenced_blocks(&event.text);
             assert_eq!(blocks.len(), 2);
@@ -1158,18 +1348,251 @@ mod tests {
     }
 
     #[test]
-    fn phone_labels_are_redacted_before_they_are_shortened() {
+    fn outbound_relay_hides_every_line_in_a_runnable_command_block() {
+        use crate::store::DeliveryContext;
+        use std::cell::RefCell;
+
+        let root = std::env::temp_dir().join(format!("consilium-signal-command-boundary-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let conv = store.create("Signal command boundary fixture").unwrap();
+        let prompt = store.append_human_with_context(
+            &conv.id, vec!["claude".into()], "Check service health", vec![], Some("Signal"), None,
+            DeliveryContext { signal_group: Some("CLAUDE=".into()), ..Default::default() },
+        ).unwrap();
+        let groups = groups();
+        let mut out = Outbox::default();
+        let frames = RefCell::new(Vec::new());
+        let deliver = |group: &str, text: &str, files: &[String]| {
+            frames.borrow_mut().push(group_send_params(group, text, files));
+            Ok(())
+        };
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+
+        let source = concat!(
+            "Checking service health.\n",
+            "```sh\n",
+            "echo private_one\n",
+            "````\n",
+            "echo private_two\n",
+            "```\n",
+            "Ready to check.",
+        );
+        let suggestion = store.append_answer_with_trigger(
+            &conv.id, "claude", vec![], source, None, vec![], Some(prompt.id),
+        ).unwrap();
+        let blocks = crate::runcmd::fenced_blocks(&suggestion.text);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].closed);
+        assert!(crate::runcmd::shell_for(&blocks[0].lang).is_some());
+        assert!(blocks[0].code.contains("echo private_two"));
+
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        let payloads = frames.into_inner();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["groupId"], "CLAUDE=");
+        assert_eq!(payloads[0]["message"], "Claude: Checking service health.\nReady to check.");
+        assert!(!payloads[0]["message"].as_str().unwrap().contains("private"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_phone_copy_removes_script_comments_and_redacts_prose() {
         // Assemble a fake token at runtime, following redact.rs test conventions.
         let fake = format!("{}{}", "AKIA", "A".repeat(16));
         let source = format!(
-            "```ps1\n# Task: {} {fake}\nGet-Date\n```",
+            "A fake key in prose: {fake}.\n```ps1\n# Task: {} {fake}\nGet-Date\n```",
             "x".repeat(110)
         );
         let phone = phone_text(&source);
         assert!(!phone.contains("AKIA"));
         assert!(!phone.contains("Get-Date"));
+        assert!(!phone.contains("# Task"));
         let event = ev(1, "claude", "message", &source, vec![]);
         assert!(!outbound_text(&event).unwrap().contains("AKIA"));
+    }
+
+    #[test]
+    fn command_notices_use_recorded_outcomes_without_output_or_false_success() {
+        use crate::runcmd::{self, Outcome};
+        use signal_text::{command_outcome, CommandStatus};
+
+        for (code, timed_out, expected) in [
+            (Some(0), false, CommandStatus::Succeeded),
+            (Some(7), false, CommandStatus::Failed(7)),
+            (None, true, CommandStatus::TimedOut),
+            (None, false, CommandStatus::Stopped),
+        ] {
+            let outcome = Outcome { code, output: "private resulting text".into(), elapsed: Duration::from_secs(1), timed_out };
+            for edited in [false, true] {
+                let report = runcmd::report("Claude", "e1", 1, &outcome, edited);
+                let event = ev(2, "human", "message", &report, vec![]);
+                assert_eq!(command_outcome(&event), Some(("e1", 1, expected)));
+                let ai_copy = ev(2, "claude", "message", &report, vec![]);
+                assert!(command_outcome(&ai_copy).is_none());
+                assert!(!outbound_text(&ai_copy).unwrap().contains("private resulting text"));
+            }
+            let phone = expected.notice(Some(runcmd::Shell::Pwsh), 1);
+            assert!(!phone.contains("private"));
+            assert_eq!(phone.contains("succeeded"), expected == CommandStatus::Succeeded);
+            assert!(generated_notice(&phone));
+        }
+        let denied = ev(2, "human", "message", &format!("Denied command from Claude's message: don't run it.\n{}", runcmd::reference("e1", 1)), vec![]);
+        assert_eq!(command_outcome(&denied), Some(("e1", 1, CommandStatus::Denied)));
+        let unknown = ev(3, "consilium", "system", &runcmd::unknown_outcome_note("e1", 1), vec![]);
+        assert_eq!(command_outcome(&unknown), Some(("e1", 1, CommandStatus::Unknown)));
+        assert!(command_outcome(&ev(4, "human", "message", "Ran command from Claude's message (exit 0, succeeded, 1.0 s):\n```text\ncut off", vec![])).is_none());
+    }
+
+    #[test]
+    fn phone_delivery_uses_the_requesting_group_and_only_sends_prose_and_run_status() {
+        use crate::runcmd::{self, Outcome};
+        use crate::store::DeliveryContext;
+        use std::cell::RefCell;
+
+        let root = std::env::temp_dir().join(format!("consilium-signal-output-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let conv = store.create("Signal fixture").unwrap();
+        let prompt = store.append_human_with_context(
+            &conv.id, vec!["claude".into()], "Check service health", vec![], Some("Signal"), None,
+            DeliveryContext { signal_group: Some("CLAUDE=".into()), ..Default::default() },
+        ).unwrap();
+        let groups = groups();
+        let mut out = Outbox::default();
+        let frames = RefCell::new(Vec::new());
+        let deliver = |group: &str, text: &str, files: &[String]| {
+            frames.borrow_mut().push(group_send_params(group, text, files));
+            Ok(())
+        };
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        store.append_human_with_context(
+            &conv.id, vec![], "A different question in the Council group", vec![], Some("Signal"), None,
+            DeliveryContext { signal_group: Some("MAIN=".into()), ..Default::default() },
+        ).unwrap();
+        let tag = ["powershell", "sh"].into_iter().find(|tag| {
+            runcmd::check(&runcmd::Block { lang: (*tag).into(), code: "echo fixture".into(), closed: true }).is_ok()
+        }).expect("one of the built-in shells is available");
+        let source = format!("Checking health.\n```{tag}\n# private script label\necho private_script\n```\nReady to check.");
+        let suggestion = store.append_answer_with_trigger(
+            &conv.id, "claude", vec![], &source, None, vec![], Some(prompt.id),
+        ).unwrap();
+        let (_, _, guard) = runcmd::take(&store.load(&conv.id).unwrap(), &suggestion.id, 0).unwrap();
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        assert_eq!(frames.borrow().len(), 1, "a claim alone is not acceptance");
+        runcmd::mark_started(&root.join("run-started"), &conv.id, &suggestion.id, 0).unwrap();
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        assert_eq!(frames.borrow().len(), 2, "send the accepted status once");
+
+        let outcome = Outcome { code: Some(0), output: "private execution result".into(), elapsed: Duration::from_secs(1), timed_out: false };
+        let report = runcmd::report("Claude", &suggestion.id, 0, &outcome, true);
+        let result = store.append_human_with_context(
+            &conv.id, vec!["claude".into()], &report, vec![], None, None,
+            DeliveryContext { trigger: Some(suggestion.id.clone()), ..Default::default() },
+        ).unwrap();
+        drop(guard);
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        let follow_up = format!("Health check finished.\n```{tag}\necho private_again\n```");
+        let chained = store.append_answer_with_trigger(
+            &conv.id, "claude", vec![], &follow_up, None, vec![], Some(result.id.clone()),
+        ).unwrap();
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        let chained_report = runcmd::report("Claude", &chained.id, 0, &outcome, false);
+        store.append_human_with_context(
+            &conv.id, vec!["claude".into()], &chained_report, vec![], None, None,
+            DeliveryContext { trigger: Some(chained.id), ..Default::default() },
+        ).unwrap();
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        let files = store.files_dir(&conv.id);
+        let attachment = crate::attach::save(&files, "known-route.txt", b"fixture").unwrap();
+        let known_path = attachment.path.clone();
+        store.import_new_with_trigger(
+            &conv.id, "claude", "message", vec![], "Attached the fixture.", Some("Peer".into()),
+            "ev:node-peer/known-file", Some(result.id.clone()), None, || Ok(vec![attachment]),
+        ).unwrap();
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        let unresolved = crate::attach::save(&files, "unknown-route.txt", b"fixture").unwrap();
+        store.import_new_with_trigger(
+            &conv.id, "claude", "message", vec![], "An older peer reply.", Some("Peer".into()),
+            "ev:node-peer/unknown-file", None, None, || Ok(vec![unresolved]),
+        ).unwrap();
+        forward_with(&store, &root, &groups, &mut out, |_| false, deliver);
+        let mut mirror_out = Outbox::default();
+        mirror_out.cursors.insert(conv.id.clone(), 0);
+        forward_with(&store, &root, &groups, &mut mirror_out, |_| true, deliver);
+
+        let payloads = frames.into_inner();
+        assert_eq!(payloads.len(), 6, "a reply with no verified origin must not send text or files");
+        assert!(payloads.iter().all(|params| params["groupId"] == "CLAUDE="));
+        assert_eq!(payloads[0]["message"], "Claude: Checking health.\nReady to check.");
+        assert!(payloads[1]["message"].as_str().unwrap().ends_with("was accepted and is in progress."));
+        assert!(payloads[2]["message"].as_str().unwrap().ends_with("succeeded."));
+        assert_eq!(payloads[3]["message"], "Claude: Health check finished.");
+        assert!(payloads[4]["message"].as_str().unwrap().ends_with("succeeded."));
+        assert_eq!(payloads[5]["attachments"], json!([known_path]));
+        assert!(!payloads.iter().any(|params| params["message"].as_str().unwrap().contains("private")));
+        let events = store.load(&conv.id).unwrap();
+        assert!(events.iter().any(|event| event.id == suggestion.id && event.text == source));
+        assert!(events.iter().any(|event| event.id == result.id && event.text == report));
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn queued_reply_never_uses_another_groups_receipt_or_a_legacy_read_receipt() {
+        let groups = groups();
+        let branch = |start, group: &str| {
+            let mut request = ev(start, "human", "message", "Check service", vec![]);
+            request.via = Some("Signal".into());
+            request.signal_group = Some(group.into());
+            let mut command = ev(start + 1, "claude", "message", "```sh\necho fixture\n```", vec![]);
+            command.trigger = Some(request.id.clone());
+            let report = crate::runcmd::report("Claude", &command.id, 0, &crate::runcmd::Outcome {
+                code: Some(0), output: String::new(), elapsed: Duration::ZERO, timed_out: false,
+            }, false);
+            let mut result = ev(start + 2, "human", "message", &report, vec![]);
+            result.trigger = Some(command.id.clone());
+            [request, command, result]
+        };
+        for reversed in [false, true] {
+            let [a, command_a, mut result_a] = branch(1, "CLAUDE=");
+            let [b, command_b, mut result_b] = branch(4, "MAIN=");
+            (result_a.seq, result_b.seq) = if reversed { (6, 7) } else { (7, 6) };
+            let mut reply = ev(8, "claude", "message", "Reply to A", vec![]);
+            reply.trigger = Some(result_a.id.clone());
+            let mut events = vec![a, b, command_a, command_b, result_a, result_b];
+            events.sort_by_key(|e| e.seq);
+            assert_eq!(reply_group(&events, &reply, &groups), Some("CLAUDE="));
+            reply.seen = reply.trigger.take().into_iter().collect();
+            assert_eq!(reply_group(&events, &reply, &groups), None);
+        }
+    }
+
+    #[test]
+    fn mirrored_trigger_resolves_exact_source_and_requires_a_configured_group() {
+        let mut ingress = ev(10, "human", "message", "Origin", vec![]);
+        ingress.via = Some("Signal".into());
+        ingress.signal_group = Some("CLAUDE=".into());
+        ingress.source_event = Some("ev:node-a/root-id".into());
+        let mut suggestion = ev(11, "claude", "message", "```sh\necho fixture\n```", vec![]);
+        suggestion.source_event = Some("ev:node-b/suggestion-id".into());
+        suggestion.trigger = ingress.source_event.clone();
+        let report = crate::runcmd::report("Claude", "suggestion-id", 0, &crate::runcmd::Outcome {
+            code: Some(0), output: String::new(), elapsed: Duration::ZERO, timed_out: false,
+        }, false);
+        let mut receipt = ev(12, "human", "message", &report, vec![]);
+        receipt.trigger = suggestion.source_event.clone();
+        let mut reply = ev(13, "claude", "message", "After run", vec![]);
+        reply.trigger = Some(receipt.id.clone());
+        let mut events = vec![ingress, suggestion, receipt];
+        let mut groups = groups();
+        assert_eq!(reply_group(&events, &reply, &groups), Some("CLAUDE="));
+        groups.agents.insert("claude".into(), "CHANGED=".into());
+        assert_eq!(reply_group(&events, &reply, &groups), None);
+        groups.agents.insert("claude".into(), "CLAUDE=".into());
+        events[0].signal_group = None;
+        assert_eq!(reply_group(&events, &reply, &groups), None);
     }
 
     #[test]
@@ -1662,22 +2085,66 @@ mod tests {
     }
 
     #[test]
-    fn receipt_shows_task_progress_and_each_members_usage_left() {
+    fn receipt_reports_only_positive_provider_usage_and_ready_local_ais() {
         let mut board = crate::tasks::Board::default();
         for (id, status) in [(1, "done"), (2, "done"), (3, "doing")] {
             board.tasks.push(serde_json::from_value(json!({"id": id, "title": "t", "status": status, "by": "claude", "updated": 0})).unwrap());
         }
         let mut usage = crate::usage::Snapshot::default();
-        for (id, pct) in [("claude", 34), ("gemini", 1), ("gpt", 56)] {
-            usage.agents.insert(id.into(), crate::agents::UsageStatus { remaining_percent: pct, windows: vec![], model: None, overall: None, resets_available: None });
+        for (id, remaining_percent) in [
+            ("claude", 34), ("gemini", 1), ("gpt", 0), ("deepseek", 50),
+            ("provider-unavailable", 80), ("local-ready", 13), ("local-exhausted", 0),
+        ] {
+            usage.agents.insert(id.into(), crate::agents::UsageStatus {
+                remaining_percent, windows: vec![], model: None, overall: None, resets_available: None,
+            });
         }
-        let members = vec!["claude".to_string(), "gemini".to_string(), "grok".to_string()];
-        let text = receipt_text(&board, &usage, &members);
-        assert_eq!(text, format!("{}\nTasks: 2 of 3 done (66%).\nUsage left: Claude 34%, Gemini 1%, Grok not reported.", notice::RECEIVED));
-        assert!(generated_notice(&text), "the longer receipt must not echo back into the chat");
+        let council = [
+            "claude", "gpt", "gemini", "grok", "deepseek", "provider-unavailable",
+            "local-ready", "local-muted", "local-off", "local-starting", "local-unavailable", "local-exhausted",
+        ].map(str::to_owned);
+        let switched_off = ["deepseek".into(), "local-muted".into()];
+        let members = crate::usage::status_members(&council, &switched_off, &usage, |id| {
+            !matches!(id, "provider-unavailable" | "local-unavailable")
+        });
+        let text = receipt_text(
+            &board,
+            &usage,
+            &members,
+            Some("Hive mind: Mac connected, Laptop disconnected."),
+            |id| Some(match id {
+                "claude" => ReceiptAi::Provider("Claude"),
+                "gpt" => ReceiptAi::Provider("ChatGPT"),
+                "gemini" => ReceiptAi::Provider("Gemini"),
+                "grok" => ReceiptAi::Provider("Grok"),
+                "deepseek" => ReceiptAi::Provider("DeepSeek"),
+                "provider-unavailable" => ReceiptAi::Provider("Unavailable provider"),
+                "local-ready" => ReceiptAi::Local("Ready model"),
+                "local-muted" => ReceiptAi::Local("Muted model"),
+                "local-unavailable" => ReceiptAi::Local("Unavailable model"),
+                "local-exhausted" => ReceiptAi::Local("Exhausted model"),
+                _ => return None,
+            }),
+        );
         assert_eq!(
-            receipt_text(&crate::tasks::Board::default(), &Default::default(), &members),
-            format!("{}\nTasks: 0 of 0 done (0%).\nUsage left: Claude not reported, Gemini not reported, Grok not reported.", notice::RECEIVED)
+            text,
+            format!("{}\nTasks: 2 of 3 done (66%).\nUsage left: Claude 34%, Gemini 1%.\nActive local AIs: Ready model.\nHive mind: Mac connected, Laptop disconnected.", notice::RECEIVED)
+        );
+        assert!(generated_notice(&text), "the longer receipt must not echo back into the chat");
+        assert!(generated_notice("Consilium hive mind:\n\u{1f7e2} Mac connected to PC."), "hive mind notices must not echo back either");
+    }
+
+    #[test]
+    fn receipt_uses_disconnected_status_and_omits_empty_council_lines() {
+        assert_eq!(
+            receipt_text(
+                &crate::tasks::Board::default(),
+                &crate::usage::Snapshot::default(),
+                &["claude"],
+                None,
+                |_| Some(ReceiptAi::Provider("Claude")),
+            ),
+            format!("{}\nTasks: 0 of 0 done (0%).\nHive mind: disconnected.", notice::RECEIVED)
         );
     }
 
@@ -1722,10 +2189,11 @@ mod tests {
     #[test]
     fn replies_use_one_group_and_include_the_owner_as_a_recipient() {
         let g = groups();
-        assert_eq!(outbound_group(&g, None), Some("MAIN="));
-        assert_eq!(outbound_group(&g, Some(&Origin::Council)), Some("MAIN="));
-        assert_eq!(outbound_group(&g, Some(&Origin::Agent("claude".into()))), Some("CLAUDE="));
-        assert_eq!(outbound_group(&g, Some(&Origin::Agent("unknown".into()))), None);
+        let desktop = ev(1, "human", "message", "Desktop", vec![]);
+        let mut reply = ev(2, "claude", "message", "Reply", vec![]);
+        assert_eq!(reply_group(std::slice::from_ref(&desktop), &reply, &g), None);
+        reply.trigger = Some(desktop.id.clone());
+        assert_eq!(reply_group(std::slice::from_ref(&desktop), &reply, &g), Some("MAIN="));
 
         let params = group_send_params("MAIN=", "reply", &["phone-report.pdf".into()]);
         assert_eq!(params, json!({"groupId":"MAIN=", "message":"reply", "notifySelf":true, "attachments":["phone-report.pdf"]}));

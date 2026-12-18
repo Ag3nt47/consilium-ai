@@ -33,6 +33,26 @@ pub struct Snapshot {
     pub claude_resets: Option<crate::claude_resets::ClaudeResets>,
 }
 
+/// Which council members to include in a usage report. An available member can
+/// appear even when its provider does not report usage.
+pub(crate) fn status_members<'a>(
+    members: &'a [String],
+    switched_off: &[String],
+    snapshot: &Snapshot,
+    available: impl Fn(&str) -> bool,
+) -> Vec<&'a str> {
+    members
+        .iter()
+        .filter(|id| !switched_off.contains(id))
+        .map(String::as_str)
+        .filter(|id| {
+            snapshot.agents.get(*id).is_none_or(|usage| usage.remaining_percent > 0)
+                && !crate::localpower::is_powered_off(id)
+                && available(id)
+        })
+        .collect()
+}
+
 /// codex-reset.com's forecast of the next global Codex usage reset (a goodwill reset OpenAI grants
 /// every account). Unofficial and, by the site's own account, low-confidence.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

@@ -2,6 +2,8 @@ import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
 import { CardWriting, TypedText } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
+import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
+import { CommandEditDialog } from "./CommandEditDialog";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
@@ -58,11 +60,12 @@ import {
   type OfflineUpdateStatus,
 } from "./api";
 import { LocalPowerButton, isLocalOffline } from "./localpower";
+import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
-import { UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
+import { FOLDER_HOVER_CLOSE_MS, FOLDER_HOVER_OPEN_MS, UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
 import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
 import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
@@ -70,7 +73,7 @@ import { updateControl } from "./update-control.mjs";
 import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
 import { installHoverTips } from "./tooltip";
 import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX, wrappedFocusIndex } from "./feature-request.mjs";
-import { composerRoundCount, composerTargetIds } from "./composer-routing.mjs";
+import { composerRoundCount, composerTargetIds, isFullCouncilSelection } from "./composer-routing.mjs";
 import { AuditDrawer, loadPersona, PersonaChips, savePersona, withPersona } from "./qol";
 import { MessagingIndicator, MessagingSettings } from "./messaging";
 import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
@@ -89,10 +92,10 @@ import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
-import { AgentProgress } from "./AgentProgress";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
+import { explainabilityRow, cycleWindow } from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
   EXPLAINABILITY_SETTLE_MS,
@@ -103,6 +106,7 @@ import {
 } from "./explainability-layout.mjs";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
+const WINDOW_CONTROL = OS === "mac" && IN_APP;
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
@@ -536,7 +540,7 @@ type Decide = (key: string, request: string, requester: string, approved: boolea
 type Respond = (key: string, request: string, requester: string, response: string) => Promise<void>;
 
 /** Message text with REQUEST:, ADD_AI:, TASK:, and directive lines highlighted, with decision controls when supplied. */
-function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, reveal = false, writing = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; reveal?: boolean; writing?: boolean }) {
+function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, reveal = false, writing = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; reveal?: boolean; writing?: boolean }) {
   const text = event.text;
   const lines = text.split("\n");
   const fences = fencedBlocks(text);
@@ -561,9 +565,31 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         if (fi !== undefined) {
           const fence = fences[fi];
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} />;
-          return <CommandBox key={i} event={event} fence={fence} index={fi} reveal={reveal} writing={writing}
-            output={fence.closed && fence.lang === "text" ? output : undefined}
+          if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
+            actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
+          const commandOutput = fence.closed && fence.lang === "text" ? output : undefined;
+          const box = <CommandBox key={i} event={event} fence={fence} index={fi} reveal={reveal} writing={writing}
+            output={commandOutput}
             actions={event.sender === "human" || !fence.closed ? undefined : commands} />;
+          const commandKey = `${event.id}#${fi}`;
+          const promptOutcome = event.sender !== "human" && fence.closed &&
+            shellName(fence.lang) === "PowerShell" && !commands?.running.has(commandKey)
+            ? commands?.collapse.prompts.get(commandKey)
+            : undefined;
+          const outputOutcome = commandOutput?.label === "PowerShell" && commands?.collapse.outputs.has(event.id)
+            ? commandOutput.outcome
+            : undefined;
+          const outcome = outputOutcome ?? promptOutcome;
+          if (!outcome) return box;
+
+          const label = outputOutcome ? "PowerShell output" : "PowerShell command";
+          const status = outcome === "success" ? "Succeeded" : outcome === "failed" ? "Failed" : "Finished";
+          return (
+            <details key={i} className="command-disclosure">
+              <summary>{label}<span className="command-disclosure-status">{status}</span></summary>
+              {box}
+            </details>
+          );
         }
         if (inside.has(i)) return null;
         if (/^\s*\(command ref [^\s#)]+#\d+\)\s*$/.test(line)) return null;
@@ -674,12 +700,23 @@ function NoteBody({ text, agents, writing = false }: { text: string; agents: rea
   );
 }
 
+type CommandEditTarget = {
+  conversation: string;
+  eventId: string;
+  index: number;
+  code: string;
+  shell: string;
+  opener: HTMLButtonElement;
+};
+
 type CommandActions = {
+  collapse: { prompts: Map<string, CommandBoxOutput["outcome"]>; outputs: Set<string> };
   handled: Map<string, CommandState>;
   running: Set<string>;
   outcomes: Map<string, "success" | "failed">;
   eventsById: ReadonlyMap<string, ChatEvent>;
   run: (eventId: string, index: number) => void;
+  edit: (eventId: string, index: number, fence: Fence, opener: HTMLButtonElement) => void;
   deny: (eventId: string, index: number, sender: string) => void;
   /** Whether "Always run" can be offered for this AI's boxes (it has Full capacity). */
   canAlwaysRun: (sender: string) => boolean;
@@ -687,6 +724,13 @@ type CommandActions = {
   alwaysRun: (eventId: string, index: number) => void;
   chatAutoRun?: boolean;
   autoRunChat?: (eventId: string, index: number) => void;
+};
+
+type ControlActions = {
+  handled: Map<string, "allowed" | "denied">;
+  running: Set<string>;
+  allow: (eventId: string, index: number) => void;
+  deny: (eventId: string, index: number, sender: string) => void;
 };
 
 function commandRevealState(key: string, actions?: CommandActions): CommandRevealState {
@@ -700,6 +744,46 @@ function commandRunHint(code: string): string {
   return needsAdmin(code)
     ? "Your computer shows its own administrator prompt. Consilium never sees your password. Output goes back to the AI that suggested the command."
     : "Run this now in the project folder. The output goes back to the AI that suggested it.";
+}
+
+/** A single, locally requested input or screenshot operation. It never exposes an Auto-run button. */
+function ComputerControlBox({ event, fence, index, actions }: { event: ChatEvent; fence: Fence; index: number; actions?: ControlActions }) {
+  const key = `${event.id}#${index}`;
+  const label = computerControlLabel(fence.code);
+  const state = actions?.handled.get(key);
+  const running = actions?.running.has(key);
+  return (
+    <div id={commandElementId(key)} className="command-box computer-control-box">
+      <div className="command-head">
+        <span className="command-lang">Computer control · human approval required</span>
+        <span className="command-actions">
+          {state ? (
+            <span className={`request-answer ${state === "allowed" ? "approved" : "denied"}`}>
+              {state === "allowed" ? "Reviewed" : "Denied"}
+            </span>
+          ) : actions ? (
+            <>
+              <button type="button" className="btn small-btn approve" disabled={running} onClick={() => actions.allow(event.id, index)}
+                title="Choose an app, then confirm the window in the macOS dialog.">
+                {running ? "Reviewing…" : "Choose window…"}
+              </button>
+              <button type="button" className="btn small-btn deny" disabled={running} onClick={() => actions.deny(event.id, index, event.sender)}>
+                Deny
+              </button>
+            </>
+          ) : null}
+        </span>
+      </div>
+      <div className="computer-control-summary">
+        <strong>{label.title}</strong>
+        <span>{label.detail}</span>
+      </div>
+    </div>
+  );
+}
+
+function canEditCommand(event: ChatEvent, fence: Fence): boolean {
+  return event.sender !== "human" && event.sender !== "consilium" && !event.via && fence.closed && runsOn(fence.lang, OS);
 }
 
 /** A fenced code block. Shell blocks from an AI get Run and Deny; every block gets Copy. */
@@ -782,6 +866,12 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output }: {
                 data-chat-hint={commandRunHint(fence.code)}>
                 {running ? "Running…" : "Run"}
               </button>
+              {!running && canEditCommand(event, fence) && (
+                <button type="button" className="btn small-btn" data-chat-hint="Edit the command before reviewing it."
+                  onClick={(click) => actions.edit(event.id, index, fence, click.currentTarget)}>
+                  Edit
+                </button>
+              )}
               {actions.canAlwaysRun(event.sender) && !needsAdmin(fence.code) && (
                 <button type="button" className="btn small-btn approve always" disabled={running} onClick={() => actions.alwaysRun(event.id, index)}
                   title="Run this now, and from now on run command boxes from Full-capacity AIs on this computer without asking. Admin commands and software installs still ask. Turn it off in Settings.">
@@ -884,7 +974,8 @@ function RequestActions({ answer, pending, onDecide, onAlways, onRespond }: { an
 
 type PendingItem =
   | { kind: "request"; key: string; event: ChatEvent; text: string }
-  | { kind: "command"; key: string; event: ChatEvent; index: number; fence: Fence };
+  | { kind: "command"; key: string; event: ChatEvent; index: number; fence: Fence }
+  | { kind: "control"; key: string; event: ChatEvent; index: number; fence: Fence };
 
 function TrayCommand({ item, commands, reveal, writing }: {
   item: Extract<PendingItem, { kind: "command" }>;
@@ -904,6 +995,12 @@ function TrayCommand({ item, commands, reveal, writing }: {
           data-chat-hint={commandRunHint(item.fence.code)}>
           {running ? "Running…" : "Run"}
         </button>
+        {!running && !commands.handled.has(item.key) && canEditCommand(item.event, item.fence) && (
+          <button type="button" className="btn small-btn" data-chat-hint="Edit the command before reviewing it."
+            onClick={(click) => commands.edit(item.event.id, item.index, item.fence, click.currentTarget)}>
+            Edit
+          </button>
+        )}
         <button type="button" className="btn small-btn deny" disabled={running} onClick={() => commands.deny(item.event.id, item.index, item.event.sender)} data-chat-hint="Tell the AI to skip this command.">
           Deny
         </button>
@@ -922,8 +1019,30 @@ function TrayCommand({ item, commands, reveal, writing }: {
   );
 }
 
+function TrayControl({ item, controls }: {
+  item: Extract<PendingItem, { kind: "control" }>;
+  controls: ControlActions;
+}) {
+  const label = computerControlLabel(item.fence.code);
+  const running = controls.running.has(item.key);
+  return (
+    <div className="request-tray-body command-tray computer-control-tray">
+      <div className="computer-control-summary"><strong>{label.title}</strong><span>{label.detail}</span></div>
+      <span className="request-actions">
+        <button type="button" className="btn small-btn approve" disabled={running} onClick={() => controls.allow(item.event.id, item.index)}
+          title="Choose an app, then confirm the window in the macOS dialog.">
+          {running ? "Reviewing…" : "Choose window…"}
+        </button>
+        <button type="button" className="btn small-btn deny" disabled={running} onClick={() => controls.deny(item.event.id, item.index, item.event.sender)}>
+          Deny
+        </button>
+      </span>
+    </div>
+  );
+}
+
 /** The waiting requests and commands, one at a time, pinned above the message box. */
-function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, onFocus, onShow, autoRun, arrivals, reveal, writing }: {
+function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, arrivals, reveal, writing }: {
   items: PendingItem[];
   index: number;
   agents: AgentInfo[];
@@ -932,6 +1051,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   decide: Decide;
   respond: Respond;
   commands: CommandActions;
+  controls: ControlActions;
   onFocus: (index: number) => void;
   onShow: (item: PendingItem) => void;
   /** Auto-run is on (for every chat or this one): start minimized, since boxes run by themselves. */
@@ -954,7 +1074,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
           {items.length} waiting
         </span>
         <span className="request-tray-from">
-          {item.kind === "request" ? "Request" : "Command"} {index + 1} of {items.length} · from {from}
+          {item.kind === "request" ? "Request" : item.kind === "control" ? "Computer control" : "Command"} {index + 1} of {items.length} · from {from}
         </span>
         <span className="spacer" />
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index - 1)} title="Previous waiting request" aria-label="Previous request">‹</button>
@@ -982,6 +1102,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
           {(active) => <TrayCommand item={item} commands={commands} reveal={active} writing={writing} />}
         </RevealOnArrival>
       )}
+      {!collapsed && item.kind === "control" && <TrayControl item={item} controls={controls} />}
     </div>
   );
 }
@@ -1183,31 +1304,73 @@ function resetTime(ts: number): string {
   return d.toDateString() === new Date().toDateString() ? time : `${day(d)} ${time}`;
 }
 
-/** One compact folder button expands the three controls that used to crowd each council card. */
-function CouncilControlTree({ agent, children, onClose }: { agent: AgentInfo; children: React.ReactNode; onClose: () => void }) {
-  const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+/** Hovering the card previews its settings. Activating the member name opens them for interaction. */
+function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
+  agent: AgentInfo;
+  card: React.RefObject<HTMLDivElement | null>;
+  children: React.ReactNode;
+  onClose?: () => void;
+  pickerOpen?: boolean;
+}) {
+  const [mode, setMode] = useState<"hover" | "active" | null>(null);
+  const [position, setPosition] = useState<{ left: number; top: number; side: "left" | "right" } | null>(null);
+  const panelId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const focusOnOpen = useRef(false);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
+
+  const clearTimer = useCallback(() => window.clearTimeout(timer.current), []);
   const close = useCallback(() => {
-    setOpen(false);
-    onClose();
-  }, [onClose]);
+    clearTimer();
+    focusOnOpen.current = false;
+    setMode(null);
+    setPosition(null);
+    onCloseRef.current?.();
+  }, [clearTimer]);
 
   const place = useCallback(() => {
-    const rect = trigger.current?.getBoundingClientRect();
-    if (!rect) return;
+    const rect = card.current?.getBoundingClientRect();
+    if (!rect || !trigger.current) return;
     const width = Math.min(244, window.innerWidth - 24);
     const height = panel.current?.getBoundingClientRect().height ?? 170;
-    const left = rect.right + 8 + width <= window.innerWidth - 10
-      ? rect.right + 8
-      : Math.max(10, rect.left - width - 8);
-    const top = Math.max(10, Math.min(rect.top - 4, window.innerHeight - height - 10));
-    setPosition({ left, top });
-  }, []);
+    const side = rect.right + 8 + width <= window.innerWidth - 12 ? "right" : "left";
+    const left = side === "right" ? rect.right + 8 : Math.max(12, rect.left - width - 8);
+    const top = Math.max(12, Math.min(rect.top, window.innerHeight - height - 12));
+    setPosition((previous) => previous?.left === left && previous.top === top && previous.side === side
+      ? previous : { left, top, side });
+  }, [card]);
+
+  const leave = useCallback((event: { pointerType: string; relatedTarget: EventTarget | null }) => {
+    if (event.pointerType === "touch") return;
+    clearTimer();
+    if (mode !== "hover") return;
+    const next = event.relatedTarget;
+    if (next instanceof Node && (card.current?.contains(next) || panel.current?.contains(next))) return;
+    timer.current = window.setTimeout(close, FOLDER_HOVER_CLOSE_MS);
+  }, [card, clearTimer, close, mode]);
+
+  useEffect(() => {
+    const element = card.current;
+    if (!element) return;
+    const enter = (event: PointerEvent) => {
+      if (event.pointerType === "touch") return;
+      clearTimer();
+      if (!mode) timer.current = window.setTimeout(() => setMode("hover"), FOLDER_HOVER_OPEN_MS);
+    };
+    element.addEventListener("pointerenter", enter);
+    element.addEventListener("pointerleave", leave);
+    return () => {
+      clearTimer();
+      element.removeEventListener("pointerenter", enter);
+      element.removeEventListener("pointerleave", leave);
+    };
+  }, [card, clearTimer, leave, mode]);
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!mode) return;
     place();
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
@@ -1215,67 +1378,84 @@ function CouncilControlTree({ agent, children, onClose }: { agent: AgentInfo; ch
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [open, place]);
+  }, [mode, place]);
+
+  useLayoutEffect(() => {
+    if (!position || !panel.current) return;
+    place();
+    if (!focusOnOpen.current) return;
+    focusOnOpen.current = false;
+    panel.current.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+  }, [mode, place, position]);
 
   useEffect(() => {
-    if (!open) return;
-    const onDown = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (target instanceof Element && target.closest(".picker-popover")) return;
-      if (!trigger.current?.contains(target) && !panel.current?.contains(target)) close();
+    if (!mode) return;
+    const dismissOutside = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof Element) || target.closest(".picker-popover")) return;
+      if (!card.current?.contains(target) && !panel.current?.contains(target)) close();
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        close();
-        trigger.current?.focus();
-      }
+      if (event.key !== "Escape" || pickerOpen) return;
+      const restoreFocus = panel.current?.contains(document.activeElement);
+      close();
+      if (restoreFocus) trigger.current?.focus();
     };
-    window.addEventListener("mousedown", onDown);
+    window.addEventListener("pointerdown", dismissOutside);
+    if (mode === "active") window.addEventListener("focusin", dismissOutside);
     window.addEventListener("keydown", onKey);
     return () => {
-      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("pointerdown", dismissOutside);
+      window.removeEventListener("focusin", dismissOutside);
       window.removeEventListener("keydown", onKey);
     };
-  }, [open, close]);
+  }, [mode, card, close, pickerOpen]);
 
   return (
-    <div className="council-box-controls">
+    <>
       <button
         ref={trigger}
         type="button"
-        className="council-control-trigger"
-        aria-label={`Open actions for ${agent.name}`}
-        aria-expanded={open}
-        aria-haspopup="menu"
-        title={`Open ${agent.name} controls`}
+        className="council-name-trigger"
+        aria-label={`${agent.name} settings`}
+        aria-expanded={!!mode}
+        aria-controls={position ? panelId : undefined}
         onClick={() => {
-          if (open) close();
-          else setOpen(true);
+          clearTimer();
+          if (mode === "active") close();
+          else {
+            focusOnOpen.current = true;
+            setMode("active");
+          }
         }}
       >
-        <span className="council-control-folder" aria-hidden="true">▣</span>
-        <span className="council-control-chevron" aria-hidden="true">‹</span>
+        {agent.name}
       </button>
-      {open && position && createPortal(
+      {mode && position && createPortal(
         <div
           ref={panel}
-          className="council-control-panel folder-panel"
-          style={{ position: "fixed", left: position.left, top: position.top, zIndex: 70 }}
+          className="council-control-popover"
+          data-side={position.side}
+          style={{ left: position.left, top: position.top }}
+          onPointerEnter={clearTimer}
+          onPointerLeave={leave}
+          onPointerDown={() => { if (mode === "hover") setMode("active"); }}
         >
-          <div className="folder-panel-head">{agent.name} controls</div>
-          <div className="council-control-list" role="menu" aria-label={`${agent.name} controls`}>
-            {children}
+          <div id={panelId} className="council-control-panel folder-panel" role="group" aria-label={`${agent.name} settings`}>
+            <div className="folder-panel-head"><CardWriting text={`${agent.name} settings`} enabled={document.documentElement.dataset.effects !== "off"} delay={150} /></div>
+            <div className="council-control-list">{children}</div>
           </div>
         </div>,
         document.body,
       )}
-    </div>
+    </>
   );
 }
 
 function AgentDot({
   agent,
   onSetup,
+  onUpdate,
   onRetry,
   check,
   forecast,
@@ -1288,9 +1468,12 @@ function AgentDot({
   onError,
   conversation,
   onControlsClose,
+  pickerOpen,
+  localPriority,
 }: {
   agent: AgentInfo;
   onSetup: (a: AgentInfo) => void;
+  onUpdate: (a: AgentInfo) => void;
   onRetry: (a: AgentInfo) => void;
   /** Refresh after a local model is turned on or off. */
   onPowerChanged?: () => void;
@@ -1304,11 +1487,14 @@ function AgentDot({
   isFrozen?: boolean;
   /** Share of the whole PC (0-100) this AI's processes are using right now; undefined when none run. */
   load?: number;
-  /** Stop/start, model and access buttons, drawn inside the card's right edge. */
+  /** Stop/start, model and access buttons in the member settings panel. */
   controls?: React.ReactNode;
   /** Clears any nested picker state when the card's control tree closes. */
   onControlsClose?: () => void;
+  pickerOpen?: boolean;
+  localPriority?: { position: number; favorite: boolean };
 }) {
+  const card = useRef<HTMLDivElement>(null);
   const state = agentState(agent);
   const localOffline = isLocalOffline(agent);
   const exhausted = isExhausted(agent);
@@ -1326,15 +1512,26 @@ function AgentDot({
     ? "Stalled: no provider activity for 25 seconds"
     : isWorking
     ? "Generating response…"
-    : agent.hint || `${agent.tool} ${agent.version ?? ""}`;
+    : agent.update_available
+    ? `${agent.tool} ${agent.version ?? ""}; ${agent.latest_version} available from ${agent.update_source ?? "the publisher"}`
+    : agent.update_check_error
+    ? `${agent.tool} ${agent.version ?? ""}; latest version not checked: ${agent.update_check_error}`
+    : agent.hint || `${agent.tool} ${agent.version ?? ""}${agent.update_source ? ` · ${agent.update_source}` : ""}`;
   return (
     <div
+      ref={card}
       className={`agent agent-${agent.id}${exhausted ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
     >
       <span className={`dot ${dotClass}`} />
       <span className="agent-name">
-        {agent.name}
+        {localPriority && (
+          <span className="agent-local-priority" title={`Backup position ${localPriority.position}${localPriority.favorite ? " · Favorite" : ""}`}>
+            <span aria-hidden="true">{localPriority.favorite ? "\u2605 " : ""}#{localPriority.position}</span>
+            <span className="visually-hidden">{localPriority.favorite ? "Favorite. " : ""}Backup position {localPriority.position}. </span>
+          </span>
+        )}
+        {controls ? <CouncilControlTree agent={agent} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
         {exhausted && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
             Exhausted
@@ -1381,7 +1578,17 @@ function AgentDot({
       ) : isWorking ? (
         <span className="agent-state" style={{ color: "var(--accent)" }}>Working…</span>
       ) : state === "ready" ? (
-        <span className="agent-state">{label}</span>
+        agent.update_available ? (
+          <button
+            className="link setup-link agent-update-link"
+            onClick={() => onUpdate(agent)}
+            title={`Open the matching ${agent.name} updater for ${agent.latest_version}; the terminal waits for your approval`}
+          >
+            Update · {agent.latest_version}
+          </button>
+        ) : (
+          <span className="agent-state">{label}</span>
+        )
       ) : state === "benched" ? (
         <span className="agent-state benched" title="It ran out of usage. The council carries on without it until its limit resets.">
           <span className="agent-reset" title={agent.reset_known && agent.benched_until ? `Out of usage · back ${resetTime(agent.benched_until)}` : "Out of usage"}>
@@ -1420,7 +1627,6 @@ function AgentDot({
         {agent.model && <span className="model-tag" style={{ color: "#3b82f6" }}> · {agent.model}</span>}
         {agent.access !== "chat" && <span className="access-tag"> · {ACCESS_LEVELS.find((l) => l.id === agent.access)?.name}</span>}
       </span>
-      {controls && <CouncilControlTree agent={agent} onClose={onControlsClose ?? (() => undefined)}>{controls}</CouncilControlTree>}
     </div>
   );
 }
@@ -2014,6 +2220,9 @@ export default function App() {
   const agentNames = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, a.name])), [agents]);
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
+  const [showLocalAiPreferences, setShowLocalAiPreferences] = useState(false);
+  const localAiPreferencesTrigger = useRef<HTMLButtonElement>(null);
+  const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
   const [showFeatureRequest, setShowFeatureRequest] = useState(false);
   const [featureName, setFeatureName] = useState("");
@@ -2467,6 +2676,7 @@ export default function App() {
     // pair so access labels and council membership cannot briefly disagree.
     if (agentRefreshRef.current) return agentRefreshRef.current;
     setAgentsRefreshing(true);
+    const localAiRevision = localAiPreferencesRevision.current;
     const request = Promise.all([api.agents(), api.getCouncil()])
       .then(([nextAgents, nextCouncil]) => {
         // Keep the last known usage on screen until the fresh reading arrives.
@@ -2485,7 +2695,15 @@ export default function App() {
           saveCachedAgents(next);
           return next;
         });
-        setCouncil(nextCouncil);
+        setCouncil((current) => {
+          if (!current || localAiPreferencesRevision.current === localAiRevision) return nextCouncil;
+          // A provider refresh can outlast a local preference save. Keep the newer preference.
+          return {
+            ...nextCouncil,
+            local_ai_favorite: current.local_ai_favorite,
+            local_ai_fallback_order: current.local_ai_fallback_order,
+          };
+        });
         // Usage probes take several seconds; they update the meters when done without holding up
         // sign-in state or the refresh spinner.
         if (usageRefreshRef.current) return;
@@ -3052,23 +3270,33 @@ export default function App() {
     || peerProgress.some((entry) => entry.percent !== null);
   useExplainabilitySlotStability(thinkingSlotRef, hasProgress || hasReportedProgress, current);
   const activityLines = [
-    ...localProgress.map(({ id, activity }) => ({
+    ...localProgress.map(({ id, activity, task, percent }) => ({
       key: id,
       name: senderName(id, agents),
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "thinking",
-      label: activity?.label || "Thinking",
-      detail: activity?.detail,
+      ...explainabilityRow(task, percent, activity, "Thinking"),
     })),
-    ...peerProgress.map(({ id, node, computer, activity }) => ({
+    ...peerProgress.map(({ id, node, computer, activity, task, percent }) => ({
       key: `${id}@${node}`,
       name: `${senderName(id, agents)} (${computer})`,
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "working",
-      label: activity?.label || "Working",
-      detail: activity?.detail,
+      ...explainabilityRow(task, percent, activity, "Working"),
     })),
-  ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.label) }));
+  ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.colorLabel) }));
+  // Show at most three AIs at once; when more are active, page through them every few seconds.
+  const [activityStart, setActivityStart] = useState(0);
+  const activityOverflow = activityLines.length > 3;
+  useEffect(() => {
+    if (!activityOverflow) {
+      setActivityStart(0);
+      return;
+    }
+    const timer = window.setInterval(() => setActivityStart((start) => start + 3), 4000);
+    return () => window.clearInterval(timer);
+  }, [activityOverflow]);
+  const shownActivityLines = cycleWindow(activityLines, activityStart, 3);
   const leadActivityColor = activityLines[0]?.group.color;
   const seenByMessage = useMemo(() => receiptsByMessage(events), [events]);
   const latestHumanMessage = useMemo(
@@ -3077,6 +3305,29 @@ export default function App() {
   );
   const readyIds = useMemo(() => new Set(agents.filter((a) => a.available).map((a) => a.id)), [agents]);
   const members = useMemo(() => agents.filter((a) => a.member), [agents]);
+  const localAiFavorite = council?.local_ai_favorite ?? null;
+  const localAiOrder = council?.local_ai_fallback_order ?? [];
+  const orderedLocalAis = orderLocalAis(members.filter((agent) => agent.local_model), localAiFavorite, localAiOrder);
+  const localAiPositions = new Map(orderedLocalAis.map((agent, index) => [agent.id, index + 1]));
+
+  async function saveLocalAiPreferences(favorite: string | null, order: string[]) {
+    const knownLocalAis = new Set(agents.filter((agent) => agent.local_model).map((agent) => agent.id));
+    const next = await api.setLocalAiPreferences(
+      favorite && knownLocalAis.has(favorite) ? favorite : null,
+      order.filter((id) => knownLocalAis.has(id)),
+    );
+    localAiPreferencesRevision.current += 1;
+    setCouncil((current) => current ? {
+      ...current,
+      local_ai_favorite: next.local_ai_favorite,
+      local_ai_fallback_order: next.local_ai_fallback_order,
+    } : next);
+  }
+
+  function closeLocalAiPreferences() {
+    setShowLocalAiPreferences(false);
+    localAiPreferencesTrigger.current?.focus();
+  }
   // AIs switched off in this conversation with the Start/Stop button in their council box.
   const [offHere, setOffHere] = useState<string[]>([]);
   useEffect(() => {
@@ -3242,13 +3493,19 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localOfflineKey, targetSelectionKey]);
   // Exclude offline local models even before their saved selection has been reconciled.
-  const composerTargets = () => composerTargetIds(
-    members.map((member) => member.id),
-    targets,
-    true,
-    members.filter(isExhausted).map((member) => member.id),
-    localOfflineIds,
-  );
+  const composerTargets = () => {
+    const memberIds = members.map((member) => member.id);
+    return {
+      to: composerTargetIds(
+        memberIds,
+        targets,
+        true,
+        members.filter(isExhausted).map((member) => member.id),
+        localOfflineIds,
+      ),
+      useLocalFallback: isFullCouncilSelection(memberIds, targets, autoOff.current, autoLocalOff.current),
+    };
+  };
   const composerRounds = () => composerRoundCount(prefs.showComposerTools, discuss, rounds);
   const others = useMemo(() => agents.filter((a) => !a.member), [agents]);
 
@@ -3311,9 +3568,11 @@ export default function App() {
     // If the app's engine doesn't answer, say so instead of leaving the box empty and silent.
     const slow = window.setTimeout(() => setError("Your message is taking unusually long to send. It will appear here once Consilium accepts it."), 15000);
     try {
-      const to = composerTargets();
+      const { to, useLocalFallback } = composerTargets();
       ownSendRef.current = true;
-      const message = await api.send(id, withPersona(text, prefs.showComposerTools ? persona : ""), to, composerRounds(), false, files);
+      const message = await api.send(
+        id, withPersona(text, prefs.showComposerTools ? persona : ""), to, composerRounds(), false, files, useLocalFallback,
+      );
       showSentMessage(message);
       setError((e) => (e?.startsWith("Your message is taking") ? null : e));
     } catch (e) {
@@ -3328,10 +3587,10 @@ export default function App() {
 
   async function launchModule(prompt: string, attachments: Attachment[]) {
     if (!current) throw new Error("open a conversation first");
-    const to = composerTargets();
+    const { to, useLocalFallback } = composerTargets();
     ownSendRef.current = true;
     try {
-      await api.send(current, prompt, to, composerRounds(), false, attachments);
+      await api.send(current, prompt, to, composerRounds(), false, attachments, useLocalFallback);
     } catch (error) {
       ownSendRef.current = false;
       throw error;
@@ -3549,9 +3808,9 @@ export default function App() {
   sendTextRef.current = (text: string) => {
     if (!current) return;
     setHeard("");
-    const to = composerTargets();
+    const { to, useLocalFallback } = composerTargets();
     ownSendRef.current = true;
-    api.send(current, text, to, composerRounds()).then(showSentMessage).catch((e) => setError(String(e)));
+    api.send(current, text, to, composerRounds(), false, [], useLocalFallback).then(showSentMessage).catch((e) => setError(String(e)));
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
@@ -3649,8 +3908,9 @@ export default function App() {
     try {
       if (always) setCouncil(await api.saveApproval(request));
       const selected = composerTargets();
-      const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, decisionText(request, approved), to, composerRounds());
+      const direct = members.some((member) => member.id === requester);
+      const to = direct ? [requester] : selected.to;
+      await api.send(current, decisionText(request, approved), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -3670,8 +3930,9 @@ export default function App() {
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
       const selected = composerTargets();
-      const to = members.some((m) => m.id === requester) ? [requester] : selected;
-      await api.send(current, responseText(request, response), to, composerRounds());
+      const direct = members.some((member) => member.id === requester);
+      const to = direct ? [requester] : selected.to;
+      await api.send(current, responseText(request, response), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
     } catch (e) {
       setError(String(e));
       throw e;
@@ -3745,11 +4006,36 @@ export default function App() {
   );
   const ranCommands = useMemo(() => handledCommands(events), [events]);
   const commandOutcomes = useMemo(() => commandRevealOutcomes(events), [events]);
+  const commandCollapse = useMemo(() => {
+    const prompts = new Map<string, CommandBoxOutput["outcome"]>();
+    const outputs = new Set<string>();
+    let hasLaterMessage = false;
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index];
+      const receipt = commandRevealReceipt(event);
+      if (!receipt) {
+        if (event.kind === "message") hasLaterMessage = true;
+        continue;
+      }
+
+      if (hasLaterMessage) outputs.add(event.id);
+      if (!prompts.has(receipt.key)) prompts.set(receipt.key, receipt.outcome);
+    }
+    return { prompts, outputs };
+  }, [events]);
   const eventsById = useMemo(() => new Map(events.map((event) => [event.id, event])), [events]);
+  const [commandEdit, setCommandEdit] = useState<CommandEditTarget | null>(null);
+  const activeCommandEdit = commandEdit && commandEdit.conversation === current && eventsById.has(commandEdit.eventId) &&
+    !ranCommands.has(`${commandEdit.eventId}#${commandEdit.index}`)
+    ? commandEdit : null;
+  useEffect(() => {
+    if (commandEdit && !activeCommandEdit) setCommandEdit(null);
+  }, [commandEdit, activeCommandEdit]);
   const commandActions = useMemo<CommandActions>(() => ({
     handled: ranCommands,
     running: busyCommands,
     outcomes: commandOutcomes,
+    collapse: commandCollapse,
     eventsById,
     canAlwaysRun: (sender: string) =>
       !council?.auto_run_commands && agents.some((a) => a.id === sender && a.access === "unrestricted"),
@@ -3761,6 +4047,14 @@ export default function App() {
     },
     chatAutoRun,
     autoRunChat: (eventId: string, index: number) => setAutoRunAsk({ eventId, index }),
+    edit: (eventId: string, index: number, fence: Fence, opener: HTMLButtonElement) => {
+      const key = `${eventId}#${index}`;
+      const event = eventsById.get(eventId);
+      const shell = shellName(fence.lang);
+      if (current && event && shell && canEditCommand(event, fence) && !ranCommands.has(key) && !busyCommands.has(key)) {
+        setCommandEdit({ conversation: current, eventId, index, code: fence.code, shell, opener });
+      }
+    },
     run: (eventId: string, index: number) => {
       if (!current) return;
       const key = `${eventId}#${index}`;
@@ -3780,10 +4074,39 @@ export default function App() {
       const to = members.some((m) => m.id === sender) ? [sender] : [];
       api.send(current, deniedText(senderName(sender, agents), eventId, index), to, 1).catch((e) => setError(String(e)));
     },
-  }), [ranCommands, busyCommands, commandOutcomes, eventsById, current, members, agents, council?.auto_run_commands, chatAutoRun]);
+  }), [ranCommands, busyCommands, commandOutcomes, commandCollapse, eventsById, current, members, agents, council?.auto_run_commands, chatAutoRun]);
+  const [runningControls, setRunningControls] = useState<Set<string>>(() => new Set());
+  const handledControls = useMemo(() => handledComputerControls(events), [events]);
+  const controlActions = useMemo<ControlActions>(() => ({
+    handled: handledControls,
+    running: runningControls,
+    allow: (eventId: string, index: number) => {
+      if (!current) return;
+      const key = `${eventId}#${index}`;
+      setError(null);
+      setRunningControls((running) => new Set(running).add(key));
+      api.runComputerControl(current, eventId, index)
+        .catch((error) => setError(String(error)))
+        .finally(() => setRunningControls((running) => {
+          const next = new Set(running);
+          next.delete(key);
+          return next;
+        }));
+    },
+    deny: (eventId: string, index: number, sender: string) => {
+      if (!current) return;
+      setError(null);
+      const to = members.some((member) => member.id === sender) ? [sender] : [];
+      api.send(current, deniedComputerControl(senderName(sender, agents), eventId, index), to, 1).catch((error) => setError(String(error)));
+    },
+  }), [handledControls, runningControls, current, members, agents]);
   const answered = useMemo(() => answeredRequests(events), [events]);
   const unanswered = useMemo(() => pendingRequests(events, answered, requestFloor), [events, answered, requestFloor]);
   const unansweredCmds = useMemo(() => pendingCommands(events, ranCommands, requestFloor, OS), [events, ranCommands, requestFloor]);
+  const unansweredControls = useMemo(
+    () => WINDOW_CONTROL ? pendingComputerControls(events, handledControls, requestFloor) : [],
+    [events, handledControls, requestFloor],
+  );
 
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
@@ -3791,7 +4114,8 @@ export default function App() {
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);
     const cmd = new Set(unansweredCmds);
-    if (!req.size && !cmd.size) return [];
+    const control = new Set(unansweredControls);
+    if (!req.size && !cmd.size && !control.size) return [];
     const out: PendingItem[] = [];
     // Anything older than a day has gone stale: it stays in the chat, with its buttons, but leaves
     // the tray, so the tray holds what still matters.
@@ -3811,12 +4135,13 @@ export default function App() {
       fencedBlocks(e.text).forEach((fence, index) => {
         if (requestFloor !== null && e.seq <= requestFloor) return;
         const key = `${e.id}#${index}`;
+        if (control.has(key)) found.push([fence.start, { kind: "control", key, event: e, index, fence }]);
         if (cmd.has(key) && !hiddenFromTray(key, backendRunning, runningCommands)) found.push([fence.start, { kind: "command", key, event: e, index, fence }]);
       });
       found.sort((a, b) => a[0] - b[0]).forEach(([, item]) => out.push(item));
     }
     return out;
-  }, [events, unanswered, unansweredCmds, requestFloor, autoApproves, backendRunning, runningCommands, trayExpiryTick]);
+  }, [events, unanswered, unansweredCmds, unansweredControls, requestFloor, autoApproves, backendRunning, runningCommands, trayExpiryTick]);
   const hasPendingTrayItems = pendingItems.length > 0;
   useEffect(() => {
     if (!hasPendingTrayItems) return;
@@ -4246,9 +4571,10 @@ export default function App() {
     refreshList();
   }
 
-  async function setupAgent(a: AgentInfo) {
+  async function setupAgent(a: AgentInfo, action?: "install" | "signin" | "update") {
     try {
-      const title = await api.setup(a.id, agentState(a) === "missing" ? "install" : "signin");
+      const chosen = action ?? (agentState(a) === "missing" ? "install" : "signin");
+      const title = await api.setup(a.id, chosen);
       setToast(`${title}: follow the steps in the terminal window, then press refresh`);
       setTimeout(() => setToast(null), 6000);
     } catch (e) {
@@ -4262,6 +4588,7 @@ export default function App() {
 
   const toggleTarget = (id: string) => {
     autoOff.current.delete(id);
+    autoLocalOff.current.delete(id);
     setTargets((t) => (t.includes(id) ? t.filter((x) => x !== id) : [...t, id]));
   };
 
@@ -4433,11 +4760,13 @@ export default function App() {
               isWorking && lastSignal && Date.now() - lastSignal > 25_000 && agentLoad !== undefined && agentLoad < 1,
             );
             const off = offHere.includes(a.id);
+            const localPosition = localAiPositions.get(a.id);
             return (
               <div key={a.id} style={{ opacity: off ? 0.55 : 1, minWidth: 0 }}>
                 <AgentDot
                   agent={a}
                   onSetup={setupAgent}
+                  onUpdate={(agent) => setupAgent(agent, "update")}
                   onRetry={retryAgent}
                   onPowerChanged={refreshAgents}
                   conversation={current}
@@ -4448,15 +4777,35 @@ export default function App() {
                   isWorking={isWorking}
                   isFrozen={isFrozen}
                   load={agentLoad}
+                  localPriority={localPosition === undefined ? undefined : {
+                    position: localPosition,
+                    favorite: a.id === localAiFavorite,
+                  }}
+                  pickerOpen={openModelPicker === a.id || openAccessPicker === a.id}
                   onControlsClose={() => {
                     setOpenModelPicker(null);
                     setOpenAccessPicker(null);
                     setPickerAnchorRect(null);
                   }}
                   controls={<>
+                  {a.update_available && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="council-control-action update"
+                      disabled={isWorking}
+                      onClick={() => void setupAgent(a, "update")}
+                      title={isWorking ? `Wait for ${a.name}'s current turn to finish before updating` : `Open the matching publisher updater for ${a.latest_version}`}
+                    >
+                      <span className="council-control-icon update" aria-hidden="true">{"↑"}</span>
+                      <span className="council-control-text">
+                        <b>Update CLI</b>
+                        <small>{a.version ?? "installed"} → {a.latest_version}</small>
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    role="menuitem"
                     className="council-control-action power"
                     disabled={!current}
                     onClick={() => void toggleOn(a.id)}
@@ -4473,7 +4822,6 @@ export default function App() {
 
                   <button
                     type="button"
-                    role="menuitem"
                     className="council-control-action model-picker-btn"
                     onClick={(e) => toggleModelPicker(a.id, e.currentTarget)}
                     title={`Model: ${a.model || "Default"} (click to choose model)`}
@@ -4489,7 +4837,6 @@ export default function App() {
 
                   <button
                     type="button"
-                    role="menuitem"
                     className="council-control-action access-picker-btn"
                     onClick={(e) => toggleAccessPicker(a.id, e.currentTarget)}
                     title={`Access: ${ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access} (click to choose access level)`}
@@ -4653,6 +5000,18 @@ export default function App() {
             );
           })}
           </div>
+          {orderedLocalAis.length > 0 && (
+            <button
+              type="button"
+              className="link local-ai-preferences-trigger"
+              ref={localAiPreferencesTrigger}
+              disabled={!council}
+              aria-haspopup="dialog"
+              onClick={() => setShowLocalAiPreferences(true)}
+            >
+              Local AIs
+            </button>
+          )}
         </div>
         <div className="sidebar-foot">
         <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} />
@@ -5060,7 +5419,7 @@ export default function App() {
                     {e.attachments && e.attachments.length > 0 && (
                       current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
                     )}
-                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} reveal={active} writing={active && cardWriting} />
+                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} />
                     {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
                       <TaskOwnership ids={thinkingIds} objective={taskObjective(e.text)} agents={agents} />
                     )}
@@ -5085,7 +5444,7 @@ export default function App() {
                   data-reveal-speaker={e.kind === "system" || e.sender === "consilium" ? "system" : e.sender === "human" ? "human" : "ai"}>
                   <CardReveal>
                     {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
-                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} reveal={active} writing={active && cardWriting} />
+                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} />
                     ) : <NoteBody text={e.text} agents={agents} writing={active && cardWriting} />}
                   </CardReveal>
                 </div>
@@ -5112,20 +5471,23 @@ export default function App() {
                 <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
                 {activityLines.length > 0 ? (
                   <div className="activity-lines">
-                    {activityLines.map((activity) => (
-                      <span
-                        key={activity.key}
-                        className="activity-line"
-                        style={{ "--activity": activity.group.color } as CSSProperties}
-                        title={`${activity.name}: ${activity.group.label}`}
-                      >
-                        <span className="activity-agent" style={{ color: activity.nameColor }}>{activity.name}</span>
-                        {" · "}
-                        <span className="activity-task">
-                          <TypedText text={activity.detail ? `${activity.label} · ${activity.detail}` : activity.label} enabled />
+                    {shownActivityLines.map((activity) => {
+                      const description = activity.detail ? `${activity.label} · ${activity.detail}` : activity.label;
+                      return (
+                        <span
+                          key={activity.key}
+                          className="activity-line"
+                          style={{ "--activity": activity.group.color } as CSSProperties}
+                          title={`${activity.name} · ${activity.group.label} · ${description}`}
+                        >
+                          <span className="activity-agent" style={{ color: activity.nameColor }}>{activity.name}</span>
+                          {" · "}
+                          <span className="activity-task">
+                            <TypedText text={description} enabled />
+                          </span>{activity.percent != null && <>{" "}<span className="activity-percent">{activity.percent}%</span></>}
                         </span>
-                      </span>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <TypedText text="Working" enabled />
@@ -5136,7 +5498,6 @@ export default function App() {
               </div>
             </div>
           )}
-          {hasReportedProgress && <AgentProgress conversation={current} turn={turn} activities={activities} agents={agents} peers={progressPeers} />}
         </div>
 
         <footer className={`composer ${dropping ? "dropping" : ""}`}>
@@ -5156,6 +5517,7 @@ export default function App() {
               decide={decide}
               respond={respondToRequest}
               commands={commandActions}
+              controls={controlActions}
               onFocus={focusTray}
               onShow={showInChat}
               autoRun={!!council?.auto_run_commands || chatAutoRun}
@@ -5245,16 +5607,6 @@ export default function App() {
                 title="Auto-run is off in this chat. Click to run every command box here without asking and have Consilium approve ordinary requests for you, after a warning."
               >
                 Auto-run / auto-approve off · turn on
-              </button>
-            )}
-            {(prefs.showComposerTools || voice) && (
-              <button
-                className={`btn small voice-toggle ${voice ? "on" : ""}`}
-                onClick={() => switchVoice(!voice)}
-                disabled={!current}
-                title={voice ? "Back to reading and typing; the AIs write normally again" : "Speak to the council and hear the AIs' replies read aloud; the AIs switch to short spoken answers"}
-              >
-                {voice ? "Switch to Text Chat" : "Switch to Voice Chat"}
               </button>
             )}
             {prefs.showComposerTools && (
@@ -5358,13 +5710,26 @@ export default function App() {
               onPasteFiles={(files) => attachPastedRef.current(files)}
             />
             <div className="send-buttons">
-              <button className="btn ghost" onClick={attachPicked} title="Attach files: documents, Word files, pictures, PDFs, code" aria-label="Attach files">
-                📎
-              </button>
-              <button className="btn ghost" onClick={attachClipboardImage} disabled={!current}
-                title="Attach a copied screenshot or image from the clipboard" aria-label="Attach clipboard image">
-                📋
-              </button>
+              <div className="composer-input-tools">
+                <button className="btn ghost" onClick={attachPicked} title="Attach files: documents, Word files, pictures, PDFs, code" aria-label="Attach files">
+                  📎
+                </button>
+                <button
+                  type="button"
+                  className={`btn ghost voice-toggle ${voice ? "on" : ""}`}
+                  onClick={() => void switchVoice(!voice)}
+                  disabled={!current}
+                  aria-label="Voice chat"
+                  aria-pressed={voice}
+                  title={voice ? "Switch to text chat" : "Switch to voice chat"}
+                >
+                  <span aria-hidden="true">🎙️</span>
+                </button>
+                <button className="btn ghost" onClick={attachClipboardImage} disabled={!current}
+                  title="Attach a copied screenshot or image from the clipboard" aria-label="Attach clipboard image">
+                  📋
+                </button>
+              </div>
               {busy && (
                 <button
                   className="btn stop"
@@ -5436,6 +5801,19 @@ export default function App() {
             )}
           </div>
         </aside>
+      )}
+      {activeCommandEdit && (
+        <CommandEditDialog
+          key={`${activeCommandEdit.eventId}#${activeCommandEdit.index}`}
+          original={activeCommandEdit.code}
+          shell={activeCommandEdit.shell}
+          opener={activeCommandEdit.opener}
+          busy={busyCommands.has(`${activeCommandEdit.eventId}#${activeCommandEdit.index}`)}
+          onClose={() => setCommandEdit((target) => target === activeCommandEdit ? null : target)}
+          onRun={async (code) => (await api.runEditedCommand(
+            activeCommandEdit.conversation, activeCommandEdit.eventId, activeCommandEdit.index, code,
+          )) !== null}
+        />
       )}
       {showFeatureRequest && (
         <div className="modal-backdrop feature-request-backdrop" onClick={closeFeatureRequest}>
@@ -5514,6 +5892,16 @@ export default function App() {
           </form>
         </div>
       )}
+      {showLocalAiPreferences && (
+        <LocalAiPreferences
+          agents={orderedLocalAis}
+          favorite={localAiFavorite}
+          order={localAiOrder}
+          customOrder={localAiOrder.length > 0}
+          onSave={saveLocalAiPreferences}
+          onClose={closeLocalAiPreferences}
+        />
+      )}
       {showSettings && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
@@ -5551,7 +5939,7 @@ export default function App() {
                 checked={prefs.showComposerTools}
                 onChange={(e) => setPrefs({ ...prefs, showComposerTools: e.target.checked })}
               />
-              Show persona and advanced chat controls (voice and discussion)
+              Show persona and advanced chat controls
             </label>
             <label className="toggle">
               <input
@@ -6052,6 +6440,18 @@ export default function App() {
                         Add {a.name}
                       </button>
                     </li>
+                    {a.update_available && (
+                      <li className="optional-step">
+                        {a.tool} {a.version ?? ""} · {a.latest_version} available
+                        <button
+                          title={`Open ${a.name}'s matching publisher updater; the terminal waits for your approval`}
+                          className="link"
+                          onClick={() => setupAgent(a, "update")}
+                        >
+                          Update
+                        </button>
+                      </li>
+                    )}
                     {portal?.plan && (
                       <li className="optional-step">
                         Optional: review higher provider limits
