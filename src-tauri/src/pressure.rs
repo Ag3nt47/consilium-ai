@@ -5,10 +5,10 @@
 //! fresh observation every two seconds.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
-use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System, MINIMUM_CPU_UPDATE_INTERVAL};
+use sysinfo::{Pid, Process, ProcessStatus, ProcessesToUpdate, System, MINIMUM_CPU_UPDATE_INTERVAL};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemPressure {
@@ -41,7 +41,25 @@ struct HostSampler {
     observation: Option<ProcessObservation>,
     // Reuse the allocation and record the OS-reported identities before each refresh.
     // A missing PID or changed start time has no comparable CPU/I/O baseline.
-    previous_processes: HashSet<(Pid, u64)>,
+    previous_processes: HashMap<(Pid, u64), ProcessCounters>,
+}
+
+#[derive(Clone, Copy)]
+struct ProcessCounters {
+    cpu_ms: u64,
+    read_bytes: u64,
+    written_bytes: u64,
+}
+
+impl From<&Process> for ProcessCounters {
+    fn from(process: &Process) -> Self {
+        let io = process.disk_usage();
+        Self {
+            cpu_ms: process.accumulated_cpu_time(),
+            read_bytes: io.total_read_bytes,
+            written_bytes: io.total_written_bytes,
+        }
+    }
 }
 
 struct ProcessObservation {
@@ -70,10 +88,11 @@ fn sample_with(host: &Mutex<HostSampler>, initialize: impl FnOnce() -> Result<Sy
     };
     previous_processes.clear();
     if observation.is_some() {
-        previous_processes.extend(host.processes().iter().filter_map(|(pid, process)| {
-            let start = process.start_time();
-            (start != 0 && process.thread_kind().is_none()).then_some((*pid, start))
-        }));
+        previous_processes.extend(
+            host.processes().iter()
+                .filter(|(_, process)| process.start_time() != 0 && process.thread_kind().is_none())
+                .map(|(pid, process)| ((*pid, process.start_time()), ProcessCounters::from(process))),
+        );
     }
     host.refresh_cpu_all();
     host.refresh_memory();
@@ -143,30 +162,60 @@ pub fn process_inventory() -> Result<ProcessInventory, String> {
     inventory_from(&sampler)
 }
 
+// A zero cumulative baseline can mean the process has never recorded activity or the
+// OS did not supply a counter. Wait for a positive baseline before claiming a delta.
+// Deriving from totals also prevents a failed sysinfo refresh from replaying its old delta.
+fn observed_delta(previous: u64, current: u64) -> Option<u64> {
+    if previous == 0 {
+        return None;
+    }
+    current.checked_sub(previous)
+}
+
+fn interval_measurements(
+    previous: Option<ProcessCounters>,
+    current: ProcessCounters,
+    interval_ms: Option<u64>,
+    cores: usize,
+) -> (Option<f32>, Option<u64>, Option<u64>) {
+    let Some((previous, interval)) = previous.zip(interval_ms).filter(|(_, interval)| *interval > 0) else {
+        return (None, None, None);
+    };
+    let cpu_percent = observed_delta(previous.cpu_ms, current.cpu_ms)
+        .map(|cpu| (100.0 * cpu as f64 / (interval as f64 * cores.max(1) as f64)).clamp(0.0, 100.0) as f32);
+    (
+        cpu_percent,
+        observed_delta(previous.read_bytes, current.read_bytes),
+        observed_delta(previous.written_bytes, current.written_bytes),
+    )
+}
+
 fn inventory_from(sampler: &HostSampler) -> Result<ProcessInventory, String> {
     let (Some(host), Some(observed)) = (&sampler.system, &sampler.observation) else {
         return Err("The first System Status sample is not available yet.".into());
     };
-    let cores = host.cpus().len().max(1) as f32;
+    let cores = host.cpus().len().max(1);
     let mut processes: Vec<_> = host.processes().iter()
         // sysinfo can also enumerate Linux tasks. Do not list threads as separate processes.
         .filter(|(_, process)| process.thread_kind().is_none())
         .map(|(pid, process)| {
             let start = process.start_time();
-            let comparable = observed.interval_ms.is_some()
-                && sampler.previous_processes.contains(&(*pid, start));
-            let cpu = process.cpu_usage() / cores;
             let memory = process.memory();
-            let io = process.disk_usage();
+            let (cpu_percent, io_read_bytes, io_write_bytes) = interval_measurements(
+                sampler.previous_processes.get(&(*pid, start)).copied(),
+                ProcessCounters::from(process),
+                observed.interval_ms,
+                cores,
+            );
             ProcessInventoryEntry {
                 pid: pid.as_u32(),
                 parent_pid: process.parent().map(|parent| parent.as_u32()),
                 name: process.name().to_string_lossy().chars().filter(|c| !c.is_control()).take(160).collect(),
                 start_time_secs: (start != 0).then_some(start),
-                cpu_percent: (comparable && cpu.is_finite()).then_some(cpu.clamp(0.0, 100.0)),
+                cpu_percent,
                 memory_bytes: (memory != 0).then_some(memory),
-                io_read_bytes: comparable.then_some(io.read_bytes),
-                io_write_bytes: comparable.then_some(io.written_bytes),
+                io_read_bytes,
+                io_write_bytes,
                 status: match process.status() {
                     ProcessStatus::Unknown(_) => None,
                     known => Some(format!("{known:?}")),
@@ -300,6 +349,7 @@ fn from_parts(percent: u8, cpu_percent: u8, memory_percent: u8, cores: usize, to
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn sample_returns_reasonable_bounds() {
@@ -362,16 +412,34 @@ mod tests {
         assert_eq!(second.generation, 2);
         assert!(second.interval_ms.is_some());
         let current = second.processes.iter().find(|row| row.pid == self_pid).unwrap();
-        if self_row.start_time_secs.is_some() && self_row.start_time_secs == current.start_time_secs {
-            assert!(current.cpu_percent.is_some_and(|cpu| (0.0..=100.0).contains(&cpu)));
-            assert!(current.io_read_bytes.is_some() && current.io_write_bytes.is_some());
+        assert!(current.cpu_percent.is_none_or(|cpu| (0.0..=100.0).contains(&cpu)));
+        let mut state = host.lock().unwrap();
+        if let Some(start) = current.start_time_secs {
+            let current_counters = ProcessCounters::from(state.system.as_ref().unwrap().process(Pid::from_u32(self_pid)).unwrap());
+            let previous = state.previous_processes.get(&(Pid::from_u32(self_pid), start)).copied();
+            assert_eq!(
+                (current.cpu_percent, current.io_read_bytes, current.io_write_bytes),
+                interval_measurements(previous, current_counters, second.interval_ms, state.system.as_ref().unwrap().cpus().len())
+            );
         }
         // A recycled or unidentifiable PID may have a memory measurement, but no delta.
-        let mut state = host.lock().unwrap();
-        state.previous_processes.retain(|(pid, _)| pid.as_u32() != self_pid);
+        state.previous_processes.retain(|(pid, _), _| pid.as_u32() != self_pid);
         let changed = inventory_from(&state).unwrap();
         let row = changed.processes.iter().find(|row| row.pid == self_pid).unwrap();
         assert!(row.cpu_percent.is_none() && row.io_read_bytes.is_none() && row.io_write_bytes.is_none());
+    }
+
+    #[test]
+    fn cumulative_process_counters_avoid_stale_deltas_and_unavailable_baselines() {
+        let before = ProcessCounters { cpu_ms: 100, read_bytes: 400, written_bytes: 0 };
+        let after = ProcessCounters { cpu_ms: 150, read_bytes: 400, written_bytes: 900 };
+        assert_eq!(interval_measurements(Some(before), after, Some(250), 2), (Some(10.0), Some(0), None));
+        // A failed update can leave cached totals unchanged. Never re-use the old positive delta.
+        assert_eq!(interval_measurements(Some(after), after, Some(1000), 2), (Some(0.0), Some(0), Some(0)));
+        let reset = ProcessCounters { cpu_ms: 5, read_bytes: 10, written_bytes: 1 };
+        assert_eq!(interval_measurements(Some(after), reset, Some(500), 2), (None, None, None));
+        assert_eq!(interval_measurements(None, after, Some(500), 2), (None, None, None));
+        assert_eq!(interval_measurements(Some(before), after, None, 2), (None, None, None));
     }
 
     #[test]

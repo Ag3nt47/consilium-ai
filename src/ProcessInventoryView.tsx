@@ -78,10 +78,10 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
     <>
       <h2 id={titleId}>Processes on this computer</h2>
       <p className="muted small process-inventory-explanation">
-        CPU is the share of the whole computer. Memory is resident RAM. I/O rates describe the measured sample interval.
+        CPU is the share of the whole computer. Memory is resident RAM. I/O rates describe observed counter changes over the sample interval.
         {" "}{sample?.io_scope === "all_io" ? "Windows reports all process I/O." : sample ? "This host reports disk I/O." : ""}
         {" "}CPU avg. uses three observed intervals for the same process.
-        {" "}A dash means the operating system has not reported a value.
+        {" "}A dash means no comparable measurement is available.
       </p>
       <div className="process-inventory-toolbar">
         <label htmlFor={searchId} className="process-inventory-search">
