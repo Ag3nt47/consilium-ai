@@ -49,6 +49,8 @@ public static class TaskbarFixtureNative {
     [DllImport("user32.dll")]
     public static extern IntPtr GetShellWindow();
     [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
@@ -56,6 +58,14 @@ public static class TaskbarFixtureNative {
     public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")]
     public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    public static void OpenSearch() {
+        keybd_event(0x5b, 0, 0, UIntPtr.Zero);
+        keybd_event(0x53, 0, 0, UIntPtr.Zero);
+        keybd_event(0x53, 0, 2, UIntPtr.Zero);
+        keybd_event(0x5b, 0, 2, UIntPtr.Zero);
+    }
     [DllImport("user32.dll")]
     public static extern bool DestroyIcon(IntPtr icon);
     [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
@@ -167,6 +177,15 @@ $shell = Get-Process -Id $shellPid
 if ($shell.ProcessName -ne 'explorer' -or $shell.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) {
     throw 'The native taskbar belongs to a different shell session.'
 }
+foreach ($key in @('HKCU:\Software\Policies\Microsoft\Windows\Explorer',
+                   'HKLM:\Software\Policies\Microsoft\Windows\Explorer',
+                   'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer')) {
+    $policy = Get-ItemProperty -LiteralPath $key -Name NoPinningToTaskbar -ErrorAction SilentlyContinue
+    if ($policy -and $policy.NoPinningToTaskbar -eq 1) {
+        throw "Native pin acceptance is blocked by the runner's NoPinningToTaskbar policy: $key."
+    }
+}
+Write-Host 'No explicit NoPinningToTaskbar policy was found.'
 
 $appId = 'io.github.ag3nt47.consilium'
 $installDir = Join-Path $local 'Consilium'
@@ -223,16 +242,127 @@ function Click-Element($Element, [switch]$Right) {
     [TaskbarFixtureNative]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
 }
 
+$shellNames = @('explorer', 'StartMenuExperienceHost', 'ShellExperienceHost', 'SearchHost', 'SearchApp')
+function Get-ShellRoots {
+    $shellPids = @(Get-Process -Name $shellNames -ErrorAction SilentlyContinue |
+        Where-Object SessionId -EQ $shell.SessionId | Select-Object -ExpandProperty Id)
+    $desktop = [System.Windows.Automation.AutomationElement]::RootElement
+    $desktop.FindAll([System.Windows.Automation.TreeScope]::Children,
+        [System.Windows.Automation.Condition]::TrueCondition) | Where-Object {
+        $_.Current.ProcessId -in $shellPids
+    }
+}
+
+function Get-VisibleControls($Roots) {
+    foreach ($root in $Roots) {
+        try {
+            $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition) | Where-Object {
+                -not $_.Current.IsOffscreen -and $_.Current.Name -and
+                $_.Current.BoundingRectangle.Width -gt 1 -and $_.Current.BoundingRectangle.Height -gt 1
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            # A native menu may close while its transient UI Automation tree is being read.
+        }
+    }
+}
+
+function Find-ShellAction([string]$Label) {
+    Get-VisibleControls @(Get-ShellRoots) | Where-Object {
+        ($_.Current.Name.Replace('&', '').Trim() -ieq $Label) -and
+        $_.Current.ControlType -in @([System.Windows.Automation.ControlType]::MenuItem,
+                                   [System.Windows.Automation.ControlType]::Button,
+                                   [System.Windows.Automation.ControlType]::ListItem)
+    } | Select-Object -First 1
+}
+
+function Describe-ShellActions([string]$Stage) {
+    $labels = @(Get-VisibleControls @(Get-ShellRoots) | Where-Object {
+        $_.Current.ControlType -in @([System.Windows.Automation.ControlType]::MenuItem,
+                                   [System.Windows.Automation.ControlType]::Button,
+                                   [System.Windows.Automation.ControlType]::ListItem)
+    } | ForEach-Object { $_.Current.Name } | Select-Object -Unique -First 60)
+    Write-Host ("Visible native shell controls after {0}: {1}" -f $Stage, ($labels -join ' | '))
+}
+
+function Get-ForegroundShellRoot {
+    $handle = [TaskbarFixtureNative]::GetForegroundWindow()
+    [uint32]$owner = 0
+    if ($handle -eq [IntPtr]::Zero -or $handle -eq $tray -or
+        [TaskbarFixtureNative]::GetWindowThreadProcessId($handle, [ref]$owner) -eq 0) { return }
+    $process = Get-Process -Id $owner -ErrorAction SilentlyContinue
+    if ($process -and $process.ProcessName -in $shellNames -and $process.SessionId -eq $shell.SessionId) {
+        return [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+    }
+}
+
+function Try-WaitForShellAction([string]$Label, [int]$Seconds) {
+    try { Wait-For "native Explorer menu '$Label'" { Find-ShellAction $Label } $Seconds }
+    catch {
+        if ($_.Exception.Message -notlike 'Timed out:*') { throw }
+    }
+}
+
+function Invoke-SearchPin {
+    # Microsoft also supports pinning an installed app from the taskbar Search UI.
+    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    [TaskbarFixtureNative]::OpenSearch()
+    try { Wait-For 'foreground Windows Search' { Get-ForegroundShellRoot } 10 | Out-Null }
+    catch {
+        Describe-ShellActions 'opening Windows Search'
+        throw
+    }
+    [System.Windows.Forms.SendKeys]::SendWait('Consilium')
+    try {
+        $result = Wait-For 'installed Consilium in Windows Search' {
+            $root = Get-ForegroundShellRoot
+            if ($root) {
+                Get-VisibleControls @($root) | Where-Object {
+                    $_.Current.Name -match '^Consilium(?:$|[ ,]+(?:App|Desktop app|Best match)\b)' -and
+                    $_.Current.ControlType -in @([System.Windows.Automation.ControlType]::ListItem,
+                                               [System.Windows.Automation.ControlType]::Button,
+                                               [System.Windows.Automation.ControlType]::Text)
+                } | Select-Object -First 1
+            }
+        } 15
+    } catch {
+        Describe-ShellActions 'searching for the installed Consilium'
+        throw
+    }
+    $item = Find-ShellAction 'Pin to taskbar'
+    if (!$item) {
+        Click-Element $result -Right
+        $item = Try-WaitForShellAction 'Pin to taskbar' 7
+    }
+    if (!$item) {
+        $more = Find-ShellAction 'Show more options'
+        if (!$more) { $more = Find-ShellAction 'More' }
+        if ($more) {
+            Click-Element $more
+            $item = Try-WaitForShellAction 'Pin to taskbar' 7
+        }
+    }
+    if (!$item) {
+        Describe-ShellActions 'Windows Search pin attempt'
+        throw 'No native Pin to taskbar action was exposed in the hosted runner taskbar or Windows Search.'
+    }
+    Click-Element $item
+}
+
 function Invoke-TaskbarMenu([string]$Label) {
     $button = Wait-For 'visible Consilium taskbar button' { Find-TaskbarButton }
     Click-Element $button -Right
-    $item = Wait-For "native Explorer menu '$Label'" {
-        $condition = [System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::NameProperty, $Label)
-        [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
-            [System.Windows.Automation.TreeScope]::Descendants, $condition)
-    } 15
-    Click-Element $item
+    $item = Try-WaitForShellAction $Label 10
+    if ($item) {
+        Click-Element $item
+        return
+    }
+    Describe-ShellActions 'taskbar context menu'
+    if ($Label -eq 'Pin to taskbar') {
+        Invoke-SearchPin
+        return
+    }
+    throw "No native Explorer '$Label' action was exposed."
 }
 
 function Get-Pin {
