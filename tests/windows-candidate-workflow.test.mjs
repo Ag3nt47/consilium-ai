@@ -54,8 +54,15 @@ test("the separate portable artifact copies the smoke-tested exact candidate exe
   assert.match(collect, /Get-Item -LiteralPath 'src-tauri\/target\/release\/consilium\.exe'/);
   assert.match(collect, /Get-Item -LiteralPath \(Join-Path \$env:LOCALAPPDATA 'Consilium\/consilium\.exe'\)/);
   assert.match(collect, /\$installedHash -cne \$builtHash/);
+  assert.match(collect, /\$marker = '__TAURI_BUNDLE_TYPE_VAR_UNK'/);
+  assert.match(collect, /GetBytes\('__TAURI_BUNDLE_TYPE_VAR_NSS'\)/);
+  assert.match(collect, /Latin1\.GetString\(\$builtBytes\)\.IndexOf\(\$marker, \[StringComparison\]::Ordinal\)/);
+  assert.match(collect, /\[Array\]::Copy\(\$nsisMarker, 0, \$builtBytes, \$markerOffset, \$nsisMarker\.Length\)/);
+  assert.match(collect, /\$installedHash -cne \$expectedHash/);
   assert.match(collect, /Copy-Item -LiteralPath \$installed\.FullName -Destination \$out/);
-  assert.match(collect, /\$hash -cne \$builtHash/);
+  assert.match(collect, /\$hash -cne \$installedHash/);
+  assert.match(workflow, /Get-ChildItem -LiteralPath src-tauri\/target\/release\/bundle\/nsis -File/);
+  assert.match(workflow, /\$installers\.Count -ne 1/);
   assert.match(collect, /Set-Content -LiteralPath candidate-portable\/SHA256SUMS\.txt/);
   assert.match(collect, /Copy-Item -LiteralPath candidate\/CANDIDATE_COMMIT\.txt -Destination candidate-portable\/CANDIDATE_COMMIT\.txt/);
   assert.match(workflow, /name: Consilium-Windows-candidate-\$\{\{ needs\.verify\.outputs\.sha \}\}\s+path: \|\s+candidate\/Consilium-Windows-Setup\.exe\s+candidate\/SHA256SUMS\.txt\s+candidate\/CANDIDATE_COMMIT\.txt\s+if-no-files-found: error\s+retention-days: 14/);
