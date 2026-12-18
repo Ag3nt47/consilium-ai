@@ -731,6 +731,8 @@ struct PeerState {
     activity: Vec<String>,
     work_activities: Vec<crate::engine::AgentActivity>,
     work_reported: Option<Instant>,
+    /// The peer's latest `busy` field and when its signed heartbeat arrived (see `hivemind_status`).
+    busy_report: Option<(crate::hivemind_status::State, Instant)>,
     git: Option<String>,
     /// The build it runs (see `build_id`), from its latest heartbeat.
     build: Option<crate::build_id::Build>,
@@ -797,6 +799,13 @@ impl PeerState {
         if self.generation != generation || self.tx.is_none() { return; }
         self.work_activities = activities;
         self.work_reported = Some(received);
+    }
+
+    /// Only a current-generation heartbeat on a live session counts; one without the field (an
+    /// older build) clears the report, so that peer reads as unknown rather than idle.
+    fn record_busy_report(&mut self, generation: u64, payload: &Value, received: Instant) {
+        if self.generation != generation || self.tx.is_none() { return; }
+        self.busy_report = crate::hivemind_status::State::parse(payload.get("busy")).map(|state| (state, received));
     }
 
     fn visible_work_activities(&self, now: Instant) -> Vec<crate::engine::AgentActivity> {
@@ -1485,6 +1494,27 @@ impl Link {
         repaired
     }
 
+    /// Each known peer's busy report, for `hivemind_status`.
+    pub fn hivemind_peers(&self) -> Vec<crate::hivemind_status::Peer> {
+        // Start from every paired computer (not just the in-memory map), so one that has not
+        // connected since launch reads as unknown instead of being left out.
+        // The cfg lock is released before the peers lock is taken (status() takes them in the same order).
+        let (enabled, paired) = {
+            let cfg = self.0.cfg.lock().unwrap();
+            let paired: Vec<String> = cfg.peers.iter().map(|p| p.node_id.clone()).collect();
+            (cfg.enabled, paired)
+        };
+        let map = self.0.peers.lock().unwrap();
+        paired.into_iter().map(|node| {
+            let state = map.get(&node);
+            crate::hivemind_status::Peer {
+                connected: enabled && state.is_some_and(|s| s.tx.is_some()),
+                report: state.and_then(|s| s.busy_report),
+                node,
+            }
+        }).collect()
+    }
+
     pub fn status(&self) -> LinkStatus {
         let cfg = self.0.cfg.lock().unwrap().clone();
         let peers = self.0.peers.lock().unwrap();
@@ -1651,7 +1681,7 @@ impl Link {
                         "ping": now_ms(),
                         "signal": SIGNAL_ON.load(Ordering::SeqCst),
                         "active": LOCAL_ACTIVE_MS.load(Ordering::SeqCst),
-                        "working": local_activity(),
+                        "working": local_activity(), "busy": crate::hivemind_status::local_wire(),
                         "work_activities": work_activities,
                         "git": GIT_SUMMARY.lock().unwrap().clone(),
                         "build": crate::build_id::Build::this(),
@@ -2906,7 +2936,7 @@ impl Link {
             s.packets_in = 0;
             s.supports_lan_notes = false;
             s.work_activities.clear();
-            s.work_reported = None;
+            s.work_reported = None; s.busy_report = None;
             s.reset_signal_report();
             s.bluetooth_advertisement = None;
             let stale = s.drop_stale_reconcile_frames();
@@ -2995,7 +3025,7 @@ impl Link {
                             "ping": now_ms(),
                             "signal": SIGNAL_ON.load(Ordering::SeqCst),
                             "active": LOCAL_ACTIVE_MS.load(Ordering::SeqCst),
-                            "working": local_activity(),
+                            "working": local_activity(), "busy": crate::hivemind_status::local_wire(),
                             "work_activities": local_work_activities(),
                             "git": GIT_SUMMARY.lock().unwrap().clone(),
                             "build": crate::build_id::Build::this(),
@@ -3036,7 +3066,7 @@ impl Link {
                 if let Some(state) = self.0.peers.lock().unwrap().get_mut(from) {
                     state.record_signal_report(generation, &packet.payload, Instant::now());
                     state.record_bluetooth_advertisement(generation, &packet.payload, Instant::now());
-                    state.record_work_activities(generation, work_activities, Instant::now());
+                    state.record_work_activities(generation, work_activities, Instant::now()); state.record_busy_report(generation, &packet.payload, Instant::now());
                 }
                 if packet.payload.get("ping").is_some() {
                     if let Some(s) = self.0.peers.lock().unwrap().get_mut(from).filter(|state| state.generation == generation) {

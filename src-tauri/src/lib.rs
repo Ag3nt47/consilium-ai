@@ -103,6 +103,7 @@ mod watchdog_sleep;
 mod usage;
 mod claude_resets;
 mod switched;
+mod hivemind_status;
 mod waiting;
 pub mod wallpaper;
 mod worktree;
@@ -2558,6 +2559,27 @@ pub fn run() {
                 });
             }
             app.manage(AppState { engine, transcription, live });
+            // Publishes this computer's busy state for heartbeats and writes hivemind-status.json
+            // (see `hivemind_status`). No link means no file, which readers treat as unknown.
+            {
+                let engine = app.state::<AppState>().engine.clone();
+                std::thread::spawn(move || {
+                    let mut writer = hivemind_status::Writer::default();
+                    loop {
+                        let local = hivemind_status::gather(&engine.store);
+                        hivemind_status::publish_local(local.state());
+                        if let (Some(link), Some(dir)) = (link_handle(), data_dir()) {
+                            let now = std::time::Instant::now();
+                            let at = hivemind_status::now_ms();
+                            let snap = hivemind_status::snapshot(&local, &link.hivemind_peers(), now, at);
+                            if let Err(e) = writer.write(&dir, &snap, now, at) {
+                                eprintln!("hivemind status: {e}");
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                });
+            }
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
             let history_emitter = emitter.clone();
