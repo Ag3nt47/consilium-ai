@@ -82,10 +82,52 @@ function Test-ConsumerSource {
     Write-Host 'PASS exact staged Defender consumer function'
 }
 
+function New-ExclusivePortReservation([int]$Port) {
+    $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,
+        [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
+    try {
+        $socket.ExclusiveAddressUse = $true
+        $socket.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Any, $Port))
+        return $socket
+    } catch {
+        $socket.Dispose()
+        throw
+    }
+}
+
+function Test-PortReservation {
+    # Use an ephemeral port in the local self-test, never the product's port.
+    $reservation = New-ExclusivePortReservation 0
+    $contender = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,
+        [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
+    $loopback = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    try {
+        $rejected = $false
+        try { $contender.Bind($reservation.LocalEndPoint) }
+        catch [Net.Sockets.SocketException] { $rejected = $true }
+        if (!$rejected) { throw 'The exclusive wildcard reservation allowed a second bind.' }
+
+        $loopback.Start()
+        $client = [Net.Sockets.TcpClient]::new()
+        try {
+            $client.Connect([Net.IPAddress]::Loopback, $loopback.LocalEndpoint.Port)
+            $accepted = $loopback.AcceptTcpClient()
+            $accepted.Dispose()
+        } finally { $client.Dispose() }
+        Write-Host 'PASS non-listening wildcard reservation blocks a second bind and preserves independent loopback connections'
+    } finally {
+        $loopback.Stop()
+        $contender.Dispose()
+        $reservation.Dispose()
+    }
+}
+
 $python = (Get-Command $PythonExecutable -CommandType Application | Select-Object -First 1).Source
 $fixtureSource = Join-Path $PSScriptRoot 'windows-hivemind-loopback-peer.py'
 Test-ConsumerSource
 Add-Outcome 'exact staged Defender consumer'
+Test-PortReservation
+Add-Outcome 'exclusive non-listening wildcard port reservation'
 & $python -B -u $fixtureSource --self-test
 if ($LASTEXITCODE -ne 0) { throw 'The synthetic PeerLink fixture self-test failed.' }
 Add-Outcome 'PeerLink signature and loopback self-test'
@@ -319,10 +361,9 @@ function Stop-Candidate {
 
 $acceptancePassed = $false
 try {
-    # Hosted only, with no pre-existing Consilium. Prevent a wildcard listener and LAN advertisement.
-    $portBlocker = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 8470)
-    $portBlocker.Server.ExclusiveAddressUse = $true
-    $portBlocker.Start()
+    # Hosted only, with no pre-existing Consilium. Reserve the exact wildcard address the
+    # product binds, without ever listening or providing an inbound service on its port.
+    $portBlocker = New-ExclusivePortReservation 8470
 
     $fixtureProcess = Start-Process -FilePath $python -ArgumentList @('-B', '-u', ('"' + $fixtureCopy + '"'), '--serve') `
         -WorkingDirectory $testRoot -WindowStyle Hidden -RedirectStandardOutput $fixtureLog `
@@ -362,8 +403,8 @@ try {
     $start.Environment['CONSILIUM_NO_WARM_AGY'] = '1'
     $candidateProcess = [Diagnostics.Process]::Start($start)
     $null = Wait-Status 'initial configured peer is unknown before authentication' unknown unknown -PeerTimestamp Missing
-    if (@(Get-NetTCPConnection -State Listen -LocalPort 8470 -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -eq $candidateProcess.Id }).Count) {
-        throw 'The candidate unexpectedly acquired its normal listening port.'
+    if (@(Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -eq 8470 }).Count) {
+        throw 'A listener unexpectedly acquired the reserved normal PeerLink port.'
     }
     Add-Outcome 'candidate could not advertise the default PeerLink port'
 
@@ -410,7 +451,7 @@ try {
                     }
                 }
             } finally {
-                if ($portBlocker) { $portBlocker.Stop() }
+                if ($portBlocker) { $portBlocker.Dispose() }
                 if ($fixtureProcess) { $fixtureProcess.Dispose() }
                 if ($candidateProcess) { $candidateProcess.Dispose() }
             }
