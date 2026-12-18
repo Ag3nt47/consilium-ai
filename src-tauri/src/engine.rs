@@ -42,6 +42,7 @@ pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// How often `watch` looks for what the other process has done.
 const WATCH_EVERY: Duration = Duration::from_millis(400);
+const STOP_CURSOR_TRIES: u32 = 5;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct TurnState {
@@ -997,8 +998,15 @@ impl Engine {
         let stopped = stopping.is_some();
         if let Some(live) = stopping {
             live.council.complete_stop(WATCH_EVERY).await;
+            let saved = self
+                .save_stopped_cursor(&conv, &pending.turn, cursor)
+                .await;
             drop(live);
-            self.release(&conv, &pending.turn);
+            if saved {
+                self.release(&conv, &pending.turn);
+            } else {
+                self.release_running(&conv, &pending.turn);
+            }
         } else {
             if notify_idle {
                 self.ui.turn(TurnState::idle(&conv));
@@ -1035,6 +1043,9 @@ impl Engine {
             false,
         ) {
             eprintln!("late council catch-up handoff: {error}");
+            if stopped {
+                self.retry_stopped_late_scan(&conv, &pending.turn);
+            }
         }
     }
 
@@ -1309,11 +1320,54 @@ impl Engine {
             .any(|e| e.seq > seq && e.sender != "human" && e.sender != council::CONSILIUM)
     }
 
-    /// Marks the turn `turn` as over: the conversation can take new messages, and it won't resume.
-    /// Does nothing to a newer turn that has replaced it.
+    /// Releases a worker after its Stop cursor is durable. The journal entry stays until the late
+    /// scan either replaces it or proves there is no work, and a newer turn is never removed.
     fn release(&self, conversation: &str, turn: &str) {
-        self.journal.finish(conversation, turn);
+        self.journal.finish_unstopped(conversation, turn);
         self.release_running(conversation, turn);
+    }
+
+    async fn save_stopped_cursor(&self, conversation: &str, turn: &str, cursor: u64) -> bool {
+        let mut failure = None;
+        for attempt in 0..STOP_CURSOR_TRIES {
+            match self.journal.mark_stopped(conversation, turn, cursor) {
+                Ok(saved) => return saved,
+                Err(error) => failure = Some(error),
+            }
+            if attempt + 1 < STOP_CURSOR_TRIES {
+                tokio::time::sleep(WATCH_EVERY).await;
+            }
+        }
+        if let Some(error) = failure {
+            eprintln!("couldn't persist stopped council cursor: {error}");
+        }
+        false
+    }
+
+    fn retry_stopped_late_scan(self: &Arc<Self>, conversation: &str, turn: &str) {
+        let engine = self.clone();
+        let (conversation, turn) = (conversation.to_string(), turn.to_string());
+        (self.spawn)(Box::pin(async move {
+            let mut wait = Duration::from_secs(5);
+            loop {
+                tokio::time::sleep(wait).await;
+                let still = engine
+                    .journal
+                    .pending(&conversation)
+                    .is_some_and(|pending| pending.turn == turn && pending.stopped);
+                if !still {
+                    return;
+                }
+                // Recovery schedules another bounded retry if this successor save fails too.
+                if !engine.store.turn_locked(&conversation)
+                    && !engine.running_here(&conversation)
+                {
+                    engine.resume_interrupted(Some(&conversation));
+                    return;
+                }
+                wait = (wait * 2).min(Duration::from_secs(60));
+            }
+        }));
     }
 
     fn release_running(&self, conversation: &str, turn: &str) {
@@ -1427,15 +1481,17 @@ impl Engine {
     }
 
     async fn stop_and_wait_for(&self, conversation: &str, grace: Duration, expected_turn: Option<&str>) -> bool {
-        let (turn, council) = {
+        let (turn, council, cursor) = {
             let running = self.running.lock().unwrap();
             let Some(active) = running.get(conversation).filter(|active| expected_turn.is_none_or(|turn| active.turn == turn)) else {
                 return false;
             };
             active.council.request_stop_record();
-            (active.turn.clone(), active.council.clone())
+            (active.turn.clone(), active.council.clone(), active.cursor.clone())
         };
         council.complete_stop(WATCH_EVERY).await;
+        let cursor = *cursor.lock().unwrap();
+        let saved = self.save_stopped_cursor(conversation, &turn, cursor).await;
         let started = std::time::Instant::now();
         while started.elapsed() < grace {
             let still = self.running.lock().unwrap().get(conversation).is_some_and(|r| r.turn == turn);
@@ -1444,7 +1500,11 @@ impl Engine {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        self.release(conversation, &turn);
+        if saved {
+            self.release(conversation, &turn);
+        } else {
+            self.release_running(conversation, &turn);
+        }
         true
     }
 
@@ -1556,6 +1616,10 @@ impl Engine {
             let Some(lock) = self.store.try_turn_lock(&p.conversation) else { continue };
             // A process may have finished or replaced this snapshot before we took its turn lock.
             let Some(mut p) = self.journal.pending(&p.conversation).filter(|current| current.turn == p.turn) else { continue };
+            if p.stopped {
+                self.resume_stopped_late_scan(p, Arc::new(lock));
+                continue;
+            }
             if p.turn.is_empty() {
                 p.turn = uuid::Uuid::new_v4().to_string();
             }
@@ -1587,6 +1651,39 @@ don't repeat changes that are already made.",
             if let Err(error) = self.begin(&mut running, p, Arc::new(lock), cursor) {
                 eprintln!("council turn resumption: {error}");
             }
+        }
+    }
+
+    fn resume_stopped_late_scan(self: &Arc<Self>, pending: Pending, lock: Arc<TurnLock>) {
+        let conversation = pending.conversation.clone();
+        let cursor = pending.after.or(pending.dispatch_start).unwrap_or(0);
+        let (late, last) = self.sent_elsewhere(&conversation, cursor);
+        let next = self.pending_for_messages(&conversation, &late, pending.rounds);
+        if next.targets.is_empty()
+            || (late.iter().any(|message| self.answered(&conversation, message.seq))
+                && !self.has_unanswered_signal_dispatches(&next))
+        {
+            self.journal.finish(&conversation, &pending.turn);
+            return;
+        }
+
+        let mut running = self.running.lock().unwrap();
+        if running.contains_key(&conversation) {
+            return;
+        }
+        if let Err(error) = self.begin_from(
+            &mut running,
+            next,
+            lock,
+            last,
+            Some(TurnHandoff {
+                turn: &pending.turn,
+                stopped: true,
+            }),
+            false,
+        ) {
+            eprintln!("stopped council catch-up handoff: {error}");
+            self.retry_stopped_late_scan(&conversation, &pending.turn);
         }
     }
 
@@ -2806,6 +2903,7 @@ mod tests {
 
     impl council::Host for GateEcho {
         fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+            let stopped = cancel.clone();
             let echo = Echo { delay: 1 }.ask(agent, answer, rounds, events, cancel);
             let first = self.first.swap(false, std::sync::atomic::Ordering::SeqCst);
             let entered = self.entered.clone();
@@ -2814,6 +2912,9 @@ mod tests {
                 if first {
                     entered.notify_one();
                     release.notified().await;
+                    if stopped.is_cancelled() {
+                        return Err("stopped".into());
+                    }
                 }
                 echo.await
             })
@@ -2946,15 +3047,131 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn late_catch_up_does_not_restart_a_signal_request_another_owner_stopped() {
-        late_catch_up_respects_a_replacement_stop(false).await;
+        late_catch_up_respects_a_replacement_stop(false, true).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn late_catch_up_does_not_restart_a_stopped_replacement_when_both_owners_stopped() {
-        late_catch_up_respects_a_replacement_stop(true).await;
+        late_catch_up_respects_a_replacement_stop(true, true).await;
     }
 
-    async fn late_catch_up_respects_a_replacement_stop(stop_first: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fresh_turn_finishing_over_a_stopped_owner_answers_its_signal_once() {
+        late_catch_up_respects_a_replacement_stop(true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_owner_recovers_signal_after_the_successor_save_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "consilium-stopped-catch-up-save-failure-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        let usage = crate::usage::Snapshot {
+            at: store::now_ms(),
+            ..Default::default()
+        };
+        std::fs::write(dir.join("usage.json"), serde_json::to_vec(&usage).unwrap()).unwrap();
+
+        let gate = GateEcho::new();
+        let app = manual_echo_engine(&dir, gate.clone());
+        let conversation = app.store.create("Stopped catch-up save failure").unwrap().id;
+        let targets = vec!["gpt".into()];
+        let first = app
+            .send_signal_message(
+                &conversation,
+                "Group A",
+                vec![],
+                targets.clone(),
+                "A=",
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .unwrap();
+        let second = app
+            .store
+            .append_human_with_context(
+                &conversation,
+                targets,
+                "Group B",
+                vec![],
+                Some("Signal"),
+                None,
+                DeliveryContext {
+                    trigger: None,
+                    signal_group: Some("B=".into()),
+                },
+            )
+            .unwrap();
+
+        let turns = dir.join("turns.json");
+        let backup = dir.join("turns-before-stopped-handoff.json");
+        app.journal.before_handoff_save_for_test({
+            let turns = turns.clone();
+            let backup = backup.clone();
+            move || {
+                std::fs::rename(&turns, &backup).unwrap();
+                std::fs::create_dir(&turns).unwrap();
+            }
+        });
+        let (save_failed, failure) = tokio::sync::oneshot::channel();
+        let mut save_failed = Some(save_failed);
+        app.journal.on_failed_handoff_save_for_test(move || {
+            if let Some(save_failed) = save_failed.take() {
+                save_failed.send(()).unwrap();
+            }
+        });
+
+        let token = {
+            let running = app.running.lock().unwrap();
+            let active = &running[&conversation];
+            active.token.clone()
+        };
+        assert!(app.stop(&conversation));
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+            .await
+            .unwrap();
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), failure)
+            .await
+            .unwrap()
+            .unwrap();
+        until_idle(&[&app], &conversation).await;
+
+        std::fs::remove_dir(&turns).unwrap();
+        std::fs::rename(&backup, &turns).unwrap();
+        let stopped = app.journal.pending(&conversation).unwrap();
+        assert!(stopped.stopped);
+
+        app.resume_interrupted(Some(&conversation));
+        until_scoped_replies_settled(&app, &conversation, &[&second]).await;
+        assert!(!app.journal.has_pending(&conversation));
+        let events = app.store.load(&conversation).unwrap();
+        assert!(!events.iter().any(|event| {
+            event.sender == "gpt"
+                && event.kind == "message"
+                && event.trigger.as_deref() == Some(first.id.as_str())
+        }));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.sender == "gpt"
+                        && event.kind == "message"
+                        && event.trigger.as_deref() == Some(second.id.as_str())
+                })
+                .count(),
+            1,
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn late_catch_up_respects_a_replacement_stop(
+        stop_first: bool,
+        stop_replacement: bool,
+    ) {
         let dir = std::env::temp_dir().join(format!("consilium-late-catch-up-stop-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
@@ -3004,12 +3221,14 @@ mod tests {
         }
         let second = other.send_signal_message(&conversation, "Group B", vec![], targets, "B=").unwrap();
         tokio::time::timeout(Duration::from_secs(5), other_gate.entered.notified()).await.unwrap();
-        let other_cancel = other.running.lock().unwrap()[&conversation].token.clone();
-        assert!(other.stop(&conversation));
-        tokio::time::timeout(Duration::from_secs(5), other_cancel.cancelled()).await.unwrap();
+        if stop_replacement {
+            let other_cancel = other.running.lock().unwrap()[&conversation].token.clone();
+            assert!(other.stop(&conversation));
+            tokio::time::timeout(Duration::from_secs(5), other_cancel.cancelled()).await.unwrap();
+        }
         other_gate.release.notify_one();
         until_idle(&[&other], &conversation).await;
-        assert!(!other.journal.has_pending(&conversation));
+        // A stopped entry can remain durable until the old owner completes its late decision.
         resume_first.send(()).unwrap();
 
         // Await the old owner's actual late decision. Merely observing its idle notification
@@ -3019,12 +3238,29 @@ mod tests {
         assert!(!app.journal.has_pending(&conversation));
         let events = app.store.load(&conversation).unwrap();
         let first_replied = events.iter().any(|event| {
-            event.sender == "gpt" && event.trigger.as_deref() == Some(first.id.as_str())
+            event.sender == "gpt"
+                && event.kind == "message"
+                && event.trigger.as_deref() == Some(first.id.as_str())
         });
         assert_eq!(first_replied, !stop_first);
-        assert_eq!(events.iter().filter(|event| event.sender == "gpt" && event.text.starts_with("Stopped ")).count(),
-            if stop_first { 2 } else { 1 });
-        assert!(!events.iter().any(|event| event.trigger.as_deref() == Some(second.id.as_str())));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.sender == "gpt" && event.text.starts_with("Stopped "))
+                .count(),
+            usize::from(stop_first) + usize::from(stop_replacement),
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.sender == "gpt"
+                        && event.kind == "message"
+                        && event.trigger.as_deref() == Some(second.id.as_str())
+                })
+                .count(),
+            usize::from(!stop_replacement),
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

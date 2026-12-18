@@ -77,6 +77,10 @@ pub struct Pending {
     /// restart resumes that budget rather than counting answers from earlier linked turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
+    /// Stop retired this worker, but its cursor must remain durable until the late-message scan
+    /// either installs a successor or proves that there is nothing left to recover.
+    #[serde(default)]
+    pub stopped: bool,
     /// Extra answers and their recipients granted during this turn, including those in flight.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub extra: HashMap<String, u32>,
@@ -97,7 +101,8 @@ impl Pending {
     pub fn new(conversation: &str, targets: Vec<String>, rounds: u32) -> Self {
         Pending {
             conversation: conversation.into(), targets, rounds, attempts: 0,
-            turn: uuid::Uuid::new_v4().to_string(), after: None, extra: HashMap::new(), pulled_in: 0,
+            turn: uuid::Uuid::new_v4().to_string(), after: None, stopped: false,
+            extra: HashMap::new(), pulled_in: 0,
             dispatches: HashMap::new(),
             dispatch_start: None,
             recorded_dispatches: HashMap::new(),
@@ -137,6 +142,9 @@ impl Pending {
     }
 
     fn inherit_recovery_scope(&mut self, previous: &Self) {
+        if previous.stopped {
+            return;
+        }
         self.dispatch_start = match (self.dispatch_start, previous.dispatch_start) {
             (Some(next), Some(previous)) => Some(next.min(previous)),
             (next, previous) => next.or(previous),
@@ -158,6 +166,7 @@ impl Pending {
         previous: Option<&Self>,
         accepts: impl Fn(&crate::store::Event, &str, bool) -> bool,
     ) -> bool {
+        let previous = previous.filter(|pending| !pending.stopped);
         if let Some(previous) = previous {
             self.inherit_recovery_scope(previous);
         }
@@ -318,11 +327,14 @@ impl Journal {
     }
 
     fn update<R: Default>(&self, f: impl FnOnce(&mut HashMap<String, Pending>) -> (R, bool)) -> R {
-        self.update_state(|state| f(&mut state.turns))
+        self.try_update(f).unwrap_or_default()
     }
 
-    fn update_state<R: Default>(&self, f: impl FnOnce(&mut JournalState) -> (R, bool)) -> R {
-        self.with_write_lock(|state| Ok(f(state))).unwrap_or_default()
+    fn try_update<R>(
+        &self,
+        f: impl FnOnce(&mut HashMap<String, Pending>) -> (R, bool),
+    ) -> std::io::Result<R> {
+        self.with_write_lock(|state| Ok(f(&mut state.turns)))
     }
 
     /// Read, validate and atomically replace the same state under both journal locks.
@@ -491,6 +503,44 @@ impl Journal {
         self.save_dispatches(conversation, turn, dispatches, true)
     }
 
+    /// Keep a stopped turn's entry with its late-scan cursor, so a crash or a failed successor
+    /// save can't lose requests that arrived after Stop. Returns whether the entry was saved.
+    pub(crate) fn mark_stopped(
+        &self,
+        conversation: &str,
+        turn: &str,
+        cursor: u64,
+    ) -> std::io::Result<bool> {
+        self.try_update(|items| {
+            match items
+                .get_mut(conversation)
+                .filter(|pending| pending.turn == turn)
+            {
+                Some(pending) => {
+                    pending.stopped = true;
+                    pending.after = Some(pending.after.map_or(cursor, |after| after.max(cursor)));
+                    (true, true)
+                }
+                None => (false, false),
+            }
+        })
+    }
+
+    /// Like `finish`, but keeps a stopped entry: its late-scan cursor outlives the worker.
+    pub(crate) fn finish_unstopped(&self, conversation: &str, turn: &str) {
+        self.update(|items| {
+            if items
+                .get(conversation)
+                .is_some_and(|pending| pending.turn == turn && !pending.stopped)
+            {
+                items.remove(conversation);
+                ((), true)
+            } else {
+                ((), false)
+            }
+        })
+    }
+
     fn save_dispatches(
         &self,
         conversation: &str,
@@ -546,18 +596,24 @@ impl Journal {
                 if let Some(hook) = hook { hook(); }
             }
             let (mut resume, mut give_up) = (Vec::new(), Vec::new());
+            let mut changed = false;
             for p in items.values_mut().filter(|p| take(p)) {
-                if p.attempts >= MAX_ATTEMPTS {
+                if p.stopped {
+                    // This is a late-message scan, not another attempt to run the stopped turn.
+                    // Its own capped retry loop keeps trying until storage accepts a successor.
+                    resume.push(p.clone());
+                } else if p.attempts >= MAX_ATTEMPTS {
                     give_up.push(p.clone());
+                    changed = true;
                 } else {
                     p.attempts += 1;
                     resume.push(p.clone());
+                    changed = true;
                 }
             }
             for p in &give_up {
                 items.remove(&p.conversation);
             }
-            let changed = !resume.is_empty() || !give_up.is_empty();
             ((resume, give_up), changed)
         })
     }
@@ -611,6 +667,29 @@ mod tests {
         assert_eq!(resume.len(), 1);
         assert!(give_up.is_empty());
         assert_eq!((resume[0].conversation.as_str(), resume[0].rounds, resume[0].attempts), ("c1", 3, 1));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_failed_stopped_cursor_write_leaves_the_previous_entry_intact() {
+        let path = temp();
+        let backup = path.with_extension("before-stopped-cursor");
+        let journal = Journal::load(path.clone());
+        let mut pending = Pending::new("c", vec!["gpt".into()], 1);
+        pending.after = Some(42);
+        journal.begin(pending.clone());
+
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(journal.mark_stopped("c", &pending.turn, 99).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        assert_eq!(journal.pending("c"), Some(pending.clone()));
+
+        assert!(journal.mark_stopped("c", &pending.turn, 99).unwrap());
+        let stopped = journal.pending("c").unwrap();
+        assert!(stopped.stopped);
+        assert_eq!(stopped.after, Some(99));
         let _ = std::fs::remove_file(path);
     }
 
