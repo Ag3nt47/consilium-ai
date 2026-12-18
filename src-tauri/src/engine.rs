@@ -548,11 +548,15 @@ impl Engine {
         };
         let text = text.as_str();
         let targets = self.addressed(targets, text);
-        if use_local_fallback && targets.is_empty()
-            && !prompt::mentions_other_computer(text, enrolled_peers)
-            && !self.has_linked_request_recipient(id, text, request_key, enrolled_peers)
-        {
-            return Err("No council AI is available to answer. Select an available AI and try again.".into());
+        if use_local_fallback && targets.is_empty() {
+            let linked_recipient = if request_key.is_some() {
+                self.has_linked_request_recipient(id, text, request_key, enrolled_peers)
+            } else {
+                prompt::mentions_other_computer(text, enrolled_peers)
+            };
+            if !linked_recipient {
+                return Err("No council AI is available to answer. Select an available AI and try again.".into());
+            }
         }
         let config = self.config.get();
         let all_members = targets.len() == config.members.len() && targets.iter().all(|id| config.members.contains(id));
@@ -4906,6 +4910,7 @@ mod tests {
             ("Denied: Continue remote work?", Some(key.as_str()), &[][..]),
             ("Denied: Continue remote work?", Some(key.as_str()), wrong_peers.as_slice()),
             ("Approved: unrelated request?", Some(key.as_str()), peers.as_slice()),
+            ("Approved: ask @gpt-fixture-enrolled-peer instead?", Some(key.as_str()), peers.as_slice()),
             ("Approved: Continue remote work?", Some(wrong_key.as_str()), peers.as_slice()),
             ("Approved: Continue remote work?", None, peers.as_slice()),
         ] {
