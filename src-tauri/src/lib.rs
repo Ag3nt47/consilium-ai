@@ -946,11 +946,12 @@ async fn send_message(
     interrupt: Option<bool>,
     attachments: Option<Vec<attach::Attachment>>,
     use_local_fallback: Option<bool>,
+    request_key: Option<String>,
 ) -> Result<Event, String> {
     // `interrupt` is accepted from older UIs and ignored: sending never interrupts.
     let _ = interrupt;
     state.engine.send_from_composer(
-        &id, &text, attachments.unwrap_or_default(), targets, rounds, use_local_fallback.unwrap_or(false),
+        &id, &text, attachments.unwrap_or_default(), targets, rounds, use_local_fallback.unwrap_or(false), request_key.as_deref(),
     )
 }
 

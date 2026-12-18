@@ -395,6 +395,17 @@ function requestKey(eventId: string, line: number): string {
   return `${eventId}:${line}`;
 }
 
+function requestResponseTargets(
+  events: ChatEvent[], key: string, requester: string, memberIds: readonly string[],
+  selected: { to: string[]; useLocalFallback: boolean },
+): { to: string[]; useLocalFallback: boolean } {
+  const eventId = key.slice(0, key.lastIndexOf(":"));
+  const linked = events.some((event) => event.id === eventId && !!event.via);
+  const direct = !linked && memberIds.includes(requester);
+  const to = direct ? [requester] : selected.to;
+  return { to, useLocalFallback: !direct && (selected.useLocalFallback || (linked && to.length === 0)) };
+}
+
 /**
  * Match each human button answer to the request cards that existed when it was sent.
  * Keeping event-specific keys means a later request with the same wording still gets fresh buttons.
@@ -3661,7 +3672,9 @@ export default function App() {
         (peers
           ? `Update request (also sent to ${peers} linked computer${peers === 1 ? "" : "s"}, which install any newer build they have or download): `
           : "Update request: ") +
-          "No update is staged. If a build is active, give its status. Otherwise use docs/UPGRADE_STATUS.md, the queue for all six upgrade documents. Check open PRs and agree on owners and file scope in one message. Prefer small app and token-efficiency tasks, and avoid duplicate builds. Record verification in the queue, integrate only after checks pass, then stage the appropriate UI or desktop update.",
+          "No update is staged. If a build is active, give its status. Otherwise finish existing Council-created work before choosing optional upgrades from the Settings ledger in docs/UPGRADE_STATUS.md. " +
+          "Continue work the user directly assigned and any prerequisites the Council identifies for it. " +
+          "Check open PRs and agree on owners and file scope in one message. Prefer small app and token-efficiency tasks, and avoid duplicate builds. Record verification in the queue, integrate only after checks pass, then stage the appropriate UI or desktop update.",
         members.map((member) => member.id),
         1,
       );
@@ -3932,10 +3945,8 @@ export default function App() {
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
       if (always) setCouncil(await api.saveApproval(request));
-      const selected = composerTargets();
-      const direct = members.some((member) => member.id === requester);
-      const to = direct ? [requester] : selected.to;
-      await api.send(current, decisionText(request, approved), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
+      const { to, useLocalFallback } = requestResponseTargets(events, key, requester, members.map((member) => member.id), composerTargets());
+      await api.send(current, decisionText(request, approved), to, composerRounds(), false, [], useLocalFallback, key);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -3954,10 +3965,8 @@ export default function App() {
     setError(null);
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
-      const selected = composerTargets();
-      const direct = members.some((member) => member.id === requester);
-      const to = direct ? [requester] : selected.to;
-      await api.send(current, responseText(request, response), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
+      const { to, useLocalFallback } = requestResponseTargets(events, key, requester, members.map((member) => member.id), composerTargets());
+      await api.send(current, responseText(request, response), to, composerRounds(), false, [], useLocalFallback, key);
     } catch (e) {
       setError(String(e));
       throw e;

@@ -415,6 +415,7 @@ impl Engine {
         self.send_via(id, text, attachments, targets, rounds, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_from_composer(
         self: &Arc<Self>,
         id: &str,
@@ -423,8 +424,10 @@ impl Engine {
         targets: Vec<String>,
         rounds: u32,
         use_local_fallback: bool,
+        request_key: Option<&str>,
     ) -> Result<Event, String> {
-        self.submit(id, text, attachments, targets, rounds, None, None, DeliveryContext::default(), use_local_fallback)
+        let peers = crate::link_handle().map(|link| link.enabled_peer_names()).unwrap_or_default();
+        self.submit(id, text, attachments, targets, rounds, None, None, DeliveryContext::default(), use_local_fallback, request_key, &peers)
     }
 
     pub fn send_via(
@@ -495,7 +498,35 @@ impl Engine {
         source_event: Option<&str>,
         context: DeliveryContext,
     ) -> Result<Event, String> {
-        self.submit(id, text, attachments, targets, rounds, via, source_event, context, false)
+        self.submit(id, text, attachments, targets, rounds, via, source_event, context, false, None, &[])
+    }
+
+    /// A request-card response can name its exact originating event instead of repeating an @handle.
+    /// Resolve its stored peer identity, not the requester's local AI name or the quoted text alone.
+    fn has_linked_request_recipient(&self, id: &str, text: &str, request_key: Option<&str>, peers: &[(String, String)]) -> bool {
+        if peers.is_empty() {
+            return false;
+        }
+        let Some((event_id, line)) = request_key.and_then(|key| key.rsplit_once(':')) else { return false };
+        let Ok(line) = line.parse::<usize>() else { return false };
+        let Some(decided) = crate::autocontinue::decided_request(text) else { return false };
+        let Ok(events) = self.store.load(id) else { return false };
+        let Some(event) = events.iter().find(|event| event.id == event_id) else { return false };
+        if event.sender == "human" || event.sender == council::CONSILIUM || !matches!(event.kind.as_str(), "message" | "error") {
+            return false;
+        }
+        let Some(computer) = event.via.as_deref() else { return false };
+        let request = event.text.lines().nth(line)
+            .and_then(|line| store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:"))
+            .map(str::trim);
+        if request != Some(decided) {
+            return false;
+        }
+        if let Some(source) = event.source_event.as_deref() {
+            return crate::peer_sync::source_parts(source).is_some_and(|(node, _)| peers.iter().any(|(id, _)| id == node));
+        }
+        // Old replicated messages may carry their paired computer's label but no source id.
+        prompt::names_enrolled_computer(computer, peers)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -510,6 +541,8 @@ impl Engine {
         source_event: Option<&str>,
         context: DeliveryContext,
         use_local_fallback: bool,
+        request_key: Option<&str>,
+        enrolled_peers: &[(String, String)],
     ) -> Result<Event, String> {
         if crate::peer_sync::is_mirror(id) {
             // Another computer owns this conversation: it records the message and answers.
@@ -552,6 +585,16 @@ impl Engine {
         };
         let text = text.as_str();
         let targets = self.addressed(targets, text);
+        if use_local_fallback && targets.is_empty() {
+            let linked_recipient = if request_key.is_some() {
+                self.has_linked_request_recipient(id, text, request_key, enrolled_peers)
+            } else {
+                prompt::mentions_other_computer(text, enrolled_peers)
+            };
+            if !linked_recipient {
+                return Err("No council AI is available to answer. Select an available AI and try again.".into());
+            }
+        }
         let config = self.config.get();
         let all_members = targets.len() == config.members.len() && targets.iter().all(|id| config.members.contains(id));
         let mixed_tiers = targets.iter().any(|id| agents::is_local_id(id))
@@ -3777,6 +3820,9 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(5), stopping).await.unwrap().unwrap());
         // The worker can still update the journal after releasing the turn lock.
         tokio::time::timeout(Duration::from_secs(5), turn_task).await.unwrap().unwrap();
+        // The join above proves the worker finished; separately wait for every owner-visible
+        // lock to settle before replacing the journal and simulating a fresh process.
+        until_idle(&[&app], &conversation).await;
         assert!(app.store.load(&conversation).unwrap().iter().any(|event| {
             event.sender == "gpt" && event.text.starts_with("Stopped ")
         }));
@@ -5037,6 +5083,85 @@ mod tests {
             ["roster-first"]
         );
         assert_eq!(select_tier_targets(&candidates, is_local, |_| false, &priority), candidates);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_automatic_composer_send_is_rejected_without_losing_manual_notes_or_mentions() {
+        let dir = std::env::temp_dir().join(format!("consilium-empty-council-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        let usage = crate::usage::Snapshot { at: store::now_ms(), ..Default::default() };
+        std::fs::write(dir.join("usage.json"), serde_json::to_vec(&usage).unwrap()).unwrap();
+        let (spawn, mut tasks) = tokio::sync::mpsc::unbounded_channel::<Task>();
+        let app = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(move |task| {
+            spawn.send(task).unwrap();
+        })).unwrap().with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+        let conversation = app.store.create("Council unavailable").unwrap().id;
+
+        // The Ask chips were removed automatically due to exhausted quota or local power.
+        for text in ["Please answer", "@claude please answer", "@gpt-unpaired-fixture please answer"] {
+            let error = app.send_from_composer(&conversation, text, vec![], vec![], 1, true, None).unwrap_err();
+            assert!(error.contains("No council AI is available"));
+        }
+        assert!(app.store.load(&conversation).unwrap().is_empty());
+        assert!(tasks.try_recv().is_err());
+
+        // A deliberately unaddressed human message remains a valid note.
+        let note = app.send_from_composer(&conversation, "Just a note", vec![], vec![], 1, false, None).unwrap();
+        assert!(note.to.is_empty());
+        assert_eq!(app.store.load(&conversation).unwrap().len(), 1);
+        assert!(tasks.try_recv().is_err());
+
+        // A qualified mention is eligible for the existing durable peer delivery only when its
+        // computer is enrolled and linking is enabled, even if no local AI can answer.
+        let peers = vec![("fixture-node".to_string(), "Fixture Enrolled Peer".to_string())];
+        assert!(app.submit(&conversation, "@gpt-unpaired-fixture please answer", vec![], vec![], 1, None, None,
+            DeliveryContext::default(), true, None, &peers).is_err());
+        let remote = "@gpt-fixture-enrolled-peer please answer";
+        let relayed = app.submit(&conversation, remote, vec![], vec![], 1, None, None,
+            DeliveryContext::default(), true, None, &peers).unwrap();
+        assert!(relayed.to.is_empty());
+        assert!(tasks.try_recv().is_err());
+
+        // A card response has no textual @handle. Its exact request line and stored peer source
+        // establish the remote recipient, regardless of whether the local roster has that AI.
+        let crate::store::ImportResult::Inserted(request) = app.store.import_once(
+            &conversation, "gpt", "message", vec![], "Result\nREQUEST: Continue remote work?\nREQUEST: Review linked result?",
+            Some("Fixture Enrolled Peer".into()), "ev:fixture-node/remote-request", None, || Ok(vec![]),
+        ).unwrap() else { panic!("fixture request was not imported") };
+        let key = format!("{}:1", request.id);
+        let wrong_key = format!("{}:0", request.id);
+        let wrong_peers = vec![("different-node".to_string(), "Fixture Enrolled Peer".to_string())];
+        let before = app.store.load(&conversation).unwrap().len();
+        for (text, request_key, enrolled) in [
+            ("Denied: Continue remote work?", Some(key.as_str()), &[][..]),
+            ("Denied: Continue remote work?", Some(key.as_str()), wrong_peers.as_slice()),
+            ("Approved: unrelated request?", Some(key.as_str()), peers.as_slice()),
+            ("Approved: ask @gpt-fixture-enrolled-peer instead?", Some(key.as_str()), peers.as_slice()),
+            ("Approved: Continue remote work?", Some(wrong_key.as_str()), peers.as_slice()),
+            ("Approved: Continue remote work?", None, peers.as_slice()),
+        ] {
+            assert!(app.submit(&conversation, text, vec![], vec![], 1, None, None,
+                DeliveryContext::default(), true, request_key, enrolled).unwrap_err().contains("No council AI is available"));
+        }
+        assert_eq!(app.store.load(&conversation).unwrap().len(), before);
+        let approval = app.submit(&conversation, "Approved: Continue remote work?", vec![], vec![], 1, None, None,
+            DeliveryContext::default(), true, Some(&key), &peers).unwrap();
+        assert!(approval.to.is_empty());
+        let response_key = format!("{}:2", request.id);
+        let response = app.submit(&conversation, "Response to request: Review linked result?\nUse the isolated fixture.",
+            vec![], vec![], 1, None, None, DeliveryContext::default(), true, Some(&response_key), &peers).unwrap();
+        assert!(response.to.is_empty());
+        assert!(tasks.try_recv().is_err());
+
+        // An explicit mention is resolved before the automatic recipient guard.
+        let ask = app.send_from_composer(&conversation, "@gpt please answer", vec![], vec![], 1, true, None).unwrap();
+        assert_eq!(ask.to, ["gpt"]);
+        let turn = tokio::spawn(tasks.try_recv().unwrap());
+        tokio::time::timeout(Duration::from_secs(5), turn).await.unwrap().unwrap();
+        let events = app.store.load(&conversation).unwrap();
+        assert!(events.iter().any(|event| event.sender == "gpt" && event.trigger.as_deref() == Some(ask.id.as_str())));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
 }
