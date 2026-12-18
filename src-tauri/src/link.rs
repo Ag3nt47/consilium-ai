@@ -61,7 +61,10 @@ const PAIR_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIR_TTL_MS: u64 = 5 * 60 * 1000;
 const PAIR_ATTEMPTS: u32 = 3;
 const LINE_LIMIT: usize = 3 * 1024 * 1024;
-const OUTBOX_LIMIT: usize = 2000;
+/// Reliable packets queued per paired computer before new sends are refused. Session-scoped
+/// chat sync frames are dropped at each new session, so this holds real messages, task pages
+/// and files: room for a long outage or a newly paired computer's catch-up.
+const OUTBOX_LIMIT: usize = 5000;
 /// Unacknowledged reliable packets allowed on the wire per session; each ack releases the next.
 const SEND_WINDOW: usize = 64;
 /// If no ack arrives for this long, the in-flight set is cleared and the oldest packets resent.
@@ -521,6 +524,16 @@ pub fn answers_signal(me: SignalCandidate, others: &[SignalCandidate]) -> bool {
         me.1 > active || (me.1 == active && me.0 < id)
     })
 }
+/// `answers_signal` over the connected, Signal-running peers in `peers`.
+fn answers_signal_from(cfg: &LinkConfig, peers: &HashMap<String, PeerState>) -> bool {
+    let fresh = now_ms().saturating_sub(DEAD_AFTER_MS);
+    let others: Vec<SignalCandidate> = peers
+        .iter()
+        .filter(|(_, s)| s.tx.is_some() && s.signal_on && s.last_seen_ms >= fresh)
+        .map(|(id, s)| (id.as_str(), s.active_ms))
+        .collect();
+    answers_signal((cfg.node_id.as_str(), LOCAL_ACTIVE_MS.load(Ordering::SeqCst)), &others)
+}
 /// The higher node id dials too once its peer has been unreachable this long.
 const BACKUP_DIAL_AFTER_MS: u64 = 2_500;
 const PAIR_ID: &[u8] = b"consilium-link-pair-v1";
@@ -745,6 +758,18 @@ struct PeerState {
 }
 
 impl PeerState {
+    /// Drops queued chat reconciliation frames left from an earlier session. They answer one
+    /// session's probe, and the receiver ignores them once that session ends, so replaying them
+    /// only fills the reliable queue: a stalled link once filled all 2000 slots with them and
+    /// then refused every new chat. A new session starts its reconciliation over.
+    fn drop_stale_reconcile_frames(&mut self) -> usize {
+        let before = self.outbox.len();
+        self.outbox.retain(|p| p.kind != PacketKind::Chat || !crate::peer_sync::is_reconcile_frame(&p.payload));
+        let dropped = before - self.outbox.len();
+        if dropped > 0 { self.outbox_dirty = true; }
+        dropped
+    }
+
     /// Sends the oldest outbox packets not yet in flight, re-stamped so they are still fresh,
     /// until `SEND_WINDOW` await acks. Bounds how far a heartbeat can sit behind replayed
     /// frames when the peer reads slowly (#1666).
@@ -924,6 +949,8 @@ struct Inner {
     port: u16,
     seq: AtomicU64,
     running: Mutex<Option<CancellationToken>>,
+    /// Counts link starts; changed under the `running` lock so readers see it with the token.
+    run: AtomicU64,
     error: Mutex<Option<String>>,
     wake_dial: Notify,
     stress_test_lock: Arc<tokio::sync::Mutex<()>>,
@@ -980,6 +1007,14 @@ pub struct DeliveryHealth {
     pub pending: usize,
     pub oldest_age_ms: u64,
     pub last_completed_ms: u64,
+}
+
+/// One stable prefix of the durable inbox. Packets that arrive after `through` are compacted
+/// separately, so startup replay never has to read the old multi-megabyte prefix a second time.
+pub(crate) struct InboxSnapshot {
+    pub(crate) packets: Vec<PeerPacket>,
+    through: u64,
+    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1081,6 +1116,7 @@ impl Link {
             port,
             seq: AtomicU64::new(now_ms()),
             running: Mutex::new(None),
+            run: AtomicU64::new(0),
             error: Mutex::new(None),
             wake_dial: Notify::new(),
             stress_test_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1121,6 +1157,7 @@ impl Link {
             }
             let token = CancellationToken::new();
             *running = Some(token.clone());
+            self.0.run.fetch_add(1, Ordering::SeqCst);
             token
         };
         // Bind now, so a pairing code is only shown once the other computer can actually reach us.
@@ -1215,13 +1252,7 @@ impl Link {
             return true;
         }
         let peers = self.0.peers.lock().unwrap();
-        let fresh = now_ms().saturating_sub(DEAD_AFTER_MS);
-        let others: Vec<SignalCandidate> = peers
-            .iter()
-            .filter(|(_, s)| s.tx.is_some() && s.signal_on && s.last_seen_ms >= fresh)
-            .map(|(id, s)| (id.as_str(), s.active_ms))
-            .collect();
-        answers_signal((cfg.node_id.as_str(), LOCAL_ACTIVE_MS.load(Ordering::SeqCst)), &others)
+        answers_signal_from(&cfg, &peers)
     }
 
     pub fn signal_relay_status(&self) -> SignalRelayStatus {
@@ -1339,6 +1370,70 @@ impl Link {
             result.valid_for_ms = candidates.iter().map(|(_, remaining)| remaining.as_millis() as u64).min().unwrap_or(0);
         }
         (result, down)
+    }
+
+    /// The hive mind as Signal reports it: whether the link is on, this computer's name, and
+    /// each paired computer's nickname and whether it is connected right now.
+    pub(crate) fn hive_snapshot(&self) -> crate::signal_hive::Snapshot {
+        self.hive_snapshot_and_responder().0
+    }
+
+    /// The hive snapshot and whether this computer answers Signal, read under the same locks,
+    /// so a switch-off or handover can't land between the two readings.
+    pub(crate) fn hive_snapshot_and_responder(&self) -> (crate::signal_hive::Snapshot, bool) {
+        self.hive_reading(|| {})
+    }
+
+    /// The running token is read first. A switch-off (or off-and-on) landing after that read
+    /// cancels it, so the check after the peers are read reports the link off instead of pairing
+    /// "link on" with sessions `stop()` already cleared. The config and peer sessions are then
+    /// read together under the config-to-peers lock order `unpair` uses, so an unpair can't land
+    /// between them and leave a removed computer listed as disconnected. `between` lets tests
+    /// land a switch-off or unpair right after the token read.
+    fn hive_reading(&self, between: impl FnOnce()) -> (crate::signal_hive::Snapshot, bool) {
+        let (token, run) = {
+            let running = self.0.running.lock().unwrap();
+            (running.clone().filter(|token| !token.is_cancelled()), self.0.run.load(Ordering::SeqCst))
+        };
+        between();
+        let (mut snap, mut answers) = {
+            let cfg = self.0.cfg.lock().unwrap();
+            let states = self.0.peers.lock().unwrap();
+            Self::hive_reading_from(&cfg, &states, token.is_some(), run)
+        };
+        let still_on = token.as_ref().is_some_and(|token| !token.is_cancelled()) && self.0.cfg.lock().unwrap().enabled;
+        if snap.enabled && !still_on {
+            snap.enabled = false;
+            answers = true;
+        }
+        (snap, answers)
+    }
+
+    fn hive_reading_from(
+        cfg: &LinkConfig,
+        states: &HashMap<String, PeerState>,
+        running: bool,
+        run: u64,
+    ) -> (crate::signal_hive::Snapshot, bool) {
+        let answers = !cfg.enabled || answers_signal_from(cfg, states);
+        let named: Vec<(String, String)> = cfg.peers.iter().map(|p| (p.node_id.clone(), p.name.clone())).collect();
+        let snap = crate::signal_hive::Snapshot {
+            enabled: cfg.enabled && running,
+            me: cfg.name.clone(),
+            members: cfg
+                .peers
+                .iter()
+                .map(|peer| crate::signal_hive::Member {
+                    id: peer.node_id.clone(),
+                    name: nickname(&peer.node_id, &named),
+                    connected: states.get(&peer.node_id).is_some_and(|state| state.tx.is_some()),
+                    queued: states.get(&peer.node_id).map_or(0, |state| state.outbox.len()),
+                })
+                .collect(),
+            queue_limit: OUTBOX_LIMIT,
+            run,
+        };
+        (snap, answers)
     }
 
     pub(crate) fn connected_peer_ids(&self) -> Vec<String> {
@@ -2180,44 +2275,86 @@ impl Link {
     /// Packets received from paired computers, oldest first, each id once. Durable: written
     /// before the sender was told it arrived.
     pub fn inbox(&self) -> Vec<PeerPacket> {
-        let text = std::fs::read_to_string(&self.0.inbox_path).unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
-        text.lines()
-            .filter_map(|l| serde_json::from_str::<PeerPacket>(l).ok())
-            .filter(|p| seen.insert(p.id.clone()))
-            .collect()
+        self.inbox_snapshot().packets
     }
 
-    /// Keeps only the inbox packets `keep` accepts, so filed ones aren't re-read at every start.
-    /// Runs under the inbox writer's lock and leaves the file intact on read or decode errors.
-    pub fn retain_inbox(&self, keep: impl Fn(&PeerPacket) -> bool) -> Result<usize, String> {
+    /// Captures the inbox prefix offered to startup replay. The writer lock makes `through` a
+    /// stable boundary; live arrivals append after it and do not make compaction rescan the prefix.
+    pub(crate) fn inbox_snapshot(&self) -> InboxSnapshot {
         let _writing = self.0.inbox_write.lock().unwrap();
-        // Unlike replay's best-effort read, compaction must account for every record before
-        // replacing the only local copy of packets the peer considers delivered.
-        let text = match std::fs::read_to_string(&self.0.inbox_path) {
-            Ok(text) => text,
+        let bytes = match std::fs::read(&self.0.inbox_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return InboxSnapshot {
+                packets: vec![],
+                through: 0,
+                error: Some(format!("could not read peer inbox: {error}")),
+            },
+        };
+        let through = bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |index| index + 1);
+        let mut seen = std::collections::HashSet::new();
+        let mut packets = Vec::new();
+        let mut malformed = 0;
+        for line in bytes[..through].split(|byte| *byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            match serde_json::from_slice::<PeerPacket>(line) {
+                Ok(packet) if seen.insert(packet.id.clone()) => packets.push(packet),
+                Ok(_) => {}
+                Err(_) => malformed += 1,
+            }
+        }
+        let error = (malformed > 0).then(|| {
+            format!("peer inbox contains {malformed} unreadable record(s) in the replay prefix; original retained")
+        });
+        InboxSnapshot { packets, through: through as u64, error }
+    }
+
+    /// Removes the successfully replayed prefix while preserving failed packets and every packet
+    /// appended after the snapshot. Only that new tail is read again. A decode error leaves the
+    /// entire inbox available for recovery, including packets the peer considers delivered.
+    pub(crate) fn retain_inbox_snapshot(
+        &self,
+        snapshot: InboxSnapshot,
+        failed: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        if let Some(error) = snapshot.error { return Err(error); }
+        let _writing = self.0.inbox_write.lock().unwrap();
+        let mut file = match std::fs::File::open(&self.0.inbox_path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(format!("could not read peer inbox: {error}")),
         };
+        let length = file.metadata().map_err(|error| format!("could not inspect peer inbox: {error}"))?.len();
+        if length < snapshot.through {
+            return Err("peer inbox changed before replay compaction".into());
+        }
+        file.seek(SeekFrom::Start(snapshot.through)).map_err(|error| error.to_string())?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).map_err(|error| format!("could not read peer inbox tail: {error}"))?;
+        let offered: std::collections::HashSet<String> =
+            snapshot.packets.iter().map(|packet| packet.id.clone()).collect();
         let mut seen = std::collections::HashSet::new();
         let mut kept = Vec::new();
-        let mut n = 0;
-        for (index, line) in text.lines().enumerate() {
-            // Replay skips blank lines too; they hold no packet and must not block compaction.
-            if line.trim().is_empty() {
-                continue;
+        let mut count = 0;
+        for packet in snapshot.packets.into_iter().filter(|packet| failed.contains(&packet.id)) {
+            if seen.insert(packet.id.clone()) {
+                kept.extend(serde_json::to_vec(&packet).map_err(|error| error.to_string())?);
+                kept.push(b'\n');
+                count += 1;
             }
-            let packet: PeerPacket = serde_json::from_str(line)
-                .map_err(|error| format!("invalid peer inbox record at line {}: {error}", index + 1))?;
-            if !seen.insert(packet.id.clone()) || !keep(&packet) {
-                continue;
+        }
+        for line in tail.split(|byte| *byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            let packet = serde_json::from_slice::<PeerPacket>(line)
+                .map_err(|error| format!("peer inbox tail contains an unreadable record; original retained: {error}"))?;
+            if !offered.contains(&packet.id) && seen.insert(packet.id.clone()) {
+                kept.extend(serde_json::to_vec(&packet).map_err(|error| error.to_string())?);
+                kept.push(b'\n');
+                count += 1;
             }
-            kept.extend(serde_json::to_vec(&packet).map_err(|e| e.to_string())?);
-            kept.push(b'\n');
-            n += 1;
         }
         write_private_whole(&self.0.inbox_path, &kept)?;
-        Ok(n)
+        Ok(count)
     }
     /// Saves the outbox if acks changed it since the last save; keeps it dirty on failure so the next beat retries.
     fn flush_outbox(&self, node_id: &str) {
@@ -2772,6 +2909,10 @@ impl Link {
             s.work_reported = None;
             s.reset_signal_report();
             s.bluetooth_advertisement = None;
+            let stale = s.drop_stale_reconcile_frames();
+            if stale > 0 {
+                eprintln!("link: dropped {stale} chat sync frames for {} from an earlier session", peer.node_id);
+            }
             // Re-send the oldest unacknowledged packets; each ack releases the next (#1666).
             s.in_flight.clear();
             s.window_moved_ms = now_ms();
@@ -3742,6 +3883,90 @@ mod tests {
     }
 
     #[test]
+    fn the_hive_snapshot_and_responder_come_from_one_reading() {
+        let dir = std::env::temp_dir().join(format!("link-hive-responder-{}", uuid::Uuid::new_v4()));
+        let link = Link::open(&dir, free_port(), Arc::new(|_: &PeerPacket| Ok(()))).unwrap();
+        let id = "zz-busier-peer".to_string();
+        {
+            let mut cfg = link.0.cfg.lock().unwrap();
+            cfg.enabled = true;
+            cfg.peers.push(Peer {
+                node_id: id.clone(), name: "Mac".into(), key: "42".repeat(32), addrs: vec!["127.0.0.1:8470".into()],
+            });
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        link.0.peers.lock().unwrap().insert(id.clone(), PeerState {
+            tx: Some(tx), signal_on: true, last_seen_ms: now_ms(), active_ms: u64::MAX,
+            ..Default::default()
+        });
+        let (snap, answers) = link.hive_snapshot_and_responder();
+        assert!(snap.members[0].connected);
+        assert!(!answers, "a connected peer used more recently answers Signal");
+        assert_eq!(answers, link.answers_signal());
+
+        // Switched off: the same reading reports the link off and this computer answering,
+        // never a stale "follower" beside a connected member.
+        link.0.cfg.lock().unwrap().enabled = false;
+        let (snap, answers) = link.hive_snapshot_and_responder();
+        assert!(!snap.enabled);
+        assert!(answers);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_switch_off_between_the_hive_reads_reports_the_link_off() {
+        let dir = std::env::temp_dir().join(format!("link-hive-switch-off-{}", uuid::Uuid::new_v4()));
+        let link = Link::open(&dir, free_port(), Arc::new(|_: &PeerPacket| Ok(()))).unwrap();
+        let id = "zz-mac".to_string();
+        {
+            let mut cfg = link.0.cfg.lock().unwrap();
+            cfg.enabled = true;
+            cfg.peers.push(Peer {
+                node_id: id.clone(), name: "Mac".into(), key: "42".repeat(32), addrs: vec!["127.0.0.1:8470".into()],
+            });
+        }
+        *link.0.running.lock().unwrap() = Some(CancellationToken::new());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        link.0.peers.lock().unwrap().insert(id.clone(), PeerState {
+            tx: Some(tx), signal_on: true, last_seen_ms: now_ms(), active_ms: u64::MAX,
+            ..Default::default()
+        });
+        let (snap, _) = link.hive_snapshot_and_responder();
+        assert!(snap.enabled && snap.members[0].connected, "the Mac's reconnect is visible");
+
+        // Switched off after the enabled flag and running token were read but before the peers
+        // were: the reading must not pair "link on" with the sessions stop() just cleared.
+        let (snap, answers) = link.hive_reading(|| {
+            link.0.cfg.lock().unwrap().enabled = false;
+            link.stop();
+        });
+        assert!(!snap.members[0].connected, "stop() cleared the Mac's session");
+        assert!(!snap.enabled, "a cleared session is never reported as a disconnect while the link is on");
+        assert!(answers);
+
+        // Off and straight back on between the reads: the first token was cancelled, so the
+        // reading still reports the switch-off rather than a disconnect.
+        link.0.cfg.lock().unwrap().enabled = true;
+        *link.0.running.lock().unwrap() = Some(CancellationToken::new());
+        let (snap, _) = link.hive_reading(|| {
+            link.stop();
+            *link.0.running.lock().unwrap() = Some(CancellationToken::new());
+        });
+        assert!(!snap.enabled);
+
+        // Unpaired right after the token read: the config and sessions are read together, so the
+        // Mac is gone from both rather than listed as a disconnected member.
+        let (tx, _rx2) = mpsc::unbounded_channel();
+        link.0.peers.lock().unwrap().insert(id.clone(), PeerState {
+            tx: Some(tx), signal_on: true, last_seen_ms: now_ms(), active_ms: u64::MAX,
+            ..Default::default()
+        });
+        let (snap, _) = link.hive_reading(|| link.unpair(&id).unwrap());
+        assert!(snap.members.is_empty(), "an unpaired computer is never reported as disconnected");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_ai_handshake_checks_both_directions() {
         set_council(vec!["claude".into(), "gemini".into()]);
         // The Mac's Claude has read our Claude; our Gemini has read the Mac's Claude.
@@ -4187,75 +4412,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn retain_inbox_drops_filed_packets() {
-        let dir = std::env::temp_dir().join(format!("link-retain-{}", uuid::Uuid::new_v4()));
-        let (link, _) = node(&dir, "retain");
-        let make = |id: &str| PeerPacket {
-            version: 1,
-            id: id.into(),
-            node_id: "node-x".into(),
-            timestamp_ms: 0,
-            kind: PacketKind::Chat,
-            seq: 0,
-            payload: json!({}),
-            payload_sha256: String::new(),
-            mac: String::new(),
-        };
-        let (first, second) = (make(&uuid::Uuid::new_v4().to_string()), make(&uuid::Uuid::new_v4().to_string()));
-        link.append_inbox(&first).unwrap();
-        link.append_inbox(&second).unwrap();
-        assert_eq!(link.retain_inbox(|p| p.id == second.id).unwrap(), 1);
-        assert_eq!(link.inbox(), vec![second.clone()]);
-        link.append_inbox(&first).unwrap();
-        assert_eq!(link.inbox(), vec![second, first], "appending still works after a trim");
+    #[test]
+    fn snapshot_compaction_keeps_failures_and_valid_new_tail_records() {
+        let dir = std::env::temp_dir().join(format!("link-snapshot-retain-{}", uuid::Uuid::new_v4()));
+        let (link, _) = node(&dir, "snapshot-retain");
+        let make = |text: &str, seq| PeerPacket::signed(
+            "node-peer", now_ms(), PacketKind::Chat, seq, json!({"text": text}), &[9; 32],
+        ).unwrap();
+        let (filed, failed, late) = (make("filed", 1), make("failed", 2), make("late", 3));
+        link.append_inbox(&filed).unwrap();
+        link.append_inbox(&failed).unwrap();
+        let snapshot = link.inbox_snapshot();
+        link.append_inbox(&filed).unwrap();
+        link.append_inbox(&late).unwrap();
+        let failures = std::collections::HashSet::from([failed.id.clone()]);
+
+        assert_eq!(link.retain_inbox_snapshot(snapshot, &failures).unwrap(), 2);
+        assert_eq!(link.inbox(), vec![failed, late],
+            "the filed packet is removed, including duplicate late arrivals");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn retain_inbox_preserves_malformed_records_and_invalid_utf8() {
-        let temp = std::env::temp_dir().canonicalize().unwrap();
-        let dir = temp.join(format!("link-retain-invalid-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        assert_eq!(dir.parent(), Some(temp.as_path()));
-        let (link, _) = node(&dir, "retain-invalid");
-        let packet =
-            PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, 1, json!({"text": "one"}), &[9; 32])
-                .unwrap();
-        link.append_inbox(&packet).unwrap();
-        let path = &link.0.inbox_path;
-        let valid = std::fs::read(path).unwrap();
-        for (invalid, expected_error) in [
-            (b"{\"invalid\"}\n".as_slice(), "invalid peer inbox record at line 2"),
-            (b"\xff\n".as_slice(), "could not read peer inbox"),
-        ] {
-            let mut original = valid.clone();
-            original.extend_from_slice(invalid);
-            std::fs::write(path, &original).unwrap();
-            assert!(link.retain_inbox(|_| false).unwrap_err().contains(expected_error));
-            assert_eq!(std::fs::read(path).unwrap(), original);
-        }
-        drop(link);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn retain_inbox_skips_blank_lines() {
+    fn snapshot_compaction_leaves_the_inbox_unchanged_if_any_record_cannot_be_decoded() {
         use std::io::Write as _;
-        let temp = std::env::temp_dir().canonicalize().unwrap();
-        let dir = temp.join(format!("link-retain-blank-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let (link, _) = node(&dir, "retain-blank");
-        let packet =
-            PeerPacket::signed("node-peer", now_ms(), PacketKind::Chat, 1, json!({"text": "one"}), &[9; 32])
-                .unwrap();
-        link.append_inbox(&packet).unwrap();
-        std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap().write_all(b"\n  \n").unwrap();
-        assert_eq!(link.retain_inbox(|_| true).unwrap(), 1, "blank lines do not block compaction");
-        assert_eq!(link.inbox(), vec![packet]);
-        drop(link);
-        let _ = std::fs::remove_dir_all(&dir);
+
+        for corrupt_prefix in [true, false] {
+            let dir = std::env::temp_dir().join(format!("link-snapshot-corrupt-{}", uuid::Uuid::new_v4()));
+            let (link, _) = node(&dir, "snapshot-corrupt");
+            let packet = PeerPacket::signed(
+                "node-peer", now_ms(), PacketKind::Chat, 1, json!({"text": "filed"}), &[9; 32],
+            ).unwrap();
+            link.append_inbox(&packet).unwrap();
+            let write_corruption = || {
+                std::fs::OpenOptions::new().append(true).open(&link.0.inbox_path).unwrap()
+                    .write_all(b"\xff\n").unwrap();
+            };
+            if corrupt_prefix { write_corruption(); }
+            let snapshot = link.inbox_snapshot();
+            assert_eq!(snapshot.packets, vec![packet]);
+            if !corrupt_prefix { write_corruption(); }
+            let original = std::fs::read(&link.0.inbox_path).unwrap();
+            assert!(link.retain_inbox_snapshot(snapshot, &Default::default()).is_err());
+            assert_eq!(std::fs::read(&link.0.inbox_path).unwrap(), original);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     pub(super) fn node(dir: &Path, name: &str) -> (Link, Arc<Mutex<Vec<PeerPacket>>>) {
@@ -5325,5 +5526,29 @@ mod window_tests {
         let next = s.outbox.iter().find(|p| p.seq == 65).unwrap();
         assert!(s.in_flight.contains(&next.id));
         assert_eq!(s.in_flight.len(), SEND_WINDOW);
+    }
+
+    #[test]
+    fn a_new_session_drops_only_stale_chat_sync_frames() {
+        let key = window_test_key();
+        let mut s = PeerState::default();
+        let payloads = [
+            json!({ "kind": "chat_sync_request", "conversation": "c", "request": "r1" }),
+            json!({ "kind": "message", "text": "keep me" }),
+            json!({ "kind": "chat_sync_probe", "conversation": "c" }),
+            json!({ "kind": "chat_sync_ack", "conversation": "c" }),
+            json!({ "kind": "chat_sync_page", "conversation": "c" }),
+            json!({ "kind": "network_tasks_v2" }),
+        ];
+        for (seq, payload) in payloads.into_iter().enumerate() {
+            s.outbox.push_back(PeerPacket::signed("mac-host", now_ms(), PacketKind::Chat, seq as u64, payload, &key).unwrap());
+        }
+        assert_eq!(s.drop_stale_reconcile_frames(), 4);
+        let kept: Vec<_> = s.outbox.iter().map(|p| p.payload["kind"].as_str().unwrap().to_string()).collect();
+        assert_eq!(kept, ["message", "network_tasks_v2"]);
+        assert!(s.outbox_dirty, "the trimmed queue is saved on the next beat");
+        s.outbox_dirty = false;
+        assert_eq!(s.drop_stale_reconcile_frames(), 0);
+        assert!(!s.outbox_dirty);
     }
 }

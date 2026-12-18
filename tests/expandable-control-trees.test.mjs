@@ -15,9 +15,14 @@ test("each task row expands into nested task actions", () => {
   assert.doesNotMatch(tasks, /className="task-assign"/);
 });
 
-test("each council card has one accessible folder control that opens its three actions", () => {
+test("the member name and card hover open the same settings and keep the three controls", () => {
   assert.match(app, /function CouncilControlTree/);
-  assert.match(app, /aria-label={`Open actions for \$\{agent\.name\}`}/);
+  assert.match(app, /className="council-name-trigger"\s+aria-label=/);
+  assert.match(app, /addEventListener\("pointerenter", enter\)/);
+  assert.match(app, /setTimeout\(close, FOLDER_HOVER_CLOSE_MS\)/);
+  assert.match(app, /if \(event\.pointerType === "touch"\) return/);
+  assert.match(app, /key !== "Escape" \|\| pickerOpen/);
+  assert.doesNotMatch(app, /council-control-trigger|council-control-folder/);
   assert.match(app, /className="council-control-panel folder-panel"/);
   assert.match(app, /className="council-control-action power"/);
   assert.match(app, /className="council-control-action model-picker-btn"/);
@@ -28,5 +33,8 @@ test("expanded task and council controls use connected tree styling", () => {
   assert.match(css, /\.task-tree-children::before/);
   assert.match(css, /\.task-tree-branch-children::before/);
   assert.match(css, /\.folder-panel\.council-control-panel/);
+  assert.match(css, /\.council-control-popover::before \{[^}]*animation: chooser-link-side/);
+  assert.match(css, /animation: council-panel-open/);
+  assert.match(css, /prefers-reduced-motion: reduce\) \{\s*\.folder-panel\.council-control-panel, \.council-control-popover::before \{ animation: none/);
   assert.match(css, /\.council-control-list \{ display: grid/);
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CARD_WRITING_STEP_MS, cardWritingFrames } from "../src/card-writing.ts";
+import { CARD_WRITING_STEP_MS, cardWritingFrames } from "../src/card-writing.mjs";
 
 test("card writing has its own 31 ms cadence with at most 18 frames", () => {
   const text = "command and files ".repeat(40);
