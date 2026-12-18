@@ -20,6 +20,7 @@ pub mod cli;
 pub mod escalation;
 mod config;
 mod customai;
+pub mod auto_power;
 mod council;
 #[cfg(windows)]
 mod crash_guardian;
