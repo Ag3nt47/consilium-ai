@@ -3,7 +3,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, IN_APP, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
-import { completeScopedWorkspaceSave, openScopedWorkspaceFile, reconcileWorkspaceSave, workspacePreviewUrl } from "./project-workspace-actions.mjs";
+import { completeScopedWorkspaceSave, openScopedWorkspaceFile, reconcileWorkspaceSave, stageScopedWorkspaceDraft, workspacePreviewUrl } from "./project-workspace-actions.mjs";
 import {
   applyWorkspaceEvents,
   closeWorkspacePane,
@@ -51,11 +51,13 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
 }
 
 function previewDocument(preview: ProjectWorkspacePreview, content = preview.content): string | null {
-  if (preview.kind !== "markdown") return null;
+  // The browser demo can render synthetic HTML passively, without a native project token.
+  // Desktop HTML always uses the isolated custom protocol, including unsaved drafts.
+  if (preview.kind !== "markdown" && (preview.kind !== "html" || IN_APP)) return null;
   const material: MaterialDocument = {
     version: 1,
     title: preview.name,
-    format: "markdown",
+    format: preview.kind === "html" ? "html" : "markdown",
     content,
     height: 640,
     filename: preview.name,
@@ -63,22 +65,13 @@ function previewDocument(preview: ProjectWorkspacePreview, content = preview.con
   return materialPreviewDocument(material);
 }
 
-const EDITOR_HTML_CSP = "default-src 'none'; img-src consilium-workspace: http://consilium-workspace.localhost data: blob:; style-src consilium-workspace: http://consilium-workspace.localhost 'unsafe-inline'; script-src consilium-workspace: http://consilium-workspace.localhost 'unsafe-inline'; font-src consilium-workspace: http://consilium-workspace.localhost data:; media-src consilium-workspace: http://consilium-workspace.localhost data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri consilium-workspace: http://consilium-workspace.localhost";
-
-function escapeAttribute(value: string) {
-  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
-}
-
-/** Builds the unsaved HTML preview inside a sandbox, retaining only project-local relative assets. */
-function htmlEditorDocument(content: string, previewUrl: string) {
-  const url = previewUrl.split(/[?#]/, 1)[0] ?? "";
-  const base = url.includes("/") ? url.slice(0, url.lastIndexOf("/") + 1) : url;
-  const guard = `<meta http-equiv="Content-Security-Policy" content="${EDITOR_HTML_CSP}"><meta name="referrer" content="no-referrer"><base href="${escapeAttribute(base)}">`;
-  const lower = content.toLowerCase();
-  const head = lower.indexOf("<head");
-  const end = head >= 0 ? lower.indexOf(">", head) : -1;
-  return end >= 0 ? `${content.slice(0, end + 1)}${guard}${content.slice(end + 1)}` : `${guard}${content}`;
-}
+type HtmlDraftRequest = {
+  conversation: string;
+  path: string;
+  root: string;
+  token: string;
+  content: string;
+};
 
 function ownerName(id: string, agents: readonly AgentInfo[]) {
   if (id === "human") return "You";
@@ -100,6 +93,7 @@ function WorkspacePreview({
   root,
   pane,
   eco,
+  hidden,
   onResolved,
   onObserved,
   onSaved,
@@ -108,6 +102,7 @@ function WorkspacePreview({
   root: string;
   pane: WorkspacePane;
   eco: boolean;
+  hidden: boolean;
   onResolved: (requested: string, resolved: string) => void;
   onObserved: (path: string, revision: string, observedAt: number) => void;
   onSaved: (path: string, revision: string, changedAt: number) => void;
@@ -124,10 +119,13 @@ function WorkspacePreview({
   const [conflict, setConflict] = useState<ProjectWorkspacePreview | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [view, setView] = useState<"source" | "split" | "preview" | "compare">("split");
+  const [htmlDraft, setHtmlDraft] = useState<{ request: HtmlDraftRequest; nonce: string } | null>(null);
+  const [htmlDraftError, setHtmlDraftError] = useState<string | null>(null);
   const dirtyRef = useRef(false);
   const draftRef = useRef("");
   const baseRevisionRef = useRef("");
   const editorScope = useRef<{ conversation: string; root: string; path: string } | null>(null);
+  const draftGeneration = useRef<HtmlDraftRequest | null>(null);
 
   useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
   useEffect(() => { baseRevisionRef.current = baseRevision; }, [baseRevision]);
@@ -173,7 +171,8 @@ function WorkspacePreview({
         if (!isCurrent()) return;
         if (next.path !== pane.path) onResolved(pane.path, next.path);
         onObserved(next.path, next.file_revision, Date.now());
-        setPreview((current) => current?.revision === next.revision && current.path === next.path ? current : next);
+        setPreview((current) => current?.revision === next.revision && current.path === next.path
+          && current.url === next.url && current.workspace_root === next.workspace_root ? current : next);
         if (!dirtyRef.current) {
           setDraft(next.content);
           draftRef.current = next.content;
@@ -271,19 +270,41 @@ function WorkspacePreview({
   };
 
   const editable = preview?.kind === "html" || preview?.kind === "markdown";
-  const htmlPreviewUrl = preview?.kind === "html" && preview.url
-    ? workspacePreviewUrl(
-      IN_APP ? convertFileSrc("", "consilium-workspace") : "consilium-workspace://localhost",
-      preview.url,
-      preview.revision,
-    )
-    : "";
-  const liveDocument = useMemo(() => {
-    if (!preview || !editable) return null;
-    return preview.kind === "html"
-      ? htmlEditorDocument(renderedDraft, htmlPreviewUrl)
-      : previewDocument(preview, renderedDraft);
-  }, [editable, htmlPreviewUrl, preview, renderedDraft]);
+  const showPreview = view === "preview" || view === "split";
+  const htmlRoute = preview?.kind === "html" ? preview.url : null;
+  const previewRoot = preview?.workspace_root;
+  const previewPath = preview?.path;
+  const previewContent = preview?.content;
+  const draftRequest = useMemo<HtmlDraftRequest | null>(() => {
+    if (!IN_APP || hidden || !showPreview || !htmlRoute || !previewRoot || previewPath !== pane.path || renderedDraft === previewContent) return null;
+    return { conversation, path: pane.path, root: previewRoot, token: htmlRoute.split("/")[0], content: renderedDraft };
+  }, [conversation, root, pane.path, hidden, showPreview, htmlRoute, previewRoot, previewPath, previewContent, renderedDraft]);
+
+  useLayoutEffect(() => {
+    draftGeneration.current = draftRequest;
+    return () => {
+      if (draftGeneration.current === draftRequest) draftGeneration.current = null;
+    };
+  }, [draftRequest]);
+
+  useEffect(() => {
+    setHtmlDraft(null);
+    setHtmlDraftError(null);
+    const scope = editorScope.current;
+    if (!draftRequest || !scope) return;
+    return stageScopedWorkspaceDraft({
+      stage: () => api.projectWorkspaceStageHtmlDraft(draftRequest.conversation, draftRequest.path, draftRequest.content, draftRequest.root, draftRequest.token),
+      isCurrent: () => editorScope.current === scope && draftGeneration.current === draftRequest,
+      publish: (nonce) => setHtmlDraft({ request: draftRequest, nonce }),
+      fail: (reason) => setHtmlDraftError(String(reason)),
+      release: (nonce) => api.projectWorkspaceReleaseHtmlDraft(draftRequest.token, nonce),
+    });
+  }, [draftRequest]);
+
+  const htmlPreviewUrl = IN_APP && preview && htmlRoute && (!draftRequest || htmlDraft?.request === draftRequest)
+    ? workspacePreviewUrl(convertFileSrc("", "consilium-workspace"), htmlRoute, preview.revision, htmlDraft?.request === draftRequest ? htmlDraft?.nonce : undefined)
+    : null;
+  const liveDocument = useMemo(() => preview ? previewDocument(preview, renderedDraft) : null, [preview, renderedDraft]);
   if (loading && !preview) return <div className="project-workspace-state">Loading preview…</div>;
   if (error && !preview) {
     return <div className="project-workspace-state project-workspace-error" role="alert">{error}</div>;
@@ -293,7 +314,6 @@ function WorkspacePreview({
     const words = draft.trim() ? draft.trim().split(/\s+/).length : 0;
     const lines = draft ? draft.split(/\r?\n/).length : 1;
     const showSource = view === "source" || view === "split" || view === "compare";
-    const showPreview = view === "preview" || view === "split";
     return (
       <div className="project-workspace-editor" data-kind={preview.kind}>
         <div className="project-workspace-editor-tools" role="toolbar" aria-label={`${preview.name} editor view`}>
@@ -358,12 +378,23 @@ function WorkspacePreview({
               <pre><code>{conflict.content}</code></pre>
             </section>
           )}
+          {showPreview && !hidden && preview.kind === "html" && IN_APP && (htmlPreviewUrl ? (
+            <iframe
+              key={`${preview.path}:${preview.kind}`}
+              name="consilium-project-workspace-preview"
+              title={`Live HTML preview: ${preview.name}`}
+              sandbox="allow-scripts"
+              referrerPolicy="no-referrer"
+              src={htmlPreviewUrl}
+            />
+          ) : (
+            <div className="project-workspace-state" role="status">{htmlDraftError || "Updating HTML preview…"}</div>
+          ))}
           {showPreview && liveDocument && (
             <iframe
               key={`${preview.path}:${preview.kind}`}
-              name={preview.kind === "html" ? "consilium-project-workspace-preview" : undefined}
               title={`Unsaved ${preview.kind} preview: ${preview.name}`}
-              sandbox={preview.kind === "html" ? "allow-scripts" : ""}
+              sandbox=""
               referrerPolicy="no-referrer"
               srcDoc={liveDocument}
             />
@@ -375,20 +406,6 @@ function WorkspacePreview({
   return (
     <div className="project-workspace-preview" data-kind={preview.kind}>
       {error && <div className="project-workspace-stale" role="status">Preview refresh failed: {error}</div>}
-      {preview.kind === "html" && preview.url && (
-        <iframe
-          key={preview.revision}
-          name="consilium-project-workspace-preview"
-          title={`Live project preview: ${preview.name}`}
-          sandbox="allow-scripts"
-          referrerPolicy="no-referrer"
-          src={workspacePreviewUrl(
-            IN_APP ? convertFileSrc("", "consilium-workspace") : "consilium-workspace://localhost",
-            preview.url,
-            preview.revision,
-          )}
-        />
-      )}
       {(preview.kind === "image" || preview.kind === "svg") && (
         <div className="project-workspace-image"><img src={preview.content} alt={preview.name} /></div>
       )}
@@ -472,6 +489,7 @@ function PaneCard({
         root={root}
         pane={pane}
         eco={eco}
+        hidden={hidden}
         onResolved={resolve}
         onObserved={observe}
         onSaved={saved}

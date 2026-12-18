@@ -761,7 +761,9 @@ fn delete_conversation(state: State<AppState>, id: String) -> Result<(), String>
     if state.engine.busy(&id) {
         return Err("stop the conversation before deleting it".into());
     }
-    state.engine.store.delete(&id)
+    let deleted = state.engine.store.delete(&id);
+    project_workspace::revoke_conversation(&id);
+    deleted
 }
 
 /// Deletes one of the human's messages: it leaves the window and every AI's transcript, the turn
@@ -849,7 +851,11 @@ async fn delete_all_conversations(state: State<'_, AppState>) -> Result<usize, S
     let conversations = state.engine.store.list();
     let ids: Vec<String> = conversations.into_iter().map(|conversation| conversation.id).collect();
     state.engine.stop_many_and_wait(&ids).await?;
-    state.engine.store.delete_many(&ids)
+    let deleted = state.engine.store.delete_many(&ids);
+    for id in &ids {
+        project_workspace::revoke_conversation(id);
+    }
+    deleted
 }
 
 /// Voice chat changes how every AI should answer, so switching it posts a Consilium note that all
@@ -1979,6 +1985,33 @@ async fn project_workspace_save(
     .map_err(|error| error.to_string())?
 }
 
+/// Publish one bounded, immutable in-memory HTML draft behind an existing project preview token.
+#[tauri::command]
+async fn project_workspace_stage_html_draft(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    content: String,
+    expected_root: String,
+    preview_token: String,
+) -> Result<String, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        project_workspace::stage_html_draft(
+            &engine.data, &id, std::path::Path::new(&expected_root), &preview_token, &path, content,
+            || engine.store.meta(&id)?.workspace
+                .or_else(|| engine.config.get().default_workspace)
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+        )
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn project_workspace_release_html_draft(preview_token: String, nonce: String) {
+    project_workspace::release_html_draft(&preview_token, &nonce);
+}
+
 /// GitHub checks for the projects the update menu's chooser is showing, for their status dots.
 #[tauri::command]
 async fn ci_status_of(workspace: Option<String>, paths: Vec<String>) -> Vec<ci::CiStatus> {
@@ -2790,6 +2823,8 @@ pub fn run() {
             project_tree,
             project_workspace_preview,
             project_workspace_save,
+            project_workspace_stage_html_draft,
+            project_workspace_release_html_draft,
             github_projects,
             github_account_projects,
             github_project_ci,

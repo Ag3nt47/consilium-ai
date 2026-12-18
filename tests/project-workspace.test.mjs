@@ -5,6 +5,7 @@ import {
   completeScopedWorkspaceSave,
   openScopedWorkspaceFile,
   reconcileWorkspaceSave,
+  stageScopedWorkspaceDraft,
   workspacePreviewUrl,
 } from "../src/project-workspace-actions.mjs";
 
@@ -56,13 +57,87 @@ test("editable workspace saves are hash-guarded and conflicts keep both versions
   assert.match(native, /SaveResult::Conflict/);
   assert.match(panel, /Keep my reviewed draft/);
   assert.match(panel, /Use newer file/);
-  assert.match(panel, /sandbox=\{preview\.kind === "html" \? "allow-scripts" : ""\}/);
+  assert.match(panel, /sandbox="allow-scripts"[\s\S]*?src=\{htmlPreviewUrl\}/);
   assert.doesNotMatch(panel, /navigate-to 'none'/);
-  assert.match(panel, /name=\{preview\.kind === "html" \? "consilium-project-workspace-preview"/);
-  assert.match(panel, /connect-src 'none'/);
+  assert.match(panel, /name="consilium-project-workspace-preview"/);
+  assert.match(native, /connect-src 'none'/);
   assert.match(native, /ReplaceFileW/);
   assert.match(native, /replace_if_revision_with/);
   assert.doesNotMatch(native, /replace_file\(&temporary, file\)/);
+});
+
+test("desktop HTML keeps the tokenized URI and only passive browser HTML or Markdown use srcdoc", () => {
+  assert.match(panel, /preview\.kind !== "markdown" && \(preview\.kind !== "html" \|\| IN_APP\)/);
+  assert.match(panel, /format: preview\.kind === "html" \? "html" : "markdown"/);
+  assert.match(panel, /sandbox=""[\s\S]*?srcDoc=\{liveDocument\}/);
+  assert.doesNotMatch(panel, /htmlEditorDocument|EDITOR_HTML_CSP/);
+  assert.match(panel, /!IN_APP \|\| hidden \|\| !showPreview/);
+  assert.match(panel, /projectWorkspaceStageHtmlDraft\(draftRequest\.conversation, draftRequest\.path, draftRequest\.content, draftRequest\.root, draftRequest\.token\)/);
+  assert.match(panel, /editorScope\.current === scope && draftGeneration\.current === draftRequest/);
+  assert.match(panel, /projectWorkspaceReleaseHtmlDraft\(draftRequest\.token, nonce\)/);
+  assert.match(panel, /current\.url === next\.url && current\.workspace_root === next\.workspace_root/,
+    "a refreshed token must supersede the expired URL even when file bytes are unchanged");
+  assert.match(nativeApp, /project_workspace_stage_html_draft,\s+project_workspace_release_html_draft,/);
+  assert.match(native, /draft_bytes\(&token, &file, nonce\)/);
+  assert.match(native, /header\("Content-Security-Policy", HTML_CSP\)/);
+});
+
+test("stale draft registration releases its nonce without replacing a newer visible preview", async () => {
+  let activeGeneration = "first";
+  let resolveFirst;
+  let resolveSecond;
+  const visible = [];
+  const released = [];
+  const errors = [];
+  const release = async (nonce) => { released.push(nonce); };
+  const stopFirst = stageScopedWorkspaceDraft({
+    stage: () => new Promise((resolve) => { resolveFirst = resolve; }),
+    isCurrent: () => activeGeneration === "first",
+    publish: (nonce) => visible.push(nonce), fail: (error) => errors.push(error), release,
+  });
+  activeGeneration = "second";
+  const stopSecond = stageScopedWorkspaceDraft({
+    stage: () => new Promise((resolve) => { resolveSecond = resolve; }),
+    isCurrent: () => activeGeneration === "second",
+    publish: (nonce) => visible.push(nonce), fail: (error) => errors.push(error), release,
+  });
+  resolveSecond("second-nonce");
+  await Promise.resolve();
+  resolveFirst("first-nonce");
+  await Promise.resolve();
+  stopFirst();
+  assert.deepEqual(visible, ["second-nonce"]);
+  assert.deepEqual(released, ["first-nonce"]);
+  stopSecond();
+  stopSecond();
+  assert.deepEqual(released, ["first-nonce", "second-nonce"]);
+  assert.deepEqual(errors, []);
+});
+
+test("closing a pending draft releases its late nonce, and a current error is visible", async () => {
+  let finish;
+  const published = [];
+  const released = [];
+  const errors = [];
+  const close = stageScopedWorkspaceDraft({
+    stage: () => new Promise((resolve) => { finish = resolve; }),
+    isCurrent: () => true,
+    publish: (nonce) => published.push(nonce), fail: (error) => errors.push(error),
+    release: async (nonce) => { released.push(nonce); },
+  });
+  close();
+  finish("closed-nonce");
+  await Promise.resolve();
+  const failed = new Error("workspace changed");
+  stageScopedWorkspaceDraft({
+    stage: async () => { throw failed; }, isCurrent: () => true,
+    publish: (nonce) => published.push(nonce), fail: (error) => errors.push(error),
+    release: async (nonce) => { released.push(nonce); },
+  });
+  await Promise.resolve();
+  assert.deepEqual(published, []);
+  assert.deepEqual(released, ["closed-nonce"]);
+  assert.deepEqual(errors, [failed]);
 });
 
 test("typing that arrives while a workspace save is pending remains unsaved", () => {
@@ -147,6 +222,12 @@ test("platform custom-protocol origins keep the token as a real path segment", (
     workspacePreviewUrl("consilium-workspace://localhost/", "/token/site/index.html", "12"),
     "consilium-workspace://localhost/token/site/index.html?revision=12",
   );
+  for (const origin of ["http://consilium-workspace.localhost", "consilium-workspace://localhost"]) {
+    const draft = workspacePreviewUrl(origin, "token/site/index.html", "12", "nonce");
+    assert.equal(draft, `${origin}/token/site/index.html?revision=12&consilium-draft=nonce`);
+    assert.equal(new URL("assets/app.js", draft).href, `${origin}/token/site/assets/app.js`);
+    assert.equal(new URL("../assets/site.css", draft).href, `${origin}/token/assets/site.css`);
+  }
 });
 
 test("a picker result cannot add the old project's file after the conversation switches", async () => {

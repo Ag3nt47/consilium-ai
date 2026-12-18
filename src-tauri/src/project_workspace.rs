@@ -8,7 +8,7 @@
 use base64::Engine as _;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -18,6 +18,8 @@ const TEXT_LIMIT: u64 = 2 * 1024 * 1024;
 const ASSET_LIMIT: u64 = 12 * 1024 * 1024;
 const SITE_SCAN_LIMIT: usize = 512;
 const SITE_SCAN_DEPTH: usize = 4;
+const DRAFT_ENTRY_LIMIT: usize = 16;
+const DRAFT_BYTES_LIMIT: usize = 16 * 1024 * 1024;
 #[cfg(test)]
 const PROTOCOL: &str = "consilium-workspace";
 
@@ -96,12 +98,31 @@ pub mod windows_navigation {
 struct Roots {
     by_token: HashMap<String, PathBuf>,
     by_conversation: HashMap<String, ConversationRoot>,
+    drafts: VecDeque<HtmlDraft>,
 }
 
 #[derive(Clone)]
 struct ConversationRoot {
     root: PathBuf,
     token: String,
+}
+
+struct HtmlDraft {
+    nonce: String,
+    token: String,
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl Roots {
+    fn cache_draft(&mut self, draft: HtmlDraft) {
+        while self.drafts.len() >= DRAFT_ENTRY_LIMIT
+            || self.drafts.iter().map(|cached| cached.bytes.len()).sum::<usize>() + draft.bytes.len() > DRAFT_BYTES_LIMIT
+        {
+            let _ = self.drafts.pop_front();
+        }
+        self.drafts.push_back(draft);
+    }
 }
 
 fn roots() -> &'static RwLock<Roots> {
@@ -118,6 +139,7 @@ pub fn revoke_conversation(conversation: &str) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(expired) = guard.by_conversation.remove(conversation) {
         guard.by_token.remove(&expired.token);
+        guard.drafts.retain(|draft| draft.token != expired.token);
     }
 }
 
@@ -130,6 +152,7 @@ pub fn revoke_all() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.by_conversation.clear();
     guard.by_token.clear();
+    guard.drafts.clear();
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -338,6 +361,7 @@ fn token_for(conversation: &str, root: &Path) -> String {
     }
     if let Some(expired) = guard.by_conversation.remove(conversation) {
         guard.by_token.remove(&expired.token);
+        guard.drafts.retain(|draft| draft.token != expired.token);
     }
     let token = uuid::Uuid::new_v4().simple().to_string();
     guard.by_token.insert(token.clone(), root.to_path_buf());
@@ -358,6 +382,70 @@ fn preview_route(conversation: &str, root: &Path, relative: &str) -> String {
         .collect::<Vec<_>>()
         .join("/");
     format!("{}/{encoded}", token_for(conversation, root))
+}
+
+/// Register immutable HTML bytes behind a live preview capability. The nonce is a query parameter
+/// on the original file's URL, so sibling and root-relative assets use the same project paths.
+/// Workspace assignments share the edit lease; a stale editor cannot mint a new root token.
+pub(crate) fn stage_html_draft(
+    profile: &Path,
+    conversation: &str,
+    expected_root: &Path,
+    preview_token: &str,
+    requested: &str,
+    content: String,
+    current_workspace: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<String, String> {
+    if content.len() as u64 > TEXT_LIMIT {
+        return Err("This HTML draft is too large for the Project Workspace preview.".into());
+    }
+    let _lock = lock_edits(profile)?;
+    let root = canonical_root(&current_workspace()?)?;
+    if root.as_path() != expected_root {
+        return Err("The conversation's project folder changed. Open the file again.".into());
+    }
+    let opened = confined_file(&root, Path::new(requested))?;
+    if preview_kind(&opened.path) != Some("html") || relative(&root, &opened.path) != requested {
+        return Err("The HTML project file changed. Open it again before previewing the draft.".into());
+    }
+    let mut guard = roots().write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !guard.by_conversation.get(conversation).is_some_and(|live| live.root == root && live.token == preview_token) {
+        return Err("This workspace preview has expired. Open the file again.".into());
+    }
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    guard.cache_draft(HtmlDraft {
+        nonce: nonce.clone(), token: preview_token.to_owned(), path: opened.path, bytes: content.into_bytes(),
+    });
+    Ok(nonce)
+}
+
+/// Superseded/unmounted editor generations release their own immutable payload, never another's.
+pub(crate) fn release_html_draft(preview_token: &str, nonce: &str) {
+    roots().write().unwrap_or_else(|poisoned| poisoned.into_inner()).drafts
+        .retain(|draft| draft.token != preview_token || draft.nonce != nonce);
+}
+
+fn draft_nonce(query: Option<&str>) -> Result<Option<&str>, String> {
+    let mut nonce = None;
+    for pair in query.unwrap_or_default().split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key != "consilium-draft" {
+            continue;
+        }
+        if nonce.is_some() || value.len() != 32 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("Invalid HTML draft preview nonce.".into());
+        }
+        nonce = Some(value);
+    }
+    Ok(nonce)
+}
+
+fn draft_bytes(token: &str, path: &Path, nonce: &str) -> Result<Vec<u8>, String> {
+    let guard = roots().read().map_err(|_| "This workspace preview has expired.")?;
+    guard.drafts.iter()
+        .find(|draft| draft.nonce == nonce && draft.token == token && draft.path == path)
+        .map(|draft| draft.bytes.clone())
+        .ok_or_else(|| "This HTML draft preview has expired.".into())
 }
 
 fn revision(bytes: &[u8]) -> String {
@@ -783,6 +871,55 @@ fn preview_guard(token: &str) -> String {
     )
 }
 
+fn html_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+fn skip_html_space(text: &str, offset: usize) -> usize {
+    offset + text.as_bytes()[offset..].iter().take_while(|byte| html_space(**byte)).count()
+}
+
+/// Recognize a literal leading start tag with a full name and balanced attribute quotes.
+/// A head-shaped substring in a comment, script or another tag never qualifies.
+fn leading_tag_end(text: &str, offset: usize, name: &str) -> Option<usize> {
+    let tail = text.get(offset..)?;
+    let prefix = tail.get(..name.len() + 1)?;
+    if !prefix.starts_with('<') || !prefix[1..].eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let boundary = *tail.as_bytes().get(prefix.len())?;
+    if !html_space(boundary) && boundary != b'>' && boundary != b'/' {
+        return None;
+    }
+    let mut quote = None;
+    for (index, byte) in tail.bytes().enumerate().skip(prefix.len()) {
+        match (quote, byte) {
+            (Some(open), value) if value == open => quote = None,
+            (None, b'\'' | b'"') => quote = Some(byte),
+            (None, b'<') => return None,
+            (None, b'>') => return Some(offset + index + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn html_guard_offset(text: &str) -> usize {
+    let bom = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let start = skip_html_space(text, bom);
+    let mut offset = bom;
+    // Preserve a genuine leading doctype (standards mode). Do not skip a malformed declaration
+    // containing an earlier `>` inside quotes, because the HTML tokenizer may end it there.
+    if let Some(end) = leading_tag_end(text, start, "!doctype") {
+        if text[start..end].find('>').is_some_and(|first| start + first + 1 == end) {
+            offset = end;
+        }
+    }
+    let first = skip_html_space(text, offset);
+    let head = skip_html_space(text, leading_tag_end(text, first, "html").unwrap_or(first));
+    leading_tag_end(text, head, "head").unwrap_or(offset)
+}
+
 fn protect_html(bytes: Vec<u8>, token: &str) -> Result<Vec<u8>, String> {
     let text =
         String::from_utf8(bytes).map_err(|_| "The HTML file is not valid UTF-8.".to_string())?;
@@ -791,22 +928,15 @@ fn protect_html(bytes: Vec<u8>, token: &str) -> Result<Vec<u8>, String> {
         "<meta http-equiv=\"Content-Security-Policy\" content=\"{HTML_CSP}\"><meta name=\"referrer\" content=\"no-referrer\">{}",
         preview_guard(token)
     );
-    let lower = text.to_ascii_lowercase();
-    if let Some(index) = lower
-        .find("<head")
-        .and_then(|head| lower[head..].find('>').map(|end| head + end + 1))
-    {
-        let mut protected = String::with_capacity(text.len() + guard.len());
-        protected.push_str(&text[..index]);
-        protected.push_str(&guard);
-        protected.push_str(&text[index..]);
-        Ok(protected.into_bytes())
-    } else {
-        Ok(format!("{guard}{text}").into_bytes())
-    }
+    let index = html_guard_offset(&text);
+    let mut protected = String::with_capacity(text.len() + guard.len());
+    protected.push_str(&text[..index]);
+    protected.push_str(&guard);
+    protected.push_str(&text[index..]);
+    Ok(protected.into_bytes())
 }
 
-fn protocol_path(uri_path: &str) -> Result<(String, PathBuf, ConfinedFile), String> {
+fn protocol_path(uri_path: &str) -> Result<(String, PathBuf, PathBuf, ConfinedFile), String> {
     let mut parts = uri_path.trim_start_matches('/').split('/');
     let token = parts
         .next()
@@ -824,9 +954,9 @@ fn protocol_path(uri_path: &str) -> Result<(String, PathBuf, ConfinedFile), Stri
     if relative.as_os_str().is_empty() {
         return Err("Missing workspace file path.".into());
     }
-    let requested = root.join(relative);
+    let requested = root.join(&relative);
     let file = confined_file(&root, &requested)?;
-    Ok((token.to_string(), root, file))
+    Ok((token.to_string(), root, relative, file))
 }
 
 fn response(status: u16, content_type: &str, body: Vec<u8>) -> tauri::http::Response<Vec<u8>> {
@@ -836,6 +966,7 @@ fn response(status: u16, content_type: &str, body: Vec<u8>) -> tauri::http::Resp
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .header("Access-Control-Allow-Origin", "*")
+        .header("Referrer-Policy", "no-referrer")
         .header("Content-Security-Policy", HTML_CSP)
         .body(body)
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
@@ -851,12 +982,19 @@ pub fn protocol(request: tauri::http::Request<Vec<u8>>) -> tauri::http::Response
         );
     }
     let result = (|| {
-        let (token, _, opened) = protocol_path(request.uri().path())?;
-        if opened.size > ASSET_LIMIT {
-            return Err("The requested workspace asset is too large.".to_string());
-        }
+        let (token, root, requested, opened) = protocol_path(request.uri().path())?;
         let file = opened.path;
-        let bytes = bounded_read(opened.file, ASSET_LIMIT)?;
+        let bytes = if let Some(nonce) = draft_nonce(request.uri().query())? {
+            if preview_kind(&file) != Some("html") || file.strip_prefix(&root).ok() != Some(requested.as_path()) {
+                return Err("This HTML draft preview has expired.".into());
+            }
+            draft_bytes(&token, &file, nonce)?
+        } else {
+            if opened.size > ASSET_LIMIT {
+                return Err("The requested workspace asset is too large.".to_string());
+            }
+            bounded_read(opened.file, ASSET_LIMIT)?
+        };
         let bytes = match extension(&file).as_str() {
             "html" | "htm" => protect_html(bytes, &token)?,
             "css" => prefix_root_css(
@@ -878,6 +1016,13 @@ pub fn protocol(request: tauri::http::Request<Vec<u8>>) -> tauri::http::Response
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The default-project revocation test intentionally clears every process-local capability.
+    // Other workspace fixtures must not register or consume their tokens during that operation.
+    fn isolated_roots() -> std::sync::MutexGuard<'static, ()> {
+        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn fixture() -> PathBuf {
         let root =
@@ -913,8 +1058,20 @@ mod tests {
         save(workspace, conversation, &root, requested, content, base_revision, || Ok(root.clone()))
     }
 
+    fn stage_fixture(profile: &Path, conversation: &str, workspace: &Path, loaded: &Preview, content: &str) -> Result<String, String> {
+        let token = loaded.url.as_deref().unwrap().split('/').next().unwrap();
+        stage_html_draft(profile, conversation, Path::new(&loaded.workspace_root), token, &loaded.path,
+            content.to_owned(), || Ok(workspace.to_path_buf()))
+    }
+
+    fn fetch_route(route: &str) -> tauri::http::Response<Vec<u8>> {
+        protocol(tauri::http::Request::builder().uri(format!("{PROTOCOL}://localhost/{route}"))
+            .body(Vec::new()).unwrap())
+    }
+
     #[test]
     fn previews_supported_files_and_registers_a_stable_html_route() {
+        let _serial = isolated_roots();
         let root = fixture();
         let conversation = conversation();
         let first = preview(&conversation, &root, "site/index.html").unwrap();
@@ -936,6 +1093,7 @@ mod tests {
 
     #[test]
     fn rejects_parent_traversal_symlinks_binary_files_and_large_text() {
+        let _serial = isolated_roots();
         let root = fixture();
         let conversation = conversation();
         let outside = root.with_extension("outside.txt");
@@ -970,6 +1128,7 @@ mod tests {
 
     #[test]
     fn protocol_serves_only_registered_local_assets_with_a_network_blocking_csp() {
+        let _serial = isolated_roots();
         let root = fixture();
         let conversation = conversation();
         let opened = preview(&conversation, &root, "site/index.html").unwrap();
@@ -1018,7 +1177,116 @@ mod tests {
     }
 
     #[test]
+    fn html_draft_nonce_is_immutable_confined_and_revoked_with_its_project() {
+        let _serial = isolated_roots();
+        let root = fixture();
+        let other_root = fixture();
+        let profile = fixture();
+        let conversation = conversation();
+        let foreign = format!("{conversation}-foreign");
+        let loaded = preview(&conversation, &root, "site/index.html").unwrap();
+        let route = loaded.url.as_deref().unwrap();
+        let token = route.split('/').next().unwrap();
+        let html = r#"<!doctype html><html><head><link href="/assets/site.css" rel="stylesheet"><script src="assets/app.js"></script></head><body><img src="/assets/logo.png"><p>First unsaved version</p></body></html>"#;
+        let first = stage_fixture(&profile, &conversation, &root, &loaded, html).unwrap();
+        let second = stage_fixture(&profile, &conversation, &root, &loaded, "<p>Second unsaved version</p>").unwrap();
+        assert_ne!(first, second);
+        let first_route = format!("{route}?revision=live&consilium-draft={first}");
+        let second_route = format!("{route}?consilium-draft={second}");
+        let served = fetch_route(&first_route);
+        assert_eq!(served.status(), 200);
+        assert_eq!(served.headers()["Content-Security-Policy"], HTML_CSP);
+        assert_eq!(served.headers()["Referrer-Policy"], "no-referrer");
+        assert_eq!(served.headers()["Cache-Control"], "no-store");
+        let page = String::from_utf8(served.into_body()).unwrap();
+        assert!(page.starts_with("<!doctype html>"));
+        assert!(page.contains("First unsaved version"));
+        assert!(page.contains(&format!("href=\"/{token}/assets/site.css\"")));
+        assert!(page.contains(&format!("src=\"/{token}/assets/logo.png\"")));
+        assert!(page.contains("src=\"assets/app.js\""));
+        assert!(page.find("MutationObserver").unwrap() < page.find("assets/app.js").unwrap());
+        assert!(String::from_utf8(fetch_route(&second_route).into_body()).unwrap().contains("Second unsaved version"));
+        let saved = String::from_utf8(fetch_route(route).into_body()).unwrap();
+        assert!(saved.contains("<title>Demo</title>"));
+        assert!(!saved.contains("unsaved version"));
+        assert_eq!(std::fs::read_to_string(root.join("site/index.html")).unwrap(), loaded.content);
+
+        // The real URL directory and token still locate sibling scripts and root-level assets.
+        let script = fetch_route(&format!("{token}/site/assets/app.js"));
+        assert_eq!(script.status(), 200);
+        assert!(String::from_utf8(script.into_body()).unwrap().contains("dataset.ready"));
+        assert_eq!(fetch_route(&format!("{token}/assets/logo.png")).into_body(), vec![1, 2, 3]);
+
+        // A nonce cannot serve an unrelated path, another conversation or an outside file.
+        std::fs::write(root.join("site/other.html"), html).unwrap();
+        let foreign_preview = preview(&foreign, &root, "site/index.html").unwrap();
+        let foreign_route = foreign_preview.url.as_deref().unwrap();
+        for forged in [
+            format!("{token}/site/other.html?consilium-draft={second}"),
+            format!("{foreign_route}?consilium-draft={second}"),
+            format!("{token}/%2e%2e/outside.html?consilium-draft={second}"),
+            format!("{route}?consilium-draft=invalid"),
+            format!("{route}?consilium-draft={first}&consilium-draft={second}"),
+        ] {
+            assert_eq!(fetch_route(&forged).status(), 404);
+        }
+        assert!(stage_fixture(&profile, &foreign, &root, &loaded, html).unwrap_err().contains("expired"));
+        assert!(stage_html_draft(&profile, &conversation, Path::new(&loaded.workspace_root), token,
+            "../outside.html", html.to_owned(), || Ok(root.clone())).is_err());
+        assert!(stage_html_draft(&profile, &conversation, Path::new(&loaded.workspace_root), token,
+            &loaded.path, "x".repeat(TEXT_LIMIT as usize + 1), || Ok(root.clone())).unwrap_err().contains("too large"));
+
+        let foreign_token = foreign_route.split('/').next().unwrap();
+        release_html_draft(foreign_token, &second);
+        assert_eq!(fetch_route(&second_route).status(), 200);
+        release_html_draft(token, &first);
+        assert_eq!(fetch_route(&first_route).status(), 404);
+        assert_eq!(fetch_route(&second_route).status(), 200);
+
+        let reassigned = preview(&conversation, &other_root, "site/index.html").unwrap();
+        assert_eq!(fetch_route(&second_route).status(), 404);
+        assert!(stage_fixture(&profile, &conversation, &other_root, &loaded, html).unwrap_err().contains("folder changed"));
+        assert_eq!(fetch_route(&format!("{}?consilium-draft={second}", reassigned.url.unwrap())).status(), 404);
+        revoke_conversation(&conversation);
+        revoke_conversation(&foreign);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(other_root).unwrap();
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn html_guard_precedes_untrusted_markup_without_misreading_a_head_substring() {
+        let source = "<!doctype html><!-- <head> fake --><header><script>window.projectScript = true;</script></header>";
+        let protected = String::from_utf8(protect_html(source.as_bytes().to_vec(), "fixture-token").unwrap()).unwrap();
+        assert!(protected.starts_with("<!doctype html><meta"));
+        assert!(protected.find("MutationObserver").unwrap() < protected.find("window.projectScript").unwrap());
+        let normal = "<!DOCTYPE html><html lang=\"en\"><head data-note=\">\"><title>Saved</title></head><body>OK</body></html>";
+        let protected = String::from_utf8(protect_html(normal.as_bytes().to_vec(), "fixture-token").unwrap()).unwrap();
+        assert!(protected.starts_with("<!DOCTYPE html><html lang=\"en\"><head data-note=\">\"><meta"));
+    }
+
+    #[test]
+    fn html_draft_cache_has_an_entry_and_byte_budget() {
+        let mut isolated = Roots::default();
+        for index in 0..=DRAFT_ENTRY_LIMIT {
+            isolated.cache_draft(HtmlDraft {
+                nonce: index.to_string(), token: "test-token".into(), path: PathBuf::from("index.html"), bytes: vec![1],
+            });
+        }
+        assert_eq!(isolated.drafts.len(), DRAFT_ENTRY_LIMIT);
+        assert!(isolated.drafts.iter().all(|draft| draft.nonce != "0"));
+        for index in 0..=DRAFT_BYTES_LIMIT / TEXT_LIMIT as usize {
+            isolated.cache_draft(HtmlDraft {
+                nonce: format!("large-{index}"), token: "test-token".into(), path: PathBuf::from("index.html"), bytes: vec![2; TEXT_LIMIT as usize],
+            });
+        }
+        assert!(isolated.drafts.iter().map(|draft| draft.bytes.len()).sum::<usize>() <= DRAFT_BYTES_LIMIT);
+        assert!(!isolated.drafts.iter().any(|draft| draft.nonce == "large-0"));
+    }
+
+    #[test]
     fn html_revision_changes_when_a_nearby_asset_changes() {
+        let _serial = isolated_roots();
         let root = fixture();
         let conversation = conversation();
         let before = preview(&conversation, &root, "site/index.html")
@@ -1038,6 +1306,7 @@ mod tests {
 
     #[test]
     fn changing_a_conversations_project_expires_its_old_preview_token() {
+        let _serial = isolated_roots();
         let first_root = fixture();
         let second_root = fixture();
         let conversation = conversation();
@@ -1063,6 +1332,7 @@ mod tests {
 
     #[test]
     fn edits_markdown_and_html_only_when_the_loaded_file_is_still_current() {
+        let _serial = isolated_roots();
         let root = fixture();
         let conversation = conversation();
         let markdown = preview(&conversation, &root, "notes.md").unwrap();
@@ -1097,6 +1367,7 @@ mod tests {
 
     #[test]
     fn an_external_edit_detected_before_save_is_returned_as_a_conflict() {
+        let _serial = isolated_roots();
         let root = fixture();
         let conversation = conversation();
         let loaded = preview(&conversation, &root, "notes.md").unwrap();
@@ -1122,6 +1393,7 @@ mod tests {
 
     #[test]
     fn concurrent_workspace_saves_with_the_same_revision_return_one_save_and_one_conflict() {
+        let _serial = isolated_roots();
         use std::sync::{mpsc, Arc, Barrier};
         use std::time::Duration;
 
@@ -1175,6 +1447,7 @@ mod tests {
 
     #[test]
     fn a_save_waiting_during_project_reassignment_rejects_the_old_root() {
+        let _serial = isolated_roots();
         use std::sync::{mpsc, Arc, Barrier};
         use std::time::Duration;
 
@@ -1241,6 +1514,7 @@ mod tests {
 
     #[test]
     fn a_saved_response_describes_submitted_bytes_not_a_later_disk_edit() {
+        let _serial = isolated_roots();
         let root = fixture();
         let conversation = conversation();
         let file = root.join("notes.md");
@@ -1263,6 +1537,7 @@ mod tests {
 
     #[test]
     fn clearing_a_conversation_project_expires_its_preview_token_immediately() {
+        let _serial = isolated_roots();
         let root = fixture();
         let conversation = conversation();
         let old = preview(&conversation, &root, "site/index.html")
@@ -1282,6 +1557,7 @@ mod tests {
 
     #[test]
     fn code_files_and_oversized_edits_stay_read_only() {
+        let _serial = isolated_roots();
         let root = fixture();
         let conversation = conversation();
         std::fs::write(root.join("tool.rs"), "fn main() {}\n").unwrap();
@@ -1310,17 +1586,16 @@ mod tests {
 
     #[test]
     fn changing_the_default_project_expires_every_preview_token() {
+        let _serial = isolated_roots();
         let root = fixture();
-        let first = preview(&conversation(), &root, "site/index.html")
-            .unwrap()
-            .url
-            .unwrap();
-        let second = preview(&conversation(), &root, "site/index.html")
-            .unwrap()
-            .url
-            .unwrap();
+        let first_conversation = conversation();
+        let second_conversation = conversation();
+        let first = preview(&first_conversation, &root, "site/index.html").unwrap();
+        let second = preview(&second_conversation, &root, "site/index.html").unwrap();
+        let first_nonce = stage_fixture(&root, &first_conversation, &root, &first, "<p>First draft</p>").unwrap();
+        let second_nonce = stage_fixture(&root, &second_conversation, &root, &second, "<p>Second draft</p>").unwrap();
         revoke_all();
-        for old in [first, second] {
+        for (old, nonce) in [(first.url.unwrap(), first_nonce), (second.url.unwrap(), second_nonce)] {
             let expired = protocol(
                 tauri::http::Request::builder()
                     .uri(format!("{PROTOCOL}://localhost/{old}"))
@@ -1328,7 +1603,9 @@ mod tests {
                     .unwrap(),
             );
             assert_eq!(expired.status(), 404);
+            assert_eq!(fetch_route(&format!("{old}?consilium-draft={nonce}")).status(), 404);
         }
+        assert!(roots().read().unwrap().drafts.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

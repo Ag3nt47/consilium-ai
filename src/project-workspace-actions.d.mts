@@ -9,7 +9,7 @@ export function openScopedWorkspaceFile(options: {
   commit: (preview: ProjectWorkspacePreview) => void;
 }): Promise<"opened" | "cancelled" | "stale">;
 
-export function workspacePreviewUrl(origin: string, route: string, revision: string): string;
+export function workspacePreviewUrl(origin: string, route: string, revision: string, draftNonce?: string): string;
 
 export function reconcileWorkspaceSave(currentDraft: string, submittedDraft: string, savedContent: string): {
   draft: string;
@@ -24,3 +24,11 @@ export function completeScopedWorkspaceSave(options: {
   fail: (error: unknown) => void;
   settle: () => void;
 }): Promise<void>;
+
+export function stageScopedWorkspaceDraft(options: {
+  stage: () => Promise<string>;
+  isCurrent: () => boolean;
+  publish: (nonce: string) => void;
+  fail: (error: unknown) => void;
+  release: (nonce: string) => Promise<void>;
+}): () => void;

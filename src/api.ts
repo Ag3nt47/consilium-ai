@@ -905,6 +905,10 @@ const appApi = {
     invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path, expectedWorkspace }),
   projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string, expectedRoot: string) =>
     invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision, expectedRoot }),
+  projectWorkspaceStageHtmlDraft: (id: string, path: string, content: string, expectedRoot: string, previewToken: string) =>
+    invoke<string>("project_workspace_stage_html_draft", { id, path, content, expectedRoot, previewToken }),
+  projectWorkspaceReleaseHtmlDraft: (previewToken: string, nonce: string) =>
+    invoke<void>("project_workspace_release_html_draft", { previewToken, nonce }),
   pickWorkspaceFile: async (workspace: string): Promise<string | null> => {
     const r = await openDialog({
       multiple: false,
