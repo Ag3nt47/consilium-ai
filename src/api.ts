@@ -47,6 +47,18 @@ export interface ProjectEntry {
   worktrees: string[];
 }
 
+/** One bounded, read-only project file shown in the in-window Project Workspace. */
+export interface ProjectWorkspacePreview {
+  path: string;
+  name: string;
+  kind: "html" | "markdown" | "image" | "svg" | "code";
+  /** Text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific custom-protocol origin. */
+  content: string;
+  url: string | null;
+  revision: string;
+  size: number;
+}
+
 /** A workflow a local module can launch through the ordinary council conversation. */
 export interface ModuleAction {
   id: string;
@@ -846,6 +858,8 @@ const appApi = {
   runCommand: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_command", { id, eventId, index }),
   /** Opens the native window picker for a stored action. Approval is made in the picker. */
   runComputerControl: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_computer_control", { id, eventId, index }),
+  runEditedCommand: (id: string, eventId: string, index: number, editedCode: string) =>
+    invoke<ChatEvent | null>("run_edited_command", { id, eventId, index, editedCode }),
   /** Shows the system file picker; returns the chosen files. */
   pickFiles: async (): Promise<string[]> => {
     const r = await openDialog({ multiple: true, directory: false, title: "Attach files" });
@@ -875,6 +889,26 @@ const appApi = {
   requestPeerUpdate: () => invoke<number>("request_peer_update"),
   /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
+  projectWorkspacePreview: (id: string, path: string) =>
+    invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path }),
+  pickWorkspaceFile: async (workspace: string): Promise<string | null> => {
+    const r = await openDialog({
+      multiple: false,
+      directory: false,
+      defaultPath: workspace,
+      title: "Open a project file in the workspace",
+      filters: [{
+        name: "Workspace previews",
+        extensions: [
+          "html", "htm", "md", "markdown", "mdx", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico",
+          "txt", "json", "jsonl", "yaml", "yml", "toml", "xml", "csv", "tsv", "css", "scss", "less", "js", "mjs", "cjs", "jsx",
+          "ts", "tsx", "rs", "py", "rb", "go", "java", "kt", "kts", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "sh", "bash",
+          "zsh", "fish", "ps1", "cmd", "bat", "sql", "graphql", "vue", "svelte", "ini", "conf", "log", "diff", "patch",
+        ],
+      }],
+    });
+    return typeof r === "string" ? r : null;
+  },
   githubProjects: (root: string) => invoke<GithubProject[]>("github_projects", { root }),
   githubAccountProjects: (workspace: string | null) =>
     invoke<GithubAccountProject[]>("github_account_projects", { workspace }),

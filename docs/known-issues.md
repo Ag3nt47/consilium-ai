@@ -27,6 +27,11 @@ library on every start, so it is replaced on update. Add new findings to
   with `msg.json` = `{"event":"user","message":{"content":"..."}}` written without a BOM.
 
 ## Local models (Ollama: Qwen, Llama, Phi, DeepSeek)
+- **HTTP 500 “Context size has been exceeded” in a long council chat.** Some llama.cpp versions
+  omit the numeric context limit from this refusal. Since the next release, Consilium recognizes
+  both numbered and unnumbered refusals, then retries once against the probed window (or a
+  conservative 4K fallback) with a denser token estimate. Code: `apiagent.rs`
+  `context_retry_window`.
 - **Slow first answer after a pause.** Ollama unloads a model after 5 idle minutes. Consilium keeps
   every local council member loaded while it is open (`ollama.rs` `keep_warm`, keep_alive 10m,
   renewed every 4 min). Check with `curl http://127.0.0.1:11434/api/ps`.

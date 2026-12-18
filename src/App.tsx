@@ -3,6 +3,7 @@ import { CardWriting, TypedText } from "./typed";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
+import { CommandEditDialog } from "./CommandEditDialog";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
@@ -90,6 +91,7 @@ import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
+import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
 import { explainabilityRow, cycleWindow } from "./explainability-rows.mjs";
@@ -598,6 +600,15 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
             </div>
           );
         }
+        const workspace = /^\s*WORKSPACE:\s*(open|update|close)\s+(.+?)\s*$/i.exec(line);
+        if (workspace) {
+          return (
+            <div key={i} className={`workspace-line workspace-${workspace[1].toLowerCase()}`}>
+              <span className="workspace-line-badge">WORKSPACE</span>
+              <span><b>{workspace[1].toLowerCase()}</b> <Inline text={workspace[2]} agents={agents} /></span>
+            </div>
+          );
+        }
         const task = parseTaskLine(line);
         if (task) {
           return (
@@ -688,6 +699,15 @@ function NoteBody({ text, agents, writing = false }: { text: string; agents: rea
   );
 }
 
+type CommandEditTarget = {
+  conversation: string;
+  eventId: string;
+  index: number;
+  code: string;
+  shell: string;
+  opener: HTMLButtonElement;
+};
+
 type CommandActions = {
   collapse: { prompts: Map<string, CommandBoxOutput["outcome"]>; outputs: Set<string> };
   handled: Map<string, CommandState>;
@@ -695,6 +715,7 @@ type CommandActions = {
   outcomes: Map<string, "success" | "failed">;
   eventsById: ReadonlyMap<string, ChatEvent>;
   run: (eventId: string, index: number) => void;
+  edit: (eventId: string, index: number, fence: Fence, opener: HTMLButtonElement) => void;
   deny: (eventId: string, index: number, sender: string) => void;
   /** Whether "Always run" can be offered for this AI's boxes (it has Full capacity). */
   canAlwaysRun: (sender: string) => boolean;
@@ -758,6 +779,10 @@ function ComputerControlBox({ event, fence, index, actions }: { event: ChatEvent
       </div>
     </div>
   );
+}
+
+function canEditCommand(event: ChatEvent, fence: Fence): boolean {
+  return event.sender !== "human" && event.sender !== "consilium" && !event.via && fence.closed && runsOn(fence.lang, OS);
 }
 
 /** A fenced code block. Shell blocks from an AI get Run and Deny; every block gets Copy. */
@@ -840,6 +865,12 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output }: {
                 data-chat-hint={commandRunHint(fence.code)}>
                 {running ? "Running…" : "Run"}
               </button>
+              {!running && canEditCommand(event, fence) && (
+                <button type="button" className="btn small-btn" data-chat-hint="Edit the command before reviewing it."
+                  onClick={(click) => actions.edit(event.id, index, fence, click.currentTarget)}>
+                  Edit
+                </button>
+              )}
               {actions.canAlwaysRun(event.sender) && !needsAdmin(fence.code) && (
                 <button type="button" className="btn small-btn approve always" disabled={running} onClick={() => actions.alwaysRun(event.id, index)}
                   title="Run this now, and from now on run command boxes from Full-capacity AIs on this computer without asking. Admin commands and software installs still ask. Turn it off in Settings.">
@@ -963,6 +994,12 @@ function TrayCommand({ item, commands, reveal, writing }: {
           data-chat-hint={commandRunHint(item.fence.code)}>
           {running ? "Running…" : "Run"}
         </button>
+        {!running && !commands.handled.has(item.key) && canEditCommand(item.event, item.fence) && (
+          <button type="button" className="btn small-btn" data-chat-hint="Edit the command before reviewing it."
+            onClick={(click) => commands.edit(item.event.id, item.index, item.fence, click.currentTarget)}>
+            Edit
+          </button>
+        )}
         <button type="button" className="btn small-btn deny" disabled={running} onClick={() => commands.deny(item.event.id, item.index, item.event.sender)} data-chat-hint="Tell the AI to skip this command.">
           Deny
         </button>
@@ -3164,6 +3201,40 @@ export default function App() {
   }, [showUsage, current, loadTokenUsage]);
 
   const meta = conversations.find((c) => c.id === current);
+  const projectWorkspace = useProjectWorkspace(current, events);
+  const projectWorkspaceRoot = meta?.workspace ?? council?.default_workspace ?? null;
+  const projectWorkspaceScopeRef = useRef({ conversation: current, root: projectWorkspaceRoot });
+  projectWorkspaceScopeRef.current = { conversation: current, root: projectWorkspaceRoot };
+  const projectWorkspaceVisible = Boolean(
+    current && projectWorkspaceRoot && projectWorkspace.layout.panes.length && !projectWorkspace.layout.chatOnly,
+  );
+  const projectShellRef = useRef<HTMLDivElement>(null);
+  const openProjectWorkspace = createProjectWorkspaceActions({
+    conversation: current,
+    root: projectWorkspaceRoot,
+    update: projectWorkspace.update,
+    onError: setError,
+    isCurrent: (conversation, root) => {
+      const scope = projectWorkspaceScopeRef.current;
+      return scope.conversation === conversation && scope.root === root;
+    },
+  });
+  const resizeProjectWorkspace = (clientX: number) => {
+    const bounds = projectShellRef.current?.getBoundingClientRect();
+    if (!bounds || bounds.width <= 0) return;
+    const chatPercent = Math.max(28, Math.min(72, ((bounds.right - clientX) / bounds.width) * 100));
+    projectWorkspace.update((layout) => ({ ...layout, chatPercent }));
+  };
+  const beginProjectWorkspaceResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const move = (next: PointerEvent) => resizeProjectWorkspace(next.clientX);
+    const stop = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", stop, { once: true });
+  };
   const busy = turn?.state === "running" && turn.conversation === current;
   // Every AI answers at the same time, so several can be thinking at once.
   const thinkingIds = busy ? (turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : []) : [];
@@ -3881,7 +3952,6 @@ export default function App() {
   const commandCollapse = useMemo(() => {
     const prompts = new Map<string, CommandBoxOutput["outcome"]>();
     const outputs = new Set<string>();
-    const latestReceipts = new Set<string>();
     let hasLaterMessage = false;
     for (let index = events.length - 1; index >= 0; index--) {
       const event = events[index];
@@ -3892,13 +3962,18 @@ export default function App() {
       }
 
       if (hasLaterMessage) outputs.add(event.id);
-      if (latestReceipts.has(receipt.key)) continue;
-      latestReceipts.add(receipt.key);
-      if (hasLaterMessage) prompts.set(receipt.key, receipt.outcome);
+      if (!prompts.has(receipt.key)) prompts.set(receipt.key, receipt.outcome);
     }
     return { prompts, outputs };
   }, [events]);
   const eventsById = useMemo(() => new Map(events.map((event) => [event.id, event])), [events]);
+  const [commandEdit, setCommandEdit] = useState<CommandEditTarget | null>(null);
+  const activeCommandEdit = commandEdit && commandEdit.conversation === current && eventsById.has(commandEdit.eventId) &&
+    !ranCommands.has(`${commandEdit.eventId}#${commandEdit.index}`)
+    ? commandEdit : null;
+  useEffect(() => {
+    if (commandEdit && !activeCommandEdit) setCommandEdit(null);
+  }, [commandEdit, activeCommandEdit]);
   const commandActions = useMemo<CommandActions>(() => ({
     handled: ranCommands,
     running: busyCommands,
@@ -3915,6 +3990,14 @@ export default function App() {
     },
     chatAutoRun,
     autoRunChat: (eventId: string, index: number) => setAutoRunAsk({ eventId, index }),
+    edit: (eventId: string, index: number, fence: Fence, opener: HTMLButtonElement) => {
+      const key = `${eventId}#${index}`;
+      const event = eventsById.get(eventId);
+      const shell = shellName(fence.lang);
+      if (current && event && shell && canEditCommand(event, fence) && !ranCommands.has(key) && !busyCommands.has(key)) {
+        setCommandEdit({ conversation: current, eventId, index, code: fence.code, shell, opener });
+      }
+    },
     run: (eventId: string, index: number) => {
       if (!current) return;
       const key = `${eventId}#${index}`;
@@ -4926,6 +5009,33 @@ export default function App() {
             </div>
           </div>
           <div className="topbar-actions">
+            {current && projectWorkspaceRoot && (
+              <button
+                type="button"
+                className={`btn ghost compact-action workspace-toggle${projectWorkspaceVisible ? " on" : ""}`}
+                onClick={() => {
+                  if (!projectWorkspace.layout.panes.length) {
+                    void openProjectWorkspace();
+                  } else {
+                    projectWorkspace.update((layout) => ({ ...layout, chatOnly: !layout.chatOnly }));
+                  }
+                }}
+                title={!projectWorkspace.layout.panes.length
+                  ? "Open a project file beside the conversation"
+                  : projectWorkspace.layout.chatOnly
+                  ? "Restore the Project Workspace beside chat"
+                  : "Give chat the full window; keep workspace panes ready"}
+              >
+                <span className="topbar-action-icon" aria-hidden="true">▦</span>
+                <span className="topbar-action-label">
+                  {!projectWorkspace.layout.panes.length
+                    ? "Workspace"
+                    : projectWorkspace.layout.chatOnly
+                    ? `Show workspace (${projectWorkspace.layout.panes.length})`
+                    : `Chat full width (${projectWorkspace.layout.panes.length})`}
+                </span>
+              </button>
+            )}
             <div className="topbar-status">
               {Object.values(reconnectSync).map((status) => (
                 <span
@@ -5084,6 +5194,47 @@ export default function App() {
             </div>
           </div>
         )}
+        <div
+          ref={projectShellRef}
+          className={`conversation-shell${projectWorkspaceVisible ? " with-project-workspace" : ""}`}
+          style={projectWorkspaceVisible
+            ? ({ "--workspace-chat-width": `${projectWorkspace.layout.chatPercent}%` } as CSSProperties)
+            : undefined}
+        >
+        {projectWorkspaceVisible && current && projectWorkspaceRoot && (
+          <>
+            <ProjectWorkspacePanel
+              conversation={current}
+              root={projectWorkspaceRoot}
+              layout={projectWorkspace.layout}
+              agents={agents}
+              eco={adaptiveMode === "eco"}
+              update={projectWorkspace.update}
+              openFile={() => void openProjectWorkspace()}
+            />
+            <div
+              className="project-workspace-splitter"
+              role="separator"
+              aria-label="Resize Project Workspace and chat"
+              aria-orientation="vertical"
+              aria-valuemin={28}
+              aria-valuemax={72}
+              aria-valuenow={Math.round(projectWorkspace.layout.chatPercent)}
+              tabIndex={0}
+              onPointerDown={beginProjectWorkspaceResize}
+              onKeyDown={(event) => {
+                const direction = event.key === "ArrowLeft" ? 1 : event.key === "ArrowRight" ? -1 : 0;
+                if (!direction) return;
+                event.preventDefault();
+                projectWorkspace.update((layout) => ({
+                  ...layout,
+                  chatPercent: Math.max(28, Math.min(72, layout.chatPercent + direction * 2)),
+                }));
+              }}
+            />
+          </>
+        )}
+        <section className="chat-column" aria-label="Conversation and Explainability">
         <section className="messages" ref={messagesRef} onScroll={onMessagesScroll}>
           {!events.length && (
             <div className="empty">
@@ -5526,6 +5677,8 @@ export default function App() {
             </div>
           </div>
         </footer>
+        </section>
+        </div>
       </main>
 
       {showModules && (
@@ -5572,6 +5725,19 @@ export default function App() {
             )}
           </div>
         </aside>
+      )}
+      {activeCommandEdit && (
+        <CommandEditDialog
+          key={`${activeCommandEdit.eventId}#${activeCommandEdit.index}`}
+          original={activeCommandEdit.code}
+          shell={activeCommandEdit.shell}
+          opener={activeCommandEdit.opener}
+          busy={busyCommands.has(`${activeCommandEdit.eventId}#${activeCommandEdit.index}`)}
+          onClose={() => setCommandEdit((target) => target === activeCommandEdit ? null : target)}
+          onRun={async (code) => (await api.runEditedCommand(
+            activeCommandEdit.conversation, activeCommandEdit.eventId, activeCommandEdit.index, code,
+          )) !== null}
+        />
       )}
       {showFeatureRequest && (
         <div className="modal-backdrop feature-request-backdrop" onClick={closeFeatureRequest}>
