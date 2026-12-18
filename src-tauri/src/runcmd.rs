@@ -24,6 +24,14 @@ use crate::store::Event;
 const TIMEOUT: Duration = Duration::from_secs(600);
 /// Output kept for the AI; longer output keeps its start and end.
 const MAX_OUTPUT: usize = 12_000;
+const OUTPUT_HEAD_CHARS: usize = MAX_OUTPUT / 3;
+const OUTPUT_TAIL_CHARS: usize = MAX_OUTPUT * 2 / 3;
+const OUTPUT_GAP_START: &str = "\n\u{2026} (";
+const OUTPUT_GAP_END: &str = ") \u{2026}\n";
+const OUTPUT_GAP_COUNT: &str = " characters left out";
+const OUTPUT_FILE_HINT: &str = "; the full output is in ";
+const COMMAND_FENCE: &str = concat!("``", "`");
+const ESCAPED_COMMAND_FENCE: &str = "``\u{200b}`";
 
 /// A fenced code block in a message: its language tag (lowercase, may be empty) and contents.
 #[derive(Debug, Clone, PartialEq)]
@@ -231,18 +239,98 @@ fn shell_quote(s: &str) -> String {
 }
 
 /// Keeps the start and end of long output, and saves the whole of it (see `offload`).
-fn clip(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= MAX_OUTPUT {
-        return text.to_string();
+fn escape_command_fences(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(COMMAND_FENCE) {
+        return std::borrow::Cow::Borrowed(text);
     }
-    let head: String = chars[..MAX_OUTPUT / 3].iter().collect();
-    let tail: String = chars[chars.len() - MAX_OUTPUT * 2 / 3..].iter().collect();
-    // The whole output (already scrubbed of secrets) is kept in the offload folder, so an AI can
-    // read the part that was left out instead of running the command again.
-    let saved = crate::data_dir().and_then(|d| crate::offload::store(&d, text));
-    let whole = saved.map(|p| format!("; the full output is in {}", p.display())).unwrap_or_default();
-    format!("{head}\n… ({} characters left out{whole}) …\n{tail}", chars.len() - MAX_OUTPUT)
+
+    let mut escaped = String::with_capacity(text.len());
+    let mut backticks = 0;
+    for ch in text.chars() {
+        if ch == '`' {
+            if backticks == 2 {
+                escaped.push('\u{200b}');
+                backticks = 0;
+            }
+            backticks += 1;
+        } else {
+            backticks = 0;
+        }
+        escaped.push(ch);
+    }
+    std::borrow::Cow::Owned(escaped)
+}
+
+fn clip(text: &str) -> String {
+    clip_with_offload(text, |text| {
+        crate::data_dir().and_then(|dir| crate::offload::store(&dir, text))
+    })
+}
+
+pub(crate) fn clip_with_offload(text: &str, save: impl FnOnce(&str) -> Option<PathBuf>) -> String {
+    // Escape fences before cutting the displayed excerpt so the report can locate its gap.
+    let escaped = escape_command_fences(text);
+    let chars: Vec<char> = escaped.chars().collect();
+    if chars.len() <= MAX_OUTPUT {
+        return escaped.into_owned();
+    }
+    let head: String = chars[..OUTPUT_HEAD_CHARS].iter().collect();
+    let tail: String = chars[chars.len() - OUTPUT_TAIL_CHARS..].iter().collect();
+    let hint = save(text).map(|path| {
+        format!("{OUTPUT_FILE_HINT}{}", escape_command_fences(&path.to_string_lossy()))
+    }).unwrap_or_default();
+    format!(
+        "{head}{OUTPUT_GAP_START}{}{OUTPUT_GAP_COUNT}{hint}{OUTPUT_GAP_END}{tail}",
+        chars.len() - MAX_OUTPUT,
+    )
+}
+
+fn output_gap_hint(output: &str, span: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+    let gap = output.get(span.clone())?.strip_prefix(OUTPUT_GAP_START)?.strip_suffix(OUTPUT_GAP_END)?;
+    if gap.contains('\n') || gap.contains('\r') {
+        return None;
+    }
+    let (count, hint) = gap.split_once(OUTPUT_GAP_COUNT)?;
+    if !count.parse::<usize>().is_ok_and(|count| count > 0) {
+        return None;
+    }
+    if !hint.is_empty() && !hint.strip_prefix(OUTPUT_FILE_HINT).is_some_and(|path| !path.is_empty()) {
+        return None;
+    }
+    Some(span.end - OUTPUT_GAP_END.len() - hint.len()..span.end - OUTPUT_GAP_END.len())
+}
+
+pub(crate) fn saved_output_hint(output: &str) -> Option<std::ops::Range<usize>> {
+    let (start, _) = output.char_indices().nth(OUTPUT_HEAD_CHARS)?;
+    let (end, separator) = output.char_indices().rev().nth(OUTPUT_TAIL_CHARS)?;
+    if let Some(hint) = output_gap_hint(output, start..end + separator.len_utf8()) {
+        return (!hint.is_empty()).then_some(hint);
+    }
+
+    // Older receipts escaped fences after clipping. A displayed escape could also
+    // have been printed literally, so keep only an unambiguous marker.
+    let matches_length = |excerpt: &str, expected| {
+        let displayed = excerpt.chars().count();
+        displayed >= expected && displayed - excerpt.matches(ESCAPED_COMMAND_FENCE).count() <= expected
+    };
+    let mut candidate = None;
+    for (start, _) in output.match_indices(OUTPUT_GAP_START) {
+        if !matches_length(&output[..start], OUTPUT_HEAD_CHARS) {
+            continue;
+        }
+        let marker_start = start + OUTPUT_GAP_START.len();
+        let Some(line_end) = output[marker_start..].find('\n') else { continue };
+        let end = marker_start + line_end + 1;
+        if !matches_length(&output[end..], OUTPUT_TAIL_CHARS) {
+            continue;
+        }
+        if let Some(hint) = output_gap_hint(output, start..end) {
+            if candidate.replace(hint).is_some() {
+                return None;
+            }
+        }
+    }
+    candidate.filter(|hint| !hint.is_empty())
 }
 
 /// The outcome of one run.
@@ -542,7 +630,8 @@ pub fn report(who: &str, event_id: &str, index: usize, outcome: &Outcome, edited
             None => "ended by a signal".to_string(),
         }
     };
-    let output = if outcome.output.trim().is_empty() { "(no output)".to_string() } else { outcome.output.replace("```", "``\u{200b}`") };
+    let escaped = escape_command_fences(&outcome.output);
+    let output = if escaped.trim().is_empty() { "(no output)" } else { escaped.as_ref() };
     let edit_note = if edited { " (edited by you)" } else { "" };
     format!(
         "Ran command from {who}'s message{edit_note} ({status}, {:.1} s):\n```text\n{output}\n```\n{}",
