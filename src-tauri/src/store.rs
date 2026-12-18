@@ -1813,8 +1813,8 @@ mod tests {
         let replay = stale.import_once(&id, "human", "message", vec![], "Late message", None,
             "ev:peer/event", None, || panic!("deleted chats must not import attachments"));
         assert!(matches!(replay.unwrap(), ImportResult::Deleted));
-        let live = stale.import_new(&id, "human", "message", vec![], "Late message", None,
-            "ev:peer/live", || panic!("deleted chats must not import live attachments"));
+        let live = stale.import_new_with_trigger(&id, "human", "message", vec![], "Late message", None,
+            "ev:peer/live", None, None, || panic!("deleted chats must not import live attachments"));
         assert!(matches!(live.unwrap(), ImportResult::Deleted));
         assert!(!store.log_path(&id).exists());
         assert!(store.list().is_empty());
