@@ -2285,8 +2285,8 @@ checking what it would remove (list the folder first), so everything else still 
                 let budgeted = format!("{system}{live}");
                 prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &budgeted)
             } else if access == Access::Chat && matches!(agents::effective_kind(agent), agents::Kind::ClaudeCode) {
-            prompt::claude_chat_transcript(&events, agent.id)
-        } else if can_recover_cloud_message(local_process, access, ws_path.as_deref()) {
+                prompt::claude_chat_transcript(&events, agent.id)
+            } else if can_recover_cloud_message(local_process, access, ws_path.as_deref()) {
                 // Keep recoverable cloud-CLI text scoped to this conversation. Claude and Gemini
                 // need an explicit folder grant outside the project; Codex can already read it.
                 let transcript = prompt::cli_transcript(&events, agent.id, &conversation_files);
