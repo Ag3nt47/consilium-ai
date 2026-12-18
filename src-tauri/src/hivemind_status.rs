@@ -178,7 +178,7 @@ impl Default for Writer {
 impl Writer {
     pub fn due(&self, snap: &Snapshot, now: Instant) -> bool {
         self.last.as_ref() != Some(&snap.key())
-            || self.written.map_or(true, |w| now.saturating_duration_since(w) >= REWRITE_EVERY)
+            || self.written.is_none_or(|w| now.saturating_duration_since(w) >= REWRITE_EVERY)
     }
 
     pub fn write(&mut self, dir: &Path, snap: &Snapshot, now: Instant, at_ms: u64) -> std::io::Result<bool> {
@@ -250,7 +250,7 @@ pub fn gather(store: &crate::store::Store) -> Local {
         }
         Err(_) => local.turn_probe_failed = true,
     }
-    match crate::tasks::migrate(store.dir()) {
+    match crate::tasks::read_canonical_board(store.dir()) {
         Ok(board) => local.doing_tasks = board.tasks.iter().filter(|t| matches!(t.status, crate::tasks::Status::Doing)).count(),
         Err(_) => local.board_unreadable = true,
     }

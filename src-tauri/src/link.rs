@@ -733,6 +733,8 @@ struct PeerState {
     work_reported: Option<Instant>,
     /// The peer's latest `busy` field and when its signed heartbeat arrived (see `hivemind_status`).
     busy_report: Option<(crate::hivemind_status::State, Instant)>,
+    busy_report_seq: Option<(u64, u64)>,
+    busy_report_sent: Option<(u64, u64)>,
     git: Option<String>,
     /// The build it runs (see `build_id`), from its latest heartbeat.
     build: Option<crate::build_id::Build>,
@@ -803,9 +805,41 @@ impl PeerState {
 
     /// Only a current-generation heartbeat on a live session counts; one without the field (an
     /// older build) clears the report, so that peer reads as unknown rather than idle.
-    fn record_busy_report(&mut self, generation: u64, payload: &Value, received: Instant) {
-        if self.generation != generation || self.tx.is_none() { return; }
-        self.busy_report = crate::hivemind_status::State::parse(payload.get("busy")).map(|state| (state, received));
+    fn record_busy_report(
+        &mut self,
+        generation: u64,
+        seq: u64,
+        sent_ms: u64,
+        payload: &Value,
+        received: Instant,
+        received_ms: u64,
+    ) {
+        if self.generation != generation || self.tx.is_none() {
+            return;
+        }
+        if self.busy_report_seq.is_some_and(|(session, previous)| {
+            session == generation && seq <= previous
+        }) {
+            return;
+        }
+        // Signed timestamps retain their ordering across reconnects.
+        if self.busy_report_sent.is_some_and(|(session, previous)| {
+            sent_ms < previous || (session != generation && sent_ms == previous)
+        }) {
+            return;
+        }
+        self.busy_report_seq = Some((generation, seq));
+        if sent_ms <= received_ms {
+            self.busy_report_sent = Some((generation, sent_ms));
+        }
+        self.busy_report = received_ms.checked_sub(sent_ms)
+            .map(Duration::from_millis)
+            .filter(|age| *age <= crate::hivemind_status::PEER_FRESH)
+            .and_then(|age| received.checked_sub(age))
+            .and_then(|sent| {
+                crate::hivemind_status::State::parse(payload.get("busy"))
+                    .map(|state| (state, sent))
+            });
     }
 
     fn visible_work_activities(&self, now: Instant) -> Vec<crate::engine::AgentActivity> {
@@ -3066,7 +3100,12 @@ impl Link {
                 if let Some(state) = self.0.peers.lock().unwrap().get_mut(from) {
                     state.record_signal_report(generation, &packet.payload, Instant::now());
                     state.record_bluetooth_advertisement(generation, &packet.payload, Instant::now());
-                    state.record_work_activities(generation, work_activities, Instant::now()); state.record_busy_report(generation, &packet.payload, Instant::now());
+                    let received = Instant::now();
+                    state.record_work_activities(generation, work_activities, received);
+                    state.record_busy_report(
+                        generation, packet.seq, packet.timestamp_ms,
+                        &packet.payload, received, now_ms(),
+                    );
                 }
                 if packet.payload.get("ping").is_some() {
                     if let Some(s) = self.0.peers.lock().unwrap().get_mut(from).filter(|state| state.generation == generation) {
@@ -4033,6 +4072,64 @@ mod tests {
         assert_eq!(read.len(), STATUS_ITEMS);
         assert!(read.iter().all(|l| l.chars().count() <= STATUS_CHARS && !l.contains('\u{1b}')));
         assert!(read_activity(Some(&json!("not a list"))).is_empty());
+    }
+
+    #[test]
+    fn hivemind_heartbeat_uses_signed_age_and_session_sequence() {
+        use crate::hivemind_status::{State, PEER_FRESH};
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut state = PeerState { tx: Some(tx), generation: 4, ..Default::default() };
+        let received = Instant::now() + PEER_FRESH;
+        let now = 20_000;
+        let idle = json!({"busy": "idle"});
+        let busy = json!({"busy": "busy"});
+
+        state.record_busy_report(4, 8, now, &busy, received, now);
+        assert_eq!(state.busy_report, Some((State::Busy, received)));
+
+        state.record_busy_report(4, 8, now, &idle, received, now);
+        state.record_busy_report(4, 7, now, &idle, received, now);
+        state.record_busy_report(3, 999, now, &idle, received, now);
+        assert_eq!(state.busy_report, Some((State::Busy, received)));
+
+        let delay = PEER_FRESH + Duration::from_millis(1);
+        let stale_now = now + delay.as_millis() as u64;
+        let stale_received = received + delay;
+        state.record_busy_report(4, 9, now, &idle, stale_received, stale_now);
+        assert!(state.busy_report.is_none());
+
+        state.record_busy_report(4, 9, stale_now, &idle, stale_received, stale_now);
+        state.record_busy_report(4, 8, stale_now, &idle, stale_received, stale_now);
+        state.record_busy_report(4, 10, stale_now + 1, &idle, stale_received, stale_now);
+        assert!(state.busy_report.is_none());
+
+        let next_now = stale_now + 10_000;
+        let next_received = stale_received + Duration::from_secs(10);
+        state.record_busy_report(4, 11, next_now - 9_000, &idle, next_received, next_now);
+        let sent = next_received - Duration::from_secs(9);
+        assert_eq!(state.busy_report, Some((State::Idle, sent)));
+
+        state.record_busy_report(
+            4, 11, next_now + 2_000, &idle,
+            next_received + Duration::from_secs(2), next_now + 2_000,
+        );
+        assert_eq!(state.busy_report, Some((State::Idle, sent)));
+
+        state.generation = 5;
+        state.busy_report = None;
+        state.record_busy_report(4, 12, next_now, &idle, next_received, next_now);
+        state.record_busy_report(5, 11, next_now - 9_000, &idle, next_received, next_now);
+        assert!(state.busy_report.is_none());
+
+        state.record_busy_report(5, 1, next_now, &busy, next_received, next_now);
+        assert_eq!(state.busy_report, Some((State::Busy, next_received)));
+
+        state.record_busy_report(5, 12, next_now - 9_000, &idle, next_received, next_now);
+        assert_eq!(state.busy_report, Some((State::Busy, next_received)));
+
+        state.record_busy_report(5, 2, next_now, &json!({}), next_received, next_now);
+        assert!(state.busy_report.is_none());
     }
 
     fn work_activity(conversation: &str, agent: &str, updated_at: u64) -> Value {
