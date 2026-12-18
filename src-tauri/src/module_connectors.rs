@@ -14,8 +14,6 @@ use std::path::{Path, PathBuf};
 use sysinfo::System;
 
 const ANGERONA: &str = "angerona";
-#[cfg(target_os = "windows")]
-const FIXED_ANGERONA_WINDOWS_SOURCE_ROOT: &str = r"D:\local-security-ai\AngeronaSuite";
 pub(crate) const ANGERONA_MINI_SCANNER: &str = "angerona-mini-scanner";
 const MINI_SCANNER_WINDOWS_ASSET: &str = "Angerona-Mini-Scanner-windows-x64.exe";
 // Published by Ag3nt47/Angerona-Mini-Scanner in mini-scanner-v1.1.3 (GitHub asset 876055458).
@@ -1120,7 +1118,7 @@ fn angerona_candidates() -> Vec<PathBuf> {
                 candidates.push(root.join("Angerona.exe"));
             }
         }
-        candidates.push(PathBuf::from(FIXED_ANGERONA_WINDOWS_SOURCE_ROOT).join("start-angerona.bat"));
+        candidates.push(PathBuf::from(r"D:\local-security-ai\AngeronaSuite").join("start-angerona.bat"));
     }
     #[cfg(not(target_os = "windows"))]
     {
