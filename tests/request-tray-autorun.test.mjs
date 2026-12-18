@@ -50,13 +50,17 @@ test("an auto-run chat rechecks a newly visible local ordinary request", () => {
   assert.match(backend, /chat_auto_run,\s+recheck_chat_auto_run,\s+switched_off,/);
 });
 
-test("a failed Auto-run recheck can retry on revisit without clearing a newer wake", async () => {
+function compileAutoApprovalEffect() {
   const wakeState = app.slice(app.indexOf("const autoApprovalWoken = useRef"));
   const effect = wakeState.match(/useEffect\(\(\) => \{[\s\S]*?\}, \[current, autoApprovalWakeKey\]\);/)?.[0];
   assert.ok(effect);
-  const applyEffect = new Function(
+  return new Function(
     "useEffect", "current", "autoApprovalWakeKey", "autoApprovalWoken", "api", "setError", effect,
   );
+}
+
+test("a failed Auto-run recheck can retry on revisit without clearing a newer wake", async () => {
+  const applyEffect = compileAutoApprovalEffect();
   const cache = { current: new Map() };
   const errors = [];
   const calls = [];
@@ -85,4 +89,26 @@ test("a failed Auto-run recheck can retry on revisit without clearing a newer wa
   assert.equal(calls.length, 3);
   assert.equal(errors.length, 1);
   assert.ok(calls.every(({ chat }) => chat === "sample-chat"));
+});
+
+test("a browser-preview chat can recheck a pending request without a native bridge", async () => {
+  const originalLocation = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", { configurable: true, value: { search: "" } });
+  try {
+    const { demoApi } = await import("../src/demo.ts");
+    const bridge = { ...demoApi };
+    const cache = { current: new Map() };
+    const errors = [];
+    const applyEffect = compileAutoApprovalEffect();
+    const visit = () => applyEffect((run) => run(), "sample-chat", "pending-request:0", cache, bridge, (error) => errors.push(error));
+
+    visit();
+    await Promise.resolve();
+    visit();
+    assert.equal(cache.current.get("sample-chat"), "pending-request:0");
+    assert.deepEqual(errors, []);
+  } finally {
+    if (originalLocation) Object.defineProperty(globalThis, "location", originalLocation);
+    else delete globalThis.location;
+  }
 });
