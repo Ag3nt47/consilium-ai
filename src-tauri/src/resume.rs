@@ -166,6 +166,12 @@ impl Pending {
         previous: Option<&Self>,
         accepts: impl Fn(&crate::store::Event, &str, bool) -> bool,
     ) -> bool {
+        if let Some(stopped) = previous.filter(|pending| pending.stopped) {
+            // Stop cancels everything through its late-scan cursor, but a new turn still owes
+            // scoped requests filed after that cursor. Never inherit the stopped worker's queue.
+            let cursor = stopped.after.or(stopped.dispatch_start).unwrap_or(0);
+            self.dispatch_start = Some(self.dispatch_start.map_or(cursor, |start| start.min(cursor)));
+        }
         let previous = previous.filter(|pending| !pending.stopped);
         if let Some(previous) = previous {
             self.inherit_recovery_scope(previous);
@@ -238,6 +244,8 @@ pub struct Journal {
     before_handoff_save: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     on_failed_handoff_save: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    #[cfg(test)]
+    after_pending_read: Mutex<Option<Box<dyn FnMut(bool) + Send>>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -290,6 +298,8 @@ impl Journal {
             before_handoff_save: Mutex::new(None),
             #[cfg(test)]
             on_failed_handoff_save: Mutex::new(None),
+            #[cfg(test)]
+            after_pending_read: Mutex::new(None),
         }
     }
 
@@ -385,7 +395,7 @@ impl Journal {
             if let Some(previous) = previous.filter(|old| old.turn != p.turn) {
                 if previous_turn == Some(previous.turn.as_str()) {
                     p.inherit_recovery_scope(previous);
-                } else if previous.dispatch_start.is_some() {
+                } else if previous.stopped || previous.dispatch_start.is_some() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
                         "the saved predecessor must be recovered before replacing its dispatches",
@@ -406,9 +416,7 @@ impl Journal {
         });
         #[cfg(test)]
         if (previous_turn.is_some() || handoff.is_some()) && saved.is_err() {
-            if let Some(hook) = self.on_failed_handoff_save.lock().unwrap().as_mut() {
-                hook();
-            }
+            self.failed_handoff_save_for_test();
         }
         saved
     }
@@ -427,14 +435,20 @@ impl Journal {
         self.read().turns.contains_key(conversation)
     }
 
-    /// Read under the conversation turn lock before a replacement reads its predecessor's
-    /// recovery scope. The saved entry can outlive its worker if a handoff write fails.
+    #[cfg(test)]
     pub(crate) fn pending(&self, conversation: &str) -> Option<Pending> {
         self.pending_checked(conversation).ok().flatten()
     }
 
+    /// Read under the conversation turn lock before a replacement reads its predecessor's
+    /// recovery scope. The saved entry can outlive its worker if a handoff write fails.
     pub(crate) fn pending_checked(&self, conversation: &str) -> std::io::Result<Option<Pending>> {
-        Ok(self.read_checked()?.turns.remove(conversation))
+        let result = self.read_checked().map(|mut state| state.turns.remove(conversation));
+        #[cfg(test)]
+        if let Some(hook) = self.after_pending_read.lock().unwrap().as_mut() {
+            hook(result.is_ok());
+        }
+        result
     }
 
     /// Conversations with a turn recorded as in progress.
@@ -569,7 +583,11 @@ impl Journal {
 
     /// Forgets the turn `turn` in `conversation`, if it is still the one recorded there.
     pub fn finish(&self, conversation: &str, turn: &str) {
-        self.update(|items| {
+        let _ = self.finish_checked(conversation, turn);
+    }
+
+    pub(crate) fn finish_checked(&self, conversation: &str, turn: &str) -> std::io::Result<()> {
+        self.try_update(|items| {
             if items.get(conversation).is_some_and(|p| p.turn == turn) {
                 items.remove(conversation);
                 ((), true)
@@ -632,6 +650,18 @@ impl Journal {
     #[cfg(test)]
     pub(crate) fn on_failed_handoff_save_for_test(&self, hook: impl FnMut() + Send + 'static) {
         *self.on_failed_handoff_save.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_handoff_save_for_test(&self) {
+        if let Some(hook) = self.on_failed_handoff_save.lock().unwrap().as_mut() {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_pending_read_for_test(&self, hook: impl FnMut(bool) + Send + 'static) {
+        *self.after_pending_read.lock().unwrap() = Some(Box::new(hook));
     }
 }
 
