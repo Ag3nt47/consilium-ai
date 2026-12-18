@@ -11,7 +11,7 @@ import {
   type ModulePackageInspection,
   type TrustedPublisher,
 } from "./api";
-import { builtinModuleReleaseUrl, moduleActionAllowed, moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "./module-launch.mjs";
+import { builtinModuleReleaseUrl, moduleActionAllowed, moduleFileName, moduleLaunchPrompt, refreshedAngeronaAction, validateModuleFiles } from "./module-launch.mjs";
 
 type Launch = (prompt: string, attachments: Attachment[]) => Promise<void>;
 
@@ -241,6 +241,13 @@ export default function ModulesPanel({ conversation, launch, close }: {
     setActionError(null);
     setRunning(key);
     try {
+      if (module.connector?.adapter === "angerona") {
+        const freshCatalog = await api.modulesCatalog();
+        setCatalog(freshCatalog);
+        ({ module, action } = refreshedAngeronaAction(freshCatalog, module, action));
+        const freshIssue = validateModuleFiles(paths, action.files);
+        if (freshIssue) throw new Error(freshIssue);
+      }
       const attachments = paths.length ? await api.attachFiles(conversation, paths) : [];
       await launch(moduleLaunchPrompt(module, action), attachments);
       close();

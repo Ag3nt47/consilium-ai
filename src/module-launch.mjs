@@ -42,6 +42,19 @@ export function moduleActionAllowed(module, action) {
   return !angeronaSourceOnly(module.connector) || action.id === "inspect-status";
 }
 
+/** Resolve an Angerona action against freshly observed connector state before dispatch. */
+export function refreshedAngeronaAction(catalog, module, action) {
+  const currentModule = catalog.modules.find((item) => item.id === module.id && item.connector?.adapter === "angerona");
+  if (currentModule && !moduleActionAllowed(currentModule, action)) {
+    throw new Error("The detected Angerona source checkout supports status inspection only.");
+  }
+  const currentAction = currentModule?.actions.find((item) => item.id === action.id);
+  if (!currentModule || !currentAction) {
+    throw new Error("This Angerona workflow is no longer available. Choose an available action in Modules.");
+  }
+  return { module: currentModule, action: currentAction };
+}
+
 /** Wrap a local workflow prompt in stable provenance before sending it to the council. */
 export function moduleLaunchPrompt(module, action) {
   if (!moduleActionAllowed(module, action)) throw new Error("The detected Angerona source checkout supports status inspection only.");

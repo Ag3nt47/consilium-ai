@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { builtinModuleReleaseUrl, moduleActionAllowed, moduleFileName, moduleLaunchPrompt, validateModuleFiles } from "../src/module-launch.mjs";
+import { builtinModuleReleaseUrl, moduleActionAllowed, moduleFileName, moduleLaunchPrompt, refreshedAngeronaAction, validateModuleFiles } from "../src/module-launch.mjs";
 
 test("module file rules cover required, single and extension-constrained inputs", () => {
   const rule = { required: true, multiple: false, extensions: ["pdf", "zip"] };
@@ -88,6 +88,11 @@ test("Angerona source checkout permits only a read-only inspection prompt", () =
   const protectedInstall = { ...source, connector: { ...source.connector, executable: "C:\\Program Files\\Angerona\\Angerona.exe" } };
   assert.equal(moduleActionAllowed(protectedInstall, open), true);
   assert.match(moduleLaunchPrompt(protectedInstall, open), /Open the detected entry\.$/);
+  assert.throws(() => refreshedAngeronaAction({ modules: [{ ...source, actions: [inspect] }] }, protectedInstall, open), /status inspection only/);
+  const fresh = { ...protectedInstall, actions: [{ ...open, prompt: "Revalidated open workflow." }] };
+  const checked = refreshedAngeronaAction({ modules: [fresh] }, protectedInstall, open);
+  assert.equal(checked.module, fresh);
+  assert.equal(checked.action.prompt, "Revalidated open workflow.");
   const other = { ...source, connector: { ...source.connector, adapter: "jarvis" } };
   assert.equal(moduleActionAllowed(other, open), true);
 });
