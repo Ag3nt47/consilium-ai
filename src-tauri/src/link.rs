@@ -3817,7 +3817,7 @@ mod tests {
             cfg.enabled = true;
             cfg.peers.push(Peer {
                 node_id: "fixture-node".into(), name: "Fixture Peer".into(),
-                key: hex::encode([7u8; 32]), addrs: vec![],
+                key: hex(&[7u8; 32]), addrs: vec![],
             });
         }
         assert!(link.connected_peer_ids().is_empty());
