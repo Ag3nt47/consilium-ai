@@ -7,7 +7,7 @@ import { isLocalOffline } from "./localpower";
 export function orderLocalAis(agents: AgentInfo[], favorite: string | null, order: string[]): AgentInfo[] {
   const remaining = new Map(agents.map((agent) => [agent.id, agent]));
   const prioritized: AgentInfo[] = [];
-  const preferred = order.length ? order : favorite ? [favorite] : [];
+  const preferred = favorite ? [favorite, ...order] : order;
   for (const id of preferred) {
     const agent = remaining.get(id);
     if (agent) {
@@ -55,7 +55,8 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
   }
 
   function move(index: number, to: number) {
-    if (to < 0 || to >= ids.length) return;
+    const firstFallback = favorite && ids[0] === favorite ? 1 : 0;
+    if (index < firstFallback || to < firstFallback || to >= ids.length) return;
     const next = ids.slice();
     const [id] = next.splice(index, 1);
     next.splice(to, 0, id);
@@ -92,7 +93,7 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
       >
         <h2 id={title}>Local AIs</h2>
         <p className="muted small">
-          Available local AIs are tried in backup order. In the default order, your favorite goes first.
+          Available local AIs are tried in backup order. Your favorite always stays first; reorder the remaining backups.
         </p>
         {agents.length ? (
           <ol className="local-ai-order" role="list" aria-label="Local AI backup order">
@@ -121,7 +122,7 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
                   <button
                     type="button"
                     className="btn ghost local-ai-order-action"
-                    aria-disabled={saving || index === 0}
+                    aria-disabled={saving || index === 0 || (favorite === ids[0] && index === 1)}
                     aria-label={`Move ${agent.name} up`}
                     title={`Move ${agent.name} up`}
                     onClick={() => move(index, index - 1)}
@@ -131,7 +132,7 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
                   <button
                     type="button"
                     className="btn ghost local-ai-order-action"
-                    aria-disabled={saving || index === agents.length - 1}
+                    aria-disabled={saving || starred || index === agents.length - 1}
                     aria-label={`Move ${agent.name} down`}
                     title={`Move ${agent.name} down`}
                     onClick={() => move(index, index + 1)}

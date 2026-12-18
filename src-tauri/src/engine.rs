@@ -530,8 +530,8 @@ impl Engine {
         // If the human message didn't explicitly @mention any agent, apply AI tiering:
         // Tier 1 flagship models take the work first; Tier 2 local models act as standby fallback.
         let targets = if prompt::mentioned_agents(text).is_empty() {
-            let priority = if rank_fallback { config.local_ai_priority() } else { &[] };
-            self.tier_targets_with(&targets, priority)
+            let priority = if rank_fallback { config.local_ai_priority() } else { Vec::new() };
+            self.tier_targets_with(&targets, &priority)
         } else {
             targets
         };
@@ -757,7 +757,8 @@ impl Engine {
                 let capacity = crate::task_balance::capacities(
                     &crate::usage::load(&self.data), &eligible.woken, store::now_ms());
                 let config = self.config.get();
-                let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, config.local_ai_priority());
+                let local_priority = config.local_ai_priority();
+                let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, &local_priority);
                 let dispatch = match crate::task_balance::dispatch_snapshot(
                     &self.data, self.store.dir(), &ready, &capacity) {
                     Ok(dispatch) => dispatch,
@@ -886,7 +887,8 @@ impl Engine {
         ready.retain(|owner| !unavailable.contains(owner));
         let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &ready, store::now_ms());
         let config = self.config.get();
-        let ready = crate::task_balance::new_work_owners(&ready, &capacity, config.local_ai_priority());
+        let local_priority = config.local_ai_priority();
+        let ready = crate::task_balance::new_work_owners(&ready, &capacity, &local_priority);
         let Some(note) = crate::tasks::reassign_with_capacity(
             self.store.dir(),
             conversation,
@@ -917,7 +919,7 @@ impl Engine {
     /// Tiered candidate selection: flagship paid models take work first; local offline models act
     /// as silent standby fallback when all active flagship models exhaust their quota or rate limits.
     pub fn tier_targets(&self, candidates: &[String]) -> Vec<String> {
-        self.tier_targets_with(candidates, self.config.get().local_ai_priority())
+        self.tier_targets_with(candidates, &self.config.get().local_ai_priority())
     }
 
     fn tier_targets_with(&self, candidates: &[String], local_priority: &[String]) -> Vec<String> {
@@ -1242,7 +1244,7 @@ impl Engine {
             self.store.is_waiting(conv, agent)
         });
         let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
-        let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, local_priority);
+        let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, &local_priority);
         let dispatch = match crate::task_balance::dispatch_snapshot(
             &self.data, self.store.dir(), &ready, &capacity) {
             Ok(dispatch) => dispatch,
@@ -2034,9 +2036,14 @@ impl RealHost {
                 crate::auto_run::is_on(self.store.dir(), &self.conversation),
                 |id| self.store.is_waiting(&self.conversation, id));
             let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
-            let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, local_priority);
+            let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, &local_priority);
+            let claim_limit = if agents::is_local(agent) {
+                crate::tasks::LOCAL_OPEN_IN_PROMPT
+            } else {
+                usize::MAX
+            };
             let mut claims = crate::task_balance::request_claims(
-                &board, &ready, &capacity, &keys, active, agent.id);
+                &board, &ready, &capacity, &keys, active, agent.id, claim_limit);
             if claims.is_empty() {
                 // Already-started requests retain their provider path if placement changed.
                 claims.push(crate::task_reservations::Claim {
@@ -2046,8 +2053,12 @@ impl RealHost {
             let hidden: HashSet<u32> = keys.iter().filter(|(_, key)| {
                 active.iter().any(|claim| claim.task.as_ref() == Some(*key))
             }).map(|(id, _)| *id).collect();
-            note.push_str(&crate::tasks::for_prompt_excluding(
-                &board, agent.id, agents::is_local(agent), &hidden));
+            let claimed: HashSet<&str> = claims.iter().filter_map(|claim| claim.task.as_deref()).collect();
+            let reserved: HashSet<u32> = keys.iter().filter_map(|(id, key)| {
+                claimed.contains(key.as_str()).then_some(*id)
+            }).collect();
+            note.push_str(&crate::tasks::for_prompt_excluding_reserved(
+                &board, agent.id, agents::is_local(agent), &hidden, &reserved));
             if !agents::is_local(agent) {
                 note.push_str(&crate::task_balance::for_prompt_with_active(
                     &board, &ready, &capacity, &keys, active));
@@ -2422,7 +2433,7 @@ checking what it would remove (list the folder first), so everything else still 
     }
 
     fn local_ai_priority(&self) -> Vec<String> {
-        self.config.get().local_ai_priority().to_vec()
+        self.config.get().local_ai_priority()
     }
 
     fn validate_ci_wait(&self, commit: &str) -> Result<(), String> {

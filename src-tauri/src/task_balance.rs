@@ -346,13 +346,20 @@ pub fn dispatch_snapshot(data: &std::path::Path, conversations: &std::path::Path
 
 /// A request may work only on free tasks assigned or recommended to its local owner.
 pub fn request_claims(board: &Board, ready: &[String], capacity: &HashMap<String, u8>,
-    keys: &BTreeMap<u32, String>, active: &[Claim], agent: &str) -> Vec<Claim> {
+    keys: &BTreeMap<u32, String>, active: &[Claim], agent: &str, limit: usize) -> Vec<Claim> {
     let view = dispatch_with_active(board, ready, capacity, keys, active);
     let view = crate::autocontinue::local_board(&view, &[agent.to_string()], &crate::prompt::here_slug());
-    view.tasks.iter().filter(|task| {
+    let mut tasks: Vec<_> = view.tasks.iter().filter(|task| {
         matches!(task.status, Status::Todo | Status::Doing)
             && task.owner.as_deref() == Some(agent)
-    }).filter_map(|task| keys.get(&task.id).map(|key| Claim {
+    }).collect();
+    tasks.sort_by_key(|task| {
+        let newly_assigned = !board.tasks.iter().any(|original| {
+            original.id == task.id && original.owner.as_deref() == Some(agent)
+        });
+        (newly_assigned, task.priority, std::cmp::Reverse(task.effort.weight()), task.id)
+    });
+    tasks.into_iter().take(limit).filter_map(|task| keys.get(&task.id).map(|key| Claim {
         task: Some(key.clone()), provider: agent.to_string(), effort: task.effort.weight(),
     })).collect()
 }
@@ -397,9 +404,31 @@ mod active_work_tests {
             &[active(Some("same-stable-key"), 3)]);
         assert!(view.tasks.iter().all(|task| task.id != 9));
         let claims = request_claims(&board, &ready, &HashMap::new(), &keys,
-            &[active(Some("same-stable-key"), 3)], "gemini");
+            &[active(Some("same-stable-key"), 3)], "gemini", usize::MAX);
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].task.as_deref(), Some("free-key"));
+    }
+    #[test]
+    fn local_fallback_claim_limit_keeps_high_priority_work_below_the_board_cutoff() {
+        let mut board = Board { tasks: vec![], next: 31 };
+        let mut keys = BTreeMap::new();
+        for id in 1..=30 {
+            let mut task = row(id, None, Effort::Normal);
+            if id == 30 { task.priority = Priority::High; }
+            board.tasks.push(task);
+            keys.insert(id, format!("stable-{id}"));
+        }
+        let claims = request_claims(
+            &board,
+            &["gpt".into()],
+            &HashMap::new(),
+            &keys,
+            &[],
+            "gpt",
+            crate::tasks::LOCAL_OPEN_IN_PROMPT,
+        );
+        assert_eq!(claims.len(), crate::tasks::LOCAL_OPEN_IN_PROMPT);
+        assert!(claims.iter().any(|claim| claim.task.as_deref() == Some("stable-30")));
     }
     #[test]
     fn extreme_recorded_effort_does_not_overflow() {

@@ -77,12 +77,17 @@ pub struct Council {
 }
 
 impl Council {
-    pub fn local_ai_priority(&self) -> &[String] {
-        if self.local_ai_fallback_order.is_empty() {
-            self.local_ai_favorite.as_slice()
-        } else {
-            &self.local_ai_fallback_order
+    pub fn local_ai_priority(&self) -> Vec<String> {
+        let mut priority = Vec::new();
+        if let Some(favorite) = &self.local_ai_favorite {
+            priority.push(favorite.clone());
         }
+        for id in &self.local_ai_fallback_order {
+            if !priority.contains(id) {
+                priority.push(id.clone());
+            }
+        }
+        priority
     }
 }
 
@@ -415,13 +420,27 @@ mod tests {
         c.set_reset_forecast(true).unwrap();
         let saved = Config::load(p.clone()).get();
         assert_eq!(saved.local_ai_favorite.as_deref(), Some("small-coder"));
-        assert_eq!(saved.local_ai_priority(), ["quick-local", "small-coder"]);
+        assert_eq!(saved.local_ai_priority(), ["small-coder", "quick-local"]);
         assert!(c.set_local_ai_preferences(Some("gpt".into()), vec![]).is_err());
         assert_eq!(c.get().local_ai_priority(), saved.local_ai_priority());
 
         c.set_local_ai_preferences(None, vec![]).unwrap();
         assert!(Config::load(p.clone()).get().local_ai_priority().is_empty());
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn local_fallback_favorite_always_leads_the_deduplicated_order() {
+        let mut preferences = Council {
+            local_ai_favorite: Some("favorite-a".into()),
+            local_ai_fallback_order: vec!["fallback-b".into(), "fallback-c".into()],
+            ..Council::default()
+        };
+        assert_eq!(preferences.local_ai_priority(), ["favorite-a", "fallback-b", "fallback-c"]);
+
+        preferences.local_ai_favorite = Some("fallback-b".into());
+        preferences.local_ai_fallback_order = vec!["favorite-a".into(), "fallback-b".into()];
+        assert_eq!(preferences.local_ai_priority(), ["fallback-b", "favorite-a"]);
     }
 
     #[test]
