@@ -69,7 +69,11 @@ function Root {
 
 function Find-Name([string]$Name, $ScopeRoot = $null, $Type = $null) {
     if ($null -eq $ScopeRoot) { $ScopeRoot = Root }
-    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
+    # Netrunner displays many labels with text-transform: uppercase, and Chromium
+    # exposes that displayed casing in some UIA names.
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, $Name,
+        [Windows.Automation.PropertyConditionFlags]::IgnoreCase)
     if ($null -ne $Type) {
         $typeCondition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $Type)
         $condition = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@($condition, $typeCondition))
@@ -79,6 +83,13 @@ function Find-Name([string]$Name, $ScopeRoot = $null, $Type = $null) {
 
 function Find-Button([string]$Name, $ScopeRoot = $null) {
     Find-Name $Name $ScopeRoot ([Windows.Automation.ControlType]::Button)
+}
+
+function Find-Dialog([string]$Name) {
+    foreach ($type in @([Windows.Automation.ControlType]::Window, [Windows.Automation.ControlType]::Pane, [Windows.Automation.ControlType]::Group)) {
+        $dialog = Find-Name $Name $null $type
+        if ($dialog) { return $dialog }
+    }
 }
 
 function Focus-Name {
@@ -137,17 +148,26 @@ function Assert-NoLauncher {
 
 function Warning-Report {
     $heading = 'Start Memory fixture with low memory?'
-    [void](Wait-For { (Find-Name $heading) -and (Find-Button 'Cancel') -and (Find-Button 'Start anyway') } 'native memory warning')
+    [void](Wait-For {
+        $dialog = Find-Dialog $heading
+        $dialog -and (Find-Button 'Cancel' $dialog) -and (Find-Button 'Start anyway' $dialog)
+    } 'native memory warning')
     $pattern = 'needs about ([\d.]+) GB of free memory and ([\d.]+) GB is free'
     $text = Wait-For {
-        $all = (Root).FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+        $dialog = Find-Dialog $heading
+        if (!$dialog) { return }
+        $all = $dialog.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+        $pieces = @($dialog.Current.HelpText)
         foreach ($item in $all) {
             foreach ($value in @($item.Current.Name, $item.Current.HelpText)) {
                 if ($value -match $pattern) { return $value }
+                if ($value) { $pieces += $value }
             }
         }
+        $combined = ($pieces -join ' ') -replace '\s+', ' '
+        if ($combined -match $pattern) { return $combined }
     } 'native warning memory figures'
-    $match = [regex]::Match($text, $pattern)
+    $match = [regex]::Match($text, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
     $culture = [Globalization.CultureInfo]::InvariantCulture
     $need = [double]::Parse($match.Groups[1].Value, $culture)
     $free = [double]::Parse($match.Groups[2].Value, $culture)
@@ -158,9 +178,11 @@ function Warning-Report {
 
 function Dismissed-Warning {
     [void](Wait-For {
-        $power = Find-Button 'Turn On Memory fixture'
-        !(Find-Name 'Start Memory fixture with low memory?') -and
-            (Find-Name 'Add an AI') -and $power -and $power.Current.IsEnabled -and
+        $parent = Find-Dialog 'Add an AI'
+        if (!$parent) { return }
+        $power = Find-Button 'Turn On Memory fixture' $parent
+        !(Find-Dialog 'Start Memory fixture with low memory?') -and
+            $power -and $power.Current.IsEnabled -and
             (Focus-Name) -eq 'Turn On Memory fixture'
     } 'parent Add AI dialog retained and offline power button refocused')
     Assert-NoLauncher
@@ -221,14 +243,16 @@ function Toggle-State($Button, [string]$Name) {
     }
     # Chromium versions that expose aria-pressed as an ordinary button may instead
     # provide the changing title as its accessible description.
-    if ($Button.Current.HelpText -ceq "Clear $Name as favorite") { return $true }
-    if ($Button.Current.HelpText -ceq "Make $Name your favorite") { return $false }
+    if ($Button.Current.HelpText -eq "Clear $Name as favorite") { return $true }
+    if ($Button.Current.HelpText -eq "Make $Name your favorite") { return $false }
     throw 'The native favorite control does not expose its pressed state.'
 }
 
 function Read-LocalRows {
-    $list = Find-Name 'Local AI backup order'
-    if (!$list) { return }
+    $dialog = Find-Dialog 'Local AIs'
+    if (!$dialog) { return }
+    $list = Find-Name 'Local AI backup order' $dialog
+    if (!$list) { $list = $dialog }
     $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::ListItem)
     $rows = $list.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
     if ($rows.Count -ne 3) { return }
@@ -237,8 +261,8 @@ function Read-LocalRows {
         foreach ($element in $row.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
             if ($element.Current.Name) { $names += $element.Current.Name }
         }
-        $name = @('Fixture coder','Fixture backup one','Fixture backup two') | Where-Object { Find-Name $_ $row }
-        $rankMatch = [regex]::Match(($names -join ' '), 'Backup position\s*(\d+)')
+        $name = @('Fixture coder','Fixture backup one','Fixture backup two') | Where-Object { Find-Button "Favorite $_" $row }
+        $rankMatch = [regex]::Match(($names -join ' '), 'Backup position\s*(\d+)', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
         if (@($name).Count -ne 1 -or !$rankMatch.Success -or
             !(Find-Name 'Off' $row)) { return }
         $rank = [int]$rankMatch.Groups[1].Value
@@ -271,7 +295,7 @@ function Assert-Saved([string]$Favorite, [string[]]$Order) {
 
 function Close-LocalPreferences {
     Activate-Button 'Done'
-    [void](Wait-For { !(Find-Name 'Local AI backup order') -and (Focus-Name) -eq 'Local AIs' } 'Local AIs control refocused')
+    [void](Wait-For { !(Find-Dialog 'Local AIs') -and (Focus-Name) -eq 'Local AIs' } 'Local AIs control refocused')
 }
 
 function Run-Fallback {
@@ -311,10 +335,14 @@ try {
     # The fixture has only synthetic data. A short inventory of accessible control types and
     # names helps diagnose browser accessibility differences without printing configuration.
     try {
+        Write-Host ("Native focused control: {0}" -f (Focus-Name))
         $inventory = (Root).FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
-        foreach ($item in $inventory | Select-Object -First 120) {
+        foreach ($item in $inventory) {
             $current = $item.Current
-            if ($current.Name) { Write-Host ("UIA {0}: {1}" -f $current.ControlType.ProgrammaticName, $current.Name) }
+            if ($current.Name -match 'fixture|backup position|local ai|add an ai|start anyway|cancel|off$|done|low memory' -or
+                $current.ControlType -eq [Windows.Automation.ControlType]::Window) {
+                Write-Host ("UIA {0}: {1}" -f $current.ControlType.ProgrammaticName, $current.Name)
+            }
         }
     } catch {}
     throw
