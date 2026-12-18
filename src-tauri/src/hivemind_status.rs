@@ -10,7 +10,7 @@ pub const FILE: &str = "hivemind-status.json";
 /// A peer's busy report counts only this long after its signed heartbeat arrived.
 pub const PEER_FRESH: Duration = Duration::from_secs(10);
 /// An unchanged status is rewritten this often, so readers can treat an older file as unknown.
-pub const REWRITE_EVERY: Duration = Duration::from_secs(300);
+pub const REWRITE_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -312,8 +312,8 @@ mod tests {
     }
 
     #[test]
-    fn the_initial_local_code_is_unknown() {
-        assert_eq!(State::from_code(0), State::Unknown);
+    fn missing_local_observation_is_unknown() {
+        assert_eq!(report_state(None, Instant::now()), State::Unknown);
     }
 
     #[test]
@@ -324,13 +324,13 @@ mod tests {
         let mut writer = Writer::default();
         let idle = snapshot(&Local::default(), &[peer(true, Some((State::Idle, t0)))], t0, 1_000);
         assert!(writer.write(&dir, &idle, t0, 1_000).unwrap());
-        assert!(!writer.write(&dir, &idle, t0 + Duration::from_secs(60), 61_000).unwrap());
+        assert!(!writer.write(&dir, &idle, t0 + Duration::from_secs(20), 21_000).unwrap());
         let busy = snapshot(&Local { commands: 1, ..Default::default() }, &[], t0, 2_000);
-        assert!(writer.write(&dir, &busy, t0 + Duration::from_secs(61), 62_000).unwrap());
-        assert!(writer.write(&dir, &busy, t0 + Duration::from_secs(400), 401_000).unwrap());
+        assert!(writer.write(&dir, &busy, t0 + Duration::from_secs(21), 22_000).unwrap());
+        assert!(writer.write(&dir, &busy, t0 + Duration::from_secs(52), 53_000).unwrap());
         let saved: Value = serde_json::from_slice(&std::fs::read(dir.join(FILE)).unwrap()).unwrap();
         assert_eq!(saved["state"], "busy");
-        assert_eq!(saved["at_ms"], 401_000);
+        assert_eq!(saved["at_ms"], 53_000);
         assert_eq!(saved["writer_pid"].as_u64(), Some(u64::from(std::process::id())));
         assert_eq!(saved["writer_started_ms"].as_u64(), writer.writer_started_ms);
         assert!(saved["writer_started_ms"].as_u64().is_some_and(|ms| ms > 0));
