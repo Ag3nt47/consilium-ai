@@ -1004,7 +1004,6 @@ impl Engine {
                 (None, removed)
             }
         };
-        let stopped = stopping.is_some();
         if let Some(live) = stopping {
             live.council.complete_stop(WATCH_EVERY).await;
             let saved = self
@@ -1016,6 +1015,18 @@ impl Engine {
             } else {
                 self.release_running(&conv, &pending.turn);
             }
+            // The stopped cursor is only retired by the checked scan, including this first
+            // attempt. A temporary conversation or receipt read failure owes another attempt.
+            let unsaved_cursor = (!saved).then_some(cursor);
+            match self.try_stopped_late_scan(&conv, &pending.turn, unsaved_cursor) {
+                Ok(true) => {}
+                Ok(false) => self.retry_stopped_late_scan(&conv, &pending.turn, unsaved_cursor),
+                Err(error) => {
+                    eprintln!("stopped council catch-up handoff: {error}");
+                    self.retry_stopped_late_scan(&conv, &pending.turn, unsaved_cursor);
+                }
+            }
+            return;
         } else {
             if notify_idle {
                 self.ui.turn(TurnState::idle(&conv));
@@ -1048,13 +1059,10 @@ impl Engine {
             next,
             Arc::new(lock),
             last,
-            Some(TurnHandoff { turn: &pending.turn, stopped }),
+            Some(TurnHandoff { turn: &pending.turn, stopped: false }),
             false,
         ) {
             eprintln!("late council catch-up handoff: {error}");
-            if stopped {
-                self.retry_stopped_late_scan(&conv, &pending.turn);
-            }
         }
     }
 
@@ -1269,11 +1277,16 @@ impl Engine {
     /// The human's messages sent from the other process after event `after`, and the newest event.
     fn sent_elsewhere(&self, conv: &str, after: u64) -> (Vec<Event>, u64) {
         let events = self.store.load(conv).unwrap_or_default();
+        self.sent_elsewhere_in(&events, after)
+    }
+
+    fn sent_elsewhere_in(&self, events: &[Event], after: u64) -> (Vec<Event>, u64) {
         let last = events.last().map_or(after, |e| e.seq.max(after));
         let mine = self.mine.lock().unwrap();
         let messages = events
-            .into_iter()
+            .iter()
             .filter(|e| e.seq > after && e.sender == "human" && e.kind == "message" && !mine.contains(&e.id))
+            .cloned()
             .collect();
         (messages, last)
     }
@@ -1281,15 +1294,22 @@ impl Engine {
     /// The cursor can advance over unrelated events. A queued Signal request keeps its own
     /// dispatch even when another request for the same AI is already waiting.
     fn pending_for_messages(&self, conv: &str, messages: &[Event], rounds: u32) -> Pending {
-        let mut pending = Pending::new(conv, vec![], rounds);
         let events = if messages.len() > 1 { self.store.load(conv).unwrap_or_default() } else { vec![] };
         let stopped = self.store.stopped_peer_receipts(conv);
+        self.pending_for_messages_in(conv, messages, rounds, &events, stopped.as_ref().ok())
+    }
+
+    fn pending_for_messages_in(
+        &self, conv: &str, messages: &[Event], rounds: u32,
+        events: &[Event], stopped: Option<&HashSet<String>>,
+    ) -> Pending {
+        let mut pending = Pending::new(conv, vec![], rounds);
         for event in messages {
             let dispatch = Dispatch::from(event);
-            if dispatch.is_peer_receipt() && !stopped.as_ref().is_ok_and(|receipts| !receipts.contains(&event.id)) {
+            if dispatch.is_peer_receipt() && !stopped.is_some_and(|receipts| !receipts.contains(&event.id)) {
                 continue;
             }
-            let signal = dispatch.comes_from_signal(&events);
+            let signal = dispatch.comes_from_signal(events);
             for target in &event.to {
                 if self.config.is_member(target) && !crate::switched::is_off(self.store.dir(), conv, target) {
                     pending.dispatch_start.get_or_insert(event.seq);
@@ -1297,7 +1317,7 @@ impl Engine {
                     if queue.is_empty() {
                         pending.targets.push(target.clone());
                         queue.push_back(dispatch.clone());
-                    } else if (signal || queue.iter().any(|waiting| waiting.comes_from_signal(&events)))
+                    } else if (signal || queue.iter().any(|waiting| waiting.comes_from_signal(events)))
                         && !queue.contains(&dispatch)
                     {
                         queue.push_back(dispatch.clone());
@@ -1312,8 +1332,12 @@ impl Engine {
     /// A later unrelated response cannot prove that the queued request was answered.
     fn has_unanswered_signal_dispatches(&self, pending: &Pending) -> bool {
         let events = self.store.load(&pending.conversation).unwrap_or_default();
+        Self::has_unanswered_signal_dispatches_in(pending, &events)
+    }
+
+    fn has_unanswered_signal_dispatches_in(pending: &Pending, events: &[Event]) -> bool {
         pending.dispatches.iter().any(|(agent, queue)| queue.iter().any(|dispatch| {
-            dispatch.comes_from_signal(&events) && !events.iter().any(|event| {
+            dispatch.comes_from_signal(events) && !events.iter().any(|event| {
                 event.seq > dispatch.seq && event.sender == *agent && event.kind == "message"
                     && event.trigger.as_deref() == Some(dispatch.id.as_str())
             })
@@ -1322,11 +1346,11 @@ impl Engine {
 
     /// Whether an AI has said anything after event `seq`.
     fn answered(&self, conv: &str, seq: u64) -> bool {
-        self.store
-            .load(conv)
-            .unwrap_or_default()
-            .iter()
-            .any(|e| e.seq > seq && e.sender != "human" && e.sender != council::CONSILIUM)
+        Self::answered_in(&self.store.load(conv).unwrap_or_default(), seq)
+    }
+
+    fn answered_in(events: &[Event], seq: u64) -> bool {
+        events.iter().any(|e| e.seq > seq && e.sender != "human" && e.sender != council::CONSILIUM)
     }
 
     /// Releases a worker after its Stop cursor is durable. The journal entry stays until the late
@@ -1353,28 +1377,46 @@ impl Engine {
         false
     }
 
-    fn retry_stopped_late_scan(self: &Arc<Self>, conversation: &str, turn: &str) {
+    /// Returns true only after the exact stopped cursor is retired, replaced, or no longer ours.
+    fn try_stopped_late_scan(
+        self: &Arc<Self>, conversation: &str, turn: &str, unsaved_cursor: Option<u64>,
+    ) -> Result<bool, String> {
+        let read = || self.journal.pending_checked(conversation).map_err(|error| error.to_string());
+        // Do not compete for the lease when another worker already replaced this old cursor.
+        if !read()?.is_some_and(|p| p.turn == turn && (p.stopped || unsaved_cursor.is_some())) {
+            return Ok(true);
+        }
+        if self.running_here(conversation) {
+            return Ok(false);
+        }
+        let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(false) };
+        let Some(mut pending) = read()?.filter(|p| p.turn == turn) else { return Ok(true) };
+        if !pending.stopped {
+            let Some(cursor) = unsaved_cursor else { return Ok(true) };
+            // The initial worker can know Stop completed even when writing its cursor failed.
+            // Persist that boundary under the lease before any recovery reads or replacement.
+            if !self.journal.mark_stopped(conversation, turn, cursor).map_err(|error| error.to_string())? {
+                return Ok(true);
+            }
+            pending.stopped = true;
+            pending.after = Some(pending.after.map_or(cursor, |after| after.max(cursor)));
+        }
+        self.resume_stopped_late_scan(pending, Arc::new(lock))?;
+        Ok(true)
+    }
+
+    fn retry_stopped_late_scan(self: &Arc<Self>, conversation: &str, turn: &str, unsaved_cursor: Option<u64>) {
         let engine = self.clone();
         let (conversation, turn) = (conversation.to_string(), turn.to_string());
         (self.spawn)(Box::pin(async move {
             let mut wait = Duration::from_secs(5);
             loop {
                 tokio::time::sleep(wait).await;
-                // Read the exact stopped owner under its conversation lock. An I/O error or
-                // unsuccessful handoff leaves this same retry responsible for recovery.
-                if !engine.running_here(&conversation) {
-                    if let Some(lock) = engine.store.try_turn_lock(&conversation) {
-                        match engine.journal.pending_checked(&conversation) {
-                            Ok(Some(pending)) if pending.turn == turn && pending.stopped => {
-                                match engine.resume_stopped_late_scan(pending, Arc::new(lock)) {
-                                    Ok(()) => return,
-                                    Err(error) => eprintln!("stopped council catch-up handoff: {error}"),
-                                }
-                            }
-                            Ok(_) => return,
-                            Err(error) => eprintln!("couldn't read stopped council cursor: {error}"),
-                        }
-                    }
+                // An I/O error or unsuccessful handoff leaves this same retry responsible.
+                match engine.try_stopped_late_scan(&conversation, &turn, unsaved_cursor) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => eprintln!("stopped council catch-up handoff: {error}"),
                 }
                 wait = (wait * 2).min(Duration::from_secs(60));
             }
@@ -1620,13 +1662,13 @@ impl Engine {
             );
         }
         for p in resume {
-            if self.store.meta(&p.conversation).is_err() {
+            if !p.stopped && self.store.meta(&p.conversation).is_err() {
                 self.journal.finish(&p.conversation, &p.turn);
                 continue;
             }
             let Some(lock) = self.store.try_turn_lock(&p.conversation) else {
                 if p.stopped {
-                    self.retry_stopped_late_scan(&p.conversation, &p.turn);
+                    self.retry_stopped_late_scan(&p.conversation, &p.turn, None);
                 }
                 continue;
             };
@@ -1637,7 +1679,7 @@ impl Engine {
                 Err(error) => {
                     eprintln!("couldn't re-read saved council turn: {error}");
                     if p.stopped {
-                        self.retry_stopped_late_scan(&p.conversation, &p.turn);
+                        self.retry_stopped_late_scan(&p.conversation, &p.turn, None);
                     }
                     continue;
                 }
@@ -1646,7 +1688,7 @@ impl Engine {
                 let (conversation, turn) = (p.conversation.clone(), p.turn.clone());
                 if let Err(error) = self.resume_stopped_late_scan(p, Arc::new(lock)) {
                     eprintln!("stopped council catch-up handoff: {error}");
-                    self.retry_stopped_late_scan(&conversation, &turn);
+                    self.retry_stopped_late_scan(&conversation, &turn, None);
                 }
                 continue;
             }
@@ -1687,11 +1729,15 @@ don't repeat changes that are already made.",
     fn resume_stopped_late_scan(self: &Arc<Self>, pending: Pending, lock: Arc<TurnLock>) -> Result<(), String> {
         let conversation = pending.conversation.clone();
         let cursor = pending.after.or(pending.dispatch_start).unwrap_or(0);
-        let (late, last) = self.sent_elsewhere(&conversation, cursor);
-        let next = self.pending_for_messages(&conversation, &late, pending.rounds);
+        let Some(events) = self.store.load_for_stopped_recovery(&conversation)? else {
+            return self.journal.finish_checked(&conversation, &pending.turn).map_err(|error| error.to_string());
+        };
+        let stopped = self.store.stopped_peer_receipts(&conversation)?;
+        let (late, last) = self.sent_elsewhere_in(&events, cursor);
+        let next = self.pending_for_messages_in(&conversation, &late, pending.rounds, &events, Some(&stopped));
         if next.targets.is_empty()
-            || (late.iter().any(|message| self.answered(&conversation, message.seq))
-                && !self.has_unanswered_signal_dispatches(&next))
+            || (late.iter().any(|message| Self::answered_in(&events, message.seq))
+                && !Self::has_unanswered_signal_dispatches_in(&next, &events))
         {
             return self.journal.finish_checked(&conversation, &pending.turn).map_err(|error| error.to_string());
         }
@@ -1725,7 +1771,12 @@ don't repeat changes that are already made.",
         }
         let stopped_receipts = self.store.stopped_peer_receipts(&conversation)?;
         pending.prune_stopped_peer_receipts(&stopped_receipts);
-        let mut events = self.store.load(&conversation)?;
+        let mut events = if previous.is_some_and(|pending| pending.stopped) {
+            self.store.load_for_stopped_recovery(&conversation)?
+                .ok_or("Could not recover the stopped cursor: the conversation is missing")?
+        } else {
+            self.store.load(&conversation)?
+        };
         if let Some(through) = through {
             // Later appends still belong to the live watcher, including ordinary desktop messages.
             events.truncate(events.partition_point(|event| event.seq <= through));
@@ -3266,6 +3317,72 @@ mod tests {
         let replies: Vec<_> = events.iter().filter(|event| event.sender == "gpt" && event.kind == "message")
             .map(|event| event.trigger.as_deref()).collect();
         assert_eq!(replies, vec![Some(second.id.as_str())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_cursor_keeps_retrying_when_the_conversation_log_cannot_be_read() {
+        verify_stopped_recovery_input_outage(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_cursor_keeps_retrying_when_stopped_receipts_cannot_be_read() {
+        verify_stopped_recovery_input_outage(true).await;
+    }
+
+    async fn verify_stopped_recovery_input_outage(receipt_state: bool) {
+        let (dir, app, first, second) = stopped_signal_cursor_fixture();
+        let conversation = first.conversation.clone();
+        let (path, request) = if receipt_state {
+            // Only the two mirrored command receipts can wake the Council. The first has a
+            // positive cancellation record; the second must wait until that record is readable.
+            app.store.retract(&conversation, &second.id).unwrap();
+            let (suggestion, report) = queued_peer_receipt(&app, &conversation);
+            let append = |source| app.store.append_human_with_context(
+                &conversation, vec!["gpt".into()], &report, vec![], Some("Mac"), Some(source),
+                DeliveryContext { trigger: Some(suggestion.clone()), signal_group: None },
+            ).unwrap();
+            let canceled = append("ev:peer/canceled-stopped-scan");
+            let late = append("ev:peer/late-stopped-scan");
+            assert!(Dispatch::from(&late).is_peer_receipt());
+            app.store.record_stopped_peer_receipts(&conversation, [canceled.id]).unwrap();
+            (app.store.dir().join(format!("{conversation}.stopped-peer-receipts.json")), late)
+        } else {
+            (app.store.dir().join(format!("{conversation}.jsonl")), second)
+        };
+        let saved = app.journal.pending(&conversation).unwrap();
+        let backup = path.with_extension("before-outage");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        app.resume_interrupted(Some(&conversation));
+        assert_eq!(app.journal.pending(&conversation), Some(saved.clone()));
+        assert!(!app.busy(&conversation));
+
+        let (pending_read, mut pending_reads) = tokio::sync::mpsc::unbounded_channel();
+        app.journal.after_pending_read_for_test({
+            let store = app.store.clone();
+            let conversation = conversation.clone();
+            move |ok| {
+                // Ignore an optimistic read before the lease. This reports the actual
+                // scheduled scan's revalidation with the conversation lock held.
+                if ok && store.turn_locked(&conversation) {
+                    let _ = pending_read.send(true);
+                }
+            }
+        });
+        wait_for_pending_read(&mut pending_reads, true).await;
+        // Keep the outage until that scheduled attempt has released its lease.
+        until_idle(&[&app], &conversation).await;
+        assert_eq!(app.journal.pending(&conversation), Some(saved));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+
+        wait_for_pending_read(&mut pending_reads, true).await;
+        until_scoped_replies_settled(&app, &conversation, &[&request]).await;
+        let events = app.store.load(&conversation).unwrap();
+        let replies: Vec<_> = events.iter().filter(|event| event.sender == "gpt" && event.kind == "message" && event.source_event.is_none())
+            .map(|event| event.trigger.as_deref()).collect();
+        assert_eq!(replies, vec![Some(request.id.as_str())]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
