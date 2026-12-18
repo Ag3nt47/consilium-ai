@@ -170,7 +170,7 @@ impl Pending {
             // Stop cancels everything through its late-scan cursor, but a new turn still owes
             // scoped requests filed after that cursor. Never inherit the stopped worker's queue.
             let cursor = stopped.after.or(stopped.dispatch_start).unwrap_or(0);
-            self.dispatch_start = Some(self.dispatch_start.map_or(cursor, |start| start.min(cursor)));
+            self.dispatch_start = Some(cursor);
         }
         let previous = previous.filter(|pending| !pending.stopped);
         if let Some(previous) = previous {
@@ -721,6 +721,38 @@ mod tests {
         assert!(stopped.stopped);
         assert_eq!(stopped.after, Some(99));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stopped_recovery_never_scans_before_the_cursor_for_an_older_explicit_dispatch() {
+        let dir = std::env::temp_dir().join(format!("consilium-stopped-floor-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        let conversation = store.create("Stopped recovery floor").unwrap().id;
+        let targets = vec!["gpt".into()];
+        let signal = |text: &str| {
+            store.append_human_with_context(
+                &conversation, targets.clone(), text, vec![], Some("Signal"), None,
+                crate::store::DeliveryContext { trigger: None, signal_group: Some("A=".into()) },
+            ).unwrap()
+        };
+        let explicit = signal("Explicit older dispatch");
+        let canceled = signal("Canceled request");
+        let at_stop = signal("Last request before Stop");
+        let late = signal("Late request");
+        let mut stopped = Pending::for_event(&conversation, targets.clone(), 1, &canceled);
+        stopped.stopped = true;
+        stopped.after = Some(at_stop.seq);
+        let mut successor = Pending::for_event(&conversation, targets, 1, &explicit);
+        let events = store.load(&conversation).unwrap();
+
+        // An explicitly authorized older dispatch, such as a verified deferred receipt, stays
+        // queued. It must not lower the stopped cursor and revive unrelated canceled requests.
+        assert!(successor.recover_signal_dispatches(&events, Some(&stopped), |_, _, _| true));
+        assert_eq!(successor.dispatch_start, Some(at_stop.seq));
+        assert!(!successor.recover_signal_dispatches(&events, None, |_, _, _| true));
+        let queued: Vec<_> = successor.dispatches["gpt"].iter().map(|dispatch| dispatch.id.as_str()).collect();
+        assert_eq!(queued, vec![explicit.id.as_str(), late.id.as_str()]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
