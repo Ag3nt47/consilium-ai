@@ -298,6 +298,21 @@ fn read_manifest(path: &Path, folder: &str) -> Result<InstalledModule, String> {
     validate(manifest, folder)
 }
 
+/// A detected Windows Angerona source checkout is status evidence, not an approved launcher.
+/// Restrict the returned catalog without rewriting the installed or signed manifest.
+fn restrict_angerona_source_actions(module: &mut InstalledModule) {
+    if !module.connector.as_ref().is_some_and(|status| status.angerona_source_only()) {
+        return;
+    }
+    module.actions.retain(|action| action.id == "inspect-status");
+    for action in &mut module.actions {
+        action.name = "Inspect status".into();
+        action.description = "Read the detected source checkout and runtime version evidence.".into();
+        action.prompt = "Report the Angerona source checkout status using read-only checks only. Distinguish source version from runtime distribution metadata. Do not launch, stop, install, repair or update Angerona.".into();
+        action.files = None;
+    }
+}
+
 pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
     let mut catalog = ModuleCatalog {
         directory: directory.display().to_string(),
@@ -355,6 +370,7 @@ pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
                     Ok(pkg) => module.package = pkg,
                     Err(error) => catalog.issues.push(format!("{folder}: {error}")),
                 }
+                restrict_angerona_source_actions(&mut module);
                 catalog.modules.push(module);
             }
             Err(error) => catalog.issues.push(format!("{folder}: {error}")),
@@ -375,6 +391,35 @@ mod tests {
 
     fn temp_directory() -> PathBuf {
         std::env::temp_dir().join(format!("consilium-modules-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn angerona_catalog_limits_only_the_source_checkout_to_read_only_inspection() {
+        let manifest: Manifest = serde_json::from_slice(include_bytes!("../../examples/modules/angerona/module.json")).unwrap();
+        let mut module = InstalledModule {
+            id: manifest.id, name: manifest.name, version: manifest.version, description: manifest.description,
+            builtin: false, package: None, actions: manifest.actions,
+            connector: Some(crate::module_connectors::ConnectorStatus {
+                adapter: "angerona".into(), state: "installed".into(), installed: true, running: false,
+                version: Some("1.16.1".into()), executable: None,
+                supported_controls: vec!["inspect-status".into()], supported_updates: vec![], note: "Source fixture".into(),
+            }),
+        };
+        let original = module.actions.clone();
+        let mut protected = module.clone();
+        protected.connector.as_mut().unwrap().executable = Some("protected fixture.exe".into());
+        restrict_angerona_source_actions(&mut protected);
+        assert_eq!(protected.actions, original);
+        let mut other = module.clone();
+        other.connector.as_mut().unwrap().adapter = "jarvis".into();
+        restrict_angerona_source_actions(&mut other);
+        assert_eq!(other.actions, original);
+
+        restrict_angerona_source_actions(&mut module);
+        assert_eq!(module.actions.len(), 1);
+        assert_eq!(module.actions[0].id, "inspect-status");
+        assert!(module.actions[0].files.is_none());
+        assert!(module.actions[0].prompt.contains("Do not launch, stop, install, repair or update"));
     }
 
     #[test]
