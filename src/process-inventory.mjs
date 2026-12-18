@@ -59,8 +59,8 @@ export function processRowsWithRecentCpu(samples) {
 
 function sortValue(row, key) {
   if (key === "status" && row.status !== null) return processStatusLabel(row.status);
-  if (key === "io_read_bytes") return processIoRate(row.io_read_bytes, row.io_read_interval_ms);
-  if (key === "io_write_bytes") return processIoRate(row.io_write_bytes, row.io_write_interval_ms);
+  if (key === "io_read_bytes") return processIoRate(row.io_read_bytes, row.io_interval_ms);
+  if (key === "io_write_bytes") return processIoRate(row.io_write_bytes, row.io_interval_ms);
   return row[key];
 }
 

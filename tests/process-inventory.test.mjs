@@ -9,8 +9,8 @@ import {
 function row(pid, fields = {}) {
   return {
     pid, parent_pid: 1, name: "Worker", start_time_secs: 100, cpu_percent: 4, cpu_interval_ms: 2000,
-    memory_bytes: 1024, io_read_bytes: 1000, io_read_interval_ms: 2000, io_write_bytes: null,
-    io_write_interval_ms: null, status: "Run", ...fields,
+    memory_bytes: 1024, io_read_bytes: 1000, io_write_bytes: 0,
+    io_interval_ms: 2000, status: "Run", ...fields,
   };
 }
 
@@ -46,9 +46,9 @@ test("I/O values use the actual sample interval and do not turn missing measurem
   assert.equal(processIoRate(null, 2000), null);
   assert.equal(processIoRate(10, null), null);
   assert.equal(processIoRate(10, 0), null);
-  const rows = [row(1, { io_read_bytes: 8000, io_read_interval_ms: 8000 }),
-    row(2, { io_read_bytes: 4000, io_read_interval_ms: 2000 }),
-    row(3, { io_read_bytes: null, io_read_interval_ms: null })];
+  const rows = [row(1, { io_read_bytes: 8000, io_interval_ms: 8000 }),
+    row(2, { io_read_bytes: 4000, io_interval_ms: 2000 }),
+    row(3, { io_read_bytes: null, io_write_bytes: null, io_interval_ms: null })];
   assert.deepEqual(selectProcessRows(rows, "", "io_read_bytes", "desc").map((entry) => entry.pid), [2, 1, 3]);
   assert.deepEqual(selectProcessRows(rows, "", "io_read_bytes", "asc").map((entry) => entry.pid), [1, 2, 3]);
 });

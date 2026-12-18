@@ -132,8 +132,8 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
                   <td>{row.cpu_percent === null ? "—" : `${row.cpu_percent.toFixed(2)}%`}</td>
                   <td>{row.recent_cpu_percent === null ? "—" : `${row.recent_cpu_percent.toFixed(2)}%`}</td>
                   <td>{formatBytes(row.memory_bytes)}</td>
-                  <td>{formatBytes(processIoRate(row.io_read_bytes, row.io_read_interval_ms), true)}</td>
-                  <td>{formatBytes(processIoRate(row.io_write_bytes, row.io_write_interval_ms), true)}</td>
+                  <td>{formatBytes(processIoRate(row.io_read_bytes, row.io_interval_ms), true)}</td>
+                  <td>{formatBytes(processIoRate(row.io_write_bytes, row.io_interval_ms), true)}</td>
                   <td title={row.status?.toLowerCase() === "zombie" ? "The OS reports a terminated process awaiting its parent." : undefined}>
                     {processStatusLabel(row.status)}
                   </td>

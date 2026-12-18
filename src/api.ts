@@ -506,9 +506,8 @@ export interface ProcessInventoryRow {
   cpu_interval_ms: number | null;
   memory_bytes: number | null;
   io_read_bytes: number | null;
-  io_read_interval_ms: number | null;
   io_write_bytes: number | null;
-  io_write_interval_ms: number | null;
+  io_interval_ms: number | null;
   status: string | null;
 }
 
