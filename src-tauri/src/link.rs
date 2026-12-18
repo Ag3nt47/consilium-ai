@@ -18,6 +18,7 @@
 //!   them all at once and keeps the one that answers first, so the fastest working route wins and
 //!   a failed route falls back to the next on the following attempt.
 
+use crate::conversation_cleanup::CleanupTarget;
 use crate::peer_protocol::{PacketKind, PeerPacket, ReplayDisposition, ReplayLedger};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -719,6 +720,7 @@ struct PeerState {
     down_since_ms: u64,
     outbox: VecDeque<PeerPacket>,
     supports_lan_notes: bool,
+    cleanup_clock: Option<CleanupClock>,
     /// From the peer's latest heartbeat: Signal is running there, and when it was last used.
     signal_on: bool,
     /// A separate clock: unrelated authenticated traffic cannot renew Signal readiness.
@@ -2179,13 +2181,32 @@ impl Link {
     }
 
     fn send_packet(&self, recipient: Option<&str>, connected_only: bool, kind: PacketKind, payload: Value) -> Result<String, String> {
-        let (me, peers) = {
+        self.send_packet_inner(recipient, connected_only, kind, payload, None)?
+            .ok_or_else(|| "No paired computers are connected.".into())
+    }
+
+    fn send_packet_inner(
+        &self,
+        recipient: Option<&str>,
+        connected_only: bool,
+        kind: PacketKind,
+        payload: Value,
+        cleanup: Option<(&CleanupTarget, u64)>,
+    ) -> Result<Option<String>, String> {
+        let (me, peers, _cleanup_pairing) = {
             let cfg = self.0.cfg.lock().unwrap();
             let peers = cfg.peers.iter()
                 .filter(|peer| recipient.is_none_or(|id| peer.node_id == id))
                 .cloned()
                 .collect::<Vec<_>>();
-            (cfg.node_id.clone(), peers)
+            if let Some((target, _)) = cleanup {
+                if !cfg.enabled || peers.first().is_none_or(|peer| cleanup_binding(peer) != target.binding) {
+                    return Ok(None);
+                }
+            }
+            // Hold the pairing through destructive request admission; unpair already takes
+            // these locks in the same order. Ordinary chat releases config before outbox I/O.
+            (cfg.node_id.clone(), peers, cleanup.map(|_| cfg))
         };
         if peers.is_empty() {
             return Err("no paired computers".into());
@@ -2202,7 +2223,16 @@ impl Link {
         if connected_only {
             prepared.retain(|(id, _, _)| states.get(id).is_some_and(|state| state.tx.is_some()));
         }
-        let first_id = prepared.first().ok_or("No paired computers are connected.")?.1.id.clone();
+        if let Some((_, generation)) = cleanup {
+            prepared.retain(|(id, _, _)| states.get(id).is_some_and(|state| {
+                state.generation == generation && state.cleanup_clock.is_some() && !state.outbox.iter().any(|queued| {
+                    queued.kind == kind && queued.payload.get("kind") == payload.get("kind")
+                        && queued.payload.get("cleanup") == payload.get("cleanup")
+                })
+            }));
+        }
+        let Some((_, first, _)) = prepared.first() else { return Ok(None) };
+        let first_id = first.id.clone();
         if let Some((id, _)) = prepared.iter().find_map(|(id, _, _)| {
             let queued = states.get(id).map_or(0, |state| state.outbox.len());
             (queued >= OUTBOX_LIMIT).then_some((id, queued))
@@ -2230,7 +2260,7 @@ impl Link {
                 }
             }
         }
-        Ok(first_id)
+        Ok(Some(first_id))
     }
 
     /// An AI here (`our_ai`) was handed a message from `their_ai` on the computer shown as
@@ -2246,6 +2276,45 @@ impl Link {
     /// This computer's id among the linked computers.
     pub fn node_id(&self) -> String {
         self.0.cfg.lock().unwrap().node_id.clone()
+    }
+
+    pub(crate) fn cleanup_targets(&self) -> Vec<CleanupTarget> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let names: Vec<_> = cfg.peers.iter().map(|peer| (peer.node_id.clone(), peer.name.clone())).collect();
+        cfg.peers.iter().map(|peer| CleanupTarget {
+            id: peer.node_id.clone(),
+            name: nickname(&peer.node_id, &names),
+            binding: cleanup_binding(peer),
+        }).collect()
+    }
+
+    pub(crate) fn cleanup_target_is_paired(&self, target: &CleanupTarget) -> bool {
+        self.0.cfg.lock().unwrap().peers.iter()
+            .any(|peer| peer.node_id == target.id && cleanup_binding(peer) == target.binding)
+    }
+
+    pub(crate) fn cleanup_packet_binding(&self, packet: &PeerPacket) -> Option<String> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let peer = cfg.peers.iter().find(|peer| peer.node_id == packet.node_id)?;
+        let key = peer_key(peer).ok()?;
+        // Restore a durable packet only under its original trust relationship. Its wire age
+        // was validated on arrival; a restart must not discard an already saved request.
+        packet.validate(&peer.node_id, &key, packet.timestamp_ms).ok()?;
+        Some(cleanup_binding(peer))
+    }
+
+    pub(crate) fn cleanup_scope(&self, target: &str, confirmed: u64) -> Option<(u64, u64)> {
+        let states = self.0.peers.lock().unwrap();
+        let state = states.get(target).filter(|state| state.tx.is_some())?;
+        Some((state.generation, state.cleanup_clock?.cutoff(confirmed)))
+    }
+
+    pub(crate) fn send_cleanup_request(
+        &self, target: &CleanupTarget, generation: u64, cutoff: u64, mut payload: Value,
+    ) -> Result<(), String> {
+        payload["recipient_cutoff_ms"] = Value::from(cutoff);
+        self.send_packet_inner(Some(&target.id), true, PacketKind::Chat, payload, Some((target, generation)))
+            .map(|_| ())
     }
 
     /// A reconnect must earn a new reconciliation receipt, even between UI polls.
@@ -2905,6 +2974,7 @@ impl Link {
             s.down_since_ms = 0;
             s.packets_in = 0;
             s.supports_lan_notes = false;
+            s.cleanup_clock = None;
             s.work_activities.clear();
             s.work_reported = None;
             s.reset_signal_report();
@@ -3000,6 +3070,7 @@ impl Link {
                             "git": GIT_SUMMARY.lock().unwrap().clone(),
                             "build": crate::build_id::Build::this(),
                             "lan_notes": true,
+                            "conversation_cleanup_v1": true,
                             "council": ai.council,
                             "read": ai.read,
                             "addrs": local_addrs(self.0.port),
@@ -3030,6 +3101,7 @@ impl Link {
     fn receive(&self, me: &str, key: &[u8], from: &str, generation: u64, packet: PeerPacket, tx: &mpsc::UnboundedSender<String>) {
         match packet.kind {
             PacketKind::Heartbeat => {
+                let observed_ms = now_ms();
                 let work_activities = mapped_work_activities(packet.payload.get("work_activities"), |owner, conversation| {
                     crate::peer_sync::progress_conversation(from, owner, conversation)
                 });
@@ -3046,6 +3118,8 @@ impl Link {
                         s.git = packet.payload.get("git").and_then(Value::as_str).map(clean_status).filter(|g| !g.is_empty());
                         s.build = packet.payload.get("build").and_then(crate::build_id::Build::from_peer);
                         s.supports_lan_notes = packet.payload.get("lan_notes").and_then(Value::as_bool) == Some(true);
+                        s.cleanup_clock = (packet.payload.get("conversation_cleanup_v1").and_then(Value::as_bool) == Some(true))
+                            .then_some(CleanupClock { peer_sent: packet.timestamp_ms, here_received: observed_ms });
                         s.record_ai_report(&packet.payload);
                     }
                     if packet.payload.get("addrs").is_some() {
@@ -3443,6 +3517,34 @@ fn confirm(shared: &[u8], sender: &str, receiver: &str, sender_msg: &[u8], recei
 fn link_key(shared: &[u8], a: &str, b: &str) -> Vec<u8> {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     hmac(shared, format!("consilium-link-key-v1|{lo}|{hi}").as_bytes())
+}
+
+#[derive(Clone, Copy)]
+struct CleanupClock {
+    peer_sent: u64,
+    here_received: u64,
+}
+
+impl CleanupClock {
+    fn cutoff(self, confirmed_here: u64) -> u64 {
+        // The remote clock sample was sent at or before our receive time. Subtracting elapsed
+        // time from that receive point gives a conservative cutoff even with different clocks.
+        if confirmed_here >= self.here_received {
+            self.peer_sent.saturating_add(confirmed_here - self.here_received)
+        } else {
+            self.peer_sent.saturating_sub(self.here_received - confirmed_here)
+        }
+    }
+}
+
+fn cleanup_binding(peer: &Peer) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"consilium cleanup pairing\0");
+    hash.update(peer.node_id.as_bytes());
+    hash.update([0]);
+    hash.update(peer.key.as_bytes());
+    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn peer_key(peer: &Peer) -> Result<Vec<u8>, String> {
@@ -4457,6 +4559,18 @@ mod tests {
             assert_eq!(std::fs::read(&link.0.inbox_path).unwrap(), original);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn cleanup_clock_keeps_conversations_created_after_confirmation_on_a_skewed_peer() {
+        let confirmed = 100_000;
+        let late_heartbeat = CleanupClock { peer_sent: 95_000, here_received: 110_050 };
+        assert_eq!(late_heartbeat.cutoff(confirmed), 84_950);
+        assert!(late_heartbeat.cutoff(confirmed) < 86_000, "chat created one second after confirmation");
+
+        let early_heartbeat = CleanupClock { peer_sent: 114_000, here_received: 99_050 };
+        assert_eq!(early_heartbeat.cutoff(confirmed), 114_950);
+        assert!(early_heartbeat.cutoff(confirmed) < 116_000, "chat created one second after confirmation");
     }
 
     pub(super) fn node(dir: &Path, name: &str) -> (Link, Arc<Mutex<Vec<PeerPacket>>>) {

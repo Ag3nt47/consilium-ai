@@ -179,6 +179,8 @@ pub struct ConversationMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_version: Option<TitleVersion>,
     pub created: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mirrored_at: Option<u64>,
     pub updated: u64,
     /// Project folder the AIs may work in (subject to each AI's access level), if any.
     #[serde(default)]
@@ -356,6 +358,7 @@ impl Store {
     pub fn try_turn_lock(&self, id: &str) -> Option<TurnLock> {
         Self::check(id).ok()?;
         match self.probe_turn_lock(id) {
+            TurnProbe::Free(_) if !self.conversation_exists(id) => None,
             TurnProbe::Free(file) => Some(TurnLock { _file: file }),
             TurnProbe::Held | TurnProbe::Unknown => None,
         }
@@ -450,6 +453,10 @@ impl Store {
         self.dir.join(format!("{id}.json"))
     }
 
+    fn conversation_exists(&self, id: &str) -> bool {
+        self.meta_path(id).is_file() || self.log_path(id).is_file()
+    }
+
     fn check(id: &str) -> Result<(), String> {
         if valid_id(id) {
             Ok(())
@@ -515,6 +522,7 @@ impl Store {
                     .unwrap_or_else(|| "Recovered conversation".into()),
                 title_version: None,
                 created: events.first().map(|e| e.ts).unwrap_or_else(file_time),
+                mirrored_at: None,
                 updated: last,
                 workspace: None,
             },
@@ -524,13 +532,22 @@ impl Store {
     }
 
     pub fn create(&self, title: &str) -> Result<ConversationMeta, String> {
-        let t = now_ms();
+        let now = now_ms();
+        self.create_at(title, now, None)
+    }
+
+    pub(crate) fn create_mirror(&self, title: &str, created: u64) -> Result<ConversationMeta, String> {
+        self.create_at(title, created, Some(now_ms()))
+    }
+
+    fn create_at(&self, title: &str, created: u64, mirrored_at: Option<u64>) -> Result<ConversationMeta, String> {
         let meta = ConversationMeta {
             id: uuid::Uuid::new_v4().to_string(),
             title: clean_title(title),
             title_version: None,
-            created: t,
-            updated: t,
+            created,
+            mirrored_at,
+            updated: mirrored_at.unwrap_or(created),
             workspace: None,
         };
         self.write_meta(&meta)?;
@@ -545,17 +562,26 @@ impl Store {
 
     pub fn meta(&self, id: &str) -> Result<ConversationMeta, String> {
         Self::check(id)?;
-        let read = fs::read_to_string(self.meta_path(id)).ok().and_then(|s| serde_json::from_str::<ConversationMeta>(&s).ok());
-        match read {
-            Some(m) => Ok(m),
-            // Missing or damaged (a save cut off by a restart): rebuilt from the conversation's log.
-            None => self.recover_meta(id).ok_or_else(|| "no such conversation".to_string()),
+        if let Some(meta) = self.read_meta(id) {
+            return Ok(meta);
         }
+        let _lock = self.lock_metadata(id)?;
+        self.meta_locked(id)
+    }
+
+    fn read_meta(&self, id: &str) -> Option<ConversationMeta> {
+        fs::read_to_string(self.meta_path(id)).ok().and_then(|text| serde_json::from_str(&text).ok())
+    }
+
+    fn meta_locked(&self, id: &str) -> Result<ConversationMeta, String> {
+        // Re-read under the append lock before rebuilding a missing sidecar. Deletion may have
+        // removed the journal while we waited, in which case there is nothing to recover.
+        self.read_meta(id).or_else(|| self.recover_meta(id)).ok_or_else(|| "no such conversation".to_string())
     }
 
     pub fn rename(&self, id: &str, title: &str) -> Result<ConversationMeta, String> {
         let _lock = self.lock_metadata(id)?;
-        let mut meta = self.meta(id)?;
+        let mut meta = self.meta_locked(id)?;
         let title = clean_title(title);
         if meta.title == title {
             return Ok(meta);
@@ -580,7 +606,7 @@ impl Store {
         authoritative: bool,
     ) -> Result<bool, String> {
         let _lock = self.lock_metadata(id)?;
-        let mut meta = self.meta(id)?;
+        let mut meta = self.meta_locked(id)?;
         let newer = match (&version, &meta.title_version) {
             (Some(incoming), Some(local)) => incoming > local,
             (Some(_), None) => true,
@@ -616,7 +642,7 @@ impl Store {
     /// Sets or clears the project folder. Only existing folders are accepted.
     pub fn set_workspace(&self, id: &str, folder: Option<&str>) -> Result<ConversationMeta, String> {
         let _lock = self.lock_metadata(id)?;
-        let mut meta = self.meta(id)?;
+        let mut meta = self.meta_locked(id)?;
         meta.workspace = match folder {
             None => None,
             Some(f) => {
@@ -632,10 +658,11 @@ impl Store {
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
-        Self::check(id)?;
-        // Task work belongs to the user's network, not to this conversation. Import every legacy
-        // per-conversation board before any one of those files can be removed.
-        crate::tasks::migrate(&self.dir)?;
+        self.delete_many(&[id.to_string()]).map(|_| ())
+    }
+
+    fn delete_files(&self, id: &str) -> Result<(), String> {
+        let _append = self.lock_metadata(id)?;
         // A surviving log is rediscovered by list(), so do not hide it by deleting metadata after
         // its removal failed. Missing files are harmless: either half may already have been lost
         // or removed, and deleting the remaining half should still complete the cleanup.
@@ -646,8 +673,8 @@ impl Store {
                 Err(error) => return Err(format!("Could not delete {}: {error}", path.display())),
             }
         }
-        let _ = fs::remove_file(self.turn_lock_path(id));
-        let _ = fs::remove_file(self.append_lock_path(id));
+        // A process may already have either lock file open. Preserve the files so those handles
+        // and future opens still refer to the same locks.
         let _ = fs::remove_file(self.stop_path(id));
         let _ = fs::remove_file(self.stopped_peer_receipts_path(id));
         let _ = fs::remove_dir_all(self.files_dir(id));
@@ -669,11 +696,22 @@ impl Store {
         for id in ids {
             Self::check(id)?;
         }
-        if ids.iter().any(|id| self.turn_locked(id)) {
-            return Err("stop every running conversation before deleting them all".into());
+        let mut turns = Vec::with_capacity(ids.len());
+        let mut locked = HashSet::new();
+        for id in ids.iter().filter(|id| locked.insert(id.as_str())) {
+            match self.probe_turn_lock(id) {
+                TurnProbe::Free(file) => turns.push(file),
+                TurnProbe::Held | TurnProbe::Unknown => {
+                    return Err("stop every running conversation before deleting them all".into());
+                }
+            }
+        }
+        if !ids.is_empty() {
+            // Legacy task boards belong to the user's network. Import them before deleting chats.
+            crate::tasks::migrate(&self.dir)?;
         }
         for id in ids {
-            self.delete(id)?;
+            self.delete_files(id)?;
         }
         Ok(ids.len())
     }
@@ -1017,6 +1055,9 @@ impl Store {
         let lock = OpenOptions::new().create(true).truncate(false).write(true)
             .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
         lock.lock().map_err(|error| error.to_string())?;
+        if !self.conversation_exists(id) {
+            return Ok(ImportResult::Deleted);
+        }
         let retracted = self.retracted(id);
         if !retracted.is_empty() {
             if let Some(event) = read_events(&self.log_path(id)).into_iter()
@@ -1059,6 +1100,9 @@ impl Store {
         let lock = OpenOptions::new().create(true).truncate(false).write(true)
             .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
         lock.lock().map_err(|error| error.to_string())?;
+        if !self.conversation_exists(id) {
+            return Ok(ImportResult::Deleted);
+        }
         if let Some(mut event) = read_events(&self.log_path(id)).into_iter()
             .find(|event| event.source_event.as_deref() == Some(source)
                 || local_node.is_some_and(|node| !node.is_empty() && event.source_event.is_none()
@@ -1128,6 +1172,9 @@ impl Store {
         timestamp: Option<u64>,
         context: DeliveryContext,
     ) -> Result<Event, String> {
+        if !self.conversation_exists(id) {
+            return Err("no such conversation".into());
+        }
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1162,7 +1209,7 @@ impl Store {
         f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_data().map_err(|e| e.to_string())?;
         drop(f);
-        if let Ok(mut meta) = self.meta(id) {
+        if let Ok(mut meta) = self.meta_locked(id) {
             meta.updated = meta.updated.max(event.ts);
             if meta.title == "New conversation" && sender == "human" {
                 meta.title = clean_title(text);
@@ -1750,6 +1797,26 @@ mod tests {
         assert_eq!(store.delete_many(&ids).unwrap(), 2);
         assert!(!store.meta_path(&without_log.id).exists());
         assert!(!store.log_path(&without_meta.id).exists());
+        assert!(store.list().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn late_writers_cannot_recreate_a_deleted_conversation() {
+        let (store, dir) = temp_store();
+        let id = store.create("Deleted chat").unwrap().id;
+        let stale = Store::new(dir.clone()).unwrap();
+        store.delete(&id).unwrap();
+
+        assert!(stale.try_turn_lock(&id).is_none());
+        assert!(stale.append(&id, "gpt", "message", vec![], "Stale reply").is_err());
+        let replay = stale.import_once(&id, "human", "message", vec![], "Late message", None,
+            "ev:peer/event", None, || panic!("deleted chats must not import attachments"));
+        assert!(matches!(replay.unwrap(), ImportResult::Deleted));
+        let live = stale.import_new_with_trigger(&id, "human", "message", vec![], "Late message", None,
+            "ev:peer/live", None, None, || panic!("deleted chats must not import live attachments"));
+        assert!(matches!(live.unwrap(), ImportResult::Deleted));
+        assert!(!store.log_path(&id).exists());
         assert!(store.list().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }

@@ -1125,7 +1125,7 @@ mod tests {
     }
 
     fn meta(id: &str, title: &str) -> ConversationMeta {
-        ConversationMeta { id: id.into(), title: title.into(), title_version: None, created: 0, updated: 0, workspace: None }
+        ConversationMeta { id: id.into(), title: title.into(), title_version: None, created: 0, mirrored_at: None, updated: 0, workspace: None }
     }
 
     #[test]

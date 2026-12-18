@@ -592,11 +592,15 @@ impl Sync {
         Some(origin.clone())
     }
 
-    /// Publish an identity only after its mapping has been saved. Never perform I/O or acquire
-    /// `mirrors` while holding this tiny index lock.
+    /// Publish the identity while mirror creation still holds the cleanup admission lock.
+    /// Never perform I/O or acquire `mirrors` while holding this tiny index lock.
     fn remember_mirror(&self, node: &str, remote: &str, local: &str) {
         let identity = (node.to_string(), remote.to_string());
         self.mirror_origins.write().unwrap().insert(local.to_string(), identity);
+    }
+
+    fn forget_mirror(&self, local: &str) {
+        self.mirror_origins.write().unwrap().remove(local);
     }
 
     fn retain_failed_chat(&self, event: &Event) {
@@ -1970,7 +1974,9 @@ impl Sync {
             })
             .ok();
         }
-        let title = self.store.meta(&e.conversation).map(|m| m.title).unwrap_or_default();
+        let (title, created) = self.store.meta(&e.conversation)
+            .map(|meta| (meta.title, meta.created))
+            .unwrap_or_default();
         let mut payload = serde_json::to_value(Shared {
             conversation: e.conversation.clone(),
             title,
@@ -1989,6 +1995,9 @@ impl Sync {
             board_sync: None,
         })
         .ok()?;
+        if created != 0 {
+            payload["conversation_created"] = Value::from(created);
+        }
         if let Some(source) = canonical_source_of(e, &node) {
             payload["source_event"] = Value::String(source);
         }
@@ -2053,8 +2062,10 @@ impl Sync {
             return None;
         }
         earlier.reverse();
-        let title = self.store.meta(conversation).map(|m| m.title).unwrap_or_default();
-        serde_json::to_value(Shared {
+        let (title, created) = self.store.meta(conversation)
+            .map(|meta| (meta.title, meta.created))
+            .unwrap_or_default();
+        let mut payload = serde_json::to_value(Shared {
             conversation: conversation.to_string(),
             title,
             id: id.to_string(),
@@ -2071,7 +2082,28 @@ impl Sync {
             attachment_chunk: None,
             board_sync: None,
         })
-        .ok()
+        .ok()?;
+        if created != 0 {
+            payload["conversation_created"] = Value::from(created);
+        }
+        Some(payload)
+    }
+
+    fn create_peer_mirror(
+        &self,
+        packet: &PeerPacket,
+        conversation: &str,
+        title: &str,
+        owner_created: Option<u64>,
+    ) -> Result<Option<crate::store::ConversationMeta>, String> {
+        // Older owners omitted the creation time. Their original sequence is seeded from wall
+        // time and survives outbox replay, unlike the transport timestamp, which is re-signed.
+        let created = owner_created.filter(|created| *created != 0).unwrap_or(packet.seq);
+        crate::conversation_cleanup::admit_mirror(&self.store, &packet.node_id, created, || {
+            let meta = self.store.create_mirror(title, created)?;
+            self.remember_mirror(&packet.node_id, conversation, &meta.id);
+            Ok(meta)
+        })
     }
 
     /// History packets for this computer's recent conversations that one of `peers` (node ids of
@@ -2280,13 +2312,18 @@ impl Sync {
             }
             None => {
                 let title = if shared.title.trim().is_empty() { "Conversation".to_string() } else { shared.title.clone() };
-                let meta = self.store.create(&title)?;
+                let created = packet.payload.get("conversation_created").and_then(Value::as_u64);
+                let Some(meta) = self.create_peer_mirror(packet, &shared.conversation, &title, created)?
+                else {
+                    self.discard_attachments(&packet.node_id, &shared.attachments);
+                    return Ok(None);
+                };
                 m.map.insert(key.clone(), meta.id.clone());
                 if let Err(error) = self.save(&m) {
                     m.map.remove(&key);
+                    self.forget_mirror(&meta.id);
                     return Err(error);
                 }
-                self.remember_mirror(&packet.node_id, &shared.conversation, &meta.id);
                 meta.id
             }
         };
@@ -2808,8 +2845,7 @@ fn replay_inbox() {
         let snapshot = link.inbox_snapshot();
         let mut failed = HashSet::new();
         for p in &snapshot.packets {
-            let name = link.peer_name(&p.node_id);
-            match s.file(p, &name) {
+            match file_received(s, link, p) {
                 Ok(Some(event)) => note_replayed(&event.conversation),
                 Ok(None) => {}
                 Err(_) => {
@@ -2847,6 +2883,10 @@ pub fn board_sync_error() -> Option<String> {
         .clone()
         .or_else(|| sync.board_receive_errors.lock().unwrap().values().next().cloned())
         .or_else(|| sync.board_peer_errors.lock().unwrap().values().next().cloned())
+}
+
+pub(crate) fn mirror_owner(conversation: &str) -> Option<String> {
+    SYNC.get()?.origin(conversation).map(|(owner, _)| owner)
 }
 
 /// Canonical conversation identity for transient peer progress, from the in-memory mirror map.
@@ -3029,11 +3069,22 @@ pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
     Ok(link.status().peers.len())
 }
 
+fn file_received(sync: &Sync, link: &crate::link::Link, packet: &PeerPacket) -> Result<Option<Event>, String> {
+    if crate::conversation_cleanup::is_control(packet) {
+        crate::conversation_cleanup::receive(&sync.store, link, packet)?;
+        return Ok(None);
+    }
+    sync.file(packet, &link.peer_name(&packet.node_id))
+}
+
 /// Files a packet that just arrived from a paired computer.
-pub fn receive(packet: &PeerPacket) -> Option<Event> {
-    let (s, link) = SYNC.get().zip(crate::link_handle())?;
+pub fn receive(packet: &PeerPacket) -> Result<Option<Event>, String> {
+    let Some((sync, link)) = SYNC.get().zip(crate::link_handle()) else { return Ok(None) };
     wait_for_replay();
-    s.file(packet, &link.peer_name(&packet.node_id)).ok().flatten()
+    let result = file_received(sync, link, packet);
+    // Cleanup controls have their own durable work journal. Retry a failed admission; ordinary
+    // chat continues with the existing replay behavior.
+    if crate::conversation_cleanup::is_control(packet) { result } else { Ok(result.ok().flatten()) }
 }
 
 pub(crate) fn lan_notes() -> Result<Vec<crate::lan_notes::Note>, String> {
