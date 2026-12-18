@@ -7,7 +7,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
-use sysinfo::{Pid, ProcessesToUpdate, System};
+use std::time::{Duration, Instant};
+use sysinfo::{Pid, Process, ProcessStatus, ProcessesToUpdate, System, MINIMUM_CPU_UPDATE_INTERVAL};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemPressure {
@@ -33,17 +34,127 @@ pub struct SystemPressure {
     pub agents: BTreeMap<String, u8>,
 }
 
-pub fn sample() -> SystemPressure {
-    static HOST: OnceLock<Mutex<Option<System>>> = OnceLock::new();
-    sample_with(HOST.get_or_init(|| Mutex::new(None)), System::new_all)
+#[derive(Default)]
+struct HostSampler {
+    system: Option<System>,
+    generation: u64,
+    observation: Option<ProcessObservation>,
+    // Preserve the last measurable counter change for each live process identity.
+    process_counters: HashMap<(Pid, u64), ProcessCounterTrack>,
 }
 
-fn sample_with(host: &Mutex<Option<System>>, initialize: impl FnOnce() -> Result<System, sysinfo::Error>) -> SystemPressure {
-    let mut host = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if host.is_none() {
-        *host = initialize().ok();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CounterDelta {
+    amount: u64,
+    interval_ms: u64,
+}
+
+#[derive(Default)]
+struct CounterTrack {
+    baseline: Option<(u64, Instant)>,
+    latest: Option<CounterDelta>,
+}
+
+fn comparable_interval(at: Instant, now: Instant) -> Option<u64> {
+    let elapsed = now.saturating_duration_since(at);
+    let interval_ms = elapsed.as_millis() as u64;
+    (interval_ms > 0 && elapsed >= MINIMUM_CPU_UPDATE_INTERVAL).then_some(interval_ms)
+}
+
+impl CounterTrack {
+    fn observe(&mut self, current: u64, now: Instant) {
+        self.latest = None;
+        if let Some((previous, at)) = self.baseline {
+            // sysinfo may leave a failed refresh's cumulative counter unchanged. An
+            // equal value does not establish freshness. Retain the older timestamp
+            // so a later increase is measured over the entire comparable span.
+            if current == previous {
+                return;
+            }
+            if let Some((amount, interval_ms)) = current.checked_sub(previous).zip(comparable_interval(at, now)) {
+                self.latest = Some(CounterDelta { amount, interval_ms });
+            }
+        }
+        // Zero may be an unsupported counter. A decrease or zero starts a new
+        // baseline without claiming a measurement across the reset.
+        self.baseline = (current != 0).then_some((current, now));
     }
-    let Some(host) = host.as_mut() else {
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IoTotals {
+    read_bytes: u64,
+    write_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IoDelta {
+    amounts: IoTotals,
+    interval_ms: u64,
+}
+
+#[derive(Default)]
+struct IoCounterTrack {
+    baseline: Option<(IoTotals, Instant)>,
+    latest: Option<IoDelta>,
+}
+
+impl IoCounterTrack {
+    fn observe(&mut self, totals: IoTotals, now: Instant) {
+        self.latest = None;
+        if let Some((previous, at)) = self.baseline {
+            if totals == previous {
+                return;
+            }
+            // Each supported host reads the pair from one OS I/O observation. An
+            // increase in either total establishes a change; its unchanged
+            // companion has a comparable zero delta over the same interval.
+            if let (Some(read_bytes), Some(write_bytes), Some(interval_ms)) = (
+                totals.read_bytes.checked_sub(previous.read_bytes),
+                totals.write_bytes.checked_sub(previous.write_bytes),
+                comparable_interval(at, now),
+            ) {
+                self.latest = Some(IoDelta { amounts: IoTotals { read_bytes, write_bytes }, interval_ms });
+            }
+        }
+        self.baseline = (totals.read_bytes != 0 || totals.write_bytes != 0).then_some((totals, now));
+    }
+}
+
+#[derive(Default)]
+struct ProcessCounterTrack {
+    cpu: CounterTrack,
+    io: IoCounterTrack,
+}
+
+impl ProcessCounterTrack {
+    fn observe(&mut self, process: &Process, now: Instant) {
+        let io = process.disk_usage();
+        self.cpu.observe(process.accumulated_cpu_time(), now);
+        self.io.observe(IoTotals { read_bytes: io.total_read_bytes, write_bytes: io.total_written_bytes }, now);
+    }
+}
+
+struct ProcessObservation {
+    at: Instant,
+    at_ms: u64,
+    interval_ms: Option<u64>,
+}
+
+static HOST: OnceLock<Mutex<HostSampler>> = OnceLock::new();
+const MAX_INVENTORY_AGE: Duration = Duration::from_secs(15);
+
+pub fn sample() -> SystemPressure {
+    sample_with(HOST.get_or_init(|| Mutex::new(HostSampler::default())), System::new_all)
+}
+
+fn sample_with(host: &Mutex<HostSampler>, initialize: impl FnOnce() -> Result<System, sysinfo::Error>) -> SystemPressure {
+    let mut sampler = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if sampler.system.is_none() {
+        sampler.system = initialize().ok();
+    }
+    let HostSampler { system, generation, observation, process_counters } = &mut *sampler;
+    let Some(host) = system.as_mut() else {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let mut unavailable = from_parts(0, 0, 0, cores, 0);
         unavailable.label = "Unavailable".into();
@@ -52,6 +163,24 @@ fn sample_with(host: &Mutex<Option<System>>, initialize: impl FnOnce() -> Result
     host.refresh_cpu_all();
     host.refresh_memory();
     host.refresh_processes(ProcessesToUpdate::All, true);
+    let now = Instant::now();
+    // Remove exited/recycled processes before comparing any new observations.
+    process_counters.retain(|(pid, start), _| host.process(*pid).is_some_and(|p| p.start_time() == *start && p.thread_kind().is_none()));
+    for (pid, process) in host.processes() {
+        if process.start_time() != 0 && process.thread_kind().is_none() {
+            process_counters.entry((*pid, process.start_time())).or_default().observe(process, now);
+        }
+    }
+    let interval_ms = observation.as_ref()
+        .map(|previous| now.saturating_duration_since(previous.at))
+        .filter(|elapsed| *elapsed >= MINIMUM_CPU_UPDATE_INTERVAL)
+        .map(|elapsed| elapsed.as_millis() as u64);
+    *observation = Some(ProcessObservation {
+        at: now,
+        at_ms: crate::store::now_ms(),
+        interval_ms,
+    });
+    *generation = generation.saturating_add(1);
 
     let cpu_percent = bounded(host.global_cpu_usage() as f64);
     // On Apple Silicon this is the unified physical-memory pool. Available memory is preferable to
@@ -71,6 +200,86 @@ fn sample_with(host: &Mutex<Option<System>>, initialize: impl FnOnce() -> Result
     p.available_memory_mb = host.available_memory() / (1024 * 1024);
     p.agents = per_agent(host, cores);
     p
+}
+
+/// The last ordinary System Status sample, read without another OS process refresh.
+/// No process arguments, environment, executable paths or account data are serialized.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ProcessInventory {
+    pub generation: u64,
+    pub sampled_at_ms: u64,
+    pub interval_ms: Option<u64>,
+    pub io_scope: &'static str,
+    pub processes: Vec<ProcessInventoryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ProcessInventoryEntry {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    /// Unix seconds as reported by the OS, or None if unavailable.
+    pub start_time_secs: Option<u64>,
+    /// Percentage of the whole machine, not percentage of one logical CPU.
+    pub cpu_percent: Option<f32>,
+    pub cpu_interval_ms: Option<u64>,
+    pub memory_bytes: Option<u64>,
+    /// Byte deltas and their shared comparable interval. Windows reports all I/O.
+    pub io_read_bytes: Option<u64>,
+    pub io_write_bytes: Option<u64>,
+    pub io_interval_ms: Option<u64>,
+    pub status: Option<String>,
+}
+
+pub fn process_inventory() -> Result<ProcessInventory, String> {
+    let sampler = HOST.get_or_init(|| Mutex::new(HostSampler::default()));
+    let sampler = sampler.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    inventory_from(&sampler)
+}
+
+fn inventory_from(sampler: &HostSampler) -> Result<ProcessInventory, String> {
+    let (Some(host), Some(observed)) = (&sampler.system, &sampler.observation) else {
+        return Err("The first System Status sample is not available yet.".into());
+    };
+    if observed.at.elapsed() > MAX_INVENTORY_AGE {
+        return Err("The most recent System Status sample is stale.".into());
+    }
+    let cores = host.cpus().len().max(1);
+    let mut processes: Vec<_> = host.processes().iter()
+        // sysinfo can also enumerate Linux tasks. Do not list threads as separate processes.
+        .filter(|(_, process)| process.thread_kind().is_none())
+        .map(|(pid, process)| {
+            let start = process.start_time();
+            let memory = process.memory();
+            let tracked = sampler.process_counters.get(&(*pid, start));
+            let cpu = tracked.and_then(|track| track.cpu.latest);
+            let io = tracked.and_then(|track| track.io.latest);
+            ProcessInventoryEntry {
+                pid: pid.as_u32(),
+                parent_pid: process.parent().map(|parent| parent.as_u32()),
+                name: process.name().to_string_lossy().chars().filter(|c| !c.is_control()).take(160).collect(),
+                start_time_secs: (start != 0).then_some(start),
+                cpu_percent: cpu.map(|delta| (100.0 * delta.amount as f64 / (delta.interval_ms as f64 * cores as f64)).clamp(0.0, 100.0) as f32),
+                cpu_interval_ms: cpu.map(|delta| delta.interval_ms),
+                memory_bytes: (memory != 0).then_some(memory),
+                io_read_bytes: io.map(|delta| delta.amounts.read_bytes),
+                io_write_bytes: io.map(|delta| delta.amounts.write_bytes),
+                io_interval_ms: io.map(|delta| delta.interval_ms),
+                status: match process.status() {
+                    ProcessStatus::Unknown(_) => None,
+                    known => Some(format!("{known:?}")),
+                },
+            }
+        })
+        .collect();
+    processes.sort_unstable_by_key(|process| process.pid);
+    Ok(ProcessInventory {
+        generation: sampler.generation,
+        sampled_at_ms: observed.at_ms,
+        interval_ms: observed.interval_ms,
+        io_scope: if cfg!(windows) { "all_io" } else { "disk_io" },
+        processes,
+    })
 }
 
 /// Which AI a CLI process belongs to, from its name or command line.
@@ -189,6 +398,7 @@ fn from_parts(percent: u8, cpu_percent: u8, memory_percent: u8, cores: usize, to
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn sample_returns_reasonable_bounds() {
@@ -204,19 +414,117 @@ mod tests {
 
     #[test]
     fn failed_initialization_is_conservative_and_a_later_sample_can_recover() {
-        let host = Mutex::new(None);
+        let host = Mutex::new(HostSampler::default());
         let unavailable = sample_with(&host, || Err(sysinfo::Error::Unsupported));
         assert_eq!(unavailable.label, "Unavailable");
         assert_eq!(unavailable.hardware_profile, "conservative");
         assert_eq!(unavailable.adaptive_mode, "eco");
         assert_eq!(unavailable.recommended_parallel_agents, 1);
         assert!(unavailable.agents.is_empty());
-        assert!(host.lock().unwrap().is_none());
+        assert!(host.lock().unwrap().system.is_none());
 
         let recovered = sample_with(&host, System::new_all);
         assert!(recovered.total_memory_mb > 0);
         let cached = sample_with(&host, || { panic!("the live sampler must be reused") });
         assert_eq!(cached.total_memory_mb, recovered.total_memory_mb);
+    }
+
+    #[test]
+    fn inventory_reuses_the_status_sample_and_requires_a_comparable_process_identity() {
+        let host = Mutex::new(HostSampler::default());
+        assert!(inventory_from(&host.lock().unwrap()).is_err());
+        sample_with(&host, System::new_all);
+        let first = inventory_from(&host.lock().unwrap()).unwrap();
+        assert_eq!(first.generation, 1);
+        assert!(first.interval_ms.is_none());
+        assert!(!first.processes.is_empty());
+        let expected_process_count = host.lock().unwrap().system.as_ref().unwrap()
+            .processes().values().filter(|process| process.thread_kind().is_none()).count();
+        assert_eq!(first.processes.len(), expected_process_count);
+        assert!(first.processes.iter().all(|row| {
+            row.cpu_percent.is_none() && row.io_read_bytes.is_none() && row.io_write_bytes.is_none()
+        }));
+        assert_eq!(inventory_from(&host.lock().unwrap()).unwrap(), first);
+        let self_pid = std::process::id();
+        let self_row = first.processes.iter().find(|row| row.pid == self_pid).unwrap();
+        assert!(self_row.memory_bytes.is_some());
+        let json = serde_json::to_value(self_row).unwrap();
+        let fields: HashSet<_> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(fields, HashSet::from([
+            "pid", "parent_pid", "name", "start_time_secs", "cpu_percent", "cpu_interval_ms", "memory_bytes",
+            "io_read_bytes", "io_write_bytes", "io_interval_ms", "status",
+        ]));
+
+        std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL + std::time::Duration::from_millis(20));
+        sample_with(&host, || panic!("inventory must reuse the live sampler"));
+        let second = inventory_from(&host.lock().unwrap()).unwrap();
+        assert_eq!(second.generation, 2);
+        assert!(second.interval_ms.is_some());
+        let current = second.processes.iter().find(|row| row.pid == self_pid).unwrap();
+        assert!(current.cpu_percent.is_none_or(|cpu| (0.0..=100.0).contains(&cpu)));
+        let mut state = host.lock().unwrap();
+        if let Some(start) = current.start_time_secs {
+            let tracked = state.process_counters.get(&(Pid::from_u32(self_pid), start)).unwrap();
+            assert_eq!(current.cpu_interval_ms, tracked.cpu.latest.map(|delta| delta.interval_ms));
+            assert_eq!(current.io_read_bytes, tracked.io.latest.map(|delta| delta.amounts.read_bytes));
+            assert_eq!(current.io_write_bytes, tracked.io.latest.map(|delta| delta.amounts.write_bytes));
+            assert_eq!(current.io_interval_ms, tracked.io.latest.map(|delta| delta.interval_ms));
+        }
+        assert_eq!(current.cpu_percent.is_some(), current.cpu_interval_ms.is_some());
+        assert_eq!(current.io_read_bytes.is_some(), current.io_interval_ms.is_some());
+        assert_eq!(current.io_write_bytes.is_some(), current.io_interval_ms.is_some());
+        // A recycled or unidentifiable PID may have a memory measurement, but no delta.
+        state.process_counters.retain(|(pid, _), _| pid.as_u32() != self_pid);
+        let changed = inventory_from(&state).unwrap();
+        let row = changed.processes.iter().find(|row| row.pid == self_pid).unwrap();
+        assert!(row.cpu_percent.is_none() && row.io_read_bytes.is_none() && row.io_write_bytes.is_none());
+        state.observation.as_mut().unwrap().at = Instant::now() - (MAX_INVENTORY_AGE + Duration::from_secs(1));
+        assert!(inventory_from(&state).unwrap_err().contains("stale"));
+    }
+
+    #[test]
+    fn cumulative_counters_use_the_full_span_across_unknown_refreshes() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let mut counter = CounterTrack::default();
+        let mut observe = |value, seconds| {
+            counter.observe(value, now + Duration::from_secs(seconds));
+            counter.latest
+        };
+        assert_eq!(observe(0, 0), None);
+        assert_eq!(observe(100, 1), None);
+        assert_eq!(observe(150, 2), Some(CounterDelta { amount: 50, interval_ms: 1000 }));
+        // Failed refresh and real idle activity both leave an ambiguous equal value.
+        assert_eq!(observe(150, 3), None);
+        assert_eq!(observe(150, 4), None);
+        assert_eq!(observe(300, 5), Some(CounterDelta { amount: 150, interval_ms: 3000 }));
+        assert_eq!(observe(5, 6), None);
+        assert_eq!(observe(25, 7), Some(CounterDelta { amount: 20, interval_ms: 1000 }));
+        assert_eq!(observe(0, 8), None);
+        assert_eq!(observe(20, 9), None);
+        assert_eq!(observe(25, 9), None, "an instantaneous change is not a measurable rate");
+        assert_eq!(observe(50, 10), Some(CounterDelta { amount: 25, interval_ms: 1000 }));
+    }
+
+    #[test]
+    fn paired_io_counters_preserve_real_zero_and_recover_over_the_full_span() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let mut io = IoCounterTrack::default();
+        let mut observe = |read_bytes, write_bytes, seconds| {
+            io.observe(IoTotals { read_bytes, write_bytes }, now + Duration::from_secs(seconds));
+            io.latest
+        };
+        let delta = |read_bytes, write_bytes, interval_ms| Some(IoDelta {
+            amounts: IoTotals { read_bytes, write_bytes }, interval_ms,
+        });
+        assert_eq!(observe(0, 0, 0), None);
+        assert_eq!(observe(400, 0, 1), None);
+        assert_eq!(observe(400, 0, 2), None);
+        assert_eq!(observe(600, 0, 3), delta(200, 0, 2000));
+        assert_eq!(observe(600, 400, 4), delta(0, 400, 1000));
+        assert_eq!(observe(500, 500, 5), None, "a reset invalidates both deltas");
+        assert_eq!(observe(600, 700, 6), delta(100, 200, 1000));
     }
 
     #[test]

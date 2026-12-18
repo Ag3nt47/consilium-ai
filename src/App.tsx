@@ -61,6 +61,7 @@ import {
 } from "./api";
 import { LocalPowerButton, isLocalOffline } from "./localpower";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
+import { ProcessInventoryView } from "./ProcessInventoryView";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
@@ -1861,8 +1862,11 @@ const HOVER_OPEN_DELAY_MS = 150;
 /** Hover reveals the live readout without taking focus. Click or keyboard activation opens its dialog. */
 function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
   const [open, setOpen] = useState(false);
+  const [showProcesses, setShowProcesses] = useState(false);
   const [preview, setPreview] = useState<CSSProperties | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const processButton = useRef<HTMLButtonElement>(null);
+  const restoreProcessFocus = useRef(false);
   const previewPanel = useRef<HTMLDivElement>(null);
   const leaveTimer = useRef<number | undefined>(undefined);
   const enterTimer = useRef<number | undefined>(undefined);
@@ -1903,9 +1907,18 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
   }, []);
 
   const close = useCallback(() => {
+    restoreProcessFocus.current = false;
+    setShowProcesses(false);
     setOpen(false);
     trigger.current?.focus();
   }, []);
+
+  useLayoutEffect(() => {
+    if (open && !showProcesses && restoreProcessFocus.current) {
+      restoreProcessFocus.current = false;
+      processButton.current?.focus();
+    }
+  }, [open, showProcesses]);
 
   useEffect(() => () => window.clearTimeout(leaveTimer.current), []);
   useLayoutEffect(() => {
@@ -2079,9 +2092,16 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
       {open && createPortal(
         <div className="modal-backdrop" onClick={close}>
           <div id={detailId} className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby={`${detailId}-title`}
+            data-processes={showProcesses ? "true" : undefined}
             onClick={(e) => e.stopPropagation()}>
-            {details}
+            {showProcesses ? <ProcessInventoryView titleId={`${detailId}-title`} /> : <>{details}</>}
             <div className="confirm-actions">
+              {showProcesses
+                ? <button className="btn ghost" onClick={() => {
+                  restoreProcessFocus.current = true;
+                  setShowProcesses(false);
+                }}>Back to System Status</button>
+                : <button ref={processButton} className="btn ghost" onClick={() => setShowProcesses(true)}>Processes</button>}
               <button className="btn" onClick={close} autoFocus>Close</button>
             </div>
           </div>
