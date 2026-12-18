@@ -5611,6 +5611,7 @@ button.attachment {
 }
 .council-control-icon.model { color: #3b82f6; }
 .council-control-icon.access { color: #22c55e; }
+.council-control-icon.update { color: var(--accent); }
 .council-control-text { display: flex; flex-direction: column; min-width: 0; color: var(--text); line-height: 1.2; }
 .council-control-text b { font-size: 12px; font-weight: 600; }
 .council-control-text small { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
