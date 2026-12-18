@@ -217,7 +217,7 @@ fn process_started_ms() -> Option<u64> {
 #[cfg(not(windows))]
 fn process_started_ms() -> Option<u64> {
     let pid = sysinfo::get_current_pid().ok()?;
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     let seconds = system.process(pid)?.start_time();
     if seconds == 0 {
