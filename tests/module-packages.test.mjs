@@ -173,6 +173,24 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
       actions: [{ id: "run", name: "Run check", prompt: "Run check." }],
     };
 
+    const rendererOnlyManifest = {
+      schema_version: 1,
+      id: "step-preview",
+      name: "STEP Preview",
+      version: "1.0.0",
+      description: "Sandboxed optional CAD renderer.",
+      renderers: [{
+        id: "step",
+        name: "STEP model",
+        format: "sandboxed-html",
+        extensions: [".STEP", "step", "stp"],
+        document: "<!doctype html><script>addEventListener('message', () => {})</script>",
+      }],
+    };
+    const rendererOnly = validateManifest(JSON.stringify(rendererOnlyManifest));
+    assert.equal(rendererOnly.renderers[0].format, "sandboxed-html");
+    assert.equal(rendererOnly.actions.length, 0);
+
     const invalidManifestCases = [
       ["unknown root field", { ...baseManifest, extra: true }, /Unknown field `extra`/],
       ["unknown connector", { ...baseManifest, connector: { adapter: "unknown-tool" } }, /unsupported connector adapter/],
@@ -186,6 +204,11 @@ test("CLI keygen, sign, and verify work end-to-end across temporary directories"
       ["non-ASCII extension that lowercases to ASCII", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "Go.", files: { extensions: ["K"] } }] }, /invalid file extension/],
       ["too many extensions", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "Go.", files: { extensions: Array.from({ length: 17 }, (_, i) => `e${i}`) } }] }, /more than 16/],
       ["unknown files field", { ...baseManifest, actions: [{ id: "run", name: "Run", prompt: "Go.", files: { glob: "*" } }] }, /Unknown field `glob`/],
+      ["no capability", { ...baseManifest, actions: [] }, /at least one action or sandboxed renderer/],
+      ["unsafe renderer format", { ...rendererOnlyManifest, actions: [], renderers: [{ ...rendererOnlyManifest.renderers[0], format: "webview" }] }, /unsupported format/],
+      ["unknown renderer field", { ...rendererOnlyManifest, actions: [], renderers: [{ ...rendererOnlyManifest.renderers[0], command: "run" }] }, /Unknown field `command`/],
+      ["renderer extension collision", { ...rendererOnlyManifest, actions: [], renderers: [rendererOnlyManifest.renderers[0], { ...rendererOnlyManifest.renderers[0], id: "other", extensions: ["STEP"] }] }, /claimed by more than one renderer/],
+      ["oversized renderer", { ...rendererOnlyManifest, actions: [], renderers: [{ ...rendererOnlyManifest.renderers[0], document: "x".repeat(48 * 1024 + 1) }] }, /49152 bytes/],
     ];
 
     for (const [label, candidate, pattern] of invalidManifestCases) {

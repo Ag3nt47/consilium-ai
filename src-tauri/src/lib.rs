@@ -1954,6 +1954,9 @@ async fn project_workspace_preview(
 ) -> Result<project_workspace::Preview, String> {
     let engine = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if path.starts_with(project_workspace::LINKED_PREFIX) {
+            return project_workspace::preview_linked(&engine.data, &engine.store, &id, &path);
+        }
         project_workspace::preview_scoped(
             &engine.data, &id, expected_workspace.as_deref().map(std::path::Path::new), &path,
             || engine.store.meta(&id)?.workspace
@@ -1961,6 +1964,36 @@ async fn project_workspace_preview(
                 .map(std::path::PathBuf::from)
                 .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
         )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Sends the open file and only its bounded project-local references to linked computers. The
+/// receiver stores a read-only attachment-style copy instead of writing into its project folder.
+#[tauri::command]
+async fn project_workspace_share(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    expected_workspace: String,
+) -> Result<usize, String> {
+    if path.starts_with(project_workspace::LINKED_PREFIX) {
+        return Ok(0);
+    }
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = project_workspace::lock_edits(&engine.data)?;
+        let root = match engine.store.saved_workspace(&id)? {
+            Some(folder) => Some(folder),
+            None => engine.config.saved_default_workspace()?,
+        }.ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+        let expected = std::fs::canonicalize(&expected_workspace).map_err(|error| error.to_string())?;
+        let current = std::fs::canonicalize(&root).map_err(|error| error.to_string())?;
+        if expected != current {
+            return Err("The conversation's project folder changed. Open the file again before sharing.".into());
+        }
+        peer_sync::share_workspace(&id, &current, &path)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1976,6 +2009,9 @@ async fn project_workspace_save(
     base_revision: String,
     expected_root: String,
 ) -> Result<project_workspace::SaveResult, String> {
+    if path.trim().starts_with(project_workspace::LINKED_PREFIX) {
+        return Err("Linked workspace mirrors are read-only.".into());
+    }
     let engine = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
         project_workspace::save(
@@ -2644,6 +2680,13 @@ pub fn run() {
                     let _ = window.emit("consilium://history", &events);
                 });
             }));
+            let workspace_emitter = app.handle().clone();
+            peer_sync::set_workspace_notifier(move |notice| {
+                let handle = workspace_emitter.clone();
+                let _ = workspace_emitter.run_on_main_thread(move || {
+                    let _ = handle.emit("consilium://workspace", notice);
+                });
+            });
             let handler: link::Handler = Arc::new(move |p: &peer_protocol::PeerPacket| {
                 // The conversation journal is authoritative. Queue the visual notification
                 // without putting WebView dispatch on the serial peer delivery worker.
@@ -2836,6 +2879,7 @@ pub fn run() {
             project_tree,
             project_workspace_preview,
             project_workspace_save,
+            project_workspace_share,
             project_workspace_stage_html_draft,
             project_workspace_release_html_draft,
             github_projects,

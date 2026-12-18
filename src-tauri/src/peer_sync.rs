@@ -89,6 +89,10 @@ const MAX_SYNC_MESSAGE_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SYNC_ATTACHMENTS: usize = 8;
 const MAX_ATTACHMENT_CHUNKS: u32 =
     (MAX_SYNC_ATTACHMENT_BYTES.div_ceil(ATTACHMENT_CHUNK_BYTES)) as u32;
+const WORKSPACE_CHUNK_KIND: &str = "workspace_chunk_v1";
+const WORKSPACE_OPEN_KIND: &str = "workspace_open_v1";
+const MAX_WORKSPACE_FILES: usize = 16;
+const MAX_WORKSPACE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Mirrors {
@@ -257,6 +261,9 @@ pub struct Sync {
     board_change: OnceLock<BoardChange>,
     sync_note: OnceLock<SyncNote>,
     reply_filing: Mutex<()>,
+    workspace_dir: PathBuf,
+    /// `(target node, canonical conversation, path)` -> last complete bundle revision queued.
+    workspace_sent: Mutex<HashMap<String, String>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -278,6 +285,25 @@ enum Verdict {
 }
 
 static SYNC: OnceLock<Sync> = OnceLock::new();
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkspaceNotice {
+    pub conversation: String,
+    pub path: String,
+    pub name: String,
+    pub computer: String,
+    pub revision: String,
+    pub omitted: usize,
+}
+
+type WorkspaceHandler = Box<dyn Fn(WorkspaceNotice) + Send + std::marker::Sync>;
+static WORKSPACE_NOTIFIER: OnceLock<WorkspaceHandler> = OnceLock::new();
+
+pub fn set_workspace_notifier(
+    handler: impl Fn(WorkspaceNotice) + Send + std::marker::Sync + 'static,
+) {
+    let _ = WORKSPACE_NOTIFIER.set(Box::new(handler));
+}
 
 /// Packet kind for "the human deleted this message". Older builds ignore it.
 const RETRACT_KIND: &str = "retract";
@@ -444,6 +470,33 @@ struct PreparedAttachment {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct WorkspaceFileWire {
+    path: String,
+    size: u64,
+    chunks: u32,
+    sha256: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkspaceChunkWire {
+    transfer: String,
+    file: WorkspaceFileWire,
+    index: u32,
+    data: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkspaceOpenWire {
+    transfer: String,
+    owner: String,
+    main: String,
+    revision: String,
+    files: Vec<WorkspaceFileWire>,
+    #[serde(default)]
+    omitted: usize,
+}
+
 /// Records a message typed in a mirror in the owner's conversation and runs its turn:
 /// (conversation, text, targets, sending computer's name, stable source event identity, files, runner trigger).
 type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str, &str, Vec<crate::attach::Attachment>, Option<String>) -> Result<Event, String> + Send + std::marker::Sync>;
@@ -505,6 +558,8 @@ impl Sync {
             board_change: OnceLock::new(),
             sync_note: OnceLock::new(),
             reply_filing: Mutex::new(()),
+            workspace_dir: link_dir.join("workspaces"),
+            workspace_sent: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1759,6 +1814,227 @@ impl Sync {
         (files, omitted)
     }
 
+    fn workspace_payload(conversation: &str, kind: &str, text: String) -> Result<Value, String> {
+        serde_json::to_value(Shared {
+            conversation: conversation.to_string(),
+            title: String::new(),
+            id: uuid::Uuid::new_v4().to_string(),
+            sender: "human".into(),
+            kind: kind.into(),
+            to: vec![],
+            text,
+            via: None,
+            routing: ChatRouting::default(),
+            owner: None,
+            history: vec![],
+            attachments: vec![],
+            attachments_omitted: 0,
+            attachment_chunk: None,
+            board_sync: None,
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    fn workspace_packets(
+        &self,
+        conversation: &str,
+        owner: &str,
+        bundle: &crate::project_workspace::SyncBundle,
+    ) -> Result<Vec<Value>, String> {
+        let transfer = bundle.revision.get(..32).ok_or("Invalid workspace bundle revision.")?;
+        let files: Vec<WorkspaceFileWire> = bundle
+            .files
+            .iter()
+            .map(|file| WorkspaceFileWire {
+                path: file.path.clone(),
+                size: file.bytes.len() as u64,
+                chunks: file.bytes.len().max(1).div_ceil(ATTACHMENT_CHUNK_BYTES) as u32,
+                sha256: sha256_hex(&file.bytes),
+            })
+            .collect();
+        let mut packets = Vec::new();
+        for (source, file) in bundle.files.iter().zip(&files) {
+            let chunks: Vec<&[u8]> = if source.bytes.is_empty() {
+                vec![&[]]
+            } else {
+                source.bytes.chunks(ATTACHMENT_CHUNK_BYTES).collect()
+            };
+            for (index, bytes) in chunks.into_iter().enumerate() {
+                let chunk = WorkspaceChunkWire {
+                    transfer: transfer.to_string(),
+                    file: file.clone(),
+                    index: index as u32,
+                    data: base64_encode(bytes),
+                };
+                packets.push(Self::workspace_payload(
+                    conversation,
+                    WORKSPACE_CHUNK_KIND,
+                    serde_json::to_string(&chunk).map_err(|error| error.to_string())?,
+                )?);
+            }
+        }
+        let open = WorkspaceOpenWire {
+            transfer: transfer.to_string(),
+            owner: owner.to_string(),
+            main: bundle.main.clone(),
+            revision: bundle.revision.clone(),
+            files,
+            omitted: bundle.omitted,
+        };
+        packets.push(Self::workspace_payload(
+            conversation,
+            WORKSPACE_OPEN_KIND,
+            serde_json::to_string(&open).map_err(|error| error.to_string())?,
+        )?);
+        Ok(packets)
+    }
+
+    fn workspace_stage(&self, node: &str, transfer: &str, sha256: &str) -> Result<PathBuf, String> {
+        if !valid_workspace_id(node, 96)
+            || !valid_workspace_id(transfer, 32)
+            || transfer.len() != 32
+            || !valid_hex(sha256, 64)
+        {
+            return Err("Invalid linked workspace transfer identity.".into());
+        }
+        Ok(self.workspace_dir.join("staging").join(node).join(transfer).join(sha256))
+    }
+
+    fn take_workspace_chunk(&self, packet: &PeerPacket, shared: &Shared) -> Result<(), String> {
+        let chunk: WorkspaceChunkWire = serde_json::from_str(&shared.text)
+            .map_err(|_| "Invalid linked workspace chunk.".to_string())?;
+        validate_workspace_file(&chunk.file)?;
+        if chunk.index >= chunk.file.chunks {
+            return Err("Linked workspace chunk index is out of range.".into());
+        }
+        let bytes = base64_decode(&chunk.data).ok_or("Linked workspace chunk is not valid base64.")?;
+        let start = chunk.index as u64 * ATTACHMENT_CHUNK_BYTES as u64;
+        let expected = (chunk.file.size.saturating_sub(start)).min(ATTACHMENT_CHUNK_BYTES as u64);
+        if bytes.len() as u64 != expected {
+            return Err("Linked workspace chunk has the wrong size.".into());
+        }
+        let directory = self.workspace_stage(&packet.node_id, &chunk.transfer, &chunk.file.sha256)?;
+        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let path = directory.join(format!("{:04}.chunk", chunk.index));
+        if path.exists() {
+            if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+                return Err("A replayed linked workspace chunk changed.".into());
+            }
+        } else {
+            crate::store::write_atomic(&path, &bytes).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn workspace_conversation(
+        &self,
+        packet: &PeerPacket,
+        shared: &Shared,
+        owner: &str,
+    ) -> Option<String> {
+        let me = self.me.lock().unwrap().clone();
+        if owner == me {
+            return self
+                .progress_conversation(&packet.node_id, owner, &shared.conversation)
+                .filter(|conversation| {
+                    !self.is_mirror(conversation) && self.store.meta(conversation).is_ok()
+                });
+        }
+        if owner != packet.node_id {
+            return None;
+        }
+        self.mirrors
+            .lock()
+            .unwrap()
+            .map
+            .get(&format!("{owner}/{}", shared.conversation))
+            .cloned()
+    }
+
+    fn take_workspace_open(
+        &self,
+        packet: &PeerPacket,
+        shared: &Shared,
+        computer: &str,
+    ) -> Result<bool, String> {
+        let open: WorkspaceOpenWire = serde_json::from_str(&shared.text)
+            .map_err(|_| "Invalid linked workspace manifest.".to_string())?;
+        if !valid_hex(&open.revision, 64)
+            || open.transfer != open.revision[..32]
+            || !valid_workspace_id(&open.owner, 96)
+            || open.files.is_empty()
+            || open.files.len() > MAX_WORKSPACE_FILES
+            || open.omitted > 10_000
+        {
+            return Err("Linked workspace manifest is invalid.".into());
+        }
+        let Some(local) = self.workspace_conversation(packet, shared, &open.owner) else {
+            return Ok(false);
+        };
+        let main = workspace_relative(&open.main).ok_or("Linked workspace open path is invalid.")?;
+        let mut total = 0u64;
+        let mut paths = HashSet::new();
+        for file in &open.files {
+            validate_workspace_file(file)?;
+            if !paths.insert(file.path.clone()) {
+                return Err("Linked workspace manifest repeats a path.".into());
+            }
+            total = total.checked_add(file.size).ok_or("Linked workspace size overflowed.")?;
+        }
+        if total > MAX_WORKSPACE_BYTES || !paths.contains(&open.main) {
+            return Err("Linked workspace exceeds its transfer limit or is missing its open file.".into());
+        }
+        let data = self.workspace_dir.parent().and_then(Path::parent)
+            .ok_or("Linked workspace data folder is invalid.")?;
+        let linked_path = format!("{}{}{}{}", crate::project_workspace::LINKED_PREFIX, open.transfer, "/", open.main);
+        if crate::project_workspace::preview_linked(data, &self.store, &local, &linked_path).is_ok() {
+            // Reliable delivery can replay every chunk and the manifest after this bundle was
+            // already published. Clear those newly staged chunks and do not reopen the pane or
+            // emit a second notice for the same immutable transfer.
+            let _ = std::fs::remove_dir_all(
+                self.workspace_dir.join("staging").join(&packet.node_id).join(&open.transfer),
+            );
+            return Ok(false);
+        }
+        let mut files = Vec::with_capacity(open.files.len());
+        for file in &open.files {
+            let directory = self.workspace_stage(&packet.node_id, &open.transfer, &file.sha256)?;
+            let mut bytes = Vec::with_capacity(file.size as usize);
+            for index in 0..file.chunks {
+                let chunk = std::fs::read(directory.join(format!("{index:04}.chunk")))
+                    .map_err(|_| format!("Linked workspace file {} is incomplete.", file.path))?;
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.len() as u64 != file.size || sha256_hex(&bytes) != file.sha256 {
+                return Err(format!("Linked workspace file {} failed its integrity check.", file.path));
+            }
+            files.push(crate::project_workspace::SyncFile { path: file.path.clone(), bytes });
+        }
+        let path = crate::project_workspace::store_linked_bundle(
+            data,
+            &local,
+            &open.transfer,
+            &open.owner,
+            &open.main,
+            &open.revision,
+            files,
+        )?;
+        let _ = std::fs::remove_dir_all(
+            self.workspace_dir.join("staging").join(&packet.node_id).join(&open.transfer),
+        );
+        if let Some(notify) = WORKSPACE_NOTIFIER.get() {
+            notify(WorkspaceNotice {
+                conversation: local,
+                path,
+                name: main.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                computer: computer.to_string(),
+                revision: open.revision,
+                omitted: open.omitted,
+            });
+        }
+        Ok(true)
+    }
+
     /// Bounded packets carrying `e`'s file bytes. They are sent before the message that names
     /// them, over the link's existing durable/acknowledged queue.
     fn attachment_packets(&self, e: &Event, attachments: &[PreparedAttachment]) -> Vec<Value> {
@@ -2172,6 +2448,14 @@ impl Sync {
             return if transport_failed { Ok(None) } else { result };
         }
         let shared: Shared = serde_json::from_value(packet.payload.clone()).map_err(|e| e.to_string())?;
+        if shared.kind == WORKSPACE_CHUNK_KIND {
+            self.take_workspace_chunk(packet, &shared)?;
+            return Ok(None);
+        }
+        if shared.kind == WORKSPACE_OPEN_KIND {
+            let _ = self.take_workspace_open(packet, &shared, computer)?;
+            return Ok(None);
+        }
         if shared.kind == "attachment_chunk" {
             self.take_attachment_chunk(packet, &shared)?;
             return Ok(None);
@@ -2539,6 +2823,55 @@ fn validate_attachment(file: &SharedAttachment) -> Result<(), String> {
     Ok(())
 }
 
+fn valid_hex(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_workspace_id(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn workspace_relative(value: &str) -> Option<PathBuf> {
+    let path = Path::new(value);
+    if value.is_empty() || value.contains(['\0', '\\']) || path.is_absolute() {
+        return None;
+    }
+    let mut safe = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => safe.push(part),
+            _ => return None,
+        }
+    }
+    let normalized = safe
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    (!safe.as_os_str().is_empty() && normalized == value).then_some(safe)
+}
+
+fn validate_workspace_file(file: &WorkspaceFileWire) -> Result<(), String> {
+    if workspace_relative(&file.path).is_none()
+        || file.size > MAX_SYNC_ATTACHMENT_BYTES as u64
+        || !valid_hex(&file.sha256, 64)
+    {
+        return Err("Linked workspace file metadata is invalid.".into());
+    }
+    let expected = file.size.max(1).div_ceil(ATTACHMENT_CHUNK_BYTES as u64) as u32;
+    if file.chunks != expected || file.chunks == 0 || file.chunks > MAX_ATTACHMENT_CHUNKS {
+        return Err("Linked workspace file has an invalid chunk count.".into());
+    }
+    Ok(())
+}
+
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -2883,6 +3216,46 @@ pub fn share(e: &Event) {
     }
 }
 
+/// Copies one open Project Workspace file and its bounded referenced assets to linked computers.
+/// The peer receives an attachment-like read-only mirror; no project file is overwritten there.
+pub fn share_workspace(conversation: &str, workspace: &Path, path: &str) -> Result<usize, String> {
+    let (Some(sync), Some(link)) = (SYNC.get(), crate::link_handle()) else { return Ok(0) };
+    if !link.enabled() || !link.has_peers() || path.starts_with(crate::project_workspace::LINKED_PREFIX) {
+        return Ok(0);
+    }
+    let connected: HashSet<String> = link.connected_peer_ids().into_iter().collect();
+    let (owner, canonical, targets) = if let Some((owner, canonical)) = sync.origin(conversation) {
+        let targets = connected.contains(&owner).then_some(vec![owner.clone()]).unwrap_or_default();
+        (owner, canonical, targets)
+    } else {
+        let owner = sync.me.lock().unwrap().clone();
+        if owner.is_empty() || sync.store.meta(conversation).is_err() {
+            return Ok(0);
+        }
+        let mut targets: Vec<String> = connected.into_iter().collect();
+        targets.sort();
+        (owner, conversation.to_string(), targets)
+    };
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let bundle = crate::project_workspace::sync_bundle(workspace, path)?;
+    let packets = sync.workspace_packets(&canonical, &owner, &bundle)?;
+    let mut sent = 0usize;
+    for target in targets {
+        let key = format!("{target}\0{canonical}\0{}", bundle.main);
+        if sync.workspace_sent.lock().unwrap().get(&key) == Some(&bundle.revision) {
+            continue;
+        }
+        for packet in &packets {
+            link.send_connected_to(&target, PacketKind::Chat, packet.clone())?;
+        }
+        sync.workspace_sent.lock().unwrap().insert(key, bundle.revision.clone());
+        sent += 1;
+    }
+    Ok(sent)
+}
+
 /// Sends what the human typed in the mirror `conversation` to the computer that owns it, and
 /// returns it as shown here. That computer answers, and so do this computer's AIs (see
 /// `Engine::from_linked`), whose answers go back to it.
@@ -3099,6 +3472,70 @@ mod tests {
     fn board_body(mut packet: Value) -> Value {
         packet["board_sync"] = Value::Null;
         packet
+    }
+
+    #[test]
+    fn replayed_workspace_transfer_cleans_chunks_without_reopening_the_pane() {
+        let root = std::env::temp_dir().join(format!(
+            "peer-workspace-replay-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data = root.join("data");
+        let link_dir = data.join("link");
+        let store = Arc::new(Store::new(data.join("conversations")).unwrap());
+        let sync = Sync::new(store.clone(), &link_dir);
+        let local = store.create("Linked workspace replay").unwrap().id;
+        let remote = uuid::Uuid::new_v4().to_string();
+        sync.mirrors
+            .lock()
+            .unwrap()
+            .map
+            .insert(format!("peer-a/{remote}"), local);
+
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("notes.md"), "# Shared once").unwrap();
+        let bundle = crate::project_workspace::sync_bundle(&project, "notes.md").unwrap();
+        let transfer = bundle.revision[..32].to_string();
+        let packets = sync.workspace_packets(&remote, "peer-a", &bundle).unwrap();
+        let (open, chunks) = packets.split_last().unwrap();
+        let incoming = |id: &str, payload: Value| PeerPacket {
+            version: 1,
+            id: id.into(),
+            node_id: "peer-a".into(),
+            timestamp_ms: 0,
+            kind: PacketKind::Chat,
+            seq: 0,
+            payload,
+            payload_sha256: String::new(),
+            mac: String::new(),
+        };
+
+        for (index, payload) in chunks.iter().cloned().enumerate() {
+            let packet = incoming(&format!("first-chunk-{index}"), payload.clone());
+            let shared: Shared = serde_json::from_value(payload).unwrap();
+            sync.take_workspace_chunk(&packet, &shared).unwrap();
+        }
+        let first_packet = incoming("first-open", open.clone());
+        let first_open: Shared = serde_json::from_value(open.clone()).unwrap();
+        assert!(sync
+            .take_workspace_open(&first_packet, &first_open, "Other computer")
+            .unwrap());
+
+        for (index, payload) in chunks.iter().cloned().enumerate() {
+            let packet = incoming(&format!("replay-chunk-{index}"), payload.clone());
+            let shared: Shared = serde_json::from_value(payload).unwrap();
+            sync.take_workspace_chunk(&packet, &shared).unwrap();
+        }
+        let staged = link_dir.join("workspaces/staging/peer-a").join(&transfer);
+        assert!(staged.exists(), "replayed chunks are staged until their manifest arrives");
+        let replay_packet = incoming("replay-open", open.clone());
+        let replay_open: Shared = serde_json::from_value(open.clone()).unwrap();
+        assert!(!sync
+            .take_workspace_open(&replay_packet, &replay_open, "Other computer")
+            .unwrap());
+        assert!(!staged.exists(), "the replayed manifest clears its redundant staged chunks");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

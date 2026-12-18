@@ -52,7 +52,7 @@ export interface ProjectWorkspacePreview {
   path: string;
   name: string;
   workspace_root: string;
-  kind: "html" | "markdown" | "image" | "svg" | "code";
+  kind: "html" | "markdown" | "mermaid" | "model" | "step" | "module" | "image" | "svg" | "code";
   /** Editable text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific protocol origin. */
   content: string;
   url: string | null;
@@ -67,6 +67,15 @@ export type ProjectWorkspaceSaveResult =
   | { status: "saved"; preview: ProjectWorkspacePreview }
   | { status: "conflict"; current: ProjectWorkspacePreview };
 
+export interface ProjectWorkspaceSyncNotice {
+  conversation: string;
+  path: string;
+  name: string;
+  computer: string;
+  revision: string;
+  omitted: number;
+}
+
 /** A workflow a local module can launch through the ordinary council conversation. */
 export interface ModuleAction {
   id: string;
@@ -74,6 +83,17 @@ export interface ModuleAction {
   description: string;
   prompt: string;
   files: ModuleFiles | null;
+}
+
+/** Sandboxed, declarative renderer contributed by an installed Module manifest. */
+export interface ModuleRenderer {
+  id: string;
+  name: string;
+  description: string;
+  format: "sandboxed-html";
+  extensions: string[];
+  /** Signed inline document; it receives file bytes by postMessage in an opaque-origin iframe. */
+  document: string;
 }
 
 export interface ModuleConnectorStatus {
@@ -113,6 +133,7 @@ export interface ModulePackageInspection {
   description: string;
   connector_adapter: string | null;
   actions: string[];
+  renderers: string[];
   publisher_id: string;
   key_id: string;
   key_fingerprint: string | null;
@@ -149,6 +170,7 @@ export interface InstalledModule {
   connector?: ModuleConnectorStatus | null;
   package?: InstalledModulePackage | null;
   builtin?: boolean;
+  renderers: ModuleRenderer[];
   actions: ModuleAction[];
 }
 
@@ -909,7 +931,17 @@ const appApi = {
     invoke<string>("project_workspace_stage_html_draft", { id, path, content, expectedRoot, previewToken }),
   projectWorkspaceReleaseHtmlDraft: (previewToken: string, nonce: string) =>
     invoke<void>("project_workspace_release_html_draft", { previewToken, nonce }),
-  pickWorkspaceFile: async (workspace: string): Promise<string | null> => {
+  projectWorkspaceShare: (id: string, path: string, expectedWorkspace: string) =>
+    invoke<number>("project_workspace_share", { id, path, expectedWorkspace }),
+  pickWorkspaceFile: async (workspace: string, moduleExtensions: string[] = []): Promise<string | null> => {
+    const extensions = [...new Set([
+      "html", "htm", "md", "markdown", "mdx", "mmd", "mermaid", "stl", "gltf", "glb", "step", "stp",
+      "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico",
+      "txt", "json", "jsonl", "yaml", "yml", "toml", "xml", "csv", "tsv", "css", "scss", "less", "js", "mjs", "cjs", "jsx",
+      "ts", "tsx", "rs", "py", "rb", "go", "java", "kt", "kts", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "sh", "bash",
+      "zsh", "fish", "ps1", "cmd", "bat", "sql", "graphql", "vue", "svelte", "ini", "conf", "log", "diff", "patch",
+      ...moduleExtensions.map((value) => value.toLowerCase().replace(/^\./, "")).filter(Boolean),
+    ])];
     const r = await openDialog({
       multiple: false,
       directory: false,
@@ -917,12 +949,7 @@ const appApi = {
       title: "Open a project file in the workspace",
       filters: [{
         name: "Workspace previews",
-        extensions: [
-          "html", "htm", "md", "markdown", "mdx", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico",
-          "txt", "json", "jsonl", "yaml", "yml", "toml", "xml", "csv", "tsv", "css", "scss", "less", "js", "mjs", "cjs", "jsx",
-          "ts", "tsx", "rs", "py", "rb", "go", "java", "kt", "kts", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "sh", "bash",
-          "zsh", "fish", "ps1", "cmd", "bat", "sql", "graphql", "vue", "svelte", "ini", "conf", "log", "diff", "patch",
-        ],
+        extensions,
       }],
     });
     return typeof r === "string" ? r : null;
@@ -1128,6 +1155,12 @@ export function onInboxReplayed(fn: (conversations: string[]) => void): Promise<
 export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen<ChatEvent[]>("consilium://history", (msg) => fn(msg.payload));
+}
+
+/** A linked computer opened or refreshed one bounded attachment-style workspace copy. */
+export function onProjectWorkspaceSync(fn: (notice: ProjectWorkspaceSyncNotice) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => {});
+  return listen<ProjectWorkspaceSyncNotice>("consilium://workspace", (msg) => fn(msg.payload));
 }
 
 export type DeletedMessage = { conversation: string; id: string };
