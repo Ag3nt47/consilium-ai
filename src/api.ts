@@ -288,6 +288,8 @@ export type Access = "chat" | "read" | "edit" | "own" | "unrestricted";
 
 export interface Council {
   members: string[];
+  local_ai_favorite?: string | null;
+  local_ai_fallback_order?: string[];
   access: Record<string, Access>;
   default_workspace: string | null;
   default_access: Access;
@@ -813,8 +815,10 @@ const appApi = {
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
-  send: (id: string, text: string, targets: string[], rounds: number, interrupt = false, attachments: Attachment[] = []) =>
-    invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments }),
+  send: (
+    id: string, text: string, targets: string[], rounds: number,
+    interrupt = false, attachments: Attachment[] = [], useLocalFallback?: boolean,
+  ) => invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments, useLocalFallback }),
   /** Saves files (by path) for the next message; Consilium keeps its own copies. */
   attachFiles: (id: string, paths: string[]) => invoke<Attachment[]>("attach_files", { id, paths }),
   /** Saves pasted file contents (a screenshot, say) for the next message. */
@@ -974,6 +978,8 @@ const appApi = {
   /** Asks every council member for a one-word reply, in parallel. Uses a little of each AI's allowance. */
   selfCheck: () => invoke<CheckResult[]>("self_check"),
   getCouncil: () => invoke<Council>("get_council"),
+  setLocalAiPreferences: (favorite: string | null, order: string[]) =>
+    invoke<Council>("set_local_ai_preferences", { favorite, order }),
   setDefaultAccess: (access: Access) => invoke<void>("set_default_access", { access }),
   setDefaultWorkspace: (folder: string | null) => invoke<string | null>("set_default_workspace", { folder }),
   getMemory: () => invoke<string>("get_memory"),

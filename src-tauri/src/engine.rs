@@ -378,6 +378,18 @@ impl Engine {
         self.send_via(id, text, attachments, targets, rounds, None)
     }
 
+    pub(crate) fn send_from_composer(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        targets: Vec<String>,
+        rounds: u32,
+        use_local_fallback: bool,
+    ) -> Result<Event, String> {
+        self.submit(id, text, attachments, targets, rounds, None, None, DeliveryContext::default(), use_local_fallback)
+    }
+
     pub fn send_via(
         self: &Arc<Self>,
         id: &str,
@@ -446,6 +458,22 @@ impl Engine {
         source_event: Option<&str>,
         context: DeliveryContext,
     ) -> Result<Event, String> {
+        self.submit(id, text, attachments, targets, rounds, via, source_event, context, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        attachments: Vec<crate::attach::Attachment>,
+        targets: Vec<String>,
+        rounds: u32,
+        via: Option<&str>,
+        source_event: Option<&str>,
+        context: DeliveryContext,
+        use_local_fallback: bool,
+    ) -> Result<Event, String> {
         if crate::peer_sync::is_mirror(id) {
             // Another computer owns this conversation: it records the message and answers.
             if context.signal_group.is_some() {
@@ -487,6 +515,14 @@ impl Engine {
         };
         let text = text.as_str();
         let targets = self.addressed(targets, text);
+        let config = self.config.get();
+        let all_members = targets.len() == config.members.len() && targets.iter().all(|id| config.members.contains(id));
+        let mixed_tiers = targets.iter().any(|id| agents::is_local_id(id))
+            && targets.iter().any(|id| !agents::is_local_id(id));
+        // The composer remembers whole-council selection when quota or power removes Ask chips.
+        // Mixed tiers and whole-council sends can choose one standby when clouds are unavailable.
+        let rank_fallback = use_local_fallback
+            || (targets.len() > 1 && (all_members || mixed_tiers || context.signal_group.is_some()));
         // AIs switched off in this chat aren't asked, even when @mentioned.
         let off = crate::switched::off(self.store.dir(), id);
         let stopped: Vec<String> = targets.iter().filter(|t| off.contains(t)).cloned().collect();
@@ -494,7 +530,8 @@ impl Engine {
         // If the human message didn't explicitly @mention any agent, apply AI tiering:
         // Tier 1 flagship models take the work first; Tier 2 local models act as standby fallback.
         let targets = if prompt::mentioned_agents(text).is_empty() {
-            self.tier_targets(&targets)
+            let priority = if rank_fallback { config.local_ai_priority() } else { Vec::new() };
+            self.tier_targets_with(&targets, &priority)
         } else {
             targets
         };
@@ -719,7 +756,9 @@ impl Engine {
                 });
                 let capacity = crate::task_balance::capacities(
                     &crate::usage::load(&self.data), &eligible.woken, store::now_ms());
-                let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity);
+                let config = self.config.get();
+                let local_priority = config.local_ai_priority();
+                let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, &local_priority);
                 let dispatch = match crate::task_balance::dispatch_snapshot(
                     &self.data, self.store.dir(), &ready, &capacity) {
                     Ok(dispatch) => dispatch,
@@ -733,7 +772,7 @@ impl Engine {
                 let wake = crate::autocontinue::wake(&[], &dispatch, &candidates, false, |agent| {
                     self.store.is_waiting(id, agent)
                 });
-                select_tier_targets(&wake.woken, agents::is_local_id, |_| true)
+                select_tier_targets(&wake.woken, agents::is_local_id, |_| true, &[])
             };
             if targets.is_empty() {
                 return;
@@ -797,8 +836,10 @@ impl Engine {
         let host = (self.make_host)(self, &pending);
         let now = store::now_ms();
         let blocked = council::policy_blocks(&self.store.load(conversation).unwrap_or_default());
+        let ranked = !self.config.get().local_ai_priority().is_empty();
         candidates.iter().filter(|id| {
-            !blocked.contains(*id) && agents::by_id(id).is_some_and(|agent| host.installed(agent))
+            (!ranked || ranked_provider_ready(&self.bench, id, now))
+                && !blocked.contains(*id) && agents::by_id(id).is_some_and(|agent| host.installed(agent))
                 && self.bench.until(id, now).is_none()
                 && !crate::switched::is_off(self.store.dir(), conversation, id)
         }).cloned().collect()
@@ -831,24 +872,27 @@ impl Engine {
         ready
     }
 
-    /// Reassigns unfinished tasks whose owners are benched. The universal board is writable on
+    /// Reassigns unfinished tasks whose owners cannot work. The universal board is writable on
     /// every computer, so a mirrored conversation uses the same local mutation and replication.
-    fn reassign_exhausted_tasks(
+    fn reassign_unavailable_tasks(
         self: &Arc<Self>,
         conversation: &str,
-        exhausted: &[String],
+        unavailable: &[String],
     ) -> Result<Option<Event>, String> {
         let pending = crate::tasks::has_pending_reassignment(self.store.dir(), conversation);
-        if exhausted.is_empty() && !pending {
+        if unavailable.is_empty() && !pending {
             return Ok(None);
         }
-        let ready = self.ready_task_owners(conversation);
+        let mut ready = self.ready_task_owners(conversation);
+        ready.retain(|owner| !unavailable.contains(owner));
         let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &ready, store::now_ms());
-        let ready = crate::task_balance::new_work_owners(&ready, &capacity);
+        let config = self.config.get();
+        let local_priority = config.local_ai_priority();
+        let ready = crate::task_balance::new_work_owners(&ready, &capacity, &local_priority);
         let Some(note) = crate::tasks::reassign_with_capacity(
             self.store.dir(),
             conversation,
-            exhausted,
+            unavailable,
             &ready,
             &capacity,
         )? else {
@@ -875,7 +919,14 @@ impl Engine {
     /// Tiered candidate selection: flagship paid models take work first; local offline models act
     /// as silent standby fallback when all active flagship models exhaust their quota or rate limits.
     pub fn tier_targets(&self, candidates: &[String]) -> Vec<String> {
-        select_tier_targets(candidates, crate::agents::is_local_id, |id| self.is_available(id))
+        self.tier_targets_with(candidates, &self.config.get().local_ai_priority())
+    }
+
+    fn tier_targets_with(&self, candidates: &[String], local_priority: &[String]) -> Vec<String> {
+        let now = store::now_ms();
+        select_tier_targets(candidates, agents::is_local_id, |id| {
+            self.is_available(id) && (local_priority.is_empty() || ranked_provider_ready(&self.bench, id, now))
+        }, local_priority)
     }
 
     /// Sets up the turn `pending` and runs it in the background. `cursor` is the newest event it
@@ -1142,23 +1193,36 @@ impl Engine {
         if self.busy(conv) {
             return;
         }
-        if !self.config.get().auto_continue {
+        let config = self.config.get();
+        if !config.auto_continue {
             // The completion check doesn't depend on Auto-continue: it runs whenever the board
             // reaches 100%, even when no further automatic rounds will follow.
             self.audit_outside_turn(conv);
             return;
         }
-        let all_members = self.config.get().members;
+        let local_priority = config.local_ai_priority();
+        let ranked = !local_priority.is_empty();
+        let all_members = &config.members;
         let now = crate::store::now_ms();
+        let members = self.automatic_members(conv, all_members);
         let exhausted: Vec<(String, u64)> = all_members
             .iter()
-            .filter_map(|member| self.bench.until(member, now).map(|until| (member.clone(), until)))
+            .filter_map(|member| {
+                let until = self.bench.until(member, now).or_else(|| {
+                    if ranked { self.bench.local_unavailable_until(member, now) } else { None }
+                })?;
+                Some((member.clone(), until))
+            })
             .collect();
         let before = crate::tasks::load(self.store.dir(), conv);
-        let owned = crate::autocontinue::local_board(&before, &all_members, &prompt::here_slug());
-        let exhausted_ids: Vec<String> = exhausted
+        let owned = crate::autocontinue::local_board(&before, all_members, &prompt::here_slug());
+        let unavailable: Vec<String> = all_members
             .iter()
-            .map(|(member, _)| member)
+            .filter(|member| exhausted.iter().any(|(id, _)| id == *member) || (ranked && if agents::is_local_id(member) {
+                !members.contains(member)
+            } else {
+                self.bench.measured_exhausted(member, now)
+            }))
             .filter(|member| {
                 owned.tasks.iter().any(|task| {
                     task.status != crate::tasks::Status::Done
@@ -1167,11 +1231,10 @@ impl Engine {
             })
             .cloned()
             .collect();
-        let reassigned = self.reassign_exhausted_tasks(conv, &exhausted_ids).ok().flatten().is_some();
+        let reassigned = self.reassign_unavailable_tasks(conv, &unavailable).ok().flatten().is_some();
         let events = self.store.load(conv).unwrap_or_default();
         let board = crate::tasks::load(self.store.dir(), conv);
         let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
-        let members = self.automatic_members(conv, &all_members);
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
         if self.completion_audit(conv, &members) {
@@ -1181,7 +1244,7 @@ impl Engine {
             self.store.is_waiting(conv, agent)
         });
         let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
-        let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity);
+        let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, &local_priority);
         let dispatch = match crate::task_balance::dispatch_snapshot(
             &self.data, self.store.dir(), &ready, &capacity) {
             Ok(dispatch) => dispatch,
@@ -1196,7 +1259,7 @@ impl Engine {
         });
         // Apply standby-model tiering after ownership: an unrelated flagship AI must not
         // displace a local model that already owns the only actionable task.
-        let targets = select_tier_targets(&wake.woken, agents::is_local_id, |_| true);
+        let targets = select_tier_targets(&wake.woken, agents::is_local_id, |_| true, &[]);
         let board = crate::autocontinue::decision_board(&local, &targets);
         // An approval note is an acknowledgement. Only acknowledge requesters receiving this
         // round; a standby AI omitted by tiering must keep its request for a later round.
@@ -1220,7 +1283,7 @@ impl Engine {
             if let Some(reset_at) = exhausted.iter().map(|(_, until)| *until).min() {
                 if owned.tasks.iter().any(|task| {
                     matches!(task.status, crate::tasks::Status::Todo | crate::tasks::Status::Doing)
-                        && task.owner.as_ref().is_some_and(|owner| exhausted_ids.contains(owner))
+                        && task.owner.as_ref().is_some_and(|owner| unavailable.contains(owner))
                 }) {
                     self.resume_after_exhaustion(conv, reset_at);
                 }
@@ -1959,20 +2022,28 @@ impl RealHost {
                 .map_err(std::io::Error::other)?;
             let now = store::now_ms();
             let blocked = council::policy_blocks(events);
-            let candidates = self.config.get().members.into_iter().filter(|id| {
-                !blocked.contains(id) && self.bench.until(id, now).is_none()
+            let config = self.config.get();
+            let local_priority = config.local_ai_priority();
+            let candidates = config.members.iter().filter(|id| {
+                (local_priority.is_empty() || ranked_provider_ready(&self.bench, id, now))
+                    && !blocked.contains(*id) && self.bench.until(id, now).is_none()
                     && !crate::switched::is_off(self.store.dir(), &self.conversation, id)
                     && agents::by_id(id).is_some_and(agents::installed)
-            }).collect::<Vec<_>>();
+            }).cloned().collect::<Vec<_>>();
             let local = crate::autocontinue::local_board(&board, &candidates, &prompt::here_slug());
             let local_events = crate::autocontinue::local_events(events, &candidates);
             let eligible = crate::autocontinue::wake(&local_events, &local, &candidates,
                 crate::auto_run::is_on(self.store.dir(), &self.conversation),
                 |id| self.store.is_waiting(&self.conversation, id));
             let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
-            let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity);
+            let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, &local_priority);
+            let claim_limit = if agents::is_local(agent) {
+                crate::tasks::LOCAL_OPEN_IN_PROMPT
+            } else {
+                usize::MAX
+            };
             let mut claims = crate::task_balance::request_claims(
-                &board, &ready, &capacity, &keys, active, agent.id);
+                &board, &ready, &capacity, &keys, active, agent.id, claim_limit);
             if claims.is_empty() {
                 // Already-started requests retain their provider path if placement changed.
                 claims.push(crate::task_reservations::Claim {
@@ -1982,8 +2053,12 @@ impl RealHost {
             let hidden: HashSet<u32> = keys.iter().filter(|(_, key)| {
                 active.iter().any(|claim| claim.task.as_ref() == Some(*key))
             }).map(|(id, _)| *id).collect();
-            note.push_str(&crate::tasks::for_prompt_excluding(
-                &board, agent.id, agents::is_local(agent), &hidden));
+            let claimed: HashSet<&str> = claims.iter().filter_map(|claim| claim.task.as_deref()).collect();
+            let reserved: HashSet<u32> = keys.iter().filter_map(|(id, key)| {
+                claimed.contains(key.as_str()).then_some(*id)
+            }).collect();
+            note.push_str(&crate::tasks::for_prompt_excluding_reserved(
+                &board, agent.id, agents::is_local(agent), &hidden, &reserved));
             if !agents::is_local(agent) {
                 note.push_str(&crate::task_balance::for_prompt_with_active(
                     &board, &ready, &capacity, &keys, active));
@@ -2357,6 +2432,10 @@ checking what it would remove (list the folder first), so everything else still 
 
     fn installed(&self, agent: &'static Agent) -> bool {
         agents::installed(agent)
+    }
+
+    fn local_ai_priority(&self) -> Vec<String> {
+        self.config.get().local_ai_priority()
     }
 
     fn validate_ci_wait(&self, commit: &str) -> Result<(), String> {
@@ -4712,10 +4791,37 @@ mod tests {
     fn tier_targets_prefers_flagship_and_falls_back_to_local_when_exhausted() {
         let candidates = ["gpt", "claude", "qwen"].map(str::to_string);
         let is_local = |id: &str| id == "qwen";
-        assert_eq!(select_tier_targets(&candidates, is_local, |_| true), ["gpt", "claude"]);
-        assert_eq!(select_tier_targets(&candidates, is_local, |id| id != "gpt"), ["claude"]);
-        assert_eq!(select_tier_targets(&candidates, is_local, |id| id == "qwen"), ["qwen"]);
-        assert_eq!(select_tier_targets(&candidates, is_local, |_| false), candidates);
+        assert_eq!(select_tier_targets(&candidates, is_local, |_| true, &[]), ["gpt", "claude"]);
+        assert_eq!(select_tier_targets(&candidates, is_local, |id| id != "gpt", &[]), ["claude"]);
+        assert_eq!(select_tier_targets(&candidates, is_local, |id| id == "qwen", &[]), ["qwen"]);
+        assert_eq!(select_tier_targets(&candidates, is_local, |_| false, &[]), candidates);
+    }
+
+    #[test]
+    fn preferred_local_is_the_only_automatic_target_once_cloud_capacity_is_gone() {
+        let candidates = ["gpt", "roster-first", "preferred", "numbered-next"].map(str::to_string);
+        let priority = ["preferred", "numbered-next"].map(str::to_string);
+        let is_local = |id: &str| id != "gpt";
+        assert_eq!(select_tier_targets(&candidates, is_local, |_| true, &priority), ["gpt"]);
+        assert_eq!(select_tier_targets(&candidates, is_local, is_local, &priority), ["preferred"]);
+        assert_eq!(
+            select_tier_targets(&candidates, is_local, |id| is_local(id) && id != "preferred", &priority),
+            ["numbered-next"]
+        );
+        assert_eq!(
+            select_tier_targets(&candidates, is_local, |id| id == "roster-first", &priority),
+            ["roster-first"]
+        );
+        assert_eq!(select_tier_targets(&candidates, is_local, |_| false, &priority), candidates);
+    }
+
+}
+
+fn ranked_provider_ready(bench: &Bench, id: &str, now: u64) -> bool {
+    if agents::is_local_id(id) {
+        !crate::localpower::is_powered_off(id) && bench.local_unavailable_until(id, now).is_none()
+    } else {
+        !bench.measured_exhausted(id, now)
     }
 }
 
@@ -4723,15 +4829,21 @@ fn select_tier_targets(
     candidates: &[String],
     is_local: impl Fn(&str) -> bool,
     available: impl Fn(&str) -> bool,
+    local_priority: &[String],
 ) -> Vec<String> {
-    let (local, flagship): (Vec<_>, Vec<_>) = candidates.iter().partition(|id| is_local(id));
-    for tier in [flagship, local] {
-        let ready: Vec<_> = tier.into_iter().filter(|id| available(id)).cloned().collect();
-        if !ready.is_empty() {
-            return ready;
-        }
+    let (local, cloud): (Vec<_>, Vec<_>) = candidates.iter().partition(|id| is_local(id));
+    let cloud: Vec<_> = cloud.into_iter().filter(|id| available(id)).cloned().collect();
+    if !cloud.is_empty() {
+        return cloud;
     }
-    candidates.to_vec()
+    let local = local.into_iter().filter(|id| available(id));
+    let local: Vec<_> = if local_priority.is_empty() {
+        local.cloned().collect()
+    } else {
+        local.min_by_key(|id| crate::task_balance::local_rank(local_priority, id))
+            .cloned().into_iter().collect()
+    };
+    if local.is_empty() { candidates.to_vec() } else { local }
 }
 
 /// Who a message goes to: the council members it @mentions if it names any, else the ticked ones.
