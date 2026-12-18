@@ -20,6 +20,7 @@ on:
           - local-fallback
           - low-memory
           - hivemind-idle
+          - computer-control
       candidate_run:
         description: Successful candidate workflow run ID (required for feature acceptance)
         required: false

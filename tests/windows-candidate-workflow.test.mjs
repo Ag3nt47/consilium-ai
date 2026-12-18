@@ -7,6 +7,10 @@ const workflow = readFileSync(
   fileURLToPath(new URL("../.github/workflows/windows-candidate.yml", import.meta.url)),
   "utf8",
 );
+const featureWorkflow = readFileSync(
+  fileURLToPath(new URL("../.github/workflows/windows-feature-acceptance.yml", import.meta.url)),
+  "utf8",
+);
 
 test("candidate installer workflow is manual and repository-read-only", () => {
   assert.match(workflow, /^\s*workflow_dispatch:/m);
@@ -67,4 +71,29 @@ test("the separate portable artifact copies the smoke-tested exact candidate exe
   assert.match(collect, /Copy-Item -LiteralPath candidate\/CANDIDATE_COMMIT\.txt -Destination candidate-portable\/CANDIDATE_COMMIT\.txt/);
   assert.match(workflow, /name: Consilium-Windows-candidate-\$\{\{ needs\.verify\.outputs\.sha \}\}\s+path: \|\s+candidate\/Consilium-Windows-Setup\.exe\s+candidate\/SHA256SUMS\.txt\s+candidate\/CANDIDATE_COMMIT\.txt\s+if-no-files-found: error\s+retention-days: 14/);
   assert.match(workflow, /name: Consilium-Windows-portable-candidate-\$\{\{ needs\.verify\.outputs\.sha \}\}\s+path: \|\s+candidate-portable\/consilium\.exe\s+candidate-portable\/SHA256SUMS\.txt\s+candidate-portable\/CANDIDATE_COMMIT\.txt\s+if-no-files-found: error\s+retention-days: 14/);
+});
+
+test("window-control dispatch installs the exact candidate and validates the native receipt", () => {
+  assert.match(workflow, /^\s+- computer-control$/m);
+  assert.match(workflow, /uses: \.\/\.github\/workflows\/windows-feature-acceptance\.yml/);
+  assert.match(featureWorkflow, /^permissions:\n\s+contents: read\n\s+actions: read/m);
+  assert.doesNotMatch(featureWorkflow, /contents:\s*write/);
+  assert.match(featureWorkflow, /'hivemind-idle','computer-control'/);
+  const verify = featureWorkflow.indexOf("- name: Verify and download exact candidate");
+  const install = featureWorkflow.indexOf("- name: Install exact candidate in hosted Windows profile");
+  const provenance = featureWorkflow.indexOf("- name: Verify installed window-control candidate against its smoke-tested executable");
+  const acceptance = featureWorkflow.indexOf("- name: Native window-control acceptance");
+  const upload = featureWorkflow.indexOf("- uses: actions/upload-artifact@v7");
+  assert(verify < install && install < provenance && provenance < acceptance && acceptance < upload);
+  const proof = featureWorkflow.slice(provenance, acceptance);
+  assert.match(proof, /inputs\.feature == 'computer-control'/);
+  assert.match(proof, /Consilium-Windows-portable-candidate-\$env:CANDIDATE_SHA/);
+  assert.match(proof, /gh run download \$env:CANDIDATE_RUN.*--name \$artifact/);
+  assert.match(proof, /\$commit -cne \$env:CANDIDATE_SHA/);
+  assert.match(proof, /\$portableHash -cne \$expected -or \$installedHash -cne \$expected/);
+  const native = featureWorkflow.slice(acceptance, upload);
+  assert.match(native, /node scripts\/windows-computer-control-candidate-smoke\.mjs --exe \$exe --candidate-commit \$env:CANDIDATE_SHA --receipt \$receipt/);
+  assert.match(native, /\$evidence\.status -cne 'passed'/);
+  assert.match(native, /\$evidence\.candidate_commit -cne \$env:CANDIDATE_SHA/);
+  assert.match(native, /\$evidence\.executable_sha256 -cne \$installedHash/);
 });

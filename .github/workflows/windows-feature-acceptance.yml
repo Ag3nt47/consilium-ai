@@ -25,7 +25,7 @@ permissions:
 jobs:
   acceptance:
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: ${{ inputs.feature == 'computer-control' && 20 || 12 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,7 +46,7 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$IsWindows) {
             throw 'Candidate acceptance requires a disposable GitHub-hosted Windows runner.'
           }
-          if ($env:FEATURE -notin @('local-fallback','low-memory','hivemind-idle')) { throw 'Unknown feature acceptance case.' }
+          if ($env:FEATURE -notin @('local-fallback','low-memory','hivemind-idle','computer-control')) { throw 'Unknown feature acceptance case.' }
           if ($env:CANDIDATE_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:CANDIDATE_RUN -cnotmatch '^[0-9]+$') {
             throw 'An exact candidate commit and numeric run ID are required.'
           }
@@ -107,6 +107,48 @@ jobs:
           $receipt = Join-Path $PWD 'candidate-feature-receipt.json'
           node scripts/windows-candidate-ui-smoke.mjs --exe $exe --case $env:FEATURE --candidate-commit $env:CANDIDATE_SHA --receipt $receipt
           if ($LASTEXITCODE -ne 0) { throw 'Candidate UI acceptance failed.' }
+      - name: Verify installed window-control candidate against its smoke-tested executable
+        if: inputs.feature == 'computer-control'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifact = "Consilium-Windows-portable-candidate-$env:CANDIDATE_SHA"
+          gh run download $env:CANDIDATE_RUN --repo $env:GITHUB_REPOSITORY --name $artifact --dir candidate-portable-input
+          if ($LASTEXITCODE -ne 0) { throw 'Exact smoke-tested executable artifact was not downloaded.' }
+          $commit = (Get-Content -LiteralPath candidate-portable-input/CANDIDATE_COMMIT.txt -Raw).Trim()
+          $checksum = (Get-Content -LiteralPath candidate-portable-input/SHA256SUMS.txt -Raw).Trim()
+          if ($commit -cne $env:CANDIDATE_SHA -or $checksum -cnotmatch '^([0-9a-f]{64}) \*consilium\.exe$') {
+            throw 'Invalid exact smoke-tested executable provenance.'
+          }
+          $expected = $Matches[1]
+          $portableHash = (Get-FileHash -LiteralPath candidate-portable-input/consilium.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $installed = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          $installedHash = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($portableHash -cne $expected -or $installedHash -cne $expected) {
+            throw 'Installed candidate differs from the exact smoke-tested executable.'
+          }
+          "Verified exact installed candidate executable for $commit, SHA256 $installedHash."
+      - name: Native window-control acceptance
+        if: inputs.feature == 'computer-control'
+        shell: pwsh
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          $receipt = Join-Path $PWD 'candidate-feature-receipt.json'
+          node scripts/windows-computer-control-candidate-smoke.mjs --exe $exe --candidate-commit $env:CANDIDATE_SHA --receipt $receipt
+          if ($LASTEXITCODE -ne 0) { throw 'Native window-control acceptance failed.' }
+          $evidence = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+          $installedHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($evidence.status -cne 'passed' -or $evidence.case -cne 'computer-control' -or
+              $evidence.candidate_commit -cne $env:CANDIDATE_SHA -or $evidence.executable_sha256 -cne $installedHash) {
+            throw 'Native window-control acceptance receipt does not identify this verified candidate.'
+          }
       - name: Install fixture crypto dependency
         if: inputs.feature == 'hivemind-idle'
         shell: pwsh
