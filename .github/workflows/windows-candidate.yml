@@ -24,6 +24,11 @@ on:
         description: Successful candidate workflow run ID (required for feature acceptance)
         required: false
         type: string
+      council_controls:
+        description: Run exact candidate's Council control browser regressions before packaging
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -92,6 +97,13 @@ jobs:
           save-if: false
       - run: node scripts/check-secrets.mjs
       - run: npm ci
+      - name: Check exact candidate Council control browser behavior
+        if: inputs.council_controls
+        shell: pwsh
+        run: |
+          $env:CONSILIUM_REVIEW_OUTPUT = Join-Path $env:RUNNER_TEMP 'council-controls-review'
+          node scripts/check-council-controls-ui.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Council control browser acceptance failed.' }
       - name: Recheck cross-OS parity
         run: node scripts/update-match.mjs
       - name: Build Windows installer
