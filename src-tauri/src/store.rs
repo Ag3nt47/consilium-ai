@@ -389,6 +389,24 @@ impl Store {
         valid_id(id) && self.turn_lock_path(id).exists() && matches!(self.probe_turn_lock(id), TurnProbe::Held)
     }
 
+    /// Like `turn_locked`, but a failed probe is `None` rather than "free", for callers that must
+    /// not mistake an unreadable lock for an idle conversation (see `hivemind_status`).
+    pub fn turn_lock_state(&self, id: &str) -> Option<bool> {
+        if !valid_id(id) {
+            return Some(false);
+        }
+        match self.turn_lock_path(id).try_exists() {
+            Ok(true) => {}
+            Ok(false) => return Some(false),
+            Err(_) => return None,
+        }
+        match self.probe_turn_lock(id) {
+            TurnProbe::Held => Some(true),
+            TurnProbe::Free(_) => Some(false),
+            TurnProbe::Unknown => None,
+        }
+    }
+
     /// Asks whichever process is running this conversation's AIs to stop them (see `take_stop_request`).
     pub fn request_stop(&self, id: &str) -> Result<(), String> {
         Self::check(id)?;
