@@ -7,7 +7,7 @@ import { stripTypeScriptTypes } from "node:module";
 const path = new URL("../src/App.tsx", import.meta.url);
 const app = readFileSync(path, "utf8").replace(/\r\n/g, "\n");
 const functions = [
-  "requestKey", "requestWords", "withdraws", "requiresHumanApproval", "requestText",
+  "requestKey", "requestResponseTargets", "requestWords", "withdraws", "requiresHumanApproval", "requestText",
   "answeredRequests", "pendingRequests",
 ];
 const source = functions.map((name) => {
@@ -19,8 +19,8 @@ const source = functions.map((name) => {
 const outputText = stripTypeScriptTypes(source);
 const STALE_AFTER_MS = 60_000;
 const now = 120_000;
-const { answeredRequests, pendingRequests } = runInNewContext(
-  `${outputText}\n({ answeredRequests, pendingRequests });`,
+const { requestResponseTargets, answeredRequests, pendingRequests } = runInNewContext(
+  `${outputText}\n({ requestResponseTargets, answeredRequests, pendingRequests });`,
   { STALE_AFTER_MS, Date: { now: () => now } },
 );
 
@@ -39,6 +39,21 @@ function receipt(seq, eventId, index) {
     ].join("\n"),
   };
 }
+
+test("a linked request response keeps its remote provenance even when a local AI has the same id", () => {
+  const remote = { ...reply("remote-request", 2, "REQUEST: Continue?"), via: "Other PC" };
+  const local = reply("local-request", 3, "REQUEST: Continue?");
+  const selected = { to: [], useLocalFallback: false };
+  const route = (key) => requestResponseTargets([remote, local], key, "claude", ["claude"], selected);
+  const remoteRoute = route("remote-request:0");
+  assert.deepEqual(Array.from(remoteRoute.to), []);
+  assert.equal(remoteRoute.useLocalFallback, true, "the backend verifies the enrolled peer for this exact request");
+  const localRoute = route("local-request:0");
+  assert.deepEqual(Array.from(localRoute.to), ["claude"]);
+  assert.equal(localRoute.useLocalFallback, false);
+  assert.match(app, /api\.send\(current, decisionText\(request, approved\), to, composerRounds\(\), false, \[\], useLocalFallback, key\)/);
+  assert.match(app, /api\.send\(current, responseText\(request, response\), to, composerRounds\(\), false, \[\], useLocalFallback, key\)/);
+});
 
 test("a receipt approves the fresh request when an expired request has the same wording", () => {
   const events = [

@@ -817,8 +817,8 @@ const appApi = {
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
   send: (
     id: string, text: string, targets: string[], rounds: number,
-    interrupt = false, attachments: Attachment[] = [], useLocalFallback?: boolean,
-  ) => invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments, useLocalFallback }),
+    interrupt = false, attachments: Attachment[] = [], useLocalFallback?: boolean, requestKey?: string,
+  ) => invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments, useLocalFallback, requestKey }),
   /** Saves files (by path) for the next message; Consilium keeps its own copies. */
   attachFiles: (id: string, paths: string[]) => invoke<Attachment[]>("attach_files", { id, paths }),
   /** Saves pasted file contents (a screenshot, say) for the next message. */
