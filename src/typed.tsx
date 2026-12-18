@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CARD_WRITING_STEP_MS, cardWritingFrames } from "./card-writing";
+import { CARD_WRITING_STEP_MS, cardWritingFrames } from "./card-writing.mjs";
 
 function reduceMotion(): boolean {
   return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);

@@ -1,4 +1,4 @@
-﻿//! Local CLI agents: ChatGPT through OpenAI's Codex CLI, Claude through Anthropic's Claude Code CLI,
+//! Local CLI agents: ChatGPT through OpenAI's Codex CLI, Claude through Anthropic's Claude Code CLI,
 //! and Gemini through Google's Antigravity CLI (`agy`). Google stopped serving the Gemini CLI to
 //! personal accounts in June 2026; it is still used for Gemini when `agy` isn't installed, for
 //! company plans and API keys that keep access.
@@ -95,6 +95,18 @@ pub struct AgentInfo {
     pub available: bool,
     pub signed_in: Option<bool>,
     pub version: Option<String>,
+    /// The latest release on this exact installation's publisher channel, when it can be checked.
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    /// True only when the installed and publisher versions are both valid and the latter is newer.
+    #[serde(default)]
+    pub update_available: bool,
+    /// The release channel checked, or who owns an installation Consilium must not replace.
+    #[serde(default)]
+    pub update_source: Option<String>,
+    /// A bounded, non-sensitive explanation when an identified release channel could not be read.
+    #[serde(default)]
+    pub update_check_error: Option<String>,
     pub path: Option<String>,
     /// What to do if it isn't usable yet.
     pub hint: String,
@@ -829,6 +841,10 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         available: false,
         signed_in: None,
         version: None,
+        latest_version: None,
+        update_available: false,
+        update_source: None,
+        update_check_error: None,
         path: None,
         hint: install_hint.into(),
         benched_until: None,
@@ -848,6 +864,13 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         signed_in = signed_in_via(kind, &path).await;
     }
     info.version = version.and_then(|v| v.lines().next().map(str::to_string));
+    if let Some(version) = info.version.as_deref() {
+        let update = crate::agent_updates::check(kind, &path, version).await;
+        info.latest_version = update.latest_version;
+        info.update_available = update.update_available;
+        info.update_source = Some(update.source);
+        info.update_check_error = update.error;
+    }
     info.signed_in = signed_in;
     info.available = signed_in == Some(true);
     info.hint = if info.available { String::new() } else { login_hint.into() };
@@ -876,6 +899,10 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         available: false,
         signed_in: Some(false),
         version: None,
+        latest_version: None,
+        update_available: false,
+        update_source: None,
+        update_check_error: None,
         path: None,
         hint: if provider.local {
             format!("Start your model server at {} and press Check again.", provider.base_url)
@@ -3877,6 +3904,36 @@ mod plan_tests {
     }
 
     #[test]
+    fn claude_chat_tools_follow_the_attachment_directory() {
+        for (dir, tools) in [(None, ""), (Some(PathBuf::from("attachments")), "Read")] {
+            let files = crate::attach::Files {
+                dir,
+                extra_dirs: vec![PathBuf::from("recoverable")],
+                images: Vec::new(),
+            };
+            let plan = plan_with_files(
+                Kind::ClaudeCode,
+                Access::Chat,
+                Path::new("workspace"),
+                Path::new("reply"),
+                "SYS",
+                "P",
+                &files,
+            );
+            let args: Vec<String> = plan.args.iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert!(has(&args, &["--tools", tools]));
+            assert!(has(&args, &["--add-dir", "attachments"]) == files.dir.is_some());
+            assert!(!has(&args, &["--add-dir", "recoverable"]));
+            assert_eq!(
+                args.iter().filter(|arg| arg.as_str() == "--add-dir").count(),
+                usize::from(files.dir.is_some()),
+            );
+        }
+    }
+
+    #[test]
     fn non_chat_clis_can_read_recoverable_text_but_chat_cannot() {
         let files = crate::attach::Files {
             dir: Some(PathBuf::from("attachments")),
@@ -3937,7 +3994,7 @@ mod plan_tests {
                 let denied = serde_json::json!({
                     "type": "result",
                     "is_error": is_error,
-                    "result": "Partial command content",
+                    "result": "\x60\x60\x60powershell\nWrite-Output unexpected\n\x60\x60\x60",
                     "permission_denials": [
                         {"tool_name": "Read", "tool_input": {"file_path": "private path"}},
                         {"tool_name": "Bash", "tool_input": {"command": "private command"}},
@@ -5261,7 +5318,7 @@ exit 7"#,
             (
                 Kind::ClaudeCode,
                 Access::Edit,
-                r#"{"type":"result","is_error":false,"result":"Partial command content","permission_denials":[{"tool_name":"Bash"}]}"#,
+                r#"{"type":"result","is_error":false,"result":"```bash\necho consilium-1709-denied-reply\n```","permission_denials":[{"tool_name":"Bash"}]}"#,
                 "Claude Code denied a tool call. Access mode is Edit. Denied tools include Bash.",
             ),
             (

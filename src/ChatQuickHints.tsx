@@ -1,6 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CardReveal } from "./CardReveal";
+import { CardWriting } from "./typed";
+import { HINT_WRITING_DELAY_MS } from "./card-writing.mjs";
 
 const HOVER_DELAY_MS = 220;
 const VIEWPORT_MARGIN = 8;
@@ -154,10 +156,14 @@ export function ChatQuickHints() {
     };
   }, [hint, hintId]);
 
+  const animate = hint?.animate && document.documentElement.dataset.effects !== "off";
+
   return hint ? createPortal(
     <div key={hint.text} ref={bubbleRef} id={hintId} role="tooltip" className="chat-quick-hint"
-      data-reveal="hint" data-reveal-active={hint.animate ? "true" : undefined} style={{ visibility: "hidden" }}>
-      <CardReveal>{hint.text}</CardReveal>
+      data-reveal="hint" data-reveal-active={animate ? "true" : undefined} style={{ visibility: "hidden" }}>
+      <CardReveal>
+        <CardWriting text={hint.text} enabled={Boolean(animate)} delay={HINT_WRITING_DELAY_MS} />
+      </CardReveal>
     </div>,
     document.body,
   ) : null;

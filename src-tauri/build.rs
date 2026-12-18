@@ -139,6 +139,12 @@ fn stamp_build() {
 }
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        cc::Build::new().flag("-fobjc-arc").warnings_into_errors(true)
+            .file("src/window_control.m").compile("consilium_window_control");
+        println!("cargo:rustc-link-lib=framework=ApplicationServices");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         cc::Build::new().cpp(true).std("c++17").warnings(true).warnings_into_errors(true)
             .flag_if_supported("/EHsc").define("_WIN32_WINNT", "0x0A00")

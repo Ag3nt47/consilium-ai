@@ -627,6 +627,18 @@ code {
   white-space: nowrap;
 }
 
+.agent-local-priority {
+  margin-inline-end: 5px;
+  color: var(--accent);
+  font-size: .85em;
+  font-variant-numeric: tabular-nums;
+}
+
+.local-ai-preferences-trigger {
+  flex-shrink: 0;
+  align-self: flex-start;
+}
+
 .agent-gpt .agent-name {
   color: var(--c-gpt);
 }
@@ -2060,6 +2072,7 @@ pre {
 }
 
 .thinking-text {
+  flex: 1;
   min-width: 0;
   align-self: stretch;
   line-height: 18px;
@@ -2068,30 +2081,18 @@ pre {
 
 .thinking .pulse { margin-top: 5px; }
 
-/* Current task progress sits directly to the right of Explainability. */
-.thinking-slot.has-workers {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  grid-template-rows: auto;
-  align-items: start;
-  gap: 10px;
-  block-size: auto;
-  min-block-size: 104px;
-  max-block-size: none;
-}
-.thinking-slot.has-workers > .thinking {
-  width: auto;
-  max-width: none;
-  min-height: 0;
-}
+.thinking-slot.has-workers > .thinking { width: 100%; }
 .thinking-title { color: var(--text); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; margin-bottom: 4px; }
 /* Explainability color codes: one color per kind of work (see src/activity-colors.mjs). */
 .thinking { border-top: 2px solid var(--activity, var(--border)); }
 .thinking .pulse { background: var(--activity, var(--accent)); }
 .activity-lines { display: grid; gap: 2px; }
-.activity-line { min-width: 0; }
-.activity-agent { font-weight: 600; }
+.activity-line { display: flex; align-items: baseline; gap: 0.35em; min-width: 0; white-space: nowrap; }
+.activity-percent { flex: none; color: var(--accent); font-variant-numeric: tabular-nums; }
+.activity-agent { max-width: 40%; font-weight: 600; }
 .activity-task { color: color-mix(in srgb, var(--activity) 55%, var(--text)); }
+.activity-agent, .activity-task { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.activity-task .typed { white-space: inherit; }
 .activity-round { margin-top: 4px; font-size: 11px; }
 .agent-progress { min-width: 0; min-height: 0; max-block-size: 197px; display: flex; flex-direction: column; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 8px 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
 .agent-progress-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
@@ -2103,8 +2104,6 @@ pre {
 .agent-progress-task { min-width: 0; overflow-wrap: anywhere; }
 .agent-progress-value { color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; }
 @media (max-width: 760px) {
-  .thinking-slot.has-workers { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; max-block-size: none; }
-  .thinking-slot.has-workers > .thinking { max-block-size: none; }
   .agent-progress { max-block-size: 174px; }
 }
 
@@ -2245,6 +2244,16 @@ pre {
   flex: 1;
 }
 
+.composer-input-tools {
+  display: flex;
+  gap: 4px;
+}
+
+.composer-input-tools .btn {
+  min-width: 30px;
+  padding-inline: 0;
+}
+
 .error {
   color: var(--danger);
   font-size: 13px;
@@ -2279,6 +2288,27 @@ pre {
 .modal h2 {
   margin: 0;
   font: 600 20px var(--brand-font);
+}
+
+.modal.command-edit-dialog {
+  width: min(720px, calc(100% - 24px));
+  color: var(--text);
+}
+
+.command-edit-dialog:not([open]) { display: none; }
+.command-edit-dialog::backdrop { background: #03070dba; }
+.command-edit-dialog form,
+.command-edit-field { display: grid; gap: 12px; }
+.command-edit-field textarea {
+  width: 100%;
+  min-height: 8rem;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  color: inherit;
+  padding: 9px 11px;
+  font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 .feature-request-modal {
@@ -2875,6 +2905,59 @@ pre {
   gap: 8px;
 }
 
+.modal.local-ai-preferences {
+  width: min(30rem, 100%);
+}
+
+.local-ai-order {
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 5px;
+}
+
+.local-ai-order-row {
+  display: grid;
+  grid-template-columns: 3ch minmax(0, 1fr) repeat(3, 32px);
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.local-ai-rank {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.local-ai-order-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 6px;
+  overflow-wrap: anywhere;
+}
+
+.btn.local-ai-order-action {
+  min-width: 0;
+  min-height: 32px;
+  padding: 0;
+  font-size: 17px;
+}
+
+.local-ai-star[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.local-ai-preferences button[aria-disabled="true"] {
+  cursor: default;
+  opacity: .45;
+}
+
 .danger-link {
   color: var(--danger);
 }
@@ -3242,10 +3325,6 @@ button.attachment {
 }
 
 /* Voice chat */
-.voice-toggle {
-  padding: 4px 10px;
-  font-size: 12px;
-}
 .voice-toggle.on {
   border-color: var(--accent);
   background: var(--accent-soft);
@@ -3519,30 +3598,6 @@ button.attachment {
   opacity: 0.6;
   cursor: progress;
 }
-
-/* Hover explanations (src/tooltip.ts) */
-.hover-tip {
-  position: fixed;
-  z-index: 10000;
-  max-width: min(320px, calc(100vw - 12px));
-  padding: 6px 10px;
-  border-radius: 8px;
-  font-size: 12px;
-  line-height: 1.4;
-  white-space: pre-line;
-  overflow-wrap: anywhere;
-  color: var(--text, #eee);
-  background: var(--panel-raised, rgba(18, 18, 24, 0.92));
-  border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  pointer-events: none;
-  opacity: 0;
-  transform: translateY(-2px);
-  transition: opacity 0.12s ease, transform 0.12s ease;
-}
-.hover-tip.show { opacity: 1; transform: none; }
 
 /* Remaining fit rules for narrow modals, forms, and the supported 760x520 minimum window. */
 .main,
@@ -4312,6 +4367,17 @@ button.attachment {
 .command-box.shell {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }
+.command-box.computer-control-box {
+  border-color: color-mix(in srgb, #a47cff 55%, var(--border));
+}
+.computer-control-summary {
+  display: grid;
+  gap: 3px;
+  padding: 9px 10px;
+  overflow-wrap: anywhere;
+}
+.computer-control-summary strong { color: var(--text); }
+.computer-control-summary span { color: var(--muted); font-size: 12px; }
 .command-head {
   display: flex;
   align-items: center;
@@ -5333,7 +5399,7 @@ button.attachment {
    outline and glow; the negative margin keeps the cards where they were. */
 .sidebar .agent-list { padding: 4px; margin: -4px; }
 .sidebar .agent-list.scrolls { padding-right: 7px; }
-.sidebar .agent:hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) { box-shadow: 0 0 0 1px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 70%, transparent), 0 0 4px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 45%, transparent); }
+.sidebar .agent:hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button:not(.council-name-trigger), textarea, input, select):hover)) { box-shadow: 0 0 0 1px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 70%, transparent), 0 0 4px color-mix(in srgb, var(--agent-exhausted-border, var(--accent)) 45%, transparent); }
 .conversations { min-height: min(56px, 8vh); }
 @media (max-height: 820px) {
   .sidebar { gap: 8px; padding-top: 10px; padding-bottom: 10px; }
@@ -5707,6 +5773,7 @@ button.attachment {
   overflow-wrap: anywhere;
   font-size: 12px;
 }
+.computer-control-tray .computer-control-summary { padding: 0 0 7px; }
 
 /* Shown when new messages arrive while the human is reading further up. */
 .messages .new-messages {
@@ -5736,43 +5803,59 @@ button.attachment {
 .autorun-dialog { max-width: 540px; margin: 16px; padding: 20px 22px; border-radius: 10px; background: #1f1f1f; color: #f5f5f5; border: 2px solid #d92d20; }
 .autorun-dialog h3 { margin: 0 0 10px; color: #f04438; }
 .autorun-buttons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
-/* Council card controls (stop/start, model, access) sit inside the card's right edge, so
-   every card uses the sidebar's full width instead of leaving a column of buttons beside it. */
-.agent.has-controls { position: relative; padding-right: 24px; min-height: 34px; }
-.sidebar:not([data-fit="0"]) .agent.has-controls { padding-right: 22px; }
-.council-box-controls {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  z-index: 32;
-}
-.council-control-trigger {
-  display: grid;
-  grid-template-columns: 1fr;
-  place-items: center;
-  width: 18px;
-  min-height: 30px;
-  border: 1px solid transparent;
-  border-radius: 6px;
+/* The member name opens the same panel as hovering over its Council card. */
+.council-name-trigger {
+  max-width: 100%;
+  border: 0;
+  border-radius: 3px;
   background: transparent;
-  color: var(--muted);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
   cursor: pointer;
   padding: 0;
 }
-.council-control-trigger:hover,
-.council-control-trigger:focus-visible,
-.council-control-trigger[aria-expanded="true"] {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  outline: none;
+.council-name-trigger:is(:hover, :focus-visible, [aria-expanded="true"]) { text-decoration: underline; }
+.council-name-trigger:focus-visible { outline: 1px solid currentColor; outline-offset: -1px; }
+.council-control-popover {
+  position: fixed;
+  z-index: 70;
+  --council-line-duration: var(--chooser-line-time, 260ms);
+  --council-line-easing: var(--chooser-line-ease, ease-out);
+  --council-connector-duration: calc(var(--council-line-duration) * 0.3);
 }
-.council-control-folder { font-size: 10px; }
-.council-control-chevron { font-size: 12px; line-height: 1; transition: transform .15s ease; }
-.council-control-trigger[aria-expanded="true"] .council-control-chevron { transform: translateX(-2px); }
+.council-control-popover::before {
+  content: "";
+  position: absolute;
+  top: 1px;
+  width: 8px;
+  height: 1px;
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+  pointer-events: none;
+  animation: chooser-link-side var(--council-connector-duration) var(--council-line-easing) both;
+}
+.council-control-popover[data-side="right"]::before { right: 100%; transform-origin: left; }
+.council-control-popover[data-side="left"] { --council-clip-left: 100%; --council-clip-right: 0%; }
+.council-control-popover[data-side="left"]::before { left: 100%; transform-origin: right; }
 .folder-panel.council-control-panel {
-  width: min(244px, calc(100vw - 80px));
+  width: min(244px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
   padding: 6px;
+  animation: council-panel-open var(--council-line-duration) var(--council-line-easing) var(--council-connector-duration) backwards;
+}
+@keyframes council-panel-open {
+  0% { clip-path: inset(0 var(--council-clip-right, 100%) calc(100% - 2px) var(--council-clip-left, 0%)); }
+  45% { clip-path: inset(0 0 calc(100% - 2px) 0); border-top-color: var(--accent); }
+  100% { clip-path: inset(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .folder-panel.council-control-panel, .council-control-popover::before { animation: none; }
 }
 .council-control-list { display: grid; gap: 3px; }
 .council-control-action {
@@ -5807,6 +5890,7 @@ button.attachment {
 }
 .council-control-icon.model { color: #3b82f6; }
 .council-control-icon.access { color: #22c55e; }
+.council-control-icon.update { color: var(--accent); }
 .council-control-text { display: flex; flex-direction: column; min-width: 0; color: var(--text); line-height: 1.2; }
 .council-control-text b { font-size: 12px; font-weight: 600; }
 .council-control-text small { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -5826,7 +5910,7 @@ button.attachment {
 :is(.btn, .chip, .pv-tab, .task-pill, .conv, .system-status, textarea, select,
     input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])):hover:not(:disabled),
 .sidebar .system-status[data-active="true"],
-:is(.msg, .note, .thinking, .request, .agent):hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) {
+:is(.msg, .note, .thinking, .request, .agent):hover:not(:has(:is(.btn, .chip, .request, .task-pill, a, button:not(.council-name-trigger), textarea, input, select):hover)) {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent),
     0 0 14px color-mix(in srgb, var(--accent) 55%, transparent);
@@ -6186,7 +6270,7 @@ button.attachment {
 /* No lift on hover: a translated glass card inside the council's clipping scroller was torn by
    WebKit (right edge and lower half cut off while the pointer was over it), and its 44px drop
    shadow was clipped anyway. The glow stays small enough to fit the list's padding. */
-[data-theme="glass"] .sidebar .agent:hover:not(:has(:is(button, input, select, a):hover)) {
+[data-theme="glass"] .sidebar .agent:hover:not(:has(:is(button:not(.council-name-trigger), input, select, a):hover)) {
   border-color: var(--agent-exhausted-border, rgba(255, 255, 255, 0.28));
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.25),
@@ -6894,4 +6978,26 @@ button.attachment {
   [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) :is(.folder-root, .folder-cascade)::before {
     animation: none;
   }
+}
+
+
+.command-disclosure {
+  margin-block: 0.4rem;
+}
+
+.command-disclosure > summary {
+  cursor: pointer;
+  padding: 0.35rem 0.6rem;
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-radius: 0.35rem;
+}
+
+.command-disclosure > summary:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.command-disclosure-status {
+  margin-inline-start: 0.65rem;
+  opacity: 0.8;
 }

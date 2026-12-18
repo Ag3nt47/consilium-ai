@@ -504,7 +504,7 @@ pub fn main(args: Vec<String>) -> i32 {
             }
             "new" => new(&engine, opts),
             "stop" => stop(&engine, opts).await,
-            "status" => status(&engine, paint).await,
+            "status" => status(&engine, opts.conversation.as_deref(), paint).await,
             "check" => check(&engine, paint).await,
             _ => Err(format!("unknown command {command}")),
         };
@@ -543,6 +543,7 @@ fn conversation(engine: &Engine, o: &Opts) -> Result<ConversationMeta, String> {
 fn set_folder(engine: &Engine, id: &str, folder: &str) -> Result<ConversationMeta, String> {
     let f = folder.trim();
     let clear = f.is_empty() || f.eq_ignore_ascii_case("none");
+    let _lock = crate::project_workspace::lock_edits(&engine.data)?;
     engine.store.set_workspace(id, if clear { None } else { Some(f) })
 }
 
@@ -682,7 +683,12 @@ async fn stop(engine: &Arc<Engine>, o: Opts) -> Result<i32, String> {
     Ok(0)
 }
 
-async fn status(engine: &Arc<Engine>, p: Paint) -> Result<i32, String> {
+async fn status(engine: &Arc<Engine>, conversation: Option<&str>, p: Paint) -> Result<i32, String> {
+    let conversations = engine.store.list();
+    let conversation = match conversation {
+        Some(query) => Some(find(&conversations, query)?),
+        None => conversations.into_iter().next(),
+    };
     let council = engine.config.get();
     let mut tasks = tokio::task::JoinSet::new();
     for a in agents::all().into_iter() {
@@ -713,9 +719,14 @@ async fn status(engine: &Arc<Engine>, p: Paint) -> Result<i32, String> {
     }
     // Plan usage: the model in use and the AI's whole plan, with reset times.
     let snapshot = crate::usage::refresh(engine).await;
+    let switched_off = conversation.map(|c| engine.switched_off(&c.id)).unwrap_or_default();
     let now = now_ms();
+    let members = crate::usage::status_members(&council.members, &switched_off, &snapshot, |id| {
+        infos.iter().any(|info| info.id == id && info.available)
+            && engine.bench.until(id, now).is_none()
+    });
     print(&p.c("1", "\nUsage left\n"));
-    for id in &council.members {
+    for &id in &members {
         let Some(u) = snapshot.agents.get(id) else { continue };
         let line = |m: &agents::UsageMeter, what: &str| {
             let next = m.windows.iter().filter_map(|w| w.resets_at).filter(|t| *t > now).min();
@@ -896,7 +907,7 @@ async fn chat(engine: &Arc<Engine>, term: &Arc<Term>, o: Opts, p: Paint) -> Resu
                             feed.skip = skip;
                         }
                         "status" => {
-                            let _ = status(engine, p).await;
+                            let _ = status(engine, Some(&meta.id), p).await;
                         }
                         other => print(&p.c("31", &format!("! no command /{other} (/help lists them)\n"))),
                     }
@@ -1176,6 +1187,8 @@ mod tests {
             attachments: vec![],
             via: None,
             source_event: None,
+            trigger: None,
+            signal_group: None,
         };
         assert_eq!(render(p, &e), "Claude\n  Done.\n  REQUEST: pick a name\n\n");
         let to_both = Event { sender: "human".into(), to: vec!["gpt".into(), "claude".into()], text: "hi".into(), ..e.clone() };

@@ -6,12 +6,61 @@
 //! when the turn ends normally or is stopped; anything left over at launch was interrupted.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// A turn is resumed at most this many times, so one that keeps failing can't loop forever.
 pub const MAX_ATTEMPTS: u32 = 2;
+
+/// The turn handing off work after its workers have finished.
+#[derive(Clone, Copy)]
+pub(crate) struct TurnHandoff<'a> {
+    pub turn: &'a str,
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Dispatch {
+    pub id: String,
+    pub seq: u64,
+    #[serde(default)]
+    peer_receipt: bool,
+}
+
+impl From<&crate::store::Event> for Dispatch {
+    fn from(event: &crate::store::Event) -> Self {
+        let peer_receipt = event.sender == "human" && event.via.is_some()
+            && event.source_event.is_some() && event.trigger.is_some()
+            && crate::signal_chat::signal_text::command_outcome(event).is_some();
+        Self { id: event.id.clone(), seq: event.seq, peer_receipt }
+    }
+}
+
+impl Dispatch {
+    pub(crate) fn is_peer_receipt(&self) -> bool {
+        self.peer_receipt
+    }
+
+    /// Follow exact earlier journal links, including the suggestion behind a command receipt.
+    pub(crate) fn comes_from_signal(&self, events: &[crate::store::Event]) -> bool {
+        let mut trigger = self.id.as_str();
+        for event in events.iter().rev().filter(|event| event.seq <= self.seq) {
+            if event.id != trigger && event.source_event.as_deref() != Some(trigger) {
+                continue;
+            }
+            if event.kind == "message" && event.sender == "human" && event.signal_group.is_some() {
+                return true;
+            }
+            let Some(previous) = event.trigger.as_deref() else { return false; };
+            trigger = previous;
+        }
+        false
+    }
+}
+
+pub type Dispatches = HashMap<String, VecDeque<Dispatch>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pending {
@@ -33,6 +82,15 @@ pub struct Pending {
     pub extra: HashMap<String, u32>,
     #[serde(default)]
     pub pulled_in: usize,
+    /// Exact journal events each agent has been dispatched to answer, in dispatch order.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) dispatches: Dispatches,
+    /// An immutable boundary for journal repair. Earlier messages belong to previous turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dispatch_start: Option<u64>,
+    /// Dispatches already admitted in this turn, including ones that have left the queue.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    recorded_dispatches: HashMap<String, HashSet<String>>,
 }
 
 impl Pending {
@@ -40,7 +98,123 @@ impl Pending {
         Pending {
             conversation: conversation.into(), targets, rounds, attempts: 0,
             turn: uuid::Uuid::new_v4().to_string(), after: None, extra: HashMap::new(), pulled_in: 0,
+            dispatches: HashMap::new(),
+            dispatch_start: None,
+            recorded_dispatches: HashMap::new(),
         }
+    }
+
+    pub(crate) fn for_event(conversation: &str, targets: Vec<String>, rounds: u32, event: &crate::store::Event) -> Self {
+        let mut pending = Self::new(conversation, targets, rounds);
+        let dispatch = Dispatch::from(event);
+        pending.dispatch_start = Some(event.seq);
+        pending.dispatches.extend(pending.targets.iter().cloned().map(|id| (id, VecDeque::from([dispatch.clone()]))));
+        pending
+    }
+
+    /// A Stop can be durable even when retiring the pending turn failed. A target still
+    /// needed by another queued request keeps its place in the turn.
+    pub(crate) fn prune_stopped_peer_receipts(&mut self, stopped: &HashSet<String>) {
+        let mut emptied = HashSet::new();
+        self.dispatches.retain(|agent, queue| {
+            let before = queue.len();
+            queue.retain(|dispatch| !dispatch.is_peer_receipt() || !stopped.contains(&dispatch.id));
+            if before != 0 && queue.is_empty() {
+                emptied.insert(agent.clone());
+                return false;
+            }
+            true
+        });
+        self.targets.retain(|agent| !emptied.contains(agent));
+        self.extra.retain(|agent, _| !emptied.contains(agent));
+    }
+
+    fn remember_dispatches(&mut self) {
+        for (agent, queue) in &self.dispatches {
+            self.recorded_dispatches.entry(agent.clone()).or_default()
+                .extend(queue.iter().map(|dispatch| dispatch.id.clone()));
+        }
+    }
+
+    fn inherit_recovery_scope(&mut self, previous: &Self) {
+        self.dispatch_start = match (self.dispatch_start, previous.dispatch_start) {
+            (Some(next), Some(previous)) => Some(next.min(previous)),
+            (next, previous) => next.or(previous),
+        };
+        for (agent, recorded) in &previous.recorded_dispatches {
+            self.recorded_dispatches.entry(agent.clone()).or_default().extend(recorded.iter().cloned());
+        }
+        for (agent, queue) in &previous.dispatches {
+            self.recorded_dispatches.entry(agent.clone()).or_default()
+                .extend(queue.iter().map(|dispatch| dispatch.id.clone()));
+        }
+    }
+
+    /// Restores a Signal message committed to chat before its dispatch was written into the turn.
+    /// Previously admitted requests stay admitted even if their worker finished or passed.
+    pub(crate) fn recover_signal_dispatches(
+        &mut self,
+        events: &[crate::store::Event],
+        previous: Option<&Self>,
+        accepts: impl Fn(&crate::store::Event, &str, bool) -> bool,
+    ) -> bool {
+        if let Some(previous) = previous {
+            self.inherit_recovery_scope(previous);
+        }
+        let Some(start) = self.dispatch_start else { return false; };
+        self.remember_dispatches();
+        let answered: HashSet<_> = events
+            .iter()
+            .filter(|event| event.seq > start && event.sender != "human" && event.kind == "message")
+            .filter_map(|event| Some((event.sender.as_str(), event.trigger.as_deref()?)))
+            .collect();
+        let mut recovered = false;
+        if let Some(previous) = previous {
+            // A previous live turn can leave both queued and not-yet-admitted Signal work.
+            // Restore its unfinished queue while keeping consumed dispatches in the ledger.
+            for (agent, queue) in &previous.dispatches {
+                for dispatch in queue {
+                    let Some(event) = events.iter().find(|event| event.id == dispatch.id) else { continue; };
+                    if accepts(event, agent, true) && !answered.contains(&(agent.as_str(), dispatch.id.as_str()))
+                        && dispatch.comes_from_signal(events)
+                    {
+                        recovered |= self.insert_dispatch(agent, dispatch);
+                    }
+                }
+            }
+        }
+        for event in events.iter().filter(|event| {
+            event.seq > start && event.sender == "human" && event.kind == "message"
+                && (event.signal_group.is_some() || event.trigger.is_some())
+        }) {
+            let dispatch = Dispatch::from(event);
+            if !dispatch.comes_from_signal(events) {
+                continue;
+            }
+            for agent in &event.to {
+                if !accepts(event, agent, false) || answered.contains(&(agent.as_str(), event.id.as_str())) {
+                    continue;
+                }
+                if !self.recorded_dispatches.entry(agent.clone()).or_default().insert(event.id.clone()) {
+                    continue;
+                }
+                recovered |= self.insert_dispatch(agent, &dispatch);
+            }
+        }
+        recovered
+    }
+
+    fn insert_dispatch(&mut self, agent: &str, dispatch: &Dispatch) -> bool {
+        let queue = self.dispatches.entry(agent.into()).or_default();
+        if queue.iter().any(|queued| queued.id == dispatch.id) {
+            return false;
+        }
+        let index = queue.iter().position(|queued| queued.seq > dispatch.seq).unwrap_or(queue.len());
+        queue.insert(index, dispatch.clone());
+        if !self.targets.iter().any(|target| target == agent) {
+            self.targets.push(agent.into());
+        }
+        true
     }
 }
 
@@ -51,6 +225,49 @@ pub struct Journal {
     busy: Mutex<()>,
     #[cfg(test)]
     before_resume_filter: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_handoff_save: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    on_failed_handoff_save: Mutex<Option<Box<dyn FnMut() + Send>>>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct JournalState {
+    /// Kept after a turn ends so replays can distinguish durable admission from an interrupted
+    /// dispatch, and a late owner can tell whether another turn already replaced it.
+    #[serde(default, rename = "$peer_receipt_dispatches", skip_serializing_if = "TurnLedger::is_empty")]
+    turn_ledger: TurnLedger,
+    #[serde(flatten)]
+    turns: HashMap<String, Pending>,
+}
+
+const PEER_RECEIPT_LEDGER: &str = "$peer_receipt_dispatches";
+
+/// The reserved entry is also readable as an inert legacy Pending. An older app may prune it
+/// on rollback, but it can still resume all of the real conversations in the same file.
+#[derive(Serialize, Deserialize)]
+struct TurnLedger {
+    conversation: String,
+    targets: Vec<String>,
+    rounds: u32,
+    admissions: HashMap<String, HashSet<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    latest_turns: HashMap<String, String>,
+}
+
+impl Default for TurnLedger {
+    fn default() -> Self {
+        Self {
+            conversation: PEER_RECEIPT_LEDGER.into(), targets: vec![], rounds: 1,
+            admissions: HashMap::new(), latest_turns: HashMap::new(),
+        }
+    }
+}
+
+impl TurnLedger {
+    fn is_empty(&self) -> bool {
+        self.admissions.is_empty() && self.latest_turns.is_empty()
+    }
 }
 
 impl Journal {
@@ -60,52 +277,157 @@ impl Journal {
             busy: Mutex::new(()),
             #[cfg(test)]
             before_resume_filter: Mutex::new(None),
+            #[cfg(test)]
+            before_handoff_save: Mutex::new(None),
+            #[cfg(test)]
+            on_failed_handoff_save: Mutex::new(None),
         }
     }
 
-    fn read(&self) -> HashMap<String, Pending> {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<HashMap<String, Pending>>(&s).ok())
-            .unwrap_or_default()
+    fn read(&self) -> JournalState {
+        self.read_checked().unwrap_or_default()
     }
 
-    fn save(&self, items: &HashMap<String, Pending>) {
-        if let Ok(bytes) = serde_json::to_vec_pretty(items) {
-            let _ = crate::store::write_atomic(&self.path, &bytes);
+    fn read_checked(&self) -> std::io::Result<JournalState> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(json) => serde_json::from_str(&json)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(JournalState::default()),
+            Err(error) => Err(error),
         }
     }
 
-    /// Reads the journal fresh from disk, lets `f` change it, and saves it if `f` says it changed,
-    /// all under the lock, so an entry another process wrote meanwhile is never lost.
-    fn update<R>(&self, f: impl FnOnce(&mut HashMap<String, Pending>) -> (R, bool)) -> R {
+    fn save(&self, items: &JournalState) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(items).map_err(std::io::Error::other)?;
+        let name = self.path.file_name().and_then(|name| name.to_str()).unwrap_or("turns.json");
+        let tmp = self.path.with_file_name(format!(
+            "{name}.{}-{}.tmp", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8],
+        ));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let saved = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            // A failed rename must not rewrite the prior turn in place during a handoff.
+            crate::store::rename_into_place(&tmp, &self.path)
+        })();
+        if saved.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        saved
+    }
+
+    fn update<R: Default>(&self, f: impl FnOnce(&mut HashMap<String, Pending>) -> (R, bool)) -> R {
+        self.update_state(|state| f(&mut state.turns))
+    }
+
+    fn update_state<R: Default>(&self, f: impl FnOnce(&mut JournalState) -> (R, bool)) -> R {
+        self.with_write_lock(|state| Ok(f(state))).unwrap_or_default()
+    }
+
+    /// Read, validate and atomically replace the same state under both journal locks.
+    fn with_write_lock<R>(
+        &self, update: impl FnOnce(&mut JournalState) -> std::io::Result<(R, bool)>,
+    ) -> std::io::Result<R> {
         let _busy = self.busy.lock().unwrap();
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.path.with_extension("json.lock"));
-        if let Ok(l) = &lock {
-            let _ = l.lock();
-        }
-        let mut items = self.read();
-        let (r, changed) = f(&mut items);
+            .open(self.path.with_extension("json.lock"))?;
+        lock.lock()?;
+        let mut items = self.read_checked()?;
+        let (result, changed) = update(&mut items)?;
         if changed {
-            self.save(&items);
+            self.save(&items)?;
         }
-        r
+        Ok(result)
     }
 
+    #[cfg(test)]
     pub fn begin(&self, p: Pending) {
-        self.update(|items| {
-            items.insert(p.conversation.clone(), p);
-            ((), true)
-        })
+        self.begin_scoped(p, None, None).unwrap();
+    }
+
+    /// Installs the next turn and its admissions. Worker handoffs can replace only their own
+    /// latest turn, even when Stop already removed its Pending entry.
+    pub(crate) fn begin_scoped(
+        &self,
+        mut p: Pending,
+        previous_turn: Option<&str>,
+        handoff: Option<TurnHandoff<'_>>,
+    ) -> std::io::Result<()> {
+        let saved = self.with_write_lock(|state| {
+            let previous = state.turns.get(&p.conversation);
+            if let Some(handoff) = handoff {
+                let latest = state.turn_ledger.latest_turns.get(&p.conversation).map(String::as_str);
+                let active = previous.map(|pending| pending.turn.as_str());
+                let owns_pending = active == Some(handoff.turn) || (handoff.stopped && active.is_none());
+                if latest != Some(handoff.turn) || !owns_pending {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "the preceding council turn no longer owns the handoff",
+                    ));
+                }
+            }
+            if let Some(previous) = previous.filter(|old| old.turn != p.turn) {
+                if previous_turn == Some(previous.turn.as_str()) {
+                    p.inherit_recovery_scope(previous);
+                } else if previous.dispatch_start.is_some() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "the saved predecessor must be recovered before replacing its dispatches",
+                    ));
+                }
+            }
+            p.remember_dispatches();
+            state.remember_peer_receipts(&p.conversation, &p.dispatches);
+            state.turn_ledger.latest_turns.insert(p.conversation.clone(), p.turn.clone());
+            state.turns.insert(p.conversation.clone(), p);
+            #[cfg(test)]
+            if previous_turn.is_some() || handoff.is_some() {
+                if let Some(hook) = self.before_handoff_save.lock().unwrap().take() {
+                    hook();
+                }
+            }
+            Ok(((), true))
+        });
+        #[cfg(test)]
+        if (previous_turn.is_some() || handoff.is_some()) && saved.is_err() {
+            if let Some(hook) = self.on_failed_handoff_save.lock().unwrap().as_mut() {
+                hook();
+            }
+        }
+        saved
+    }
+
+    pub(crate) fn peer_receipt_dispatched(&self, conversation: &str, receipt: &str) -> bool {
+        let state = self.read();
+        state.turn_ledger.admissions.get(conversation).is_some_and(|events| events.contains(receipt))
+            || state.turns.get(conversation).is_some_and(|pending| {
+                pending.recorded_dispatches.values().any(|events| events.contains(receipt))
+                    || pending.dispatches.values().any(|queue| queue.iter().any(|dispatch| dispatch.id == receipt))
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self, conversation: &str) -> bool {
+        self.read().turns.contains_key(conversation)
+    }
+
+    /// Read under the conversation turn lock before a replacement reads its predecessor's
+    /// recovery scope. The saved entry can outlive its worker if a handoff write fails.
+    pub(crate) fn pending(&self, conversation: &str) -> Option<Pending> {
+        self.pending_checked(conversation).ok().flatten()
+    }
+
+    pub(crate) fn pending_checked(&self, conversation: &str) -> std::io::Result<Option<Pending>> {
+        Ok(self.read_checked()?.turns.remove(conversation))
     }
 
     /// Conversations with a turn recorded as in progress.
     pub fn pending_conversations(&self) -> Vec<String> {
-        self.read().into_keys().collect()
+        self.read().turns.into_keys().collect()
     }
 
     /// An AI answered in this turn, so it isn't stuck: restarts from here count from zero again.
@@ -146,6 +468,52 @@ impl Journal {
                 ((), true)
             }
             _ => ((), false),
+        })
+    }
+
+    /// Saves the pending request before its worker proceeds. A superseded turn cannot rewrite
+    /// the provenance of a later turn in the same conversation.
+    pub(crate) fn dispatches(
+        &self,
+        conversation: &str,
+        turn: &str,
+        dispatches: &Dispatches,
+    ) -> std::io::Result<()> {
+        self.save_dispatches(conversation, turn, dispatches, false)
+    }
+
+    pub(crate) fn admit_peer_dispatches(
+        &self,
+        conversation: &str,
+        turn: &str,
+        dispatches: &Dispatches,
+    ) -> std::io::Result<()> {
+        self.save_dispatches(conversation, turn, dispatches, true)
+    }
+
+    fn save_dispatches(
+        &self,
+        conversation: &str,
+        turn: &str,
+        dispatches: &Dispatches,
+        reset_budget: bool,
+    ) -> std::io::Result<()> {
+        self.with_write_lock(|state| match state.turns.get_mut(conversation).filter(|p| p.turn == turn) {
+            Some(p) if p.dispatches != *dispatches => {
+                p.dispatches.clone_from(dispatches);
+                p.remember_dispatches();
+                if reset_budget {
+                    p.extra.clear();
+                    p.pulled_in = 0;
+                }
+                let mut new_targets: Vec<_> = dispatches.keys().filter(|id| !p.targets.contains(id)).cloned().collect();
+                new_targets.sort();
+                p.targets.extend(new_targets);
+                state.remember_peer_receipts(conversation, dispatches);
+                Ok(((), true))
+            }
+            Some(_) => Ok(((), false)),
+            None => Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "the active council turn was replaced")),
         })
     }
 
@@ -199,6 +567,26 @@ impl Journal {
     pub(crate) fn before_resume_filter_for_test(&self, hook: impl FnOnce() + Send + 'static) {
         *self.before_resume_filter.lock().unwrap() = Some(Box::new(hook));
     }
+
+    #[cfg(test)]
+    pub(crate) fn before_handoff_save_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_handoff_save.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_failed_handoff_save_for_test(&self, hook: impl FnMut() + Send + 'static) {
+        *self.on_failed_handoff_save.lock().unwrap() = Some(Box::new(hook));
+    }
+}
+
+impl JournalState {
+    fn remember_peer_receipts(&mut self, conversation: &str, dispatches: &Dispatches) {
+        let mut receipts = dispatches.values().flatten().filter(|dispatch| dispatch.is_peer_receipt()).peekable();
+        if receipts.peek().is_some() {
+            self.turn_ledger.admissions.entry(conversation.into()).or_default()
+                .extend(receipts.map(|dispatch| dispatch.id.clone()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -240,6 +628,103 @@ mod tests {
     }
 
     #[test]
+    fn a_scoped_predecessor_cannot_be_replaced_without_its_turn_id() {
+        let path = temp();
+        let journal = Journal::load(path.clone());
+        let mut old = Pending::new("c", vec!["gpt".into()], 1);
+        old.dispatch_start = Some(1);
+        journal.begin(old.clone());
+        let mut next = Pending::new("c", vec!["gpt".into()], 1);
+        next.dispatch_start = Some(2);
+
+        let failure = journal.begin_scoped(next.clone(), Some("stale-turn"), None).unwrap_err();
+        assert_eq!(failure.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(journal.pending("c"), Some(old.clone()));
+
+        journal.begin_scoped(next.clone(), Some(&old.turn), None).unwrap();
+        let saved = journal.pending("c").unwrap();
+        assert_eq!(saved.turn, next.turn);
+        assert_eq!(saved.dispatch_start, Some(1));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_admission_leaves_late_ownership_and_the_previous_turn_intact() {
+        let path = temp();
+        let backup = path.with_extension("previous");
+        let journal = Journal::load(path.clone());
+        let previous = Pending::new("c", vec!["gpt".into()], 1);
+        journal.begin(previous.clone());
+        let next = Pending::new("c", vec!["gpt".into()], 1);
+        journal.before_handoff_save_for_test({
+            let path = path.clone();
+            let backup = backup.clone();
+            move || {
+                std::fs::rename(&path, &backup).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+        });
+        let handoff = TurnHandoff { turn: &previous.turn, stopped: false };
+        assert!(journal.begin_scoped(next.clone(), Some(&previous.turn), Some(handoff)).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+
+        assert_eq!(journal.pending("c"), Some(previous.clone()));
+        journal.begin_scoped(next.clone(), Some(&previous.turn), Some(handoff)).unwrap();
+        journal.finish("c", &next.turn);
+
+        let late = Pending::new("c", vec!["gpt".into()], 1);
+        let stale = TurnHandoff { turn: &previous.turn, stopped: true };
+        let error = journal.begin_scoped(late.clone(), None, Some(stale)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!journal.has_pending("c"));
+        let no_pending = TurnHandoff { turn: &next.turn, stopped: false };
+        let error = journal.begin_scoped(late.clone(), None, Some(no_pending)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let current = TurnHandoff { turn: &next.turn, stopped: true };
+        journal.begin_scoped(late.clone(), None, Some(current)).unwrap();
+        assert_eq!(journal.pending("c"), Some(late));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_transient_read_failure_cannot_let_a_stopped_turn_replace_a_retired_successor() {
+        let path = temp();
+        let journal = Journal::load(path.clone());
+        let original = Pending::new("c", vec!["gpt".into()], 1);
+        journal.begin(original.clone());
+        journal.finish("c", &original.turn);
+        let replacement = Pending::new("c", vec!["gpt".into()], 1);
+        journal.begin(replacement.clone());
+        journal.finish("c", &replacement.turn);
+        let retired_state = std::fs::read(&path).unwrap();
+
+        // Even a writable file cannot be replaced if its current state could not be read.
+        let unreadable = b"{partial";
+        std::fs::write(&path, unreadable).unwrap();
+        let next = Pending::new("c", vec!["gpt".into()], 1);
+        let failure = journal.begin_scoped(next.clone(), None, None).unwrap_err();
+        assert_eq!(failure.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), unreadable);
+
+        // The journal becomes readable again as the attempted handoff fails. Its latest owner
+        // is still the retired replacement rather than the stale stopped predecessor.
+        journal.on_failed_handoff_save_for_test({
+            let path = path.clone();
+            let retired_state = retired_state.clone();
+            move || std::fs::write(&path, &retired_state).unwrap()
+        });
+        let handoff = TurnHandoff { turn: &original.turn, stopped: true };
+        let failure = journal.begin_scoped(next.clone(), None, Some(handoff)).unwrap_err();
+        assert_eq!(failure.kind(), std::io::ErrorKind::InvalidData);
+        let failure = journal.begin_scoped(next, None, Some(handoff)).unwrap_err();
+        assert_eq!(failure.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read(&path).unwrap(), retired_state);
+        assert!(!journal.has_pending("c"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn entries_from_before_this_version_still_resume() {
         let path = temp();
         std::fs::write(&path, r#"{"c":{"conversation":"c","targets":["gpt"],"rounds":3,"round":2,"index":0,"attempts":0}}"#).unwrap();
@@ -266,6 +751,28 @@ mod tests {
         assert_eq!(resumed[0].turn, pending.turn);
         assert_eq!(resumed[0].extra, extra, "both extra answers and new recipients survive");
         assert_eq!(resumed[0].pulled_in, 2, "restart cannot reset the loop cap");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_admitted_peer_receipt_survives_stop_and_the_legacy_reader_can_still_resume_real_turns() {
+        let path = temp();
+        let journal = Journal::load(path.clone());
+        let mut pending = Pending::new("active", vec!["gpt".into()], 1);
+        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true };
+        pending.dispatches.insert("gpt".into(), VecDeque::from([receipt]));
+        journal.begin(pending.clone());
+        let legacy = serde_json::from_str::<HashMap<String, Pending>>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(legacy["active"].turn, pending.turn);
+        let reserved = &legacy[PEER_RECEIPT_LEDGER];
+        assert!(uuid::Uuid::parse_str(&reserved.conversation).is_err());
+        assert!(reserved.targets.is_empty());
+
+        journal.finish("active", &pending.turn);
+        let reopened = Journal::load(path.clone());
+        assert!(!reopened.has_pending("active"));
+        assert!(reopened.peer_receipt_dispatched("active", "receipt"));
+        assert!(!reopened.peer_receipt_dispatched("active", "another-receipt"));
         let _ = std::fs::remove_file(path);
     }
 
