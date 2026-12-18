@@ -23,7 +23,7 @@ use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -188,6 +188,15 @@ impl DeferredPeerReceipt {
     }
 }
 
+/// The running table and OS turn lease are owned by the caller. Keep both the append
+/// lease and the local-send markers stable until the journal decision is durable.
+struct StoppedSnapshot<'a> {
+    _append: File,
+    mine: MutexGuard<'a, HashSet<String>>,
+    events: Option<Vec<Event>>,
+    stopped_receipts: HashSet<String>,
+}
+
 pub struct Engine {
     /// The data folder.
     pub data: PathBuf,
@@ -212,6 +221,8 @@ pub struct Engine {
     /// Shared OS-lock folder and portable CPU/RAM-based limit for local provider CLIs.
     agent_slot_dir: PathBuf,
     agent_slot_limit: usize,
+    #[cfg(test)]
+    after_stopped_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Engine {
@@ -247,6 +258,8 @@ impl Engine {
             opened_at,
             agent_slot_dir: data.join("agent-slots"),
             agent_slot_limit,
+            #[cfg(test)]
+            after_stopped_snapshot: Mutex::new(None),
         })
     }
 
@@ -926,13 +939,40 @@ impl Engine {
         })?.filter(|previous| {
             previous.turn != pending.turn && (previous.stopped || previous.dispatch_start.is_some())
         });
+        let stopped_snapshot = if previous.as_ref().is_some_and(|previous| previous.stopped) {
+            Some(self.stopped_snapshot(&pending.conversation)?)
+        } else {
+            None
+        };
+        let mut recovered_stopped = false;
         if let Some(previous) = &previous {
-            self.recover_signal_dispatches(&mut pending, Some(previous), Some(cursor))?;
+            if let Some(snapshot) = &stopped_snapshot {
+                let events = snapshot.events.as_deref()
+                    .ok_or("Could not recover the stopped cursor: the conversation is missing")?;
+                (_, recovered_stopped) = self.recover_signal_dispatches_in(
+                    &mut pending, Some(previous), Some(cursor), events,
+                    &snapshot.stopped_receipts, &snapshot.mine,
+                );
+            } else {
+                self.recover_signal_dispatches(&mut pending, Some(previous), Some(cursor))?;
+            }
         }
         let previous_turn = previous.as_ref().map(|previous| previous.turn.as_str()).or(handoff.map(|owner| owner.turn));
         let host = (self.make_host)(self, &pending);
         self.journal.begin_scoped(pending.clone(), previous_turn, handoff)
             .map_err(|error| persist_error(error, previous_turn.is_some()))?;
+        drop(stopped_snapshot);
+        if recovered_stopped {
+            let _ = crate::waiting::clear_conversation(self.store.dir(), &pending.conversation);
+        }
+        self.start_saved_turn(running, pending, lock, cursor, host);
+        Ok(())
+    }
+
+    fn start_saved_turn(
+        self: &Arc<Self>, running: &mut HashMap<String, Running>, pending: Pending,
+        lock: Arc<TurnLock>, cursor: u64, host: Arc<dyn council::Host>,
+    ) {
         let turn = council::Turn {
             conversation: pending.conversation.clone(),
             targets: pending.targets.clone(),
@@ -959,7 +999,6 @@ impl Engine {
         crate::usage::refresh_if_stale(self);
         let engine = self.clone();
         (self.spawn)(Box::pin(async move { engine.run(pending, live).await }));
-        Ok(())
     }
 
     async fn run(self: Arc<Self>, pending: Pending, live: Running) {
@@ -1281,8 +1320,12 @@ impl Engine {
     }
 
     fn sent_elsewhere_in(&self, events: &[Event], after: u64) -> (Vec<Event>, u64) {
-        let last = events.last().map_or(after, |e| e.seq.max(after));
         let mine = self.mine.lock().unwrap();
+        Self::sent_elsewhere_with_mine(events, after, &mine)
+    }
+
+    fn sent_elsewhere_with_mine(events: &[Event], after: u64, mine: &HashSet<String>) -> (Vec<Event>, u64) {
+        let last = events.last().map_or(after, |e| e.seq.max(after));
         let messages = events
             .iter()
             .filter(|e| e.seq > after && e.sender == "human" && e.kind == "message" && !mine.contains(&e.id))
@@ -1726,37 +1769,62 @@ don't repeat changes that are already made.",
         }
     }
 
+    fn stopped_snapshot(&self, conversation: &str) -> Result<StoppedSnapshot<'_>, String> {
+        // The caller holds the running table, so neither a local send nor a blocked append may
+        // make this global mutex wait for mine. Normal sends take mine before the append lock.
+        let mine = self.mine.try_lock().map_err(|_| "A local send is being recorded.")?;
+        let append = self.store.try_append_lock(conversation)?;
+        let events = self.store.load_for_stopped_recovery(conversation)?;
+        let stopped_receipts = self.store.stopped_peer_receipts(conversation)?;
+        #[cfg(test)]
+        {
+            let hook = self.after_stopped_snapshot.lock().unwrap().take();
+            if let Some(hook) = hook { hook(); }
+        }
+        Ok(StoppedSnapshot { _append: append, mine, events, stopped_receipts })
+    }
+
     fn resume_stopped_late_scan(self: &Arc<Self>, pending: Pending, lock: Arc<TurnLock>) -> Result<(), String> {
         let conversation = pending.conversation.clone();
         let cursor = pending.after.or(pending.dispatch_start).unwrap_or(0);
-        let Some(events) = self.store.load_for_stopped_recovery(&conversation)? else {
-            return self.journal.finish_checked(&conversation, &pending.turn).map_err(|error| error.to_string());
-        };
-        let stopped = self.store.stopped_peer_receipts(&conversation)?;
-        let (late, last) = self.sent_elsewhere_in(&events, cursor);
-        let next = self.pending_for_messages_in(&conversation, &late, pending.rounds, &events, Some(&stopped));
-        if next.targets.is_empty()
-            || (late.iter().any(|message| Self::answered_in(&events, message.seq))
-                && !Self::has_unanswered_signal_dispatches_in(&next, &events))
-        {
-            return self.journal.finish_checked(&conversation, &pending.turn).map_err(|error| error.to_string());
-        }
-
-        let mut running = self.running.lock().unwrap();
+        let mut running = self.running.try_lock().map_err(|_| "The council turn table is busy.")?;
         if running.contains_key(&conversation) {
             return Err("the conversation still has a running council".into());
         }
-        self.begin_from(
-            &mut running,
-            next,
-            lock,
-            last,
-            Some(TurnHandoff {
-                turn: &pending.turn,
-                stopped: true,
-            }),
-            false,
-        )
+        let snapshot = self.stopped_snapshot(&conversation)?;
+        let Some(events) = snapshot.events.as_deref() else {
+            self.journal.finish_checked(&conversation, &pending.turn).map_err(|error| error.to_string())?;
+            // Never release the append lock first. An appender must find a free turn after
+            // committing a request that was absent from this retired snapshot.
+            drop(lock);
+            return Ok(());
+        };
+        let (late, last) = Self::sent_elsewhere_with_mine(events, cursor, &snapshot.mine);
+        let mut next = self.pending_for_messages_in(&conversation, &late, pending.rounds, events, Some(&snapshot.stopped_receipts));
+        if next.targets.is_empty()
+            || (late.iter().any(|message| Self::answered_in(events, message.seq))
+                && !Self::has_unanswered_signal_dispatches_in(&next, events))
+        {
+            self.journal.finish_checked(&conversation, &pending.turn).map_err(|error| error.to_string())?;
+            drop(lock);
+            return Ok(());
+        }
+
+        let (_, recovered) = self.recover_signal_dispatches_in(
+            &mut next, Some(&pending), Some(last), events, &snapshot.stopped_receipts, &snapshot.mine,
+        );
+        let host = (self.make_host)(self, &next);
+        let handoff = TurnHandoff { turn: &pending.turn, stopped: true };
+        self.journal.begin_scoped(next.clone(), Some(&pending.turn), Some(handoff))
+            .map_err(|error| format!("couldn't persist the recovered council dispatch: {error}"))?;
+        // A sender waiting on the append lock now finds a durable successor. Its later
+        // appends belong to the successor's existing live watcher and late scan.
+        drop(snapshot);
+        if recovered {
+            let _ = crate::waiting::clear_conversation(self.store.dir(), &conversation);
+        }
+        self.start_saved_turn(&mut running, next, lock, last, host);
+        Ok(())
     }
 
     fn recover_signal_dispatches(
@@ -1770,30 +1838,34 @@ don't repeat changes that are already made.",
             return Ok(self.store.last_seq(&conversation));
         }
         let stopped_receipts = self.store.stopped_peer_receipts(&conversation)?;
-        pending.prune_stopped_peer_receipts(&stopped_receipts);
-        let mut events = if previous.is_some_and(|pending| pending.stopped) {
-            self.store.load_for_stopped_recovery(&conversation)?
-                .ok_or("Could not recover the stopped cursor: the conversation is missing")?
-        } else {
-            self.store.load(&conversation)?
-        };
-        if let Some(through) = through {
-            // Later appends still belong to the live watcher, including ordinary desktop messages.
-            events.truncate(events.partition_point(|event| event.seq <= through));
-        }
-        let off = crate::switched::off(self.store.dir(), &conversation);
-        let recovered = {
+        let events = self.store.load(&conversation)?;
+        let (cursor, recovered) = {
             let mine = self.mine.lock().unwrap();
-            pending.recover_signal_dispatches(&events, previous, |event, agent, already_dispatched| {
-                !stopped_receipts.contains(&event.id) && (already_dispatched || !mine.contains(&event.id))
-                    && self.config.is_member(agent) && !off.iter().any(|id| id == agent)
-            })
+            self.recover_signal_dispatches_in(pending, previous, through, &events, &stopped_receipts, &mine)
         };
         if recovered {
-            // Restoring a persisted human request has the same wake semantics as accepting it live.
             let _ = crate::waiting::clear_conversation(self.store.dir(), &conversation);
         }
-        Ok(events.last().map_or(0, |event| event.seq))
+        Ok(cursor)
+    }
+
+    fn recover_signal_dispatches_in(
+        &self, pending: &mut Pending, previous: Option<&Pending>, through: Option<u64>,
+        events: &[Event], stopped_receipts: &HashSet<String>, mine: &HashSet<String>,
+    ) -> (u64, bool) {
+        pending.prune_stopped_peer_receipts(stopped_receipts);
+        let events = if let Some(through) = through {
+            // Later appends still belong to the live watcher, including ordinary desktop messages.
+            &events[..events.partition_point(|event| event.seq <= through)]
+        } else {
+            events
+        };
+        let off = crate::switched::off(self.store.dir(), &pending.conversation);
+        let recovered = pending.recover_signal_dispatches(events, previous, |event, agent, already_dispatched| {
+            !stopped_receipts.contains(&event.id) && (already_dispatched || !mine.contains(&event.id))
+                && self.config.is_member(agent) && !off.iter().any(|id| id == agent)
+        });
+        (events.last().map_or(0, |event| event.seq), recovered)
     }
 
     /// Posts a terminal CI note, clears matching durable waits, and wakes those waiters. `announce`
@@ -3317,6 +3389,51 @@ mod tests {
         let replies: Vec<_> = events.iter().filter(|event| event.sender == "gpt" && event.kind == "message")
             .map(|event| event.trigger.as_deref()).collect();
         assert_eq!(replies, vec![Some(second.id.as_str())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_signal_appender_cannot_fall_between_the_stopped_snapshot_and_retirement() {
+        let (dir, app, first, second) = stopped_signal_cursor_fixture();
+        let conversation = first.conversation.clone();
+        // The stopped snapshot will have no work. The new request must start its own
+        // turn after that snapshot is retired, rather than be left behind it.
+        app.store.retract(&conversation, &second.id).unwrap();
+        let other = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+        let (snapshot_read, snapshot_ready) = tokio::sync::oneshot::channel();
+        let (release_snapshot, wait_for_release) = std::sync::mpsc::channel();
+        *app.after_stopped_snapshot.lock().unwrap() = Some(Box::new(move || {
+            snapshot_read.send(()).unwrap();
+            wait_for_release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        let recovering = tokio::task::spawn_blocking({
+            let app = app.clone();
+            let conversation = conversation.clone();
+            move || app.resume_interrupted(Some(&conversation))
+        });
+        tokio::time::timeout(Duration::from_secs(5), snapshot_ready).await.unwrap().unwrap();
+
+        let (append_attempted, append_waiting) = tokio::sync::oneshot::channel();
+        other.store.before_append_lock_for_test(move || append_attempted.send(()).unwrap());
+        let mut sending = tokio::task::spawn_blocking({
+            let other = other.clone();
+            let conversation = conversation.clone();
+            move || other.send_signal_message(&conversation, "Late Group C", vec![], vec!["gpt".into()], "C=").unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(5), append_waiting).await.unwrap().unwrap();
+        assert!(other.store.try_append_lock(&conversation).is_err(), "the stopped scan must hold the append lease");
+        assert!(app.journal.pending(&conversation).unwrap().stopped);
+        assert!(!app.store.load(&conversation).unwrap().iter().any(|event| event.text == "Late Group C"));
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut sending).await.is_err());
+
+        release_snapshot.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), recovering).await.unwrap().unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), sending).await.unwrap().unwrap();
+        until_scoped_replies_settled(&other, &conversation, &[&request]).await;
+        let events = app.store.load(&conversation).unwrap();
+        let replies: Vec<_> = events.iter().filter(|event| event.sender == "gpt" && event.kind == "message")
+            .map(|event| event.trigger.as_deref()).collect();
+        assert_eq!(replies, vec![Some(request.id.as_str())]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

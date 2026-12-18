@@ -291,6 +291,8 @@ pub fn add_ai_in(text: &str) -> Vec<String> {
 
 pub struct Store {
     dir: PathBuf,
+    #[cfg(test)]
+    before_append_lock: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 enum TurnProbe {
@@ -315,7 +317,11 @@ pub(crate) enum ImportResult {
 impl Store {
     pub fn new(dir: PathBuf) -> std::io::Result<Self> {
         fs::create_dir_all(&dir)?;
-        Ok(Store { dir })
+        Ok(Store {
+            dir,
+            #[cfg(test)]
+            before_append_lock: std::sync::Mutex::new(None),
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -613,6 +619,19 @@ impl Store {
         Ok(lock)
     }
 
+    /// Try to freeze the conversation log and its metadata for a stopped-cursor decision.
+    /// Never wait for an appender while the Engine holds its running and mine mutexes.
+    pub(crate) fn try_append_lock(&self, id: &str) -> Result<fs::File, String> {
+        Self::check(id)?;
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => Err("The conversation is appending a message.".into()),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.to_string()),
+        }
+    }
+
     /// Sets or clears the project folder. Only existing folders are accepted.
     pub fn set_workspace(&self, id: &str, folder: Option<&str>) -> Result<ConversationMeta, String> {
         let _lock = self.lock_metadata(id)?;
@@ -694,6 +713,8 @@ impl Store {
     /// A stopped cursor can only be retired after a successful read of the recovery inputs.
     /// The ordinary transcript tolerates damaged logs and sidecars for display, but recovery
     /// must distinguish unreadable state from an empty or deleted conversation.
+    /// A caller deciding to retire or replace the cursor holds the append lock across this read
+    /// and the journal decision.
     pub(crate) fn load_for_stopped_recovery(&self, id: &str) -> Result<Option<Vec<Event>>, String> {
         Self::check(id)?;
         let path = self.log_path(id);
@@ -1144,8 +1165,18 @@ impl Store {
             .write(true)
             .open(self.append_lock_path(id))
             .map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        {
+            let hook = self.before_append_lock.lock().unwrap().take();
+            if let Some(hook) = hook { hook(); }
+        }
         lock.lock().map_err(|e| e.to_string())?;
         self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp, context)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_append_lock_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_append_lock.lock().unwrap() = Some(Box::new(hook));
     }
 
     // The caller already holds append_lock_path(id); never acquire it again here.
