@@ -1,8 +1,8 @@
 name: Windows candidate installer
 
-# Builds one immutable Windows installer for acceptance tests which must happen before a PR can
-# merge. The dispatch accepts only an exact commit with a successful CI run. It never creates or
-# edits a GitHub release, and every job has read-only repository permissions.
+# Builds an immutable Windows installer and its verified executable for acceptance tests before
+# a PR can merge. The dispatch accepts only an exact commit with a successful CI run. It never
+# creates or edits a GitHub release, and every job has read-only repository permissions.
 on:
   workflow_dispatch:
     inputs:
@@ -119,6 +119,10 @@ jobs:
           ./scripts/windows-preview-instance-smoke.ps1 -Installer $installer.Path
           $installed = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe')
           $expected = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
+          $expectedProduct = (Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).productName
+          if ($installed.VersionInfo.ProductName -ne $expectedProduct) {
+            throw "Expected $expectedProduct, found $($installed.VersionInfo.ProductName)."
+          }
           if ($installed.VersionInfo.ProductVersion -ne $expected) {
             throw "Expected Consilium $expected, found $($installed.VersionInfo.ProductVersion)."
           }
@@ -127,5 +131,30 @@ jobs:
         with:
           name: Consilium-Windows-candidate-${{ needs.verify.outputs.sha }}
           path: candidate/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Collect and hash the verified portable candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installed = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe')
+          $built = Get-Item -LiteralPath 'src-tauri/target/release/consilium.exe'
+          $builtHash = (Get-FileHash -LiteralPath $built.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $installedHash = (Get-FileHash -LiteralPath $installed.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($installedHash -cne $builtHash) {
+            throw 'The smoke-tested installed executable differs from the candidate build.'
+          }
+          New-Item -ItemType Directory -Path candidate-portable -Force | Out-Null
+          $out = Join-Path $PWD 'candidate-portable/consilium.exe'
+          Copy-Item -LiteralPath $installed.FullName -Destination $out
+          $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne $builtHash) { throw 'The portable candidate copy differs from the verified executable.' }
+          "$hash *consilium.exe" |
+            Set-Content -LiteralPath candidate-portable/SHA256SUMS.txt -Encoding ascii
+          Copy-Item -LiteralPath candidate/CANDIDATE_COMMIT.txt -Destination candidate-portable/CANDIDATE_COMMIT.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Consilium-Windows-portable-candidate-${{ needs.verify.outputs.sha }}
+          path: candidate-portable/
           if-no-files-found: error
           retention-days: 14
