@@ -4810,7 +4810,7 @@ mod tests {
             select_tier_targets(&candidates, is_local, |id| id == "roster-first", &priority),
             ["roster-first"]
         );
-        assert!(select_tier_targets(&candidates, is_local, |_| false, &priority).is_empty());
+        assert_eq!(select_tier_targets(&candidates, is_local, |_| false, &priority), candidates);
     }
 
 }
@@ -4835,11 +4835,12 @@ fn select_tier_targets(
         return cloud;
     }
     let local = local.into_iter().filter(|id| available(id));
-    if !local_priority.is_empty() {
-        return local.min_by_key(|id| crate::task_balance::local_rank(local_priority, id))
-            .cloned().into_iter().collect();
-    }
-    let local: Vec<_> = local.cloned().collect();
+    let local: Vec<_> = if local_priority.is_empty() {
+        local.cloned().collect()
+    } else {
+        local.min_by_key(|id| crate::task_balance::local_rank(local_priority, id))
+            .cloned().into_iter().collect()
+    };
     if local.is_empty() { candidates.to_vec() } else { local }
 }
 
