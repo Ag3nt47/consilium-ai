@@ -163,6 +163,32 @@ export interface OllamaModel {
   };
 }
 
+/** One installed Ollama model as ranked for this computer by the local model scout. */
+export interface ScoutCandidate {
+  model: string;
+  name: string;
+  /** The council AI that already uses this model, if any. */
+  agent: string | null;
+  in_council: boolean;
+  size_mb: number;
+  needs_mb: number;
+  parameters_b: number;
+  coder: boolean;
+  fit: "comfortable" | "tight" | "too_big" | "not_for_chat";
+  score: number;
+  why: string;
+}
+
+export interface ScoutReport {
+  machine: { total_memory_mb: number; available_memory_mb: number; cores: number };
+  budget_mb: number;
+  candidates: ScoutCandidate[];
+  /** The tag of the recommended model, when any installed model can run here. */
+  best: string | null;
+  unused: number;
+  summary: string;
+}
+
 export interface StrataModel {
   id: string;
 }
@@ -1042,6 +1068,10 @@ const appApi = {
   probeStrata: (baseUrl?: string) => invoke<StrataModel[]>("probe_strata", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
     invoke<string>("import_ollama_model", { model, baseUrl }),
+  /** Ranks every model Ollama has installed for this computer, including those not in the council. */
+  scoutLocalModels: (baseUrl?: string) => invoke<ScoutReport>("scout_local_models", { baseUrl }),
+  /** Makes an installed model the favourite local AI, adding it to the council if needed. Returns its id. */
+  adoptLocalModel: (model: string, baseUrl?: string) => invoke<string>("adopt_local_model", { model, baseUrl }),
   localModels: () => invoke<LocalModelConfig[]>("get_local_models"),
   setLocalModelHost: (id: string, host: string | null) =>
     invoke<void>("set_local_model_host", { id, host }),

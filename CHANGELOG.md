@@ -16,6 +16,11 @@
   generating without the internet, starting a project, and a list of documentation, generator
   and calculator sites with how to fetch one as text. The runbooks that match the request are
   named first in a local AI's prompt.
+- Find the best local model for this computer. **Local AIs** in the Council sidebar now scans
+  every model Ollama has installed, including ones never added to the Council, and ranks them
+  against this computer's memory and processor cores. One click adds the best one to the Council
+  and makes it the favourite. The favourite local AI carries a small gold star on its Council
+  box.
 
 ## 0.3.80
 

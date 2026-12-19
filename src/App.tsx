@@ -1563,11 +1563,17 @@ function AgentDot({
       className={`agent agent-${agent.id}${exhausted ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
     >
-      <span className={`dot ${dotClass}`} />
+      <span className={`dot ${dotClass}`}>
+        {/* The favourite local AI's gold star sits in the gap beside the dot, so the name keeps its room. */}
+        {localPriority?.favorite && (
+          <span className="agent-favorite-star" aria-hidden="true" title="Favorite local AI: started first when the cloud AIs run out or a local AI is called for">{"\u2605"}</span>
+        )}
+      </span>
       <span className="agent-name">
         {localPriority && (
           <span className="agent-local-priority" title={`Backup position ${localPriority.position}${localPriority.favorite ? " · Favorite" : ""}`}>
-            <span aria-hidden="true">{localPriority.favorite ? "\u2605 " : ""}#{localPriority.position}</span>
+            {/* The favourite is always first, so its star says it; the others show their place. */}
+            {!localPriority.favorite && <span aria-hidden="true">#{localPriority.position}</span>}
             <span className="visually-hidden">{localPriority.favorite ? "Favorite. " : ""}Backup position {localPriority.position}. </span>
           </span>
         )}
@@ -3380,6 +3386,13 @@ export default function App() {
     } : next);
   }
 
+  async function adoptLocalModel(model: string) {
+    await api.adoptLocalModel(model);
+    localAiPreferencesRevision.current += 1;
+    refreshAgents();
+    setCouncil(await api.getCouncil());
+  }
+
   function closeLocalAiPreferences() {
     setShowLocalAiPreferences(false);
     localAiPreferencesTrigger.current?.focus();
@@ -5076,7 +5089,7 @@ export default function App() {
             );
           })}
           </div>
-          {orderedLocalAis.length > 0 && (
+          {council && (
             <button
               type="button"
               className="link local-ai-preferences-trigger"
@@ -5974,6 +5987,8 @@ export default function App() {
           order={localAiOrder}
           customOrder={localAiOrder.length > 0}
           onSave={saveLocalAiPreferences}
+          onScout={() => api.scoutLocalModels()}
+          onAdopt={adoptLocalModel}
           onClose={closeLocalAiPreferences}
         />
       )}

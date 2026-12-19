@@ -31,6 +31,7 @@ mod link;
 mod lan_notes;
 mod live_turns;
 mod local_focus;
+mod local_scout;
 mod localpower;
 mod liveui;
 mod ui_request;
@@ -1588,6 +1589,19 @@ fn import_ollama_model(model: ollama::OllamaTagModel, base_url: Option<String>) 
     customai::add(&custom.name, &custom.base_url, &custom.model, custom.local)
 }
 
+/// Ranks every model Ollama has installed for this computer, including those not in the council.
+#[tauri::command]
+async fn scout_local_models(state: State<'_, AppState>, base_url: Option<String>) -> Result<local_scout::Report, String> {
+    let members = state.engine.config.get().members;
+    local_scout::scan(base_url.as_deref(), &members).await
+}
+
+/// Makes an installed Ollama model the favourite local AI, adding it to the council if needed.
+#[tauri::command]
+async fn adopt_local_model(state: State<'_, AppState>, model: String, base_url: Option<String>) -> Result<String, String> {
+    local_scout::adopt(&state.engine.config, &model, base_url.as_deref()).await
+}
+
 /// Local-model placement metadata without API keys or endpoint addresses.
 #[tauri::command]
 fn get_local_models() -> Result<Vec<customai::LocalModel>, String> {
@@ -2794,6 +2808,8 @@ pub fn run() {
             probe_ollama,
             probe_strata,
             import_ollama_model,
+            scout_local_models,
+            adopt_local_model,
             get_local_models,
             set_local_model_host,
             system_pressure,

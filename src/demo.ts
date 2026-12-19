@@ -7,7 +7,7 @@
 // state; `settings=1` opens Settings; `long=5000` puts that many invented earlier messages in
 // front of the script, to check a conversation the size a council reaches after days of work.
 // Nothing here touches the network or real conversations.
-import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
@@ -172,7 +172,7 @@ const buildAgents: AgentInfo[] = [
   { ...agents[2], member: true, available: true, signed_in: true, tool: "Antigravity CLI", version: "agy", path: "agy", hint: "", usage: u(69, 85) },
   { id: "grok", name: "Grok", company: "xAI", member: true, access: "edit", transport: "api", custom: false, tool: "xAI API", available: true, signed_in: true, version: "grok-4", path: null, usage: u(88, 93), hint: "" },
   { id: "deepseek", name: "DeepSeek", company: "DeepSeek", member: true, access: "edit", transport: "api", custom: false, tool: "DeepSeek API", available: true, signed_in: true, version: "deepseek-reasoner", path: null, usage: u(95, 97), hint: "" },
-  { id: "llama", name: "Llama 3", company: "Meta · Ollama", member: true, access: "edit", transport: "openai-compatible", custom: true, tool: "Ollama (Computer B)", available: true, signed_in: true, version: "llama3.1:8b", path: "http://localhost:11434/v1", usage: null, hint: "" },
+  { id: "llama", name: "Llama 3", company: "Meta · Ollama", member: true, access: "edit", transport: "openai-compatible", custom: true, local_model: true, local_power: "on", tool: "Ollama (Computer B)", available: true, signed_in: true, version: "llama3.1:8b", path: "http://localhost:11434/v1", usage: null, hint: "" },
 ];
 const buildConversations: Conversation[] = [
   { id: BUILD, title: "Fieldline v1: plan, build, ship", created: T0, updated: T0 + 95 * 60e3, workspace: "/projects/fieldline" },
@@ -293,7 +293,9 @@ let demoLocalModels = [
   { id: "qwen", name: "Qwen", model: "qwen2.5-coder:3b", runner: "ollama", host: null as string | null },
 ];
 
-let demoLocalAiPreferences: Pick<Council, "local_ai_favorite" | "local_ai_fallback_order"> = {};
+// In the six-AI scene the local model is the favourite, so its gold star shows.
+let demoLocalAiPreferences: Pick<Council, "local_ai_favorite" | "local_ai_fallback_order"> =
+  new URLSearchParams(location.search).get("scene") === "build" ? { local_ai_favorite: "llama" } : {};
 
 function demoCouncil(): Council {
   return {
@@ -641,6 +643,23 @@ export const demoApi = {
   probeOllama: async () => [],
   probeStrata: async () => [],
   importOllamaModel: async () => "llama",
+  scoutLocalModels: async (): Promise<ScoutReport> => ({
+    machine: { total_memory_mb: 16384, available_memory_mb: 9200, cores: 8 },
+    budget_mb: 13108,
+    best: "qwen2.5-coder:7b",
+    unused: 2,
+    summary: "qwen2.5-coder:7b is the best fit for this computer (16.0 GB of memory, 8 processor cores). 7.6 billion parameters, needs about 6.4 GB; trained for code; fits with room to spare. It is installed but has never been added to the council.",
+    candidates: [
+      { model: "qwen2.5-coder:7b", name: "Qwen2.5-coder", agent: null, in_council: false, size_mb: 4813, needs_mb: 6558, parameters_b: 7.6, coder: true, fit: "comfortable", score: 372, why: "7.6 billion parameters, needs about 6.4 GB; trained for code; fits with room to spare." },
+      { model: "llama3.1:8b", name: "Llama3.1", agent: "llama", in_council: true, size_mb: 5018, needs_mb: 6794, parameters_b: 8, coder: false, fit: "comfortable", score: 326, why: "8.0 billion parameters, needs about 6.6 GB; fits with room to spare." },
+      { model: "qwen2.5-coder:32b", name: "Qwen2.5-coder", agent: null, in_council: false, size_mb: 20378, needs_mb: 24458, parameters_b: 32.8, coder: true, fit: "too_big", score: 0, why: "Too big for this computer: it needs about 23.9 GB and 12.8 GB can be spared of the 16.0 GB installed." },
+    ],
+  }),
+  adoptLocalModel: async (model: string) => {
+    const id = model.startsWith("llama") ? "llama" : "qwen";
+    demoLocalAiPreferences = { ...demoLocalAiPreferences, local_ai_favorite: id };
+    return id;
+  },
   localModels: async () => demoLocalModels.map((model) => ({ ...model })),
   setLocalModelHost: async (id: string, host: string | null) => {
     demoLocalModels = demoLocalModels.map((model) => model.id === id ? { ...model, host } : model);
