@@ -105,8 +105,11 @@ const TOOLS_DIR: &str = "tools";
 
 /// The folder the tools are in, as a command box on `os` writes it.
 fn tools_dir(dir: &Path, os: &str) -> String {
-    let tools = dir.join(TOOLS_DIR).display().to_string();
-    if os == "windows" { tools.replace('/', "\\") } else { tools }
+    // Joined by hand with the separator of `os`, so the text is the same whichever computer
+    // builds it.
+    let dir = dir.display().to_string();
+    let dir = dir.trim_end_matches(['/', '\\']);
+    if os == "windows" { format!("{}\\{TOOLS_DIR}", dir.replace('/', "\\")) } else { format!("{dir}/{TOOLS_DIR}") }
 }
 
 /// The command that runs a tool in a command box on `os`. PowerShell boxes already run with
