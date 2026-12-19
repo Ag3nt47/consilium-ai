@@ -6,7 +6,31 @@ Keywords: edit, change, replace, modify, fix, write file, create file, new file,
 Always: read the exact lines first (see `kit-find-code`), change one file per command box, then
 check with `git diff -- FILE`.
 
-## Replace exact text (bash, most reliable)
+## Replace exact text with the edit-file tool (first choice)
+
+It comes with Consilium, needs no other program, and changes the file only when the text is
+found exactly once. The exact command for your computer, and what its answers mean, are in
+`kit-toolbox`. On Linux and macOS:
+
+```bash
+bash "{tools}/edit-file.sh" src/pager.rs <<'EDIT'
+    let last = pages - 1;
+---- replace with ----
+    let last = pages;
+EDIT
+```
+
+On Windows:
+
+```powershell
+@'
+    let last = pages - 1;
+---- replace with ----
+    let last = pages;
+'@ | & "{tools}\edit-file.ps1" src\pager.rs
+```
+
+## Replace exact text (bash with python3)
 
 Works on Linux and macOS when `python3` is there. It stops if the text is not found exactly once,
 so it can never change the wrong place.

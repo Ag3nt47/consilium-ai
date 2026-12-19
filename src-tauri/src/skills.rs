@@ -6,8 +6,14 @@
 //! right one without being told to.
 //!
 //! Consilium ships a starter set, the `kit-*` runbooks in `docs/local-skills`: how to find code,
-//! change files, run tests, use Git, fix a failing build, calculate, start a project and look things
-//! up on the web.
+//! change files, run tests, use Git and GitHub, fix a failing build, debug, install packages,
+//! calculate, start a project and look things up on the web.
+//!
+//! It also ships a toolbox (`TOOLS`, in `docs/local-skills/tools`): small scripts a local AI runs
+//! in a command box in place of several commands of its own, each in a bash and a PowerShell
+//! form so it needs nothing installed beyond the shell the command boxes already use. They are
+//! written into `tools` inside the library, and the prompt gives the exact command for this
+//! computer. Runbooks name a tool as `{tool:NAME}`; `render` fills that in when they are seeded.
 //!
 //! Where it lives: `CONSILIUM_SKILLS_DIR` if set; on Windows `F:\Consilium\skills` when an F: drive
 //! exists (a big data drive, apart from the system drive); otherwise `skills` in Consilium's data
@@ -46,18 +52,82 @@ pub fn library_dir(data: &Path) -> PathBuf {
 const BUILT_IN: &[(&str, &str)] = &[
     ("consilium-known-issues.md", include_str!("../../docs/known-issues.md")),
     ("kit-calculate-and-generate.md", include_str!("../../docs/local-skills/kit-calculate-and-generate.md")),
+    ("kit-debug.md", include_str!("../../docs/local-skills/kit-debug.md")),
+    ("kit-dependencies.md", include_str!("../../docs/local-skills/kit-dependencies.md")),
     ("kit-edit-files.md", include_str!("../../docs/local-skills/kit-edit-files.md")),
     ("kit-find-code.md", include_str!("../../docs/local-skills/kit-find-code.md")),
     ("kit-fix-build-errors.md", include_str!("../../docs/local-skills/kit-fix-build-errors.md")),
     ("kit-git.md", include_str!("../../docs/local-skills/kit-git.md")),
+    ("kit-github.md", include_str!("../../docs/local-skills/kit-github.md")),
     ("kit-run-tests.md", include_str!("../../docs/local-skills/kit-run-tests.md")),
     ("kit-start-a-project.md", include_str!("../../docs/local-skills/kit-start-a-project.md")),
+    ("kit-toolbox.md", include_str!("../../docs/local-skills/kit-toolbox.md")),
     ("kit-web-resources.md", include_str!("../../docs/local-skills/kit-web-resources.md")),
     ("kit-work-loop.md", include_str!("../../docs/local-skills/kit-work-loop.md")),
 ];
 
-/// The library folder, created if missing and holding the built-in runbooks. Falls back to the
-/// data folder when it can't be made.
+/// A ready-made tool for local AIs that ships inside Consilium: the same script for each shell.
+pub struct Tool {
+    pub name: &'static str,
+    /// What it is for, as the prompt says it.
+    pub does: &'static str,
+    /// It only reads and reports. The one that does not is `edit-file`.
+    pub read_only: bool,
+    /// Its answer comes from somewhere else and changes by itself (checks still running), so
+    /// running it again with nothing changed here is not a repeat.
+    pub polls: bool,
+    sh: &'static str,
+    ps1: &'static str,
+}
+
+macro_rules! tool {
+    ($name:literal, $does:literal, $read_only:literal, $polls:literal) => {
+        Tool {
+            name: $name,
+            does: $does,
+            read_only: $read_only,
+            polls: $polls,
+            sh: include_str!(concat!("../../docs/local-skills/tools/", $name, ".sh")),
+            ps1: include_str!(concat!("../../docs/local-skills/tools/", $name, ".ps1")),
+        }
+    };
+}
+
+/// The toolbox, written into `tools` in the library on every start like the runbooks.
+pub const TOOLS: &[Tool] = &[
+    tool!("repo-status", "branch, files not committed, commits not pushed or not pulled", true, false),
+    tool!("ci-status", "GitHub's checks for your commit, with the log of a failed one", true, true),
+    tool!("project-check", "this project's build and test commands", true, false),
+    tool!("tool-check", "which developer programs are installed", true, false),
+    tool!("edit-file", "replace exact text in a file; how to use it is in kit-toolbox", false, false),
+];
+const TOOLS_DIR: &str = "tools";
+
+/// The folder the tools are in, as a command box on `os` writes it.
+fn tools_dir(dir: &Path, os: &str) -> String {
+    let tools = dir.join(TOOLS_DIR).display().to_string();
+    if os == "windows" { tools.replace('/', "\\") } else { tools }
+}
+
+/// The command that runs a tool in a command box on `os`. PowerShell boxes already run with
+/// scripts allowed, so the script is called directly.
+pub fn tool_command(dir: &Path, os: &str, name: &str) -> String {
+    let tools = tools_dir(dir, os);
+    if os == "windows" { format!("& \"{tools}\\{name}.ps1\"") } else { format!("bash \"{tools}/{name}.sh\"") }
+}
+
+/// A shipped runbook as it is written into the library: `{tool:NAME}` becomes the command that
+/// runs that tool on this computer, `{tools}` the folder, and `{shell}` the command box language.
+fn render(text: &str, dir: &Path, os: &str) -> String {
+    let mut out = text.replace("{shell}", if os == "windows" { "powershell" } else { "bash" });
+    for tool in TOOLS {
+        out = out.replace(&format!("{{tool:{}}}", tool.name), &tool_command(dir, os, tool.name));
+    }
+    out.replace("{tools}", &tools_dir(dir, os))
+}
+
+/// The library folder, created if missing and holding the built-in runbooks and tools. Falls back
+/// to the data folder when it can't be made.
 pub fn ensure_library(data: &Path) -> PathBuf {
     let mut dir = library_dir(data);
     if std::fs::create_dir_all(&dir).is_err() {
@@ -69,12 +139,38 @@ pub fn ensure_library(data: &Path) -> PathBuf {
 }
 
 fn seed_built_ins(dir: &Path) {
-    for (name, text) in BUILT_IN {
-        let path = dir.join(name);
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(*text) {
-            let _ = crate::store::write_atomic(&path, text.as_bytes());
+    let keep = |path: &Path, text: &str| {
+        if std::fs::read_to_string(path).ok().as_deref() != Some(text) {
+            let _ = crate::store::write_atomic(path, text.as_bytes());
         }
+    };
+    for (name, text) in BUILT_IN {
+        keep(&dir.join(name), &render(text, dir, std::env::consts::OS));
     }
+    let tools = dir.join(TOOLS_DIR);
+    if std::fs::create_dir_all(&tools).is_err() {
+        return;
+    }
+    for tool in TOOLS {
+        // A script for the other system's shell is harmless here and is there if the library
+        // folder is shared between computers.
+        keep(&tools.join(format!("{}.sh", tool.name)), tool.sh);
+        keep(&tools.join(format!("{}.ps1", tool.name)), tool.ps1);
+    }
+}
+
+/// The part of a local AI's prompt that lists the toolbox with the command for this computer.
+fn toolbox(dir: &Path, os: &str) -> String {
+    let shell = if os == "windows" { "powershell" } else { "bash" };
+    let mut s = format!(
+        "TOOLBOX\nReady-made tools that come with Consilium. Run one in a command box in place of several commands of your \
+         own, with its name for NAME:\n```{shell}\n{}\n```\n",
+        tool_command(dir, os, "NAME")
+    );
+    for tool in TOOLS {
+        s.push_str(&format!("- {}: {}\n", tool.name, tool.does));
+    }
+    s
 }
 
 fn is_runbook(path: &Path) -> bool {
@@ -156,6 +252,12 @@ pub fn matching<'a>(skills: &'a [Skill], request: &str) -> Vec<&'a Skill> {
 /// `request` it is answering, the runbooks about that request come first with what they cover,
 /// and the rest are only named.
 pub fn for_local(dir: &Path, skills: &[Skill], os: &str, request: Option<&str>) -> String {
+    let mut s = runbooks_for_local(dir, skills, os, request);
+    s.push_str(&toolbox(dir, os));
+    s
+}
+
+fn runbooks_for_local(dir: &Path, skills: &[Skill], os: &str, request: Option<&str>) -> String {
     let d = dir.display();
     let (shell, read, list) = if os == "windows" {
         ("powershell", "Get-Content -Raw", format!("Get-ChildItem \"{d}\" -Filter *.md"))
@@ -307,6 +409,11 @@ mod tests {
             ("Scaffold a new project with a readme and a gitignore", "kit-start-a-project"),
             ("Look up the documentation for the newest version of the serde library", "kit-web-resources"),
             ("Keep working through the todo list on your own", "kit-work-loop"),
+            ("Push my branch to GitHub and open a pull request", "kit-github"),
+            ("Did the CI checks pass on GitHub for the last push?", "kit-github"),
+            ("The app crashes with a traceback when the list is empty, debug it", "kit-debug"),
+            ("It says cannot find module express, install the dependencies", "kit-dependencies"),
+            ("Which ready-made tools come with Consilium?", "kit-toolbox"),
         ] {
             assert_eq!(first(request), kit, "{request}");
         }
@@ -319,8 +426,8 @@ mod tests {
         let also = prompt.find("Also there: ").unwrap();
         assert!(read_first < also && prompt[read_first..also].contains("- kit-run-tests: Which command builds and tests"));
         assert!(prompt[also..].contains("consilium-known-issues") && !prompt[also..].contains("kit-run-tests"));
-        assert_eq!(prompt.matches("\n- ").count(), MAX_MATCHED);
-        assert!(prompt.chars().count() < 1_300, "{} characters", prompt.chars().count());
+        assert_eq!(prompt.matches("\n- kit-").count(), MAX_MATCHED);
+        assert!(prompt.chars().count() < 2_000, "{} characters", prompt.chars().count());
         // Nothing matches: the whole index, as before.
         let plain = for_local(&d, &skills, "linux", Some("Hello there"));
         assert!(plain.contains("Available (name: what it covers):") && plain.matches("\n- kit-").count() == kits.len());
@@ -351,5 +458,142 @@ mod tests {
     fn long_summaries_are_cut_and_a_missing_folder_is_an_empty_library() {
         assert_eq!(summary(&"x".repeat(300)).chars().count(), SUMMARY_CHARS + 1);
         assert!(index(Path::new("/no/such/consilium/skills")).is_empty());
+    }
+
+    #[test]
+    fn the_toolbox_ships_in_both_shells_and_the_prompt_gives_the_command_for_this_computer() {
+        let d = tmp();
+        seed_built_ins(&d);
+        for tool in TOOLS {
+            for (ext, text) in [("sh", tool.sh), ("ps1", tool.ps1)] {
+                let seeded = std::fs::read_to_string(d.join(TOOLS_DIR).join(format!("{}.{ext}", tool.name))).unwrap();
+                assert_eq!(seeded, text);
+                let head: Vec<&str> = text.lines().take(3).collect();
+                assert!(head.iter().any(|line| line.starts_with(&format!("# {}: ", tool.name))), "{}.{ext} says what it is", tool.name);
+                assert!(text.contains("Usage:"), "{}.{ext} says how to call it", tool.name);
+                // A tool that only reports must not write or delete. (It may print the command to
+                // push or install with, as advice.)
+                if tool.read_only {
+                    for banned in ["rm -", "Remove-Item", "git commit", "git reset", "git checkout", "git clean", "Set-Content", "Out-File", "WriteAllText", " > \"$"] {
+                        assert!(!text.contains(banned), "{}.{ext} contains {banned}", tool.name);
+                    }
+                }
+            }
+            assert!(tool.does.chars().count() <= 70, "{} is one short line in the prompt", tool.name);
+        }
+        assert_eq!(TOOLS.iter().filter(|tool| !tool.read_only).map(|tool| tool.name).collect::<Vec<_>>(), ["edit-file"]);
+        // The tools folder holds no runbook, so the index is not padded with scripts.
+        assert!(index(&d).iter().all(|skill| skill.name.starts_with("kit-") || skill.name == "consilium-known-issues"));
+
+        let unix = Path::new("/srv/consilium/skills");
+        assert_eq!(tool_command(unix, "linux", "repo-status"), "bash \"/srv/consilium/skills/tools/repo-status.sh\"");
+        let prompt = for_local(unix, &[], "macos", None);
+        assert!(prompt.contains("TOOLBOX\n") && prompt.contains("```bash\nbash \"/srv/consilium/skills/tools/NAME.sh\"\n```"), "{prompt}");
+        for tool in TOOLS {
+            assert!(prompt.contains(&format!("\n- {}: {}\n", tool.name, tool.does)));
+        }
+        let windows = for_local(Path::new("C:/Users/me/skills"), &[], "windows", None);
+        assert!(windows.contains("```powershell\n& \"C:\\Users\\me\\skills\\tools\\NAME.ps1\"\n```"), "{windows}");
+        assert!(toolbox(unix, "linux").chars().count() < 700, "the toolbox costs a small prompt little");
+
+        // A shipped runbook names a tool by a placeholder; what is written to disk is the command.
+        let text = "```{shell}\n{tool:ci-status}\n```\nbash \"{tools}/edit-file.sh\" FILE";
+        assert_eq!(render(text, unix, "linux"), "```bash\nbash \"/srv/consilium/skills/tools/ci-status.sh\"\n```\nbash \"/srv/consilium/skills/tools/edit-file.sh\" FILE");
+        assert_eq!(render("```{shell}\n{tool:ci-status}\n```", Path::new("C:/s"), "windows"), "```powershell\n& \"C:\\s\\tools\\ci-status.ps1\"\n```");
+        for skill in index(&d) {
+            let seeded = std::fs::read_to_string(&skill.path).unwrap();
+            assert!(!seeded.contains("{tool:") && !seeded.contains("{tools}") && !seeded.contains("{shell}"), "{} has an unfilled placeholder", skill.name);
+        }
+        let github = std::fs::read_to_string(d.join("kit-github.md")).unwrap();
+        assert!(github.contains(&tool_command(&d, std::env::consts::OS, "ci-status")) && github.contains(&tool_command(&d, std::env::consts::OS, "repo-status")));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Runs a shipped tool the way a command box on this computer does; gives its output and
+    /// whether it succeeded.
+    fn run_tool(library: &Path, project: &Path, name: &str, args: &[&str], stdin: &str) -> (String, bool) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let windows = std::env::consts::OS == "windows";
+        let script = library.join(TOOLS_DIR).join(format!("{name}.{}", if windows { "ps1" } else { "sh" }));
+        let mut command = if windows {
+            let mut command = Command::new("powershell.exe");
+            command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]);
+            // As in a command box: the text piped to the script, then its exit code passed on.
+            let call = format!("$input | & '{}' {}; exit $LASTEXITCODE", script.display(), args.join(" "));
+            command.arg(call);
+            command
+        } else {
+            let mut command = Command::new("/bin/bash");
+            command.arg(&script).args(args);
+            command
+        };
+        let mut child = command.current_dir(project).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        (text.replace("\r\n", "\n"), output.status.success())
+    }
+
+    fn git(project: &Path, args: &[&str]) {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+            .args(args)
+            .current_dir(project)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    }
+
+    #[test]
+    fn the_shipped_tools_run_in_this_computers_own_shell() {
+        let library = tmp();
+        seed_built_ins(&library);
+        let project = tmp();
+        std::fs::write(project.join("Cargo.toml"), "[package]\nname = \"pager\"\n").unwrap();
+        std::fs::write(project.join("pager.rs"), "fn last(pages: usize) -> usize {\n    let last = pages - 1;\n    last\n}\n").unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "-q", "-m", "Start the pager"]);
+
+        // edit-file changes the one place, keeps characters a shell would otherwise read, and
+        // refuses when the text is not there or is there twice.
+        let (said, ok) = run_tool(&library, &project, "edit-file", &["pager.rs"],
+            "    let last = pages - 1;\n---- replace with ----\n    let last = pages; // 100% & $HOME \\1\n");
+        assert!(ok && said.contains("Changed pager.rs at line 2."), "{said}");
+        assert_eq!(std::fs::read_to_string(project.join("pager.rs")).unwrap(), "fn last(pages: usize) -> usize {\n    let last = pages; // 100% & $HOME \\1\n    last\n}\n");
+        let (said, ok) = run_tool(&library, &project, "edit-file", &["pager.rs"], "let last = pages - 1;\n---- replace with ----\nx\n");
+        assert!(!ok && said.contains("Not found in pager.rs, so nothing was changed."), "{said}");
+        let (said, ok) = run_tool(&library, &project, "edit-file", &["pager.rs"], "last\n---- replace with ----\nx\n");
+        assert!(!ok && said.contains("times in pager.rs, so nothing was changed."), "{said}");
+        let (said, ok) = run_tool(&library, &project, "edit-file", &["pager.rs"], "no middle line\n");
+        assert!(!ok && said.contains("is missing between the old text and the new text"), "{said}");
+        // Nothing after the middle line deletes the line, line end included; Windows line ends are kept.
+        std::fs::write(project.join("crlf.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
+        let (said, ok) = run_tool(&library, &project, "edit-file", &["crlf.txt"], "two\n---- replace with ----\n");
+        assert!(ok, "{said}");
+        let (said, ok) = run_tool(&library, &project, "edit-file", &["crlf.txt"], "one\nthree\n---- replace with ----\n1\n3\n");
+        assert!(ok, "{said}");
+        assert_eq!(std::fs::read(project.join("crlf.txt")).unwrap(), b"1\r\n3\r\n");
+
+        // repo-status: the branch, what is not committed, and that nothing can be pushed yet.
+        let (said, ok) = run_tool(&library, &project, "repo-status", &[], "");
+        assert!(ok, "{said}");
+        for expected in ["Branch: main", "Remote: none.", "not committed:", "pager.rs", "Last commits:", "Start the pager"] {
+            assert!(said.contains(expected), "repo-status should say {expected:?}:\n{said}");
+        }
+        let (said, ok) = run_tool(&library, &library, "repo-status", &[], "");
+        assert!(!ok && said.contains("This folder is not a Git project."), "{said}");
+
+        // project-check knows a Rust project; tool-check finds at least Git.
+        let (said, ok) = run_tool(&library, &project, "project-check", &[], "");
+        assert!(ok && said.contains("Rust (Cargo.toml)") && said.contains("test:  cargo test"), "{said}");
+        let (said, ok) = run_tool(&library, &project, "tool-check", &[], "");
+        assert!(ok && said.contains("Installed:") && said.contains("git version"), "{said}");
+        // ci-status has no GitHub project here and says so without asking the network anything.
+        let (said, ok) = run_tool(&library, &project, "ci-status", &[], "");
+        assert!(!ok && (said.contains("not on github.com") || said.contains("gh) is not installed")), "{said}");
+        let _ = std::fs::remove_dir_all(library);
+        let _ = std::fs::remove_dir_all(project);
     }
 }

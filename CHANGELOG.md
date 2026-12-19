@@ -16,6 +16,14 @@
   generating without the internet, starting a project, and a list of documentation, generator
   and calculator sites with how to fetch one as text. The runbooks that match the request are
   named first in a local AI's prompt.
+- Ship a toolbox for local AIs inside Consilium: `repo-status` (branch, uncommitted files, commits
+  not pushed or pulled), `ci-status` (GitHub's checks for a commit, with the end of a failed
+  log), `project-check` (this project's build and test commands), `tool-check` (which developer
+  programs are installed) and `edit-file` (replaces exact text in a file, only when it is found
+  exactly once). Each is one command in a command box, in bash and in PowerShell, and a local
+  AI's prompt gives the exact command for this computer.
+- Add runbooks for GitHub (newest main, branches, pushing, pull requests, reading the checks),
+  debugging, installing packages, and the toolbox itself.
 - Find the best local model for this computer. **Local AIs** in the Council sidebar now scans
   every model Ollama has installed, including ones never added to the Council, and ranks them
   against this computer's memory and processor cores. One click adds the best one to the Council

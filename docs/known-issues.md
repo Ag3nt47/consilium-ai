@@ -73,9 +73,15 @@ library on every start, so it is replaced on update. Add new findings to
   computer's memory and processor cores. It does not measure the graphics card, so with a large
   one a bigger model than its pick may also run well. The favourite has a gold star beside its
   status dot and is started first when the cloud AIs run out. Code: `local_scout.rs`.
-- The `kit-*` runbooks in this library (finding code, changing files, running tests, Git, fixing
-  a failed build, calculating, starting a project, web resources) ship with Consilium and are
-  replaced on update; put your own runbooks under other names.
+- The `kit-*` runbooks in this library (finding code, changing files, running tests, Git, GitHub,
+  debugging, packages, fixing a failed build, calculating, starting a project, web resources,
+  the toolbox) ship with Consilium and are replaced on update; put your own runbooks under
+  other names. The same goes for the scripts in its `tools` folder.
+- **A local AI should check the project or GitHub with one command.** The `tools` folder of this
+  library holds `repo-status`, `ci-status`, `project-check`, `tool-check` and `edit-file`, each as
+  a `.sh` (Linux, macOS) and a `.ps1` (Windows). `kit-toolbox.md` has the exact commands.
+  `ci-status` needs the GitHub CLI signed in (`gh auth login`, by the human). Code: `skills.rs`
+  `TOOLS`, `tool_command`.
 
 ## Turns and auto-run
 - **The chat stops: no AI answers, the human's messages are not even saved, the turn stays open

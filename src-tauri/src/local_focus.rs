@@ -950,12 +950,33 @@ fn git_command(args: &[String]) -> (Option<&str>, Vec<&str>) {
     (sub, rest.map(String::as_str).collect())
 }
 
+/// The tool of Consilium's toolbox a command runs (`skills::TOOLS`), called by its script or
+/// through the shell that runs it.
+fn packaged_tool(name: &str, args: &[String]) -> Option<&'static crate::skills::Tool> {
+    let tool = |word: &str| {
+        let file = word.rsplit(['/', '\\']).next().unwrap_or_default();
+        let stem = file.strip_suffix(".sh").or_else(|| file.strip_suffix(".ps1"))?;
+        crate::skills::TOOLS.iter().find(|tool| tool.name == stem)
+    };
+    let through_shell = matches!(name, "bash" | "sh" | "zsh" | "pwsh" | "powershell");
+    tool(name).or_else(|| through_shell.then(|| args.iter().find_map(|arg| tool(arg))).flatten())
+}
+
 fn kind_of(words: &[String], windows: bool) -> Kind {
     let (name, args) = program(words);
     let name = name.as_str();
     let flag = |f: &str| args.iter().any(|a| a == f);
     if name.is_empty() || NEUTRAL.contains(&name) {
         return Kind::Neutral;
+    }
+    // The toolbox: a report is a look like any other, except one whose answer changes by
+    // itself, which may be asked for again; the editing tool changes a file.
+    if let Some(tool) = packaged_tool(name, &args) {
+        return match (tool.read_only, tool.polls) {
+            (true, true) => Kind::Neutral,
+            (true, false) => Kind::Look,
+            (false, _) => Kind::Act,
+        };
     }
     if name == "git" {
         let (sub, after) = git_command(&args);
@@ -1281,6 +1302,16 @@ mod tests {
             assert_eq!(step(command), Step::Act, "{command} changes or runs something");
         }
         assert_eq!(step("cd src"), Step::Neutral);
+        // Consilium's own toolbox: a report is a look, a report whose answer changes by itself
+        // may be asked for again, and the editing tool changes a file.
+        let tools = "/srv/consilium/skills/tools";
+        assert!(looks(&format!("bash \"{tools}/repo-status.sh\" --fetch")) && looks(&format!("bash {tools}/project-check.sh")));
+        assert_eq!(step(&format!("bash \"{tools}/ci-status.sh\"")), Step::Neutral);
+        assert_eq!(step(&format!("bash \"{tools}/edit-file.sh\" src/pager.rs <<'EDIT'\na\n---- replace with ----\nb\nEDIT")), Step::Act);
+        assert!(matches!(pwsh("& \"C:\\Users\\me\\skills\\tools\\tool-check.ps1\""), Step::Look { .. }));
+        assert_eq!(pwsh("& \"C:\\Users\\me\\skills\\tools\\ci-status.ps1\""), Step::Neutral);
+        assert_eq!(pwsh("@'\na\n---- replace with ----\nb\n'@ | & \"C:\\Users\\me\\skills\\tools\\edit-file.ps1\" src\\pager.rs"), Step::Act);
+        assert_eq!(step("bash ./my-own-script.sh"), Step::Act, "any other script may do anything");
         assert!(matches!(pwsh("Get-Content src\\pager.rs | Select-Object -Skip 40 -First 30"), Step::Look { .. }));
         assert!(matches!(pwsh("Get-ChildItem src; Select-String -Path src\\*.rs -Pattern pager"), Step::Look { .. }));
         assert_eq!(pwsh("Set-Content src\\pager.rs 'x'"), Step::Act);

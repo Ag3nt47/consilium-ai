@@ -5,7 +5,8 @@ Keywords: test, tests, run, check, verify, build, compile, lint, failing, failur
 
 ## Which kind of project is it
 
-Look for one of these files in the project folder (`ls` or `Get-ChildItem`, once):
+The `project-check` tool prints this for the folder you are in (`kit-toolbox`). By hand, look for
+one of these files in the project folder (`ls` or `Get-ChildItem`, once):
 
 | File | Build / check | All tests | One test |
 |---|---|---|---|

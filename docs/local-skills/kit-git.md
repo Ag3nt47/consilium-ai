@@ -5,6 +5,8 @@ Keywords: git, commit, branch, diff, status, undo, revert, restore, stash, merge
 
 ## See where things stand
 
+The `repo-status` tool shows branch, changes and unpushed commits in one go (`kit-toolbox`). By hand:
+
 ```bash
 git status --short
 git diff -- path/to/file
@@ -55,5 +57,6 @@ More than two conflicted files is a job for a cloud AI: `git rebase --abort`, th
 ## Never, unless the human asked for exactly that
 
 - `git push --force`, `git reset --hard`, `git clean -fd`, deleting branches: they destroy work.
-- Pushing or publishing: ask first with one `REQUEST:` line.
+- Pushing to `main` or publishing: ask first with one `REQUEST:` line. Pushing your own work
+  branch, pull requests and checks: see `kit-github`.
 - Committing files that hold passwords, keys or tokens.
