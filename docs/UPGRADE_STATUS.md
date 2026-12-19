@@ -266,6 +266,59 @@ Native release downloads use a connection timeout and a read timeout for stalled
 | Provider integration | 🟡 | Council task #883: the Palamedes provider merged; Consilium integration and installed outage acceptance remain pending. |
 | Tool Center and release staging | 🟡 | Council task #884: the Tool Center contracts merged; signed releases and installed rollback evidence remain pending. |
 
+## Local AI: focus, toolkit, scout and care
+
+Added on 2026-12-19. Everything here is covered by unit tests and by a scripted local model
+server in the engine tests. None of it has been run against a real Ollama model yet, so each
+row stays partially verified until it has been tried on an installed build.
+
+| Item | Status | Notes |
+|---|---|---|
+| Keep local models on the request | 🟡 | `local_focus.rs`: short instructions built around the newest request, the request restated last in the prompt, and one corrective retry for a reply that repeats a command, sweeps the project, keeps looking, hands the work back as questions, writes a plan in place of the work, or repeats itself. A second drift is posted with its look-only commands held as text. **Settings → Keep local AIs on the request**, on by default. Next: try with Qwen2.5-Coder 7B and Llama 3.2 on an installed build and tune the limits (`LOOK_LIMIT`, `RAMBLE_CHARS`). |
+| Hand a task beyond a local model to a cloud AI | 🟡 | A `BEYOND:` line is never treated as drift. `local_focus::hand_over` adds `TASK: hand #n to @<cloud AI>` with the reason, or `TASK: blocked` when the council has no cloud AI, so auto-continue moves the local model to its next task. Next: confirm on an installed build that the cloud AI picks the task up after its usage resets. |
+| Starter toolkit of runbooks | 🟡 | `docs/local-skills/kit-*.md`, seeded into the skill library by `skills.rs`: working loop, finding code, changing files, running tests, Git, fixing a failed build, calculating and generating offline, starting a project, web resources. Runbooks that match the request are named first (`skills::matching`). Next: fetch-test the links in `kit-web-resources.md` from an unrestricted network; they were written from memory. |
+| Local model scout and gold star | 🟡 | `local_scout.rs` + **Local AIs** dialog: ranks every installed Ollama model for this computer's memory and cores and adopts the best as favourite. The favourite has a gold star beside its status dot. Next: measure the graphics card, so a computer with a large one is not steered to a small model; cover LM Studio and llama.cpp model folders. |
+| Council check-up and controls for local models | 🟡 | `local_health.rs`: a **Local AI check** note when a local model fails to start or answer, and `LOCAL_AI: check/start/force/stop/cleanup` lines for council members. Clean-up unloads idle Ollama models, turns off idle servers Consilium started and removes its own stale temporary files. Next: a button for the human in the council box that runs the same check; disk clean-up beyond Consilium's own files stays a command the human approves. |
+| Demo scene and README media for the local-AI flow | ✅ | `?scene=local&step=N` in the browser demo; `docs/media/local-ai-demo.gif`, `local-ai-focus.png`, `local-ai-scout.png` and a refreshed `netrunner.png`. |
+
+## Bug and performance review (2026-12-19)
+
+A review of the local-AI work above and of the code it runs through, read by a second reviewer
+that had not written it. Fixed rows have a unit test that fails without the fix; like the rows
+above, none has been tried on an installed build with a real model. Open rows are the backlog.
+
+| Item | Status | Notes |
+|---|---|---|
+| Clean-up or stop could switch off a model answering in another conversation | ✅ | `local_health.rs` asked only this turn's list of answering AIs. Every switch-off now also asks `auto_power`, which knows each model at work in the app (`Registry::is_busy`). Clean-up switches off only models Consilium started by itself (`release_if_idle`, one step with the check) and lists the others with their `LOCAL_AI: stop` line. |
+| `force` then `cleanup` in one reply switched the model straight back off | ✅ | `local_health::act` runs the clean-up first and spares every model the same reply starts. |
+| A late note could bring a deleted conversation back, and directives ran on after Stop | ✅ | `council::late_note` posts only while the conversation still exists. `act` asks before each `LOCAL_AI:` line whether the turn was stopped; what was already done is still reported. |
+| A task could be handed to a cloud AI that is not set up on this computer | ✅ | `RealHost::cloud_helper` requires `agents::installed`, and is worked out only when a reply has a `BEYOND:` line instead of on every local ask. |
+| `BEYOND:` moved the wrong task | ✅ | `hand_over` moves a task only when the line names one that is unowned or the model's own, or when the model is working the board. Someone else's task is never moved or called anyone's, and a hand-off the model wrote itself is left as written. |
+| A short new request was read as the older, longer one | ✅ | `local_focus::focus` keeps only the request right before a short one, and it shapes the checks only when the short one is a go-ahead ("yes, do that"). |
+| "Plan instead of work" misfired on ordinary words | ✅ | `wants_changes` matches whole words ("latest" is not "test", "support" is not "port"), and words that are as often a thing as an order ("build", "test", "run") count only where a clause starts. |
+| `git diff` after an edit in the same reply was called a repeat | ✅ | A read-only command that follows a change in the same reply is a new look, in `review` and in `hold`. |
+| A `BEYOND:` line switched off the look limits | ✅ | Only the wording checks are skipped; commands beside a `BEYOND:` line are held to the same limits. |
+| Switching a model off blocked the async runtime | ✅ | `local_health::switch_off` runs `localpower::turn_off` on a blocking thread. |
+| Every command box searched every run report | ✅ | `local_focus::ran_boxes` reads the reports after the request once into a set. |
+| "Add as favorite" failed for ever after a local AI was removed; long model names were refused | ✅ | `local_scout::adopt` drops removed ids from the saved order, and `free_name` cuts a name to the 24 characters allowed and keeps it unique. The dialog reads the council again whether or not the step failed, and cannot adopt during a scan. |
+| A computer whose memory could not be read was told nothing fits | ✅ | The scout ranks by the model alone and says the fit is not known. |
+| `LOCAL_AI: check` on a model that is answering timed out | ✅ | No test question is put behind the answer it is giving; the note says it is at work. |
+| A model on a paired computer was judged by this computer's memory and disk | ✅ | Check, start, stop and clean-up say it runs elsewhere and leave it alone. |
+| Registry model tags (`host:5000/team/model`) compared wrongly; temporary-file pattern too loose | ✅ | One `canonical` for both modules. Clean-up removes only `name.<pid>-<8 hex>.tmp` and never looks inside `*.files` attachment folders. |
+| The gold star pulsed with a working or frozen status dot | ✅ | The star is the dot's neighbour inside `.dot-slot`, not its child. |
+| Clippy failed on the current stable Rust | ✅ | Seventeen lints fixed across `agents.rs`, `link.rs`, `resume.rs`, `store.rs`, `council.rs` and `local_scout.rs`; CI installs stable, so the next toolchain bump would have turned every pull request red. |
+| The check-up note arrives after the alarm round has started | 🕓 | The helpers called in by the error alarm get their prompts before the **Local AI check** note is posted, so they see it one round late. Next: wait a bounded time for the check, or put its findings in the alarm text. |
+| The look limit never resets on an answer | 🕓 | A model that answers in text and is then auto-continued keeps its count of read-only commands until the human writes again. Next: reset on a text answer without opening a loophole for look, talk, look. |
+| Runbook index is read from disk on every local ask | 🕓 | `skills::index` re-reads each runbook; cache by modification time. Small beside a model call, but it is on every ask. |
+| `switched::is_off` and `customai::load` read their JSON on every call | 🕓 | Called per member per ask. Cache with invalidation on write. |
+| `runcmd::handled` searches every event for each command box | 🕓 | Same shape as the `local_focus` scan fixed above; build the set of references once per render. |
+| `localpower::turn_on` stops other local servers without asking whether they are answering | 🕓 | It frees memory by turning off other models; it should ask `auto_power::is_busy` first, as clean-up now does. |
+| Blocking file locks on async threads | 🕓 | `tasks::load`, `reserve_work`, `local_transcript` and the default `power_off_local` do file or process work on the async runtime. Move to `spawn_blocking`. |
+| Main bundle is 735 kB (228 kB gzipped) and `source-outline.worker` is 3.5 MB | 🕓 | Vite warns above 500 kB. Split Settings, the Local AIs dialog and the outline worker's grammars into lazy chunks. |
+| `escalation.rs` has no callers and `health.rs` is not compiled | 🕓 | Wire them in or remove them; decide with the council. |
+| Scout does not measure the graphics card | 🕓 | A computer with a large card is steered to a smaller model than it can run. Read VRAM (`nvidia-smi`, Metal, DXGI) into `Machine`. |
+| None of the local-AI work has run against a real model | 🕓 | The sandbox it was built in has no Ollama. Try Qwen2.5-Coder 7B and Llama 3.2 on an installed build and tune `LOOK_LIMIT`, `RAMBLE_CHARS` and the word lists from what they actually do. |
+
 ## Reliability and portability added during the upgrade
 
 | Item | Status | Notes |
