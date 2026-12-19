@@ -1071,7 +1071,6 @@ pub fn plan_with_files(
                 Access::Own => {} // the person's own Claude Code settings and allow-lists decide
                 Access::Unrestricted => push("--dangerously-skip-permissions"),
             }
-            drop(push);
             for d in dir.into_iter().chain(extra_dirs) {
                 args.push("--add-dir".into());
                 args.push(d.into());
@@ -1103,7 +1102,6 @@ pub fn plan_with_files(
                     push("yolo");
                 }
             }
-            drop(push);
             for d in dir.into_iter().chain(extra_dirs) {
                 args.push("--include-directories".into());
                 args.push(d.into());
@@ -1138,7 +1136,6 @@ pub fn plan_with_files(
                 push("--settings");
                 push(&serde_json::json!({ "permissions": { "allow": rules } }).to_string());
             }
-            drop(push);
             for d in dir.into_iter().chain(extra_dirs) {
                 args.push("--add-dir".into());
                 args.push(d.into());
@@ -5419,7 +5416,7 @@ printf '{"type":"turn.completed"}\n'"#;
         assert_eq!(launches(&p), 2);
         // Two failures: only one retry, and the error says so.
         let p = fake(&script.replace("${FAILS:-1}", "2"));
-        let error = run(p.clone(), Vec::new()).await.err().expect("two failures stay an error");
+        let error = run(p.clone(), Vec::new()).await.expect_err("two failures stay an error");
         assert!(error.contains("also failed on one automatic retry"), "{error}");
         assert_eq!(launches(&p), 2);
         // A turn carrying an elevation grant is never relaunched.
@@ -5506,8 +5503,7 @@ sleep 30"#,
         let error = running
         .await
         .unwrap()
-        .err()
-        .expect("cancellation ends the first attempt");
+        .expect_err("cancellation ends the first attempt");
         assert_eq!(error, "stopped");
         assert_eq!(std::fs::read_to_string(count).unwrap().trim(), "1");
 
@@ -5536,8 +5532,7 @@ exit 1"#
                 None,
             )
             .await
-            .err()
-            .expect("provider errors are returned without recovery");
+            .expect_err("provider errors are returned without recovery");
             assert!(error.contains(provider_error), "{error}");
             assert_eq!(std::fs::read_to_string(p.parent().unwrap().join("count")).unwrap().trim(), "1");
         }

@@ -2584,7 +2584,10 @@ impl council::Host for RealHost {
         // first in the council, which takes it up when it is back.
         let cloud_helper = focused.then(|| {
             let now = store::now_ms();
-            let cloud = || members.iter().filter(|id| agents::by_id(id).is_some_and(|a| !agents::is_local(a)));
+            let cloud = || members.iter().filter(|id| {
+                agents::by_id(id).is_some_and(|a| !agents::is_local(a))
+                    && !crate::switched::is_off(self.store.dir(), &self.conversation, id)
+            });
             cloud().find(|id| self.bench.until(id, now).is_none()).or_else(|| cloud().next()).cloned()
         }).flatten();
         let mut system = if focused {

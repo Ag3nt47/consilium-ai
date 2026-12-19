@@ -839,10 +839,8 @@ impl PeerState {
             .map(Duration::from_millis)
             .filter(|age| *age <= crate::hivemind_status::PEER_FRESH)
             .and_then(|age| received.checked_sub(age))
-            .and_then(|sent| {
-                crate::hivemind_status::State::parse(payload.get("busy"))
-                    .map(|state| (state, sent))
-            });
+            .zip(crate::hivemind_status::State::parse(payload.get("busy")))
+            .map(|(sent, state)| (state, sent));
     }
 
     fn visible_work_activities(&self, now: Instant) -> Vec<crate::engine::AgentActivity> {
@@ -3190,8 +3188,9 @@ impl Link {
 
 /// Test-only pause between `ledger.commit` and dispatch, so a test can hold the commit winner there.
 #[cfg(test)]
-static RECEIVE_PAUSE: std::sync::Mutex<Option<(usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> =
-    std::sync::Mutex::new(None);
+type ReceivePause = (usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+#[cfg(test)]
+static RECEIVE_PAUSE: std::sync::Mutex<Option<ReceivePause>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 fn receive_pause(owner: usize, packet: &PeerPacket) {
@@ -5663,8 +5662,7 @@ mod rejection_tests {
 
     #[test]
     fn rejections_are_counted_and_logged_once_per_reason_per_session() {
-        let mut s = PeerState::default();
-        s.generation = 7;
+        let mut s = PeerState { generation: 7, ..Default::default() };
         assert!(s.record_rejection(7, "peer packet timestamp is too far in the future", 60_000));
         assert!(!s.record_rejection(7, "peer packet timestamp is too far in the future", 60_001));
         assert!(s.record_rejection(7, "peer packet authentication failed", 0));
@@ -5677,8 +5675,7 @@ mod rejection_tests {
 
     #[test]
     fn a_stale_session_cannot_record_rejections() {
-        let mut s = PeerState::default();
-        s.generation = 2;
+        let mut s = PeerState { generation: 2, ..Default::default() };
         assert!(!s.record_rejection(1, "peer packet is outside the freshness window", -400_000));
         assert_eq!(s.rejected, 0);
         assert_eq!(s.clock_gap_ms, None);

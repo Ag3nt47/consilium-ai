@@ -1539,6 +1539,7 @@ mod tests {
         ci_wait_error: Option<String>,
         off_locals: Mutex<HashSet<String>>,
         power_results: HashMap<String, Result<(), String>>,
+        #[allow(clippy::type_complexity)]
         power_hook: Option<Box<dyn Fn(&str) + Send + Sync>>,
         power_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         power_log: Mutex<Vec<String>>,
@@ -2568,7 +2569,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!running.is_finished(), "the turn closed while its stand-in was starting");
         release.notify_one();
-        let _ = tokio::time::timeout(Duration::from_secs(10), running).await.expect("the turn ends").expect("the turn task");
+        tokio::time::timeout(Duration::from_secs(10), running).await.expect("the turn ends").expect("the turn task");
         assert_eq!(said(&store.load(&c).unwrap()), [(top.id.to_string(), "local here".to_string())]);
     }
 

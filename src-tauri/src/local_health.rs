@@ -568,7 +568,7 @@ pub async fn cleanup(data: &Path, busy: &[String]) -> Cleaned {
             }
         }
     }
-    cleaned.unused_models.sort_by(|a, b| b.1.cmp(&a.1));
+    cleaned.unused_models.sort_by_key(|model| std::cmp::Reverse(model.1));
 
     // Consilium's own leftovers on disk.
     let folder = data.to_path_buf();

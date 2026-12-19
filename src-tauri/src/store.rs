@@ -1475,8 +1475,8 @@ mod tests {
                 }).unwrap()
         };
         let results = std::thread::scope(|scope| {
-            let first = scope.spawn(&import);
-            let second = scope.spawn(&import);
+            let first = scope.spawn(import);
+            let second = scope.spawn(import);
             [first.join().unwrap(), second.join().unwrap()]
         });
         assert_eq!(results.iter().filter(|result| matches!(result, ImportResult::Inserted(_))).count(), 1);
@@ -1848,7 +1848,7 @@ mod tests {
         // A directory at the log path makes remove_file fail consistently on every supported OS.
         fs::create_dir(&log).unwrap();
 
-        let error = store.delete_many(&[conversation.id.clone()]).unwrap_err();
+        let error = store.delete_many(std::slice::from_ref(&conversation.id)).unwrap_err();
         assert!(error.contains(&format!("{}.jsonl", conversation.id)), "{error}");
         assert!(
             store.meta_path(&conversation.id).exists(),
