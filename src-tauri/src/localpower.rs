@@ -432,7 +432,7 @@ fn available_mb() -> u64 {
 }
 
 /// The biggest apps by memory, with their size, for the "close something first" note.
-fn top_apps(limit: usize) -> Vec<String> {
+pub(crate) fn top_apps(limit: usize) -> Vec<String> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     let Ok(mut sys) = System::new() else { return Vec::new() };
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_memory());
@@ -672,6 +672,12 @@ fn spawn_into(power: &mut Power, id: &str, cancel: &AtomicBool, launcher: &Launc
     Ok(())
 }
 
+/// The servers Consilium started, each as the models that use it, split into those with a model
+/// at work and those that are idle. Only the idle ones may be stopped to make room.
+fn split_at_work(servers: Vec<Vec<String>>, at_work: &dyn Fn(&str) -> bool) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+    servers.into_iter().partition(|users| users.iter().any(|user| at_work(user)))
+}
+
 /// Turns a local model on: frees room if needed, starts its server and waits for it to answer.
 /// With `force`, it starts even when memory still looks short after freeing what it safely can.
 pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
@@ -728,6 +734,12 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
         let others: Vec<Vec<String>> = with_power(|power| {
             power.servers.iter().filter(|(k, s)| **k != key && s.child.is_some()).map(|(_, s)| s.users.clone()).collect()
         });
+        // A server whose model is answering, in any conversation, is not one to make room with.
+        let (at_work, others) = split_at_work(others, &|user| crate::auto_power::global().is_busy(user));
+        let name_of = |u: &String| crate::agents::by_id(u).map(|a| a.name.to_string()).unwrap_or_else(|| u.clone());
+        for users in &at_work {
+            freed.push(format!("Left {} on: it is answering right now", users.iter().map(name_of).collect::<Vec<_>>().join(" and ")));
+        }
         for users in others {
             if avail >= need {
                 break;
@@ -1210,5 +1222,20 @@ mod tests {
         assert!(!trusted_launcher(&script), "not executable");
         assert!(!trusted_launcher(Path::new("relative/qwen-server")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_is_never_made_with_a_server_whose_model_is_answering() {
+        let servers = vec![vec!["qwen".to_string()], vec!["llama".to_string(), "phi".to_string()], vec!["gemma".to_string()]];
+        let (at_work, idle) = split_at_work(servers.clone(), &|id| id == "phi");
+        assert_eq!(at_work, [vec!["llama".to_string(), "phi".to_string()]], "one model at work keeps the server it shares");
+        assert_eq!(idle, [vec!["qwen".to_string()], vec!["gemma".to_string()]]);
+        // The same register that every answer in the app holds while it runs.
+        let answering = crate::auto_power::global().busy("power-test-qwen");
+        let (at_work, _) = split_at_work(vec![vec!["power-test-qwen".to_string()]], &|id| crate::auto_power::global().is_busy(id));
+        assert_eq!(at_work.len(), 1);
+        drop(answering);
+        let (at_work, idle) = split_at_work(vec![vec!["power-test-qwen".to_string()]], &|id| crate::auto_power::global().is_busy(id));
+        assert!(at_work.is_empty() && idle.len() == 1);
     }
 }

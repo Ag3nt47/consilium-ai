@@ -74,6 +74,11 @@ pub struct Council {
     /// resuming after (see `autoinstall`). On by default, including for existing installs.
     #[serde(default = "yes")]
     pub auto_install_updates: bool,
+    /// Local models get short instructions, the current request restated last, and a check that
+    /// sends a drifting reply back once (see `local_focus`). On by default, including for
+    /// existing installs.
+    #[serde(default = "yes")]
+    pub local_focus: bool,
 }
 
 impl Council {
@@ -112,6 +117,7 @@ impl Default for Council {
             isolate_agents: false,
             auto_run_commands: false,
             auto_install_updates: true,
+            local_focus: true,
         }
     }
 }
@@ -334,6 +340,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.auto_install_updates = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_local_focus(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.local_focus = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from "react";
-import type { AgentInfo } from "./api";
+import type { AgentInfo, ScoutCandidate, ScoutReport } from "./api";
 import { wrappedFocusIndex } from "./feature-request.mjs";
 import { isLocalOffline } from "./localpower";
 
@@ -18,19 +18,62 @@ export function orderLocalAis(agents: AgentInfo[], favorite: string | null, orde
   return [...prioritized, ...remaining.values()];
 }
 
-export function LocalAiPreferences({ agents, favorite, order, customOrder, onSave, onClose }: {
+const FIT_LABEL: Record<ScoutCandidate["fit"], string> = {
+  comfortable: "Fits well",
+  tight: "Fits, tight",
+  too_big: "Too big",
+  not_for_chat: "Not for chat",
+};
+
+const gigabytes = (mb: number) => `${(mb / 1024).toFixed(1)} GB`;
+
+export function LocalAiPreferences({ agents, favorite, order, customOrder, onSave, onScout, onAdopt, onClose }: {
   agents: AgentInfo[];
   favorite: string | null;
   order: string[];
   customOrder: boolean;
   onSave: (favorite: string | null, order: string[]) => Promise<void>;
+  /** Ranks the models installed on this computer, including those not in the council. */
+  onScout: () => Promise<ScoutReport>;
+  /** Makes an installed model the favourite, adding it to the council if needed. */
+  onAdopt: (model: string) => Promise<void>;
   onClose: () => void;
 }) {
   const title = useId();
   const dialog = useRef<HTMLDivElement>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [scouting, setScouting] = useState(false);
+  const [report, setReport] = useState<ScoutReport | null>(null);
   const ids = agents.map((agent) => agent.id);
+
+  async function scout() {
+    if (scouting || saving) return;
+    setScouting(true);
+    setError("");
+    try {
+      setReport(await onScout());
+    } catch (error) {
+      setReport(null);
+      setError(`Couldn't scan this computer's models: ${error}`);
+    } finally {
+      setScouting(false);
+    }
+  }
+
+  async function adopt(model: string) {
+    if (saving || scouting) return;
+    setSaving(true);
+    setError("");
+    try {
+      await onAdopt(model);
+      setReport(await onScout());
+    } catch (error) {
+      setError(`Couldn't make ${model} the favorite: ${error}`);
+    } finally {
+      setSaving(false);
+    }
+  }
 
   async function save(nextFavorite: string | null, nextOrder: string[]) {
     if (saving) return;
@@ -93,7 +136,7 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
       >
         <h2 id={title}>Local AIs</h2>
         <p className="muted small">
-          Available local AIs are tried in backup order. Your favorite always stays first; reorder the remaining backups.
+          Available local AIs are tried in backup order. Your favorite always stays first and carries a gold star on its Council box: it is started first when the cloud AIs run out or a local AI is called for. Reorder the remaining backups.
         </p>
         {agents.length ? (
           <ol className="local-ai-order" role="list" aria-label="Local AI backup order">
@@ -146,6 +189,61 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
         ) : (
           <p className="muted small">Add a local AI to the Council to set its backup position.</p>
         )}
+        <div className="local-ai-scout">
+          <div className="local-ai-scout-head">
+            <strong>Best model for this computer</strong>
+            <button type="button" className="btn ghost small-btn" aria-disabled={scouting || saving} onClick={() => void scout()}>
+              {scouting ? "Scanning…" : report ? "Scan again" : "Scan installed models"}
+            </button>
+          </div>
+          {!report && !scouting && (
+            <p className="muted small">
+              Checks every model Ollama has on this computer, including ones never added to the Council, against its memory and processor.
+            </p>
+          )}
+          {report && (
+            <>
+              <p className="small" role="status">{report.summary}</p>
+              {report.candidates.length > 0 && (
+                <ol className="local-ai-scout-list" role="list" aria-label="Installed models, best first">
+                  {report.candidates.slice(0, 8).map((candidate) => {
+                    const usable = candidate.fit === "comfortable" || candidate.fit === "tight";
+                    const isFavorite = candidate.agent !== null && candidate.agent === favorite;
+                    return (
+                      <li key={candidate.model} className={`local-ai-scout-row fit-${candidate.fit}${candidate.model === report.best ? " is-best" : ""}`}>
+                        <span className="local-ai-scout-name">
+                          <strong>{candidate.model}</strong>
+                          <small className="local-ai-scout-fit">{FIT_LABEL[candidate.fit]}</small>
+                          {candidate.model === report.best && <small className="local-ai-scout-best">Best fit</small>}
+                          {usable && !candidate.in_council && <small className="muted">Not in the Council</small>}
+                        </span>
+                        <small className="muted local-ai-scout-why" title={`File ${gigabytes(candidate.size_mb)}; needs about ${gigabytes(candidate.needs_mb)}`}>{candidate.why}</small>
+                        {usable && (
+                          isFavorite ? (
+                            <span className="local-ai-scout-current"><span className="agent-favorite-star" aria-hidden="true">{"\u2605"}</span> Favorite</span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn ghost small-btn"
+                              aria-disabled={saving || scouting}
+                              title={candidate.in_council ? `Make ${candidate.model} the favorite` : `Add ${candidate.model} to the Council and make it the favorite`}
+                              onClick={() => void adopt(candidate.model)}
+                            >
+                              {candidate.in_council ? "Make favorite" : "Add as favorite"}
+                            </button>
+                          )
+                        )}
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
+              <p className="muted small">
+                An estimate from each model's size against {gigabytes(report.machine.total_memory_mb)} of memory and {report.machine.cores} processor cores. A graphics card is not measured.
+              </p>
+            </>
+          )}
+        </div>
         {error && <p className="error small" role="alert">{error}</p>}
         {saving && <span className="visually-hidden" role="status">Saving local AI preferences…</span>}
         <div className="row end">

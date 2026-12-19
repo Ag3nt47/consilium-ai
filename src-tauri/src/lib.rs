@@ -30,6 +30,9 @@ mod follow;
 mod link;
 mod lan_notes;
 mod live_turns;
+mod local_focus;
+mod local_health;
+mod local_scout;
 mod localpower;
 mod liveui;
 mod ui_request;
@@ -569,6 +572,11 @@ fn switched_off(state: State<AppState>, conversation: String) -> Vec<String> {
 #[tauri::command]
 fn set_auto_run_commands(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_auto_run_commands(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_local_focus(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_focus(on).map(|_| ())
 }
 
 #[tauri::command]
@@ -1580,6 +1588,19 @@ async fn probe_strata(base_url: Option<String>) -> Result<Vec<strata::StrataMode
 fn import_ollama_model(model: ollama::OllamaTagModel, base_url: Option<String>) -> Result<String, String> {
     let custom = ollama::to_custom_ai(&model, base_url.as_deref())?;
     customai::add(&custom.name, &custom.base_url, &custom.model, custom.local)
+}
+
+/// Ranks every model Ollama has installed for this computer, including those not in the council.
+#[tauri::command]
+async fn scout_local_models(state: State<'_, AppState>, base_url: Option<String>) -> Result<local_scout::Report, String> {
+    let members = state.engine.config.get().members;
+    local_scout::scan(base_url.as_deref(), &members).await
+}
+
+/// Makes an installed Ollama model the favourite local AI, adding it to the council if needed.
+#[tauri::command]
+async fn adopt_local_model(state: State<'_, AppState>, model: String, base_url: Option<String>) -> Result<String, String> {
+    local_scout::adopt(&state.engine.config, &model, base_url.as_deref()).await
 }
 
 /// Local-model placement metadata without API keys or endpoint addresses.
@@ -2788,6 +2809,8 @@ pub fn run() {
             probe_ollama,
             probe_strata,
             import_ollama_model,
+            scout_local_models,
+            adopt_local_model,
             get_local_models,
             set_local_model_host,
             system_pressure,
@@ -2838,6 +2861,7 @@ pub fn run() {
             switched_off,
             set_isolate_agents,
             set_auto_run_commands,
+            set_local_focus,
             set_auto_install_updates,
             stress_test_link,
             release_check_requested,

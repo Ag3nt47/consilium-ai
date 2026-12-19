@@ -42,6 +42,46 @@ library on every start, so it is replaced on update. Add new findings to
 - Models on a data drive: set `OLLAMA_MODELS` (this PC: `D:\Ollama\models`) before `ollama pull`.
 - A 7-8B model on a small GPU handles small, well-defined edits; give it focused tasks and point
   it at the runbooks in this library.
+- **A local model wanders: it reads the whole project, repeats a command, asks questions it
+  could answer itself, or writes a plan and does nothing.** A small model loses the request in a
+  long prompt. With **Settings → Keep local AIs on the request** (on by default) it gets short
+  instructions with the request restated last, and a reply that drifts is sent back to it once
+  with the reason. Code: `local_focus.rs` (`focus`, `Focus::review`, `Drift::correction`). For
+  work with nobody watching, also turn on Auto-run for the chat: without it every command box
+  waits for a Run click.
+- **"[Consilium focus] 1 command above was not run".** The second try still only looked around
+  (the same command again, a sweep of the whole project, or more than six read-only commands
+  with nothing changed), so the command is shown as text and not run. Send any message to let
+  the AI keep looking, or name the file it should work on. Code: `local_focus.rs` `hold`.
+- **A line starting `BEYOND:` in a local AI's reply.** It is saying the task needs something it
+  cannot do (the internet, a missing tool, more than it can work out). Consilium hands that task
+  to a cloud AI of the council with the reason, or marks it blocked when the council has none,
+  and the local AI takes the next task. Code: `local_focus.rs` `hand_over`.
+- **A "Local AI check" note after a local model failed.** Consilium checked it step by step
+  (Ollama installed, server answering, model present, memory, disk) and lists the fix for each
+  problem. Any council member can then write a line of its own: `LOCAL_AI: check @id` (asks the
+  model a test question to prove it runs), `LOCAL_AI: start @id`, `LOCAL_AI: force @id` (start
+  even when memory is short), `LOCAL_AI: stop @id`, `LOCAL_AI: cleanup` (frees memory held by
+  idle local models; never closes apps or deletes models). Code: `local_health.rs`.
+- **"… is answering right now, so it was left on" or "On and idle, but switched on by a person
+  or a council member, so left on".** A stop or clean-up never touches a model that is
+  answering in any conversation, and a clean-up switches off only the models Consilium started
+  by itself. To free the memory of one a person switched on, write `LOCAL_AI: stop @id` once it
+  has answered. Code: `local_health.rs` `answering`, `cleanup`.
+- **Which local model should be the favourite?** Sidebar → **Local AIs** → **Scan installed
+  models** ranks every model Ollama has, including ones never added to the Council, for this
+  computer's memory and processor cores. It does not measure the graphics card, so with a large
+  one a bigger model than its pick may also run well. The favourite has a gold star beside its
+  status dot and is started first when the cloud AIs run out. Code: `local_scout.rs`.
+- The `kit-*` runbooks in this library (finding code, changing files, running tests, Git, GitHub,
+  debugging, packages, fixing a failed build, calculating, starting a project, web resources,
+  the toolbox) ship with Consilium and are replaced on update; put your own runbooks under
+  other names. The same goes for the scripts in its `tools` folder.
+- **A local AI should check the project or GitHub with one command.** The `tools` folder of this
+  library holds `repo-status`, `ci-status`, `project-check`, `tool-check` and `edit-file`, each as
+  a `.sh` (Linux, macOS) and a `.ps1` (Windows). `kit-toolbox.md` has the exact commands.
+  `ci-status` needs the GitHub CLI signed in (`gh auth login`, by the human). Code: `skills.rs`
+  `TOOLS`, `tool_command`.
 
 ## Turns and auto-run
 - **The chat stops: no AI answers, the human's messages are not even saved, the turn stays open

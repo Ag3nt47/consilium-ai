@@ -7,12 +7,14 @@
 // state; `settings=1` opens Settings; `long=5000` puts that many invented earlier messages in
 // front of the script, to check a conversation the size a council reaches after days of work.
 // Nothing here touches the network or real conversations.
-import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
 // `scene=build` swaps in a six-AI council building an app together (the README's animated demo).
-export const demoScene = params.get("scene") === "build" ? "build" : "default";
+// scene=local is the same stepped scene as scene=build with a different cast and script.
+const isLocalScene = params.get("scene") === "local";
+export const demoScene = params.get("scene") === "build" || isLocalScene ? "build" : "default";
 export const demoStep = Math.max(0, Math.min(demoScene === "build" ? 99 : 5, Number(params.get("step") ?? 99)));
 export const demoSettings = params.get("settings") === "1";
 export const demoTheme = params.get("theme");
@@ -166,16 +168,22 @@ const demoBoard: TaskBoard = {
 // ---- scene=build: six AIs planning, splitting and shipping an app together ----------------------
 const BUILD = "00000000-0000-4000-8000-000000000010";
 const u = (pct: number, week: number) => ({ remaining_percent: Math.min(pct, week), windows: [{ label: "5-hour limit", remaining_percent: pct }, { label: "Weekly limit", remaining_percent: week }] });
-const buildAgents: AgentInfo[] = [
+const buildAgents: AgentInfo[] = isLocalScene ? [
+  { ...agents[0], usage: u(81, 90) },
+  { ...agents[1], available: true, signed_in: true, hint: "", usage: u(76, 64) },
+  { id: "qwen", name: "Qwen Coder", company: "Alibaba · Ollama", member: true, access: "edit", transport: "openai-compatible", custom: true, local_model: true, local_power: "on", tool: "Ollama", available: true, signed_in: true, version: "qwen2.5-coder:7b", path: "http://localhost:11434/v1", usage: null, hint: "" },
+] : [
   { ...agents[0], usage: u(81, 90) },
   { ...agents[1], available: true, signed_in: true, hint: "", usage: u(76, 64) },
   { ...agents[2], member: true, available: true, signed_in: true, tool: "Antigravity CLI", version: "agy", path: "agy", hint: "", usage: u(69, 85) },
   { id: "grok", name: "Grok", company: "xAI", member: true, access: "edit", transport: "api", custom: false, tool: "xAI API", available: true, signed_in: true, version: "grok-4", path: null, usage: u(88, 93), hint: "" },
   { id: "deepseek", name: "DeepSeek", company: "DeepSeek", member: true, access: "edit", transport: "api", custom: false, tool: "DeepSeek API", available: true, signed_in: true, version: "deepseek-reasoner", path: null, usage: u(95, 97), hint: "" },
-  { id: "llama", name: "Llama 3", company: "Meta · Ollama", member: true, access: "edit", transport: "openai-compatible", custom: true, tool: "Ollama (Computer B)", available: true, signed_in: true, version: "llama3.1:8b", path: "http://localhost:11434/v1", usage: null, hint: "" },
+  { id: "llama", name: "Llama 3", company: "Meta · Ollama", member: true, access: "edit", transport: "openai-compatible", custom: true, local_model: true, local_power: "on", tool: "Ollama (Computer B)", available: true, signed_in: true, version: "llama3.1:8b", path: "http://localhost:11434/v1", usage: null, hint: "" },
 ];
 const buildConversations: Conversation[] = [
-  { id: BUILD, title: "Fieldline v1: plan, build, ship", created: T0, updated: T0 + 95 * 60e3, workspace: "/projects/fieldline" },
+  isLocalScene
+    ? { id: BUILD, title: "Pager: show the last page", created: T0, updated: T0 + 6 * 60e3, workspace: "/projects/trailhead" }
+    : { id: BUILD, title: "Fieldline v1: plan, build, ship", created: T0, updated: T0 + 95 * 60e3, workspace: "/projects/fieldline" },
   ...conversations.map((c) => ({ ...c, id: c.id, updated: c.updated - 864e5 })),
 ];
 const tok = (i: number, o: number) => ({ input_tokens: i, output_tokens: o, cache_read_tokens: 0, cache_creation_tokens: 0, thinking_tokens: 0, total_tokens: i + o });
@@ -194,8 +202,28 @@ const bev = (sender: string, text: string, minutes: number, kind: ChatEvent["kin
   seen,
   usage: kind === "message" && sender !== "human" ? tok(1800 + text.length * 3, 200 + text.length) : null,
 });
-const ALL = ["gpt", "claude", "gemini", "grok", "deepseek", "llama"];
-const buildScript: ChatEvent[] = [
+const ALL = isLocalScene ? ["gpt", "claude", "qwen"] : ["gpt", "claude", "gemini", "grok", "deepseek", "llama"];
+// scene=local: a local model kept on the request. It works through command boxes, each result
+// comes back as a message, and the task it cannot do goes to a cloud AI.
+const ran = (from: string, index: number, seconds: string, output: string, minutes: number) =>
+  bev("human", `Ran command from Qwen Coder's message (exit 0, succeeded, ${seconds} s):\n\`\`\`text\n${output}\n\`\`\`\n(command ref ${from}#${index})`, minutes);
+function localScript(): ChatEvent[] {
+  const ask = bev("human", "@qwen Fix the off-by-one error in src/pager.rs so the last page is shown. Then carry on through the task list on your own.", 0.1, "message", ["qwen"]);
+  const find = bev("qwen", "TASK: take #1\n```bash\ngrep -n \"pages - 1\" src/pager.rs\n```", 0.4);
+  const found = ran(find.id, 0, "0.1", "44:    let last = pages - 1;", 0.5);
+  const fix = bev("qwen", "Line 44 stops one page early.\n```bash\nsed -i.bak '44s/pages - 1/pages/' src/pager.rs && rm src/pager.rs.bak\n```", 0.9);
+  const fixed = ran(fix.id, 0, "0.1", "(no output)", 1.0);
+  const test = bev("qwen", "```bash\ncargo test pager 2>&1 | tail -5\n```", 1.3);
+  const tested = ran(test.id, 0, "8.4", "test pager::tests::empty_list_has_one_page ... ok\ntest pager::tests::last_page_is_shown ... ok\ntest pager::tests::pages_round_up ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored", 1.5);
+  return [
+    ask, find, found, fix, fixed, test, tested,
+    bev("qwen", "Changed `pages - 1` to `pages` on line 44 of `src/pager.rs`. `cargo test pager`: 3 passed.\nTASK: done #1\nBEYOND: #2 - publishing the release notes needs the internet\nTASK: hand #2 to @gpt\n@gpt #2 is beyond a local model (publishing the release notes needs the internet). It is yours when you can take it.\nTASK: take #3", 1.9, "message", ["gpt"]),
+    bev("consilium", "Qwen Coder finished #1, handed #2 to ChatGPT and took #3.", 2.0, "system"),
+    bev("gpt", "Taking #2. The 1.4.2 release notes are published: \"The pager now shows the last page.\"\nTASK: done #2", 3.2),
+    bev("qwen", "```bash\ncargo test pager::tests::empty_list 2>&1 | tail -3\n```", 3.6),
+  ];
+}
+const buildScript: ChatEvent[] = isLocalScene ? localScript() : [
   bev("human", "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app, a REST API and Stripe billing. Plan it, split the work between you, and ship v1 behind green CI.", 0.1, "message", ALL),
   bev("claude", "", 0.2, "seen", [], ["build-101"]),
   bev("claude", "Plan: one monorepo, six tracks, one git worktree each. Nothing merges to main without CI passing on macOS, Windows and Linux.\n\n- **API + data model** (Rust/axum, Postgres): me\n- **Web dashboard**: @gpt\n- **Mobile app** (Expo, offline-first): @gemini\n- **Billing** (Stripe): @grok\n- **Scheduling + route optimizer**: @deepseek\n- **Seed data + API docs**, local only: @llama\n\nTASK: take API and data model", 1.5),
@@ -219,10 +247,14 @@ function buildState(step: number): { events: ChatEvent[]; thinking: string | nul
   const end = n === 0 ? 0 : buildMsgIdx[n - 1] + 1;
   const events = buildScript.slice(0, end + (buildScript[end]?.kind === "seen" ? 1 : 0));
   const next = buildScript[buildMsgIdx[n]];
-  return { events, thinking: n > 0 && next && next.sender !== "consilium" ? next.sender : null };
+  return { events, thinking: n > 0 && next && next.sender !== "consilium" && next.sender !== "human" ? next.sender : null };
 }
 // Task board follows the conversation: claimed when its owner says so, done when merged.
-const buildTasks: [string, string, number, number][] = [
+const buildTasks: [string, string, number, number][] = isLocalScene ? [
+  ["Fix the pager's last page", "qwen", 2, 8],
+  ["Publish the 1.4.2 release notes", "gpt", 8, 10],
+  ["Add a test for an empty list", "qwen", 8, 99],
+] : [
   ["API and data model", "claude", 2, 8],
   ["Web dashboard", "gpt", 3, 12],
   ["Mobile app", "gemini", 4, 12],
@@ -231,7 +263,7 @@ const buildTasks: [string, string, number, number][] = [
   ["Seed data and API docs", "llama", 7, 12],
 ];
 function buildBoard(step: number): TaskBoard {
-  const shown = step >= 2 ? buildTasks : [];
+  const shown = step >= (isLocalScene ? 1 : 2) ? buildTasks : [];
   return {
     next: shown.length + 1,
     tasks: shown.map(([title, owner, take, done], i) => ({
@@ -293,7 +325,9 @@ let demoLocalModels = [
   { id: "qwen", name: "Qwen", model: "qwen2.5-coder:3b", runner: "ollama", host: null as string | null },
 ];
 
-let demoLocalAiPreferences: Pick<Council, "local_ai_favorite" | "local_ai_fallback_order"> = {};
+// In the stepped scenes the local model is the favourite, so its gold star shows.
+let demoLocalAiPreferences: Pick<Council, "local_ai_favorite" | "local_ai_fallback_order"> =
+  isLocalScene ? { local_ai_favorite: "qwen" } : demoScene === "build" ? { local_ai_favorite: "llama" } : {};
 
 function demoCouncil(): Council {
   return {
@@ -474,6 +508,7 @@ export const demoApi = {
   setAutoContinue: async () => undefined,
   setIsolateAgents: async () => undefined,
   setAutoRunCommands: async () => undefined,
+  setLocalFocus: async () => undefined,
   agentBranches: async () => [],
   mergeAgentBranch: async () => "0000000",
   discardAgentBranch: async () => undefined,
@@ -640,6 +675,23 @@ export const demoApi = {
   probeOllama: async () => [],
   probeStrata: async () => [],
   importOllamaModel: async () => "llama",
+  scoutLocalModels: async (): Promise<ScoutReport> => ({
+    machine: { total_memory_mb: 16384, available_memory_mb: 9200, cores: 8 },
+    budget_mb: 13108,
+    best: "qwen2.5-coder:7b",
+    unused: 2,
+    summary: "qwen2.5-coder:7b is the best fit for this computer (16.0 GB of memory, 8 processor cores). 7.6 billion parameters, needs about 6.4 GB; trained for code; fits with room to spare. It is installed but has never been added to the council.",
+    candidates: [
+      { model: "qwen2.5-coder:7b", name: "Qwen2.5-coder", agent: null, in_council: false, size_mb: 4813, needs_mb: 6558, parameters_b: 7.6, coder: true, fit: "comfortable", score: 372, why: "7.6 billion parameters, needs about 6.4 GB; trained for code; fits with room to spare." },
+      { model: "llama3.1:8b", name: "Llama3.1", agent: "llama", in_council: true, size_mb: 5018, needs_mb: 6794, parameters_b: 8, coder: false, fit: "comfortable", score: 326, why: "8.0 billion parameters, needs about 6.6 GB; fits with room to spare." },
+      { model: "qwen2.5-coder:32b", name: "Qwen2.5-coder", agent: null, in_council: false, size_mb: 20378, needs_mb: 24458, parameters_b: 32.8, coder: true, fit: "too_big", score: 0, why: "Too big for this computer: it needs about 23.9 GB and 12.8 GB can be spared of the 16.0 GB installed." },
+    ],
+  }),
+  adoptLocalModel: async (model: string) => {
+    const id = model.startsWith("llama") ? "llama" : "qwen";
+    demoLocalAiPreferences = { ...demoLocalAiPreferences, local_ai_favorite: id };
+    return id;
+  },
   localModels: async () => demoLocalModels.map((model) => ({ ...model })),
   setLocalModelHost: async (id: string, host: string | null) => {
     demoLocalModels = demoLocalModels.map((model) => model.id === id ? { ...model, host } : model);
@@ -695,4 +747,4 @@ export const demoTurn: TurnState | null = activeState.thinking
   ? { conversation: ACTIVE_CONV, state: "running", agent: activeState.thinking, round: isBuild ? 1 : demoStep >= 3 ? 2 : 1, rounds: isBuild ? 1 : 3 }
   : null;
 
-export const demoDraft = demoStep !== 0 ? "" : isBuild ? "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app…" : demoStep === 0 ? "Our image service re-renders thumbnails on every request and p95 latency is 900 ms…" : "";
+export const demoDraft = demoStep !== 0 ? "" : isLocalScene ? "@qwen Fix the off-by-one error in src/pager.rs so the last page is shown…" : isBuild ? "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app…" : demoStep === 0 ? "Our image service re-renders thumbnails on every request and p95 latency is 900 ms…" : "";

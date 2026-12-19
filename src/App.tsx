@@ -1563,11 +1563,21 @@ function AgentDot({
       className={`agent agent-${agent.id}${exhausted ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
     >
-      <span className={`dot ${dotClass}`} />
+      {localPriority?.favorite ? (
+        // The favourite local AI's gold star sits in the gap beside the dot, so the name keeps
+        // its room. It is beside the dot, not inside it, so it stays still while the dot pulses.
+        <span className="dot-slot">
+          <span className={`dot ${dotClass}`} />
+          <span className="agent-favorite-star" aria-hidden="true" title="Favorite local AI: started first when the cloud AIs run out or a local AI is called for">{"\u2605"}</span>
+        </span>
+      ) : (
+        <span className={`dot ${dotClass}`} />
+      )}
       <span className="agent-name">
         {localPriority && (
           <span className="agent-local-priority" title={`Backup position ${localPriority.position}${localPriority.favorite ? " · Favorite" : ""}`}>
-            <span aria-hidden="true">{localPriority.favorite ? "\u2605 " : ""}#{localPriority.position}</span>
+            {/* The favourite is always first, so its star says it; the others show their place. */}
+            {!localPriority.favorite && <span aria-hidden="true">#{localPriority.position}</span>}
             <span className="visually-hidden">{localPriority.favorite ? "Favorite. " : ""}Backup position {localPriority.position}. </span>
           </span>
         )}
@@ -3380,6 +3390,18 @@ export default function App() {
     } : next);
   }
 
+  async function adoptLocalModel(model: string) {
+    try {
+      await api.adoptLocalModel(model);
+    } finally {
+      // A step that failed late may still have added the model, so what is shown is read again
+      // either way.
+      localAiPreferencesRevision.current += 1;
+      refreshAgents();
+      setCouncil(await api.getCouncil());
+    }
+  }
+
   function closeLocalAiPreferences() {
     setShowLocalAiPreferences(false);
     localAiPreferencesTrigger.current?.focus();
@@ -5076,7 +5098,7 @@ export default function App() {
             );
           })}
           </div>
-          {orderedLocalAis.length > 0 && (
+          {council && (
             <button
               type="button"
               className="link local-ai-preferences-trigger"
@@ -5974,6 +5996,8 @@ export default function App() {
           order={localAiOrder}
           customOrder={localAiOrder.length > 0}
           onSave={saveLocalAiPreferences}
+          onScout={() => api.scoutLocalModels()}
+          onAdopt={adoptLocalModel}
           onClose={closeLocalAiPreferences}
         />
       )}
@@ -6145,6 +6169,21 @@ export default function App() {
             <p className="muted small">
               {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
               Commands that need admin rights or install software, and ones Consilium refuses, still ask.
+            </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.local_focus ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setLocalFocus(on).then(() => setCouncil((c) => (c ? { ...c, local_focus: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep local AIs on the request
+            </label>
+            <p className="muted small">
+              A local model gets short instructions built around your latest request. A reply that only looks around the project,
+              repeats a command or hands the work back as questions is sent back to it once; a command that still only looks around is shown but not run.
             </p>
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-council">

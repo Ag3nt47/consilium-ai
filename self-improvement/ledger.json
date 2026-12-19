@@ -18,5 +18,125 @@
     "evidence": "A Claude turn reached the 900-second absolute deadline despite producing a tool result about three minutes before expiry; the generic timeout discarded the activity context.",
     "found": "2026-11-24",
     "fix": "PR #322 uses a 900-second inactivity budget renewed only by recognized provider activity, retains a 3600-second cap per CLI invocation and Stop cleanup, and reports the last activity. Four policy tests and six native fixtures cover the runner; an independent saturated-output harness verifies immediate expiry. Peer-approved and merged to main as dc70529 on 2026-11-24 after all nine checks passed, including Windows, macOS and Linux Rust tests and Clippy. Installed verification awaits the coordinated desktop update."
+  },
+  {
+    "id": "local-cleanup-stops-busy-model",
+    "status": "fixed",
+    "severity": "high",
+    "source": "bug-performance-review",
+    "title": "LOCAL_AI clean-up or stop could switch off a local model answering in another conversation",
+    "evidence": "local_health asked only the current turn's list of answering AIs, and clean-up also switched off models a person had switched on.",
+    "found": "2026-12-19",
+    "fix": "Every switch-off asks auto_power::Registry::is_busy, which covers all conversations. Clean-up switches off only models Consilium started by itself (release_if_idle) and lists the rest with their stop line. Unit test local_health::a_model_at_work_is_left_alone_and_stop_ends_the_lines. Not yet tried on an installed build."
+  },
+  {
+    "id": "local-late-note-revives-conversation",
+    "status": "fixed",
+    "severity": "medium",
+    "source": "bug-performance-review",
+    "title": "A note from a local-AI check could recreate a deleted conversation and ignore Stop",
+    "evidence": "The check and the LOCAL_AI directives run beside the turn; store.append creates the log, and cancel was read only before the task started.",
+    "found": "2026-12-19",
+    "fix": "council::late_note posts only while the conversation exists; local_health::act asks before each directive whether the turn was stopped."
+  },
+  {
+    "id": "local-beyond-wrong-task",
+    "status": "fixed",
+    "severity": "medium",
+    "source": "bug-performance-review",
+    "title": "A BEYOND: line could hand over the wrong task, or hand it to a cloud AI that is not set up",
+    "evidence": "hand_over fell back to the model's own task for any request and announced tasks owned by others; cloud_helper did not check agents::installed.",
+    "found": "2026-12-19",
+    "fix": "hand_over moves only a named task that is unowned or the model's own, or the model's task while it works the board; cloud_helper requires an installed cloud AI and runs only when a BEYOND: line is present. Unit tests in local_focus and engine."
+  },
+  {
+    "id": "local-focus-false-drift",
+    "status": "fixed",
+    "severity": "medium",
+    "source": "bug-performance-review",
+    "title": "Focus checks misfired: substring word matches, an edit-then-diff called a repeat, an old request read as the new one",
+    "evidence": "wants_changes matched 'test' in 'latest'; Repeat ignored a change earlier in the same reply; a request of 60 characters or fewer inherited any older long request.",
+    "found": "2026-12-19",
+    "fix": "Whole-word matching with clause-start rules, repeat skipped after a change in the reply, and only the request right before a go-ahead is carried. Unit tests in local_focus."
+  },
+  {
+    "id": "local-scout-adopt-stale-order",
+    "status": "fixed",
+    "severity": "medium",
+    "source": "bug-performance-review",
+    "title": "Add as favorite failed for ever after a local AI was removed, and for model names over 24 characters",
+    "evidence": "local_ai_fallback_order kept removed ids, which set_local_ai_preferences rejects; the generated name could exceed customai::validate's limit.",
+    "found": "2026-12-19",
+    "fix": "adopt filters the order through is_local_id and names the model with free_name. Unit test local_scout::a_model_new_to_the_council_gets_a_name_it_can_be_saved_under."
+  },
+  {
+    "id": "clippy-stable-1-97",
+    "status": "fixed",
+    "severity": "medium",
+    "source": "bug-performance-review",
+    "title": "cargo clippy -D warnings failed on the current stable Rust",
+    "evidence": "Seventeen lints (expect_err, type_complexity, Option::zip, needless struct update and others) on Rust 1.97; CI installs stable.",
+    "found": "2026-12-19",
+    "fix": "Fixed in agents.rs, link.rs, resume.rs, store.rs, council.rs and local_scout.rs; both clippy forms finish clean."
+  },
+  {
+    "id": "local-ai-untested-with-real-model",
+    "status": "open",
+    "severity": "medium",
+    "source": "bug-performance-review",
+    "title": "The local-AI focus, hand-off, scout and check-up have not run against a real model",
+    "evidence": "Built where no Ollama is installed; covered by unit tests and a scripted model server only.",
+    "found": "2026-12-19",
+    "fix": "Try Qwen2.5-Coder 7B and Llama 3.2 on an installed build; tune LOOK_LIMIT, RAMBLE_CHARS and the word lists."
+  },
+  {
+    "id": "local-check-note-one-round-late",
+    "status": "open",
+    "severity": "low",
+    "source": "bug-performance-review",
+    "title": "The Local AI check note reaches the error alarm's helpers one round late",
+    "evidence": "The alarm round's prompts are built before the detached check posts its note.",
+    "found": "2026-12-19",
+    "fix": "Wait a bounded time for the check, or include its findings in the alarm text."
+  },
+  {
+    "id": "per-ask-disk-reads",
+    "status": "open",
+    "severity": "low",
+    "source": "bug-performance-review",
+    "title": "Per-ask disk reads and linear scans on the hot path",
+    "evidence": "skills::index, switched::is_off and customai::load read files on every call; runcmd::handled searches every event per command box; tasks::load and reserve_work take file locks on async threads.",
+    "found": "2026-12-19",
+    "fix": "Cache by modification time or invalidate on write, build the reference set once, and move file locks to spawn_blocking."
+  },
+  {
+    "id": "localpower-turn-on-stops-busy",
+    "status": "fixed",
+    "severity": "medium",
+    "source": "bug-performance-review",
+    "title": "Starting a local model could stop the server of another model that was answering",
+    "evidence": "localpower::turn_on made room by turning off every other server Consilium had started, without asking whether its model was at work.",
+    "found": "2026-12-19",
+    "fix": "turn_on leaves on any server with a model at work (split_at_work, auto_power::is_busy) and reports it. Unit test localpower::room_is_never_made_with_a_server_whose_model_is_answering."
+  },
+  {
+    "id": "bundle-size",
+    "status": "open",
+    "severity": "low",
+    "source": "bug-performance-review",
+    "title": "Main bundle 735 kB and outline worker 3.5 MB",
+    "evidence": "npm run build warns above 500 kB.",
+    "found": "2026-12-19",
+    "fix": "Lazy chunks for Settings, the Local AIs dialog and the outline worker's grammars."
+  },
+  {
+    "id": "dead-modules",
+    "status": "open",
+    "severity": "low",
+    "source": "bug-performance-review",
+    "title": "escalation.rs has no callers and health.rs is not compiled",
+    "evidence": "Found by search in review.",
+    "found": "2026-12-19",
+    "fix": "Wire in or remove, by council decision."
   }
 ]

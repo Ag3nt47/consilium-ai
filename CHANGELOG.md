@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+- Keep local AIs on the request. A local model now gets short instructions built around the
+  newest request, with that request restated last in its prompt. A reply that only looks around
+  the project, repeats a command or hands the work back as questions is sent back to it once; a
+  command that still only looks around is shown but not run. A long plan with no command in it,
+  or the same message sent twice, is sent back the same way. Turn it off in Settings with
+  **Keep local AIs on the request**.
+- Let a local AI pass on a task it cannot do. One line starting `BEYOND:` with the reason hands
+  the task to a cloud AI of the council, which is told why, and the local AI goes on with the
+  next task. With no cloud AI in the council the task is marked blocked with that reason.
+- Ship a starter toolkit for local AIs in the skill library: runbooks with exact commands for
+  finding code, changing files, running tests, Git, fixing a failed build, calculating and
+  generating without the internet, starting a project, and a list of documentation, generator
+  and calculator sites with how to fetch one as text. The runbooks that match the request are
+  named first in a local AI's prompt.
+- Ship a toolbox for local AIs inside Consilium: `repo-status` (branch, uncommitted files, commits
+  not pushed or pulled), `ci-status` (GitHub's checks for a commit, with the end of a failed
+  log), `project-check` (this project's build and test commands), `tool-check` (which developer
+  programs are installed) and `edit-file` (replaces exact text in a file, only when it is found
+  exactly once). Each is one command in a command box, in bash and in PowerShell, and a local
+  AI's prompt gives the exact command for this computer.
+- Add runbooks for GitHub (newest main, branches, pushing, pull requests, reading the checks),
+  debugging, installing packages, and the toolbox itself.
+- Find the best local model for this computer. **Local AIs** in the Council sidebar now scans
+  every model Ollama has installed, including ones never added to the Council, and ranks them
+  against this computer's memory and processor cores. One click adds the best one to the Council
+  and makes it the favourite. The favourite local AI carries a small gold star on its Council
+  box.
+- Tell the Council what ails a local AI. When a local model fails to start or to answer,
+  Consilium checks it step by step (program installed, server answering, model present, memory,
+  disk) and posts a **Local AI check** note with the exact fix for each problem.
+- Let Council members look after local AIs with a line of their own: `LOCAL_AI: check @id` asks
+  the model a test question to prove it runs, `LOCAL_AI: start @id`, `LOCAL_AI: force @id` starts
+  it even when memory is short, `LOCAL_AI: stop @id`, and `LOCAL_AI: cleanup` frees memory held
+  by idle local models and removes Consilium's leftover temporary files. A clean-up never closes
+  your apps or deletes your files or models; it lists unused models with the command to remove
+  them for you to approve. A model that is answering, in any conversation, is never switched
+  off or unloaded, and a clean-up switches off only the models Consilium started by itself.
+- Starting a local model no longer makes room by stopping the server of another local model
+  that is answering.
+- Fix the lint failures on the current stable Rust toolchain, so checks keep passing after the
+  next toolchain update.
+
 ## 0.3.80
 
 - Show reported usage for active cloud AIs and list ready local AIs in the Signal status reply.

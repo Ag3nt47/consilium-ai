@@ -263,6 +263,7 @@ pub struct Journal {
     #[cfg(test)]
     on_failed_handoff_save: Mutex<Option<Box<dyn FnMut() + Send>>>,
     #[cfg(test)]
+    #[allow(clippy::type_complexity)]
     after_pending_read: Mutex<Option<Box<dyn FnMut(bool) + Send>>>,
 }
 
