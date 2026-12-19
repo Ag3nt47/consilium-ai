@@ -6146,6 +6146,21 @@ export default function App() {
               {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
               Commands that need admin rights or install software, and ones Consilium refuses, still ask.
             </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.local_focus ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setLocalFocus(on).then(() => setCouncil((c) => (c ? { ...c, local_focus: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep local AIs on the request
+            </label>
+            <p className="muted small">
+              A local model gets short instructions built around your latest request. A reply that only looks around the project,
+              repeats a command or hands the work back as questions is sent back to it once; a command that still only looks around is shown but not run.
+            </p>
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-council">
                 <h3 id="settings-council">Council and automation</h3>

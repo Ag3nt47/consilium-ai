@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Keep local AIs on the request. A local model now gets short instructions built around the
+  newest request, with that request restated last in its prompt. A reply that only looks around
+  the project, repeats a command or hands the work back as questions is sent back to it once; a
+  command that still only looks around is shown but not run. Turn it off in Settings with
+  **Keep local AIs on the request**.
+
 ## 0.3.80
 
 - Show reported usage for active cloud AIs and list ready local AIs in the Signal status reply.

@@ -977,6 +977,7 @@ pub struct ActivitySignal {
 pub type ActivitySink = Arc<dyn Fn(ActivitySignal) + Send + Sync>;
 
 /// One provider turn, including token accounting when the CLI reports it.
+#[derive(Debug, Clone)]
 pub struct AgentReply {
     pub text: String,
     pub usage: Option<TokenUsage>,

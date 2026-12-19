@@ -2576,12 +2576,24 @@ impl council::Host for RealHost {
             project_notes: notes.as_deref(),
             read_attachments,
         };
-        let mut system = prompt::system(agent.id, answer, rounds, &ctx);
+        // A local model gets the request it is answering worked out for it, short instructions
+        // built around that request, and a check on its reply (see `local_focus`).
+        let focused = local && settings.local_focus;
+        let focus = focused.then(|| crate::local_focus::focus(&events, agent.id, workspace.is_some())).flatten();
+        let mut system = if focused {
+            crate::local_focus::system(
+                agent.id, answer, rounds, &ctx, focus.as_ref(), std::env::consts::OS,
+                crate::auto_run::is_on(self.store.dir(), conv),
+            )
+        } else {
+            prompt::system(agent.id, answer, rounds, &ctx)
+        };
         // Values that change between turns go after the transcript (see prompt::with_live_status),
         // so the system prompt and transcript prefix stay cacheable from one turn to the next.
         let mut live = prompt::linked_computers_note(&ctx);
         // Local models and other chat-API AIs have no tools: they code through command boxes.
-        if agents::is_api(agents::effective_kind(agent)) {
+        // The focused local instructions already say how, in fewer words.
+        if agents::is_api(agents::effective_kind(agent)) && !focused {
             if let Some(w) = workspace.as_deref() {
                 system.push_str(&prompt::command_box_coding(w, std::env::consts::OS, crate::auto_run::is_on(self.store.dir(), conv)));
             }
@@ -2759,9 +2771,10 @@ checking what it would remove (list the folder first), so everything else still 
                 },
                 None => None,
             };
+            let brief = focus.as_ref().map(crate::local_focus::Focus::brief).unwrap_or_default();
             let transcript = if local {
-                // The live status shares the local context window, so budget for it too.
-                let budgeted = format!("{system}{live}");
+                // The live status and the focus brief share the local context window, so budget for them too.
+                let budgeted = format!("{system}{live}{brief}");
                 prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &budgeted)
             } else if access == Access::Chat && matches!(agents::effective_kind(agent), agents::Kind::ClaudeCode) {
                 prompt::claude_chat_transcript(&events, agent.id)
@@ -2779,7 +2792,7 @@ checking what it would remove (list the folder first), so everything else still 
             } else {
                 prompt::transcript(&events, agent.id)
             };
-            let transcript = prompt::with_live_status(transcript, &live);
+            let transcript = prompt::with_focus(prompt::with_live_status(transcript, &live), &brief);
             let reply = agents::run_with_files_observed(
                 agent,
                 access,
@@ -2788,12 +2801,44 @@ checking what it would remove (list the folder first), so everything else still 
                 &transcript,
                 &files,
                 &cancel,
-                Some(activity),
-                elevated_commands,
+                Some(activity.clone()),
+                elevated_commands.clone(),
                 chosen_model.as_deref(),
                 local_window,
             )
             .await;
+            // A local model's reply that left the request goes back to it once, with the reason;
+            // what it still gets wrong after that is held, never run.
+            let reply = match (focus.as_ref(), reply) {
+                (Some(focus), Ok(first)) => match focus.review(&first.text) {
+                    Some(drift) => {
+                        activity(agents::ActivitySignal {
+                            kind: "thinking".into(),
+                            label: format!("Refocusing {}", agent.name),
+                            detail: drift.label().into(),
+                            progress: None,
+                        });
+                        let again = format!("{transcript}{}", drift.correction());
+                        let second = agents::run_with_files_observed(
+                            agent,
+                            access,
+                            ws_path.as_deref(),
+                            &system,
+                            &again,
+                            &files,
+                            &cancel,
+                            None,
+                            elevated_commands,
+                            chosen_model.as_deref(),
+                            local_window,
+                        )
+                        .await;
+                        focus.settle(first, second)
+                    }
+                    None => Ok(first),
+                },
+                (_, reply) => reply,
+            };
             drop(permit);
             if let Some(path) = summary_path {
                 refresh_git_summary(path).await;
@@ -3200,6 +3245,134 @@ mod tests {
         assert!(!can_recover_cloud_message(true, Access::Chat, Some(workspace)));
         assert!(!can_recover_cloud_message(false, Access::Read, Some(workspace)));
         assert!(!can_recover_cloud_message(true, Access::Read, None));
+    }
+
+    /// A stand-in for a local model server (the OpenAI-compatible chat API that Ollama and
+    /// llama.cpp serve): answers each chat request with the next scripted reply and keeps what
+    /// it was sent.
+    async fn scripted_local_model(replies: Vec<&'static str>) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut replies = replies.into_iter();
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let mut body: Option<(usize, usize)> = None;
+                loop {
+                    if let Some((start, length)) = body {
+                        if raw.len() >= start + length {
+                            break;
+                        }
+                    }
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if body.is_none() {
+                        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
+                            let length = head.lines().find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                            body = Some((at + 4, length));
+                        }
+                    }
+                }
+                let (start, length) = body.unwrap_or((raw.len(), 0));
+                let head = String::from_utf8_lossy(&raw[..start.min(raw.len())]).to_string();
+                let (status, answer) = if head.starts_with("POST") && head.contains("/chat/completions") {
+                    log.lock().unwrap().push(serde_json::from_slice(&raw[start..start + length]).unwrap());
+                    let text = replies.next().unwrap_or("The script has no more replies.");
+                    ("200 OK", serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": text } }],
+                        "usage": { "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110 },
+                    }).to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (base_url, sent)
+    }
+
+    /// One answer from a local model reached through the real prompt and HTTP path.
+    async fn ask_local_model(engine: &Engine, conv: &str, name: &str, replies: Vec<&'static str>)
+        -> (AgentReply, Vec<(String, String)>) {
+        let (base_url, sent) = scripted_local_model(replies).await;
+        let agent = crate::customai::test_agent(crate::customai::CustomAi {
+            id: name.to_lowercase(), name: name.into(), base_url, model: "qwen-test".into(),
+            local: true, host: None, launcher: None,
+        });
+        let host = RealHost::new(engine, &Pending::new(conv, vec![agent.id.into()], 1));
+        let events = engine.store.load(conv).unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(30),
+            council::Host::ask(&host, agent, 1, 1, events, CancellationToken::new()))
+            .await.expect("the local model answers").unwrap();
+        let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
+        let prompts = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
+        (done.reply, prompts)
+    }
+
+    #[tokio::test]
+    async fn a_local_model_is_held_to_the_request_it_was_given() {
+        const TASK: &str = "Fix the off-by-one error in src/pager.rs so the last page is shown";
+        let dir = std::env::temp_dir().join(format!("consilium-local-focus-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Pager").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], TASK).unwrap();
+
+        // On the request: one call, and the request is the last thing in the prompt.
+        let search = "```bash\ngrep -n page_count src/pager.rs\n```";
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusA", vec![search]).await;
+        assert_eq!(reply.text, search);
+        assert_eq!(prompts.len(), 1, "a reply on the request costs nothing extra");
+        let (system, prompt) = &prompts[0];
+        assert!(system.contains("a local AI model in Consilium") && system.contains("WORKING ON THE PROJECT"));
+        assert!(!system.contains("Generative materials") && !system.contains("WAIT: ci"));
+        let (board, focus) = (prompt.find("TASK BOARD").unwrap(), prompt.find("FOCUS (from Consilium, for this reply)").unwrap());
+        assert!(board < focus, "the request comes after the board and the live status");
+        assert!(prompt[focus..].contains(TASK));
+        assert!(prompt.ends_with("END OF CONVERSATION. Write your next message as focusa now."), "{}", &prompt[focus..]);
+
+        // Off the request: sent back once with the reason, and the second answer is the one posted.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusB", vec!["```bash\nls -R\n```", search]).await;
+        assert_eq!(reply.text, search);
+        assert_eq!(reply.usage.unwrap().total_tokens, 220, "both tries are counted");
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].1.starts_with(&prompts[0].1));
+        let correction = &prompts[1].1[prompts[0].1.len()..];
+        assert!(correction.contains("FOCUS CHECK (from Consilium)") && correction.contains("`ls -R`"), "{correction}");
+
+        // Still off it: nothing more is asked, and the command that sweeps the project can't run.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusC",
+            vec!["```bash\nls -R\n```", "```bash\nfind . -type f\n```", search]).await;
+        assert_eq!(prompts.len(), 2, "one second try, never a third");
+        assert!(reply.text.starts_with("```text\nfind . -type f\n```\n\n[Consilium focus] 1 command above was not run"), "{}", reply.text);
+        assert!(crate::runcmd::fenced_blocks(&reply.text).iter().all(|block| crate::runcmd::shell_for(&block.lang).is_none()));
+
+        // Switched off in Settings: the council's ordinary instructions, and no check.
+        engine.config.set_local_focus(false).unwrap();
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusD", vec!["```bash\nls -R\n```", search]).await;
+        assert_eq!(reply.text, "```bash\nls -R\n```");
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].0.contains("Generative materials") && prompts[0].0.contains("CODING THROUGH COMMAND BOXES"));
+        assert!(!prompts[0].1.contains("FOCUS (from Consilium"));
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     struct Quiet;

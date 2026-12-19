@@ -1,0 +1,1262 @@
+//! Keeps a local model on the request it was given.
+//!
+//! Small local models (Qwen, Llama, DeepSeek through Ollama or llama.cpp) drift in ways the bigger
+//! AIs rarely do: they keep listing and reading files without ever changing or answering anything,
+//! they run a command again whose output they already have, and they hand the work back as
+//! questions. More instructions make that worse, so this module does it by construction:
+//!
+//! - `focus` works out, from the conversation alone, the one request the model is answering and
+//!   what it has already done about it.
+//! - `system` is the short set of instructions a local model gets instead of the council's full
+//!   one. Sections about a capability are added only when the request is about that capability.
+//! - `Focus::brief` restates the request at the very end of the prompt: the part a small model
+//!   weighs most, and the part that survives when the prompt is cut to fit its window.
+//! - `Focus::review` reads the model's reply before anyone sees it. A reply that drifted is sent
+//!   back once, with a short correction (`Drift::correction`).
+//! - `Focus::settle` picks what is posted after that second try. Commands that would still only
+//!   look around are posted as text, so they never run, with a line telling the human why.
+//!
+//! Everything here is deterministic and reads only the conversation, so it behaves the same after
+//! a restart and costs nothing while the model stays on the request.
+
+use crate::agents::{self, AgentReply};
+use crate::prompt::{self, Context};
+use crate::runcmd::{self, Shell};
+use crate::store::{self, Event};
+use std::collections::HashSet;
+
+/// How much of the request the closing brief quotes; the whole of it is in the transcript above.
+const TASK_CHARS: usize = 900;
+const EARLIER_CHARS: usize = 400;
+/// A message this short ("yes, do that", "continue") follows up on the request before it.
+const FOLLOW_UP_CHARS: usize = 60;
+/// Read-only commands in a row, with nothing changed, built or answered, before the brief says so.
+const LOOK_NUDGE: usize = 3;
+/// The most read-only commands in a row. One more is sent back, then held.
+pub const LOOK_LIMIT: usize = 6;
+/// The same when the request itself asks for a survey of the project.
+const SURVEY_LOOK_LIMIT: usize = 12;
+/// A reply with less ordinary text than this beside its questions is only asking.
+const ASKING_PROSE_CHARS: usize = 240;
+/// A request shorter than this ("hi", "thanks") gives nothing to hold a reply to.
+const MIN_TASK_WORDS: usize = 4;
+const COMMAND_SHOWN_CHARS: usize = 100;
+
+/// What a local model is working on, and how far it has got.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Focus {
+    /// The newest request addressed to this AI.
+    pub task: String,
+    /// "the human", or the AI that handed the work over.
+    pub from: String,
+    /// The request before it, when the newest one is a short follow-up.
+    pub earlier: Option<String>,
+    /// Consilium has since started a round by itself for the tasks still open on the board.
+    continuing: bool,
+    /// Whether command boxes reach a project folder.
+    can_act: bool,
+    /// Whether this AI has changed, built or tested anything for this request.
+    acted: bool,
+    /// Read-only command boxes of this AI that ran since it last changed, built or tested anything.
+    looks: usize,
+    /// Those commands, for telling a repeat.
+    seen: HashSet<String>,
+    /// The newest of them, for the brief.
+    recent: Vec<String>,
+}
+
+/// Why a reply was sent back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Drift {
+    /// It runs a read-only command that already ran, with nothing changed since.
+    Repeat(String),
+    /// It lists or reads far more of the project than the request is about.
+    Survey(String),
+    /// It only looks again, with this many read-only commands and nothing else to show.
+    Looking(usize),
+    /// It hands the work back as this many questions.
+    Asking(usize),
+}
+
+impl Drift {
+    /// A few words for the activity line while the model tries again.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Drift::Repeat(_) => "It repeated a command; asking for the next step",
+            Drift::Survey(_) => "It started reading the whole project; narrowing it",
+            Drift::Looking(_) => "It kept looking around; asking it to act",
+            Drift::Asking(_) => "It asked instead of working; asking it to decide",
+        }
+    }
+
+    /// What goes after the prompt for the one second try.
+    pub fn correction(&self) -> String {
+        let (why, instead) = match self {
+            Drift::Repeat(command) => (
+                format!("It runs `{command}` again. That command already ran for this request and nothing has changed since, so its output is in the conversation above."),
+                "Use that output and take the next step: make the change, or give the answer. Never run a read-only command twice.".to_string(),
+            ),
+            Drift::Survey(command) => (
+                format!("`{command}` lists or reads far more of the project than this request is about."),
+                "Go to the one file or name the request mentions. If you don't know where it is, search for that name with one pattern, then read only the lines around it.".to_string(),
+            ),
+            Drift::Looking(count) => (
+                format!("It only looks around again, and that makes {count} read-only commands for this request with nothing changed and nothing answered."),
+                "You have enough. Make the change in one command box, or give your answer in text. If something is truly missing, say exactly what in one sentence instead of running another command.".to_string(),
+            ),
+            Drift::Asking(count) => (
+                if *count > 1 {
+                    format!("It asks the human {count} things instead of doing the request.")
+                } else {
+                    "It asks the human instead of doing the request.".to_string()
+                },
+                "Choose the most sensible option yourself, say in one line which you chose, and carry on. If the request is already done, say what you did and stop. Only when you cannot go on at all without the human, send one line starting REQUEST: with that single question.".to_string(),
+            ),
+        };
+        format!("\n\nFOCUS CHECK (from Consilium): the reply you just drafted was not posted. {why} {instead} Write your reply again now.")
+    }
+}
+
+/// A message that gives this AI work: one the human wrote, or one from another AI that names it.
+fn addressed_to(e: &Event, me: &str) -> bool {
+    if e.kind != "message" || e.sender == me || e.sender == crate::council::CONSILIUM {
+        return false;
+    }
+    if e.sender == "human" {
+        return crate::completion_audit::is_human_request(e) && !e.text.trim().is_empty();
+    }
+    e.to.iter().any(|to| to == me) || prompt::mentioned_agents(&e.text).iter().any(|id| id == me)
+}
+
+fn clipped(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max).collect();
+    format!("{} …", head.trim_end())
+}
+
+fn has_any(text: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| text.contains(needle))
+}
+
+/// Whether the report of a run names this command box.
+fn ran(events: &[Event], event_id: &str, index: usize) -> bool {
+    let reference = runcmd::reference(event_id, index);
+    events
+        .iter()
+        .any(|e| e.sender == "human" && e.text.starts_with(crate::autocontinue::RAN) && e.text.contains(&reference))
+}
+
+/// The request this AI is answering and what it has done about it, or None when nobody has
+/// asked it for anything.
+pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
+    let at = events.iter().rposition(|e| addressed_to(e, me))?;
+    let asked = &events[at];
+    let task = asked.text.trim().to_string();
+    let earlier = (task.chars().count() <= FOLLOW_UP_CHARS)
+        .then(|| {
+            events[..at]
+                .iter()
+                .rev()
+                .find(|e| addressed_to(e, me) && e.text.trim().chars().count() > FOLLOW_UP_CHARS)
+                .map(|e| e.text.trim().to_string())
+        })
+        .flatten();
+    let from = if asked.sender == "human" { "the human".to_string() } else { prompt::label(&asked.sender) };
+    let round_note = format!("{} (", crate::autocontinue::PREFIX);
+    let continuing = events[at + 1..]
+        .iter()
+        .any(|e| e.sender == crate::council::CONSILIUM && e.via.is_none() && e.text.starts_with(&round_note));
+    let mut focus =
+        Focus { task, from, earlier, continuing, can_act, acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new() };
+    for e in events[at + 1..].iter().filter(|e| e.sender == me && e.kind == "message") {
+        for (index, block) in runcmd::fenced_blocks(&e.text).iter().enumerate() {
+            let Some(step) = step_of(block) else { continue };
+            if !ran(events, &e.id, index) {
+                continue;
+            }
+            match step {
+                Step::Act => {
+                    focus.acted = true;
+                    focus.looks = 0;
+                    focus.seen.clear();
+                    focus.recent.clear();
+                }
+                Step::Look { keys, shown, .. } => {
+                    focus.looks += 1;
+                    focus.recent.push(shown);
+                    focus.seen.extend(keys);
+                }
+                Step::Neutral => {}
+            }
+        }
+    }
+    Some(focus)
+}
+
+impl Focus {
+    /// Everything the human or another AI asked for here, lowercase, for matching by word.
+    fn topic(&self) -> String {
+        format!("{} {}", self.task, self.earlier.as_deref().unwrap_or_default()).to_lowercase()
+    }
+
+    /// The request itself asks for a look across the project.
+    fn wants_survey(&self) -> bool {
+        has_any(&self.topic(), &[
+            "every file", "all files", "all the files", "each file", "whole project", "whole repo", "whole codebase",
+            "entire", "overview", "structure", "inventory", "audit", "explore", "survey", "list the files",
+            "list files", "file tree", "directory tree", "look around", "look through", "what is in", "what's in",
+            "scan the", "map the", "map of",
+        ])
+    }
+
+    /// The request itself asks to be asked.
+    fn wants_questions(&self) -> bool {
+        has_any(&self.topic(), &[
+            "ask me", "ask us", "any questions", "questions do you", "questions you have", "what do you need",
+            "clarify", "clarifying", "interview", "quiz", "ask anything", "ask whatever", "ask before", "ask first",
+        ])
+    }
+
+    /// The request is a question to answer, not work to carry out.
+    fn is_question(&self) -> bool {
+        let task = self.task.trim().to_lowercase();
+        let opens = |openings: &[&str]| openings.iter().any(|opening| task.starts_with(opening));
+        // "Can you fix the pager?" is work, however politely it is put.
+        if opens(&["can you", "could you", "would you", "will you", "please"]) {
+            return false;
+        }
+        task.ends_with('?')
+            || opens(&[
+                "what ", "what's ", "why ", "how ", "who ", "when ", "where ", "which ", "explain", "describe", "tell me",
+                "is ", "are ", "does ", "did ", "was ", "were ", "should ",
+            ])
+    }
+
+    fn look_limit(&self) -> usize {
+        if self.wants_survey() { SURVEY_LOOK_LIMIT } else { LOOK_LIMIT }
+    }
+
+    /// The closing note of the prompt: the request, how far the model has got, and what its next
+    /// message has to be.
+    pub fn brief(&self) -> String {
+        let mut s = format!(
+            "\n\nFOCUS (from Consilium, for this reply)\nYour job is the newest request from {}:\n\"\"\"\n{}\n\"\"\"",
+            self.from,
+            clipped(&self.task, TASK_CHARS)
+        );
+        if self.task.chars().count() > TASK_CHARS {
+            s.push_str("\n(Its full text is in the conversation above.)");
+        }
+        if let Some(earlier) = &self.earlier {
+            s.push_str(&format!("\nIt follows up on this earlier request:\n\"\"\"\n{}\n\"\"\"", clipped(earlier, EARLIER_CHARS)));
+        }
+        if self.continuing {
+            s.push_str(
+                "\nConsilium has since started this round by itself because tasks are still open on the task board. If that \
+request is finished, carry on with one task that is yours, or take one nobody owns, and do only that task.",
+            );
+            s.push_str("\n- Do that and nothing else. Other tasks, notes and files matter only where it needs them.");
+        } else {
+            s.push_str("\n- Do that request and nothing else. The task board, notes and other files matter only where it needs them.");
+        }
+        let limit = self.look_limit();
+        if self.looks >= limit {
+            s.push_str(&format!(
+                "\n- You have used all {limit} read-only commands for this request. Another one will not be run. Make the change, or give your answer, now."
+            ));
+        } else if self.looks >= LOOK_NUDGE {
+            let shown = self.recent.iter().rev().take(3).rev().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ");
+            s.push_str(&format!(
+                "\n- You have already run {} read-only commands for this request (latest: {shown}). Their output is above. Stop looking: make the change, or give your answer.",
+                self.looks
+            ));
+        } else if self.looks > 0 {
+            s.push_str("\n- Use the command output above for your next step; don't run the same command again.");
+        }
+        s.push_str(
+            "\n- Decide small details yourself and say in one line what you chose. Ask with REQUEST: only when you cannot go on without the human, and ask one question at most.",
+        );
+        if self.can_act {
+            s.push_str("\n- One step per message: one command box, or the finished answer.");
+        }
+        s.push_str("\n- When the request is done, say what you did in a few lines and stop. Don't offer more work.");
+        s
+    }
+
+    /// What is wrong with this reply, if it left the request. None means post it as it is.
+    pub fn review(&self, reply: &str) -> Option<Drift> {
+        let steps: Vec<Step> = runcmd::fenced_blocks(reply).iter().filter_map(step_of).collect();
+        let acts = steps.iter().any(|step| matches!(step, Step::Act));
+        let looks: Vec<(&[String], bool, &str)> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Look { keys, survey, shown } => Some((keys.as_slice(), *survey, shown.as_str())),
+                _ => None,
+            })
+            .collect();
+        if let Some((_, _, shown)) = looks.iter().find(|(keys, _, _)| self.repeats(keys)) {
+            return Some(Drift::Repeat(shown.to_string()));
+        }
+        if !self.wants_survey() {
+            if let Some((_, _, shown)) = looks.iter().find(|(_, survey, _)| *survey) {
+                return Some(Drift::Survey(shown.to_string()));
+            }
+        }
+        if !acts && !looks.is_empty() && self.looks + looks.len() > self.look_limit() {
+            return Some(Drift::Looking(self.looks + looks.len()));
+        }
+        if steps.is_empty() {
+            return self.asking(reply);
+        }
+        None
+    }
+
+    fn repeats(&self, keys: &[String]) -> bool {
+        !keys.is_empty() && keys.iter().all(|key| self.seen.contains(key))
+    }
+
+    /// A reply with no command in it that asks rather than answers.
+    fn asking(&self, reply: &str) -> Option<Drift> {
+        if self.wants_questions() || self.task.split_whitespace().count() < MIN_TASK_WORDS {
+            return None;
+        }
+        // Approvals the app itself requires (installs, administrator commands) and questions the
+        // model marked as the human's alone are never drift.
+        let needed = |request: &str| prompt::requires_human_approval(request) || !prompt::grants_in_request(request).is_empty();
+        let requests: Vec<String> = store::requests_in(reply).into_iter().filter(|request| !needed(request)).collect();
+        if requests.len() > 1 {
+            return Some(Drift::Asking(requests.len()));
+        }
+        let (mut questions, mut prose, mut seeking) = (0usize, 0usize, false);
+        let mut fenced = false;
+        for line in reply.lines() {
+            let line = line.trim();
+            if runcmd::fenced_block_end(line) && fenced {
+                fenced = false;
+                continue;
+            }
+            if fenced {
+                continue;
+            }
+            if runcmd::fenced_block_start(line).is_some() {
+                fenced = true;
+                continue;
+            }
+            if let Some(request) = store::strip_prefix_ignore_ascii_case(line, "REQUEST:") {
+                if !request.trim().is_empty() && !needed(request) {
+                    questions += 1;
+                }
+                continue;
+            }
+            for sentence in sentences(line) {
+                let lower = sentence.to_lowercase();
+                let asks_leave = has_any(&lower, SEEKING);
+                seeking |= asks_leave;
+                if asks_leave || sentence.ends_with('?') {
+                    questions += 1;
+                } else {
+                    prose += sentence.chars().filter(|c| !c.is_whitespace()).count();
+                }
+            }
+        }
+        if questions == 0 {
+            return None;
+        }
+        // An answer that closes with one offer, or a report of finished work, is not drift.
+        let answered = prose > 0 && questions == 1 && (self.is_question() || self.acted);
+        let only_asking = prose < ASKING_PROSE_CHARS && !answered;
+        // A plan that ends by asking leave, when the model could simply have started.
+        let stalling = seeking && self.can_act && !self.acted && !self.is_question();
+        (only_asking || stalling).then_some(Drift::Asking(questions))
+    }
+
+    /// The reply to post after the one second try: the second answer when there is one, else the
+    /// first, with any command that still only looks around turned into text.
+    pub fn settle(&self, first: AgentReply, second: Result<AgentReply, String>) -> Result<AgentReply, String> {
+        let mut reply = match second {
+            Ok(mut second) => {
+                second.usage = match (first.usage, second.usage) {
+                    (Some(mut total), Some(again)) => {
+                        let rate = again.output_rate_milli.or(total.output_rate_milli);
+                        total.add(again);
+                        total.output_rate_milli = rate;
+                        Some(total)
+                    }
+                    (first, second) => second.or(first),
+                };
+                second
+            }
+            Err(error) if error == "stopped" => return Err(error),
+            Err(_) => first,
+        };
+        if let Some(held) = self.hold(&reply.text) {
+            reply.text = held;
+        }
+        Ok(reply)
+    }
+
+    /// `reply` with every command that repeats, surveys or goes past the look limit retagged as
+    /// text, so it is shown but never run, and a line saying so. None when nothing is held.
+    fn hold(&self, reply: &str) -> Option<String> {
+        let blocks = runcmd::fenced_blocks(reply);
+        let steps: Vec<Option<Step>> = blocks.iter().map(step_of).collect();
+        let acts = steps.iter().flatten().any(|step| matches!(step, Step::Act));
+        let (mut looked, mut held, mut repeated, mut surveyed) = (self.looks, Vec::new(), false, false);
+        for (index, step) in steps.iter().enumerate() {
+            let Some(Step::Look { keys, survey, .. }) = step else { continue };
+            looked += 1;
+            let repeat = self.repeats(keys);
+            let sweep = *survey && !self.wants_survey();
+            if repeat || sweep || (!acts && looked > self.look_limit()) {
+                held.push(index);
+                repeated |= repeat;
+                surveyed |= sweep;
+            }
+        }
+        if held.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(reply.len() + 320);
+        let (mut index, mut open) = (0usize, false);
+        for line in reply.split('\n') {
+            let trimmed = line.trim();
+            if !open && runcmd::fenced_block_start(trimmed).is_some() {
+                open = true;
+                if held.contains(&index) {
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    out.push_str(&format!("{indent}```text\n"));
+                    continue;
+                }
+            } else if open && runcmd::fenced_block_end(trimmed) {
+                open = false;
+                index += 1;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        let out = out.trim_end();
+        let count = if held.len() == 1 { "1 command above was".to_string() } else { format!("{} commands above were", held.len()) };
+        let why = if repeated {
+            "the same command already ran for this request and nothing has changed since".to_string()
+        } else if surveyed {
+            "it lists or reads far more of the project than this request is about".to_string()
+        } else {
+            format!("this request has had {} read-only commands and nothing has been changed or answered", self.look_limit())
+        };
+        Some(format!(
+            "{out}\n\n[Consilium focus] {count} not run: {why}. Send any message to let this AI keep looking, or tell it which file to work on."
+        ))
+    }
+}
+
+/// Words that ask the human for leave or for more input without a question mark, or with one.
+const SEEKING: &[&str] = &[
+    "would you like me to", "do you want me to", "shall i ", "should i proceed", "should i go ahead", "should i continue",
+    "may i proceed", "let me know if you", "let me know how", "let me know which", "let me know what", "please confirm",
+    "can you confirm", "could you confirm", "could you clarify", "can you clarify", "please clarify", "please provide",
+    "could you provide", "can you provide", "could you share", "can you share", "please share", "please specify",
+    "could you specify", "which would you prefer", "ready to proceed", "how would you like",
+];
+
+/// A line split after `.`, `!` and `?` that end a sentence.
+fn sentences(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let bytes = line.as_bytes();
+    for (i, c) in line.char_indices() {
+        let ends = matches!(c, '.' | '!' | '?') && bytes.get(i + 1).is_none_or(|next| next.is_ascii_whitespace());
+        if ends {
+            let sentence = line[start..=i].trim();
+            if !sentence.is_empty() {
+                out.push(sentence);
+            }
+            start = i + 1;
+        }
+    }
+    let rest = line[start..].trim();
+    if !rest.is_empty() {
+        out.push(rest);
+    }
+    out
+}
+
+/// What running one command box does to the project.
+#[derive(Debug, Clone, PartialEq)]
+enum Step {
+    /// It only reads: `keys` identify each command for telling a repeat, `survey` says it sweeps
+    /// the project instead of going to one place, `shown` is the command as written.
+    Look { keys: Vec<String>, survey: bool, shown: String },
+    /// It changes, builds, tests or runs something.
+    Act,
+    /// It only changes folder.
+    Neutral,
+}
+
+/// How a runnable command box counts, or None for a block that can't run (prose, code, cut off).
+fn step_of(block: &runcmd::Block) -> Option<Step> {
+    let shell = runcmd::shell_for(&block.lang)?;
+    if !block.closed || block.code.trim().is_empty() {
+        return None;
+    }
+    let windows = matches!(shell, Shell::Pwsh | Shell::Cmd);
+    let parsed = parse(&block.code);
+    if parsed.writes {
+        return Some(Step::Act);
+    }
+    let (mut keys, mut survey, mut context) = (Vec::new(), false, String::new());
+    for pipeline in &parsed.pipelines {
+        let kinds: Vec<Kind> = pipeline.iter().map(|words| kind_of(words, windows)).collect();
+        if kinds.contains(&Kind::Act) {
+            return Some(Step::Act);
+        }
+        let text = pipeline.iter().map(|words| words.join(" ")).collect::<Vec<_>>().join(" | ");
+        if kinds.iter().all(|kind| *kind == Kind::Neutral) {
+            context.push_str(&text);
+            context.push_str(" && ");
+            continue;
+        }
+        survey |= surveys(pipeline, windows);
+        keys.push(format!("{context}{text}"));
+    }
+    if keys.is_empty() {
+        return Some(Step::Neutral);
+    }
+    let shown = clipped(&block.code.split_whitespace().collect::<Vec<_>>().join(" "), COMMAND_SHOWN_CHARS);
+    Some(Step::Look { keys, survey, shown })
+}
+
+struct Parsed {
+    /// Commands in order: each a pipeline of stages, each stage its words.
+    pipelines: Vec<Vec<Vec<String>>>,
+    /// Output goes to a file, or a here-document feeds a program: not a plain read.
+    writes: bool,
+}
+
+/// Splits a command box into pipelines without running a shell: enough to tell which programs it
+/// starts and whether it writes a file. Quotes keep their text together; anything this can't
+/// follow comes out as an unknown program, which counts as doing something.
+fn parse(code: &str) -> Parsed {
+    let chars: Vec<char> = code.replace("\\\n", " ").replace("`\n", " ").chars().collect();
+    let mut parsed = Parsed { pipelines: Vec::new(), writes: false };
+    let (mut pipeline, mut words, mut word): (Vec<Vec<String>>, Vec<String>, String) = (Vec::new(), Vec::new(), String::new());
+    let mut quote: Option<char> = None;
+    fn end_word(word: &mut String, words: &mut Vec<String>) {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+    }
+    fn end_stage(word: &mut String, words: &mut Vec<String>, pipeline: &mut Vec<Vec<String>>) {
+        end_word(word, words);
+        if !words.is_empty() {
+            pipeline.push(std::mem::take(words));
+        }
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if let Some(q) = quote {
+            word.push(c);
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                word.push(c);
+            }
+            ' ' | '\t' | '\r' => end_word(&mut word, &mut words),
+            '#' if word.is_empty() => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '\n' | ';' => {
+                end_stage(&mut word, &mut words, &mut pipeline);
+                if !pipeline.is_empty() {
+                    parsed.pipelines.push(std::mem::take(&mut pipeline));
+                }
+            }
+            '&' if next == Some('>') => {}
+            '&' => {
+                end_stage(&mut word, &mut words, &mut pipeline);
+                if !pipeline.is_empty() {
+                    parsed.pipelines.push(std::mem::take(&mut pipeline));
+                }
+                if next == Some('&') {
+                    i += 1;
+                }
+            }
+            '|' if next == Some('|') => {
+                end_stage(&mut word, &mut words, &mut pipeline);
+                if !pipeline.is_empty() {
+                    parsed.pipelines.push(std::mem::take(&mut pipeline));
+                }
+                i += 1;
+            }
+            '|' => end_stage(&mut word, &mut words, &mut pipeline),
+            '<' if next == Some('<') => {
+                parsed.writes = true;
+                i += 1;
+            }
+            '>' => {
+                // A descriptor before it (`2>`) is part of the redirection, not a word.
+                if !word.is_empty() && word.chars().all(|d| d.is_ascii_digit()) {
+                    word.clear();
+                }
+                end_word(&mut word, &mut words);
+                let mut j = i + 1;
+                if chars.get(j) == Some(&'>') {
+                    j += 1;
+                }
+                while chars.get(j).is_some_and(|c| *c == ' ' || *c == '\t') {
+                    j += 1;
+                }
+                let start = j;
+                while chars.get(j).is_some_and(|c| !c.is_whitespace() && !matches!(c, ';' | '|' | '&')) {
+                    j += 1;
+                }
+                let target: String = chars[start..j].iter().collect::<String>().to_lowercase();
+                let duplicate = chars.get(start) == Some(&'&') || target.is_empty() && chars.get(j) == Some(&'&');
+                if duplicate {
+                    // `2>&1`: skip the descriptor it copies to.
+                    j += 1;
+                    while chars.get(j).is_some_and(|c| c.is_ascii_digit()) {
+                        j += 1;
+                    }
+                } else if !matches!(target.trim_matches(|c| c == '"' || c == '\''), "/dev/null" | "$null" | "nul") {
+                    parsed.writes = true;
+                }
+                i = j;
+                continue;
+            }
+            _ => word.push(c),
+        }
+        i += 1;
+    }
+    end_stage(&mut word, &mut words, &mut pipeline);
+    if !pipeline.is_empty() {
+        parsed.pipelines.push(pipeline);
+    }
+    parsed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Look,
+    Neutral,
+    Act,
+}
+
+/// The program a stage starts and its arguments, lowercase, past any `VAR=value` settings, a
+/// leading shell prompt and wrappers that only run another program.
+fn program(words: &[String]) -> (String, Vec<String>) {
+    let mut rest = words;
+    loop {
+        let Some(first) = rest.first() else { return (String::new(), Vec::new()) };
+        let setting = first.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit())
+        });
+        if setting || matches!(first.as_str(), "$" | "command" | "time" | "nice" | "env") || first.eq_ignore_ascii_case("PS>") {
+            rest = &rest[1..];
+        } else {
+            break;
+        }
+    }
+    let unquoted = |word: &str| word.trim_matches(|c| c == '"' || c == '\'').to_lowercase();
+    let name = unquoted(&rest[0]);
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default().trim_end_matches(".exe").to_string();
+    (name, rest[1..].iter().map(|word| unquoted(word)).collect())
+}
+
+/// Programs that only read and print.
+const LOOKS: &[&str] = &[
+    "ls", "ll", "la", "dir", "cat", "bat", "head", "tail", "less", "more", "nl", "tac", "grep", "egrep", "fgrep", "rg",
+    "ag", "ack", "find", "fd", "tree", "pwd", "wc", "file", "stat", "du", "df", "which", "whereis", "where", "type",
+    "echo", "printf", "date", "whoami", "hostname", "uname", "id", "printenv", "sort", "uniq", "cut", "tr", "awk",
+    "column", "jq", "basename", "dirname", "realpath", "readlink", "test", "[", "diff", "cmp", "strings", "hexdump",
+    "xxd", "ps", "findstr", "get-content", "gc", "get-childitem", "gci", "select-string", "sls", "select-object",
+    "select", "where-object", "sort-object", "measure-object", "measure", "format-table", "ft", "format-list", "fl",
+    "out-string", "out-host", "test-path", "get-location", "gl", "get-item", "gi", "get-itemproperty", "resolve-path",
+    "get-command", "gcm", "get-process", "write-output", "write-host", "get-date", "get-filehash",
+];
+const NEUTRAL: &[&str] = &["cd", "pushd", "popd", "chdir", "set-location", "sl", "true", ":", "export", "set"];
+/// Read-only `git` subcommands. `branch`, `remote`, `stash`, `tag`, `config` and `worktree` are
+/// read-only in some forms and are judged by their arguments.
+const GIT_LOOKS: &[&str] = &[
+    "status", "log", "diff", "show", "ls-files", "ls-tree", "grep", "blame", "rev-parse", "describe", "shortlog",
+    "reflog", "whatchanged", "cat-file", "name-rev", "merge-base", "count-objects", "check-ignore", "for-each-ref",
+    "show-ref", "ls-remote", "rev-list", "help", "version",
+];
+/// Package and runtime tools: these subcommands only report.
+const TOOL_LOOKS: &[(&str, &[&str])] = &[
+    ("npm", &["ls", "list", "view", "outdated", "root", "prefix", "help"]),
+    ("pnpm", &["ls", "list", "outdated", "why"]),
+    ("yarn", &["list", "info", "why"]),
+    ("pip", &["list", "show", "freeze"]),
+    ("pip3", &["list", "show", "freeze"]),
+    ("cargo", &["tree", "metadata", "search", "help"]),
+    ("docker", &["ps", "images", "version", "info"]),
+    ("ollama", &["list", "ls", "ps", "show"]),
+    ("go", &["version", "env", "list"]),
+    ("rustup", &["show", "toolchain"]),
+];
+/// Arguments that make any program print its version or usage and nothing else.
+const ONLY_REPORTS: &[&str] = &["--version", "-version", "--help", "/?"];
+/// Programs whose `-v` and `-h` do the same (for others they mean verbose, or something else).
+const SHORT_REPORTS: &[&str] = &[
+    "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "python", "python3", "pip", "pip3", "ruby", "cargo", "rustc",
+    "java", "ollama", "docker", "gcc", "clang", "make", "go",
+];
+
+/// A `git` command's subcommand and what follows it, past `-C <dir>` and `-c <setting>` (which
+/// `program` has lowercased to the same word).
+fn git_command(args: &[String]) -> (Option<&str>, Vec<&str>) {
+    let mut rest = args.iter();
+    let mut sub = None;
+    while let Some(arg) = rest.next() {
+        if arg == "-c" {
+            rest.next();
+        } else if !arg.starts_with('-') {
+            sub = Some(arg.as_str());
+            break;
+        }
+    }
+    (sub, rest.map(String::as_str).collect())
+}
+
+fn kind_of(words: &[String], windows: bool) -> Kind {
+    let (name, args) = program(words);
+    let name = name.as_str();
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    if name.is_empty() || NEUTRAL.contains(&name) {
+        return Kind::Neutral;
+    }
+    if name == "git" {
+        let (sub, after) = git_command(&args);
+        let plain = after.iter().filter(|a| !a.starts_with('-')).count();
+        let reads = match sub {
+            None => true,
+            Some(sub) if GIT_LOOKS.contains(&sub) => true,
+            Some("branch") => plain == 0 && !after.iter().any(|a| matches!(*a, "-d" | "-m" | "-c" | "--delete" | "--move" | "--copy" | "-u" | "--set-upstream-to" | "--unset-upstream" | "-f" | "--force")),
+            Some("tag") => plain == 0 || after.iter().any(|a| matches!(*a, "-l" | "--list")),
+            Some("remote") => !after.iter().any(|a| matches!(*a, "add" | "remove" | "rm" | "rename" | "set-url" | "set-head" | "set-branches" | "prune" | "update")),
+            Some("stash") => matches!(after.first().copied(), Some("list" | "show")),
+            Some("config") => after.iter().any(|a| matches!(*a, "--get" | "--get-all" | "--list" | "-l" | "--get-regexp")),
+            Some("worktree") => after.first().copied() == Some("list"),
+            _ => false,
+        };
+        return if reads { Kind::Look } else { Kind::Act };
+    }
+    let reports = |a: &String| ONLY_REPORTS.contains(&a.as_str()) || (SHORT_REPORTS.contains(&name) && matches!(a.as_str(), "-v" | "-h"));
+    if !args.is_empty() && args.iter().all(reports) {
+        return Kind::Look;
+    }
+    if let Some((_, subs)) = TOOL_LOOKS.iter().find(|(tool, _)| *tool == name) {
+        let sub = args.iter().find(|a| !a.starts_with('-'));
+        return if sub.is_some_and(|sub| subs.contains(&sub.as_str())) { Kind::Look } else { Kind::Act };
+    }
+    match name {
+        "sed" => {
+            let edits = args.iter().any(|a| a.starts_with("--in-place") || (a.starts_with('-') && !a.starts_with("--") && a.contains('i')));
+            if edits { Kind::Act } else { Kind::Look }
+        }
+        "find" if !windows => {
+            let runs = args.iter().position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"));
+            let other = runs.and_then(|at| args.get(at + 1)).is_some_and(|run| !LOOKS.contains(&run.as_str()));
+            if other || flag("-delete") || args.iter().any(|a| a.starts_with("-fprint") || a == "-fls") { Kind::Act } else { Kind::Look }
+        }
+        "xargs" => {
+            // The program it runs follows its own options; an option's value never names one here.
+            match args.iter().position(|a| !a.starts_with('-') && a.parse::<u32>().is_err() && a != "{}") {
+                Some(at) => kind_of(&args[at..], windows),
+                None => Kind::Look,
+            }
+        }
+        "awk" if args.iter().any(|a| a.contains("system(")) => Kind::Act,
+        "sort" | "uniq" if flag("-o") => Kind::Act,
+        _ if LOOKS.contains(&name) => Kind::Look,
+        _ => Kind::Act,
+    }
+}
+
+/// Stages that cut a listing down, so what reaches the model is bounded however wide it started.
+const NARROWS: &[&str] = &[
+    "grep", "egrep", "fgrep", "rg", "ag", "head", "tail", "wc", "findstr", "select-string", "sls", "select-object",
+    "select", "measure-object", "measure", "where-object", "where", "?", "awk",
+];
+
+/// Whether a read-only pipeline sweeps the project: a recursive listing, an unfiltered `find`, a
+/// whole-tree print, every tracked file, or many files printed at once.
+fn surveys(pipeline: &[Vec<String>], windows: bool) -> bool {
+    let narrowed = pipeline.iter().skip(1).any(|words| {
+        let (name, args) = program(words);
+        // `xargs grep -l name` narrows as `grep` does.
+        NARROWS.contains(&name.as_str()) || (name == "xargs" && args.iter().any(|a| NARROWS.contains(&a.as_str())))
+    });
+    if narrowed {
+        return false;
+    }
+    let Some(words) = pipeline.iter().find(|words| kind_of(words, windows) == Kind::Look) else { return false };
+    let (name, args) = program(words);
+    // `program` lowercases, and `ls -R` (recursive) is not `ls -r` (reversed): read the flags as written.
+    let written: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
+    let starts = |prefixes: &[&str]| args.iter().any(|a| prefixes.iter().any(|p| a.starts_with(p)));
+    let files = || args.iter().filter(|a| !a.starts_with('-')).count();
+    match name.as_str() {
+        "ls" | "ll" | "la" | "dir" | "gci" | "get-childitem" => {
+            let recursive = if windows {
+                args.iter().any(|a| a == "/s" || a == "-r" || a.starts_with("-rec"))
+            } else {
+                written.iter().any(|a| *a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains('R')))
+            };
+            recursive && !starts(&["-fi", "-in", "-de", "-name"])
+        }
+        "find" if !windows => !starts(&[
+            "-name", "-iname", "-path", "-ipath", "-wholename", "-regex", "-iregex", "-maxdepth", "-newer", "-mmin",
+            "-mtime", "-size", "-user", "-perm", "-empty",
+        ]),
+        "tree" => windows || !written.iter().any(|a| a.starts_with("-L")),
+        "fd" => files() == 0,
+        "rg" => args.iter().any(|a| a == "--files"),
+        "git" => {
+            let (sub, after) = git_command(&args);
+            let paths = after.iter().filter(|a| !a.starts_with('-') && !a.starts_with(':') && **a != ".").count();
+            match sub {
+                Some("ls-files") => paths == 0,
+                Some("ls-tree") => after.contains(&"-r") && paths <= 1,
+                _ => false,
+            }
+        }
+        "cat" | "bat" | "type" | "gc" | "get-content" => args.iter().any(|a| a.contains('*')) || files() >= 4,
+        _ => false,
+    }
+}
+
+/// What every local model is told, in place of the council's full instructions: who it is, how a
+/// reply works, and how to act through command boxes. A capability's instructions are added only
+/// when the current request is about it, so a small context window holds the request and not a
+/// manual.
+pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context, focus: Option<&Focus>, os: &str, auto_run: bool) -> String {
+    let others: Vec<String> = ctx
+        .members
+        .iter()
+        .filter(|member| member.as_str() != me)
+        .filter_map(|member| agents::all().into_iter().find(|agent| agent.id == member))
+        .map(|agent| format!("{} (@{})", agent.name, agent.id))
+        .collect();
+    let others = if others.is_empty() { "the human (@human)".to_string() } else { format!("the human (@human), {}", others.join(", ")) };
+    let mut s = format!(
+        "You are {name}, a local AI model in Consilium, a conversation between a human and AI assistants. Also here: {others}. \
+Each message starts with its author's tag, such as [Human].
+
+Rules for every reply:
+- Write only your own next message, in plain text, with no [Name] tag.
+- Do the newest request addressed to you, and only that. The FOCUS note at the end of the conversation states it.
+- Answer or act. Don't describe what you could do, recap the conversation or restate the request.
+- Decide small details yourself. Only when you cannot continue without the human, ask on one line starting REQUEST: \
+(they answer with Approve or Deny, so make it a yes-or-no question; start it with [HUMAN_ONLY] when only they know the answer). \
+One request at most; withdraw one you no longer need with WITHDRAW: and its text.
+- Use @name to address another participant. Lines tagged [Consilium] are notes from the app: use them, don't answer them.
+- If policy, network or access rules refuse an action, report the reason and stop. Don't retry it or pass it to someone else.
+- When the request is done, say what you did in a few lines and stop.",
+        name = prompt::label(me),
+    );
+    let (shell, read) = if os == "windows" {
+        ("powershell", "Get-Content path\\to\\file | Select-Object -Skip 40 -First 30")
+    } else {
+        ("bash", "sed -n '41,70p' path/to/file")
+    };
+    match ctx.workspace {
+        Some(workspace) => {
+            let runs = if auto_run { "by itself, because Auto-run is on in this chat," } else { "when the human clicks Run" };
+            s.push_str(&format!(
+                "\n\nWORKING ON THE PROJECT\nYou have no tools of your own. To read, change, build or test anything in {workspace}, \
+post one command alone in a ```{shell} box. It runs there {runs} and its output comes back to you as the next message. \
+A box runs exactly as written, so never put a placeholder in one; use ```text for anything that must not run.\n\
+- Go straight to what the request names. Find it with one search, then read only the lines you need (for example {read}). \
+Never list or read the whole project.\n\
+- Never run a read-only command twice: its output is already in the conversation.\n\
+- Then make the change with a targeted edit, check it with `git diff`, and run the build or test that covers it. \
+Fix what fails before saying it is done.\n\
+- Commit on a branch of your own, named like ai/{me}/fix-login, with a clear message. Leave pushing and merging to the human \
+or an AI with tools.\n\
+- A command that needs administrator rights or installs software waits for the human's approval."
+            ));
+        }
+        None => s.push_str(&format!(
+            "\n\nYou have no tools here and see only this conversation. When a command has to be run, put it alone in a \
+```{shell} box: the human can run it and its output comes back to you. Otherwise answer in text, and say what you would check \
+rather than guessing."
+        )),
+    }
+    let topic = focus.map(Focus::topic).unwrap_or_default();
+    let about = |words: &[&str]| has_any(&topic, words);
+    if about(&["infographic", "diagram", "dashboard", "chart", "graph", "card", "report", "poster", "picture", "image", "svg", "html", "website", "web page", "webpage", "map", "mockup", "visual", "draw", "render"]) {
+        s.push_str(prompt::MATERIALS_GUIDANCE);
+    }
+    if ctx.workspace.is_some() && about(&["preview", "show me", "open ", "pane", "beside", "side by side", "workspace"]) {
+        s.push_str(prompt::PROJECT_WORKSPACE_GUIDANCE);
+    }
+    if crate::computer_control::AVAILABLE && about(&["app", "window", "click", "press", "button", "menu", "type ", "control"]) {
+        s.push_str(prompt::COMPUTER_CONTROL_GUIDANCE);
+    }
+    if prompt::may_prepare_offline_update(true, ctx) && about(&["update", "upgrade", "offline"]) {
+        s.push_str(prompt::OFFLINE_UPDATE_GUIDANCE);
+    }
+    if about(&["remember", "from now on", "always ", "never ", "prefer"]) {
+        s.push_str(
+            "\n\nTo save one fact every participant should know in later conversations, put it on its own line starting \
+REMEMBER:. One short sentence; never a password or key.",
+        );
+    }
+    if let Some(notes) = ctx.project_notes {
+        s.push_str(&format!("\n\nPROJECT NOTES (CONSILIUM.md in the project folder):\n{notes}"));
+    }
+    if let Some(memory) = ctx.memory {
+        s.push_str(&format!("\n\nCOUNCIL MEMORY (notes kept across conversations; newest last):\n{memory}"));
+    }
+    s.push_str(&prompt::discussion_round(me, round, rounds, ctx));
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Access;
+
+    fn ev(id: &str, sender: &str, text: &str) -> Event {
+        Event {
+            id: id.into(),
+            seq: 0,
+            ts: 0,
+            conversation: "c".into(),
+            sender: sender.into(),
+            kind: "message".into(),
+            to: vec![],
+            text: text.into(),
+            requests: vec![],
+            add_ai: vec![],
+            seen: vec![],
+            usage: None,
+            attachments: vec![],
+            via: None,
+            source_event: None,
+            trigger: None,
+            signal_group: None,
+        }
+    }
+
+    fn boxed(command: &str) -> String {
+        format!("```bash\n{command}\n```")
+    }
+
+    /// The human's request, then each command as its own message from `qwen` with its run report.
+    fn worked(task: &str, commands: &[&str]) -> Vec<Event> {
+        let mut events = vec![ev("h1", "human", task)];
+        for (n, command) in commands.iter().enumerate() {
+            let id = format!("q{n}");
+            events.push(ev(&id, "qwen", &boxed(command)));
+            events.push(ev(
+                &format!("r{n}"),
+                "human",
+                &format!("Ran command from Qwen's message (exit 0, succeeded, 0.1 s):\n```text\nok\n```\n{}", runcmd::reference(&id, 0)),
+            ));
+        }
+        events
+    }
+
+    fn step(command: &str) -> Step {
+        step_of(&runcmd::fenced_blocks(&boxed(command))[0]).unwrap()
+    }
+
+    fn pwsh(command: &str) -> Step {
+        step_of(&runcmd::fenced_blocks(&format!("```powershell\n{command}\n```"))[0]).unwrap()
+    }
+
+    fn looks(command: &str) -> bool {
+        matches!(step(command), Step::Look { .. })
+    }
+
+    fn sweeps(step: Step) -> bool {
+        matches!(step, Step::Look { survey: true, .. })
+    }
+
+    const TASK: &str = "Fix the off-by-one error in src/pager.rs so the last page is shown";
+
+    #[test]
+    fn the_request_is_the_newest_message_that_gives_this_ai_work() {
+        assert_eq!(focus(&[], "qwen", true), None);
+        let mut events = vec![
+            ev("h1", "human", TASK),
+            ev("q1", "qwen", "On it."),
+            ev("r1", "human", "Ran command from Qwen's message (exit 0, succeeded, 0.1 s):\n```text\nok\n```\n(command ref q1#0)"),
+            ev("a1", "human", "Approved: use the main branch"),
+        ];
+        let f = focus(&events, "qwen", true).unwrap();
+        assert_eq!((f.task.as_str(), f.from.as_str(), f.earlier.as_deref()), (TASK, "the human", None));
+        assert!(f.brief().contains("Do that request and nothing else") && !f.brief().contains("started this round by itself"));
+        // A run report or an approval is sent in the human's name, but it is not a new request.
+        // A round Consilium starts for the task board keeps the request and adds the board.
+        let mut note = ev("n1", "consilium", "Auto-continue (round 2): 3 task(s) still open: #4 Pager tests.");
+        note.kind = "system".into();
+        events.push(note);
+        let f = focus(&events, "qwen", true).unwrap();
+        assert_eq!(f.task, TASK);
+        assert!(f.brief().contains("started this round by itself") && f.brief().contains("take one nobody owns"));
+        // A short follow-up keeps the request it follows up on in view.
+        events.push(ev("h2", "human", "yes, continue"));
+        let f = focus(&events, "qwen", true).unwrap();
+        assert_eq!((f.task.as_str(), f.earlier.as_deref()), ("yes, continue", Some(TASK)));
+        assert!(f.brief().contains(TASK) && f.brief().contains("yes, continue"));
+        // Work handed over by another AI is a request too; talk between other AIs is not.
+        events.push(ev("c1", "claude", "@gpt please review the pager change when it lands"));
+        assert_eq!(focus(&events, "gemini", true).unwrap().task, "yes, continue");
+        events.push(ev("c2", "claude", "@gemini run the pager tests and report only the failures, nothing else"));
+        let f = focus(&events, "gemini", true).unwrap();
+        assert_eq!(f.from, "Claude");
+        assert!(f.task.starts_with("@gemini run the pager tests") && f.earlier.is_none());
+        assert_eq!(focus(&events, "claude", true).unwrap().task, "yes, continue", "an AI's own message is never its request");
+    }
+
+    #[test]
+    fn commands_are_told_apart_by_what_they_do_to_the_project() {
+        for command in [
+            "ls src", "cat src/pager.rs", "sed -n '41,70p' src/pager.rs", "grep -rn \"page_count\" src | head -20",
+            "git status --short", "git -C . log --oneline -5", "git diff", "git branch -a", "git stash list",
+            "cd src && ls", "find . -name '*.rs' -exec grep -l pager {} +", "FOO=1 /usr/bin/grep -c x file",
+            "cat src/a.rs 2>/dev/null", "ls > /dev/null 2>&1; pwd", "node --version", "npm -v", "npm ls --depth=0",
+            "git ls-files | xargs grep -l pager", "echo \"a | b ; c > d\"", "# just a note\nwc -l src/pager.rs",
+        ] {
+            assert!(looks(command), "{command} only reads");
+        }
+        for command in [
+            "sed -i 's/a/b/' src/pager.rs", "echo fixed > src/pager.rs", "cat > src/new.rs <<'EOF'\nfn main() {}\nEOF",
+            "npm test", "cargo test pager", "git switch -c ai/qwen/pager", "git commit -am fix", "git branch feature",
+            "git stash", "python3 fix.py", "rm -rf target", "mkdir out", "find . -name '*.tmp' -delete",
+            "ls && npm run build", "grep -l x * | xargs rm", "git apply fix.patch", "tee notes.txt", "sort -o out.txt in.txt",
+            "python3 - <<'PY'\nprint(1)\nPY", "pytest -v", "ls &> listing.txt",
+        ] {
+            assert_eq!(step(command), Step::Act, "{command} changes or runs something");
+        }
+        assert_eq!(step("cd src"), Step::Neutral);
+        assert!(matches!(pwsh("Get-Content src\\pager.rs | Select-Object -Skip 40 -First 30"), Step::Look { .. }));
+        assert!(matches!(pwsh("Get-ChildItem src; Select-String -Path src\\*.rs -Pattern pager"), Step::Look { .. }));
+        assert_eq!(pwsh("Set-Content src\\pager.rs 'x'"), Step::Act);
+        assert_eq!(pwsh("Get-Content a.txt > b.txt"), Step::Act);
+        // Only a closed shell box is a step: prose, other code and a cut-off box are not.
+        let blocks = runcmd::fenced_blocks("```text\nls\n```\n```rust\nfn main() {}\n```\n```bash\nls");
+        assert!(blocks.iter().all(|block| step_of(block).is_none()));
+    }
+
+    #[test]
+    fn a_sweep_of_the_project_is_told_from_a_look_at_one_place() {
+        for command in [
+            "ls -R", "ls -laR src", "find .", "find . -type f", "tree", "git ls-files", "git ls-files -- .",
+            "git ls-tree -r HEAD", "cat src/*.rs", "cat a.rs b.rs c.rs d.rs", "rg --files", "fd",
+        ] {
+            assert!(sweeps(step(command)), "{command} sweeps the project");
+        }
+        for command in [
+            "ls", "ls -la src", "ls -lr src", "find . -name 'pager*'", "find src -maxdepth 1", "tree -L 2",
+            "git ls-files src/pager", "git ls-files | grep pager", "find . -type f | head -20", "cat src/pager.rs",
+            "grep -rn pager .", "ls -R | grep pager", "git ls-files | wc -l",
+        ] {
+            assert!(!sweeps(step(command)), "{command} stays in one place");
+        }
+        assert!(sweeps(pwsh("Get-ChildItem -Recurse")) && sweeps(pwsh("dir /s")) && sweeps(pwsh("tree")));
+        assert!(!sweeps(pwsh("Get-ChildItem -Recurse -Filter *.rs")) && !sweeps(pwsh("Get-ChildItem src")));
+        assert!(!sweeps(pwsh("Get-ChildItem -Recurse | Select-String pager")));
+    }
+
+    #[test]
+    fn a_reply_on_the_request_is_left_alone() {
+        let f = focus(&worked(TASK, &["grep -n page_count src/pager.rs", "sed -n '30,60p' src/pager.rs"]), "qwen", true).unwrap();
+        assert_eq!((f.looks, f.acted), (2, false));
+        for reply in [
+            boxed("sed -i 's/pages - 1/pages/' src/pager.rs"),
+            boxed("sed -n '60,90p' src/pager.rs"),
+            format!("The bound is wrong on line 44.\n{}\nThen I'll run the tests.", boxed("cargo test pager")),
+            "The loop stops one page early because `page_count` rounds down. I changed the bound to `pages` and the pager tests pass.".to_string(),
+            "REQUEST: [HUMAN_ONLY] Which of the two pager modules is the one in production?".to_string(),
+            "REQUEST: Install ripgrep to search faster? INSTALL_COMMAND_JSON: \"brew install ripgrep\"".to_string(),
+        ] {
+            assert_eq!(f.review(&reply), None, "{reply}");
+        }
+    }
+
+    #[test]
+    fn running_a_read_only_command_again_is_sent_back() {
+        let events = worked(TASK, &["git status --short", "cat src/pager.rs"]);
+        let f = focus(&events, "qwen", true).unwrap();
+        let drift = f.review(&boxed("cat  src/pager.rs")).unwrap();
+        assert_eq!(drift, Drift::Repeat("cat src/pager.rs".into()));
+        assert!(drift.correction().contains("`cat src/pager.rs` again") && drift.correction().contains("Write your reply again now."));
+        assert_eq!(f.review(&boxed("cd src && cat pager.rs")), None, "another folder is another command");
+        // A command that was posted but never ran has no output to reuse.
+        let mut unrun = events.clone();
+        unrun.push(ev("q9", "qwen", &boxed("wc -l src/pager.rs")));
+        assert_eq!(focus(&unrun, "qwen", true).unwrap().review(&boxed("wc -l src/pager.rs")), None);
+        // After a change the same read shows something new, and tests are run as often as needed.
+        let mut edited = worked(TASK, &["cat src/pager.rs", "sed -i 's/a/b/' src/pager.rs", "cargo test pager"]);
+        let f = focus(&edited, "qwen", true).unwrap();
+        assert_eq!((f.looks, f.acted), (0, true));
+        assert_eq!(f.review(&boxed("cat src/pager.rs")), None);
+        assert_eq!(f.review(&boxed("cargo test pager")), None);
+        // A new message from the human starts the count again.
+        edited = worked(TASK, &["cat src/pager.rs"]);
+        edited.push(ev("h2", "human", "Look at that file once more, I just changed it by hand"));
+        assert_eq!(focus(&edited, "qwen", true).unwrap().review(&boxed("cat src/pager.rs")), None);
+    }
+
+    #[test]
+    fn looking_without_end_is_sent_back_and_then_held() {
+        let commands = ["git status --short", "ls src", "cat src/pager.rs", "cat src/lib.rs", "cat src/main.rs", "ls tests"];
+        let f = focus(&worked(TASK, &commands[..5]), "qwen", true).unwrap();
+        assert_eq!(f.review(&boxed("ls tests")), None, "the sixth look is still allowed");
+        assert!(f.brief().contains("already run 5 read-only commands") && f.brief().contains("`cat src/main.rs`"));
+        assert_eq!(
+            f.review(&format!("{}\n{}", boxed("ls tests"), boxed("cat Cargo.toml"))),
+            Some(Drift::Looking(7)),
+            "several looks in one reply count one each"
+        );
+        let f = focus(&worked(TASK, &commands), "qwen", true).unwrap();
+        assert!(f.brief().contains("used all 6 read-only commands"));
+        let again = boxed("cat tests/pager.rs");
+        assert_eq!(f.review(&again), Some(Drift::Looking(7)));
+        assert_eq!(f.review(&boxed("sed -i 's/pages - 1/pages/' src/pager.rs")), None, "acting is always allowed");
+        assert_eq!(f.review("The bound on line 44 is one short; change `pages - 1` to `pages`."), None);
+        // The second try looks again: the command is shown but can no longer run.
+        let first = AgentReply { text: again.clone(), usage: None, model: None };
+        let second = AgentReply { text: format!("I need one more file.\n{again}"), usage: None, model: Some("qwen2.5-coder".into()) };
+        let posted = f.settle(first, Ok(second)).unwrap();
+        assert!(posted.text.starts_with("I need one more file.\n```text\ncat tests/pager.rs\n```\n\n[Consilium focus] 1 command above was not run"));
+        assert!(posted.text.contains("this request has had 6 read-only commands"));
+        assert_eq!(posted.model.as_deref(), Some("qwen2.5-coder"));
+        assert!(runcmd::fenced_blocks(&posted.text).iter().all(|block| runcmd::shell_for(&block.lang).is_none()));
+        // A request for a survey gets twice the room.
+        let survey = focus(&worked("Give me an overview of the whole project", &commands), "qwen", true).unwrap();
+        assert_eq!(survey.review(&again), None);
+        assert_eq!(survey.review(&boxed("ls -R")), None);
+    }
+
+    #[test]
+    fn reading_the_whole_project_is_sent_back_unless_that_is_the_request() {
+        let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
+        let drift = f.review(&boxed("find . -type f")).unwrap();
+        assert_eq!(drift, Drift::Survey("find . -type f".into()));
+        assert!(drift.correction().contains("far more of the project"));
+        assert_eq!(f.review(&boxed("grep -rn \"last page\" src")), None);
+        let held = f.hold(&format!("{}\n{}", boxed("ls -R"), boxed("cat src/pager.rs"))).unwrap();
+        assert!(held.starts_with("```text\nls -R\n```\n```bash\ncat src/pager.rs\n```\n\n[Consilium focus] 1 command above was not run: it lists"), "{held}");
+    }
+
+    #[test]
+    fn handing_the_work_back_as_questions_is_sent_back() {
+        let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
+        for (reply, count) in [
+            ("Which file is the pager in?\nWhat language is the project written in?", 2),
+            ("REQUEST: Should I use tabs?\nREQUEST: Should I add tests?", 2),
+            ("REQUEST: Which branch should I use?", 1),
+            ("Could you provide the contents of src/pager.rs so I can look at it.", 1),
+            (
+                "Here is my plan. First I will open the pager module and read the loop that walks the pages. Then I will correct \
+the bound so the last page is included, and after that I will run the pager tests to make sure nothing else broke along the way. \
+Finally I will commit the change on a branch of my own with a clear message, so that it is easy to review and to merge later. \
+Shall I proceed with these changes?",
+                1,
+            ),
+        ] {
+            assert_eq!(f.review(reply), Some(Drift::Asking(count)), "{reply}");
+        }
+        assert!(f.review("REQUEST: a\nREQUEST: b").unwrap().correction().contains("asks the human 2 things"));
+        // A question beside real work, an answer that closes with an offer, and a report of
+        // finished work are all fine.
+        assert_eq!(f.review(&format!("Is this the file?\n{}", boxed("sed -n '40,50p' src/pager.rs"))), None);
+        let asked = focus(&[ev("h1", "human", "What does the pager module in this project do?")], "qwen", true).unwrap();
+        assert_eq!(asked.review("It splits a result list into pages. Want an example?"), None);
+        let done = focus(&worked(TASK, &["sed -i 's/pages - 1/pages/' src/pager.rs"]), "qwen", true).unwrap();
+        assert_eq!(done.review("Fixed the bound in src/pager.rs. Would you like me to add a test for it?"), None);
+        // Nothing to hold a reply to: a greeting, or a request to be asked.
+        assert_eq!(focus(&[ev("h1", "human", "hello there")], "qwen", true).unwrap().review("Hi! How can I help?"), None);
+        let interview = focus(&[ev("h1", "human", "Ask me what you need to know before you plan the migration")], "qwen", true).unwrap();
+        assert_eq!(interview.review("Which database do you use?\nHow large is it?"), None);
+        // Without a project folder a plan can't simply be started, so only bare questions count.
+        let chat = focus(&[ev("h1", "human", TASK)], "qwen", false).unwrap();
+        assert!(!chat.brief().contains("One step per message"));
+        assert_eq!(chat.review("What is the file called?"), Some(Drift::Asking(1)));
+    }
+
+    #[test]
+    fn the_second_try_decides_what_is_posted() {
+        let f = focus(&worked(TASK, &["cat src/pager.rs"]), "qwen", true).unwrap();
+        let usage = |tokens| Some(store::TokenUsage { output_tokens: tokens, total_tokens: tokens, ..Default::default() });
+        let first = || AgentReply { text: boxed("cat src/pager.rs"), usage: usage(10), model: Some("m".into()) };
+        let fixed = AgentReply { text: boxed("sed -i 's/a/b/' src/pager.rs"), usage: usage(7), model: Some("m".into()) };
+        let posted = f.settle(first(), Ok(fixed.clone())).unwrap();
+        assert_eq!(posted.text, fixed.text, "a second try on the request is posted untouched");
+        assert_eq!(posted.usage.unwrap().total_tokens, 17, "both tries are counted");
+        // The second try failed: the first reply is posted, with its repeat held.
+        let posted = f.settle(first(), Err("Qwen: request failed (HTTP 500)".into())).unwrap();
+        assert!(posted.text.starts_with("```text\ncat src/pager.rs\n```") && posted.text.contains("the same command already ran for this request"));
+        assert_eq!(posted.usage.unwrap().total_tokens, 10);
+        assert_eq!(f.settle(first(), Err("stopped".into())).unwrap_err(), "stopped", "Stop still stops");
+        // Questions are never rewritten: a second try that still asks is the model's real answer.
+        let asks = AgentReply { text: "REQUEST: Which branch should I use?".into(), usage: None, model: None };
+        assert_eq!(f.settle(first(), Ok(asks.clone())).unwrap().text, asks.text);
+    }
+
+    #[test]
+    fn the_brief_ends_the_prompt_with_the_request() {
+        let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
+        let brief = f.brief();
+        assert!(brief.starts_with("\n\nFOCUS (from Consilium, for this reply)\nYour job is the newest request from the human:"));
+        assert!(brief.contains(TASK) && brief.contains("One step per message") && !brief.contains("read-only commands"));
+        let long = format!("Rewrite the pager. {}", "Details follow. ".repeat(200));
+        let brief = focus(&[ev("h1", "human", &long)], "qwen", true).unwrap().brief();
+        assert!(brief.contains("Its full text is in the conversation above") && brief.chars().count() < TASK_CHARS + 900);
+    }
+
+    #[test]
+    fn local_instructions_are_short_and_carry_only_what_the_request_needs() {
+        let members = vec!["qwen".to_string(), "claude".to_string()];
+        let ctx = Context {
+            members: &members,
+            workspace: Some("/proj"),
+            access: Access::Chat,
+            memory: Some("- The human prefers small commits"),
+            project_notes: Some("Build with npm run build."),
+            read_attachments: false,
+        };
+        let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
+        let s = system("qwen", 1, 1, &ctx, Some(&f), "linux", true);
+        assert!(s.starts_with("You are ") && s.contains("Claude (@claude)"));
+        assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n '41,70p'"));
+        assert!(s.contains("Build with npm run build.") && s.contains("The human prefers small commits"));
+        for absent in ["Generative materials", "WAIT: ci", "ADD_AI", "Offline Consilium updates", "WORKSPACE: open", "REMEMBER:", "Window control"] {
+            assert!(!s.contains(absent), "{absent} is not part of this request");
+        }
+        let full = prompt::system("qwen", 1, 1, &ctx);
+        assert!(s.chars().count() * 2 < full.chars().count(), "{} of {} characters", s.chars().count(), full.chars().count());
+        assert!(s.chars().count() < 3_000, "{} characters", s.chars().count());
+        // A capability's instructions come with a request about it.
+        let about = |task: &str| system("qwen", 1, 1, &ctx, focus(&[ev("h1", "human", task)], "qwen", true).as_ref(), "windows", false);
+        let diagram = about("Draw me a diagram of how the pager fits together");
+        assert!(diagram.contains("Generative materials") && diagram.contains("```powershell box") && diagram.contains("clicks Run"));
+        assert!(about("Prepare the offline update for Consilium").contains("npm run update:offline"));
+        assert!(about("Show me a preview of docs/index.html beside the chat").contains("WORKSPACE: open"));
+        assert!(about("From now on remember that we deploy on Fridays").contains("REMEMBER:"));
+        // Without a project folder there is nothing to act on, and a discussion keeps its round note.
+        let chat = Context { workspace: None, ..ctx };
+        let s = system("qwen", 2, 3, &chat, None, "linux", false);
+        assert!(s.contains("You have no tools here") && !s.contains("WORKING ON THE PROJECT"));
+        assert!(s.contains("This is round 2 of 3"));
+    }
+}

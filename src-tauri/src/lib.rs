@@ -30,6 +30,7 @@ mod follow;
 mod link;
 mod lan_notes;
 mod live_turns;
+mod local_focus;
 mod localpower;
 mod liveui;
 mod ui_request;
@@ -569,6 +570,11 @@ fn switched_off(state: State<AppState>, conversation: String) -> Vec<String> {
 #[tauri::command]
 fn set_auto_run_commands(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_auto_run_commands(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_local_focus(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_focus(on).map(|_| ())
 }
 
 #[tauri::command]
@@ -2838,6 +2844,7 @@ pub fn run() {
             switched_off,
             set_isolate_agents,
             set_auto_run_commands,
+            set_local_focus,
             set_auto_install_updates,
             stress_test_link,
             release_check_requested,

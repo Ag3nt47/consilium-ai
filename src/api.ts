@@ -305,6 +305,8 @@ export interface Council {
   auto_run_commands?: boolean;
   /** A newer staged build installs by itself and Consilium restarts into it (on unless turned off). */
   auto_install_updates?: boolean;
+  /** Local models get short instructions and a check that keeps them on the request (on unless turned off). */
+  local_focus?: boolean;
 }
 
 export const ACCESS_LEVELS: { id: Access; name: string; note: string }[] = [
@@ -908,6 +910,7 @@ const appApi = {
   setAutoContinue: (on: boolean) => invoke<void>("set_auto_continue", { on }),
   setIsolateAgents: (on: boolean) => invoke<void>("set_isolate_agents", { on }),
   setAutoRunCommands: (on: boolean) => invoke<void>("set_auto_run_commands", { on }),
+  setLocalFocus: (on: boolean) => invoke<void>("set_local_focus", { on }),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),
