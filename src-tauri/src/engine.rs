@@ -2580,6 +2580,13 @@ impl council::Host for RealHost {
         // built around that request, and a check on its reply (see `local_focus`).
         let focused = local && settings.local_focus;
         let focus = focused.then(|| crate::local_focus::focus(&events, agent.id, workspace.is_some())).flatten();
+        // The cloud AI a local model's out-of-reach task goes to: one that can answer now, else the
+        // first in the council, which takes it up when it is back.
+        let cloud_helper = focused.then(|| {
+            let now = store::now_ms();
+            let cloud = || members.iter().filter(|id| agents::by_id(id).is_some_and(|a| !agents::is_local(a)));
+            cloud().find(|id| self.bench.until(id, now).is_none()).or_else(|| cloud().next()).cloned()
+        }).flatten();
         let mut system = if focused {
             crate::local_focus::system(
                 agent.id, answer, rounds, &ctx, focus.as_ref(), std::env::consts::OS,
@@ -2839,6 +2846,17 @@ checking what it would remove (list the folder first), so everything else still 
                 },
                 (_, reply) => reply,
             };
+            // A local model that says its task is beyond it passes the task to a cloud AI, with
+            // the reason, and is free for the next one.
+            let reply = reply.map(|mut reply| {
+                if focused && crate::local_focus::says_beyond(&reply.text) {
+                    let board = crate::tasks::load(workload_host.store.dir(), &workload_host.conversation);
+                    if let Some(text) = crate::local_focus::hand_over(&reply.text, agent.id, &board, cloud_helper.as_deref()) {
+                        reply.text = text;
+                    }
+                }
+                reply
+            });
             drop(permit);
             if let Some(path) = summary_path {
                 refresh_git_summary(path).await;
@@ -3363,6 +3381,28 @@ mod tests {
         assert_eq!(prompts.len(), 2, "one second try, never a third");
         assert!(reply.text.starts_with("```text\nfind . -type f\n```\n\n[Consilium focus] 1 command above was not run"), "{}", reply.text);
         assert!(crate::runcmd::fenced_blocks(&reply.text).iter().all(|block| crate::runcmd::shell_for(&block.lang).is_none()));
+
+        // A plan where the work was asked for is sent back for the first step.
+        let plan: &'static str = Box::leak(
+            format!("First I will study the pager. {}", "Then I will weigh each of the possible approaches with care. ".repeat(16)).into_boxed_str(),
+        );
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusE", vec![plan, search]).await;
+        assert_eq!(reply.text, search);
+        assert!(prompts[1].1.contains("Do the first step now"), "{}", &prompts[1].1[prompts[0].1.len()..]);
+
+        // A task beyond a local model goes to a cloud AI of the council, and the board shows it.
+        use crate::tasks::{Op, Status};
+        crate::tasks::apply(engine.store.dir(), &conv, "focusf", &[Op::Take { task: "Download the fonts".into() }]).unwrap();
+        let beyond = "BEYOND: it needs the internet to download the font files";
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusF", vec![beyond, search]).await;
+        assert_eq!(prompts.len(), 1, "saying so is an answer, not drift");
+        assert!(prompts[0].0.contains("BEYOND:"), "the instructions say how to hand a task over");
+        assert_eq!(reply.text, format!(
+            "{beyond}\nTASK: hand #1 to @gpt\n@gpt #1 is beyond a local model (it needs the internet to download the font files). It is yours when you can take it."
+        ));
+        crate::tasks::apply(engine.store.dir(), &conv, "focusf", &crate::tasks::task_lines(&reply.text)).unwrap();
+        let board = crate::tasks::load(engine.store.dir(), &conv);
+        assert_eq!((board.tasks[0].owner.as_deref(), board.tasks[0].status), (Some("gpt"), Status::Doing));
 
         // Switched off in Settings: the council's ordinary instructions, and no check.
         engine.config.set_local_focus(false).unwrap();

@@ -5,8 +5,12 @@
 - Keep local AIs on the request. A local model now gets short instructions built around the
   newest request, with that request restated last in its prompt. A reply that only looks around
   the project, repeats a command or hands the work back as questions is sent back to it once; a
-  command that still only looks around is shown but not run. Turn it off in Settings with
+  command that still only looks around is shown but not run. A long plan with no command in it,
+  or the same message sent twice, is sent back the same way. Turn it off in Settings with
   **Keep local AIs on the request**.
+- Let a local AI pass on a task it cannot do. One line starting `BEYOND:` with the reason hands
+  the task to a cloud AI of the council, which is told why, and the local AI goes on with the
+  next task. With no cloud AI in the council the task is marked blocked with that reason.
 
 ## 0.3.80
 
