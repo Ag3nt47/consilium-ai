@@ -165,12 +165,34 @@ fn has_any(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| text.contains(needle))
 }
 
-/// Whether the report of a run names this command box.
-fn ran(events: &[Event], event_id: &str, index: usize) -> bool {
-    let reference = runcmd::reference(event_id, index);
+/// The command boxes these messages report as run, each as `runcmd::reference` writes it. A
+/// report closes with the reference, so it is read once here and not searched for per box.
+fn ran_boxes(events: &[Event]) -> HashSet<&str> {
+    const OPENS: &str = "(command ref ";
     events
         .iter()
-        .any(|e| e.sender == "human" && e.text.starts_with(crate::autocontinue::RAN) && e.text.contains(&reference))
+        .filter(|e| e.sender == "human" && e.text.starts_with(crate::autocontinue::RAN))
+        .filter_map(|e| {
+            let from = e.text.rfind(OPENS)?;
+            let len = e.text[from..].find(')')?;
+            Some(&e.text[from..from + len + 1])
+        })
+        .collect()
+}
+
+/// Words that open a go-ahead for the request before it, with nothing new asked.
+const GO_AHEAD: &[&str] = &[
+    "yes", "yep", "yeah", "ok", "okay", "sure", "continue", "proceed", "go on", "go ahead", "do it", "do that", "do so",
+    "keep going", "carry on", "try again", "again", "please do", "please continue", "sounds good", "that works",
+];
+
+/// "Yes, do that": a short message that only says to go on with the request before it.
+fn go_ahead(task: &str) -> bool {
+    let task = task.trim().to_lowercase();
+    task.split_whitespace().count() <= 6
+        && GO_AHEAD.iter().any(|opening| {
+            task.strip_prefix(opening).is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric()))
+        })
 }
 
 /// A message as compared for saying the same thing twice: case and spacing aside.
@@ -184,15 +206,12 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
     let at = events.iter().rposition(|e| addressed_to(e, me))?;
     let asked = &events[at];
     let task = asked.text.trim().to_string();
+    // Only the request right before it: an older one was answered and is no longer the job.
     let earlier = (task.chars().count() <= FOLLOW_UP_CHARS)
-        .then(|| {
-            events[..at]
-                .iter()
-                .rev()
-                .find(|e| addressed_to(e, me) && e.text.trim().chars().count() > FOLLOW_UP_CHARS)
-                .map(|e| e.text.trim().to_string())
-        })
-        .flatten();
+        .then(|| events[..at].iter().rev().find(|e| addressed_to(e, me)))
+        .flatten()
+        .map(|e| e.text.trim().to_string())
+        .filter(|before| before.chars().count() > FOLLOW_UP_CHARS);
     let from = if asked.sender == "human" { "the human".to_string() } else { prompt::label(&asked.sender) };
     let round_note = format!("{} (", crate::autocontinue::PREFIX);
     let continuing = events[at + 1..]
@@ -202,11 +221,12 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
         task, from, earlier, continuing, can_act,
         acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new(), said: HashSet::new(),
     };
+    let ran = ran_boxes(&events[at + 1..]);
     for e in events[at + 1..].iter().filter(|e| e.sender == me && e.kind == "message") {
         focus.said.insert(said(&e.text));
         for (index, block) in runcmd::fenced_blocks(&e.text).iter().enumerate() {
             let Some(step) = step_of(block) else { continue };
-            if !ran(events, &e.id, index) {
+            if !ran.contains(runcmd::reference(&e.id, index).as_str()) {
                 continue;
             }
             match step {
@@ -234,9 +254,24 @@ impl Focus {
         format!("{} {}", self.task, self.earlier.as_deref().unwrap_or_default()).to_lowercase()
     }
 
+    /// Consilium started this round by itself, for the tasks still open on the board.
+    pub fn continuing(&self) -> bool {
+        self.continuing
+    }
+
+    /// What the reply is held to, lowercase: the newest request. The one before it counts only
+    /// when the newest is a go-ahead for it, so "fix the typo" after "explore the whole project"
+    /// is not read as a request to explore.
+    fn intent(&self) -> String {
+        match &self.earlier {
+            Some(earlier) if go_ahead(&self.task) => format!("{} {earlier}", self.task).to_lowercase(),
+            _ => self.task.to_lowercase(),
+        }
+    }
+
     /// The request itself asks for a look across the project.
     fn wants_survey(&self) -> bool {
-        has_any(&self.topic(), &[
+        has_any(&self.intent(), &[
             "every file", "all files", "all the files", "each file", "whole project", "whole repo", "whole codebase",
             "entire", "overview", "structure", "inventory", "audit", "explore", "survey", "list the files",
             "list files", "file tree", "directory tree", "look around", "look through", "what is in", "what's in",
@@ -246,7 +281,7 @@ impl Focus {
 
     /// The request itself asks to be asked.
     fn wants_questions(&self) -> bool {
-        has_any(&self.topic(), &[
+        has_any(&self.intent(), &[
             "ask me", "ask us", "any questions", "questions do you", "questions you have", "what do you need",
             "clarify", "clarifying", "interview", "quiz", "ask anything", "ask whatever", "ask before", "ask first",
         ])
@@ -268,17 +303,27 @@ impl Focus {
     }
 
     /// The request is to change, build or run something in the project, not to write text.
+    /// Read by whole word, so "the latest report" is not an order to test and "support" is not
+    /// an order to port. When this is unsure it says no: a reply sent back by mistake costs more
+    /// than a plan let through.
     fn wants_changes(&self) -> bool {
-        let topic = self.topic();
-        let text = has_any(&topic, &[
-            "write a summary", "summar", "explain", "describe", "draft", "document", "outline", "translate", "compare",
-            "review", "write up", "write-up", "plan ", "list ", "tell me", "essay", "letter", "email", "report",
-        ]);
-        !text && !self.is_question()
-            && has_any(&topic, &[
-                "fix", "implement", "add ", "change", "build", "refactor", "update", "create", "run ", "test", "install",
-                "remove", "rename", "edit", "make ", "code", "debug", "commit", "wire", "port ", "migrate", "repair", "patch",
-            ])
+        if self.is_question() {
+            return false;
+        }
+        let intent = self.intent();
+        if has_any(&intent, &["write up", "write-up", "tell me"]) {
+            return false;
+        }
+        let (mut orders, mut leads) = (false, true);
+        for token in intent.split_whitespace() {
+            let word = token.trim_matches(|c: char| !c.is_alphanumeric());
+            if matches!(word, "plan" | "list") || TEXT_STEMS.iter().any(|stem| word.starts_with(stem)) {
+                return false;
+            }
+            orders |= CHANGE_VERBS.contains(&word) || (leads && EITHER_WORDS.contains(&word));
+            leads = token.ends_with(['.', ',', ';', ':', '!', '?']) || LEADERS.contains(&word);
+        }
+        orders
     }
 
     fn look_limit(&self) -> usize {
@@ -337,31 +382,33 @@ request is finished, carry on with one task that is yours, or take one nobody ow
 
     /// What is wrong with this reply, if it left the request. None means post it as it is.
     pub fn review(&self, reply: &str) -> Option<Drift> {
-        // Saying a task is beyond it is the right answer for a task that is; `hand_over` acts on it.
-        if beyond_in(reply).is_some() {
-            return None;
-        }
         let steps: Vec<Step> = runcmd::fenced_blocks(reply).iter().filter_map(step_of).collect();
         let acts = steps.iter().any(|step| matches!(step, Step::Act));
-        let looks: Vec<(&[String], bool, &str)> = steps
-            .iter()
-            .filter_map(|step| match step {
-                Step::Look { keys, survey, shown } => Some((keys.as_slice(), *survey, shown.as_str())),
-                _ => None,
-            })
-            .collect();
-        if let Some((_, _, shown)) = looks.iter().find(|(keys, _, _)| self.repeats(keys)) {
+        // Each read-only command, and whether a change comes before it in this same reply: the
+        // same `git diff` is a new look once the reply has edited something.
+        let mut changed = false;
+        let mut looks: Vec<(&[String], bool, &str, bool)> = Vec::new();
+        for step in &steps {
+            match step {
+                Step::Act => changed = true,
+                Step::Look { keys, survey, shown } => looks.push((keys.as_slice(), *survey, shown.as_str(), changed)),
+                Step::Neutral => {}
+            }
+        }
+        if let Some((_, _, shown, _)) = looks.iter().find(|(keys, _, _, changed)| !changed && self.repeats(keys)) {
             return Some(Drift::Repeat(shown.to_string()));
         }
         if !self.wants_survey() {
-            if let Some((_, _, shown)) = looks.iter().find(|(_, survey, _)| *survey) {
+            if let Some((_, _, shown, _)) = looks.iter().find(|(_, survey, _, _)| *survey) {
                 return Some(Drift::Survey(shown.to_string()));
             }
         }
         if !acts && !looks.is_empty() && self.looks + looks.len() > self.look_limit() {
             return Some(Drift::Looking(self.looks + looks.len()));
         }
-        if steps.is_empty() {
+        // Saying a task is beyond it is the right answer for a task that is, so its wording is
+        // left alone and `hand_over` acts on it. Its commands are held to the same limits.
+        if steps.is_empty() && beyond_in(reply).is_none() {
             let again = said(reply);
             if again.chars().count() >= ECHO_CHARS && self.said.contains(&again) {
                 return Some(Drift::Echo);
@@ -482,10 +529,12 @@ request is finished, carry on with one task that is yours, or take one nobody ow
         let steps: Vec<Option<Step>> = blocks.iter().map(step_of).collect();
         let acts = steps.iter().flatten().any(|step| matches!(step, Step::Act));
         let (mut looked, mut held, mut repeated, mut surveyed) = (self.looks, Vec::new(), false, false);
+        let mut changed = false;
         for (index, step) in steps.iter().enumerate() {
+            changed |= matches!(step, Some(Step::Act));
             let Some(Step::Look { keys, survey, .. }) = step else { continue };
             looked += 1;
-            let repeat = self.repeats(keys);
+            let repeat = !changed && self.repeats(keys);
             let sweep = *survey && !self.wants_survey();
             if repeat || sweep || (!acts && looked > self.look_limit()) {
                 held.push(index);
@@ -563,42 +612,63 @@ pub fn says_beyond(reply: &str) -> bool {
     beyond_in(reply).is_some()
 }
 
-/// Acts on a local model's `BEYOND:` line. The task it names, or else the one it is doing, is
-/// handed to `cloud` (a cloud AI of this council) with the reason; with no cloud AI in the
-/// council it is marked blocked, so the board shows why and the next task can start. Returns the
-/// reply with those lines added, or None when it has no `BEYOND:` line.
-pub fn hand_over(reply: &str, me: &str, board: &crate::tasks::Board, cloud: Option<&str>) -> Option<String> {
+/// Acts on a local model's `BEYOND:` line. The task it names is handed to `cloud` (a cloud AI of
+/// this council) with the reason; with no cloud AI in the council it is marked blocked, so the
+/// board shows why and the next task can start. A line that names no task hands over the task
+/// this model is doing only when it is working the board (`continuing`): after a request of the
+/// human's own, the thing beyond it is that request, whatever the board says. A task that is
+/// someone else's is never moved. Returns the reply with those lines added, or None when it has
+/// no `BEYOND:` line.
+pub fn hand_over(reply: &str, me: &str, board: &crate::tasks::Board, cloud: Option<&str>, continuing: bool) -> Option<String> {
     use crate::tasks::{Op, Status};
     let (number, why) = beyond_in(reply)?;
-    let task = number
-        .and_then(|n| board.tasks.iter().find(|t| t.id == n && t.status != Status::Done))
-        .or_else(|| board.tasks.iter().find(|t| t.owner.as_deref() == Some(me) && t.status == Status::Doing));
-    // The model may have moved the task itself; never do it twice.
+    let mine = |t: &&crate::tasks::Task| t.owner.as_deref().is_none_or(|owner| owner == me);
+    let task = match number {
+        Some(n) => board.tasks.iter().filter(mine).find(|t| t.id == n && t.status != Status::Done),
+        None if continuing => board.tasks.iter().find(|t| t.owner.as_deref() == Some(me) && t.status == Status::Doing),
+        None => None,
+    };
+    // The model may have moved the task itself; never do it twice, and never tell one AI a task
+    // is its own that the model gave to another.
     let moved = crate::tasks::task_lines(reply).iter().any(|op| matches!(op, Op::Hand { .. } | Op::Block { .. }));
     let mut out = reply.trim_end().to_string();
     match (task, cloud) {
+        _ if moved => {}
         (Some(task), Some(cloud)) => {
-            if !moved {
-                out.push_str(&format!("\nTASK: hand #{} to @{cloud}", task.id));
-            }
             out.push_str(&format!(
-                "\n@{cloud} #{} is beyond a local model ({why}). It is yours when you can take it.",
-                task.id
+                "\nTASK: hand #{} to @{cloud}\n@{cloud} #{} is beyond a local model ({why}). It is yours when you can take it.",
+                task.id, task.id
             ));
         }
-        (Some(task), None) if !moved => {
+        (Some(task), None) => {
             out.push_str(&format!("\nTASK: blocked #{} - beyond a local model: {why}", task.id));
         }
         (None, Some(cloud)) => {
             out.push_str(&format!("\n@{cloud} this request is beyond a local model ({why}). Please take it when you can."));
         }
-        _ => {}
+        (None, None) => {}
     }
-    if cloud.is_none() {
+    if cloud.is_none() && !moved {
         out.push_str("\n\n[Consilium focus] No cloud AI is in this council to take this over. Add one, or do this part yourself.");
     }
     Some(out)
 }
+
+/// Words that open a request for text, not for a change to the project.
+const TEXT_STEMS: &[&str] = &[
+    "summar", "explain", "describ", "draft", "document", "outline", "translat", "compar", "review", "essay", "letter",
+    "email", "report",
+];
+/// Verbs that order a change wherever they stand in the request.
+const CHANGE_VERBS: &[&str] = &[
+    "fix", "implement", "add", "refactor", "create", "install", "remove", "rename", "edit", "make", "debug", "wire",
+    "migrate", "repair", "delete", "replace", "rewrite", "convert",
+];
+/// Words that are as often the thing as the order ("the build is slow", "build it"): an order
+/// only where a clause starts.
+const EITHER_WORDS: &[&str] = &["change", "build", "update", "run", "test", "code", "commit", "patch", "port"];
+/// Words an order follows: "please run", "then build", "I want you to test".
+const LEADERS: &[&str] = &["please", "you", "then", "and", "now", "also", "to", "just", "should", "must", "let's", "lets"];
 
 /// Words that ask the human for leave or for more input without a question mark, or with one.
 const SEEKING: &[&str] = &[
@@ -1168,6 +1238,18 @@ mod tests {
         let f = focus(&events, "qwen", true).unwrap();
         assert_eq!((f.task.as_str(), f.earlier.as_deref()), ("yes, continue", Some(TASK)));
         assert!(f.brief().contains(TASK) && f.brief().contains("yes, continue"));
+        // Only the request right before it: one two requests back was answered, and what it
+        // asked for is not asked of a new short request.
+        let mut moved_on = vec![ev("h1", "human", "Explore the whole project and give me an overview of how the pieces fit together")];
+        moved_on.push(ev("h2", "human", "Fix the typo in README.md"));
+        let f = focus(&moved_on, "qwen", true).unwrap();
+        assert!(f.earlier.is_some() && !f.wants_survey(), "a new request is not read as the one before it");
+        moved_on.push(ev("h3", "human", "ok go ahead"));
+        let f = focus(&moved_on, "qwen", true).unwrap();
+        assert_eq!(f.earlier, None, "the request before a go-ahead is a short one of its own");
+        let f = focus(&[moved_on[0].clone(), ev("h2", "human", "Yes, do that")], "qwen", true).unwrap();
+        assert!(f.wants_survey(), "a go-ahead carries the request it is for");
+        assert!(go_ahead("OK, go ahead.") && go_ahead("continue") && !go_ahead("okra soup recipe") && !go_ahead("yes but fix the tests in src/pager.rs first please"));
         // Work handed over by another AI is a request too; talk between other AIs is not.
         events.push(ev("c1", "claude", "@gpt please review the pager change when it lands"));
         assert_eq!(focus(&events, "gemini", true).unwrap().task, "yes, continue");
@@ -1262,6 +1344,13 @@ mod tests {
         assert_eq!((f.looks, f.acted), (0, true));
         assert_eq!(f.review(&boxed("cat src/pager.rs")), None);
         assert_eq!(f.review(&boxed("cargo test pager")), None);
+        // A change earlier in the same reply makes the same read a new look, for the check and
+        // for what is held after a second try.
+        let f = focus(&worked(TASK, &["git diff"]), "qwen", true).unwrap();
+        let edit_then_look = format!("{}\n{}", boxed("sed -i 's/a/b/' src/pager.rs"), boxed("git diff"));
+        assert_eq!(f.review(&edit_then_look), None);
+        assert_eq!(f.hold(&edit_then_look), None);
+        assert!(f.review(&format!("{}\n{}", boxed("git diff"), boxed("sed -i 's/a/b/' src/pager.rs"))).is_some(), "before the change it is a repeat");
         // A new message from the human starts the count again.
         edited = worked(TASK, &["cat src/pager.rs"]);
         edited.push(ev("h2", "human", "Look at that file once more, I just changed it by hand"));
@@ -1359,6 +1448,18 @@ Shall I proceed with these changes?",
             assert_eq!(focus(&[ev("h1", "human", task)], "qwen", true).unwrap().review(&plan), None, "{task}");
         }
         assert_eq!(focus(&[ev("h1", "human", TASK)], "qwen", false).unwrap().review(&plan), None);
+        // The order is read by whole word: "latest" is not "test", "support" is not "port",
+        // "credit" is not "edit", and "the build" is the thing, not an order to build.
+        for task in [
+            "The latest numbers on the credit screen look odd to me today",
+            "We support three export formats and the build is slow on my laptop",
+            "Can you see why the latest export looks wrong?",
+        ] {
+            assert!(!focus(&[ev("h1", "human", task)], "qwen", true).unwrap().wants_changes(), "{task}");
+        }
+        for task in [TASK, "Please run the pager tests", "The last page is missing. Build it again and test the pager", "Can you add a page count to the footer?"] {
+            assert!(focus(&[ev("h1", "human", task)], "qwen", true).unwrap().wants_changes(), "{task}");
+        }
         let done = focus(&worked(TASK, &["sed -i 's/pages - 1/pages/' src/pager.rs"]), "qwen", true).unwrap();
         assert_eq!(done.review(&plan), None);
         // The same message again, case and spacing aside, but not a short "Done." and not a command.
@@ -1391,8 +1492,13 @@ Shall I proceed with these changes?",
         let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
         assert_eq!(f.review(reply), None, "saying so is never drift");
         assert_eq!(f.review("BEYOND: Which font do you want? Which size? Which weight?"), None);
-        // The task this AI is doing goes to the cloud AI, which is told why.
-        let handed = hand_over(reply, "qwen", &board, Some("claude")).unwrap();
+        // Its commands are still held to the limits: a repeat beside a BEYOND line is sent back.
+        let looked = focus(&worked(TASK, &["cat src/pager.rs"]), "qwen", true).unwrap();
+        let again = format!("BEYOND: too large for me\n{}", boxed("cat src/pager.rs"));
+        assert_eq!(looked.review(&again), Some(Drift::Repeat("cat src/pager.rs".into())));
+        assert!(looked.hold(&again).unwrap().contains("```text\ncat src/pager.rs"));
+        // Working the board, the task this AI is doing goes to the cloud AI, which is told why.
+        let handed = hand_over(reply, "qwen", &board, Some("claude"), true).unwrap();
         assert!(handed.starts_with(reply));
         assert!(handed.ends_with(
             "\nTASK: hand #4 to @claude\n@claude #4 is beyond a local model (it needs the internet to download the font files). It is yours when you can take it."
@@ -1400,20 +1506,28 @@ Shall I proceed with these changes?",
         let ops = crate::tasks::task_lines(&handed);
         assert!(ops.contains(&crate::tasks::Op::Hand { task: "#4".into(), to: "@claude".into() }), "{ops:?}");
         assert!(ops.contains(&crate::tasks::Op::Take { task: "#5".into() }), "and the next task is taken in the same reply");
-        // A task it names wins over the one it is doing; a finished one is never moved.
-        assert!(hand_over("BEYOND: #5 - needs a design decision", "qwen", &board, Some("gpt")).unwrap().contains("TASK: hand #5 to @gpt"));
+        // After a request of the human's own, the thing beyond it is that request: the task this
+        // AI happens to be doing stays where it is.
+        let asked = hand_over(reply, "qwen", &board, Some("claude"), false).unwrap();
+        assert!(!asked.contains("TASK: hand") && asked.ends_with("@claude this request is beyond a local model (it needs the internet to download the font files). Please take it when you can."), "{asked}");
+        // A task it names is handed whichever round this is; a finished one, or one that is
+        // someone else's, is never moved or called anyone's.
+        assert!(hand_over("BEYOND: #5 - needs a design decision", "qwen", &board, Some("gpt"), false).unwrap().contains("TASK: hand #5 to @gpt"));
         let mut finished = board.clone();
         finished.tasks[1].status = Status::Done;
-        let none = hand_over("BEYOND: #4: too large", "qwen", &finished, Some("claude")).unwrap();
+        let none = hand_over("BEYOND: #4: too large", "qwen", &finished, Some("claude"), true).unwrap();
         assert!(!none.contains("TASK:") && none.contains("@claude this request is beyond a local model (too large)"));
+        let theirs = hand_over("BEYOND: #3 is too large", "qwen", &board, Some("gpt"), true).unwrap();
+        assert!(!theirs.contains("TASK:") && !theirs.contains("#3 is beyond") && theirs.contains("@gpt this request is beyond a local model"), "{theirs}");
         // Without a cloud AI the board says why, and the human is told.
-        let alone = hand_over(reply, "qwen", &board, None).unwrap();
+        let alone = hand_over(reply, "qwen", &board, None, true).unwrap();
         assert!(alone.contains("\nTASK: blocked #4 - beyond a local model: it needs the internet to download the font files"));
         assert!(alone.ends_with("Add one, or do this part yourself."));
-        // A hand-off the model wrote itself is not doubled.
-        let own = hand_over("BEYOND: no network\nTASK: hand #4 to @gpt", "qwen", &board, Some("claude")).unwrap();
-        assert_eq!(own.matches("TASK: hand").count(), 1);
-        assert_eq!(hand_over("All good.", "qwen", &board, Some("claude")), None);
+        // A hand-off the model wrote itself is left as it wrote it: not doubled, and nobody else
+        // is told the task is theirs.
+        let own = "BEYOND: no network\nTASK: hand #4 to @gpt";
+        assert_eq!(hand_over(own, "qwen", &board, Some("claude"), true).as_deref(), Some(own));
+        assert_eq!(hand_over("All good.", "qwen", &board, Some("claude"), true), None);
         assert_eq!(beyond_in("beyond: #12").unwrap(), (Some(12), "no reason given".to_string()));
     }
 

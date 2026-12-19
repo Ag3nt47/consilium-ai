@@ -94,8 +94,9 @@ pub trait Host: Send + Sync + 'static {
         None
     }
     /// Carries out an answer's `LOCAL_AI:` lines (check, start, force, stop, clean up). `busy` are
-    /// the AIs answering now. The future gives the notes to show; None when there are no lines.
-    fn local_ai(&self, _agent: &'static Agent, _reply: &str, _busy: Vec<String>) -> Option<Pin<Box<dyn Future<Output = Vec<String>> + Send>>> {
+    /// the AIs answering now; once `stop` is cancelled no further line is carried out. The future
+    /// gives the notes to show; None when there are no lines.
+    fn local_ai(&self, _agent: &'static Agent, _reply: &str, _busy: Vec<String>, _stop: CancellationToken) -> Option<Pin<Box<dyn Future<Output = Vec<String>> + Send>>> {
         None
     }
     /// A check-up of a local model that failed to start or to answer, as a note for the council.
@@ -186,9 +187,19 @@ fn report_local_trouble(s: &Arc<Shared>, failed: &'static Agent) {
     let shared = s.clone();
     tokio::spawn(async move {
         if let Some(note) = check.await {
-            note_as(&shared, CONSILIUM, &note);
+            if !shared.cancel.is_cancelled() {
+                late_note(&shared, &note);
+            }
         }
     });
+}
+
+/// A note from work that ran beside the turn. The conversation may have been deleted meanwhile,
+/// and a note must not bring its log back.
+fn late_note(s: &Shared, text: &str) {
+    if s.store.meta(&s.turn.conversation).is_ok() {
+        note_as(s, CONSILIUM, text);
+    }
 }
 
 fn alarm(s: &Arc<Shared>, failed: &'static Agent, why: &str) {
@@ -1052,11 +1063,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     }
                     // Starting a model can take a minute; the turn goes on meanwhile.
                     let busy = s.state.lock().unwrap().live.iter().filter(|live| **live != id).cloned().collect();
-                    if let Some(work) = s.host.local_ai(agent, &reply.text, busy) {
+                    if let Some(work) = s.host.local_ai(agent, &reply.text, busy, s.cancel.clone()) {
                         let shared = s.clone();
                         tokio::spawn(async move {
+                            // What was done before a Stop is still reported.
                             for note in work.await {
-                                note_as(&shared, CONSILIUM, &note);
+                                late_note(&shared, &note);
                             }
                         });
                     }
@@ -1549,7 +1561,7 @@ mod tests {
     }
 
     impl Host for Fake {
-        fn local_ai(&self, agent: &'static Agent, reply: &str, busy: Vec<String>) -> Option<Pin<Box<dyn Future<Output = Vec<String>> + Send>>> {
+        fn local_ai(&self, agent: &'static Agent, reply: &str, busy: Vec<String>, _stop: CancellationToken) -> Option<Pin<Box<dyn Future<Output = Vec<String>> + Send>>> {
             let lines: Vec<String> = reply.lines().filter(|line| line.starts_with("LOCAL_AI:")).map(str::to_string).collect();
             if !self.care || lines.is_empty() {
                 return None;

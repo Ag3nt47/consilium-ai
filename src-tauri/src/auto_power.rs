@@ -71,6 +71,11 @@ impl Registry {
         idle
     }
 
+    /// Whether an answer is using this model right now, in any conversation.
+    pub fn is_busy(&self, id: &str) -> bool {
+        self.inner.lock().unwrap().busy.contains_key(id)
+    }
+
     pub fn busy(&self, id: &str) -> Busy<'_> {
         *self.inner.lock().unwrap().busy.entry(id.to_string()).or_default() += 1;
         Busy { registry: self, id: id.to_string() }

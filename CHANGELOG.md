@@ -29,7 +29,10 @@
   it even when memory is short, `LOCAL_AI: stop @id`, and `LOCAL_AI: cleanup` frees memory held
   by idle local models and removes Consilium's leftover temporary files. A clean-up never closes
   your apps or deletes your files or models; it lists unused models with the command to remove
-  them for you to approve.
+  them for you to approve. A model that is answering, in any conversation, is never switched
+  off or unloaded, and a clean-up switches off only the models Consilium started by itself.
+- Fix the lint failures on the current stable Rust toolchain, so checks keep passing after the
+  next toolchain update.
 
 ## 0.3.80
 

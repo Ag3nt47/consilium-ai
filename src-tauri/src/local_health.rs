@@ -12,6 +12,9 @@
 //! - `cleanup` frees what is safe to free: memory held by local models nobody is using, and
 //!   Consilium's own leftover temporary files. It never closes the person's apps and never deletes
 //!   their files or models; it lists those as commands for the person to approve.
+//!
+//! Nothing here switches off or unloads a model that is answering, in this conversation or any
+//! other: `auto_power` knows every model at work in this app, and each switch-off asks it first.
 
 use crate::customai::CustomAi;
 use serde::Deserialize;
@@ -100,6 +103,8 @@ pub struct Findings {
     pub cpu_percent: u8,
     /// The test question: how long the answer took, or why there was none. None when not asked.
     pub test: Option<Result<u64, String>>,
+    /// It was answering a request when checked, so no test question was put in its way.
+    pub at_work: bool,
 }
 
 fn gb(mb: u64) -> String {
@@ -226,12 +231,15 @@ impl Findings {
         match &self.test {
             Some(Ok(ms)) => lines.push(format!("- Test question: answered in {:.1} s.", *ms as f64 / 1000.0)),
             Some(Err(_)) => lines.push("- Test question: no answer.".to_string()),
+            None if self.at_work => lines.push("- Test question: not asked, because it is answering a request right now.".to_string()),
             None => lines.push("- Test question: not asked, because of the above.".to_string()),
         }
         let problems = self.problems(os);
         if problems.is_empty() {
             lines.push(if self.runs() {
                 format!("{} runs. Mention @{} to give it work.", self.name, self.id)
+            } else if self.at_work {
+                format!("{} is at work. Write `LOCAL_AI: check @{}` when it has answered to test it.", self.name, self.id)
             } else {
                 format!("Nothing is wrong that Consilium can see. Write `LOCAL_AI: check @{}` to test it again.", self.id)
             });
@@ -288,11 +296,30 @@ struct ModelEntry {
 }
 
 fn same_model(a: &str, b: &str) -> bool {
-    let canonical = |tag: &str| {
-        let tag = tag.trim().to_lowercase();
-        if tag.contains(':') { tag } else { format!("{tag}:latest") }
-    };
-    canonical(a) == canonical(b)
+    crate::local_scout::canonical(a) == crate::local_scout::canonical(b)
+}
+
+/// Whether this AI is answering right now: in this turn (`busy`) or in any other conversation.
+fn answering(busy: &[String], id: &str) -> bool {
+    busy.iter().any(|other| other == id) || crate::auto_power::global().is_busy(id)
+}
+
+/// Switches a local model off without holding up the other answers: stopping a server waits for
+/// its process to end.
+async fn switch_off(id: &str) -> Option<crate::localpower::PowerReport> {
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || crate::localpower::turn_off(&id)).await.ok()
+}
+
+/// For a model that runs on a paired computer: why it is not checked from here. This computer's
+/// memory, disk and programs say nothing about that one's.
+fn hosted_elsewhere(entry: &CustomAi) -> Option<String> {
+    entry.host.as_deref().filter(|host| !host.is_empty() && *host != "local").map(|_| {
+        format!(
+            "Local AI check: {} runs on a paired computer, so it cannot be checked, started or stopped from this one. Open Consilium on that computer and write `LOCAL_AI: check @{}` there.",
+            entry.name, entry.id
+        )
+    })
 }
 
 /// Memory, disk and processor at one moment.
@@ -421,6 +448,9 @@ pub async fn trouble(conversation: &str, id: &str, data: &Path) -> Option<String
     if !due(conversation, id, Instant::now()) {
         return None;
     }
+    if let Some(elsewhere) = hosted_elsewhere(&entry) {
+        return Some(elsewhere);
+    }
     // No test question: it has just failed one, and a second would hold a stuck server longer.
     let found = examine(&entry, data, false).await;
     let mut report = found.report(std::env::consts::OS);
@@ -429,9 +459,13 @@ pub async fn trouble(conversation: &str, id: &str, data: &Path) -> Option<String
 }
 
 fn local_entry(id: &str) -> Result<CustomAi, String> {
-    crate::customai::entry(id)
+    let entry = crate::customai::entry(id)
         .filter(|entry| entry.local)
-        .ok_or_else(|| format!("LOCAL_AI: @{id} is not a local model in Consilium, so nothing was done."))
+        .ok_or_else(|| format!("LOCAL_AI: @{id} is not a local model in Consilium, so nothing was done."))?;
+    match hosted_elsewhere(&entry) {
+        Some(elsewhere) => Err(elsewhere),
+        None => Ok(entry),
+    }
 }
 
 /// What `cleanup` freed and what it found, as a note.
@@ -444,6 +478,9 @@ pub struct Cleaned {
     pub cpu_percent: u8,
     /// What was done, in plain words.
     pub done: Vec<String>,
+    /// Local models that are on and idle but were switched on by a person or a council member,
+    /// so they are not this clean-up's to switch off: `(name, id)`.
+    pub left_on: Vec<(String, String)>,
     /// Installed models no council AI uses: `(tag, size in MB)`.
     pub unused_models: Vec<(String, u64)>,
     pub top_apps: Vec<String>,
@@ -456,6 +493,12 @@ impl Cleaned {
             lines.push("- Nothing needed freeing: no idle local model was holding memory and Consilium had no leftover temporary files.".into());
         }
         lines.extend(self.done.iter().map(|done| format!("- {done}")));
+        if !self.left_on.is_empty() {
+            let named = self.left_on.iter().map(|(name, id)| format!("{name} (`LOCAL_AI: stop @{id}`)")).collect::<Vec<_>>().join(", ");
+            lines.push(format!(
+                "- On and idle, but switched on by a person or a council member, so left on: {named}. Stop one with its line if its memory is needed."
+            ));
+        }
         lines.push(format!(
             "- Memory free: {} before, {} now. Disk free: {} before, {} now. Processor {}% busy.",
             gb(self.memory_before_mb), gb(self.memory_after_mb), gb(self.disk_before_mb), gb(self.disk_after_mb), self.cpu_percent
@@ -480,23 +523,25 @@ impl Cleaned {
     }
 }
 
-/// Files left by saves that were interrupted (`name.<pid>-<random>.tmp`), old enough to be dead.
+/// Files left by saves that were interrupted, old enough to be dead. Only the exact name
+/// `store::write_atomic` gives them counts (`name.<pid>-<8 hex digits>.tmp`), and folders of the
+/// person's own attachments are never looked into.
 fn stale_temp_files(dir: &Path, depth: usize, now: SystemTime, out: &mut Vec<std::path::PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
         if meta.is_dir() {
-            if depth > 0 {
+            if depth > 0 && !name.ends_with(".files") {
                 stale_temp_files(&path, depth - 1, now, out);
             }
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
         let Some(stem) = name.strip_suffix(".tmp") else { continue };
         let Some((_, mark)) = stem.rsplit_once('.') else { continue };
         let atomic = mark.split_once('-').is_some_and(|(pid, random)| {
-            !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && !random.is_empty() && random.bytes().all(|b| b.is_ascii_hexdigit())
+            !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && random.len() == 8 && random.bytes().all(|b| b.is_ascii_hexdigit())
         });
         let old = meta.modified().ok().and_then(|at| now.duration_since(at).ok()).is_some_and(|age| age >= STALE_TEMP);
         if atomic && old {
@@ -519,19 +564,34 @@ struct LoadedModel {
     size: u64,
 }
 
-/// Frees what is safe to free. `busy` are the AIs answering now, whose models are left alone.
-pub async fn cleanup(data: &Path, busy: &[String]) -> Cleaned {
+/// Frees what is safe to free. `busy` are the AIs answering in this turn and `keep` those the
+/// same reply asks to start; their models are left alone, as is any model answering elsewhere.
+pub async fn cleanup(data: &Path, busy: &[String], keep: &[String]) -> Cleaned {
     let before = sample(data).await;
     let mut cleaned =
         Cleaned { memory_before_mb: before.available_mb, disk_before_mb: before.free_disk_mb, ..Cleaned::default() };
-    let locals: Vec<CustomAi> = crate::customai::local_models().into_iter().filter_map(|model| crate::customai::entry(&model.id)).collect();
-    let in_use = |entry: &CustomAi| busy.contains(&entry.id);
+    let locals: Vec<CustomAi> = crate::customai::local_models()
+        .into_iter()
+        .filter_map(|model| crate::customai::entry(&model.id))
+        .filter(|entry| hosted_elsewhere(entry).is_none())
+        .collect();
+    let in_use = |entry: &CustomAi| keep.contains(&entry.id) || answering(busy, &entry.id);
 
-    // Local model servers Consilium started for models nobody is using now.
+    // Local model servers that are on with nobody using them. Only those Consilium switched on by
+    // itself are its to switch off; `release_if_idle` checks and lets go in one step, so a model
+    // that starts answering in another conversation meanwhile stays on.
     for entry in locals.iter().filter(|entry| !in_use(entry)) {
-        if crate::localpower::controlled(&entry.id) && crate::localpower::is_on(&entry.id) {
-            crate::localpower::turn_off(&entry.id);
-            cleaned.done.push(format!("Turned off {}, which was on and idle. `LOCAL_AI: start @{}` turns it back on.", entry.name, entry.id));
+        if !(crate::localpower::controlled(&entry.id) && crate::localpower::is_on(&entry.id)) {
+            continue;
+        }
+        if !crate::auto_power::global().release_if_idle(&entry.id) {
+            if !crate::auto_power::global().is_busy(&entry.id) {
+                cleaned.left_on.push((entry.name.clone(), entry.id.clone()));
+            }
+            continue;
+        }
+        if switch_off(&entry.id).await.is_some() {
+            cleaned.done.push(format!("Turned off {}, which Consilium had switched on and nobody was using. `LOCAL_AI: start @{}` turns it back on.", entry.name, entry.id));
         }
     }
 
@@ -604,22 +664,46 @@ pub async fn cleanup(data: &Path, busy: &[String]) -> Cleaned {
     cleaned
 }
 
-/// Carries out a reply's `LOCAL_AI:` lines and returns the notes to post, one per line.
-pub async fn act(directives: Vec<Directive>, by: &str, data: &Path, busy: &[String]) -> Vec<String> {
+/// Carries out a reply's `LOCAL_AI:` lines for `by` and gives one note for each. A clean-up
+/// goes first and spares the models the same reply starts, so "force it on, then clean up" does
+/// not switch off what it has just started. `stopped` is asked before each line: after Stop,
+/// nothing more is started or switched off.
+pub async fn act(directives: Vec<Directive>, by: &str, data: &Path, busy: &[String], stopped: &(dyn Fn() -> bool + Send + Sync)) -> Vec<String> {
+    let starting: Vec<String> = directives
+        .iter()
+        .filter_map(|directive| match directive {
+            Directive::Start { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    let (first, rest): (Vec<Directive>, Vec<Directive>) = directives.into_iter().partition(|directive| *directive == Directive::Cleanup);
     let mut notes = Vec::new();
-    for directive in directives {
+    for directive in first.into_iter().chain(rest) {
+        if stopped() {
+            break;
+        }
         let note = match directive {
-            Directive::Cleanup => format!("{by} asked for a clean-up.\n{}", cleanup(data, busy).await.report()),
+            Directive::Cleanup => format!("{by} asked for a clean-up.\n{}", cleanup(data, busy, &starting).await.report()),
             Directive::Check(id) => match local_entry(&id) {
                 Err(why) => why,
+                // A test question would queue behind the answer it is giving and time out.
+                Ok(entry) if answering(busy, &id) => {
+                    let mut found = examine(&entry, data, false).await;
+                    found.at_work = true;
+                    found.report(std::env::consts::OS)
+                }
                 Ok(entry) => examine(&entry, data, true).await.report(std::env::consts::OS),
             },
             Directive::Stop(id) => match local_entry(&id) {
                 Err(why) => why,
-                Ok(entry) if busy.contains(&id) => format!("{} is answering right now, so it was left on.", entry.name),
+                Ok(entry) if answering(busy, &id) => format!("{} is answering right now, so it was left on.", entry.name),
                 Ok(entry) => {
-                    let report = crate::localpower::turn_off(&id);
-                    format!("{by} switched off local model {}. {}", entry.name, report.detail)
+                    // No longer one Consilium switched on by itself: nothing else switches it off twice.
+                    crate::auto_power::global().release(&id);
+                    match switch_off(&id).await {
+                        Some(report) => format!("{by} switched off local model {}. {}", entry.name, report.detail),
+                        None => format!("{} could not be switched off.", entry.name),
+                    }
                 }
             },
             Directive::Start { id, force } => match local_entry(&id) {
@@ -692,6 +776,7 @@ mod tests {
             free_disk_mb: 52 * 1024,
             cpu_percent: 23,
             test: Some(Ok(3200)),
+            at_work: false,
         }
     }
 
@@ -832,11 +917,13 @@ mod tests {
         let cleaned = Cleaned {
             memory_before_mb: 2048, memory_after_mb: 7168, disk_before_mb: 4096, disk_after_mb: 4100, cpu_percent: 31,
             done: vec!["Unloaded llama3.2:latest from Ollama's memory (2.3 GB). It loads again when next asked.".into()],
+            left_on: vec![("Qwen Coder".into(), "qwen".into())],
             unused_models: vec![("llama3.3:70b".into(), 43520), ("phi4:latest".into(), 9318)],
             top_apps: vec!["chrome (3.1 GB)".into()],
         };
         assert_eq!(cleaned.report(), "Local AI clean-up\n\
             - Unloaded llama3.2:latest from Ollama's memory (2.3 GB). It loads again when next asked.\n\
+            - On and idle, but switched on by a person or a council member, so left on: Qwen Coder (`LOCAL_AI: stop @qwen`). Stop one with its line if its memory is needed.\n\
             - Memory free: 2.0 GB before, 7.0 GB now. Disk free: 4.0 GB before, 4.0 GB now. Processor 31% busy.\n\
             - Installed models no council AI uses (51.6 GB in all). Consilium does not delete models; if the human agrees, post the command in a command box:\n  \
             `ollama rm llama3.3:70b` frees 42.5 GB\n  \
@@ -850,7 +937,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("consilium-health-{}", uuid::Uuid::new_v4()));
         let inner = dir.join("conversations");
         std::fs::create_dir_all(&inner).unwrap();
-        for name in ["council.json.4242-9f3a.tmp", "conversations/a.jsonl.77-00ff.tmp", "notes.tmp", "council.json", "draft.4242-xyz.tmp"] {
+        std::fs::create_dir_all(dir.join("chat.files")).unwrap();
+        for name in [
+            "council.json.4242-9f3a01bc.tmp", "conversations/a.jsonl.77-00ff00ff.tmp", "notes.tmp", "council.json",
+            "draft.4242-xyz.tmp", "export.2024-ab.tmp", "chat.files/scan.11-0123abcd.tmp",
+        ] {
             std::fs::write(dir.join(name), "x").unwrap();
         }
         let mut stale = Vec::new();
@@ -859,8 +950,43 @@ mod tests {
         stale_temp_files(&dir, 2, SystemTime::now() + STALE_TEMP + Duration::from_secs(1), &mut stale);
         let mut names: Vec<String> = stale.iter().map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect();
         names.sort();
-        assert_eq!(names, ["a.jsonl.77-00ff.tmp", "council.json.4242-9f3a.tmp"]);
+        assert_eq!(names, ["a.jsonl.77-00ff00ff.tmp", "council.json.4242-9f3a01bc.tmp"], "only Consilium's own save names, never the person's files");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_model_at_work_is_left_alone_and_stop_ends_the_lines() {
+        // A model answering in any conversation counts, not only one in this turn.
+        assert!(!answering(&[], "health-test-qwen") && answering(&["health-test-qwen".into()], "health-test-qwen"));
+        let at_work = crate::auto_power::global().busy("health-test-qwen");
+        assert!(answering(&[], "health-test-qwen"));
+        drop(at_work);
+        assert!(!answering(&[], "health-test-qwen"));
+        // It is not asked a test question behind the answer it is giving.
+        let mut found = ollama("qwen");
+        (found.test, found.at_work) = (None, true);
+        let report = found.report("linux");
+        assert!(report.contains("- Test question: not asked, because it is answering a request right now."), "{report}");
+        assert!(report.ends_with("Qwen Coder is at work. Write `LOCAL_AI: check @qwen` when it has answered to test it."), "{report}");
+        // A model that runs on a paired computer is not judged by this computer's memory and disk.
+        let mut remote = entry("http://127.0.0.1:11434/v1".into(), "qwen2.5-coder:7b");
+        assert_eq!(hosted_elsewhere(&remote), None);
+        remote.host = Some("local".into());
+        assert_eq!(hosted_elsewhere(&remote), None);
+        remote.host = Some("node-7f".into());
+        assert!(hosted_elsewhere(&remote).unwrap().contains("runs on a paired computer"));
+        // The clean-up goes first whatever the order written, and after Stop nothing more is done.
+        let data = std::env::temp_dir().join(format!("consilium-health-act-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        let lines = || vec![Directive::Start { id: "health-test-none".into(), force: true }, Directive::Cleanup];
+        let notes = act(lines(), "GPT", &data, &[], &|| false).await;
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].starts_with("GPT asked for a clean-up.\nLocal AI clean-up") && notes[1].contains("@health-test-none is not a local model"), "{notes:?}");
+        assert!(act(lines(), "GPT", &data, &[], &|| true).await.is_empty());
+        std::fs::remove_dir_all(data).unwrap();
+        // Registry names are compared as Ollama writes them.
+        assert!(same_model("qwen2.5-coder", "Qwen2.5-Coder:latest") && same_model("localhost:5000/team/qwen", "localhost:5000/team/qwen:latest"));
+        assert!(!same_model("localhost:5000/team/qwen", "localhost:5000/team/qwen:7b"));
     }
 
     #[test]

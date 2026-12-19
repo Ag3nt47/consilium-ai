@@ -641,11 +641,14 @@ code {
   text-shadow: 0 0 5px rgba(242, 185, 15, .55), 0 0 1px rgba(0, 0, 0, .6);
 }
 
-.dot:has(> .agent-favorite-star) {
+/* Holds the status dot's place, with the star beside it and outside the dot's own pulse. */
+.dot-slot {
   position: relative;
+  display: inline-flex;
+  flex: none;
 }
 
-.dot > .agent-favorite-star {
+.dot-slot > .agent-favorite-star {
   position: absolute;
   left: calc(100% + 1px);
   top: 50%;

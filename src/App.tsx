@@ -1563,12 +1563,16 @@ function AgentDot({
       className={`agent agent-${agent.id}${exhausted ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
     >
-      <span className={`dot ${dotClass}`}>
-        {/* The favourite local AI's gold star sits in the gap beside the dot, so the name keeps its room. */}
-        {localPriority?.favorite && (
+      {localPriority?.favorite ? (
+        // The favourite local AI's gold star sits in the gap beside the dot, so the name keeps
+        // its room. It is beside the dot, not inside it, so it stays still while the dot pulses.
+        <span className="dot-slot">
+          <span className={`dot ${dotClass}`} />
           <span className="agent-favorite-star" aria-hidden="true" title="Favorite local AI: started first when the cloud AIs run out or a local AI is called for">{"\u2605"}</span>
-        )}
-      </span>
+        </span>
+      ) : (
+        <span className={`dot ${dotClass}`} />
+      )}
       <span className="agent-name">
         {localPriority && (
           <span className="agent-local-priority" title={`Backup position ${localPriority.position}${localPriority.favorite ? " · Favorite" : ""}`}>
@@ -3387,10 +3391,15 @@ export default function App() {
   }
 
   async function adoptLocalModel(model: string) {
-    await api.adoptLocalModel(model);
-    localAiPreferencesRevision.current += 1;
-    refreshAgents();
-    setCouncil(await api.getCouncil());
+    try {
+      await api.adoptLocalModel(model);
+    } finally {
+      // A step that failed late may still have added the model, so what is shown is read again
+      // either way.
+      localAiPreferencesRevision.current += 1;
+      refreshAgents();
+      setCouncil(await api.getCouncil());
+    }
   }
 
   function closeLocalAiPreferences() {

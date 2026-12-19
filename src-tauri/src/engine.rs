@@ -2488,6 +2488,21 @@ impl RealHost {
         Ok((lease, note))
     }
 
+    /// The cloud AI a local model's out-of-reach task goes to: one of this council that is set
+    /// up on this computer and not switched off in this chat. One that can answer now is
+    /// preferred; else the first, which takes the task up when it is back.
+    fn cloud_helper(&self, members: &[String], installed: &dyn Fn(&'static Agent) -> bool) -> Option<String> {
+        let now = store::now_ms();
+        let cloud: Vec<&String> = members
+            .iter()
+            .filter(|id| {
+                agents::by_id(id).is_some_and(|a| !agents::is_local(a) && installed(a))
+                    && !crate::switched::is_off(self.store.dir(), &self.conversation, id)
+            })
+            .collect();
+        cloud.iter().find(|id| self.bench.until(id, now).is_none()).or(cloud.first()).map(|id| id.to_string())
+    }
+
     async fn wait_for_work(&self, agent: &'static Agent, events: &[Event], cancel: &CancellationToken)
         -> Result<(Option<crate::task_reservations::Lease>, String), String> {
         loop {
@@ -2580,16 +2595,8 @@ impl council::Host for RealHost {
         // built around that request, and a check on its reply (see `local_focus`).
         let focused = local && settings.local_focus;
         let focus = focused.then(|| crate::local_focus::focus(&events, agent.id, workspace.is_some())).flatten();
-        // The cloud AI a local model's out-of-reach task goes to: one that can answer now, else the
-        // first in the council, which takes it up when it is back.
-        let cloud_helper = focused.then(|| {
-            let now = store::now_ms();
-            let cloud = || members.iter().filter(|id| {
-                agents::by_id(id).is_some_and(|a| !agents::is_local(a))
-                    && !crate::switched::is_off(self.store.dir(), &self.conversation, id)
-            });
-            cloud().find(|id| self.bench.until(id, now).is_none()).or_else(|| cloud().next()).cloned()
-        }).flatten();
+        let continuing = focus.as_ref().is_some_and(crate::local_focus::Focus::continuing);
+        let council_members = focused.then(|| members.clone());
         let mut system = if focused {
             crate::local_focus::system(
                 agent.id, answer, rounds, &ctx, focus.as_ref(), std::env::consts::OS,
@@ -2856,9 +2863,10 @@ checking what it would remove (list the folder first), so everything else still 
             // A local model that says its task is beyond it passes the task to a cloud AI, with
             // the reason, and is free for the next one.
             let reply = reply.map(|mut reply| {
-                if focused && crate::local_focus::says_beyond(&reply.text) {
+                if let Some(members) = council_members.as_ref().filter(|_| crate::local_focus::says_beyond(&reply.text)) {
                     let board = crate::tasks::load(workload_host.store.dir(), &workload_host.conversation);
-                    if let Some(text) = crate::local_focus::hand_over(&reply.text, agent.id, &board, cloud_helper.as_deref()) {
+                    let cloud = workload_host.cloud_helper(members, &|a| agents::installed(a));
+                    if let Some(text) = crate::local_focus::hand_over(&reply.text, agent.id, &board, cloud.as_deref(), continuing) {
                         reply.text = text;
                     }
                 }
@@ -2934,14 +2942,16 @@ checking what it would remove (list the folder first), so everything else still 
         (!added.is_empty()).then(|| format!("{} saved to council memory: {}", agent.name, added.join("; ")))
     }
 
-    fn local_ai(&self, agent: &'static Agent, reply: &str, busy: Vec<String>)
+    fn local_ai(&self, agent: &'static Agent, reply: &str, busy: Vec<String>, stop: CancellationToken)
         -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send>>> {
         let directives = crate::local_health::directives(reply);
         if directives.is_empty() {
             return None;
         }
         let (by, data) = (agent.name.to_string(), self.data.clone());
-        Some(Box::pin(async move { crate::local_health::act(directives, &by, &data, &busy).await }))
+        Some(Box::pin(async move {
+            crate::local_health::act(directives, &by, &data, &busy, &move || stop.is_cancelled()).await
+        }))
     }
 
     fn local_trouble(&self, agent: &'static Agent)
@@ -3416,16 +3426,38 @@ mod tests {
         // A task beyond a local model goes to a cloud AI of the council, and the board shows it.
         use crate::tasks::{Op, Status};
         crate::tasks::apply(engine.store.dir(), &conv, "focusf", &[Op::Take { task: "Download the fonts".into() }]).unwrap();
-        let beyond = "BEYOND: it needs the internet to download the font files";
+        let beyond = "BEYOND: #1 needs the internet to download the font files";
         let (reply, prompts) = ask_local_model(&engine, &conv, "FocusF", vec![beyond, search]).await;
         assert_eq!(prompts.len(), 1, "saying so is an answer, not drift");
         assert!(prompts[0].0.contains("BEYOND:"), "the instructions say how to hand a task over");
-        assert_eq!(reply.text, format!(
-            "{beyond}\nTASK: hand #1 to @gpt\n@gpt #1 is beyond a local model (it needs the internet to download the font files). It is yours when you can take it."
-        ));
+        // Which cloud AIs are set up differs from one computer to the next: with one, the task is
+        // handed to it; with none, it is marked blocked with the reason.
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec!["focusf".into()], 1));
+        let members = engine.config.get().members;
+        let helper = host.cloud_helper(&members, &|a| agents::installed(a));
         crate::tasks::apply(engine.store.dir(), &conv, "focusf", &crate::tasks::task_lines(&reply.text)).unwrap();
         let board = crate::tasks::load(engine.store.dir(), &conv);
-        assert_eq!((board.tasks[0].owner.as_deref(), board.tasks[0].status), (Some("gpt"), Status::Doing));
+        match &helper {
+            Some(cloud) => {
+                assert_eq!(reply.text, format!(
+                    "{beyond}\nTASK: hand #1 to @{cloud}\n@{cloud} #1 is beyond a local model (needs the internet to download the font files). It is yours when you can take it."
+                ));
+                assert_eq!((board.tasks[0].owner.as_deref(), board.tasks[0].status), (Some(cloud.as_str()), Status::Doing));
+            }
+            None => {
+                assert!(reply.text.starts_with(&format!("{beyond}\nTASK: blocked #1 - beyond a local model: needs the internet")), "{}", reply.text);
+                assert_eq!(board.tasks[0].status, Status::Blocked);
+            }
+        }
+        // Only a cloud AI that is in the council, set up here and not switched off in this chat
+        // is offered the task; one that can answer now comes before one that is resting.
+        assert!(members.iter().any(|id| id == "gpt") && members.iter().any(|id| id == "claude"), "{members:?}");
+        assert_eq!(host.cloud_helper(&members, &|_| false), None, "an AI that is not set up is never handed a task");
+        assert_eq!(host.cloud_helper(&members, &|a| a.id == "claude").as_deref(), Some("claude"));
+        let first = host.cloud_helper(&members, &|_| true).unwrap();
+        assert!(!agents::is_local_id(&first));
+        crate::switched::set(engine.store.dir(), &conv, &first, false).unwrap();
+        assert_ne!(host.cloud_helper(&members, &|_| true), Some(first));
 
         // Switched off in Settings: the council's ordinary instructions, and no check.
         engine.config.set_local_focus(false).unwrap();

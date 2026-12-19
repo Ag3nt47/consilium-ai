@@ -7,11 +7,13 @@ const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf
 test("the favourite local AI carries a small gold star on its council box", () => {
   const app = read("src/App.tsx");
   const css = read("src/styles.css");
-  // The star sits beside the status dot, so it never takes room from the AI's name.
-  assert.match(app, /<span className=\{`dot \$\{dotClass\}`\}>[\s\S]{0,400}localPriority\?\.favorite && \([\s\S]{0,80}className="agent-favorite-star"/);
+  // The star sits beside the status dot, so it never takes room from the AI's name. It is the
+  // dot's neighbour, not its child: a working or frozen dot pulses, and the star must not.
+  assert.match(app, /localPriority\?\.favorite \? \([\s\S]{0,400}<span className="dot-slot">\s*<span className=\{`dot \$\{dotClass\}`\} \/>\s*<span className="agent-favorite-star"/);
+  assert.doesNotMatch(app, /<span className=\{`dot \$\{dotClass\}`\}>/);
   assert.match(app, /Favorite local AI: started first when the cloud AIs run out/);
   assert.match(css, /\.agent-favorite-star \{\s*color: #f2b90f;/);
-  assert.match(css, /\.dot > \.agent-favorite-star \{\s*position: absolute;/);
+  assert.match(css, /\.dot-slot > \.agent-favorite-star \{\s*position: absolute;/);
   // The same gold in every theme: no theme overrides it.
   assert.doesNotMatch(css, /\[data-theme="[a-z0-9]+"\][^{]*\.agent-favorite-star/);
 });

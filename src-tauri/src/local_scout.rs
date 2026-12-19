@@ -100,7 +100,7 @@ fn gib(mb: u64) -> String {
 }
 
 /// Ollama treats a tag with no version as `:latest`.
-fn canonical(tag: &str) -> String {
+pub(crate) fn canonical(tag: &str) -> String {
     let tag = tag.trim().to_lowercase();
     if tag.rsplit('/').next().is_some_and(|last| last.contains(':')) { tag } else { format!("{tag}:latest") }
 }
@@ -185,7 +185,10 @@ fn candidate(model: &OllamaTagModel, machine: &Machine, council: &[LocalModel], 
         out.why = format!("Not ranked: {reason}.");
         return out;
     }
-    if needs_mb > budget {
+    // A computer whose memory could not be read is not one where nothing fits: the model is
+    // ranked by what it is, and the reason says the fit is not known.
+    let measured = machine.total_memory_mb > 0;
+    if measured && needs_mb > budget {
         out.fit = Fit::TooBig;
         out.why = format!(
             "Too big for this computer: it needs about {} and {} can be spared of the {} installed.",
@@ -193,7 +196,7 @@ fn candidate(model: &OllamaTagModel, machine: &Machine, council: &[LocalModel], 
         );
         return out;
     }
-    out.fit = if needs_mb as f64 <= budget as f64 * COMFORTABLE { Fit::Comfortable } else { Fit::Tight };
+    out.fit = if !measured || needs_mb as f64 <= budget as f64 * COMFORTABLE { Fit::Comfortable } else { Fit::Tight };
     // More parameters answer better, with less gained from each doubling.
     let mut score = (f64::from(parameters_b) + 1.0).log2() * 100.0;
     let mut why = vec![format!("{parameters_b:.1} billion parameters, needs about {}", gib(needs_mb))];
@@ -205,7 +208,9 @@ fn candidate(model: &OllamaTagModel, machine: &Machine, council: &[LocalModel], 
         score *= 0.8;
         why.push("heavily compressed, so less accurate".into());
     }
-    if out.fit == Fit::Tight {
+    if !measured {
+        why.push("this computer's memory could not be read, so whether it fits is not known".into());
+    } else if out.fit == Fit::Tight {
         score *= 0.7;
         why.push("fits, with little memory left for anything else".into());
     } else {
@@ -285,12 +290,11 @@ pub async fn adopt(config: &crate::config::Config, model: &str, base_url: Option
         Some(id) => id.clone(),
         None => {
             let custom = crate::ollama::to_custom_ai(found, base_url)?;
-            // Two tags of one model ("qwen2.5-coder:7b" and ":14b") would share a name.
-            let name = if crate::agents::by_id(&custom.id).is_some() {
-                format!("{} {}", custom.name, found.name.split(':').nth(1).unwrap_or("local"))
-            } else {
-                custom.name.clone()
-            };
+            let tag = found.name.rsplit('/').next().and_then(|last| last.split(':').nth(1)).unwrap_or("local");
+            let name = free_name(&custom.name, tag, &|name| {
+                let id = crate::customai::slug(name);
+                id.len() < 2 || crate::agents::by_id(&id).is_some()
+            });
             crate::customai::add(&name, &custom.base_url, &custom.model, true)?
         }
     };
@@ -298,9 +302,30 @@ pub async fn adopt(config: &crate::config::Config, model: &str, base_url: Option
     if !config.is_member(&id) {
         config.set_member(&id, true)?;
     }
-    let order = config.get().local_ai_fallback_order;
+    // The saved order can still name a local AI that has since been removed, and saving one that
+    // does would be refused.
+    let order = config.get().local_ai_fallback_order.into_iter().filter(|id| crate::agents::is_local_id(id)).collect();
     config.set_local_ai_preferences(Some(id.clone()), order)?;
     Ok(id)
+}
+
+/// The most characters a council AI's name may have (see `customai::validate`).
+const NAME_CHARS: usize = 24;
+
+/// A name for a model that is new to the council: short enough to be accepted, and not one that
+/// `taken` says another AI already answers to. Two tags of one model ("qwen2.5-coder:7b" and
+/// ":14b") clean to the same name, so the second carries its tag, and a third a number.
+fn free_name(name: &str, tag: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let fitted = |suffix: &str| {
+        let room = NAME_CHARS.saturating_sub(suffix.chars().count());
+        format!("{}{suffix}", name.trim().chars().take(room).collect::<String>().trim_end())
+    };
+    let tagged = fitted(&format!(" {tag}"));
+    [fitted(""), tagged.clone()]
+        .into_iter()
+        .chain((2..100).map(|n| fitted(&format!(" {tag} {n}"))))
+        .find(|candidate| !taken(candidate))
+        .unwrap_or(tagged)
 }
 
 #[cfg(test)]
@@ -424,5 +449,29 @@ mod tests {
         );
         assert_eq!(report.best.as_deref(), Some("qwen2.5-coder:7b"));
         assert!(report.candidates[1].why.contains("heavily compressed"));
+    }
+
+    #[test]
+    fn a_computer_whose_memory_cannot_be_read_still_gets_a_ranking() {
+        let report = rank(&installed(), Machine { total_memory_mb: 0, available_memory_mb: 0, cores: 8 }, &[], &[]);
+        let best = report.candidates.iter().find(|c| Some(&c.model) == report.best.as_ref()).expect("a best model");
+        assert!(best.fit == Fit::Comfortable && best.why.contains("memory could not be read"), "{best:?}");
+        assert!(!report.candidates.iter().any(|c| c.fit == Fit::TooBig), "nothing is ruled out on a number that was never measured");
+    }
+
+    #[test]
+    fn a_model_new_to_the_council_gets_a_name_it_can_be_saved_under() {
+        let free = |_: &str| false;
+        assert_eq!(free_name("Qwen Coder", "7b", &free), "Qwen Coder");
+        // The plain name is taken by the other tag of the same model, then the tagged one too.
+        assert_eq!(free_name("Qwen Coder", "14b", &|name| name == "Qwen Coder"), "Qwen Coder 14b");
+        assert_eq!(free_name("Qwen Coder", "14b", &|name| name == "Qwen Coder" || name == "Qwen Coder 14b"), "Qwen Coder 14b 2");
+        // A long model name is cut to what a council AI's name may be, with the tag kept whole.
+        let long = "Deepseek Coder V2 Lite Instruct";
+        let plain = free_name(long, "16b-q4_K_M", &free);
+        assert_eq!(plain, "Deepseek Coder V2 Lite I");
+        let tagged = free_name(long, "16b-q4", &|name| name == plain);
+        assert_eq!(tagged, "Deepseek Coder V2 16b-q4");
+        assert!(plain.chars().count() <= NAME_CHARS && tagged.chars().count() <= NAME_CHARS);
     }
 }

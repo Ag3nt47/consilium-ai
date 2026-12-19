@@ -62,7 +62,7 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
   }
 
   async function adopt(model: string) {
-    if (saving) return;
+    if (saving || scouting) return;
     setSaving(true);
     setError("");
     try {
@@ -225,7 +225,7 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
                             <button
                               type="button"
                               className="btn ghost small-btn"
-                              aria-disabled={saving}
+                              aria-disabled={saving || scouting}
                               title={candidate.in_council ? `Make ${candidate.model} the favorite` : `Add ${candidate.model} to the Council and make it the favorite`}
                               onClick={() => void adopt(candidate.model)}
                             >
