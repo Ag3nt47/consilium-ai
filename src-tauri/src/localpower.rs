@@ -432,7 +432,7 @@ fn available_mb() -> u64 {
 }
 
 /// The biggest apps by memory, with their size, for the "close something first" note.
-fn top_apps(limit: usize) -> Vec<String> {
+pub(crate) fn top_apps(limit: usize) -> Vec<String> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     let Ok(mut sys) = System::new() else { return Vec::new() };
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_memory());

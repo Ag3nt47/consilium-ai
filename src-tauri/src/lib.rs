@@ -31,6 +31,7 @@ mod link;
 mod lan_notes;
 mod live_turns;
 mod local_focus;
+mod local_health;
 mod local_scout;
 mod localpower;
 mod liveui;

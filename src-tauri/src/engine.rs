@@ -2614,17 +2614,20 @@ impl council::Host for RealHost {
                 focus.as_ref().map(|focus| focus.topic()).as_deref(),
             ));
         } else {
-            let locals: Vec<String> = members
+            let local_members: Vec<(String, String)> = members
                 .iter()
                 .filter_map(|m| agents::by_id(m))
                 .filter(|a| agents::is_local(a))
-                .map(|a| a.name.to_string())
+                .map(|a| (a.id.to_string(), a.name.to_string()))
                 .collect();
+            let locals: Vec<String> = local_members.iter().map(|(_, name)| name.clone()).collect();
             if !locals.is_empty() {
                 system.push_str(&crate::skills::for_flagship(
                     &self.skill_library,
                     &locals,
                 ));
+                // How to look after them: check, start, force, stop and clean up.
+                system.push_str(&crate::local_health::for_council(&local_members));
             }
         }
         // Everyone's plan usage and reset times, as last read (not for local models: no plan).
@@ -2926,6 +2929,22 @@ checking what it would remove (list the folder first), so everything else still 
         }
         let added = self.memory.remember(agent.name, &today(), &facts).ok()?;
         (!added.is_empty()).then(|| format!("{} saved to council memory: {}", agent.name, added.join("; ")))
+    }
+
+    fn local_ai(&self, agent: &'static Agent, reply: &str, busy: Vec<String>)
+        -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send>>> {
+        let directives = crate::local_health::directives(reply);
+        if directives.is_empty() {
+            return None;
+        }
+        let (by, data) = (agent.name.to_string(), self.data.clone());
+        Some(Box::pin(async move { crate::local_health::act(directives, &by, &data, &busy).await }))
+    }
+
+    fn local_trouble(&self, agent: &'static Agent)
+        -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>> {
+        let (conversation, id, data) = (self.conversation.clone(), agent.id.to_string(), self.data.clone());
+        Some(Box::pin(async move { crate::local_health::trouble(&conversation, &id, &data).await }))
     }
 
     fn tasks(&self, agent: &'static Agent, reply: &str) -> Option<String> {

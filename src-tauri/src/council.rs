@@ -93,6 +93,15 @@ pub trait Host: Send + Sync + 'static {
     fn tasks(&self, _agent: &'static Agent, _reply: &str) -> Option<String> {
         None
     }
+    /// Carries out an answer's `LOCAL_AI:` lines (check, start, force, stop, clean up). `busy` are
+    /// the AIs answering now. The future gives the notes to show; None when there are no lines.
+    fn local_ai(&self, _agent: &'static Agent, _reply: &str, _busy: Vec<String>) -> Option<Pin<Box<dyn Future<Output = Vec<String>> + Send>>> {
+        None
+    }
+    /// A check-up of a local model that failed to start or to answer, as a note for the council.
+    fn local_trouble(&self, _agent: &'static Agent) -> Option<Pin<Box<dyn Future<Output = Option<String>> + Send>>> {
+        None
+    }
     /// Persists granted answer slots before a worker can consume them.
     fn extra_answers(&self, _extra: &HashMap<String, u32>, _pulled_in: usize) {}
     /// Persists actual dispatch requests while the generation lock still protects them.
@@ -167,6 +176,21 @@ fn answered_again(conversation: &str, id: &str) {
 /// An AI couldn't answer because of a real error (not usage): tells every other AI that can
 /// answer, and brings them into the turn to work out why. At most one alarm a turn, and one per AI
 /// and error until that AI answers again, so a failing alarm round can't start another.
+/// Posts a check-up of a local model that failed to start or answer, so the council can see what
+/// is wrong and help. The check runs beside the turn and never holds it up.
+fn report_local_trouble(s: &Arc<Shared>, failed: &'static Agent) {
+    if !agents::is_local(failed) || s.cancel.is_cancelled() {
+        return;
+    }
+    let Some(check) = s.host.local_trouble(failed) else { return };
+    let shared = s.clone();
+    tokio::spawn(async move {
+        if let Some(note) = check.await {
+            note_as(&shared, CONSILIUM, &note);
+        }
+    });
+}
+
 fn alarm(s: &Arc<Shared>, failed: &'static Agent, why: &str) {
     let key = (s.turn.conversation.clone(), failed.id.to_string());
     let now = now_ms();
@@ -1026,6 +1050,16 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                             s.host.event(&e);
                         }
                     }
+                    // Starting a model can take a minute; the turn goes on meanwhile.
+                    let busy = s.state.lock().unwrap().live.iter().filter(|live| **live != id).cloned().collect();
+                    if let Some(work) = s.host.local_ai(agent, &reply.text, busy) {
+                        let shared = s.clone();
+                        tokio::spawn(async move {
+                            for note in work.await {
+                                note_as(&shared, CONSILIUM, &note);
+                            }
+                        });
+                    }
                 }
                 let mut start = Vec::new();
                 {
@@ -1145,6 +1179,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                             s.host.event(&e);
                         }
                         alarm(&s, agent, &why);
+                        report_local_trouble(&s, agent);
                     }
                 }
                 outcome = AnswerOutcome::Failed;
@@ -1377,6 +1412,7 @@ async fn power_on_stand_in(s: Arc<Shared>, failed: String, candidates: Vec<&'sta
         if let Err(why) = s.host.power_on_local(a.id).await {
             s.bench.defer_local(a.id, now_ms());
             note_as(&s, CONSILIUM, &format!("{} couldn't be switched on: {why}", a.name));
+            report_local_trouble(&s, a);
             continue;
         }
         if s.cancel.is_cancelled() {
@@ -1507,9 +1543,25 @@ mod tests {
         power_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         power_log: Mutex<Vec<String>>,
         auto_power: crate::auto_power::Registry,
+        /// Answer `LOCAL_AI:` lines and local failures with notes, as the app does.
+        care: bool,
     }
 
     impl Host for Fake {
+        fn local_ai(&self, agent: &'static Agent, reply: &str, busy: Vec<String>) -> Option<Pin<Box<dyn Future<Output = Vec<String>> + Send>>> {
+            let lines: Vec<String> = reply.lines().filter(|line| line.starts_with("LOCAL_AI:")).map(str::to_string).collect();
+            if !self.care || lines.is_empty() {
+                return None;
+            }
+            let by = agent.name.to_string();
+            Some(Box::pin(async move { lines.into_iter().map(|line| format!("{by} asked: {line} (busy: {})", busy.join(","))).collect() }))
+        }
+
+        fn local_trouble(&self, agent: &'static Agent) -> Option<Pin<Box<dyn Future<Output = Option<String>> + Send>>> {
+            let name = agent.name.to_string();
+            self.care.then(|| Box::pin(async move { Some(format!("Local AI check: {name}")) }) as Pin<Box<dyn Future<Output = Option<String>> + Send>>)
+        }
+
         fn resolve_agent(&self, id: &str) -> Option<&'static Agent> {
             self.locals.iter().copied().find(|agent| agent.id == id).or_else(|| agents::by_id(id))
         }
@@ -1601,6 +1653,7 @@ mod tests {
             allowance_updates: Mutex::new(vec![]),
             asked: Mutex::new(vec![]),
             installed: ["gpt", "claude", "gemini"].into_iter().collect(),
+            care: false,
             locals: vec![],
             local_priority: vec![],
             ci_wait_error: None,
@@ -2408,6 +2461,54 @@ mod tests {
         assert_eq!(said(&ev), [(top.id.to_string(), "local here".to_string())]);
         assert!(host.auto_power.owns(top.id), "every cloud AI is still out, so the model stays on");
         assert!(!ev.iter().any(|e| e.text.starts_with("No other AI")));
+    }
+
+    #[tokio::test]
+    async fn the_council_is_told_what_ails_a_local_model_and_its_local_ai_lines_are_acted_on() {
+        // Notes written beside the turn: wait until `wanted` of them are there.
+        async fn notes(store: &Arc<Store>, c: &str, wanted: usize) -> Vec<String> {
+            let matching = || -> Vec<String> {
+                store.load(c).unwrap().into_iter().filter(|e| e.sender == CONSILIUM).map(|e| e.text)
+                    .filter(|note| note.starts_with("Local AI check") || note.contains("asked: LOCAL_AI")).collect()
+            };
+            for _ in 0..100 {
+                if matching().len() >= wanted {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            matching()
+        }
+
+        // A council member's LOCAL_AI line is carried out, and it is not itself counted as busy.
+        let (store, c) = setup();
+        let mut host = fake(|_, _, _| Ok("I'll get it going.\nLOCAL_AI: force @qwen".into()));
+        host.care = true;
+        go_with_members(&store, &c, Arc::new(host), &["gpt"], &["gpt"], 1, Arc::new(Bench::new())).await;
+        assert_eq!(notes(&store, &c, 1).await, ["ChatGPT asked: LOCAL_AI: force @qwen (busy: )"]);
+        std::fs::remove_dir_all(store.dir()).unwrap();
+
+        // A local model that will not start is checked, and the council is told what was found.
+        let (store, c) = setup();
+        let top = power_fixture("carefixturetop");
+        let spare = power_fixture("carefixturespare");
+        let mut host = powered_fake(move |id, _, _| match id {
+            "gpt" => Err("quota exceeded".into()),
+            id if id == spare.id => Ok("spare here".into()),
+            _ => panic!("unexpected stand-in: {id}"),
+        }, &[top, spare], &[top, spare]);
+        host.care = true;
+        host.power_results.insert(top.id.to_string(), Err("its server didn't answer".into()));
+        let ev = go_with_members(&store, &c, Arc::new(host), &["gpt"], &[top.id, spare.id, "gpt"], 1, Arc::new(Bench::new())).await;
+        assert!(ev.iter().any(|e| e.text == format!("{} couldn't be switched on: its server didn't answer", top.name)));
+        assert_eq!(notes(&store, &c, 1).await, [format!("Local AI check: {}", top.name)], "only the one that failed");
+        std::fs::remove_dir_all(store.dir()).unwrap();
+
+        // Without the app behind it (the default host), nothing extra is said.
+        let (store, c) = setup();
+        go_with_members(&store, &c, Arc::new(fake(|_, _, _| Ok("LOCAL_AI: cleanup".into()))), &["gpt"], &["gpt"], 1, Arc::new(Bench::new())).await;
+        assert!(notes(&store, &c, 1).await.is_empty());
+        std::fs::remove_dir_all(store.dir()).unwrap();
     }
 
     #[tokio::test]

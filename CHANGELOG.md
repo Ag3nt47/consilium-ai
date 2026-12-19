@@ -21,6 +21,15 @@
   against this computer's memory and processor cores. One click adds the best one to the Council
   and makes it the favourite. The favourite local AI carries a small gold star on its Council
   box.
+- Tell the Council what ails a local AI. When a local model fails to start or to answer,
+  Consilium checks it step by step (program installed, server answering, model present, memory,
+  disk) and posts a **Local AI check** note with the exact fix for each problem.
+- Let Council members look after local AIs with a line of their own: `LOCAL_AI: check @id` asks
+  the model a test question to prove it runs, `LOCAL_AI: start @id`, `LOCAL_AI: force @id` starts
+  it even when memory is short, `LOCAL_AI: stop @id`, and `LOCAL_AI: cleanup` frees memory held
+  by idle local models and removes Consilium's leftover temporary files. A clean-up never closes
+  your apps or deletes your files or models; it lists unused models with the command to remove
+  them for you to approve.
 
 ## 0.3.80
 
