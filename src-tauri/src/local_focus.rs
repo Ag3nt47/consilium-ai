@@ -230,7 +230,7 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
 
 impl Focus {
     /// Everything the human or another AI asked for here, lowercase, for matching by word.
-    fn topic(&self) -> String {
+    pub fn topic(&self) -> String {
         format!("{} {}", self.task, self.earlier.as_deref().unwrap_or_default()).to_lowercase()
     }
 

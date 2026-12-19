@@ -11,6 +11,11 @@
 - Let a local AI pass on a task it cannot do. One line starting `BEYOND:` with the reason hands
   the task to a cloud AI of the council, which is told why, and the local AI goes on with the
   next task. With no cloud AI in the council the task is marked blocked with that reason.
+- Ship a starter toolkit for local AIs in the skill library: runbooks with exact commands for
+  finding code, changing files, running tests, Git, fixing a failed build, calculating and
+  generating without the internet, starting a project, and a list of documentation, generator
+  and calculator sites with how to fetch one as text. The runbooks that match the request are
+  named first in a local AI's prompt.
 
 ## 0.3.80
 

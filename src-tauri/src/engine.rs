@@ -2611,6 +2611,7 @@ impl council::Host for RealHost {
                 &self.skill_library,
                 &crate::skills::index(&self.skill_library),
                 std::env::consts::OS,
+                focus.as_ref().map(|focus| focus.topic()).as_deref(),
             ));
         } else {
             let locals: Vec<String> = members
