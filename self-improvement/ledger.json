@@ -111,13 +111,13 @@
   },
   {
     "id": "localpower-turn-on-stops-busy",
-    "status": "open",
+    "status": "fixed",
     "severity": "medium",
     "source": "bug-performance-review",
-    "title": "localpower::turn_on frees memory by stopping other local servers without asking whether they are answering",
-    "evidence": "Read in review; the clean-up path now asks auto_power::is_busy but turn_on does not.",
+    "title": "Starting a local model could stop the server of another model that was answering",
+    "evidence": "localpower::turn_on made room by turning off every other server Consilium had started, without asking whether its model was at work.",
     "found": "2026-12-19",
-    "fix": "Ask auto_power::global().is_busy before stopping another model's server."
+    "fix": "turn_on leaves on any server with a model at work (split_at_work, auto_power::is_busy) and reports it. Unit test localpower::room_is_never_made_with_a_server_whose_model_is_answering."
   },
   {
     "id": "bundle-size",

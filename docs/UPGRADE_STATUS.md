@@ -312,7 +312,7 @@ above, none has been tried on an installed build with a real model. Open rows ar
 | Runbook index is read from disk on every local ask | 🕓 | `skills::index` re-reads each runbook; cache by modification time. Small beside a model call, but it is on every ask. |
 | `switched::is_off` and `customai::load` read their JSON on every call | 🕓 | Called per member per ask. Cache with invalidation on write. |
 | `runcmd::handled` searches every event for each command box | 🕓 | Same shape as the `local_focus` scan fixed above; build the set of references once per render. |
-| `localpower::turn_on` stops other local servers without asking whether they are answering | 🕓 | It frees memory by turning off other models; it should ask `auto_power::is_busy` first, as clean-up now does. |
+| Starting a local model could stop the server of one that was answering | ✅ | `localpower::turn_on` frees memory by turning off the other servers Consilium started. It now leaves on any server with a model at work (`split_at_work`, asking `auto_power::is_busy`) and says so in its report. |
 | Blocking file locks on async threads | 🕓 | `tasks::load`, `reserve_work`, `local_transcript` and the default `power_off_local` do file or process work on the async runtime. Move to `spawn_blocking`. |
 | Main bundle is 735 kB (228 kB gzipped) and `source-outline.worker` is 3.5 MB | 🕓 | Vite warns above 500 kB. Split Settings, the Local AIs dialog and the outline worker's grammars into lazy chunks. |
 | `escalation.rs` has no callers and `health.rs` is not compiled | 🕓 | Wire them in or remove them; decide with the council. |

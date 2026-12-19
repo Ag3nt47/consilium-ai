@@ -31,6 +31,8 @@
   your apps or deletes your files or models; it lists unused models with the command to remove
   them for you to approve. A model that is answering, in any conversation, is never switched
   off or unloaded, and a clean-up switches off only the models Consilium started by itself.
+- Starting a local model no longer makes room by stopping the server of another local model
+  that is answering.
 - Fix the lint failures on the current stable Rust toolchain, so checks keep passing after the
   next toolchain update.
 
