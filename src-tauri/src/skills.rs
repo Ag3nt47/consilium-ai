@@ -102,6 +102,7 @@ pub const TOOLS: &[Tool] = &[
     tool!("tool-check", "which developer programs are installed", true, false),
     tool!("cheat-check", "lines in your change that silence a check instead of fixing it", true, false),
     tool!("docs-search", "where a name is defined in the installed packages", true, false),
+    tool!("page-check", "load a page of this project: blank? script errors?", true, false),
     tool!("edit-file", "replace exact text in a file; how to use it is in kit-toolbox", false, false),
     tool!("hooks-setup", "add a commit hook that stops keys and silenced checks", false, false),
     tool!("sandbox-run", "run a command in a container with no network", false, false),
@@ -497,6 +498,8 @@ mod tests {
                 // A tool that only reports must not write or delete. (It may print the command to
                 // push or install with, as advice.)
                 if tool.read_only {
+                    // The one thing such a tool may remove is the temporary folder it made itself.
+                    let text: String = text.lines().filter(|line| !line.ends_with("# its own temporary folder")).collect::<Vec<_>>().join("\n");
                     for banned in ["rm -", "Remove-Item", "git commit", "git reset", "git checkout", "git clean", "Set-Content", "Out-File", "WriteAllText", " > \"$"] {
                         assert!(!text.contains(banned), "{}.{ext} contains {banned}", tool.name);
                     }
@@ -644,6 +647,39 @@ mod tests {
         assert!(!ok && said.contains("No installed package here has nosuchpackage in its name."), "{said}");
         let (said, ok) = run_tool(&library, &project, "docs-search", &[], "");
         assert!(!ok && said.contains("Usage: docs-search NAME"), "{said}");
+
+        // page-check: a page that renders, one a script error leaves blank, and addresses it
+        // will not open. Where no browser is installed it says so and nothing more is tried.
+        std::fs::write(
+            project.join("list.html"),
+            "<!doctype html><html lang=\"en\"><head><meta name=\"viewport\" content=\"width=device-width\"><title>Shop list</title></head>\n<body><h1>Shop</h1><p>Three items.</p><input type=\"text\"><script>document.body.insertAdjacentHTML('beforeend', '<p>added by script</p>');</script></body></html>\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("blank.html"), "<!doctype html><html><head><title>Blank</title></head><body><div id=\"root\"></div><script>renderApp();</script></body></html>\n").unwrap();
+        let (said, ok) = run_tool(&library, &project, "page-check", &["https://example.com/"], "");
+        assert!(!ok && said.contains("opens this project's own pages only"), "{said}");
+        let (said, ok) = run_tool(&library, &project, "page-check", &["http://localhost:80@example.com/"], "");
+        assert!(!ok && said.contains("opens this project's own pages only"), "{said}");
+        let (said, ok) = run_tool(&library, &project, "page-check", &["missing.html"], "");
+        assert!(!ok && said.contains("No such file: missing.html"), "{said}");
+        let (said, ok) = run_tool(&library, &project, "page-check", &[], "");
+        assert!(!ok && said.contains("Usage: page-check FILE.html"), "{said}");
+        let (said, ok) = run_tool(&library, &project, "page-check", &["list.html"], "");
+        if said.contains("No browser that can run without a window was found") {
+            assert!(!ok, "{said}");
+        } else {
+            assert!(ok, "{said}");
+            for expected in ["Page: Shop list", "Text: 6 words. Starts: Shop Three items. added by script", "Script errors: none", "1 form fields have no id", "RESULT: OK"] {
+                assert!(said.contains(expected), "page-check should say {expected:?}:\n{said}");
+            }
+            let (said, ok) = run_tool(&library, &project, "page-check", &["blank.html"], "");
+            assert!(!ok, "{said}");
+            for expected in ["Page: Blank", "Text: none. The page is blank", "Uncaught ReferenceError: renderApp is not defined", "No lang on <html>.", "RESULT: PROBLEMS (2)"] {
+                assert!(said.contains(expected), "page-check should say {expected:?}:\n{said}");
+            }
+        }
+        std::fs::remove_file(project.join("list.html")).unwrap();
+        std::fs::remove_file(project.join("blank.html")).unwrap();
 
         // hooks-setup: after it, a commit that holds a token or silences a check is stopped by
         // Git itself, and a clean one goes through.
