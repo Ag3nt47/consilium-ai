@@ -61,6 +61,7 @@ import {
 } from "./api";
 import { LocalPowerButton, isLocalOffline } from "./localpower";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
+import { RuleBooks } from "./RuleBooks";
 import { ProcessInventoryView } from "./ProcessInventoryView";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { azureSpeechRegion } from "./azure-speech";
@@ -92,7 +93,7 @@ import { TaskBoardPanel } from "./tasks";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
-import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
+import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./demo";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
@@ -2290,6 +2291,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
   const [showLocalAiPreferences, setShowLocalAiPreferences] = useState(false);
+  const [showRuleBooks, setShowRuleBooks] = useState(!IN_APP && demoRuleBooks);
   const localAiPreferencesTrigger = useRef<HTMLButtonElement>(null);
   const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
@@ -6001,7 +6003,8 @@ export default function App() {
           onClose={closeLocalAiPreferences}
         />
       )}
-      {showSettings && (
+      {showRuleBooks && <RuleBooks conversation={current} onClose={() => setShowRuleBooks(false)} />}
+      {showSettings && !showRuleBooks && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
             <h2 id="settings-dialog-title">Settings</h2>
@@ -6185,6 +6188,14 @@ export default function App() {
               A local model gets short instructions built around your latest request. A reply that only looks around the project,
               repeats a command or hands the work back as questions is sent back to it once; a command that still only looks around is shown but not run.
             </p>
+            <div className="section-label">Rule books</div>
+            <p className="muted small">
+              The standards your AIs work to: coding, Git and CI, security, UI, verification and more. Local AIs get the core rules with
+              every request; read, change, add or switch off any rule book.
+            </p>
+            <div className="row">
+              <button type="button" className="btn" aria-haspopup="dialog" onClick={() => setShowRuleBooks(true)}>Rule books…</button>
+            </div>
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-council">
                 <h3 id="settings-council">Council and automation</h3>

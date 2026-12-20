@@ -7,7 +7,7 @@
 // state; `settings=1` opens Settings; `long=5000` puts that many invented earlier messages in
 // front of the script, to check a conversation the size a council reaches after days of work.
 // Nothing here touches the network or real conversations.
-import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
@@ -17,6 +17,8 @@ const isLocalScene = params.get("scene") === "local";
 export const demoScene = params.get("scene") === "build" || isLocalScene ? "build" : "default";
 export const demoStep = Math.max(0, Math.min(demoScene === "build" ? 99 : 5, Number(params.get("step") ?? 99)));
 export const demoSettings = params.get("settings") === "1";
+/** `rulebooks=1` opens the Rule books menu, for screenshots. */
+export const demoRuleBooks = params.get("rulebooks") === "1";
 export const demoTheme = params.get("theme");
 export const demoVoice = params.get("voice") === "1";
 export const demoWallpaper = params.get("wallpaper") === "1";
@@ -328,6 +330,57 @@ let demoLocalModels = [
 // In the stepped scenes the local model is the favourite, so its gold star shows.
 let demoLocalAiPreferences: Pick<Council, "local_ai_favorite" | "local_ai_fallback_order"> =
   isLocalScene ? { local_ai_favorite: "qwen" } : demoScene === "build" ? { local_ai_favorite: "llama" } : {};
+
+// The rule books themselves, loaded only when the Rule books menu is opened in the browser demo.
+const demoRuleBookFiles = import.meta.glob<string>("../docs/rulebooks/*.md", { query: "?raw", import: "default" });
+const demoShippedRuleBooks = new Map<string, string>();
+const demoRuleBookAuthors = new Map<string, string>();
+const demoRuleBooksOff = new Set<string>();
+let demoRuleBookSettings: Pick<RuleBooksOverview, "audience" | "depth"> = { audience: "local", depth: "auto" };
+let demoRuleBookLibrary: Promise<Map<string, string>> | null = null;
+
+function demoRuleBookTexts(): Promise<Map<string, string>> {
+  demoRuleBookLibrary ??= Promise.all(
+    Object.entries(demoRuleBookFiles).map(async ([path, load]) => [path.replace(/^.*\/|\.md$/g, ""), await load()] as const),
+  ).then((entries) => {
+    for (const [name, text] of entries) demoShippedRuleBooks.set(name, text);
+    return new Map(entries);
+  });
+  return demoRuleBookLibrary;
+}
+
+/** Reads a rule book the way `rulebooks.rs` does, closely enough for the demo. */
+function demoRuleBook(name: string, text: string): RuleBook {
+  const lines = text.split("\n");
+  const section = (heading: string) => {
+    const from = lines.findIndex((line) => line.trim().toLowerCase() === `## ${heading}`);
+    if (from < 0) return [];
+    const rest = lines.slice(from + 1);
+    const to = rest.findIndex((line) => line.startsWith("## "));
+    return to < 0 ? rest : rest.slice(0, to);
+  };
+  const rules = section("checklist").map((line) => line.trim()).filter((line) => line.startsWith("- "));
+  const keywords = lines.slice(0, 12).find((line) => /^keywords:/i.test(line.trim()));
+  const shipped = demoShippedRuleBooks.get(name);
+  const notes: string[] = [];
+  if (!rules.length) notes.push("It has no `## Checklist` with `- ` lines, so nothing from it goes into an AI's instructions. It can still be read as a file.");
+  if (name !== "core" && !keywords) notes.push("It has no `Keywords:` line near the top, so it is matched to a request by its name only.");
+  return {
+    name,
+    title: lines.find((line) => line.startsWith("# "))?.slice(2).trim() || name,
+    summary: lines.map((line) => line.trim()).find((line) => line && !line.startsWith("#")) ?? "",
+    keywords: keywords ? keywords.trim().slice(9).split(",").map((word) => word.trim().toLowerCase()).filter(Boolean) : [],
+    built_in: shipped !== undefined,
+    edited: shipped !== undefined && shipped.trimEnd() !== text.trimEnd(),
+    on: !demoRuleBooksOff.has(name),
+    always: name === "core",
+    checklist_chars: rules.reduce((sum, rule) => sum + rule.length + 1, 0),
+    lines: text.trimEnd().split("\n").length,
+    questions: section("check").filter((line) => line.trim().startsWith("- ") && line.includes("=>")).length,
+    changed_by: demoRuleBookAuthors.get(name) ?? null,
+    notes,
+  };
+}
 
 function demoCouncil(): Council {
   return {
@@ -692,6 +745,50 @@ export const demoApi = {
     demoLocalAiPreferences = { ...demoLocalAiPreferences, local_ai_favorite: id };
     return id;
   },
+  listRuleBooks: async (): Promise<RuleBooksOverview> => {
+    const books = await demoRuleBookTexts();
+    const names = [...books.keys()].sort((a, b) => Number(a !== "core") - Number(b !== "core") || a.localeCompare(b));
+    return {
+      dir: "~/Consilium/rulebooks",
+      ...demoRuleBookSettings,
+      books: names.map((name) => demoRuleBook(name, books.get(name) ?? "")),
+      favourite: demoLocalAiPreferences.local_ai_favorite ? [demoLocalAiPreferences.local_ai_favorite, "Qwen"] : null,
+    };
+  },
+  readRuleBook: async (name: string): Promise<[string, string | null]> => {
+    const text = (await demoRuleBookTexts()).get(name);
+    if (text === undefined) throw new Error(`There is no rule book named ${name}.`);
+    const shipped = demoShippedRuleBooks.get(name);
+    return [text, shipped !== undefined && shipped !== text ? shipped : null];
+  },
+  saveRuleBook: async (name: string, text: string): Promise<RuleBook> => {
+    (await demoRuleBookTexts()).set(name, text.endsWith("\n") ? text : `${text}\n`);
+    demoRuleBookAuthors.set(name, "you");
+    return demoRuleBook(name, text);
+  },
+  restoreRuleBook: async (name: string): Promise<RuleBook> => {
+    const shipped = demoShippedRuleBooks.get(name);
+    if (shipped === undefined) throw new Error(`${name} did not ship with Consilium, so there is nothing to restore.`);
+    (await demoRuleBookTexts()).set(name, shipped);
+    demoRuleBookAuthors.delete(name);
+    return demoRuleBook(name, shipped);
+  },
+  deleteRuleBook: async (name: string) => {
+    if (demoShippedRuleBooks.has(name)) throw new Error(`${name} ships with Consilium and would come back on the next start. Switch it off instead.`);
+    (await demoRuleBookTexts()).delete(name);
+  },
+  setRuleBookOn: async (name: string, on: boolean) => {
+    if (on) demoRuleBooksOff.delete(name);
+    else demoRuleBooksOff.add(name);
+  },
+  setRuleBooksAudience: async (audience: RuleBookAudience) => {
+    demoRuleBookSettings = { ...demoRuleBookSettings, audience };
+  },
+  setRuleBooksDepth: async (depth: RuleBookDepth) => {
+    demoRuleBookSettings = { ...demoRuleBookSettings, depth };
+  },
+  checkRuleBooks: async () =>
+    "\u2605 Qwen is online and passed the rule-book check (5 of 5). It was given the core rules and told where the other 14 rule books are, then asked 5 questions about the rules; each answer is checked for the words a right answer uses.",
   localModels: async () => demoLocalModels.map((model) => ({ ...model })),
   setLocalModelHost: async (id: string, host: string | null) => {
     demoLocalModels = demoLocalModels.map((model) => model.id === id ? { ...model, host } : model);
