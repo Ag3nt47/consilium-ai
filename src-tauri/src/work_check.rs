@@ -179,12 +179,40 @@ pub fn evidence(output: &str) -> String {
 
 /// Whether the output says the check's own program is missing, which is no fault of the change.
 fn program_missing(code: Option<i32>, output: &str) -> bool {
-    let output = output.to_lowercase();
+    // PowerShell wraps its error lines at the window's width, in the middle of a word if need be,
+    // so the phrases are looked for with every space and line break taken out.
+    let output: String = output.to_lowercase().split_whitespace().collect();
     code == Some(127)
-        || output.contains("command not found")
-        || output.contains("is not recognized as")
-        || output.contains("no module named pytest")
-        || output.contains("could not determine executable to run")
+        || output.contains("commandnotfound")
+        || output.contains("isnotrecognizedas")
+        || output.contains("nomodulenamedpytest")
+        || output.contains("couldnotdetermineexecutabletorun")
+}
+
+/// The text run for one check. PowerShell ends a script file with exit 0 even when the program it
+/// ran failed, so on Windows the check's own result is passed on; without this every failing check
+/// would count as passed there. What the program writes as errors is printed as plain lines, so
+/// the failing line reaches the model as the program wrote it, without PowerShell's own framing.
+fn check_script(command: &str, os: &str) -> String {
+    if os != "windows" {
+        return command.to_string();
+    }
+    [
+        "$global:LASTEXITCODE = 0",
+        "$script:consiliumFailed = $false",
+        "& {",
+        command,
+        "} 2>&1 | ForEach-Object {",
+        // A program's own error lines are not a failure by themselves; a PowerShell error is.
+        "  if ($_ -is [System.Management.Automation.ErrorRecord] -and \"$($_.FullyQualifiedErrorId)\" -notlike 'NativeCommandError*') { $script:consiliumFailed = $true }",
+        "  \"$_\"",
+        "}",
+        "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+        "if ($script:consiliumFailed) { exit 1 }",
+        "exit 0",
+        "",
+    ]
+    .join("\n")
 }
 
 /// Runs `checks` in `workspace` in order and stops at the first failure. `before` is told each
@@ -202,7 +230,7 @@ pub async fn run(
     let (mut ran, mut skipped) = (Vec::new(), Vec::new());
     for check in checks {
         before(check);
-        let block = Block { lang: lang.into(), code: check.command.clone(), closed: true };
+        let block = Block { lang: lang.into(), code: check_script(&check.command, os), closed: true };
         let outcome = match runcmd::run_bounded(&block, workspace, scratch, check.limit, stop).await {
             Ok(outcome) => outcome,
             Err(why) if why == "stopped" => return Err(why),
@@ -413,13 +441,38 @@ mod tests {
         assert_eq!(hold_done("Nothing to hold."), "Nothing to hold.");
     }
 
+    #[test]
+    fn a_failed_check_stays_failed_through_powershell() {
+        assert_eq!(check_script("cargo test", "linux"), "cargo test");
+        assert_eq!(check_script("cargo test", "macos"), "cargo test");
+        let windows = check_script("npm test", "windows");
+        let lines: Vec<&str> = windows.lines().collect();
+        assert!(lines[0].contains("LASTEXITCODE = 0"), "an earlier program's result is not mistaken for this one's");
+        assert_eq!((lines[2], lines[3], lines[4]), ("& {", "npm test", "} 2>&1 | ForEach-Object {"), "the check itself is unchanged");
+        let after = lines[5..].join("\n");
+        assert!(after.contains("if ($LASTEXITCODE) { exit $LASTEXITCODE }"), "{after}");
+        assert!(after.contains("if ($script:consiliumFailed) { exit 1 }") && after.ends_with("exit 0"), "{after}");
+    }
+
+    #[test]
+    fn a_missing_program_is_recognised_however_its_error_is_wrapped() {
+        assert!(program_missing(Some(127), ""));
+        assert!(program_missing(Some(1), "bash: line 1: pytest: command not found"));
+        let wrapped = "no-such-program-anywhere : The term 'no-such-program-anywhere' is not recognize\r\nd as the name of a cmdlet, function, script file, or operable program.";
+        assert!(program_missing(Some(1), wrapped));
+        assert!(program_missing(Some(1), "    + FullyQualifiedErrorId : CommandNotFoundException"));
+        assert!(!program_missing(Some(1), "test result: FAILED. 3 passed; 1 failed"));
+        assert!(!program_missing(Some(101), "error[E0425]: cannot find value `width` in this scope"));
+    }
+
     /// Runs real commands in this computer's own shell: bash here, PowerShell on Windows.
     #[tokio::test]
     async fn checks_run_in_order_and_stop_at_the_first_failure() {
         let os = std::env::consts::OS;
         let dir = scratch("run");
         let stop = CancellationToken::new();
-        let check = |command: &str| Check::new("project", command, Duration::from_secs(30));
+        // A generous limit: a shell can take many seconds to start while every other test runs.
+        let check = |command: &str| Check::new("project", command, Duration::from_secs(180));
         let wait = if os == "windows" { "Start-Sleep -Seconds 30" } else { "sleep 30" };
         let seen = std::sync::Mutex::new(Vec::new());
 
