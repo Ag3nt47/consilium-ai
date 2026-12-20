@@ -57,7 +57,13 @@ A message arrives, the local model answers with one command box, the command run
 
 **Settings → Rule books** lists the standards your AIs work to. Each is a file with a short checklist, which is the part a small model is given, and the detail below it.
 
-The default Netrunner theme, visionOS Glass, and Retro ’84 are available in Settings. To open the demo without starting the desktop app or a model runner, run `npm ci` and `npm run dev`, then open `http://127.0.0.1:1420/?step=5`. Use `?addai=1` to preview the AI setup form, `?settings=1` to preview Settings, `?rulebooks=1` for the Rule books menu, `?scene=build&step=14` for the six-AI project, or `?scene=local&step=8` for the local-model walkthrough above (raise `step` from 0 to see each message arrive).
+<p align="center"><img src="docs/media/rule-books-demo.gif" width="860" alt="The favourite local model comes online and passes the rule-book check; it is asked to make a test pass, the test fails three times, Consilium stops running it and hands the request to Claude, who fixes it and adds a rule book"></p>
+
+When the favourite local AI comes online it is asked questions on the rules and the result is posted. Here its test fails three times, so Consilium stops running the command and hands the request to a cloud AI with the first error line. The cloud AI fixes it and writes a rule book so the local AI does not repeat the mistake.
+
+<p align="center"><img src="docs/media/rule-books-handover.png" width="860" alt="The end of that conversation: the third failed test run, the hand-over note naming the command and its error, Claude's fix, and the note that Claude added the rule book flaky-tests"></p>
+
+The default Netrunner theme, visionOS Glass, and Retro ’84 are available in Settings. To open the demo without starting the desktop app or a model runner, run `npm ci` and `npm run dev`, then open `http://127.0.0.1:1420/?step=5`. Use `?addai=1` to preview the AI setup form, `?settings=1` to preview Settings, `?rulebooks=1` for the Rule books menu, `?scene=build&step=14` for the six-AI project, `?scene=local&step=8` for the local-model walkthrough above, or `?scene=rules&step=15` for the rule-book one (raise `step` from 0 to see each message arrive).
 
 ## Capabilities
 
@@ -141,6 +147,27 @@ npm run app:dev
 ```
 
 Use `npm run app:build` to package the desktop app. Run `npm test`, `npm run check:secrets`, and `cargo test --manifest-path src-tauri/Cargo.toml` to check changes.
+
+## In development
+
+What the local-AI work adds, and how far each part has got. "Built" means it is in the code with tests. None of it has been tried with a real local model yet, only with a scripted model server, so limits and wording still need tuning.
+
+| Part | State |
+|---|---|
+| Keep local AIs on the request, with one retry for a reply that wanders | Built |
+| `BEYOND:` hand-over of a task to a cloud AI | Built |
+| Thirteen runbooks and six packaged tools for local AIs | Built |
+| Model scout and gold star for the favourite | Built. Does not measure the graphics card yet |
+| **Local AI check** notes and `LOCAL_AI:` controls for the Council | Built |
+| Fifteen rule books, sized to the model, with the **Rule books** menu | Built |
+| Rule-book check when the favourite comes online | Built. Answers are marked by key words |
+| Cloud AIs adding and changing rule books (`RULEBOOK:`) | Built |
+| Retry cap: three failures of the same command, then hand-over | Built |
+| Trial with real Qwen and Llama models, and tuning from it | Not started |
+| Consilium running the checks itself before a task is marked done | Planned. Today the model runs them |
+| A project's memory files loaded into a local AI's prompt | Planned. Described in a rule book |
+| Agent modes, a sandbox for untrusted scripts, MCP servers, language-server feedback, offline documentation search | Planned. Described in rule books only |
+| Fine-tuning local models from hand-overs | Not planned yet. Described in a rule book; needs a decision on keeping a training log |
 
 ## To-do list
 
