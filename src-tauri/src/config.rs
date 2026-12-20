@@ -74,6 +74,28 @@ pub struct Council {
     /// resuming after (see `autoinstall`). On by default, including for existing installs.
     #[serde(default = "yes")]
     pub auto_install_updates: bool,
+    /// Local models get short instructions, the current request restated last, and a check that
+    /// sends a drifting reply back once (see `local_focus`). On by default, including for
+    /// existing installs.
+    #[serde(default = "yes")]
+    pub local_focus: bool,
+    /// When a local model reports its work finished in a chat with Auto-run on, Consilium runs
+    /// the project's own checks and holds "done" until they pass (see `work_check`). On by
+    /// default, including for existing installs.
+    #[serde(default = "yes")]
+    pub local_checks: bool,
+    /// AIs working in a project folder get an extract of its `memory/` files and can add to them
+    /// with `MEMORY:` lines (see `memory_bank`). On by default, including for existing installs.
+    #[serde(default = "yes")]
+    pub project_memory: bool,
+    /// How local AIs work on a request unless it names its own mode: code (read, change, test),
+    /// plan (read only) or debug (reproduce before changing). See `local_focus::Mode`.
+    #[serde(default)]
+    pub local_mode: crate::local_focus::Mode,
+    /// Keep a log of hand-overs from local AIs to cloud AIs for fine-tuning offline (see
+    /// `handover_log`). Off unless the person turns it on.
+    #[serde(default)]
+    pub handover_log: bool,
 }
 
 impl Council {
@@ -112,6 +134,11 @@ impl Default for Council {
             isolate_agents: false,
             auto_run_commands: false,
             auto_install_updates: true,
+            local_focus: true,
+            local_checks: true,
+            project_memory: true,
+            local_mode: crate::local_focus::Mode::Code,
+            handover_log: false,
         }
     }
 }
@@ -334,6 +361,51 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.auto_install_updates = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_local_focus(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.local_focus = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_handover_log(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.handover_log = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_local_mode(&self, mode: crate::local_focus::Mode) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.local_mode = mode;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_project_memory(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.project_memory = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_local_checks(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.local_checks = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

@@ -203,7 +203,7 @@ pub fn remember_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn looks_secret(s: &str) -> bool {
+pub(crate) fn looks_secret(s: &str) -> bool {
     let lower = s.to_lowercase();
     ["password", "api key", "apikey", "secret", "token", "sk-", "ghp_", "-----begin"].iter().any(|w| lower.contains(w))
 }

@@ -26,8 +26,12 @@ export function parseUpgradeProgress(ledger) {
     if (status === "🔨" || status === "🟡") document.active++;
   }
 
-  if (documents.size !== 6 || [...documents.values()].some(({ total }) => total === 0)) {
-    throw new Error("Expected six document sections with at least one feasible item each.");
+  const requiredNumbers = ["1", "2", "3", "4", "5", "6", "7"];
+  if (requiredNumbers.some((number) => !documents.has(number))) {
+    throw new Error("Expected required document sections 1 through 7.");
+  }
+  if ([...documents.values()].some(({ total }) => total === 0)) {
+    throw new Error("Expected document sections with at least one feasible item each.");
   }
   return [...documents].map(([number, document]) => ({
     number,

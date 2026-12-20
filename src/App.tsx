@@ -62,6 +62,8 @@ import {
 } from "./api";
 import { LocalPowerButton, isLocalOffline } from "./localpower";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
+import { RuleBooks } from "./RuleBooks";
+import { ProcessInventoryView } from "./ProcessInventoryView";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
@@ -92,7 +94,7 @@ import { TaskBoardPanel } from "./tasks";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
-import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
+import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./demo";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
@@ -396,6 +398,17 @@ function requestKey(eventId: string, line: number): string {
   return `${eventId}:${line}`;
 }
 
+function requestResponseTargets(
+  events: ChatEvent[], key: string, requester: string, memberIds: readonly string[],
+  selected: { to: string[]; useLocalFallback: boolean },
+): { to: string[]; useLocalFallback: boolean } {
+  const eventId = key.slice(0, key.lastIndexOf(":"));
+  const linked = events.some((event) => event.id === eventId && !!event.via);
+  const direct = !linked && memberIds.includes(requester);
+  const to = direct ? [requester] : selected.to;
+  return { to, useLocalFallback: !direct && (selected.useLocalFallback || (linked && to.length === 0)) };
+}
+
 /**
  * Match each human button answer to the request cards that existed when it was sent.
  * Keeping event-specific keys means a later request with the same wording still gets fresh buttons.
@@ -421,6 +434,34 @@ function requiresHumanApproval(request: string): boolean {
 
 function requestText(line: string): string | null {
   return /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim() ?? null;
+}
+
+/**
+ * Stable identity of the ordinary local requests that should wake an already-enabled Auto-run
+ * chat. Depending on the request keys, rather than only whether one exists, also wakes when one
+ * request is resolved and another appears in the same event snapshot.
+ */
+function localAutoApprovalSignature(
+  events: ChatEvent[],
+  unanswered: readonly string[],
+  autoApproves: boolean,
+  off: readonly string[] = [],
+): string {
+  if (!autoApproves || !unanswered.length) return "";
+  const pending = new Set(unanswered);
+  const keys: string[] = [];
+  for (const event of events) {
+    // A linked computer approves its own AI requests. Rechecking those here would create two
+    // competing approval receipts when Auto-run is enabled at both ends. The backend also skips
+    // AIs switched off in this chat, so asking for them would only keep a recheck loop alive.
+    if (event.sender === "human" || event.via || off.includes(event.sender)) continue;
+    for (const [index, line] of event.text.split(/\r?\n/).entries()) {
+      const request = requestText(line);
+      const key = requestKey(event.id, index);
+      if (request && pending.has(key) && !requiresHumanApproval(request)) keys.push(key);
+    }
+  }
+  return keys.join("\n");
 }
 
 function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
@@ -1524,11 +1565,21 @@ function AgentDot({
       className={`agent agent-${agent.id}${exhausted ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
     >
-      <span className={`dot ${dotClass}`} />
+      {localPriority?.favorite ? (
+        // The favourite local AI's gold star sits in the gap beside the dot, so the name keeps
+        // its room. It is beside the dot, not inside it, so it stays still while the dot pulses.
+        <span className="dot-slot">
+          <span className={`dot ${dotClass}`} />
+          <span className="agent-favorite-star" aria-hidden="true" title="Favorite local AI: started first when the cloud AIs run out or a local AI is called for">{"\u2605"}</span>
+        </span>
+      ) : (
+        <span className={`dot ${dotClass}`} />
+      )}
       <span className="agent-name">
         {localPriority && (
           <span className="agent-local-priority" title={`Backup position ${localPriority.position}${localPriority.favorite ? " · Favorite" : ""}`}>
-            <span aria-hidden="true">{localPriority.favorite ? "\u2605 " : ""}#{localPriority.position}</span>
+            {/* The favourite is always first, so its star says it; the others show their place. */}
+            {!localPriority.favorite && <span aria-hidden="true">#{localPriority.position}</span>}
             <span className="visually-hidden">{localPriority.favorite ? "Favorite. " : ""}Backup position {localPriority.position}. </span>
           </span>
         )}
@@ -1823,8 +1874,11 @@ const HOVER_OPEN_DELAY_MS = 150;
 /** Hover reveals the live readout without taking focus. Click or keyboard activation opens its dialog. */
 function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
   const [open, setOpen] = useState(false);
+  const [showProcesses, setShowProcesses] = useState(false);
   const [preview, setPreview] = useState<CSSProperties | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const processButton = useRef<HTMLButtonElement>(null);
+  const restoreProcessFocus = useRef(false);
   const previewPanel = useRef<HTMLDivElement>(null);
   const leaveTimer = useRef<number | undefined>(undefined);
   const enterTimer = useRef<number | undefined>(undefined);
@@ -1865,9 +1919,18 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
   }, []);
 
   const close = useCallback(() => {
+    restoreProcessFocus.current = false;
+    setShowProcesses(false);
     setOpen(false);
     trigger.current?.focus();
   }, []);
+
+  useLayoutEffect(() => {
+    if (open && !showProcesses && restoreProcessFocus.current) {
+      restoreProcessFocus.current = false;
+      processButton.current?.focus();
+    }
+  }, [open, showProcesses]);
 
   useEffect(() => () => window.clearTimeout(leaveTimer.current), []);
   useLayoutEffect(() => {
@@ -2041,9 +2104,16 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
       {open && createPortal(
         <div className="modal-backdrop" onClick={close}>
           <div id={detailId} className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby={`${detailId}-title`}
+            data-processes={showProcesses ? "true" : undefined}
             onClick={(e) => e.stopPropagation()}>
-            {details}
+            {showProcesses ? <ProcessInventoryView titleId={`${detailId}-title`} /> : <>{details}</>}
             <div className="confirm-actions">
+              {showProcesses
+                ? <button className="btn ghost" onClick={() => {
+                  restoreProcessFocus.current = true;
+                  setShowProcesses(false);
+                }}>Back to System Status</button>
+                : <button ref={processButton} className="btn ghost" onClick={() => setShowProcesses(true)}>Processes</button>}
               <button className="btn" onClick={close} autoFocus>Close</button>
             </div>
           </div>
@@ -2222,6 +2292,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
   const [showLocalAiPreferences, setShowLocalAiPreferences] = useState(false);
+  const [showRuleBooks, setShowRuleBooks] = useState(!IN_APP && demoRuleBooks);
   const localAiPreferencesTrigger = useRef<HTMLButtonElement>(null);
   const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
@@ -3328,9 +3399,38 @@ export default function App() {
     } : next);
   }
 
+  async function adoptLocalModel(model: string) {
+    try {
+      await api.adoptLocalModel(model);
+    } finally {
+      // A step that failed late may still have added the model, so what is shown is read again
+      // either way.
+      localAiPreferencesRevision.current += 1;
+      refreshAgents();
+      setCouncil(await api.getCouncil());
+    }
+  }
+
   function closeLocalAiPreferences() {
     setShowLocalAiPreferences(false);
     localAiPreferencesTrigger.current?.focus();
+  }
+
+  /** One small real task for a local AI, in a conversation and folder of its own. */
+  async function startPracticeRun(agent: AgentInfo) {
+    const fresh = await api.create();
+    const practice = await api.practiceBegin(fresh.id, agent.id);
+    await api.rename(fresh.id, `Practice run: ${agent.name}`);
+    await api.setWorkspace(fresh.id, practice.folder);
+    // Only the AI on trial answers: a hand-over then names no cloud AI and costs nothing.
+    for (const other of members) {
+      if (other.id !== agent.id) await api.setAiOn(fresh.id, other.id, false);
+    }
+    await api.setChatAutoRun(fresh.id, true);
+    await refreshList();
+    setCurrent(fresh.id);
+    closeLocalAiPreferences();
+    await api.send(fresh.id, practice.request, [agent.id], 1);
   }
   // AIs switched off in this conversation with the Start/Stop button in their council box.
   const [offHere, setOffHere] = useState<string[]>([]);
@@ -3640,7 +3740,9 @@ export default function App() {
         (peers
           ? `Update request (also sent to ${peers} linked computer${peers === 1 ? "" : "s"}, which install any newer build they have or download): `
           : "Update request: ") +
-          "No update is staged. If a build is active, give its status. Otherwise use docs/UPGRADE_STATUS.md, the queue for all six upgrade documents. Check open PRs and agree on owners and file scope in one message. Prefer small app and token-efficiency tasks, and avoid duplicate builds. Record verification in the queue, integrate only after checks pass, then stage the appropriate UI or desktop update.",
+          "No update is staged. If a build is active, give its status. Otherwise finish existing Council-created work before choosing optional upgrades from the Settings ledger in docs/UPGRADE_STATUS.md. " +
+          "Continue work the user directly assigned and any prerequisites the Council identifies for it. " +
+          "Check open PRs and agree on owners and file scope in one message. Prefer small app and token-efficiency tasks, and avoid duplicate builds. Record verification in the queue, integrate only after checks pass, then stage the appropriate UI or desktop update.",
         members.map((member) => member.id),
         1,
       );
@@ -3911,10 +4013,8 @@ export default function App() {
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
       if (always) setCouncil(await api.saveApproval(request));
-      const selected = composerTargets();
-      const direct = members.some((member) => member.id === requester);
-      const to = direct ? [requester] : selected.to;
-      await api.send(current, decisionText(request, approved), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
+      const { to, useLocalFallback } = requestResponseTargets(events, key, requester, members.map((member) => member.id), composerTargets());
+      await api.send(current, decisionText(request, approved), to, composerRounds(), false, [], useLocalFallback, key);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -3933,10 +4033,8 @@ export default function App() {
     setError(null);
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
-      const selected = composerTargets();
-      const direct = members.some((member) => member.id === requester);
-      const to = direct ? [requester] : selected.to;
-      await api.send(current, responseText(request, response), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
+      const { to, useLocalFallback } = requestResponseTargets(events, key, requester, members.map((member) => member.id), composerTargets());
+      await api.send(current, responseText(request, response), to, composerRounds(), false, [], useLocalFallback, key);
     } catch (e) {
       setError(String(e));
       throw e;
@@ -4114,6 +4212,28 @@ export default function App() {
 
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
+  const autoApprovalWakeKey = useMemo(
+    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere),
+    [autoApproves, events, unanswered, offHere],
+  );
+  // The last wake key sent per chat, so switching back to a chat doesn't ask again for the same requests.
+  const autoApprovalWoken = useRef(new Map<string, { signature: string }>());
+  useEffect(() => {
+    if (!current || chatAutoRunFor !== current) return;
+    if (!autoApproves) {
+      autoApprovalWoken.current.delete(current);
+      return;
+    }
+    if (!autoApprovalWakeKey || autoApprovalWoken.current.get(current)?.signature === autoApprovalWakeKey) return;
+    const wake = { signature: autoApprovalWakeKey };
+    autoApprovalWoken.current.set(current, wake);
+    // The backend delays the check like every other auto-approval, leaving time for a human Deny.
+    api.recheckChatAutoRun(current).catch((err) => {
+      if (autoApprovalWoken.current.get(current) !== wake) return;
+      autoApprovalWoken.current.delete(current);
+      setError(`Couldn't resume Auto-run approvals: ${err}`);
+    });
+  }, [current, chatAutoRunFor, autoApproves, autoApprovalWakeKey]);
   const [trayExpiryTick, setTrayExpiryTick] = useState(0);
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);
@@ -5041,7 +5161,7 @@ export default function App() {
             );
           })}
           </div>
-          {orderedLocalAis.length > 0 && (
+          {council && (
             <button
               type="button"
               className="link local-ai-preferences-trigger"
@@ -5939,10 +6059,15 @@ export default function App() {
           order={localAiOrder}
           customOrder={localAiOrder.length > 0}
           onSave={saveLocalAiPreferences}
+          onScout={() => api.scoutLocalModels()}
+          onAdopt={adoptLocalModel}
+          onPractice={startPracticeRun}
+          onPracticeReport={() => api.practiceReport()}
           onClose={closeLocalAiPreferences}
         />
       )}
-      {showSettings && (
+      {showRuleBooks && <RuleBooks conversation={current} onClose={() => setShowRuleBooks(false)} />}
+      {showSettings && !showRuleBooks && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
             <h2 id="settings-dialog-title">Settings</h2>
@@ -6111,6 +6236,95 @@ export default function App() {
               {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
               Commands that need admin rights or install software, and ones Consilium refuses, still ask.
             </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.local_focus ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setLocalFocus(on).then(() => setCouncil((c) => (c ? { ...c, local_focus: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep local AIs on the request
+            </label>
+            <p className="muted small">
+              A local model gets short instructions built around your latest request. A reply that only looks around the project,
+              repeats a command or hands the work back as questions is sent back to it once; a command that still only looks around is shown but not run.
+            </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.local_checks ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setLocalChecks(on).then(() => setCouncil((c) => (c ? { ...c, local_checks: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Check a local AI's work before it counts as done
+            </label>
+            <p className="muted small">
+              In a chat with Auto-run on, when a local model says its work is finished Consilium runs the project's own checks
+              (types, lint, tests, and a scan for silenced checks). A failure goes back to the model with the failing lines, and
+              the task stays open until the checks pass. A project can list its own checks in <code>.consilium/checks.txt</code>.
+            </p>
+            <label className="field">
+              Local AIs work in{" "}
+              <select
+                value={council?.local_mode ?? "code"}
+                onChange={(e) => {
+                  const mode = e.target.value as "code" | "plan" | "debug";
+                  api.setLocalMode(mode).then(() => setCouncil((c) => (c ? { ...c, local_mode: mode } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              >
+                <option value="code">Code mode: read, change, build and test</option>
+                <option value="plan">Plan mode: read only, answer with a plan</option>
+                <option value="debug">Debug mode: reproduce the failure before changing a file</option>
+              </select>
+            </label>
+            <p className="muted small">
+              A command the mode does not allow is shown as text and not run. Start a message with <code>/plan</code>,{" "}
+              <code>/debug</code> or <code>/code</code> to use a mode for that request only.
+            </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.project_memory ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setProjectMemory(on).then(() => setCouncil((c) => (c ? { ...c, project_memory: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep a project memory
+            </label>
+            <p className="muted small">
+              AIs working in a project folder get a short extract of its <code>memory/</code> files (the brief, the technical notes,
+              what is current, and past decisions), and can add what they finished or decided. The files stay in the project, where
+              you can read, edit or delete them.
+            </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.handover_log ?? false}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setHandoverLog(on).then(() => setCouncil((c) => (c ? { ...c, handover_log: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep a log of hand-overs for fine-tuning
+            </label>
+            <p className="muted small">
+              Off unless you turn it on. When a local AI hands a request to a cloud AI, the request, the local attempt and the cloud
+              AI's next reply are saved to <code>logs/handovers.jsonl</code> in Consilium's data folder, with keys and tokens masked.
+              Nothing is uploaded. <code>scripts/curate-handovers.mjs</code> turns the log into training pairs for you to review.
+            </p>
+            <div className="section-label">Rule books</div>
+            <p className="muted small">
+              The standards your AIs work to: coding, Git and CI, security, UI, verification and more. Local AIs get the core rules with
+              every request; read, change, add or switch off any rule book.
+            </p>
+            <div className="row">
+              <button type="button" className="btn" aria-haspopup="dialog" onClick={() => setShowRuleBooks(true)}>Rule books…</button>
+            </div>
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-council">
                 <h3 id="settings-council">Council and automation</h3>
