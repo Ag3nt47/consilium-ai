@@ -249,13 +249,146 @@ pub async fn run(
             // Exit 2: not a Git project, or nothing to compare with.
             skipped.push(format!("`{}` (nothing to compare with)", check.shown));
         } else {
-            return Ok(Verdict::Failed { check: check.shown.clone(), evidence: evidence(&outcome.output) });
+            let evidence = evidence(&outcome.output);
+            // The model is answerable for what its change broke, not for what was broken already.
+            if check.kind != "cheats" && failed_before(check, workspace, scratch, os, stop, &evidence).await? {
+                skipped.push(format!("`{}` ({ALREADY_FAILING})", check.shown));
+                continue;
+            }
+            return Ok(Verdict::Failed { check: check.shown.clone(), evidence });
         }
     }
-    if ran.is_empty() {
+    if ran.is_empty() && !skipped.iter().any(|skipped| skipped.contains(ALREADY_FAILING)) {
         return Ok(Verdict::Nothing);
     }
     Ok(Verdict::Passed { ran, skipped, took: started.elapsed() })
+}
+
+const ALREADY_FAILING: &str = "already failing before this change";
+const GIT_QUICK: Duration = Duration::from_secs(20);
+const GIT_COPY: Duration = Duration::from_secs(180);
+
+/// What each check printed when it failed on a commit, by (project, commit, command); None when
+/// it did not fail there or that could not be found out. Kept so a check is run on the commit once.
+type Baselines = std::collections::HashMap<(std::path::PathBuf, String, String), Option<String>>;
+
+fn baselines() -> &'static std::sync::Mutex<Baselines> {
+    static BASELINES: std::sync::OnceLock<std::sync::Mutex<Baselines>> = std::sync::OnceLock::new();
+    BASELINES.get_or_init(Default::default)
+}
+
+async fn git(dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    let (dir, args) = (dir.to_path_buf(), args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+    tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::ci::run_with_timeout(Path::new("git"), &dir, &args, limit)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// A failure's lines with everything taken out that differs between two runs of the same
+/// failure: numbers (times, counts, line numbers), the folders it ran in, and spacing.
+fn failure_key(evidence: &str, folders: &[&Path]) -> String {
+    let mut text = evidence.to_string();
+    for folder in folders {
+        let folder = folder.to_string_lossy();
+        for spelled in [folder.to_string(), folder.replace('\\', "/")] {
+            if spelled.len() > 3 {
+                text = text.replace(&spelled, ".");
+            }
+        }
+    }
+    let mut key = String::new();
+    for ch in text.to_lowercase().chars() {
+        match ch {
+            ch if ch.is_ascii_digit() => {
+                if !key.ends_with('#') {
+                    key.push('#');
+                }
+            }
+            ch if ch.is_whitespace() => {
+                if !key.ends_with(' ') {
+                    key.push(' ');
+                }
+            }
+            ch => key.push(ch),
+        }
+    }
+    key.trim().to_string()
+}
+
+/// The folder a project's last commit is checked out into for a baseline run: one per project,
+/// so a compiler's cache for it is reused.
+fn baseline_copy(workspace: &Path, scratch: &Path) -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    workspace.hash(&mut hasher);
+    scratch.join("baseline").join(format!("{:016x}", hasher.finish()))
+}
+
+/// The check's command for the copy. A Rust project's copy builds into the project's own
+/// `target` folder, so its dependencies are not compiled again.
+fn baseline_command(command: &str, workspace: &Path, os: &str) -> String {
+    let target = workspace.join("target");
+    let shown = target.to_string_lossy();
+    if !has(workspace, "Cargo.toml") || !target.is_dir() || shown.contains('\'') {
+        return command.to_string();
+    }
+    if os == "windows" {
+        format!("$env:CARGO_TARGET_DIR = '{shown}'\n{command}")
+    } else {
+        format!("export CARGO_TARGET_DIR='{shown}'\n{command}")
+    }
+}
+
+async fn remove_copy(workspace: &Path, copy: &Path) {
+    let _ = git(workspace, &["worktree", "remove", "--force", &copy.to_string_lossy()], GIT_QUICK).await;
+    if copy.exists() {
+        let _ = std::fs::remove_dir_all(copy);
+    }
+    let _ = git(workspace, &["worktree", "prune"], GIT_QUICK).await;
+}
+
+/// Whether `check`, which just failed with `now`, fails the same way on the project's last commit
+/// without the change. Found out by running it once in a clean copy of that commit, outside the
+/// project; the project's files are not touched. False whenever that cannot be told: no Git, no
+/// commit, the copy lacks something the check needs, or it fails there differently.
+async fn failed_before(check: &Check, workspace: &Path, scratch: &Path, os: &str, stop: &CancellationToken, now: &str) -> Result<bool, String> {
+    if !has(workspace, ".git") {
+        return Ok(false);
+    }
+    let Ok(head) = git(workspace, &["rev-parse", "HEAD"], GIT_QUICK).await else { return Ok(false) };
+    let copy = baseline_copy(workspace, scratch);
+    let key = (workspace.to_path_buf(), head.trim().to_string(), check.command.clone());
+    let known = baselines().lock().unwrap().get(&key).cloned();
+    let before = match known {
+        Some(before) => before,
+        None => {
+            remove_copy(workspace, &copy).await;
+            if let Some(parent) = copy.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if git(workspace, &["worktree", "add", "--detach", "--force", &copy.to_string_lossy(), "HEAD"], GIT_COPY).await.is_err() {
+                remove_copy(workspace, &copy).await;
+                return Ok(false);
+            }
+            let lang = if os == "windows" { "powershell" } else { "bash" };
+            let block = Block { lang: lang.into(), code: check_script(&baseline_command(&check.command, workspace, os), os), closed: true };
+            let outcome = runcmd::run_bounded(&block, &copy, scratch, check.limit, stop).await;
+            remove_copy(workspace, &copy).await;
+            let before = match outcome {
+                Err(why) if why == "stopped" => return Err(why),
+                Ok(outcome) if !outcome.timed_out && outcome.code != Some(0) && !program_missing(outcome.code, &outcome.output) => {
+                    Some(failure_key(&evidence(&outcome.output), &[&copy, workspace]))
+                }
+                _ => None,
+            };
+            baselines().lock().unwrap().insert(key, before.clone());
+            before
+        }
+    };
+    Ok(before.is_some_and(|before| before == failure_key(now, &[&copy, workspace])))
 }
 
 /// The note for a failed check, as it is written into the model's message.
@@ -266,7 +399,8 @@ pub fn failed_note(check: &str, evidence: &str) -> String {
 /// The note for checks that passed; None when nothing ran.
 pub fn passed_note(verdict: &Verdict) -> Option<String> {
     let Verdict::Passed { ran, skipped, took } = verdict else { return None };
-    let mut note = format!("{MARK}{PASSED}{} ({} s).", ran.iter().map(|check| format!("`{check}`")).collect::<Vec<_>>().join(", "), took.as_secs().max(1));
+    let passed = if ran.is_empty() { "nothing new failed".to_string() } else { ran.iter().map(|check| format!("`{check}`")).collect::<Vec<_>>().join(", ") };
+    let mut note = format!("{MARK}{PASSED}{passed} ({} s).", took.as_secs().max(1));
     if !skipped.is_empty() {
         note.push_str(&format!(" Not counted: {}.", skipped.join(", ")));
     }
@@ -439,6 +573,70 @@ mod tests {
         assert_eq!(crate::tasks::task_lines(&held).len(), 1, "taking the next task still stands");
         assert!(held.contains("held back \u{201c}done #3\u{201d}") && held.contains("```text\nTASK: done #9\n```"), "{held}");
         assert_eq!(hold_done("Nothing to hold."), "Nothing to hold.");
+    }
+
+    #[test]
+    fn the_same_failure_is_recognised_whatever_the_numbers_and_folders() {
+        let (project, copy) = (Path::new("/work/shop"), Path::new("/data/run/baseline/00ab"));
+        let now = "test pager::last_page ... FAILED\nthread 'pager::last_page' panicked at /work/shop/src/pager.rs:41:9:\nfinished in 0.52s";
+        let before = "test pager::last_page ... FAILED\nthread 'pager::last_page'  panicked at /data/run/baseline/00ab/src/pager.rs:38:9:\nfinished in 12.07s";
+        assert_eq!(failure_key(now, &[copy, project]), failure_key(before, &[copy, project]));
+        let other = "test pager::first_page ... FAILED\nthread 'pager::first_page' panicked at /work/shop/src/pager.rs:41:9:\nfinished in 0.52s";
+        assert_ne!(failure_key(now, &[copy, project]), failure_key(other, &[copy, project]));
+        assert_eq!(baseline_copy(project, Path::new("/data/run")), baseline_copy(project, Path::new("/data/run")), "one copy per project");
+        assert_ne!(baseline_copy(project, Path::new("/data/run")), baseline_copy(Path::new("/work/blog"), Path::new("/data/run")));
+        assert_eq!(baseline_command("npm test", project, "linux"), "npm test", "only a Rust project with a target folder shares it");
+    }
+
+    /// A real Git project and real commands: a check that fails the same way on the last commit
+    /// is named and not counted; one that fails only with the change still fails the work.
+    #[tokio::test]
+    async fn a_check_that_already_failed_before_the_change_is_not_held_against_it() {
+        let os = std::env::consts::OS;
+        let dir = scratch("baseline");
+        let (project, run_dir) = (dir.join("project"), dir.join("run"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("notes.txt"), "one\n").unwrap();
+        let git_in = |args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(&project).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        git_in(&["init", "-q"]);
+        git_in(&["add", "notes.txt"]);
+        git_in(&["-c", "user.name=Consilium test", "-c", "user.email=test@consilium.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"]);
+        let stop = CancellationToken::new();
+        let check = |command: &str| Check::new("project", command, Duration::from_secs(180));
+        // Fails on the last commit and with the change alike; fails only once a file has changed.
+        let (old_failure, new_failure) = ("git show HEAD:missing.txt", "git diff --exit-code --stat");
+
+        std::fs::write(project.join("notes.txt"), "one\ntwo\n").unwrap();
+        match run(&[check(old_failure), check(new_failure)], &project, &run_dir, os, &stop, |_| {}).await.unwrap() {
+            Verdict::Failed { check, .. } => assert_eq!(check, new_failure, "the change's own failure still counts"),
+            other => panic!("{other:?}"),
+        }
+        match run(&[check(old_failure), check("git --version")], &project, &run_dir, os, &stop, |_| {}).await.unwrap() {
+            Verdict::Passed { ran, skipped, .. } => {
+                assert_eq!(ran, vec!["git --version".to_string()]);
+                assert_eq!(skipped, vec![format!("`{old_failure}` (already failing before this change)")]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // With nothing else to run the note still says why nothing was held.
+        let only = run(&[check(old_failure)], &project, &run_dir, os, &stop, |_| {}).await.unwrap();
+        let note = passed_note(&only).unwrap();
+        assert!(note.starts_with("[Consilium check] passed: nothing new failed (") && note.ends_with("Not counted: `git show HEAD:missing.txt` (already failing before this change)."), "{note}");
+        assert_eq!(recorded(&note), vec![Recorded::Passed]);
+
+        // The project is as it was: its change is still there, and no copy or worktree is left.
+        assert_eq!(std::fs::read_to_string(project.join("notes.txt")).unwrap(), "one\ntwo\n");
+        assert!(!baseline_copy(&project, &run_dir).exists());
+        assert_eq!(git_in(&["worktree", "list"]).lines().count(), 1);
+        // Outside Git nothing can be compared, so the failure counts.
+        let plain = dir.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(matches!(run(&[check("git no-such-command-consilium")], &plain, &run_dir, os, &stop, |_| {}).await.unwrap(), Verdict::Failed { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
