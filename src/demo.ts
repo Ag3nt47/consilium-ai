@@ -600,6 +600,7 @@ export const demoApi = {
   setLocalFocus: async () => undefined,
   setLocalChecks: async () => undefined,
   setProjectMemory: async () => undefined,
+  setLocalMode: async () => undefined,
   agentBranches: async () => [],
   mergeAgentBranch: async () => "0000000",
   discardAgentBranch: async () => undefined,

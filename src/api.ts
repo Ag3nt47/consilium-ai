@@ -371,6 +371,8 @@ export interface Council {
   local_checks?: boolean;
   /** AIs get an extract of the project's memory files and can add to them (on unless turned off). */
   project_memory?: boolean;
+  /** How local AIs work on a request unless it starts with /plan, /debug or /code (code unless changed). */
+  local_mode?: "code" | "plan" | "debug";
 }
 
 export const ACCESS_LEVELS: { id: Access; name: string; note: string }[] = [
@@ -977,6 +979,7 @@ const appApi = {
   setLocalFocus: (on: boolean) => invoke<void>("set_local_focus", { on }),
   setLocalChecks: (on: boolean) => invoke<void>("set_local_checks", { on }),
   setProjectMemory: (on: boolean) => invoke<void>("set_project_memory", { on }),
+  setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),

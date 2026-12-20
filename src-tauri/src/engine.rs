@@ -2595,7 +2595,10 @@ impl council::Host for RealHost {
         // A local model gets the request it is answering worked out for it, short instructions
         // built around that request, and a check on its reply (see `local_focus`).
         let focused = local && settings.local_focus;
-        let focus = focused.then(|| crate::local_focus::focus(&events, agent.id, workspace.is_some())).flatten();
+        let focus = focused
+            .then(|| crate::local_focus::focus(&events, agent.id, workspace.is_some()))
+            .flatten()
+            .map(|focus| focus.in_mode(settings.local_mode));
         let continuing = focus.as_ref().is_some_and(crate::local_focus::Focus::continuing);
         let council_members = focused.then(|| members.clone());
         let mut system = if focused {
@@ -3524,6 +3527,33 @@ mod tests {
         tick();
         let report = format!("Ran command from {name}'s message (exit 0, succeeded, 0.1 s):\n```text\n(no output)\n```\n{}", crate::runcmd::reference(&said.id, index));
         engine.store.append(conv, "human", "message", vec![who.to_string()], &report).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_local_model_in_plan_mode_has_its_changes_shown_and_not_run() {
+        let dir = std::env::temp_dir().join(format!("consilium-plan-mode-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Width").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], "Change the width type in src/width.rs to usize").unwrap();
+        let edit = "```bash\nsed -i.bak 's/u8/usize/' src/width.rs\n```";
+
+        // In code mode the edit is the work.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "PlanA", vec![edit, edit]).await;
+        assert_eq!((reply.text.as_str(), prompts.len()), (edit, 1));
+
+        // In plan mode it is sent back once, and if it comes again it is posted as text.
+        engine.config.set_local_mode(crate::local_focus::Mode::Plan).unwrap();
+        let (reply, prompts) = ask_local_model(&engine, &conv, "PlanA", vec![edit, edit]).await;
+        assert_eq!(prompts.len(), 2, "{}", reply.text);
+        assert!(prompts[0].1.contains("PLAN MODE"), "{}", prompts[0].1);
+        assert!(prompts[1].1.contains("This request is in plan mode"), "{}", prompts[1].1);
+        assert!(reply.text.starts_with("```text\nsed -i.bak") && reply.text.contains("not run: this request is in plan mode"), "{}", reply.text);
+        // A plan in words is posted as it is.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "PlanA", vec!["Change `width: u8` to `usize` in src/width.rs, then run `cargo check`."]).await;
+        assert_eq!((prompts.len(), reply.text.contains("[Consilium focus]")), (1, false), "{}", reply.text);
     }
 
     /// The checks are real commands, run in this computer's own shell.

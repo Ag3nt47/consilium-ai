@@ -6204,6 +6204,24 @@ export default function App() {
               (types, lint, tests, and a scan for silenced checks). A failure goes back to the model with the failing lines, and
               the task stays open until the checks pass. A project can list its own checks in <code>.consilium/checks.txt</code>.
             </p>
+            <label className="field">
+              Local AIs work in{" "}
+              <select
+                value={council?.local_mode ?? "code"}
+                onChange={(e) => {
+                  const mode = e.target.value as "code" | "plan" | "debug";
+                  api.setLocalMode(mode).then(() => setCouncil((c) => (c ? { ...c, local_mode: mode } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              >
+                <option value="code">Code mode: read, change, build and test</option>
+                <option value="plan">Plan mode: read only, answer with a plan</option>
+                <option value="debug">Debug mode: reproduce the failure before changing a file</option>
+              </select>
+            </label>
+            <p className="muted small">
+              A command the mode does not allow is shown as text and not run. Start a message with <code>/plan</code>,{" "}
+              <code>/debug</code> or <code>/code</code> to use a mode for that request only.
+            </p>
             <label className="toggle">
               <input
                 type="checkbox"

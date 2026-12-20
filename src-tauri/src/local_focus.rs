@@ -58,6 +58,37 @@ pub const RETRY_CAP: usize = 3;
 const EVIDENCE_CHARS: usize = 160;
 const COMMAND_SHOWN_CHARS: usize = 100;
 
+/// How a local AI works on a request. The human picks one in Settings, and a request that
+/// starts with `/plan`, `/debug` or `/code` uses that mode for itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Read, change, build and test.
+    #[default]
+    Code,
+    /// Read only, and answer with a plan: no command that changes or runs anything.
+    Plan,
+    /// Reproduce the failure before changing a file.
+    Debug,
+}
+
+impl Mode {
+    pub fn parse(word: &str) -> Option<Mode> {
+        match word.trim().trim_start_matches('/').to_lowercase().as_str() {
+            "code" => Some(Mode::Code),
+            "plan" | "architect" | "ask" => Some(Mode::Plan),
+            "debug" => Some(Mode::Debug),
+            _ => None,
+        }
+    }
+}
+
+/// The mode a request asks for by starting with `/plan`, `/debug` or `/code`, after any @names.
+fn asked_mode(task: &str) -> Option<Mode> {
+    let word = task.split_whitespace().find(|word| !word.starts_with('@'))?;
+    word.starts_with('/').then(|| Mode::parse(word)).flatten()
+}
+
 /// What a local model is working on, and how far it has got.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Focus {
@@ -88,6 +119,10 @@ pub struct Focus {
     failed_checks: Vec<(String, usize)>,
     /// Consilium's checks passed, and this AI has changed nothing since.
     checked_clean: bool,
+    /// How it works on this request.
+    mode: Mode,
+    /// A command of this AI, or a check of Consilium's, has failed for this request.
+    failed: bool,
 }
 
 /// A command that keeps failing: the build or test a model runs again after each attempt.
@@ -117,6 +152,10 @@ pub enum Drift {
     Rambling(usize),
     /// It says again what this AI already said.
     Echo,
+    /// In plan mode, it posts a command that changes, builds or runs something.
+    Changing(String),
+    /// In debug mode, it changes a file before anything has been seen to fail.
+    Unreproduced(String),
 }
 
 impl Drift {
@@ -130,6 +169,8 @@ impl Drift {
             Drift::Asking(_) => "It asked instead of working; asking it to decide",
             Drift::Rambling(_) => "It wrote a plan instead of working; asking for the first step",
             Drift::Echo => "It repeated its last message; asking for the next step",
+            Drift::Changing(_) => "It tried to change something in plan mode; asking for the plan",
+            Drift::Unreproduced(_) => "It changed a file before reproducing the failure; asking for that first",
         }
     }
 
@@ -170,6 +211,14 @@ impl Drift {
             Drift::Echo => (
                 "It says the same as a message you already sent for this request.".to_string(),
                 "Don't repeat yourself. Take the next step in one command box; if nothing is left to do, say so in one line; if you are stuck, write one line starting BEYOND: that says what the request needs.".to_string(),
+            ),
+            Drift::Changing(command) => (
+                format!("This request is in plan mode, which is read-only, and `{command}` changes, builds or runs something."),
+                "Post only commands that read. Then answer in text with the plan: the files to change, what changes in each, and the command that will show it works.".to_string(),
+            ),
+            Drift::Unreproduced(command) => (
+                format!("This request is in debug mode and `{command}` changes a file before anything has been seen to fail."),
+                "First run the failing command or test in one command box and read its output. Change a file only after that, and only what the error names.".to_string(),
             ),
         };
         format!("\n\nFOCUS CHECK (from Consilium): the reply you just drafted was not posted. {why} {instead} Write your reply again now.")
@@ -269,7 +318,9 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
         task, from, earlier, continuing, can_act,
         acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new(), said: HashSet::new(), stuck: None,
         failed_checks: Vec::new(), checked_clean: false,
+        mode: Mode::Code, failed: false,
     };
+    focus.mode = asked_mode(&focus.task).unwrap_or_default();
     let ran = ran_boxes(&events[at + 1..]);
     // Commands that failed and have not passed since, in the order they first failed.
     let mut failing: Vec<Stuck> = Vec::new();
@@ -292,6 +343,7 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
                 }
                 crate::work_check::Recorded::Failed { check, evidence } => {
                     focus.checked_clean = false;
+                    focus.failed = true;
                     match failing.iter().position(|stuck| stuck.command == check) {
                         Some(at) => {
                             failing[at].times += 1;
@@ -314,7 +366,10 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
                     focus.seen.clear();
                     focus.recent.clear();
                     let command = clipped(&block.code.split_whitespace().collect::<Vec<_>>().join(" "), COMMAND_SHOWN_CHARS);
-                    let known = failing.iter().position(|stuck| stuck.command == command);
+                    // `npm test` and `npm run test` are one check, however it was typed.
+                    let key = same_check(&command);
+                    let known = failing.iter().position(|stuck| same_check(&stuck.command) == key);
+                    focus.failed |= failed.is_some();
                     match (failed, known) {
                         (Some(evidence), Some(at)) => {
                             failing[at].times += 1;
@@ -357,11 +412,27 @@ impl Focus {
     /// changed, built or tested something since the checks last passed, and now marks a task
     /// done or writes a report with no command in it.
     pub fn reports_finished(&self, reply: &str) -> bool {
-        if !self.can_act || !self.acted || self.checked_clean || says_beyond(reply) {
+        if !self.can_act || !self.acted || self.checked_clean || self.mode == Mode::Plan || says_beyond(reply) {
             return false;
         }
         let done = crate::tasks::task_lines(reply).iter().any(|op| matches!(op, crate::tasks::Op::Done { .. }));
         done || !runcmd::fenced_blocks(reply).iter().any(|block| step_of(block).is_some())
+    }
+
+    /// This focus in the mode the human chose in Settings, unless the request names its own.
+    pub fn in_mode(mut self, chosen: Mode) -> Self {
+        self.mode = asked_mode(&self.task).unwrap_or(chosen);
+        self
+    }
+
+    /// A command box the mode does not allow: in plan mode one that changes, builds or runs
+    /// something; in debug mode one that changes a file before anything has been seen to fail.
+    fn off_mode(&self, block: &runcmd::Block) -> bool {
+        match self.mode {
+            Mode::Code => false,
+            Mode::Plan => matches!(step_of(block), Some(Step::Act)),
+            Mode::Debug => !self.acted && !self.failed && matches!(step_of(block), Some(Step::Act)) && edits(block),
+        }
     }
 
     /// How often Consilium's check `check` has failed for this request without passing since.
@@ -488,6 +559,20 @@ request is finished, carry on with one task that is yours, or take one nobody ow
             )),
             None => {}
         }
+        match self.mode {
+            Mode::Code => {}
+            Mode::Plan => s.push_str(
+                "\n- PLAN MODE: this request is read-only. Post only commands that read. Answer in text with the plan: the files to \
+change, what changes in each, and the command that will show it works. A command that changes, builds or runs something will not be run.",
+            ),
+            Mode::Debug if !self.acted && !self.failed => s.push_str(
+                "\n- DEBUG MODE: first run the failing command or test and read its output. A command that changes a file will not \
+be run until something has been seen to fail.",
+            ),
+            Mode::Debug => s.push_str(
+                "\n- DEBUG MODE: change only what the error names, then run the same command again to show it passes.",
+            ),
+        }
         s.push_str(
             "\n- Decide small details yourself and say in one line what you chose. Ask with REQUEST: only when you cannot go on without the human, and ask one question at most.",
         );
@@ -507,7 +592,12 @@ request is finished, carry on with one task that is yours, or take one nobody ow
         if let Some(stuck) = self.capped().filter(|_| !says_beyond(reply)) {
             return Some(Drift::Stuck(stuck.clone()));
         }
-        let steps: Vec<Step> = runcmd::fenced_blocks(reply).iter().filter_map(step_of).collect();
+        let blocks = runcmd::fenced_blocks(reply);
+        if let Some(block) = blocks.iter().find(|block| self.off_mode(block)) {
+            let shown = clipped(&block.code.split_whitespace().collect::<Vec<_>>().join(" "), COMMAND_SHOWN_CHARS);
+            return Some(if self.mode == Mode::Plan { Drift::Changing(shown) } else { Drift::Unreproduced(shown) });
+        }
+        let steps: Vec<Step> = blocks.iter().filter_map(step_of).collect();
         let acts = steps.iter().any(|step| matches!(step, Step::Act));
         // Each read-only command, and whether a change comes before it in this same reply: the
         // same `git diff` is a new look once the reply has edited something.
@@ -545,7 +635,8 @@ request is finished, carry on with one task that is yours, or take one nobody ow
 
     /// A reply with no command in it that plans and explains where the request was to do.
     fn rambling(&self, reply: &str) -> Option<Drift> {
-        if !self.can_act || self.acted || !self.wants_changes() {
+        // In plan mode a plan is the answer.
+        if !self.can_act || self.acted || !self.wants_changes() || self.mode == Mode::Plan {
             return None;
         }
         let (mut chars, mut words, mut fenced) = (0usize, 0usize, false);
@@ -618,7 +709,7 @@ request is finished, carry on with one task that is yours, or take one nobody ow
         let answered = prose > 0 && questions == 1 && (self.is_question() || self.acted);
         let only_asking = prose < ASKING_PROSE_CHARS && !answered;
         // A plan that ends by asking leave, when the model could simply have started.
-        let stalling = seeking && self.can_act && !self.acted && !self.is_question();
+        let stalling = seeking && self.can_act && !self.acted && !self.is_question() && self.mode != Mode::Plan;
         (only_asking || stalling).then_some(Drift::Asking(questions))
     }
 
@@ -693,7 +784,13 @@ request is finished, carry on with one task that is yours, or take one nobody ow
         let acts = steps.iter().flatten().any(|step| matches!(step, Step::Act));
         let (mut looked, mut held, mut repeated, mut surveyed) = (self.looks, Vec::new(), false, false);
         let mut changed = false;
+        // What the mode does not allow is never run, whatever else the reply does.
+        let off_mode: Vec<usize> = blocks.iter().enumerate().filter(|(_, block)| self.off_mode(block)).map(|(index, _)| index).collect();
+        held.extend(off_mode.iter().copied());
         for (index, step) in steps.iter().enumerate() {
+            if off_mode.contains(&index) {
+                continue;
+            }
             changed |= matches!(step, Some(Step::Act));
             let Some(Step::Look { keys, survey, .. }) = step else { continue };
             looked += 1;
@@ -728,6 +825,15 @@ request is finished, carry on with one task that is yours, or take one nobody ow
         }
         let out = out.trim_end();
         let count = if held.len() == 1 { "1 command above was".to_string() } else { format!("{} commands above were", held.len()) };
+        held.sort_unstable();
+        if !off_mode.is_empty() {
+            let (why, next) = if self.mode == Mode::Plan {
+                ("this request is in plan mode, which is read-only", "Start a message with /code to let this AI make the change.")
+            } else {
+                ("this request is in debug mode and nothing has been seen to fail yet", "Send the failing command or its output, or start a message with /code.")
+            };
+            return Some(format!("{out}\n\n[Consilium focus] {count} not run: {why}. {next}"));
+        }
         let why = if repeated {
             "the same command already ran for this request and nothing has changed since".to_string()
         } else if surveyed {
@@ -917,6 +1023,64 @@ fn step_of(block: &runcmd::Block) -> Option<Step> {
     }
     let shown = clipped(&block.code.split_whitespace().collect::<Vec<_>>().join(" "), COMMAND_SHOWN_CHARS);
     Some(Step::Look { keys, survey, shown })
+}
+
+/// One spelling for the commands people type several ways, for telling that the same check
+/// failed again: `npm run test` is `npm test`, `cargo t` is `cargo test`, and what only trims
+/// the output (`2>&1`, `| tail -20`) is not part of the check.
+fn same_check(command: &str) -> String {
+    let mut text = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let before = text.len();
+        text = text.trim_end().trim_end_matches("2>&1").trim_end().to_string();
+        if let Some((head, tail)) = text.rsplit_once('|') {
+            let program = tail.split_whitespace().next().unwrap_or_default().to_lowercase();
+            if matches!(program.as_str(), "tail" | "head" | "tee" | "cat" | "less" | "more" | "select-object" | "out-string") {
+                text = head.to_string();
+            }
+        }
+        if text.len() == before {
+            break;
+        }
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let rest = |from: usize| words.get(from..).unwrap_or_default().join(" ");
+    let joined = |head: &str, from: usize| format!("{head} {}", rest(from)).trim_end().to_string();
+    match words.as_slice() {
+        ["npm", "run", "test", ..] => joined("npm test", 3),
+        ["npm", "t" | "tst", ..] => joined("npm test", 2),
+        ["yarn" | "pnpm" | "bun", "run", ..] => joined(words[0], 2),
+        ["cargo", "t", ..] => joined("cargo test", 2),
+        ["cargo", "b", ..] => joined("cargo build", 2),
+        ["cargo", "c", ..] => joined("cargo check", 2),
+        ["python" | "python3" | "py", "-m", "pytest", ..] => joined("pytest", 3),
+        _ => text,
+    }
+}
+
+/// Whether a command box that acts changes a file itself, as opposed to building or testing.
+fn edits(block: &runcmd::Block) -> bool {
+    let parsed = parse(&block.code);
+    if parsed.writes {
+        return true;
+    }
+    parsed.pipelines.iter().flatten().any(|words| {
+        let (name, args) = program(words);
+        if packaged_tool(&name, &args).is_some_and(|tool| !tool.read_only) {
+            return true;
+        }
+        match name.as_str() {
+            "sed" | "perl" | "ruby" => args.iter().any(|a| a.starts_with("--in-place") || (a.starts_with('-') && !a.starts_with("--") && a.contains('i'))),
+            "git" => matches!(
+                git_command(&args).0,
+                Some("apply" | "am" | "commit" | "checkout" | "restore" | "mv" | "rm" | "merge" | "rebase" | "cherry-pick" | "revert" | "reset" | "stash" | "switch")
+            ),
+            "tee" | "patch" | "ed" | "ex" | "mv" | "cp" | "rm" | "touch" | "mkdir" | "truncate" | "install" | "ln" | "set-content" | "sc"
+            | "add-content" | "ac" | "out-file" | "new-item" | "ni" | "move-item" | "mi" | "copy-item" | "ci" | "rename-item" | "rni"
+            | "remove-item" | "ri" | "del" | "copy" | "move" | "ren" => true,
+            _ => false,
+        }
+    })
 }
 
 struct Parsed {
@@ -1825,6 +1989,86 @@ Shall I proceed with these changes?",
             ));
         }
         events
+    }
+
+    #[test]
+    fn plan_mode_reads_and_plans_and_never_runs_a_change() {
+        let events = vec![ev("h1", "human", TASK)];
+        let plan = focus(&events, "qwen", true).unwrap().in_mode(Mode::Plan);
+        assert!(plan.brief().contains("PLAN MODE"), "{}", plan.brief());
+        // Reading is the job; a long plan is the answer, not rambling.
+        assert_eq!(plan.review(&boxed("grep -n last_page src/pager.rs")), None);
+        let long_plan = "Change `src/pager.rs` so `last_page` rounds up. ".repeat(30);
+        assert_eq!(plan.review(&long_plan), None);
+        assert!(matches!(focus(&events, "qwen", true).unwrap().review(&long_plan), Some(Drift::Rambling(_))));
+        // A change, a build or a test is sent back, and held if it comes again.
+        for command in ["sed -i 's/pages - 1/pages/' src/pager.rs", "cargo test pager", "echo fixed > notes.txt"] {
+            let drift = plan.review(&boxed(command)).unwrap_or_else(|| panic!("allowed: {command}"));
+            assert!(matches!(drift, Drift::Changing(_)), "{drift:?}");
+            assert!(drift.correction().contains("plan mode"), "{}", drift.correction());
+        }
+        let reply = format!("Reading, then fixing.\n{}\n{}", boxed("grep -n last_page src/pager.rs"), boxed("sed -i 's/pages - 1/pages/' src/pager.rs"));
+        let first = AgentReply { text: reply.clone(), usage: None, model: None };
+        let settled = plan.settle(first.clone(), Ok(AgentReply { text: reply, usage: None, model: None })).unwrap().text;
+        assert!(settled.contains("```bash\ngrep -n last_page src/pager.rs") && settled.contains("```text\nsed -i"), "{settled}");
+        assert!(settled.contains("1 command above was not run: this request is in plan mode"), "{settled}");
+        // Nothing was changed, so there is no work to check.
+        assert!(!plan.reports_finished("The plan is above."));
+
+        // A request names its own mode, whatever Settings says.
+        let asked = focus(&[ev("h1", "human", "@qwen /plan how should the pager round up?")], "qwen", true).unwrap();
+        assert!(asked.review(&boxed("cargo build")).is_some());
+        assert!(asked.clone().in_mode(Mode::Code).review(&boxed("cargo build")).is_some());
+        let coding = focus(&[ev("h1", "human", "/code fix the pager rounding in src/pager.rs")], "qwen", true).unwrap().in_mode(Mode::Plan);
+        assert_eq!(coding.review(&boxed("sed -i 's/pages - 1/pages/' src/pager.rs")), None);
+        assert_eq!(Mode::parse("Architect"), Some(Mode::Plan));
+        assert_eq!(Mode::parse("fast"), None);
+    }
+
+    #[test]
+    fn debug_mode_wants_the_failure_seen_before_a_file_changes() {
+        let edit = "sed -i 's/pages - 1/pages/' src/pager.rs";
+        let fresh = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap().in_mode(Mode::Debug);
+        assert!(fresh.brief().contains("DEBUG MODE: first run the failing command"), "{}", fresh.brief());
+        // Looking and running the test are the way in; an edit is not, by any route.
+        assert_eq!(fresh.review(&boxed("grep -n last_page src/pager.rs")), None);
+        assert_eq!(fresh.review(&boxed("cargo test pager")), None);
+        for command in [edit, "echo fixed > src/pager.rs", "git apply fix.patch", "cargo test pager && git commit -am fix"] {
+            assert!(matches!(fresh.review(&boxed(command)), Some(Drift::Unreproduced(_))), "allowed: {command}");
+        }
+        let both = format!("{}\n{}", boxed("cargo test pager"), boxed(edit));
+        let settled = fresh.settle(AgentReply { text: both.clone(), usage: None, model: None }, Ok(AgentReply { text: both, usage: None, model: None })).unwrap().text;
+        assert!(settled.contains("```bash\ncargo test pager") && settled.contains("```text\nsed -i"), "{settled}");
+        assert!(settled.contains("debug mode and nothing has been seen to fail yet"), "{settled}");
+
+        // Once the test has failed, the fix is allowed and the brief says what comes next.
+        let seen = focus(&tried(TASK, &[("cargo test pager", Some("test pager::last ... FAILED"))]), "qwen", true).unwrap().in_mode(Mode::Debug);
+        assert_eq!(seen.review(&boxed(edit)), None);
+        assert!(seen.brief().contains("change only what the error names"), "{}", seen.brief());
+        // In code mode the same edit was never in question.
+        assert_eq!(focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap().review(&boxed(edit)), None);
+    }
+
+    #[test]
+    fn one_check_typed_three_ways_still_reaches_the_cap() {
+        for (a, b) in [
+            ("npm run test", "npm test"),
+            ("npm t -- --watch=false", "npm test -- --watch=false"),
+            ("cargo t pager 2>&1 | tail -20", "cargo test pager"),
+            ("python3 -m pytest tests/test_pager.py", "pytest tests/test_pager.py"),
+            ("pnpm run lint", "pnpm lint"),
+            ("cargo test pager | tee out.log", "cargo test pager"),
+        ] {
+            assert_eq!(same_check(a), same_check(b), "{a} / {b}");
+        }
+        assert_ne!(same_check("cargo test pager"), same_check("cargo test reader"));
+        assert_ne!(same_check("npm test"), same_check("npm run build"));
+
+        const FAIL: &str = "test pager::last ... FAILED";
+        let edit = "sed -i 's/pages - 1/pages/' src/pager.rs";
+        let runs = [(edit, None), ("npm test", Some(FAIL)), (edit, None), ("npm run test", Some(FAIL)), (edit, None), ("npm t 2>&1 | tail -5", Some(FAIL))];
+        let stuck = focus(&tried(TASK, &runs), "qwen", true).unwrap().stuck.expect("counted as one check");
+        assert_eq!((stuck.command.as_str(), stuck.times), ("npm test", RETRY_CAP));
     }
 
     #[test]

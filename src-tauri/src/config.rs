@@ -88,6 +88,10 @@ pub struct Council {
     /// with `MEMORY:` lines (see `memory_bank`). On by default, including for existing installs.
     #[serde(default = "yes")]
     pub project_memory: bool,
+    /// How local AIs work on a request unless it names its own mode: code (read, change, test),
+    /// plan (read only) or debug (reproduce before changing). See `local_focus::Mode`.
+    #[serde(default)]
+    pub local_mode: crate::local_focus::Mode,
 }
 
 impl Council {
@@ -129,6 +133,7 @@ impl Default for Council {
             local_focus: true,
             local_checks: true,
             project_memory: true,
+            local_mode: crate::local_focus::Mode::Code,
         }
     }
 }
@@ -360,6 +365,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.local_focus = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_local_mode(&self, mode: crate::local_focus::Mode) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.local_mode = mode;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

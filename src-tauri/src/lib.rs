@@ -583,6 +583,12 @@ fn set_local_focus(state: State<AppState>, on: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn set_local_mode(state: State<AppState>, mode: String) -> Result<(), String> {
+    let mode = local_focus::Mode::parse(&mode).ok_or_else(|| format!("unknown mode: {mode}"))?;
+    state.engine.config.set_local_mode(mode).map(|_| ())
+}
+
+#[tauri::command]
 fn set_project_memory(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_project_memory(on).map(|_| ())
 }
@@ -2983,6 +2989,7 @@ pub fn run() {
             set_local_focus,
             set_local_checks,
             set_project_memory,
+            set_local_mode,
             set_auto_install_updates,
             stress_test_link,
             release_check_requested,
