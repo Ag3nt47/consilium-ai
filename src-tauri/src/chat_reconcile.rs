@@ -94,6 +94,9 @@ struct LocalScan {
 pub(super) struct Reconciliation {
     progress: Mutex<HashMap<(String, String), Progress>>,
     epochs: Mutex<HashMap<String, u64>>,
+    /// The periodic and reconnect-triggered workers share one inventory cursor. Serializing the
+    /// poll prevents a new session from admitting the same batch twice when both workers wake.
+    polling: Mutex<()>,
     /// Page writes serialize without holding the mirrors/status mutex during disk reads.
     pub(super) receiving: Mutex<()>,
     /// Each peer starts a new transport session at the newest chat, independently of other peers.
@@ -740,13 +743,45 @@ fn progress(sync: &Sync, local: &str, peer: &str, frame: &Frame, session: u64, v
     });
 }
 
+fn connected_sessions(link: &crate::link::Link) -> Vec<(String, u64, usize)> {
+    link.status().peers.into_iter()
+        .filter(|peer| peer.connected)
+        .filter_map(|peer| link.session_generation(&peer.node_id)
+            .map(|session| (peer.node_id, session, peer.queued)))
+        .collect()
+}
+
+fn session_change_pending(
+    rotations: &HashMap<String, (u64, usize)>,
+    sessions: &[(String, u64, usize)],
+) -> bool {
+    rotations.len() != sessions.len()
+        || sessions.iter().any(|(node, session, _)| {
+            rotations.get(node).is_none_or(|(seen, _)| seen != session)
+        })
+}
+
+/// The reconnect-status worker runs every second. Start the first inventory for a new authenticated
+/// transport generation there instead of waiting for the 30-second background rotation. A peer
+/// whose durable queue is still draining remains pending and is retried on the next worker pass.
+pub(super) fn poll_new_sessions(sync: &Sync, link: &crate::link::Link) {
+    let _poll = sync.reconciliation.polling.lock().unwrap();
+    let sessions = connected_sessions(link);
+    let pending = sessions.is_empty()
+        || session_change_pending(&sync.reconciliation.rotations.lock().unwrap(), &sessions);
+    if pending {
+        poll_sessions(sync, link, sessions);
+    }
+}
+
 /// Periodic inventory is small, rotates through every conversation and repairs existing shares.
 /// Legacy peers ignore these unknown Chat kinds and never earn a green synchronization receipt.
 pub(super) fn poll(sync: &Sync, link: &crate::link::Link) {
-    let sessions: Vec<_> = link.status().peers.into_iter()
-        .filter(|peer| peer.connected)
-        .filter_map(|peer| link.session_generation(&peer.node_id).map(|session| (peer.node_id, session, peer.queued)))
-        .collect();
+    let _poll = sync.reconciliation.polling.lock().unwrap();
+    poll_sessions(sync, link, connected_sessions(link));
+}
+
+fn poll_sessions(sync: &Sync, link: &crate::link::Link, sessions: Vec<(String, u64, usize)>) {
     if sessions.is_empty() {
         sync.reconciliation.rotations.lock().unwrap().clear();
         sync.reconciliation.focus_heads.lock().unwrap().clear();
@@ -757,14 +792,20 @@ pub(super) fn poll(sync: &Sync, link: &crate::link::Link) {
     // Snapshot once for the whole inventory: checking after each head would admit only one chat.
     let connected: Vec<_> = sessions.iter().filter(|(_, _, queued)| *queued == 0)
         .map(|(node, session, _)| (node.clone(), *session)).collect();
-    if connected.is_empty() { return; }
-    let conversations: Vec<_> = sync.store.list().into_iter().filter(|meta| !sync.is_mirror(&meta.id)).collect();
-    if conversations.is_empty() { return; }
     let connected_nodes: HashSet<_> = sessions.iter().map(|(node, _, _)| node.as_str()).collect();
     sync.reconciliation.rotations.lock().unwrap().retain(|node, _| connected_nodes.contains(node.as_str()));
     sync.reconciliation.focus_heads.lock().unwrap().retain(|node, head| {
         sessions.iter().any(|(connected, session, _)| connected == node && *session == head.session)
     });
+    if connected.is_empty() { return; }
+    let conversations: Vec<_> = sync.store.list().into_iter().filter(|meta| !sync.is_mirror(&meta.id)).collect();
+    if conversations.is_empty() {
+        let mut rotations = sync.reconciliation.rotations.lock().unwrap();
+        for (node, session) in connected {
+            rotations.insert(node, (session, 0));
+        }
+        return;
+    }
     for (node, session) in connected {
         let start = {
             let mut rotations = sync.reconciliation.rotations.lock().unwrap();
@@ -1361,6 +1402,28 @@ mod tests {
         *owner.me.lock().unwrap() = "owner-node".into();
         *mirror.me.lock().unwrap() = "mirror-node".into();
         (root, owner, mirror, conversation)
+    }
+
+    #[test]
+    fn a_new_transport_generation_is_due_before_the_periodic_reconciliation_pass() {
+        let mut rotations = HashMap::from([
+            ("peer-a".to_string(), (7, 3)),
+            ("peer-b".to_string(), (4, 0)),
+        ]);
+        let current = vec![("peer-a".to_string(), 7, 0), ("peer-b".to_string(), 4, 2)];
+        assert!(!session_change_pending(&rotations, &current), "queue depth does not create a new session");
+
+        let draining = vec![("peer-a".to_string(), 8, 2), ("peer-b".to_string(), 4, 0)];
+        assert!(session_change_pending(&rotations, &draining),
+            "a replacement session stays due while its durable queue drains");
+
+        let reconnected = vec![("peer-a".to_string(), 8, 0), ("peer-b".to_string(), 4, 0)];
+        assert!(session_change_pending(&rotations, &reconnected), "the ready replacement is due immediately");
+
+        rotations.insert("peer-a".into(), (8, 0));
+        assert!(!session_change_pending(&rotations, &reconnected), "the same generation is not polled twice");
+        assert!(session_change_pending(&rotations, &[("peer-a".to_string(), 8, 0)]),
+            "disconnecting a peer prunes its old generation");
     }
 
     #[test]

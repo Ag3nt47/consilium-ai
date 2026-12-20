@@ -2696,6 +2696,9 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                 if link.enabled() && link.has_peers() {
                     let _ = sync.poll_board_sync(link);
                 }
+                // A replacement transport can be shorter than the 30-second inventory period.
+                // Notice its generation here so chat repair starts on the next one-second pass.
+                reconcile::poll_new_sessions(sync, link);
                 // One worker publishes lifecycle changes in order, including a disconnect.
                 reconcile::poll_reconnect_status(sync, link);
             }
