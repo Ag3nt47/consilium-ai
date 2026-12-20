@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.81
 
 - Keep local AIs on the request. A local model now gets short instructions built around the
   newest request, with that request restated last in its prompt. A reply that only looks around

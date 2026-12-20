@@ -1070,7 +1070,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: Signal shows active AI usage, ready local AIs and Hive Mind connection changes. Signal reports command status while detailed command text and output stay in Consilium. Completed PowerShell command boxes close immediately, and pending local shell commands can be edited before confirmation. Hover descriptions and Council settings use the connector, panel and typed-text effects.";
+const WHATS_NEW: &str = "What's new: local AIs get short instructions built around your request and one retry when a reply wanders; a task beyond one is handed to a cloud AI with a BEYOND line. Local AIs in the Council sidebar ranks the installed models for this computer and marks the favourite with a gold star. Rule books in Settings hold the standards the local AIs work to, and the favourite is checked on them when it comes online. Council members can check, start and clean up local AIs with LOCAL_AI lines. None of this has been tried with a real local model yet, so report what goes wrong.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
