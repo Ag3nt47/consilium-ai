@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.82
+
+- Check a local AI's work before it counts as done. In a chat with Auto-run on, when a local
+  model reports its work finished, Consilium runs the project's own checks: a scan for silenced
+  checks, then types, lint and tests as it finds them (Rust, JavaScript, Go, Python), or the
+  lines of `.consilium/checks.txt`. A failure goes back to the model once with only the failing
+  lines, `TASK: done` is held until the checks pass, and the third failure of the same check
+  hands the request to a cloud AI. Turn it off in Settings.
+- Plan and debug modes for local AIs. Choose the mode in Settings, or start a request with
+  `/plan`, `/debug` or `/code`. In plan mode a command that changes, builds or runs something is
+  sent back once and then shown as text. In debug mode a file change waits until something has
+  been seen to fail.
+- A project memory. AIs working in a project folder get an extract of its `memory/` files, sized
+  to the model, and `MEMORY: now …` and `MEMORY: decision …` lines are saved to
+  `activeContext.md` and `decisionLog.md` with the date, the author and keys masked.
+- Always run now also holds a command that drops or empties a database, and one that prints or
+  copies a file that usually holds keys, for your click.
+- The retry cap counts `npm test`, `npm run test` and `npm t` as one check, and ignores what only
+  trims the output (`2>&1`, `| tail`).
+- Three more tools in the toolbox, in bash and PowerShell: `docs-search` (where a name is defined
+  in the installed packages), `hooks-setup` (a pre-commit hook that stops a commit holding a key
+  or a silenced check) and `sandbox-run` (a command in a container with no network).
+- The model scout counts the graphics card: NVIDIA cards on every system, AMD cards on Linux and
+  the graphics chip of an Apple Silicon Mac.
+- An opt-in log of hand-overs, off by default, and two scripts for fine-tuning offline:
+  `scripts/curate-handovers.mjs` builds training pairs and a held-out set from the log, and
+  `scripts/shadow-eval.mjs` says whether a new model tag may replace the base. The training run
+  itself is not part of Consilium; see `docs/local-ai-training/README.md`.
+
 ## 0.3.81
 
 - Keep local AIs on the request. A local model now gets short instructions built around the

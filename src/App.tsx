@@ -6188,6 +6188,72 @@ export default function App() {
               A local model gets short instructions built around your latest request. A reply that only looks around the project,
               repeats a command or hands the work back as questions is sent back to it once; a command that still only looks around is shown but not run.
             </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.local_checks ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setLocalChecks(on).then(() => setCouncil((c) => (c ? { ...c, local_checks: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Check a local AI's work before it counts as done
+            </label>
+            <p className="muted small">
+              In a chat with Auto-run on, when a local model says its work is finished Consilium runs the project's own checks
+              (types, lint, tests, and a scan for silenced checks). A failure goes back to the model with the failing lines, and
+              the task stays open until the checks pass. A project can list its own checks in <code>.consilium/checks.txt</code>.
+            </p>
+            <label className="field">
+              Local AIs work in{" "}
+              <select
+                value={council?.local_mode ?? "code"}
+                onChange={(e) => {
+                  const mode = e.target.value as "code" | "plan" | "debug";
+                  api.setLocalMode(mode).then(() => setCouncil((c) => (c ? { ...c, local_mode: mode } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              >
+                <option value="code">Code mode: read, change, build and test</option>
+                <option value="plan">Plan mode: read only, answer with a plan</option>
+                <option value="debug">Debug mode: reproduce the failure before changing a file</option>
+              </select>
+            </label>
+            <p className="muted small">
+              A command the mode does not allow is shown as text and not run. Start a message with <code>/plan</code>,{" "}
+              <code>/debug</code> or <code>/code</code> to use a mode for that request only.
+            </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.project_memory ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setProjectMemory(on).then(() => setCouncil((c) => (c ? { ...c, project_memory: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep a project memory
+            </label>
+            <p className="muted small">
+              AIs working in a project folder get a short extract of its <code>memory/</code> files (the brief, the technical notes,
+              what is current, and past decisions), and can add what they finished or decided. The files stay in the project, where
+              you can read, edit or delete them.
+            </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.handover_log ?? false}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setHandoverLog(on).then(() => setCouncil((c) => (c ? { ...c, handover_log: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep a log of hand-overs for fine-tuning
+            </label>
+            <p className="muted small">
+              Off unless you turn it on. When a local AI hands a request to a cloud AI, the request, the local attempt and the cloud
+              AI's next reply are saved to <code>logs/handovers.jsonl</code> in Consilium's data folder, with keys and tokens masked.
+              Nothing is uploaded. <code>scripts/curate-handovers.mjs</code> turns the log into training pairs for you to review.
+            </p>
             <div className="section-label">Rule books</div>
             <p className="muted small">
               The standards your AIs work to: coding, Git and CI, security, UI, verification and more. Local AIs get the core rules with

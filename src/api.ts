@@ -180,7 +180,7 @@ export interface ScoutCandidate {
 }
 
 export interface ScoutReport {
-  machine: { total_memory_mb: number; available_memory_mb: number; cores: number };
+  machine: { total_memory_mb: number; available_memory_mb: number; cores: number; gpu_memory_mb?: number; gpu_shared?: boolean };
   budget_mb: number;
   candidates: ScoutCandidate[];
   /** The tag of the recommended model, when any installed model can run here. */
@@ -367,6 +367,14 @@ export interface Council {
   auto_install_updates?: boolean;
   /** Local models get short instructions and a check that keeps them on the request (on unless turned off). */
   local_focus?: boolean;
+  /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
+  local_checks?: boolean;
+  /** AIs get an extract of the project's memory files and can add to them (on unless turned off). */
+  project_memory?: boolean;
+  /** How local AIs work on a request unless it starts with /plan, /debug or /code (code unless changed). */
+  local_mode?: "code" | "plan" | "debug";
+  /** Hand-overs from local AIs are logged for fine-tuning offline (off unless turned on). */
+  handover_log?: boolean;
 }
 
 export const ACCESS_LEVELS: { id: Access; name: string; note: string }[] = [
@@ -971,6 +979,10 @@ const appApi = {
   setIsolateAgents: (on: boolean) => invoke<void>("set_isolate_agents", { on }),
   setAutoRunCommands: (on: boolean) => invoke<void>("set_auto_run_commands", { on }),
   setLocalFocus: (on: boolean) => invoke<void>("set_local_focus", { on }),
+  setLocalChecks: (on: boolean) => invoke<void>("set_local_checks", { on }),
+  setProjectMemory: (on: boolean) => invoke<void>("set_project_memory", { on }),
+  setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
+  setHandoverLog: (on: boolean) => invoke<void>("set_handover_log", { on }),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),

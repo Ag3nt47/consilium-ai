@@ -68,10 +68,27 @@ library on every start, so it is replaced on update. Add new findings to
   answering in any conversation, and a clean-up switches off only the models Consilium started
   by itself. To free the memory of one a person switched on, write `LOCAL_AI: stop @id` once it
   has answered. Code: `local_health.rs` `answering`, `cleanup`.
+- **"[Consilium check] … failed after this change, so the work is not done yet."** With Auto-run
+  on, Consilium runs the project's checks when a local AI says it has finished, and holds
+  `TASK: done` until they pass. If the project's checks were failing before the change, every
+  task ends in a hand-over after three failures: put the checks that should count, one command a
+  line, in `.consilium/checks.txt` in the project, or turn off **Settings → Check a local AI's
+  work before it counts as done**. Code: `work_check.rs`.
+- **"… not run: this request is in plan mode" or "… in debug mode and nothing has been seen to
+  fail yet".** Local AIs are in that mode in Settings (**Local AIs work in**), or the request
+  started with `/plan` or `/debug`. Start a message with `/code` to let the AI make the change.
+  Code: `local_focus.rs` `Mode`.
+- **Always run held back a command that reads `.env` or drops a table.** Commands that print or
+  copy a file that usually holds keys, or that drop or empty a database, wait for your click, like
+  a delete does. Click Run if it is what you want. Code: `runcmd.rs` `risky`.
+- **A `memory/` folder appeared in my project.** An AI wrote a `MEMORY:` line, and Consilium
+  saved it there for the next conversation. The files are yours to edit or delete; turn it off
+  with **Settings → Keep a project memory**. Code: `memory_bank.rs`.
 - **Which local model should be the favourite?** Sidebar → **Local AIs** → **Scan installed
   models** ranks every model Ollama has, including ones never added to the Council, for this
-  computer's memory and processor cores. It does not measure the graphics card, so with a large
-  one a bigger model than its pick may also run well. The favourite has a gold star beside its
+  computer's memory, processor cores and graphics card. It reads NVIDIA cards on every system,
+  AMD cards on Linux and the graphics chip of an Apple Silicon Mac; with another card (Intel Arc,
+  AMD on Windows) a bigger model than its pick may also run well. The favourite has a gold star beside its
   status dot and is started first when the cloud AIs run out. Code: `local_scout.rs`.
 - The `kit-*` runbooks in this library (finding code, changing files, running tests, Git, GitHub,
   debugging, packages, fixing a failed build, calculating, starting a project, web resources,
@@ -114,6 +131,11 @@ library on every start, so it is replaced on update. Add new findings to
   folder and the name lower-case letters, digits and hyphens. The note in the conversation says which.
 - **A local AI's commands stop running and a `BEYOND:` line appears.** The same command failed
   three times, so Consilium handed the task over. Code: `local_focus.rs` `RETRY_CAP`, `give_up`.
+- **On Windows a command that failed is reported as "exit 0, succeeded".** `powershell.exe -File`
+  ends with exit 0 unless the script calls `exit`, so a PowerShell command box loses its program's
+  exit code. The app's own check run passes it on (`work_check.rs` `check_script`); ordinary
+  command boxes do not yet, so the three-failure hand-over does not trip on Windows. Until that is
+  fixed, end a command box with `exit $LASTEXITCODE`.
 
 ## Builds, releases, updates
 - **Computers don't auto-update.** The release workflow publishes only when the version in

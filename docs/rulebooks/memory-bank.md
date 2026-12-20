@@ -12,7 +12,7 @@ Keywords: memory, memory bank, notes, context, projectbrief, techcontext, active
 - `decisionLog.md`: one short entry per decision: date, decision, why, what was rejected.
 - Update `activeContext.md` when you stop, and `decisionLog.md` when you choose between approaches.
 - No secret and no personal data in any memory file. Keep each under 200 lines.
-- In Consilium, a line starting `REMEMBER:` saves one fact to the council's shared memory.
+- In Consilium, `MEMORY: now <text>` and `MEMORY: decision <text>` on lines of their own are saved to `activeContext.md` and `decisionLog.md`; `REMEMBER:` saves a fact for every conversation.
 
 ## Rules
 
@@ -79,4 +79,7 @@ Rejected: offset and limit (simple, wrong under inserts).
 
 - The council's shared memory holds short facts for every conversation: write `REMEMBER: <fact>` on a line of its own.
 - A project's own notes file is read into each AI's instructions; local AIs get a shortened copy.
-- The memory bank files above are ordinary files: read them with a command box, change them with `edit-file`.
+- When a project has memory files, an extract of them is put into each AI's instructions, sized to the model: what is current first, then the brief, the technical notes and the latest decisions.
+- `MEMORY: now <text>` appends to `memory/activeContext.md`, which keeps its newest twenty entries. `MEMORY: decision <text>` appends to `memory/decisionLog.md`. Each entry gets the date and who wrote it, and a key or token in it is masked.
+- `projectbrief.md` and `techContext.md` are ordinary files: read them with a command box, change them with `edit-file`.
+- The human can switch this off in Settings ("Keep a project memory").

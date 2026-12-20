@@ -104,6 +104,12 @@ pub trait Host: Send + Sync + 'static {
     fn rulebooks(&self, _agent: &'static Agent, _reply: &str) -> Option<String> {
         None
     }
+    /// Told of every answer that was posted, after its lines were acted on.
+    fn answered(&self, _agent: &'static Agent, _reply: &str) {}
+    /// Records an answer's `MEMORY:` lines in the project's memory files; returns the note to show.
+    fn project_memory(&self, _agent: &'static Agent, _reply: &str) -> Option<String> {
+        None
+    }
     /// Asks a local model that has just come online the rule-book check, when it is the favourite;
     /// the future gives the note to show.
     fn rulebook_check(&self, _agent: &'static Agent) -> Option<Pin<Box<dyn Future<Output = Option<String>> + Send>>> {
@@ -1086,6 +1092,10 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     if let Some(note) = s.host.rulebooks(agent, &reply.text) {
                         note_as(&s, CONSILIUM, &note);
                     }
+                    if let Some(note) = s.host.project_memory(agent, &reply.text) {
+                        note_as(&s, CONSILIUM, &note);
+                    }
+                    s.host.answered(agent, &reply.text);
                     // Starting a model can take a minute; the turn goes on meanwhile.
                     let busy = s.state.lock().unwrap().live.iter().filter(|live| **live != id).cloned().collect();
                     if let Some(work) = s.host.local_ai(agent, &reply.text, busy, s.cancel.clone()) {
