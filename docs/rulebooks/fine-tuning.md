@@ -3,8 +3,9 @@
 How to train adapters for local models from past hand-overs without touching the models in use.
 Keywords: fine-tune, fine-tuning, finetune, lora, qlora, adapter, training, dataset, sft, dpo, unsloth, mlx, eval, benchmark, shadow, rollback, curate
 
-This rule book is a reference. Consilium does not train models; it describes how to do it safely
-beside Consilium.
+Consilium does not train models. It can keep an opt-in log of hand-overs (Settings), and ships
+`scripts/curate-handovers.mjs` and `scripts/shadow-eval.mjs` for the steps before and after
+training. The guide is `docs/local-ai-training/README.md`.
 
 ## Checklist
 

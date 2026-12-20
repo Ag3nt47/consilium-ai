@@ -59,3 +59,10 @@ Keywords: verify, verification, check, gate, test, tests, lint, typecheck, faili
 
 - **Do:** quote the line that shows success (`test result: ok. 12 passed`), name the files changed, and stop.
 - **Don't:** say "this should work". Either the gate passed or it has not been run.
+
+### In Consilium
+
+- With Auto-run on, when a local AI says its work is done the app runs the project's checks itself: `cheat-check`, then types, lint and tests as it finds them, or the lines of `.consilium/checks.txt` when the project has that file.
+- A failure comes back once with only the failing lines. `TASK: done` is held back until the checks pass.
+- The third failure of the same check hands the request to a cloud AI. `npm test` and `npm run test` count as the same check.
+- The human can switch this off in Settings ("Check a local AI's work before it counts as done").

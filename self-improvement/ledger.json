@@ -141,13 +141,13 @@
   },
   {
     "id": "guardrails-gaps",
-    "status": "open",
+    "status": "fixed",
     "severity": "low",
     "source": "rule-books",
     "title": "Database drops and reads of key files are not held for the human",
     "evidence": "runcmd::risky holds deletes, history rewrites, disk erases, stops and uninstalls; it does not look for DROP or TRUNCATE inside a command or for reads of .env and key files.",
     "found": "2026-12-20",
-    "fix": "Extend runcmd::risky, with tests for commands that only mention the words."
+    "fix": "runcmd::risky now holds database drops and empties (DROP, TRUNCATE, DELETE with no WHERE, db:drop, migrate reset) and commands that print or copy a file that usually holds keys; tests cover commands that only mention the words. Not yet tried on an installed build."
   },
   {
     "id": "rule-book-check-keywords",
@@ -161,32 +161,62 @@
   },
   {
     "id": "memory-bank-not-loaded",
-    "status": "open",
+    "status": "fixed",
     "severity": "low",
     "source": "rule-books",
     "title": "Memory-bank files are described but never created or loaded",
     "evidence": "memory-bank.md names projectbrief, techContext, activeContext and decisionLog; no code reads them.",
     "found": "2026-12-20",
-    "fix": "Load them into the local prompt when a project has them; offer to write activeContext when a task ends."
+    "fix": "memory_bank.rs loads an extract of the four files into every AI's prompt, sized to the model, and appends MEMORY: now / MEMORY: decision lines with date, author and secrets masked. Setting project_memory. Unit tests in memory_bank. Not yet tried with a real local model."
   },
   {
     "id": "gates-run-by-model",
-    "status": "open",
+    "status": "fixed",
     "severity": "low",
     "source": "rule-books",
     "title": "The verification gates are run by the model, not by Consilium",
     "evidence": "verify.md gives the order and project-check finds the commands; cheat-check reports but nothing blocks TASK: done.",
     "found": "2026-12-20",
-    "fix": "Run the gates and cheat-check after a local AI's change and feed back only the first failing lines."
+    "fix": "work_check.rs runs cheat-check and the project's checks when a local AI with Auto-run reports its work done, feeds back the first failing lines once, holds TASK: done and hands over at the third failure. Engine test a_local_models_finished_work_is_checked_before_it_counts_as_done. Open limits: no baseline, Auto-run only, PowerShell path not yet run."
   },
   {
     "id": "retry-cap-spelling",
-    "status": "open",
+    "status": "fixed",
     "severity": "low",
     "source": "rule-books",
     "title": "The retry cap counts a command by its exact text",
     "evidence": "local_focus counts npm test and npm run test as two commands, so six failures can pass before the hand-over.",
     "found": "2026-12-20",
-    "fix": "Normalise common spellings of the same check before counting."
+    "fix": "local_focus::same_check gives common spellings one key (npm test / npm run test / npm t, cargo t, python -m pytest, output trimming). Unit test one_check_typed_three_ways_still_reaches_the_cap."
+  },
+  {
+    "id": "work-check-no-baseline",
+    "status": "open",
+    "severity": "medium",
+    "source": "local-ai-enforcement",
+    "title": "The app's check run does not compare with the state before the change",
+    "evidence": "work_check::run fails on any failing check, so in a project whose checks already fail every local task is handed over after three failures.",
+    "found": "2026-12-20",
+    "fix": "Record which checks fail before the first change of a request and count only new failures; until then .consilium/checks.txt or the setting."
+  },
+  {
+    "id": "new-tools-linux-only",
+    "status": "open",
+    "severity": "medium",
+    "source": "local-ai-enforcement",
+    "title": "docs-search, hooks-setup, sandbox-run and the check run's PowerShell path have run on Linux only",
+    "evidence": "Built where only bash was available; sandbox-run was tested up to its refusals and has not run a command in a container.",
+    "found": "2026-12-20",
+    "fix": "Let the three-system checks run them, then try sandbox-run with docker and podman on an installed build."
+  },
+  {
+    "id": "handover-log-pending-in-memory",
+    "status": "open",
+    "severity": "low",
+    "source": "local-ai-enforcement",
+    "title": "A hand-over waiting for its resolution is forgotten on restart",
+    "evidence": "handover_log::pending is an in-memory map, so a cloud AI's reply after a restart is not paired and the curation script drops the hand-over as unresolved.",
+    "found": "2026-12-20",
+    "fix": "Find the open hand-over in the log file when a cloud AI replies."
   }
 ]

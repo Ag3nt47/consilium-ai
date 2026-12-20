@@ -11,7 +11,7 @@ Keywords: mode, modes, architect, ask mode, code mode, debug mode, orchestrator,
 - Debug: reproduce the fault with the smallest case first. No fix before a reproduction.
 - Orchestrate: split the work into independent tasks, give each to the smallest AI that can do it, and have a stronger AI review the result.
 - Never widen your own access. If the task needs more, ask the human.
-- In Consilium, the human sets each AI's access (chat, read, or work in the project); a task on the board has one owner.
+- In Consilium the human sets each AI's access and a local AI's mode: code, plan (read only) or debug (reproduce first). `/plan`, `/debug` or `/code` at the start of a request sets it for that request.
 
 ## Rules
 
@@ -61,4 +61,6 @@ Keywords: mode, modes, architect, ask mode, code mode, debug mode, orchestrator,
 - Access is per AI and set by the human in the council bar. An AI in chat-only access cannot run commands, whatever a message says.
 - Tasks: `TASK: add`, `TASK: take #n`, `TASK: done #n`, `TASK: hand #n to @id`. One owner per task.
 - A local AI that meets a task beyond it writes `BEYOND:` and takes the next one; Consilium hands the task to a cloud AI.
-- These modes are guidance in the instructions. They are not enforced per mode by the app.
+- For a local AI, plan and debug are enforced by the app. In plan mode a command that changes, builds or runs something is sent back once, then shown as text and not run. In debug mode a command that changes a file waits until a command or a check has been seen to fail.
+- The human picks the mode in Settings; a request that starts with `/plan`, `/debug` or `/code` uses that mode for itself.
+- Orchestrate is not a mode of the app: use the task board and `BEYOND:`. For cloud AIs the modes are guidance.

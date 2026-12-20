@@ -474,10 +474,14 @@ pub fn risky(code: &str) -> Option<&'static str> {
             // Printing or copying a file that holds keys puts them into the conversation.
             "cat" | "bat" | "less" | "more" | "head" | "tail" | "nl" | "tac" | "type" | "get-content" | "gc" | "strings" | "xxd" | "od"
             | "hexdump" | "base64" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "findstr" | "select-string" | "sls" | "awk" | "sed" | "cut"
-            | "sort" | "cp" | "scp" | "copy" | "copy-item" | "curl"
-                if args.iter().any(|a| holds_keys(a.rsplit(['@', '=']).next().unwrap_or(a))) =>
+            | "sort" | "cp" | "scp" | "copy" | "copy-item"
+                if args.iter().any(|a| holds_keys(a)) =>
             {
                 Some("it reads a file that usually holds keys or passwords")
+            }
+            // `curl -F file=@.env`: the file is sent away. A certificate named with a flag is not.
+            "curl" | "wget" | "http" | "https" if args.iter().any(|a| a.contains('@') && holds_keys(a.rsplit('@').next().unwrap_or(a))) => {
+                Some("it sends away a file that usually holds keys or passwords")
             }
             _ => None,
         };
@@ -1085,6 +1089,7 @@ mod tests {
             "cat ~/.ssh/id_ed25519.pub",
             "ls -la .env",
             "cat src/keys.rs",
+            "curl --cacert ca.pem https://internal.example.com/health",
             "git rm --cached .env",
         ] {
             assert_eq!(risky(code), None, "should run on its own: {code}");
