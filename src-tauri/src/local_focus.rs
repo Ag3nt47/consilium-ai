@@ -15,6 +15,9 @@
 //!   back once, with a short correction (`Drift::correction`).
 //! - `Focus::settle` picks what is posted after that second try. Commands that would still only
 //!   look around are posted as text, so they never run, with a line telling the human why.
+//! - A build or test that fails the same way `RETRY_CAP` times for one request is not tried
+//!   again: the brief says so, a reply that tries anyway is sent back, and if it still does not
+//!   hand the request over, Consilium writes the `BEYOND:` line itself (`Focus::give_up`).
 //! - `hand_over` acts on a `BEYOND:` line, the one way a local model says a task is more than it
 //!   can do: the task goes to a cloud AI with the reason, and the local model takes the next one.
 //!
@@ -48,6 +51,11 @@ const RAMBLE_CHARS: usize = 700;
 /// An earlier message shorter than this ("Done.") may fairly be said twice.
 const ECHO_CHARS: usize = 40;
 const BEYOND_REASON_CHARS: usize = 200;
+/// The same command failing this many times for one request gets a warning in the brief.
+const RETRY_WARN: usize = 2;
+/// And this many is the cap: the model stops trying and the request goes to a cloud AI.
+pub const RETRY_CAP: usize = 3;
+const EVIDENCE_CHARS: usize = 160;
 const COMMAND_SHOWN_CHARS: usize = 100;
 
 /// What a local model is working on, and how far it has got.
@@ -73,11 +81,25 @@ pub struct Focus {
     recent: Vec<String>,
     /// What this AI has already said about this request, for telling a message sent twice.
     said: HashSet<String>,
+    /// The command of this AI that has failed most often for this request without passing since.
+    stuck: Option<Stuck>,
+}
+
+/// A command that keeps failing: the build or test a model runs again after each attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stuck {
+    /// The command as written, shortened.
+    pub command: String,
+    pub times: usize,
+    /// The line of its latest output that says what failed.
+    pub evidence: String,
 }
 
 /// Why a reply was sent back.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Drift {
+    /// It tries again after the same command failed as often as the cap allows.
+    Stuck(Stuck),
     /// It runs a read-only command that already ran, with nothing changed since.
     Repeat(String),
     /// It lists or reads far more of the project than the request is about.
@@ -96,6 +118,7 @@ impl Drift {
     /// A few words for the activity line while the model tries again.
     pub fn label(&self) -> &'static str {
         match self {
+            Drift::Stuck(_) => "The same check failed again; asking it to hand over",
             Drift::Repeat(_) => "It repeated a command; asking for the next step",
             Drift::Survey(_) => "It started reading the whole project; narrowing it",
             Drift::Looking(_) => "It kept looking around; asking it to act",
@@ -108,6 +131,13 @@ impl Drift {
     /// What goes after the prompt for the one second try.
     pub fn correction(&self) -> String {
         let (why, instead) = match self {
+            Drift::Stuck(stuck) => (
+                format!("`{}` has failed {} times for this request and the reply tries again.", stuck.command, stuck.times),
+                format!(
+                    "That is the limit. Do not run it or change anything again. Write one line starting BEYOND: that names the command and its error ({}), so a cloud AI takes it over, then go on to the next task if there is one.",
+                    stuck.evidence
+                ),
+            ),
             Drift::Repeat(command) => (
                 format!("It runs `{command}` again. That command already ran for this request and nothing has changed since, so its output is in the conversation above."),
                 "Use that output and take the next step: make the change, or give the answer. Never run a read-only command twice.".to_string(),
@@ -165,9 +195,21 @@ fn has_any(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| text.contains(needle))
 }
 
-/// The command boxes these messages report as run, each as `runcmd::reference` writes it. A
-/// report closes with the reference, so it is read once here and not searched for per box.
-fn ran_boxes(events: &[Event]) -> HashSet<&str> {
+/// The line of a failed command's output that says what failed: the first that reads like an
+/// error, else the last line.
+fn evidence(report: &str) -> String {
+    let output: Vec<&str> = report.lines().skip(1).map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("```") && !line.starts_with("(command ref ")).collect();
+    let telling = output.iter().find(|line| {
+        let line = line.to_lowercase();
+        has_any(&line, &["error", "failed", "panicked", "assert", "exception", "not found", "cannot ", "can't "])
+    });
+    clipped(telling.or(output.last()).copied().unwrap_or("no output"), EVIDENCE_CHARS)
+}
+
+/// The command boxes these messages report as run, each as `runcmd::reference` writes it, with
+/// what failed for one that did not succeed. A report closes with the reference, so it is read
+/// once here and not searched for per box.
+fn ran_boxes(events: &[Event]) -> std::collections::HashMap<&str, Option<String>> {
     const OPENS: &str = "(command ref ";
     events
         .iter()
@@ -175,7 +217,8 @@ fn ran_boxes(events: &[Event]) -> HashSet<&str> {
         .filter_map(|e| {
             let from = e.text.rfind(OPENS)?;
             let len = e.text[from..].find(')')?;
-            Some(&e.text[from..from + len + 1])
+            let succeeded = e.text.lines().next().is_some_and(|status| status.contains("(exit 0, succeeded"));
+            Some((&e.text[from..from + len + 1], (!succeeded).then(|| evidence(&e.text))))
         })
         .collect()
 }
@@ -219,22 +262,39 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
         .any(|e| e.sender == crate::council::CONSILIUM && e.via.is_none() && e.text.starts_with(&round_note));
     let mut focus = Focus {
         task, from, earlier, continuing, can_act,
-        acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new(), said: HashSet::new(),
+        acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new(), said: HashSet::new(), stuck: None,
     };
     let ran = ran_boxes(&events[at + 1..]);
+    // Commands that failed and have not passed since, in the order they first failed.
+    let mut failing: Vec<Stuck> = Vec::new();
     for e in events[at + 1..].iter().filter(|e| e.sender == me && e.kind == "message") {
         focus.said.insert(said(&e.text));
+        // What was handed over is no longer this model's to count.
+        if says_beyond(&e.text) {
+            failing.clear();
+        }
         for (index, block) in runcmd::fenced_blocks(&e.text).iter().enumerate() {
             let Some(step) = step_of(block) else { continue };
-            if !ran.contains(runcmd::reference(&e.id, index).as_str()) {
-                continue;
-            }
+            let Some(failed) = ran.get(runcmd::reference(&e.id, index).as_str()) else { continue };
             match step {
                 Step::Act => {
                     focus.acted = true;
                     focus.looks = 0;
                     focus.seen.clear();
                     focus.recent.clear();
+                    let command = clipped(&block.code.split_whitespace().collect::<Vec<_>>().join(" "), COMMAND_SHOWN_CHARS);
+                    let known = failing.iter().position(|stuck| stuck.command == command);
+                    match (failed, known) {
+                        (Some(evidence), Some(at)) => {
+                            failing[at].times += 1;
+                            failing[at].evidence = evidence.clone();
+                        }
+                        (Some(evidence), None) => failing.push(Stuck { command, times: 1, evidence: evidence.clone() }),
+                        (None, Some(at)) => {
+                            failing.remove(at);
+                        }
+                        (None, None) => {}
+                    }
                 }
                 Step::Look { keys, shown, .. } => {
                     focus.looks += 1;
@@ -245,6 +305,8 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
             }
         }
     }
+    // The one that failed most; of equals, the latest.
+    focus.stuck = failing.into_iter().filter(|stuck| stuck.times >= RETRY_WARN).rev().max_by_key(|stuck| stuck.times);
     Some(focus)
 }
 
@@ -367,6 +429,17 @@ request is finished, carry on with one task that is yours, or take one nobody ow
         } else if self.looks > 0 {
             s.push_str("\n- Use the command output above for your next step; don't run the same command again.");
         }
+        match &self.stuck {
+            Some(stuck) if stuck.times >= RETRY_CAP => s.push_str(&format!(
+                "\n- `{}` has failed {} times for this request. That is the limit: do not try again. Write one line starting BEYOND: with the command and its error ({}), then go on to the next task if there is one.",
+                stuck.command, stuck.times, stuck.evidence
+            )),
+            Some(stuck) => s.push_str(&format!(
+                "\n- `{}` has failed {} times for this request ({}). One try is left: read that error again and fix only what it names. If it fails again, the request goes to a cloud AI.",
+                stuck.command, stuck.times, stuck.evidence
+            )),
+            None => {}
+        }
         s.push_str(
             "\n- Decide small details yourself and say in one line what you chose. Ask with REQUEST: only when you cannot go on without the human, and ask one question at most.",
         );
@@ -382,6 +455,10 @@ request is finished, carry on with one task that is yours, or take one nobody ow
 
     /// What is wrong with this reply, if it left the request. None means post it as it is.
     pub fn review(&self, reply: &str) -> Option<Drift> {
+        // Past the cap the one right reply hands the request over.
+        if let Some(stuck) = self.capped().filter(|_| !says_beyond(reply)) {
+            return Some(Drift::Stuck(stuck.clone()));
+        }
         let steps: Vec<Step> = runcmd::fenced_blocks(reply).iter().filter_map(step_of).collect();
         let acts = steps.iter().any(|step| matches!(step, Step::Act));
         // Each read-only command, and whether a change comes before it in this same reply: the
@@ -516,10 +593,48 @@ request is finished, carry on with one task that is yours, or take one nobody ow
             Err(error) if error == "stopped" => return Err(error),
             Err(_) => first,
         };
-        if let Some(held) = self.hold(&reply.text) {
+        if let Some(handed) = self.give_up(&reply.text) {
+            reply.text = handed;
+        } else if let Some(held) = self.hold(&reply.text) {
             reply.text = held;
         }
         Ok(reply)
+    }
+
+    /// The command that has failed as often as the cap allows, if one has.
+    fn capped(&self) -> Option<&Stuck> {
+        self.stuck.as_ref().filter(|stuck| stuck.times >= RETRY_CAP)
+    }
+
+    /// Past the cap, and the model still has not handed the request over: Consilium does. Every
+    /// command in `reply` becomes text, so nothing more is tried, and a `BEYOND:` line is added
+    /// for `hand_over` to act on. None when no command is past the cap or the reply hands over.
+    fn give_up(&self, reply: &str) -> Option<String> {
+        let stuck = self.capped().filter(|_| !says_beyond(reply))?;
+        let mut out = String::with_capacity(reply.len() + 320);
+        let mut open = false;
+        for line in reply.split('\n') {
+            let trimmed = line.trim();
+            if !open && runcmd::fenced_block_start(trimmed).is_some() {
+                open = true;
+                let indent = &line[..line.len() - line.trim_start().len()];
+                out.push_str(&format!("{indent}```text\n"));
+                continue;
+            } else if open && runcmd::fenced_block_end(trimmed) {
+                open = false;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        Some(format!(
+            "{}\n\n[Consilium focus] `{}` has failed {} times for this request, which is the limit for a local AI, so nothing above was run and the request is handed over.\nBEYOND: `{}` fails {} times: {}",
+            out.trim_end(),
+            stuck.command,
+            stuck.times,
+            stuck.command,
+            stuck.times,
+            stuck.evidence
+        ))
     }
 
     /// `reply` with every command that repeats, surveys or goes past the look limit retagged as
@@ -1628,4 +1743,76 @@ Shall I proceed with these changes?",
         assert!(s.contains("You have no tools here") && !s.contains("WORKING ON THE PROJECT"));
         assert!(s.contains("This is round 2 of 3"));
     }
+    /// The request, then each command as a message from `qwen` with a report that it passed or
+    /// failed with `output`.
+    fn tried(task: &str, runs: &[(&str, Option<&str>)]) -> Vec<Event> {
+        let mut events = vec![ev("h1", "human", task)];
+        for (n, (command, failure)) in runs.iter().enumerate() {
+            let id = format!("q{n}");
+            events.push(ev(&id, "qwen", &boxed(command)));
+            let (status, output) = match failure {
+                Some(output) => ("exit 101, failed", *output),
+                None => ("exit 0, succeeded", "ok"),
+            };
+            events.push(ev(
+                &format!("r{n}"),
+                "human",
+                &format!("Ran command from Qwen's message ({status}, 0.1 s):\n```text\n{output}\n```\n{}", runcmd::reference(&id, 0)),
+            ));
+        }
+        events
+    }
+
+    #[test]
+    fn the_same_check_failing_three_times_is_handed_over_not_tried_again() {
+        const FAIL: &str = "running 1 test\ntest pager::last ... FAILED\nassertion `left == right` failed at src/pager.rs:88\ntest result: FAILED. 0 passed; 1 failed";
+        let edit = "sed -i 's/pages - 1/pages/' src/pager.rs";
+        // Once: nothing is said yet.
+        let once = focus(&tried(TASK, &[(edit, None), ("cargo test pager", Some(FAIL))]), "qwen", true).unwrap();
+        assert_eq!(once.stuck, None);
+        assert!(!once.brief().contains("has failed"));
+
+        // Twice: one try is left, and the error is quoted so the model reads it.
+        let twice = focus(&tried(TASK, &[(edit, None), ("cargo test pager", Some(FAIL)), (edit, None), ("cargo  test pager", Some(FAIL))]), "qwen", true).unwrap();
+        assert_eq!(twice.stuck, Some(Stuck { command: "cargo test pager".into(), times: 2, evidence: "test pager::last ... FAILED".into() }));
+        assert!(twice.brief().contains("- `cargo test pager` has failed 2 times for this request (test pager::last ... FAILED). One try is left"), "{}", twice.brief());
+        assert_eq!(twice.review(&boxed(edit)), None, "the last try is the model's");
+
+        // Three times: the one right reply hands it over.
+        let runs = [(edit, None), ("cargo test pager", Some(FAIL)), (edit, None), ("cargo test pager", Some(FAIL)), (edit, None), ("cargo test pager", Some(FAIL))];
+        let thrice = focus(&tried(TASK, &runs), "qwen", true).unwrap();
+        assert!(thrice.brief().contains("- `cargo test pager` has failed 3 times for this request. That is the limit: do not try again. Write one line starting BEYOND:"), "{}", thrice.brief());
+        let again = format!("One more idea.\n{}", boxed(edit));
+        let drift = thrice.review(&again).unwrap();
+        assert!(matches!(&drift, Drift::Stuck(stuck) if stuck.times == RETRY_CAP));
+        assert!(drift.correction().contains("`cargo test pager` has failed 3 times for this request and the reply tries again. That is the limit."));
+        assert_eq!(drift.label(), "The same check failed again; asking it to hand over");
+        let beyond = "BEYOND: cargo test pager fails 3 times: assertion at src/pager.rs:88";
+        assert_eq!(thrice.review(beyond), None);
+
+        // It tried again all the same: nothing more runs, and Consilium writes the hand-over.
+        let reply = |text: &str| AgentReply { text: text.into(), usage: None, model: None };
+        let settled = thrice.settle(reply(&again), Ok(reply(&again))).unwrap().text;
+        assert!(settled.starts_with("One more idea.\n```text\nsed -i"), "{settled}");
+        assert!(runcmd::fenced_blocks(&settled).iter().all(|block| step_of(block).is_none()), "no command is left to run");
+        assert!(settled.ends_with("so nothing above was run and the request is handed over.\nBEYOND: `cargo test pager` fails 3 times: test pager::last ... FAILED"), "{settled}");
+        let handed = hand_over(&settled, "qwen", &crate::tasks::Board::default(), Some("claude"), false).unwrap();
+        assert!(handed.ends_with("@claude this request is beyond a local model (`cargo test pager` fails 3 times: test pager::last ... FAILED). Please take it when you can."), "{handed}");
+        // A reply that hands over by itself is posted as written.
+        assert_eq!(thrice.settle(reply(&again), Ok(reply(beyond))).unwrap().text, beyond);
+
+        // Handed over, it is no longer counted; nor is a check that has passed since.
+        let mut after = tried(TASK, &runs);
+        after.push(ev("q9", "qwen", &settled));
+        assert_eq!(focus(&after, "qwen", true).unwrap().stuck, None);
+        let passed = [(edit, None), ("cargo test pager", Some(FAIL)), ("cargo test pager", Some(FAIL)), ("cargo test pager", None)];
+        assert_eq!(focus(&tried(TASK, &passed), "qwen", true).unwrap().stuck, None);
+        // Different commands failing once each are not the same check failing.
+        let varied = [("cargo test a", Some(FAIL)), ("cargo test b", Some(FAIL)), ("cargo test c", Some(FAIL))];
+        assert_eq!(focus(&tried(TASK, &varied), "qwen", true).unwrap().stuck, None);
+        // With no error line to quote, the last line of the output is the evidence.
+        let quiet = [("make check", Some("step 1\nstep 2 stopped")), ("make check", Some("step 1\nstep 2 stopped"))];
+        assert_eq!(focus(&tried(TASK, &quiet), "qwen", true).unwrap().stuck.unwrap().evidence, "step 2 stopped");
+    }
+
 }

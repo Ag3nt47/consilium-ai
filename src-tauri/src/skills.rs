@@ -99,6 +99,7 @@ pub const TOOLS: &[Tool] = &[
     tool!("ci-status", "GitHub's checks for your commit, with the log of a failed one", true, true),
     tool!("project-check", "this project's build and test commands", true, false),
     tool!("tool-check", "which developer programs are installed", true, false),
+    tool!("cheat-check", "lines in your change that silence a check instead of fixing it", true, false),
     tool!("edit-file", "replace exact text in a file; how to use it is in kit-toolbox", false, false),
 ];
 const TOOLS_DIR: &str = "tools";
@@ -608,6 +609,20 @@ mod tests {
         assert!(ok && said.contains("Rust (Cargo.toml)") && said.contains("test:  cargo test"), "{said}");
         let (said, ok) = run_tool(&library, &project, "tool-check", &[], "");
         assert!(ok && said.contains("Installed:") && said.contains("git version"), "{said}");
+        // cheat-check: the edit above silences nothing; a skipped test and an ignored type error do.
+        let (said, ok) = run_tool(&library, &project, "cheat-check", &[], "");
+        assert!(ok && said.contains("RESULT: CLEAN (") && said.contains("since HEAD"), "{said}");
+        std::fs::write(project.join("pager.test.ts"), "test.skip(\"last\", () => {\n  // @ts-ignore\n  expect(last(3)).toBe(2);\n});\n").unwrap();
+        std::fs::write(project.join("notes.md"), "Never write @ts-ignore.\n").unwrap();
+        let (said, ok) = run_tool(&library, &project, "cheat-check", &[], "");
+        assert!(!ok, "{said}");
+        for expected in ["pager.test.ts:1: skips a test", "pager.test.ts:2: silences a TypeScript error", "RESULT: 2 FOUND in the change since HEAD."] {
+            assert!(said.contains(expected), "cheat-check should say {expected:?}:\n{said}");
+        }
+        assert!(!said.contains("notes.md"), "what a document says about a check is not a silenced check:\n{said}");
+        let (said, ok) = run_tool(&library, &project, "cheat-check", &["no-such-branch"], "");
+        assert!(!ok && said.contains("There is no commit named no-such-branch to compare with."), "{said}");
+        std::fs::remove_file(project.join("pager.test.ts")).unwrap();
         // ci-status has no GitHub project here and says so without asking the network anything.
         let (said, ok) = run_tool(&library, &project, "ci-status", &[], "");
         assert!(!ok && (said.contains("not on github.com") || said.contains("gh) is not installed")), "{said}");
