@@ -1,7 +1,7 @@
 # Toolbox: ready-made tools that come with Consilium
 
-Five ready-made tools: project state, GitHub checks, build commands, installed programs, safe edits.
-Keywords: tool, tools, toolbox, script, helper, status, repo-status, ci-status, project-check, tool-check, edit-file, packaged, ready-made, installed, what can I use
+Six ready-made tools: repo state, CI checks, build commands, programs, silenced checks, safe edits.
+Keywords: tool, tools, toolbox, script, helper, status, repo-status, ci-status, project-check, tool-check, cheat-check, edit-file, packaged, ready-made, installed, what can I use
 
 Each tool is one command. Use it instead of working the same thing out with several commands.
 In this library the commands below are already filled in for your computer: copy them as they
@@ -15,6 +15,7 @@ are.
 | `ci-status` | GitHub's checks for your commit, and the end of the log of a failed one | No |
 | `project-check` | What kind of project this is and its build and test commands | No |
 | `tool-check` | Which developer programs are installed, with versions | No |
+| `cheat-check` | Lines in your change that silence a check: an ignored type error, a skipped test, an empty catch | No |
 | `edit-file` | Replaces one exact piece of text in a file, only if it is found exactly once | Yes: that file |
 
 ```{shell}
@@ -33,12 +34,18 @@ are.
 {tool:tool-check}
 ```
 
+```{shell}
+{tool:cheat-check}
+```
+
 ## When to use which
 
 - New to a project folder: `project-check` once, then you know how to build and test it.
 - Before committing or pushing: `repo-status`.
 - After pushing: `ci-status` (see `kit-github` for what its RESULT line means).
 - A command says "not found" or "not recognized": `tool-check` once, then use what is there.
+- A build or test passes at last, and before you say the work is done: `cheat-check`. `RESULT: CLEAN`
+  means nothing in your change silences a check. Anything it lists, fix the fault behind it.
 - Changing a few lines of a file: `edit-file`.
 
 ## edit-file

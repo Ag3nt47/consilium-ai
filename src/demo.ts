@@ -7,16 +7,21 @@
 // state; `settings=1` opens Settings; `long=5000` puts that many invented earlier messages in
 // front of the script, to check a conversation the size a council reaches after days of work.
 // Nothing here touches the network or real conversations.
-import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
 // `scene=build` swaps in a six-AI council building an app together (the README's animated demo).
 // scene=local is the same stepped scene as scene=build with a different cast and script.
-const isLocalScene = params.get("scene") === "local";
+// scene=rules is scene=local with another script: the rule-book check, a check that keeps
+// failing, the hand-over to a cloud AI and the rule book that AI then writes.
+const isRulesScene = params.get("scene") === "rules";
+const isLocalScene = params.get("scene") === "local" || isRulesScene;
 export const demoScene = params.get("scene") === "build" || isLocalScene ? "build" : "default";
 export const demoStep = Math.max(0, Math.min(demoScene === "build" ? 99 : 5, Number(params.get("step") ?? 99)));
 export const demoSettings = params.get("settings") === "1";
+/** `rulebooks=1` opens the Rule books menu, for screenshots. */
+export const demoRuleBooks = params.get("rulebooks") === "1";
 export const demoTheme = params.get("theme");
 export const demoVoice = params.get("voice") === "1";
 export const demoWallpaper = params.get("wallpaper") === "1";
@@ -182,7 +187,7 @@ const buildAgents: AgentInfo[] = isLocalScene ? [
 ];
 const buildConversations: Conversation[] = [
   isLocalScene
-    ? { id: BUILD, title: "Pager: show the last page", created: T0, updated: T0 + 6 * 60e3, workspace: "/projects/trailhead" }
+    ? { id: BUILD, title: isRulesScene ? "Sync test fails on slow computers" : "Pager: show the last page", created: T0, updated: T0 + 6 * 60e3, workspace: "/projects/trailhead" }
     : { id: BUILD, title: "Fieldline v1: plan, build, ship", created: T0, updated: T0 + 95 * 60e3, workspace: "/projects/fieldline" },
   ...conversations.map((c) => ({ ...c, id: c.id, updated: c.updated - 864e5 })),
 ];
@@ -207,7 +212,34 @@ const ALL = isLocalScene ? ["gpt", "claude", "qwen"] : ["gpt", "claude", "gemini
 // comes back as a message, and the task it cannot do goes to a cloud AI.
 const ran = (from: string, index: number, seconds: string, output: string, minutes: number) =>
   bev("human", `Ran command from Qwen Coder's message (exit 0, succeeded, ${seconds} s):\n\`\`\`text\n${output}\n\`\`\`\n(command ref ${from}#${index})`, minutes);
+const failed = (from: string, seconds: string, output: string, minutes: number) =>
+  bev("human", `Ran command from Qwen Coder's message (exit 101, failed, ${seconds} s):\n\`\`\`text\n${output}\n\`\`\`\n(command ref ${from}#0)`, minutes);
+// The wording of the notes is the app's own: `rulebooks::Checked::note`, `local_focus::give_up`,
+// `local_focus::hand_over` and `rulebooks::carry_out`.
+function rulesScript(): ChatEvent[] {
+  const red = "thread 'sync::tests::peers_agree' panicked at src/sync.rs:88:\nassertion `left == right` failed\n  left: 4\n right: 5\ntest result: FAILED. 3 passed; 1 failed";
+  const online = bev("consilium", "\u2605 Qwen Coder is online and passed the rule-book check (5 of 5). It was given the core rules and told where the other 14 rule books are, then asked 5 questions about the rules; each answer is checked for the words a right answer uses.", 0.05, "system");
+  const ask = bev("human", "@qwen The sync test fails on slow computers. Make `cargo test sync` pass.", 0.3, "message", ["qwen"]);
+  const first = bev("qwen", "```bash\ncargo test sync\n```", 0.6);
+  const firstRan = failed(first.id, "9.2", red, 0.8);
+  const wait = bev("qwen", "The peers need longer to settle. Raising the wait on line 81.\n```bash\nsed -i.bak '81s/50/200/' src/sync.rs && rm src/sync.rs.bak\n```", 1.1);
+  const waitRan = ran(wait.id, 0, "0.1", "(no output)", 1.2);
+  const second = bev("qwen", "```bash\ncargo test sync\n```", 1.5);
+  const secondRan = failed(second.id, "9.4", red, 1.7);
+  const longer = bev("qwen", "Still one peer short. Raising the wait again.\n```bash\nsed -i.bak '81s/200/1000/' src/sync.rs && rm src/sync.rs.bak\n```", 2.0);
+  const longerRan = ran(longer.id, 0, "0.1", "(no output)", 2.1);
+  const third = bev("qwen", "```bash\ncargo test sync\n```", 2.4);
+  const thirdRan = failed(third.id, "10.1", red, 2.6);
+  const why = "`cargo test sync` fails 3 times: thread 'sync::tests::peers_agree' panicked at src/sync.rs:88:";
+  return [
+    online, ask, first, firstRan, wait, waitRan, second, secondRan, longer, longerRan, third, thirdRan,
+    bev("qwen", `One more try with a longer wait.\n\`\`\`text\ncargo test sync\n\`\`\`\n\n[Consilium focus] \`cargo test sync\` has failed 3 times for this request, which is the limit for a local AI, so nothing above was run and the request is handed over.\nBEYOND: ${why}\n@claude this request is beyond a local model (${why}). Please take it when you can.`, 2.9, "message", ["claude"]),
+    bev("claude", "Taking it. The test counted the peers before the last one had answered, so a longer wait only hid it. It now waits for all five acknowledgements, and I put the wait on line 81 back to 50 ms. `cargo test sync`: 4 passed.\n\nQwen raised a timeout twice to get a test to pass, so I wrote a rule book for that.\nRULEBOOK: save flaky-tests from docs/flaky-tests.md", 4.4),
+    bev("consilium", "Claude added the rule book `flaky-tests` (Flaky tests, 31 lines). It is in Settings, Rule books, where you can read, change or delete it.", 4.5, "system"),
+  ];
+}
 function localScript(): ChatEvent[] {
+  if (isRulesScene) return rulesScript();
   const ask = bev("human", "@qwen Fix the off-by-one error in src/pager.rs so the last page is shown. Then carry on through the task list on your own.", 0.1, "message", ["qwen"]);
   const find = bev("qwen", "TASK: take #1\n```bash\ngrep -n \"pages - 1\" src/pager.rs\n```", 0.4);
   const found = ran(find.id, 0, "0.1", "44:    let last = pages - 1;", 0.5);
@@ -250,7 +282,7 @@ function buildState(step: number): { events: ChatEvent[]; thinking: string | nul
   return { events, thinking: n > 0 && next && next.sender !== "consilium" && next.sender !== "human" ? next.sender : null };
 }
 // Task board follows the conversation: claimed when its owner says so, done when merged.
-const buildTasks: [string, string, number, number][] = isLocalScene ? [
+const buildTasks: [string, string, number, number][] = isRulesScene ? [] : isLocalScene ? [
   ["Fix the pager's last page", "qwen", 2, 8],
   ["Publish the 1.4.2 release notes", "gpt", 8, 10],
   ["Add a test for an empty list", "qwen", 8, 99],
@@ -328,6 +360,63 @@ let demoLocalModels = [
 // In the stepped scenes the local model is the favourite, so its gold star shows.
 let demoLocalAiPreferences: Pick<Council, "local_ai_favorite" | "local_ai_fallback_order"> =
   isLocalScene ? { local_ai_favorite: "qwen" } : demoScene === "build" ? { local_ai_favorite: "llama" } : {};
+
+// The rule books themselves, loaded only when the Rule books menu is opened in the browser demo.
+// Vite turns the call into a table of loaders; anywhere else (a Node test) there is none.
+let demoRuleBookFiles: Record<string, () => Promise<string>> = {};
+try {
+  demoRuleBookFiles = import.meta.glob<string>("../docs/rulebooks/*.md", { query: "?raw", import: "default" });
+} catch {
+  demoRuleBookFiles = {};
+}
+const demoShippedRuleBooks = new Map<string, string>();
+const demoRuleBookAuthors = new Map<string, string>();
+const demoRuleBooksOff = new Set<string>();
+let demoRuleBookSettings: Pick<RuleBooksOverview, "audience" | "depth"> = { audience: "local", depth: "auto" };
+let demoRuleBookLibrary: Promise<Map<string, string>> | null = null;
+
+function demoRuleBookTexts(): Promise<Map<string, string>> {
+  demoRuleBookLibrary ??= Promise.all(
+    Object.entries(demoRuleBookFiles).map(async ([path, load]) => [path.replace(/^.*\/|\.md$/g, ""), await load()] as const),
+  ).then((entries) => {
+    for (const [name, text] of entries) demoShippedRuleBooks.set(name, text);
+    return new Map(entries);
+  });
+  return demoRuleBookLibrary;
+}
+
+/** Reads a rule book the way `rulebooks.rs` does, closely enough for the demo. */
+function demoRuleBook(name: string, text: string): RuleBook {
+  const lines = text.split("\n");
+  const section = (heading: string) => {
+    const from = lines.findIndex((line) => line.trim().toLowerCase() === `## ${heading}`);
+    if (from < 0) return [];
+    const rest = lines.slice(from + 1);
+    const to = rest.findIndex((line) => line.startsWith("## "));
+    return to < 0 ? rest : rest.slice(0, to);
+  };
+  const rules = section("checklist").map((line) => line.trim()).filter((line) => line.startsWith("- "));
+  const keywords = lines.slice(0, 12).find((line) => /^keywords:/i.test(line.trim()));
+  const shipped = demoShippedRuleBooks.get(name);
+  const notes: string[] = [];
+  if (!rules.length) notes.push("It has no `## Checklist` with `- ` lines, so nothing from it goes into an AI's instructions. It can still be read as a file.");
+  if (name !== "core" && !keywords) notes.push("It has no `Keywords:` line near the top, so it is matched to a request by its name only.");
+  return {
+    name,
+    title: lines.find((line) => line.startsWith("# "))?.slice(2).trim() || name,
+    summary: lines.map((line) => line.trim()).find((line) => line && !line.startsWith("#")) ?? "",
+    keywords: keywords ? keywords.trim().slice(9).split(",").map((word) => word.trim().toLowerCase()).filter(Boolean) : [],
+    built_in: shipped !== undefined,
+    edited: shipped !== undefined && shipped.trimEnd() !== text.trimEnd(),
+    on: !demoRuleBooksOff.has(name),
+    always: name === "core",
+    checklist_chars: rules.reduce((sum, rule) => sum + rule.length + 1, 0),
+    lines: text.trimEnd().split("\n").length,
+    questions: section("check").filter((line) => line.trim().startsWith("- ") && line.includes("=>")).length,
+    changed_by: demoRuleBookAuthors.get(name) ?? null,
+    notes,
+  };
+}
 
 function demoCouncil(): Council {
   return {
@@ -692,6 +781,50 @@ export const demoApi = {
     demoLocalAiPreferences = { ...demoLocalAiPreferences, local_ai_favorite: id };
     return id;
   },
+  listRuleBooks: async (): Promise<RuleBooksOverview> => {
+    const books = await demoRuleBookTexts();
+    const names = [...books.keys()].sort((a, b) => Number(a !== "core") - Number(b !== "core") || a.localeCompare(b));
+    return {
+      dir: "~/Consilium/rulebooks",
+      ...demoRuleBookSettings,
+      books: names.map((name) => demoRuleBook(name, books.get(name) ?? "")),
+      favourite: demoLocalAiPreferences.local_ai_favorite ? [demoLocalAiPreferences.local_ai_favorite, "Qwen"] : null,
+    };
+  },
+  readRuleBook: async (name: string): Promise<[string, string | null]> => {
+    const text = (await demoRuleBookTexts()).get(name);
+    if (text === undefined) throw new Error(`There is no rule book named ${name}.`);
+    const shipped = demoShippedRuleBooks.get(name);
+    return [text, shipped !== undefined && shipped !== text ? shipped : null];
+  },
+  saveRuleBook: async (name: string, text: string): Promise<RuleBook> => {
+    (await demoRuleBookTexts()).set(name, text.endsWith("\n") ? text : `${text}\n`);
+    demoRuleBookAuthors.set(name, "you");
+    return demoRuleBook(name, text);
+  },
+  restoreRuleBook: async (name: string): Promise<RuleBook> => {
+    const shipped = demoShippedRuleBooks.get(name);
+    if (shipped === undefined) throw new Error(`${name} did not ship with Consilium, so there is nothing to restore.`);
+    (await demoRuleBookTexts()).set(name, shipped);
+    demoRuleBookAuthors.delete(name);
+    return demoRuleBook(name, shipped);
+  },
+  deleteRuleBook: async (name: string) => {
+    if (demoShippedRuleBooks.has(name)) throw new Error(`${name} ships with Consilium and would come back on the next start. Switch it off instead.`);
+    (await demoRuleBookTexts()).delete(name);
+  },
+  setRuleBookOn: async (name: string, on: boolean) => {
+    if (on) demoRuleBooksOff.delete(name);
+    else demoRuleBooksOff.add(name);
+  },
+  setRuleBooksAudience: async (audience: RuleBookAudience) => {
+    demoRuleBookSettings = { ...demoRuleBookSettings, audience };
+  },
+  setRuleBooksDepth: async (depth: RuleBookDepth) => {
+    demoRuleBookSettings = { ...demoRuleBookSettings, depth };
+  },
+  checkRuleBooks: async () =>
+    "\u2605 Qwen is online and passed the rule-book check (5 of 5). It was given the core rules and told where the other 14 rule books are, then asked 5 questions about the rules; each answer is checked for the words a right answer uses.",
   localModels: async () => demoLocalModels.map((model) => ({ ...model })),
   setLocalModelHost: async (id: string, host: string | null) => {
     demoLocalModels = demoLocalModels.map((model) => model.id === id ? { ...model, host } : model);
@@ -747,4 +880,4 @@ export const demoTurn: TurnState | null = activeState.thinking
   ? { conversation: ACTIVE_CONV, state: "running", agent: activeState.thinking, round: isBuild ? 1 : demoStep >= 3 ? 2 : 1, rounds: isBuild ? 1 : 3 }
   : null;
 
-export const demoDraft = demoStep !== 0 ? "" : isLocalScene ? "@qwen Fix the off-by-one error in src/pager.rs so the last page is shown…" : isBuild ? "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app…" : demoStep === 0 ? "Our image service re-renders thumbnails on every request and p95 latency is 900 ms…" : "";
+export const demoDraft = isRulesScene ? (demoStep === 1 ? "@qwen The sync test fails on slow computers. Make `cargo test sync` pass." : "") : demoStep !== 0 ? "" : isLocalScene ? "@qwen Fix the off-by-one error in src/pager.rs so the last page is shown…" : isBuild ? "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app…" : demoStep === 0 ? "Our image service re-renders thumbnails on every request and p95 latency is 900 ms…" : "";

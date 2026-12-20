@@ -268,6 +268,7 @@ impl Engine {
         crate::customai::init(data.join("custom-ais.json"));
         let agent_slot_limit = crate::pressure::parallel_agent_limit();
         let skill_library = crate::skills::ensure_library(data);
+        crate::rulebooks::ensure(data);
         let config = Arc::new(Config::load(data.join("council.json")));
         let local: Vec<String> = crate::customai::list()
             .into_iter()
@@ -2615,8 +2616,18 @@ impl council::Host for RealHost {
                 system.push_str(&prompt::command_box_coding(w, std::env::consts::OS, crate::auto_run::is_on(self.store.dir(), conv)));
             }
         }
+        // The rule books: a local AI gets as much of them as its size can use; a cloud AI is told
+        // where they are and how to keep them for the local AIs.
+        let rule_books = crate::rulebooks::library_dir(&self.data);
         // The skill library: local AIs see its index and pull runbooks; flagship AIs write them.
         if agents::is_local(agent) {
+            let model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
+            system.push_str(&crate::rulebooks::for_local(
+                &rule_books,
+                std::env::consts::OS,
+                focus.as_ref().map(|focus| focus.topic()).as_deref(),
+                model.as_deref().unwrap_or(agent.name),
+            ));
             system.push_str(&crate::skills::for_local(
                 &self.skill_library,
                 &crate::skills::index(&self.skill_library),
@@ -2638,6 +2649,11 @@ impl council::Host for RealHost {
                 ));
                 // How to look after them: check, start, force, stop and clean up.
                 system.push_str(&crate::local_health::for_council(&local_members));
+            }
+            system.push_str(&crate::rulebooks::for_cloud(&rule_books, !locals.is_empty()));
+            // The ready-made tools and the runbooks are there for a cloud AI as well.
+            if workspace.is_some() && agents::prompt_access(agents::effective_kind(agent), access) != Access::Chat {
+                system.push_str(&crate::skills::for_cloud(&self.skill_library, std::env::consts::OS));
             }
         }
         // Everyone's plan usage and reset times, as last read (not for local models: no plan).
@@ -2949,8 +2965,30 @@ checking what it would remove (list the folder first), so everything else still 
             return None;
         }
         let (by, data) = (agent.name.to_string(), self.data.clone());
+        let favourite = self.config.get().local_ai_favorite;
         Some(Box::pin(async move {
-            crate::local_health::act(directives, &by, &data, &busy, &move || stop.is_cancelled()).await
+            crate::local_health::act(directives, &by, &data, &busy, favourite.as_deref(), &move || stop.is_cancelled()).await
+        }))
+    }
+
+    fn rulebooks(&self, agent: &'static Agent, reply: &str) -> Option<String> {
+        let dir = crate::rulebooks::library_dir(&self.data);
+        // Only a cloud AI keeps the rule books; a change a local AI made on disk is still reported.
+        let reply = if agents::is_local(agent) { "" } else { reply };
+        let workspace = self.workspace();
+        crate::rulebooks::after_reply(&dir, reply, agent.name, workspace.as_deref().map(std::path::Path::new))
+    }
+
+    fn rulebook_check(&self, agent: &'static Agent)
+        -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>> {
+        if self.config.get().local_ai_favorite.as_deref() != Some(agent.id) {
+            return None;
+        }
+        let (id, dir) = (agent.id.to_string(), crate::rulebooks::library_dir(&self.data));
+        Some(Box::pin(async move {
+            // Counted as at work, so nothing switches it off between the question and the answer.
+            let _asking = crate::auto_power::global().busy(&id);
+            crate::rulebooks::confirm_online(&id, &dir).await
         }))
     }
 
@@ -3394,6 +3432,9 @@ mod tests {
         let (system, prompt) = &prompts[0];
         assert!(system.contains("a local AI model in Consilium") && system.contains("WORKING ON THE PROJECT"));
         assert!(!system.contains("Generative materials") && !system.contains("WAIT: ci"));
+        // The core rules are in its instructions, ahead of the runbooks and the toolbox.
+        let (rules, library) = (system.find("RULES (the human's rule books").unwrap(), system.find("SKILL LIBRARY").unwrap());
+        assert!(rules < library && system[rules..library].contains("- Never invent an API, flag, file path or command."), "{system}");
         let (board, focus) = (prompt.find("TASK BOARD").unwrap(), prompt.find("FOCUS (from Consilium, for this reply)").unwrap());
         assert!(board < focus, "the request comes after the board and the live status");
         assert!(prompt[focus..].contains(TASK));

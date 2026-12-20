@@ -189,6 +189,40 @@ export interface ScoutReport {
   summary: string;
 }
 
+/** One rule book, as the Rule books menu lists it. */
+export interface RuleBook {
+  name: string;
+  title: string;
+  summary: string;
+  keywords: string[];
+  /** It ships with Consilium: it can be restored and cannot be deleted. */
+  built_in: boolean;
+  /** A shipped rule book whose text has been changed. */
+  edited: boolean;
+  on: boolean;
+  /** Its checklist is in every local AI's instructions. */
+  always: boolean;
+  checklist_chars: number;
+  lines: number;
+  questions: number;
+  /** Who last changed it: "you", or an AI's name. */
+  changed_by: string | null;
+  /** What stops it from working as written. */
+  notes: string[];
+}
+
+export type RuleBookAudience = "local" | "all" | "off";
+export type RuleBookDepth = "auto" | "core" | "matched";
+
+export interface RuleBooksOverview {
+  dir: string;
+  audience: RuleBookAudience;
+  depth: RuleBookDepth;
+  books: RuleBook[];
+  /** The favourite local AI, which is asked the rule-book check: its id and name. */
+  favourite: [string, string] | null;
+}
+
 export interface StrataModel {
   id: string;
 }
@@ -1072,6 +1106,18 @@ const appApi = {
   scoutLocalModels: (baseUrl?: string) => invoke<ScoutReport>("scout_local_models", { baseUrl }),
   /** Makes an installed model the favourite local AI, adding it to the council if needed. Returns its id. */
   adoptLocalModel: (model: string, baseUrl?: string) => invoke<string>("adopt_local_model", { model, baseUrl }),
+  /** Every rule book, who gets them, and the favourite local AI. */
+  listRuleBooks: () => invoke<RuleBooksOverview>("list_rule_books"),
+  /** A rule book's text, and the text it shipped with when it has been changed. */
+  readRuleBook: (name: string) => invoke<[string, string | null]>("read_rule_book", { name }),
+  saveRuleBook: (name: string, text: string) => invoke<RuleBook>("save_rule_book", { name, text }),
+  restoreRuleBook: (name: string) => invoke<RuleBook>("restore_rule_book", { name }),
+  deleteRuleBook: (name: string) => invoke<void>("delete_rule_book", { name }),
+  setRuleBookOn: (name: string, on: boolean) => invoke<void>("set_rule_book_on", { name, on }),
+  setRuleBooksAudience: (audience: RuleBookAudience) => invoke<void>("set_rule_books_audience", { audience }),
+  setRuleBooksDepth: (depth: RuleBookDepth) => invoke<void>("set_rule_books_depth", { depth }),
+  /** Asks the favourite local AI the rule-book check now; returns what Consilium says about its answers. */
+  checkRuleBooks: (conversation?: string | null) => invoke<string>("check_rule_books", { conversation }),
   localModels: () => invoke<LocalModelConfig[]>("get_local_models"),
   setLocalModelHost: (id: string, host: string | null) =>
     invoke<void>("set_local_model_host", { id, host }),

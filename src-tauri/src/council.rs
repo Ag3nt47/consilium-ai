@@ -99,6 +99,16 @@ pub trait Host: Send + Sync + 'static {
     fn local_ai(&self, _agent: &'static Agent, _reply: &str, _busy: Vec<String>, _stop: CancellationToken) -> Option<Pin<Box<dyn Future<Output = Vec<String>> + Send>>> {
         None
     }
+    /// Carries out an answer's `RULEBOOK:` lines and reports rule books changed on disk while it
+    /// was answering; returns the note to show.
+    fn rulebooks(&self, _agent: &'static Agent, _reply: &str) -> Option<String> {
+        None
+    }
+    /// Asks a local model that has just come online the rule-book check, when it is the favourite;
+    /// the future gives the note to show.
+    fn rulebook_check(&self, _agent: &'static Agent) -> Option<Pin<Box<dyn Future<Output = Option<String>> + Send>>> {
+        None
+    }
     /// A check-up of a local model that failed to start or to answer, as a note for the council.
     fn local_trouble(&self, _agent: &'static Agent) -> Option<Pin<Box<dyn Future<Output = Option<String>> + Send>>> {
         None
@@ -190,6 +200,18 @@ fn report_local_trouble(s: &Arc<Shared>, failed: &'static Agent) {
             if !shared.cancel.is_cancelled() {
                 late_note(&shared, &note);
             }
+        }
+    });
+}
+
+/// The favourite local model has just come online: asks it the rule-book check beside the turn
+/// and posts how it answered.
+fn confirm_rule_books(s: &Arc<Shared>, online: &'static Agent) {
+    let Some(check) = s.host.rulebook_check(online) else { return };
+    let shared = s.clone();
+    tokio::spawn(async move {
+        if let Some(note) = check.await {
+            late_note(&shared, &note);
         }
     });
 }
@@ -1061,6 +1083,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                             s.host.event(&e);
                         }
                     }
+                    if let Some(note) = s.host.rulebooks(agent, &reply.text) {
+                        note_as(&s, CONSILIUM, &note);
+                    }
                     // Starting a model can take a minute; the turn goes on meanwhile.
                     let busy = s.state.lock().unwrap().live.iter().filter(|live| **live != id).cloned().collect();
                     if let Some(work) = s.host.local_ai(agent, &reply.text, busy, s.cancel.clone()) {
@@ -1432,6 +1457,7 @@ async fn power_on_stand_in(s: Arc<Shared>, failed: String, candidates: Vec<&'sta
             break;
         }
         s.host.auto_power().claim(a.id);
+        confirm_rule_books(&s, a);
         // Starting takes seconds; a cloud AI that came back meanwhile takes the turn instead.
         let recovered = {
             let mut st = s.state.lock().unwrap();

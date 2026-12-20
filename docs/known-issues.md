@@ -102,6 +102,19 @@ library on every start, so it is replaced on update. Add new findings to
 - Windows: the data folder (`%APPDATA%\io.github.ag3nt47.consilium`) may be EFS-encrypted, where
   renames can fail with "not the same device"; that is why `replace_file` retries and falls back.
 
+## Local AIs and rule books
+- **A local AI ignores a rule you added.** Only the lines under `## Checklist` go into its
+  instructions, and only for the rule book its request matches (the `Keywords:` line). Put the
+  rule in the checklist as one line, add the words a request would use to `Keywords:`, or put it
+  in `core`, which goes with every request. A model under 6B gets `core` only unless
+  **Settings → Rule books → How much a local AI gets** says otherwise.
+- **The Rule book check says the favourite missed a question it answered sensibly.** Answers are
+  marked by the words after `=>` on the question's line in `core.md`. Add the word it used.
+- **A cloud AI's `RULEBOOK: save` is refused.** The file must be inside the conversation's project
+  folder and the name lower-case letters, digits and hyphens. The note in the conversation says which.
+- **A local AI's commands stop running and a `BEYOND:` line appears.** The same command failed
+  three times, so Consilium handed the task over. Code: `local_focus.rs` `RETRY_CAP`, `give_up`.
+
 ## Builds, releases, updates
 - **Computers don't auto-update.** The release workflow publishes only when the version in
   `package.json` has no release yet: bump `package.json`, `src-tauri/tauri.conf.json`,

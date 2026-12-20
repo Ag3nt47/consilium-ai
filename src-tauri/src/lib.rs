@@ -70,6 +70,7 @@ mod repo;
 mod runcmd;
 mod redact;
 mod resume;
+mod rulebooks;
 mod setup;
 mod skills;
 mod stall;
@@ -1541,7 +1542,104 @@ async fn local_power_on(
     note_local_power(&state, conversation.as_deref(), &format!("Local model {name}: turning on. Consilium is checking free memory and starting its server."));
     let result = localpower::turn_on(&id, force).await;
     note_local_power(&state, conversation.as_deref(), &localpower::status_note(&name, &result));
+    // The favourite shows it has read the rule books as it comes online. The questions are asked
+    // beside the answer to this click, which never waits for them.
+    let on = matches!(&result, Ok(report) if report.state == "on");
+    let favourite = state.engine.config.get().local_ai_favorite.as_deref() == Some(id.as_str());
+    if let (true, true, Some(conversation)) = (on, favourite, conversation.filter(|c| !c.is_empty())) {
+        let engine = state.engine.clone();
+        tauri::async_runtime::spawn(async move {
+            let dir = rulebooks::library_dir(&engine.data);
+            let _asking = auto_power::global().busy(&id);
+            if let Some(note) = rulebooks::confirm_online(&id, &dir).await {
+                let _ = engine.note(&conversation, &note);
+            }
+        });
+    }
     result
+}
+
+/// What the Rule books menu shows: every rule book, who gets them, and the favourite local AI.
+#[derive(serde::Serialize)]
+struct RuleBooks {
+    #[serde(flatten)]
+    overview: rulebooks::Overview,
+    /// The favourite local AI, which is asked the rule-book check: `(id, name)`.
+    favourite: Option<(String, String)>,
+}
+
+fn rule_books_overview(state: &AppState) -> RuleBooks {
+    let dir = rulebooks::ensure(&state.engine.data);
+    let favourite = state
+        .engine
+        .config
+        .get()
+        .local_ai_favorite
+        .and_then(|id| customai::entry(&id).filter(|entry| entry.local).map(|entry| (id, entry.name)));
+    RuleBooks { overview: rulebooks::list(&dir), favourite }
+}
+
+#[tauri::command]
+fn list_rule_books(state: State<'_, AppState>) -> RuleBooks {
+    rule_books_overview(&state)
+}
+
+/// A rule book's text, and the text it shipped with when it has been changed.
+#[tauri::command]
+fn read_rule_book(state: State<'_, AppState>, name: String) -> Result<(String, Option<String>), String> {
+    let dir = rulebooks::library_dir(&state.engine.data);
+    let text = rulebooks::read(&dir, &name)?;
+    let shipped = rulebooks::shipped_text(&name).filter(|shipped| *shipped != text).map(str::to_string);
+    Ok((text, shipped))
+}
+
+#[tauri::command]
+fn save_rule_book(state: State<'_, AppState>, name: String, text: String) -> Result<rulebooks::Book, String> {
+    rulebooks::save(&rulebooks::library_dir(&state.engine.data), name.trim(), &text, "you")
+}
+
+#[tauri::command]
+fn restore_rule_book(state: State<'_, AppState>, name: String) -> Result<rulebooks::Book, String> {
+    rulebooks::restore(&rulebooks::library_dir(&state.engine.data), &name)
+}
+
+#[tauri::command]
+fn delete_rule_book(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    rulebooks::delete(&rulebooks::library_dir(&state.engine.data), &name)
+}
+
+#[tauri::command]
+fn set_rule_book_on(state: State<'_, AppState>, name: String, on: bool) -> Result<(), String> {
+    rulebooks::set_on(&rulebooks::library_dir(&state.engine.data), &name, on)
+}
+
+#[tauri::command]
+fn set_rule_books_audience(state: State<'_, AppState>, audience: rulebooks::Audience) -> Result<(), String> {
+    rulebooks::set_audience(&rulebooks::library_dir(&state.engine.data), audience)
+}
+
+#[tauri::command]
+fn set_rule_books_depth(state: State<'_, AppState>, depth: rulebooks::Depth) -> Result<(), String> {
+    rulebooks::set_depth(&rulebooks::library_dir(&state.engine.data), depth)
+}
+
+/// Asks the favourite local AI the rule-book check now and returns what Consilium says about its
+/// answers; the same note is posted in `conversation` when one is open.
+#[tauri::command]
+async fn check_rule_books(state: State<'_, AppState>, conversation: Option<String>) -> Result<String, String> {
+    let id = state.engine.config.get().local_ai_favorite.ok_or("No local AI is the favourite yet. Choose one in Local AIs.")?;
+    let entry = customai::entry(&id).filter(|entry| entry.local).ok_or("The favourite local AI is no longer in Consilium.")?;
+    if localpower::is_powered_off(&id) {
+        return Err(format!("{} is switched off. Switch it on first; it is asked by itself as it comes online.", entry.name));
+    }
+    let dir = rulebooks::library_dir(&state.engine.data);
+    let _asking = auto_power::global().busy(&id);
+    let note = rulebooks::confirm(&entry, &dir)
+        .await
+        .map(|checked| checked.note())
+        .map_err(|why| format!("{} could not be asked: {}.", entry.name, why.trim_end_matches('.')))?;
+    note_local_power(&state, conversation.as_deref(), &note);
+    Ok(note)
 }
 
 /// Turns a local model off and ends the server Consilium started for it.
@@ -2811,6 +2909,15 @@ pub fn run() {
             import_ollama_model,
             scout_local_models,
             adopt_local_model,
+            list_rule_books,
+            read_rule_book,
+            save_rule_book,
+            restore_rule_book,
+            delete_rule_book,
+            set_rule_book_on,
+            set_rule_books_audience,
+            set_rule_books_depth,
+            check_rule_books,
             get_local_models,
             set_local_model_host,
             system_pressure,

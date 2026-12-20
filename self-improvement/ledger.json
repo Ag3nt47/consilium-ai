@@ -138,5 +138,55 @@
     "evidence": "Found by search in review.",
     "found": "2026-12-19",
     "fix": "Wire in or remove, by council decision."
+  },
+  {
+    "id": "guardrails-gaps",
+    "status": "open",
+    "severity": "low",
+    "source": "rule-books",
+    "title": "Database drops and reads of key files are not held for the human",
+    "evidence": "runcmd::risky holds deletes, history rewrites, disk erases, stops and uninstalls; it does not look for DROP or TRUNCATE inside a command or for reads of .env and key files.",
+    "found": "2026-12-20",
+    "fix": "Extend runcmd::risky, with tests for commands that only mention the words."
+  },
+  {
+    "id": "rule-book-check-keywords",
+    "status": "open",
+    "severity": "low",
+    "source": "rule-books",
+    "title": "The favourite's rule-book check marks answers by key words",
+    "evidence": "rulebooks::grade matches the words after => in core.md; a pass shows the rules were read, not that they will be followed.",
+    "found": "2026-12-20",
+    "fix": "Mark answers with a second model when one is free, and tune the questions on real models."
+  },
+  {
+    "id": "memory-bank-not-loaded",
+    "status": "open",
+    "severity": "low",
+    "source": "rule-books",
+    "title": "Memory-bank files are described but never created or loaded",
+    "evidence": "memory-bank.md names projectbrief, techContext, activeContext and decisionLog; no code reads them.",
+    "found": "2026-12-20",
+    "fix": "Load them into the local prompt when a project has them; offer to write activeContext when a task ends."
+  },
+  {
+    "id": "gates-run-by-model",
+    "status": "open",
+    "severity": "low",
+    "source": "rule-books",
+    "title": "The verification gates are run by the model, not by Consilium",
+    "evidence": "verify.md gives the order and project-check finds the commands; cheat-check reports but nothing blocks TASK: done.",
+    "found": "2026-12-20",
+    "fix": "Run the gates and cheat-check after a local AI's change and feed back only the first failing lines."
+  },
+  {
+    "id": "retry-cap-spelling",
+    "status": "open",
+    "severity": "low",
+    "source": "rule-books",
+    "title": "The retry cap counts a command by its exact text",
+    "evidence": "local_focus counts npm test and npm run test as two commands, so six failures can pass before the hand-over.",
+    "found": "2026-12-20",
+    "fix": "Normalise common spellings of the same check before counting."
   }
 ]
