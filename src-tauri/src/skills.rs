@@ -451,7 +451,10 @@ mod tests {
         assert!(read_first < also && prompt[read_first..also].contains("- kit-run-tests: Which command builds and tests"));
         assert!(prompt[also..].contains("consilium-known-issues") && !prompt[also..].contains("kit-run-tests"));
         assert_eq!(prompt.matches("\n- kit-").count(), MAX_MATCHED);
-        assert!(prompt.chars().count() < 2_000, "{} characters", prompt.chars().count());
+        // The budget is for what Consilium writes. The library's own path, which the prompt
+        // repeats, is as long as the computer makes it (a macOS temporary folder is 100 characters).
+        let written = prompt.replace(&d.display().to_string(), "").chars().count();
+        assert!(written < 1_800, "{written} characters besides the library path");
         // Nothing matches: the whole index, as before.
         let plain = for_local(&d, &skills, "linux", Some("Hello there"));
         assert!(plain.contains("Available (name: what it covers):") && plain.matches("\n- kit-").count() == kits.len());
