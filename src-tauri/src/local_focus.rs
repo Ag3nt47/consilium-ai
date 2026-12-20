@@ -83,6 +83,11 @@ pub struct Focus {
     said: HashSet<String>,
     /// The command of this AI that has failed most often for this request without passing since.
     stuck: Option<Stuck>,
+    /// Consilium's own checks (see `work_check`) that failed for this request and have not passed
+    /// since, with how often.
+    failed_checks: Vec<(String, usize)>,
+    /// Consilium's checks passed, and this AI has changed nothing since.
+    checked_clean: bool,
 }
 
 /// A command that keeps failing: the build or test a model runs again after each attempt.
@@ -263,15 +268,40 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
     let mut focus = Focus {
         task, from, earlier, continuing, can_act,
         acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new(), said: HashSet::new(), stuck: None,
+        failed_checks: Vec::new(), checked_clean: false,
     };
     let ran = ran_boxes(&events[at + 1..]);
     // Commands that failed and have not passed since, in the order they first failed.
     let mut failing: Vec<Stuck> = Vec::new();
+    // Those of them that are Consilium's own checks.
+    let mut checks: HashSet<String> = HashSet::new();
     for e in events[at + 1..].iter().filter(|e| e.sender == me && e.kind == "message") {
         focus.said.insert(said(&e.text));
         // What was handed over is no longer this model's to count.
         if says_beyond(&e.text) {
             failing.clear();
+            checks.clear();
+        }
+        // What Consilium's own checks found, written into this AI's message.
+        for note in crate::work_check::recorded(&e.text) {
+            match note {
+                crate::work_check::Recorded::Passed => {
+                    failing.retain(|stuck| !checks.contains(&stuck.command));
+                    checks.clear();
+                    focus.checked_clean = true;
+                }
+                crate::work_check::Recorded::Failed { check, evidence } => {
+                    focus.checked_clean = false;
+                    match failing.iter().position(|stuck| stuck.command == check) {
+                        Some(at) => {
+                            failing[at].times += 1;
+                            failing[at].evidence = evidence;
+                        }
+                        None => failing.push(Stuck { command: check.clone(), times: 1, evidence }),
+                    }
+                    checks.insert(check);
+                }
+            }
         }
         for (index, block) in runcmd::fenced_blocks(&e.text).iter().enumerate() {
             let Some(step) = step_of(block) else { continue };
@@ -279,6 +309,7 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
             match step {
                 Step::Act => {
                     focus.acted = true;
+                    focus.checked_clean = false;
                     focus.looks = 0;
                     focus.seen.clear();
                     focus.recent.clear();
@@ -305,6 +336,7 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
             }
         }
     }
+    focus.failed_checks = failing.iter().filter(|stuck| checks.contains(&stuck.command)).map(|stuck| (stuck.command.clone(), stuck.times)).collect();
     // The one that failed most; of equals, the latest.
     focus.stuck = failing.into_iter().filter(|stuck| stuck.times >= RETRY_WARN).rev().max_by_key(|stuck| stuck.times);
     Some(focus)
@@ -319,6 +351,22 @@ impl Focus {
     /// Consilium started this round by itself, for the tasks still open on the board.
     pub fn continuing(&self) -> bool {
         self.continuing
+    }
+
+    /// Whether `reply` reports work finished that Consilium has not checked yet: this AI has
+    /// changed, built or tested something since the checks last passed, and now marks a task
+    /// done or writes a report with no command in it.
+    pub fn reports_finished(&self, reply: &str) -> bool {
+        if !self.can_act || !self.acted || self.checked_clean || says_beyond(reply) {
+            return false;
+        }
+        let done = crate::tasks::task_lines(reply).iter().any(|op| matches!(op, crate::tasks::Op::Done { .. }));
+        done || !runcmd::fenced_blocks(reply).iter().any(|block| step_of(block).is_some())
+    }
+
+    /// How often Consilium's check `check` has failed for this request without passing since.
+    pub fn check_failures(&self, check: &str) -> usize {
+        self.failed_checks.iter().find(|(known, _)| known == check).map(|(_, times)| *times).unwrap_or(0)
     }
 
     /// What the reply is held to, lowercase: the newest request. The one before it counts only
@@ -720,6 +768,16 @@ fn beyond_in(reply: &str) -> Option<(Option<u32>, String)> {
         return Some((number, why));
     }
     None
+}
+
+/// What is added to a reply when one of Consilium's checks has failed `times` times for the
+/// request, which is the cap: the request is handed over, with a `BEYOND:` line for `hand_over`.
+pub fn check_gave_up(check: &str, times: usize, evidence: &str) -> String {
+    let first = evidence.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no output");
+    format!(
+        "[Consilium focus] The check `{check}` has failed {times} times for this request, which is the limit for a local AI, so the request is handed over.\nBEYOND: `{check}` fails {times} times: {}",
+        clipped(first, EVIDENCE_CHARS)
+    )
 }
 
 /// Whether a reply says its task is beyond a local model.
@@ -1248,6 +1306,12 @@ Fix what fails before saying it is done.\n\
 or an AI with tools.\n\
 - A command that needs administrator rights or installs software waits for the human's approval."
             ));
+            if auto_run {
+                s.push_str(
+                    "\n- When you say the work is done, Consilium runs the project's own checks. If one fails, its failing \
+lines come back to you: fix the code, never the check.",
+                );
+            }
         }
         None => s.push_str(&format!(
             "\n\nYou have no tools here and see only this conversation. When a command has to be run, put it alone in a \

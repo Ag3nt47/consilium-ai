@@ -523,14 +523,33 @@ impl Drop for CommandRunning {
 }
 
 pub async fn run(block: &Block, cwd: &Path, scratch: &Path) -> Result<Outcome, String> {
-    run_script(block, cwd, scratch, false).await
+    run_script(block, cwd, scratch, false, TIMEOUT, None).await
 }
 
 pub(crate) async fn run_edited_command(block: &Block, cwd: &Path, scratch: &Path) -> Result<Outcome, String> {
-    run_script(block, cwd, scratch, true).await
+    run_script(block, cwd, scratch, true, TIMEOUT, None).await
 }
 
-async fn run_script(block: &Block, cwd: &Path, scratch: &Path, edited: bool) -> Result<Outcome, String> {
+/// Runs `block` for at most `limit`, and stops it with everything it started as soon as `stop`
+/// is cancelled (an error then). For checks Consilium runs by itself, which must end with the turn.
+pub(crate) async fn run_bounded(
+    block: &Block,
+    cwd: &Path,
+    scratch: &Path,
+    limit: Duration,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Outcome, String> {
+    run_script(block, cwd, scratch, false, limit, Some(stop)).await
+}
+
+async fn run_script(
+    block: &Block,
+    cwd: &Path,
+    scratch: &Path,
+    edited: bool,
+    limit: Duration,
+    stop: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Outcome, String> {
     check(block)?;
     COMMANDS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _running = CommandRunning;
@@ -581,7 +600,22 @@ async fn run_script(block: &Block, cwd: &Path, scratch: &Path, edited: bool) -> 
         }
     };
     let pid = child.id();
-    let result = tokio::time::timeout(TIMEOUT, child.wait_with_output()).await;
+    let stopped = async {
+        match stop {
+            Some(stop) => stop.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    let result = tokio::select! {
+        result = tokio::time::timeout(limit, child.wait_with_output()) => result,
+        _ = stopped => {
+            if let Some(pid) = pid {
+                kill_tree(pid);
+            }
+            let _ = std::fs::remove_file(&file);
+            return Err("stopped".into());
+        }
+    };
     let _ = std::fs::remove_file(&file);
     let elapsed = started.elapsed();
     match result {

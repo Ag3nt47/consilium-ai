@@ -6188,6 +6188,22 @@ export default function App() {
               A local model gets short instructions built around your latest request. A reply that only looks around the project,
               repeats a command or hands the work back as questions is sent back to it once; a command that still only looks around is shown but not run.
             </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.local_checks ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setLocalChecks(on).then(() => setCouncil((c) => (c ? { ...c, local_checks: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Check a local AI's work before it counts as done
+            </label>
+            <p className="muted small">
+              In a chat with Auto-run on, when a local model says its work is finished Consilium runs the project's own checks
+              (types, lint, tests, and a scan for silenced checks). A failure goes back to the model with the failing lines, and
+              the task stays open until the checks pass. A project can list its own checks in <code>.consilium/checks.txt</code>.
+            </p>
             <div className="section-label">Rule books</div>
             <p className="muted small">
               The standards your AIs work to: coding, Git and CI, security, UI, verification and more. Local AIs get the core rules with

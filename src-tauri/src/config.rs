@@ -79,6 +79,11 @@ pub struct Council {
     /// existing installs.
     #[serde(default = "yes")]
     pub local_focus: bool,
+    /// When a local model reports its work finished in a chat with Auto-run on, Consilium runs
+    /// the project's own checks and holds "done" until they pass (see `work_check`). On by
+    /// default, including for existing installs.
+    #[serde(default = "yes")]
+    pub local_checks: bool,
 }
 
 impl Council {
@@ -118,6 +123,7 @@ impl Default for Council {
             auto_run_commands: false,
             auto_install_updates: true,
             local_focus: true,
+            local_checks: true,
         }
     }
 }
@@ -349,6 +355,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.local_focus = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_local_checks(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.local_checks = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

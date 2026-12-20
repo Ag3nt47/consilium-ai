@@ -367,6 +367,8 @@ export interface Council {
   auto_install_updates?: boolean;
   /** Local models get short instructions and a check that keeps them on the request (on unless turned off). */
   local_focus?: boolean;
+  /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
+  local_checks?: boolean;
 }
 
 export const ACCESS_LEVELS: { id: Access; name: string; note: string }[] = [
@@ -971,6 +973,7 @@ const appApi = {
   setIsolateAgents: (on: boolean) => invoke<void>("set_isolate_agents", { on }),
   setAutoRunCommands: (on: boolean) => invoke<void>("set_auto_run_commands", { on }),
   setLocalFocus: (on: boolean) => invoke<void>("set_local_focus", { on }),
+  setLocalChecks: (on: boolean) => invoke<void>("set_local_checks", { on }),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),

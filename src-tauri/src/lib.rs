@@ -111,6 +111,7 @@ mod switched;
 mod hivemind_status;
 mod waiting;
 pub mod wallpaper;
+mod work_check;
 mod worktree;
 
 use config::Access;
@@ -578,6 +579,11 @@ fn set_auto_run_commands(state: State<AppState>, on: bool) -> Result<(), String>
 #[tauri::command]
 fn set_local_focus(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_focus(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_local_checks(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_checks(on).map(|_| ())
 }
 
 #[tauri::command]
@@ -2969,6 +2975,7 @@ pub fn run() {
             set_isolate_agents,
             set_auto_run_commands,
             set_local_focus,
+            set_local_checks,
             set_auto_install_updates,
             stress_test_link,
             release_check_requested,

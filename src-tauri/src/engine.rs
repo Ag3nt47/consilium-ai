@@ -2696,7 +2696,7 @@ checking what it would remove (list the folder first), so everything else still 
                 }
             }
         }
-        let mut ws_path = workspace.map(PathBuf::from);
+        let mut ws_path = workspace.as_ref().map(PathBuf::from);
         // Full capacity with isolated copies on: the AI works in its own worktree of each repo.
         // A copy that can't be prepared fails safe: the AI is held to Edit access in the real
         // folder rather than running unrestricted where isolation was asked for.
@@ -2721,6 +2721,13 @@ checking what it would remove (list the folder first), so everything else still 
         }
         let state_path = (access != Access::Chat).then(|| ws_path.clone()).flatten();
         let data = self.data.clone();
+        // Consilium checks a local model's finished work itself, where the human has let
+        // commands run unattended in this chat (see `work_check`).
+        // A local model codes through command boxes, which run in the conversation's project
+        // folder whatever its access level says.
+        let checked_project = (focused && settings.local_checks && crate::auto_run::is_on(self.store.dir(), conv))
+            .then(|| workspace.as_deref().map(PathBuf::from))
+            .flatten();
         let ui = self.ui.clone();
         let conversation = self.conversation.clone();
         let id = agent.id.to_string();
@@ -2865,7 +2872,7 @@ checking what it would remove (list the folder first), so everything else still 
                             &files,
                             &cancel,
                             None,
-                            elevated_commands,
+                            elevated_commands.clone(),
                             chosen_model.as_deref(),
                             local_window,
                         )
@@ -2875,6 +2882,84 @@ checking what it would remove (list the folder first), so everything else still 
                     None => Ok(first),
                 },
                 (_, reply) => reply,
+            };
+            // A local model that reports its work finished has the project's checks run on it.
+            // A failure goes back to it once in this turn with only the lines that say what
+            // failed; "done" is held until the checks pass, and a check at its cap hands over.
+            let reply = match (focus.as_ref(), checked_project.as_deref(), reply) {
+                (Some(focus), Some(project), Ok(first)) if focus.reports_finished(&first.text) => {
+                    let checks = crate::work_check::plan(project, std::env::consts::OS, &crate::skills::library_dir(&data));
+                    let verdict = crate::work_check::run(&checks, project, &data.join("run"), std::env::consts::OS, &cancel, |check| {
+                        activity(agents::ActivitySignal {
+                            kind: "thinking".into(),
+                            label: format!("Checking {}'s work", agent.name),
+                            detail: check.shown.clone(),
+                            progress: None,
+                        });
+                    })
+                    .await;
+                    match verdict {
+                        Err(stopped) => Err(stopped),
+                        Ok(crate::work_check::Verdict::Nothing) => Ok(first),
+                        Ok(passed @ crate::work_check::Verdict::Passed { .. }) => {
+                            let mut first = first;
+                            if let Some(note) = crate::work_check::passed_note(&passed) {
+                                first.text = format!("{}\n\n{note}", first.text.trim_end());
+                            }
+                            Ok(first)
+                        }
+                        Ok(crate::work_check::Verdict::Failed { check, evidence }) => {
+                            let note = crate::work_check::failed_note(&check, &evidence);
+                            let times = focus.check_failures(&check) + 1;
+                            if times >= crate::local_focus::RETRY_CAP {
+                                let mut first = first;
+                                first.text = format!(
+                                    "{}\n\n{note}\n\n{}",
+                                    crate::work_check::hold_done(first.text.trim_end()),
+                                    crate::local_focus::check_gave_up(&check, times, &evidence)
+                                );
+                                Ok(first)
+                            } else {
+                                activity(agents::ActivitySignal {
+                                    kind: "thinking".into(),
+                                    label: format!("{} is fixing a failed check", agent.name),
+                                    detail: check.clone(),
+                                    progress: None,
+                                });
+                                let again = format!(
+                                    "{transcript}{}",
+                                    crate::work_check::correction(&check, &evidence, times + 1 >= crate::local_focus::RETRY_CAP)
+                                );
+                                let second = agents::run_with_files_observed(
+                                    agent,
+                                    access,
+                                    ws_path.as_deref(),
+                                    &system,
+                                    &again,
+                                    &files,
+                                    &cancel,
+                                    None,
+                                    elevated_commands,
+                                    chosen_model.as_deref(),
+                                    local_window,
+                                )
+                                .await;
+                                // The fix the model answers with is posted under the note; with
+                                // no second answer, its report stands with "done" held back.
+                                focus.settle(first.clone(), second).map(|mut fixed| {
+                                    let fixed_text = if fixed.text == first.text { String::new() } else { fixed.text.trim().to_string() };
+                                    fixed.text = if fixed_text.is_empty() {
+                                        format!("{}\n\n{note}", crate::work_check::hold_done(first.text.trim_end()))
+                                    } else {
+                                        format!("{note}\n\n{}", crate::work_check::hold_done(&fixed_text))
+                                    };
+                                    fixed
+                                })
+                            }
+                        }
+                    }
+                }
+                (_, _, reply) => reply,
             };
             // A local model that says its task is beyond it passes the task to a cloud AI, with
             // the reason, and is free for the next one.
@@ -3411,6 +3496,80 @@ mod tests {
         let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
         let prompts = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
         (done.reply, prompts)
+    }
+
+    /// A command box of `who` that ran and succeeded, as the conversation records it.
+    fn ran_ok(engine: &Engine, conv: &str, who: &str, name: &str, message: &str, index: usize) {
+        // Messages written in the same millisecond are ordered by their ids, which are random.
+        let tick = || std::thread::sleep(Duration::from_millis(3));
+        tick();
+        let said = engine.store.append(conv, who, "message", vec![], message).unwrap();
+        tick();
+        let report = format!("Ran command from {name}'s message (exit 0, succeeded, 0.1 s):\n```text\n(no output)\n```\n{}", crate::runcmd::reference(&said.id, index));
+        engine.store.append(conv, "human", "message", vec![who.to_string()], &report).unwrap();
+    }
+
+    /// The checks are real commands, run in this computer's own shell.
+    #[tokio::test]
+    async fn a_local_models_finished_work_is_checked_before_it_counts_as_done() {
+        const FAILS: &str = "git no-such-command-consilium";
+        const WHY: &str = "git: 'no-such-command-consilium' is not a git command. See 'git --help'.";
+        let dir = std::env::temp_dir().join(format!("consilium-work-check-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".consilium")).unwrap();
+        let checks = project.join(".consilium/checks.txt");
+        std::fs::write(&checks, format!("{FAILS}\n")).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Width").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], "Change the width type in src/width.rs to usize and make the check pass").unwrap();
+        let edit = "```bash\nsed -i.bak 's/u8/usize/' src/width.rs\n```";
+        ran_ok(&engine, &conv, "checka", "CheckA", edit, 0);
+        let fix = "```bash\ntouch fixed\n```";
+
+        // Without Auto-run nothing is run for the human: the report is posted as it is.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "CheckA", vec!["The width is usize now.", fix]).await;
+        assert_eq!((reply.text.as_str(), prompts.len()), ("The width is usize now.", 1));
+
+        // With it, the failed check goes back once with only the failing line, and the fix the
+        // model answers with is posted under the note. "Done" is held back.
+        crate::auto_run::set(engine.store.dir(), &conv, true).unwrap();
+        let (reply, prompts) = ask_local_model(&engine, &conv, "CheckA", vec!["The width is usize now.\nTASK: done #1", "TASK: done #1\n```bash\ntouch fixed\n```"]).await;
+        assert_eq!(prompts.len(), 2, "{}", reply.text);
+        let sent_back = &prompts[1].1[prompts[0].1.len()..];
+        assert!(sent_back.contains("CHECK (from Consilium, for this reply)") && sent_back.contains(WHY), "{sent_back}");
+        assert!(reply.text.starts_with(&format!("[Consilium check] `{FAILS}` failed after this change, so the work is not done yet:\n```text\n{WHY}\n```")), "{}", reply.text);
+        assert!(reply.text.ends_with(fix), "{}", reply.text);
+        assert!(crate::tasks::task_lines(&reply.text).is_empty(), "done is held: {}", reply.text);
+        assert_eq!(reply.usage.unwrap().total_tokens, 220, "both tries are counted");
+
+        // The fix runs; the next report passes the check and keeps its done line.
+        std::fs::write(&checks, "git --version\n").unwrap();
+        ran_ok(&engine, &conv, "checka", "CheckA", &reply.text, 1);
+        let (reply, prompts) = ask_local_model(&engine, &conv, "CheckA", vec!["The check passes now.\nTASK: done #1"]).await;
+        assert_eq!(prompts.len(), 1);
+        assert!(reply.text.starts_with("The check passes now.\nTASK: done #1\n\n[Consilium check] passed: `git --version` ("), "{}", reply.text);
+        // Checked and nothing changed since: a further report is not checked again.
+        std::thread::sleep(Duration::from_millis(3));
+        engine.store.append(&conv, "checka", "message", vec![], &reply.text).unwrap();
+        std::fs::write(&checks, format!("{FAILS}\n")).unwrap();
+        let (reply, _) = ask_local_model(&engine, &conv, "CheckA", vec!["All set: the width is usize."]).await;
+        assert_eq!(reply.text, "All set: the width is usize.");
+
+        // A check that fails for the third time is not sent back again: the request is handed over.
+        let conv = engine.store.create("Width again").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        crate::auto_run::set(engine.store.dir(), &conv, true).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], "Change the width type in src/width.rs to usize and make the check pass").unwrap();
+        let failed = crate::work_check::failed_note(FAILS, WHY);
+        for _ in 0..2 {
+            ran_ok(&engine, &conv, "checkb", "CheckB", &format!("{failed}\n\n{edit}"), 1);
+        }
+        let (reply, prompts) = ask_local_model(&engine, &conv, "CheckB", vec!["It should pass now.", fix]).await;
+        assert_eq!(prompts.len(), 1, "no third try: {}", prompts.last().map(|(_, prompt)| &prompt[prompt.len().saturating_sub(900)..]).unwrap_or_default());
+        assert!(prompts[0].1.contains(&format!("`{FAILS}` has failed 2 times")), "the brief warned that this was the last try");
+        assert!(reply.text.contains(&format!("The check `{FAILS}` has failed 3 times for this request, which is the limit for a local AI, so the request is handed over.\nBEYOND: `{FAILS}` fails 3 times: {WHY}")), "{}", reply.text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
