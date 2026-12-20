@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1663,10 +1663,10 @@ impl Link {
         } else {
             let addr = with_port(address, PORT);
             let parsed = addr.parse::<SocketAddr>().map_err(|e| format!("invalid address: {e}"))?;
-            if !route_ip_allowed(parsed.ip()) {
+            if !route_socket_allowed(parsed) {
                 return Err("only local LAN, direct cable/Bluetooth, or Tailscale addresses are allowed".into());
             }
-            addr
+            parsed.to_string()
         };
         let mut cfg = self.0.cfg.lock().unwrap();
         let peer = cfg
@@ -2723,7 +2723,7 @@ impl Link {
         // Never learn this machine's own interface addresses as a route to the peer (#1666).
         let own: Vec<_> = if_addrs::get_if_addrs().unwrap_or_default().into_iter()
             .filter(|i| !i.is_loopback()).map(|i| i.ip()).collect();
-        let ok = |a: &SocketAddr| ports.contains(&a.port()) && route_ip_allowed(a.ip()) && !own.contains(&a.ip());
+        let ok = |a: &SocketAddr| ports.contains(&a.port()) && route_socket_allowed(*a) && !own.contains(&a.ip());
         let mut addrs: Vec<String> = hello
             .get("addrs")
             .and_then(Value::as_array)
@@ -2733,7 +2733,8 @@ impl Link {
             }).take(8).collect())
             .unwrap_or_default();
         if let (Some(obs), Some(first)) = (observed, addrs.first().and_then(|a| a.parse::<SocketAddr>().ok())) {
-            let seen = SocketAddr::new(obs.ip(), first.port());
+            let mut seen = obs;
+            seen.set_port(first.port());
             if ok(&seen) && !addrs.contains(&seen.to_string()) {
                 addrs.insert(0, seen.to_string());
             }
@@ -3213,7 +3214,13 @@ async fn connect_with_source(endpoint: &str, source: Option<IpAddr>) -> std::io:
         .find(|target| target.is_ipv4() == source.is_ipv4())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no endpoint in the selected address family"))?;
     let socket = if source.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
-    socket.bind(SocketAddr::new(source, 0))?;
+    let bind = match (source, target) {
+        (IpAddr::V6(source), SocketAddr::V6(target)) if ipv6_link_local(source) => {
+            SocketAddrV6::new(source, 0, 0, target.scope_id()).into()
+        }
+        _ => SocketAddr::new(source, 0),
+    };
+    socket.bind(bind)?;
     socket.connect(target).await
 }
 
@@ -3268,6 +3275,7 @@ fn route_kind(addr: &str) -> &'static str {
     match addr.parse::<SocketAddr>().map(|socket| socket.ip().to_canonical()) {
         Ok(ip) if ip.is_loopback() => "Loopback",
         Ok(std::net::IpAddr::V4(ip)) if ip.is_link_local() => "Link-local",
+        Ok(std::net::IpAddr::V6(ip)) if ipv6_link_local(ip) => "Link-local",
         Ok(std::net::IpAddr::V4(ip)) if ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64 => "Shared address space",
         Ok(_) => "IP route",
         Err(_) => "Unclassified endpoint",
@@ -3588,6 +3596,8 @@ fn random_hex(bytes: usize) -> String {
 fn with_port(addr: &str, port: u16) -> String {
     if addr.parse::<SocketAddr>().is_ok() {
         addr.to_string()
+    } else if let Some((ip, scope)) = parse_scoped_ipv6_host(addr.trim_matches(|c| c == '[' || c == ']')) {
+        SocketAddrV6::new(ip, port, 0, scope).to_string()
     } else if addr.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{addr}]:{port}")
     } else if addr.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
@@ -3595,6 +3605,12 @@ fn with_port(addr: &str, port: u16) -> String {
     } else {
         format!("{addr}:{port}")
     }
+}
+
+fn parse_scoped_ipv6_host(host: &str) -> Option<(Ipv6Addr, u32)> {
+    let (ip, scope) = host.rsplit_once('%')?;
+    let scope = scope.parse::<u32>().ok().filter(|scope| *scope != 0)?;
+    Some((ip.parse().ok()?, scope))
 }
 
 /// Looks for the PeerLink greeting on directly attached private IPv4 networks.
@@ -3619,14 +3635,14 @@ async fn discover_lan(port: u16) -> Result<Vec<String>, String> {
             }
             let candidate = Ipv4Addr::from(candidate);
             if (candidate.is_private() || candidate.is_link_local()) && route_ip_allowed(candidate.into()) && !own.contains(&candidate.into()) {
-                candidates.push((address.ip, SocketAddrV4::new(candidate, port)));
+                candidates.push((SocketAddrV4::new(address.ip, 0).into(), SocketAddrV4::new(candidate, port).into()));
             }
         }
     }
     Ok(verify_discovery_candidates(candidates).await)
 }
 
-async fn verify_discovery_candidates(mut candidates: Vec<(std::net::Ipv4Addr, std::net::SocketAddrV4)>) -> Vec<String> {
+async fn verify_discovery_candidates(mut candidates: Vec<(SocketAddr, SocketAddr)>) -> Vec<String> {
     candidates.sort_unstable();
     candidates.dedup();
     let mut found = std::collections::BTreeSet::new();
@@ -3637,9 +3653,9 @@ async fn verify_discovery_candidates(mut candidates: Vec<(std::net::Ipv4Addr, st
             let Some((source, target)) = candidates.next() else { break };
             tasks.spawn(async move {
                 tokio::time::timeout(Duration::from_millis(350), async move {
-                    let socket = TcpSocket::new_v4().ok()?;
-                    socket.bind(SocketAddr::new(source.into(), 0)).ok()?;
-                    let stream = socket.connect(target.into()).await.ok()?;
+                    let socket = if source.is_ipv4() { TcpSocket::new_v4().ok()? } else { TcpSocket::new_v6().ok()? };
+                    socket.bind(source).ok()?;
+                    let stream = socket.connect(target).await.ok()?;
                     peerlink_greeting(stream).await.then_some(target)
                 }).await.ok().flatten()
             });
@@ -3663,23 +3679,58 @@ async fn peerlink_greeting(stream: TcpStream) -> bool {
         if nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-/// Reachable IPv4 addresses. Tests advertise only loopback, matching their listeners.
+fn local_ip_endpoint(ip: IpAddr, interface_index: Option<u32>, port: u16) -> Option<(bool, String)> {
+    if !route_ip_allowed(ip) {
+        return None;
+    }
+    match ip {
+        IpAddr::V4(ip) => Some((false, SocketAddr::new(ip.into(), port).to_string())),
+        IpAddr::V6(ip) => {
+            let scope = if ipv6_link_local(ip) { interface_index.filter(|index| *index != 0)? } else { 0 };
+            Some((true, SocketAddrV6::new(ip, port, 0, scope).to_string()))
+        }
+    }
+}
+
+fn bounded_ip_endpoints(mut ipv4: Vec<String>, mut ipv6: Vec<String>, limit: usize) -> Vec<String> {
+    ipv4.sort_unstable();
+    ipv4.dedup();
+    ipv6.sort_unstable();
+    ipv6.dedup();
+    let mut out = Vec::with_capacity(limit.min(ipv4.len() + ipv6.len()));
+    let mut index = 0;
+    while out.len() < limit && (index < ipv4.len() || index < ipv6.len()) {
+        if let Some(endpoint) = ipv4.get(index) {
+            out.push(endpoint.clone());
+        }
+        if out.len() < limit {
+            if let Some(endpoint) = ipv6.get(index) {
+                out.push(endpoint.clone());
+            }
+        }
+        index += 1;
+    }
+    out
+}
+
+/// Reachable private IPv4 and IPv6 addresses. Tests advertise only loopback, matching their listeners.
 fn local_addrs(port: u16) -> Vec<String> {
-    let mut out: Vec<String> = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| i.is_loopback() == cfg!(test))
-        .filter_map(|i| match i.ip() {
-            ip @ std::net::IpAddr::V4(_) if route_ip_allowed(ip) => Some(SocketAddr::new(ip, port).to_string()),
-            _ => None,
-        })
-        .collect();
-    out.sort();
-    out.dedup();
-    if let Some(endpoint) = crate::bluetooth::local_endpoint().filter(|endpoint| bluetooth_address(endpoint).is_some()) {
+    let mut ipv4 = Vec::new();
+    let mut ipv6 = Vec::new();
+    for interface in if_addrs::get_if_addrs().unwrap_or_default().into_iter().filter(|i| i.is_loopback() == cfg!(test)) {
+        if let Some((is_ipv6, endpoint)) = local_ip_endpoint(interface.ip(), interface.index, port) {
+            if is_ipv6 {
+                ipv6.push(endpoint);
+            } else {
+                ipv4.push(endpoint);
+            }
+        }
+    }
+    let native = crate::bluetooth::local_endpoint().filter(|endpoint| bluetooth_address(endpoint).is_some());
+    let mut out = bounded_ip_endpoints(ipv4, ipv6, 8 - usize::from(native.is_some()));
+    if let Some(endpoint) = native {
         out.insert(0, endpoint);
     }
-    out.truncate(8);
     out
 }
 
@@ -3805,8 +3856,8 @@ fn repair_partial_line(file: &mut std::fs::File) -> Result<(), String> {
     Ok(())
 }
 
-/// Private LAN (10/8, 172.16/12, 192.168/16), Tailscale/CGNAT (100.64/10), IPv6 unique-local,
-/// or loopback. Public, multicast and unspecified addresses are refused.
+/// Private LAN (10/8, 172.16/12, 192.168/16), direct-link, Tailscale/CGNAT (100.64/10),
+/// IPv6 unique-local, or loopback. Public, multicast and unspecified addresses are refused.
 fn route_ip_allowed(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -3815,8 +3866,17 @@ fn route_ip_allowed(ip: std::net::IpAddr) -> bool {
             // network gets with no router handing out addresses (not the cloud metadata address).
             v4.is_private() || v4.is_loopback() || (v4.is_link_local() && o[2..] != [169, 254]) || (o[0] == 100 && (o[1] & 0xc0) == 64)
         }
-        std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || ipv6_link_local(v6) || (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
+}
+
+fn ipv6_link_local(ip: Ipv6Addr) -> bool {
+    ip.segments()[0] & 0xffc0 == 0xfe80
+}
+
+fn route_socket_allowed(address: SocketAddr) -> bool {
+    route_ip_allowed(address.ip())
+        && !matches!(address, SocketAddr::V6(address) if ipv6_link_local(*address.ip()) && address.scope_id() == 0)
 }
 
 #[cfg(test)]
@@ -3871,6 +3931,20 @@ mod tests {
             server.write_all(format!("{greeting}\n").as_bytes()).await.unwrap();
             assert_eq!(peerlink_greeting(client).await, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_verifies_ipv6_peerlink_greetings() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else { return };
+        let target = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let greeting = serde_json::to_string(&Wire::Challenge { nonce: "a".repeat(32) }).unwrap();
+            stream.write_all(format!("{greeting}\n").as_bytes()).await.unwrap();
+        });
+        let source = "[::1]:0".parse().unwrap();
+        assert_eq!(verify_discovery_candidates(vec![(source, target)]).await, vec![target.to_string()]);
+        server.await.unwrap();
     }
 
     #[test]
@@ -5238,16 +5312,45 @@ mod tests {
         }
         assert_eq!(with_port("192.168.1.5", PORT), "192.168.1.5:8470");
         assert_eq!(with_port("pc.local:9000", PORT), "pc.local:9000");
+        assert_eq!(with_port("fe80::1%7", PORT), "[fe80::1%7]:8470");
     }
 
     #[test]
     fn routes_are_limited_to_private_networks() {
-        for ok in ["192.168.1.5", "10.0.0.2", "172.20.1.1", "100.101.102.103", "127.0.0.1", "169.254.1.1", "fd7a:115c::1"] {
+        for ok in ["192.168.1.5", "10.0.0.2", "172.20.1.1", "100.101.102.103", "127.0.0.1", "169.254.1.1", "fd7a:115c::1", "fe80::1"] {
             assert!(route_ip_allowed(ok.parse().unwrap()), "{ok}");
         }
         for bad in ["8.8.8.8", "169.254.169.254", "100.128.0.1", "0.0.0.0", "224.0.0.1", "2001:db8::1"] {
             assert!(!route_ip_allowed(bad.parse().unwrap()), "{bad}");
         }
+        assert!(route_socket_allowed("[fe80::1%7]:8470".parse().unwrap()));
+        assert!(!route_socket_allowed("[fe80::1]:8470".parse().unwrap()));
+    }
+
+    #[test]
+    fn local_ipv6_advertisements_are_scoped_and_not_starved_by_ipv4() {
+        assert_eq!(
+            local_ip_endpoint("fe80::20".parse().unwrap(), Some(7), PORT),
+            Some((true, "[fe80::20%7]:8470".into())),
+        );
+        assert_eq!(local_ip_endpoint("fe80::20".parse().unwrap(), None, PORT), None);
+        assert_eq!(
+            local_ip_endpoint("fd7a:115c::20".parse().unwrap(), Some(7), PORT),
+            Some((true, "[fd7a:115c::20]:8470".into())),
+        );
+        assert_eq!(
+            bounded_ip_endpoints(
+                (1..=8).map(|n| format!("192.168.1.{n}:8470")).collect(),
+                vec!["[fd7a:115c::20]:8470".into(), "[fe80::20%7]:8470".into()],
+                8,
+            ),
+            vec![
+                "192.168.1.1:8470", "[fd7a:115c::20]:8470",
+                "192.168.1.2:8470", "[fe80::20%7]:8470",
+                "192.168.1.3:8470", "192.168.1.4:8470",
+                "192.168.1.5:8470", "192.168.1.6:8470",
+            ],
+        );
     }
 
     #[test]
