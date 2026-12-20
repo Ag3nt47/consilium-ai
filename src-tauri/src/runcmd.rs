@@ -182,6 +182,12 @@ fn refuse(code: &str) -> Option<&'static str> {
     None
 }
 
+/// Added after a PowerShell command box. `powershell.exe -File` ends with exit 0 unless the script
+/// calls `exit`, so a program that failed would be reported as "exit 0, succeeded". This passes on
+/// the result of the box's last statement, as bash does: the program's own exit code, or 1 for a
+/// PowerShell error. A program that only wrote to its error output and ended with 0 succeeded.
+const PWSH_RESULT: &str = "\n$consiliumOk = $?\nif (-not $consiliumOk) {\n  if ($LASTEXITCODE) { exit $LASTEXITCODE }\n  if ($Error.Count -eq 0 -or \"$($Error[0].FullyQualifiedErrorId)\" -notlike 'NativeCommandError*') { exit 1 }\n}\nexit 0\n";
+
 /// What to start: the program, its arguments, and the script file's extension.
 #[derive(Debug, PartialEq)]
 struct Plan {
@@ -201,7 +207,9 @@ fn plan(shell: Shell, code: &str, os: &str) -> Result<Plan, String> {
         ext,
     };
     match (shell, os) {
-        (Shell::Pwsh, "windows") => Ok(p("powershell.exe", &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "{script}"], code, "ps1")),
+        (Shell::Pwsh, "windows") => {
+            Ok(p("powershell.exe", &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "{script}"], format!("{code}{PWSH_RESULT}"), "ps1"))
+        }
         // PowerShell boxes are written for Windows; a Mac or Linux box is ```bash or ```zsh.
         (Shell::Pwsh, _) => Err("this is a Windows PowerShell command, and this computer isn't Windows".into()),
         (Shell::Cmd, "windows") => Ok(p("cmd.exe", &["/d", "/c", "{script}"], format!("@echo off\r\n{}", code.replace('\n', "\r\n")), "cmd")),
@@ -959,7 +967,7 @@ mod tests {
         let (event, block, claim) = taken.unwrap();
         assert_eq!(event.id, *id);
         assert_eq!(block.code, edited);
-        assert_eq!(plan(Shell::Pwsh, &block.code, "windows").unwrap().script, edited);
+        assert_eq!(plan(Shell::Pwsh, &block.code, "windows").unwrap().script, format!("{edited}{PWSH_RESULT}"));
         assert!(take(&events, id, 0).is_err(), "the original cannot run while edit review holds the claim");
         drop(claim);
         assert_eq!(fenced_blocks(&events[0].text)[0].code, "Write-Output 'original'");
@@ -990,6 +998,50 @@ mod tests {
                 assert!(result.is_err(), "{lang} is unavailable on {os}");
             }
         }
+    }
+
+    #[test]
+    fn a_powershell_box_passes_on_the_result_of_its_last_statement() {
+        let script = plan(Shell::Pwsh, "cargo test", "windows").unwrap().script;
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!((lines[0], lines[1]), ("cargo test", "$consiliumOk = $?"), "the result is read straight after the box");
+        assert!(script.contains("if ($LASTEXITCODE) { exit $LASTEXITCODE }") && script.ends_with("exit 0\n"), "{script}");
+        // The box itself is not changed, so `param`, `using` and here-strings keep working.
+        let here = "$text = @'\nline\n'@\nWrite-Output $text";
+        assert!(plan(Shell::Pwsh, here, "windows").unwrap().script.starts_with(&format!("{here}\n$consiliumOk")));
+        assert_eq!(plan(Shell::Cmd, "dir", "windows").unwrap().script, "@echo off\r\ndir", "Command Prompt already passes it on");
+    }
+
+    /// Windows PowerShell itself, on a Windows computer: what each kind of ending is reported as.
+    #[tokio::test]
+    async fn a_failed_program_in_a_powershell_box_is_reported_as_failed() {
+        if std::env::consts::OS != "windows" {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("powershell-result-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        for (code, expected, shows) in [
+            ("Write-Output 'fine'", Some(0), "fine"),
+            ("cmd /c exit 3", Some(3), ""),
+            ("cmd /c \"echo broke 1>&2 & exit 4\"", Some(4), "broke"),
+            // The last statement decides, as in bash.
+            ("cmd /c exit 3\nWrite-Output 'after'", Some(0), "after"),
+            ("Write-Output 'before'\ncmd /c exit 5", Some(5), "before"),
+            // Writing to the error output is not failing.
+            ("cmd /c \"echo careful 1>&2\"", Some(0), "careful"),
+            ("cmd /c \"echo careful 1>&2\"\ncmd /c \"echo done\"", Some(0), "done"),
+            ("Get-Item 'C:\\no-such-consilium-folder\\file.txt'", Some(1), "no-such-consilium-folder"),
+            ("no-such-program-consilium --version", Some(1), "no-such-program-consilium"),
+            ("exit 7", Some(7), ""),
+            ("throw 'stop here'", Some(1), "stop here"),
+        ] {
+            let block = Block { lang: "powershell".into(), code: code.into(), closed: true };
+            let outcome = run_bounded(&block, &dir, &dir.join("scratch"), Duration::from_secs(180), &stop).await.unwrap();
+            assert_eq!(outcome.code, expected, "{code}: {}", outcome.output);
+            assert!(outcome.output.contains(shows), "{code}: {}", outcome.output);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
