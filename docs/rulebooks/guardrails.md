@@ -11,7 +11,7 @@ Keywords: guardrail, guardrails, hook, hooks, pretooluse, pre-commit, precommit,
 - Scan the files an AI changed with the project's SAST tool and give the findings back to it before a human reviews.
 - Run code you did not write (a generated script, a new package's install step) in a container, not on the host.
 - Never bypass a hook (`--no-verify`) or weaken a check to get a change through.
-- In Consilium: commands run in the project folder with the access the human gave; the focus layer holds back repeated and sweeping commands; `cheat-check` finds silenced checks.
+- In Consilium: a command that deletes, rewrites Git history or stops programs waits for the human's click even with Auto-run on; `cheat-check` finds silenced checks.
 
 ## Rules
 
@@ -77,6 +77,6 @@ repos:
 
 ### In Consilium
 
-- What is enforced by the app: each AI's access level; every command box of a local AI needs the Run button unless Auto-run is on; read-only commands that repeat or sweep the project are held back; a task past the retry cap is handed over.
-- What is guidance only: the deny-list above (it is not applied to command boxes), the modes in the `agent-modes` rule book, and sandboxing.
+- What is enforced by the app: each AI's access level; every command box of a local AI needs the Run button unless Auto-run is on; a command box that deletes files, rewrites or deletes Git history, erases a disk, stops programs or the computer, uninstalls software or runs a download straight away waits for the human's click even with Auto-run on; read-only commands that repeat or sweep the project are held back; a task past the retry cap is handed over.
+- What is guidance only: database statements (`DROP`, `TRUNCATE`) inside a command, reads of key files, the modes in the `agent-modes` rule book, pre-commit hooks, and sandboxing.
 - Set up the project's own pre-commit hook and CI checks: they apply to every AI and every person alike.

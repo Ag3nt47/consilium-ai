@@ -23,6 +23,10 @@ Keywords: task, todo, next task, continue, keep working, keep going, stuck, wher
 - If a command fails, read the FIRST error line and fix that one thing (see
   `kit-fix-build-errors`). Try a different fix each time, never the same one again.
 - Don't mark a task done until a check passed, or you said plainly that there is no check.
+- A check must pass because the code is right. Never switch a check off, skip a test or delete
+  an assertion to get it to pass. The `cheat-check` tool lists these in your change (`kit-toolbox`).
+- The same check may fail three times. After the third Consilium stops running it for you and
+  hands the task over, so write the `BEYOND:` line yourself as soon as you are out of ideas.
 
 ## When to stop trying
 

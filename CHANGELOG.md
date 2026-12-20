@@ -43,6 +43,31 @@
   that is answering.
 - Fix the lint failures on the current stable Rust toolchain, so checks keep passing after the
   next toolchain update.
+- Ship rule books: fifteen files of standards for coding, Git and CI, security, user interface,
+  data and operations, working as an agent, verification, guardrails, memory files, agent modes,
+  tools, local-model routing, fine-tuning and documentation. The checklist of `core` goes to
+  every local AI with every request. A larger local model also gets the checklist of the rule
+  book its request is about, and a reasoning model gets `verify` first. Any AI can open a whole
+  rule book when it needs the detail.
+- Add **Settings → Rule books**: read, edit, switch off, add and delete rule books, restore a
+  shipped one, and choose who gets them and how much a local AI gets. An app update replaces a
+  shipped rule book only while you have not changed it.
+- Have the favourite local AI confirm the rule books when it comes online. Consilium asks it
+  the check questions in `core` with the checklist in front of it and posts a **Rule book
+  check** note with the score and each missed question. **Ask it now** in the Rule books menu
+  and `LOCAL_AI: rules @id` from a Council member run the same check.
+- Let cloud AIs keep the rule books for the local AIs. A cloud AI can write a rule book in the
+  project folder and add `RULEBOOK: save name from path`, or switch one with `RULEBOOK: off name`
+  and `RULEBOOK: on name`. Every change is reported in the conversation and marked with who
+  made it in the Rule books menu.
+- Tell cloud AIs with access to the project about the packaged toolbox and the runbook library,
+  with the exact command for this computer.
+- Stop a local AI retrying a check that keeps failing. After the same command fails twice it is
+  told this is the last try; after the third failure Consilium no longer runs it and hands the
+  task over with the command and its first error line.
+- Add `cheat-check` to the toolbox. It lists the places in a change that silence a check instead
+  of fixing the code: `@ts-ignore`, `# type: ignore`, lint switched off, skipped tests, empty
+  `catch`, `any`, `--no-verify`, and assertions removed.
 
 ## 0.3.80
 

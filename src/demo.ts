@@ -332,7 +332,13 @@ let demoLocalAiPreferences: Pick<Council, "local_ai_favorite" | "local_ai_fallba
   isLocalScene ? { local_ai_favorite: "qwen" } : demoScene === "build" ? { local_ai_favorite: "llama" } : {};
 
 // The rule books themselves, loaded only when the Rule books menu is opened in the browser demo.
-const demoRuleBookFiles = import.meta.glob<string>("../docs/rulebooks/*.md", { query: "?raw", import: "default" });
+// Vite turns the call into a table of loaders; anywhere else (a Node test) there is none.
+let demoRuleBookFiles: Record<string, () => Promise<string>> = {};
+try {
+  demoRuleBookFiles = import.meta.glob<string>("../docs/rulebooks/*.md", { query: "?raw", import: "default" });
+} catch {
+  demoRuleBookFiles = {};
+}
 const demoShippedRuleBooks = new Map<string, string>();
 const demoRuleBookAuthors = new Map<string, string>();
 const demoRuleBooksOff = new Set<string>();
