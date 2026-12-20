@@ -1910,8 +1910,17 @@ pre {
 /* Explainability color codes: one color per kind of work (see src/activity-colors.mjs). */
 .thinking { border-top: 2px solid var(--activity, var(--border)); }
 .thinking .pulse { background: var(--activity, var(--accent)); }
-.activity-lines { display: grid; gap: 2px; }
-.activity-line { display: flex; align-items: baseline; gap: 0.35em; min-width: 0; white-space: nowrap; }
+.activity-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-block-size: 58px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.activity-line { flex: none; display: flex; align-items: baseline; gap: 0.35em; min-width: 0; white-space: nowrap; }
 .activity-percent { flex: none; color: var(--accent); font-variant-numeric: tabular-nums; }
 .activity-agent { max-width: 40%; font-weight: 600; }
 .activity-task { color: color-mix(in srgb, var(--activity) 55%, var(--text)); }

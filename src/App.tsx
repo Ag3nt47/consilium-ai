@@ -97,7 +97,12 @@ import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
-import { explainabilityRow, cycleWindow } from "./explainability-rows.mjs";
+import {
+  createExplainabilityFeed,
+  explainabilityRow,
+  nextExplainabilityFeed,
+  type ExplainabilityFeedState,
+} from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
   EXPLAINABILITY_SETTLE_MS,
@@ -3353,19 +3358,61 @@ export default function App() {
       ...explainabilityRow(task, percent, activity, "Working"),
     })),
   ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.colorLabel) }));
-  // Show at most three AIs at once; when more are active, page through them every few seconds.
-  const [activityStart, setActivityStart] = useState(0);
-  const activityOverflow = activityLines.length > 3;
-  useEffect(() => {
-    if (!activityOverflow) {
-      setActivityStart(0);
-      return;
+  type ActivityFeedRow = (typeof activityLines)[number];
+  const activityListRef = useRef<HTMLDivElement>(null);
+  const activityFollowRef = useRef(true);
+  const activityScrollIntentRef = useRef(0);
+  const lastActivityScrollTopRef = useRef(0);
+  const lastScrolledExplainabilityKeyRef = useRef<string | null>(null);
+  const [activityFeed, setActivityFeed] = useState<ExplainabilityFeedState<ActivityFeedRow>>(() =>
+    createExplainabilityFeed<ActivityFeedRow>(),
+  );
+  useLayoutEffect(() => {
+    activityFollowRef.current = true;
+    lastActivityScrollTopRef.current = 0;
+    lastScrolledExplainabilityKeyRef.current = null;
+    setActivityFeed(createExplainabilityFeed<ActivityFeedRow>());
+  }, [current]);
+  useLayoutEffect(() => {
+    setActivityFeed((prev) => nextExplainabilityFeed(prev, activityLines, hasProgress));
+    if (!hasProgress) {
+      activityFollowRef.current = true;
+      lastActivityScrollTopRef.current = 0;
+      lastScrolledExplainabilityKeyRef.current = null;
     }
-    const timer = window.setInterval(() => setActivityStart((start) => start + 3), 4000);
-    return () => window.clearInterval(timer);
-  }, [activityOverflow]);
-  const shownActivityLines = cycleWindow(activityLines, activityStart, 3);
-  const leadActivityColor = activityLines[0]?.group.color;
+  }, [activityLines, hasProgress]);
+  const shownActivityLines = activityFeed.entries;
+  const latestActivityRow = shownActivityLines[shownActivityLines.length - 1];
+  const latestActivityEntryKey = latestActivityRow?.entryKey ?? null;
+  const smoothExplainability = prefs.effects
+    && adaptiveMode !== "eco"
+    && (typeof window === "undefined" || !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  useLayoutEffect(() => {
+    const el = activityListRef.current;
+    if (!el || !latestActivityEntryKey) return;
+    if (latestActivityEntryKey === lastScrolledExplainabilityKeyRef.current) return;
+    lastScrolledExplainabilityKeyRef.current = latestActivityEntryKey;
+    if (!activityFollowRef.current) return;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: smoothExplainability ? "smooth" : "auto" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    lastActivityScrollTopRef.current = el.scrollTop;
+  }, [latestActivityEntryKey, smoothExplainability]);
+  function onActivityScroll() {
+    const el = activityListRef.current;
+    if (!el) return;
+    const top = el.scrollTop;
+    const nearBottom = el.scrollHeight - top - el.clientHeight <= 4;
+    if (top < lastActivityScrollTopRef.current - 2 && Date.now() - activityScrollIntentRef.current < 400) {
+      activityFollowRef.current = false;
+    } else if (nearBottom) {
+      activityFollowRef.current = true;
+    }
+    lastActivityScrollTopRef.current = top;
+  }
+  const leadActivityColor = latestActivityRow?.group.color ?? activityLines[0]?.group.color;
   const seenByMessage = useMemo(() => receiptsByMessage(events), [events]);
   const latestHumanMessage = useMemo(
     () => events.slice().reverse().find((event) => event.kind === "message" && event.sender === "human") ?? null,
@@ -5585,13 +5632,21 @@ export default function App() {
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
                 <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
-                {activityLines.length > 0 ? (
-                  <div className="activity-lines">
+                {shownActivityLines.length > 0 ? (
+                  <div
+                    ref={activityListRef}
+                    className="activity-lines"
+                    onScroll={onActivityScroll}
+                    onWheel={(e) => { if (e.deltaY < 0) activityScrollIntentRef.current = Date.now(); }}
+                    onTouchMove={() => { activityScrollIntentRef.current = Date.now(); }}
+                    onPointerDown={(e) => { if (e.target === e.currentTarget) activityScrollIntentRef.current = Date.now(); }}
+                    onKeyDown={(e) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) activityScrollIntentRef.current = Date.now(); }}
+                  >
                     {shownActivityLines.map((activity) => {
                       const description = activity.detail ? `${activity.label} · ${activity.detail}` : activity.label;
                       return (
                         <span
-                          key={activity.key}
+                          key={activity.entryKey}
                           className="activity-line"
                           style={{ "--activity": activity.group.color } as CSSProperties}
                           title={`${activity.name} · ${activity.group.label} · ${description}`}
