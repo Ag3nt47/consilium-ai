@@ -2619,6 +2619,15 @@ impl council::Host for RealHost {
         // The rule books: a local AI gets as much of them as its size can use; a cloud AI is told
         // where they are and how to keep them for the local AIs.
         let rule_books = crate::rulebooks::library_dir(&self.data);
+        // The project's memory files: an extract sized to the AI, and how to add to them.
+        if let Some(project) = workspace.as_deref().filter(|_| settings.project_memory).map(std::path::Path::new) {
+            if agents::is_local(agent) {
+                let model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
+                system.push_str(&crate::memory_bank::for_local(project, model.as_deref().unwrap_or(agent.name)));
+            } else {
+                system.push_str(&crate::memory_bank::for_cloud(project));
+            }
+        }
         // The skill library: local AIs see its index and pull runbooks; flagship AIs write them.
         if agents::is_local(agent) {
             let model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
@@ -3062,6 +3071,14 @@ checking what it would remove (list the folder first), so everything else still 
         let reply = if agents::is_local(agent) { "" } else { reply };
         let workspace = self.workspace();
         crate::rulebooks::after_reply(&dir, reply, agent.name, workspace.as_deref().map(std::path::Path::new))
+    }
+
+    fn project_memory(&self, agent: &'static Agent, reply: &str) -> Option<String> {
+        if !self.config.get().project_memory {
+            return None;
+        }
+        let workspace = self.workspace()?;
+        crate::memory_bank::after_reply(std::path::Path::new(&workspace), reply, agent.name, &today())
     }
 
     fn rulebook_check(&self, agent: &'static Agent)

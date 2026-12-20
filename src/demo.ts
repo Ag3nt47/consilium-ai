@@ -599,6 +599,7 @@ export const demoApi = {
   setAutoRunCommands: async () => undefined,
   setLocalFocus: async () => undefined,
   setLocalChecks: async () => undefined,
+  setProjectMemory: async () => undefined,
   agentBranches: async () => [],
   mergeAgentBranch: async () => "0000000",
   discardAgentBranch: async () => undefined,

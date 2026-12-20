@@ -40,6 +40,7 @@ mod ui_request;
 mod mac_signing;
 mod materials;
 mod memory;
+mod memory_bank;
 mod modules;
 mod module_connectors;
 mod module_packages;
@@ -579,6 +580,11 @@ fn set_auto_run_commands(state: State<AppState>, on: bool) -> Result<(), String>
 #[tauri::command]
 fn set_local_focus(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_focus(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_project_memory(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_project_memory(on).map(|_| ())
 }
 
 #[tauri::command]
@@ -2976,6 +2982,7 @@ pub fn run() {
             set_auto_run_commands,
             set_local_focus,
             set_local_checks,
+            set_project_memory,
             set_auto_install_updates,
             stress_test_link,
             release_check_requested,

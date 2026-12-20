@@ -6204,6 +6204,22 @@ export default function App() {
               (types, lint, tests, and a scan for silenced checks). A failure goes back to the model with the failing lines, and
               the task stays open until the checks pass. A project can list its own checks in <code>.consilium/checks.txt</code>.
             </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.project_memory ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setProjectMemory(on).then(() => setCouncil((c) => (c ? { ...c, project_memory: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep a project memory
+            </label>
+            <p className="muted small">
+              AIs working in a project folder get a short extract of its <code>memory/</code> files (the brief, the technical notes,
+              what is current, and past decisions), and can add what they finished or decided. The files stay in the project, where
+              you can read, edit or delete them.
+            </p>
             <div className="section-label">Rule books</div>
             <p className="muted small">
               The standards your AIs work to: coding, Git and CI, security, UI, verification and more. Local AIs get the core rules with

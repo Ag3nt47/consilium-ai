@@ -84,6 +84,10 @@ pub struct Council {
     /// default, including for existing installs.
     #[serde(default = "yes")]
     pub local_checks: bool,
+    /// AIs working in a project folder get an extract of its `memory/` files and can add to them
+    /// with `MEMORY:` lines (see `memory_bank`). On by default, including for existing installs.
+    #[serde(default = "yes")]
+    pub project_memory: bool,
 }
 
 impl Council {
@@ -124,6 +128,7 @@ impl Default for Council {
             auto_install_updates: true,
             local_focus: true,
             local_checks: true,
+            project_memory: true,
         }
     }
 }
@@ -355,6 +360,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.local_focus = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_project_memory(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.project_memory = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

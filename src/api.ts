@@ -369,6 +369,8 @@ export interface Council {
   local_focus?: boolean;
   /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
   local_checks?: boolean;
+  /** AIs get an extract of the project's memory files and can add to them (on unless turned off). */
+  project_memory?: boolean;
 }
 
 export const ACCESS_LEVELS: { id: Access; name: string; note: string }[] = [
@@ -974,6 +976,7 @@ const appApi = {
   setAutoRunCommands: (on: boolean) => invoke<void>("set_auto_run_commands", { on }),
   setLocalFocus: (on: boolean) => invoke<void>("set_local_focus", { on }),
   setLocalChecks: (on: boolean) => invoke<void>("set_local_checks", { on }),
+  setProjectMemory: (on: boolean) => invoke<void>("set_project_memory", { on }),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),
