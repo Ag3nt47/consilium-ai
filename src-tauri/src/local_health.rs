@@ -932,9 +932,13 @@ mod tests {
         const READY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"ready"}}]}"#;
         let data = std::env::temp_dir();
 
-        let found = examine(&entry(server(MODELS, ("200 OK", READY)).await, "qwen2.5-coder:7b"), &data, true).await;
+        let mut found = examine(&entry(server(MODELS, ("200 OK", READY)).await, "qwen2.5-coder:7b"), &data, true).await;
         assert!(found.server_answers && found.model_installed == Some(true) && found.runs(), "{found:?}");
         assert_eq!(found.listed, ["qwen2.5-coder:7b", "llama3.2:latest"]);
+        // Keep the report assertion independent of the machine running the test. The
+        // sample itself remains covered by the real total-memory check below.
+        found.available_mb = 8 * 1024;
+        found.free_disk_mb = 64 * 1024;
         assert!(found.total_mb > 0 && found.report("linux").contains("Qwen Coder runs. Mention @qwen to give it work."));
 
         // The server is up but the model fails: its own words are passed on.
