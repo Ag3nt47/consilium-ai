@@ -160,7 +160,7 @@ What the local-AI work adds, and how far each part has got. "Built" means it is 
 |---|---|
 | Keep local AIs on the request, with one retry for a reply that wanders | Built |
 | `BEYOND:` hand-over of a task to a cloud AI | Built |
-| Thirteen runbooks and nine packaged tools for local AIs | Built. The three newest tools have run on Linux only |
+| Thirteen runbooks and nine packaged tools for local AIs | Built. Their tests pass on Windows, macOS and Linux; `sandbox-run` has not run a command in a real container |
 | Model scout and gold star for the favourite | Built. Reads NVIDIA cards, AMD cards on Linux and Apple Silicon; other cards are not measured |
 | **Local AI check** notes and `LOCAL_AI:` controls for the Council | Built |
 | Fifteen rule books, sized to the model, with the **Rule books** menu | Built |
@@ -194,7 +194,8 @@ Open items from the local-AI work and the December 2026 bug and performance revi
 
 - **Try it with real local models.** The focus checks, hand-offs, check-ups, rule-book tiers, retry cap, the app's own check run, the modes and the project memory are tested against a scripted model server, not yet against Qwen or Llama on an installed build. The limits and word lists need tuning from what real models do.
 - **Fetch-test the links in the web-resources runbook.** They were written from memory.
-- **Run the new tools on Windows and macOS.** `docs-search`, `hooks-setup` and `sandbox-run` have run on Linux only; their PowerShell versions and the check run's PowerShell path first run when the three-system checks do.
+- **Give Windows command boxes the program's exit code.** On Windows a command box whose program fails is reported as "exit 0, succeeded", so the retry cap does not trip there. The app's own check run already passes the result on.
+- **Try `sandbox-run` with a real container.** It was tested up to its refusals; no docker or podman was available.
 - **Run `sandbox-run` with a real container,** and the promotion gate (`scripts/shadow-eval.mjs`) against a real model. Neither had one to run against where they were built.
 - **Measure other graphics cards** (Intel Arc, AMD on Windows) in the model scout.
 - **A baseline for the check run.** In a project whose checks already fail, every local task is handed over after three failures. Compare with the state before the change, or list the checks to run in `.consilium/checks.txt`.

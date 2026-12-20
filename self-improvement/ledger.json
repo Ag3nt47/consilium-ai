@@ -204,10 +204,10 @@
     "status": "open",
     "severity": "medium",
     "source": "local-ai-enforcement",
-    "title": "docs-search, hooks-setup, sandbox-run and the check run's PowerShell path have run on Linux only",
-    "evidence": "Built where only bash was available; sandbox-run was tested up to its refusals and has not run a command in a container.",
+    "title": "sandbox-run has not run a command in a container",
+    "evidence": "docs-search, hooks-setup and sandbox-run pass their tests on Windows, macOS and Linux, but sandbox-run was only tested up to its refusals: no docker or podman was available.",
     "found": "2026-12-20",
-    "fix": "Let the three-system checks run them, then try sandbox-run with docker and podman on an installed build."
+    "fix": "Try sandbox-run with docker and podman on an installed build."
   },
   {
     "id": "handover-log-pending-in-memory",
@@ -218,5 +218,15 @@
     "evidence": "handover_log::pending is an in-memory map, so a cloud AI's reply after a restart is not paired and the curation script drops the hand-over as unresolved.",
     "found": "2026-12-20",
     "fix": "Find the open hand-over in the log file when a cloud AI replies."
+  },
+  {
+    "id": "windows-command-box-exit-code",
+    "status": "open",
+    "severity": "medium",
+    "source": "local-ai-enforcement",
+    "title": "On Windows a command box whose program fails is reported as exit 0, succeeded",
+    "evidence": "powershell.exe -File ends with exit 0 unless the script calls exit, so runcmd reports a failing program as a success. Found when the app's check run counted `git no-such-command-consilium` as passed on the Windows runner; the check run now passes the result on (work_check::check_script), ordinary command boxes do not. The retry cap counts failed reports, so it does not trip on Windows.",
+    "found": "2026-12-20",
+    "fix": "Give ordinary PowerShell command boxes the last program's exit code as well, after trying multi-line scripts on Windows PowerShell 5.1."
   }
 ]
