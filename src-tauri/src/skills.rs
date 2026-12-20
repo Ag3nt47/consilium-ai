@@ -541,6 +541,11 @@ mod tests {
     /// Runs a shipped tool the way a command box on this computer does; gives its output and
     /// whether it succeeded.
     fn run_tool(library: &Path, project: &Path, name: &str, args: &[&str], stdin: &str) -> (String, bool) {
+        run_tool_with(library, project, name, args, stdin, &[])
+    }
+
+    /// `run_tool`, with environment variables set for the tool.
+    fn run_tool_with(library: &Path, project: &Path, name: &str, args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> (String, bool) {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let windows = std::env::consts::OS == "windows";
@@ -557,6 +562,7 @@ mod tests {
             command.arg(&script).args(args);
             command
         };
+        command.envs(env.iter().copied());
         let mut child = command.current_dir(project).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
         let output = child.wait_with_output().unwrap();
@@ -680,6 +686,35 @@ mod tests {
             for expected in ["Page: Blank", "Text: none. The page is blank", "Uncaught ReferenceError: renderApp is not defined", "No lang on <html>.", "RESULT: PROBLEMS (2)"] {
                 assert!(said.contains(expected), "page-check should say {expected:?}:\n{said}");
             }
+        }
+        // A browser's helper programs can outlive it by a moment and still hold the files it
+        // wrote to. page-check reads them all the same. The stand-in browser here prints a page
+        // and one script error, and leaves a helper running that holds both files open.
+        let stand_in = tmp();
+        std::fs::write(
+            stand_in.join("held.html"),
+            "<!doctype html><html lang=\"en\"><head><meta name=\"viewport\" content=\"width=device-width\"><title>Held open</title></head><body><h1>Held</h1><p>Still here.</p></body></html>\n",
+        )
+        .unwrap();
+        std::fs::write(stand_in.join("held.log"), "[1220/083000.000000:INFO:CONSOLE(1)] \"Uncaught ReferenceError: renderApp is not defined\", source: file:///held.html (1)\n").unwrap();
+        let browser = if std::env::consts::OS == "windows" {
+            let browser = stand_in.join("browser.cmd");
+            std::fs::write(
+                &browser,
+                "@echo off\r\ntype \"%~dp0held.html\"\r\ntype \"%~dp0held.log\" 1>&2\r\nstart \"\" /b powershell.exe -NoProfile -NonInteractive -Command \"Start-Sleep -Milliseconds 1500\"\r\n",
+            )
+            .unwrap();
+            browser
+        } else {
+            let browser = stand_in.join("browser");
+            std::fs::write(&browser, "#!/bin/sh\nhere=$(dirname \"$0\")\ncat \"$here/held.html\"\ncat \"$here/held.log\" >&2\nsleep 2 &\n").unwrap();
+            assert!(std::process::Command::new("chmod").arg("+x").arg(&browser).status().unwrap().success());
+            browser
+        };
+        let (said, ok) = run_tool_with(&library, &project, "page-check", &["list.html"], "", &[("PAGE_CHECK_BROWSER", &browser)]);
+        assert!(!ok, "{said}");
+        for expected in ["Page: Held open", "Text: 3 words. Starts: Held Still here.", "Uncaught ReferenceError: renderApp is not defined", "RESULT: PROBLEMS (1)"] {
+            assert!(said.contains(expected), "page-check should say {expected:?}:\n{said}");
         }
         std::fs::remove_file(project.join("list.html")).unwrap();
         std::fs::remove_file(project.join("blank.html")).unwrap();

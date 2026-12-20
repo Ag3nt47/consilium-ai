@@ -37,6 +37,20 @@ if (-not $browser -or -not (Test-Path -LiteralPath $browser)) {
   "Check the page another way, or ask the human with a REQUEST: line to install one."
   exit 2
 }
+# Reads what the browser wrote. Its helper programs can keep the file open for a moment after the
+# browser itself has finished, so the file is read without asking for it alone, and tried again.
+function Read-Output($path) {
+  for ($try = 0; $try -lt 20; $try++) {
+    if (-not (Test-Path -LiteralPath $path)) { return "" }
+    try {
+      $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+      try { return (New-Object IO.StreamReader($stream)).ReadToEnd() } finally { $stream.Dispose() }
+    } catch {
+      Start-Sleep -Milliseconds 250
+    }
+  }
+  return ""
+}
 $work = Join-Path ([IO.Path]::GetTempPath()) ("page-check-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $work | Out-Null
 $code = 0
@@ -51,10 +65,8 @@ try {
     $code = 2
     return
   }
-  $page = ""
-  if (Test-Path -LiteralPath $dom) { $page = [IO.File]::ReadAllText($dom) }
-  $logged = @()
-  if (Test-Path -LiteralPath $log) { $logged = @([IO.File]::ReadAllLines($log)) }
+  $page = "$(Read-Output $dom)"
+  $logged = @("$(Read-Output $log)" -split "\r?\n")
   if ($logged -match 'ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE') {
     "Nothing answered at $target. Is the project's server running, and on that port?"
     $code = 2
@@ -118,6 +130,10 @@ try {
     "RESULT: OK"
   }
 } finally {
-  Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue # its own temporary folder
+  # A helper program of the browser can hold the folder for a moment more; try for three seconds.
+  for ($try = 0; $try -lt 12 -and (Test-Path -LiteralPath $work); $try++) {
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue # its own temporary folder
+    if (Test-Path -LiteralPath $work) { Start-Sleep -Milliseconds 250 }
+  }
 }
 exit $code
