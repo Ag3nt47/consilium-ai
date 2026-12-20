@@ -3384,6 +3384,21 @@ button.attachment {
 .chat-document-preview { max-height: 360px; margin: 0; padding: 12px; overflow: auto; border-top: 1px solid var(--border); background: color-mix(in srgb, var(--bg) 82%, transparent); color: var(--text); font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-attachment-note { padding: 7px 10px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
 
+/* Message subcards ease to their measured height instead of appearing in one frame. */
+.chat-card-expansion {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(-3px);
+  transition: grid-template-rows 300ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease, transform 260ms ease;
+}
+.chat-card-expansion[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: none;
+}
+.chat-card-expansion-inner { min-height: 0; overflow: hidden; }
+
 .composer.dropping {
   outline: 2px dashed var(--accent, currentColor);
   outline-offset: -4px;
@@ -6001,6 +6016,19 @@ button.attachment {
   max-height: 30vh;
   overflow-y: auto;
 }
+.request-tray-expansion {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(-3px);
+  transition: grid-template-rows 280ms cubic-bezier(.2, .8, .2, 1), opacity 170ms ease, transform 240ms ease;
+}
+.request-tray-expansion[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: none;
+}
+.request-tray-expansion-inner { min-height: 0; overflow: hidden; }
 .request-tray-text {
   margin-bottom: 6px;
   overflow-wrap: anywhere;
@@ -7222,6 +7250,12 @@ button.attachment {
   [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) :is(.folder-root, .folder-cascade)::before {
     animation: none;
   }
+  .chat-card-expansion,
+  .request-tray-expansion,
+  .command-disclosure::details-content {
+    transition: none !important;
+    transform: none !important;
+  }
 }
 
 
@@ -7244,4 +7278,20 @@ button.attachment {
 .command-disclosure-status {
   margin-inline-start: 0.65rem;
   opacity: 0.8;
+}
+
+/* Modern WebViews animate a disclosure's intrinsic height; older ones retain native details behavior. */
+@supports selector(details::details-content) {
+  .command-disclosure { interpolate-size: allow-keywords; }
+  .command-disclosure::details-content {
+    block-size: 0;
+    opacity: 0;
+    overflow: clip;
+    transition: block-size 280ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease,
+      content-visibility 280ms allow-discrete;
+  }
+  .command-disclosure[open]::details-content {
+    block-size: auto;
+    opacity: 1;
+  }
 }

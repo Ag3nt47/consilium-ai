@@ -97,7 +97,7 @@ function MaterialActions({ material, source, reveal, order }: { material: Materi
           <span className="material-title">{material.title}</span>
           <span className="material-format">{material.format}</span>
           <span className="material-actions">
-            <button type="button" className="btn small-btn" onClick={() => setPreview((shown) => !shown)}
+            <button type="button" className="btn small-btn" data-chat-expands onClick={() => setPreview((shown) => !shown)}
               data-chat-hint={preview ? "Hide the preview in this chat." : isLink ? "Preview the link here without loading the site." : "Show a preview of this material here in chat."}>
               {preview ? "Hide preview" : isLink ? "Offline preview" : "Preview"}
             </button>
@@ -106,7 +106,7 @@ function MaterialActions({ material, source, reveal, order }: { material: Materi
               Open window
             </button>
             {isLink && <>
-              <button type="button" className="btn small-btn"
+              <button type="button" className="btn small-btn" data-chat-expands
                 data-chat-hint={inlineLive ? "Unload the live website from this preview." : "Load the live website in this preview."}
                 onClick={() => {
                   setInlineLive((loaded) => !loaded);
@@ -133,23 +133,27 @@ function MaterialActions({ material, source, reveal, order }: { material: Materi
           <span>{material.content}</span>
           <small>External content stays offline until you choose Load live. Some sites may refuse to appear in a frame.</small>
         </div>}
-        {preview && inlineLive && isLink ? (
-          <LiveMaterialFrame
-            className="material-preview material-live-frame"
-            material={material}
-            title={`Live website: ${material.title}`}
-          />
-        ) : preview && (
-          <iframe
-            className="material-preview"
-            title={`Preview: ${material.title}`}
-            sandbox=""
-            referrerPolicy="no-referrer"
-            loading="lazy"
-            srcDoc={previewDocument}
-            style={{ height: `${material.height}px` }}
-          />
-        )}
+        <div className="chat-card-expansion" data-open={preview ? "true" : "false"}>
+          <div className="chat-card-expansion-inner">
+            {preview && inlineLive && isLink ? (
+              <LiveMaterialFrame
+                className="material-preview material-live-frame"
+                material={material}
+                title={`Live website: ${material.title}`}
+              />
+            ) : preview && (
+              <iframe
+                className="material-preview"
+                title={`Preview: ${material.title}`}
+                sandbox=""
+                referrerPolicy="no-referrer"
+                loading="lazy"
+                srcDoc={previewDocument}
+                style={{ height: `${material.height}px` }}
+              />
+            )}
+          </div>
+        </div>
         {windowOpen && createPortal(
           <div className="material-window-backdrop" role="presentation" onMouseDown={(event) => {
             if (event.target === event.currentTarget) {

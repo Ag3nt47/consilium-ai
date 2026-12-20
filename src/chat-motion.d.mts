@@ -1,0 +1,14 @@
+export const SMOOTH_CHAT_FOLLOW_MS: number;
+
+export function chatMotionEnabled(
+  effects: boolean,
+  adaptiveMode: string,
+  reducedMotion: boolean,
+): boolean;
+
+export function chatScrollBehavior(enabled: boolean): ScrollBehavior;
+
+export function scrollChatToEnd(
+  element: Pick<HTMLElement, "scrollHeight" | "scrollTo">,
+  behavior: ScrollBehavior,
+): void;
