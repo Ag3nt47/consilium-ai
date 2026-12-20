@@ -61,6 +61,7 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("kit-github.md", include_str!("../../docs/local-skills/kit-github.md")),
     ("kit-run-tests.md", include_str!("../../docs/local-skills/kit-run-tests.md")),
     ("kit-start-a-project.md", include_str!("../../docs/local-skills/kit-start-a-project.md")),
+    ("kit-task-handoff.md", include_str!("../../docs/local-skills/kit-task-handoff.md")),
     ("kit-toolbox.md", include_str!("../../docs/local-skills/kit-toolbox.md")),
     ("kit-web-resources.md", include_str!("../../docs/local-skills/kit-web-resources.md")),
     ("kit-work-loop.md", include_str!("../../docs/local-skills/kit-work-loop.md")),

@@ -85,10 +85,13 @@ test("the script refuses to write training data into a Git project and can run d
   const dry = execFileSync(process.execPath, [script, log, "--dry-run"], { encoding: "utf8" });
   assert.match(dry, /"handovers": 1/);
   assert.match(dry, /Dry run: nothing was written\./);
-  const inside = spawnSync(process.execPath, [script, log, path.resolve("training-out")], { encoding: "utf8" });
+  const project = path.join(dir, "project");
+  execFileSync("git", ["init", "--quiet", project], { encoding: "utf8" });
+  const trainingOut = path.join(project, "training-out");
+  const inside = spawnSync(process.execPath, [script, log, trainingOut], { encoding: "utf8" });
   assert.equal(inside.status, 2);
   assert.match(inside.stderr, /is inside a Git project/);
-  assert.ok(!fs.existsSync(path.resolve("training-out")));
+  assert.ok(!fs.existsSync(trainingOut));
   const out = path.join(dir, "out");
   execFileSync(process.execPath, [script, log, out], { encoding: "utf8" });
   assert.deepEqual(fs.readdirSync(out).sort(), ["dpo.jsonl", "eval.jsonl", "report.json", "sft.jsonl"]);

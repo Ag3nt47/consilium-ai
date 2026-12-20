@@ -802,7 +802,7 @@ async fn signed_in_via(kind: Kind, path: &Path) -> Option<bool> {
 
 pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
     if let Some(provider) = provider_of(agent) {
-        return api_status(agent, provider, member).await;
+        return api_status(agent, provider, member, access, crate::localpower::state(agent.id)).await;
     }
     let kind = effective_kind(agent);
     let (tool, install_hint, login_hint) = match kind {
@@ -883,9 +883,10 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
 /// `last_model` is the model of this AI's latest reply, when known: Claude names its model this way
 /// when neither its settings nor a model-specific limit do.
 /// Status of an API-key agent. "path" carries the provider address once a key is set, so the
-/// frontend shows it as needing a key rather than an install. Its access is always "chat": an
+/// frontend shows it as needing a key rather than an install. It reports the configured
+/// command-box access. An
 /// HTTP chat API has no tools. "version" carries the model chosen from the account's list.
-async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member: bool) -> AgentInfo {
+async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member: bool, access: Access, local_power: Option<&str>) -> AgentInfo {
     let mut info = AgentInfo {
         id: agent.id.into(),
         name: agent.name.into(),
@@ -895,7 +896,7 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         custom: matches!(agent.kind, Kind::CustomApi),
         tool: format!("{} API", agent.company),
         member,
-        access: Access::Chat,
+        access,
         available: false,
         signed_in: Some(false),
         version: None,
@@ -914,7 +915,7 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         model: None,
         local_power: None,
     };
-    info.local_power = crate::localpower::state(agent.id).map(str::to_string);
+    info.local_power = local_power.map(str::to_string);
     if info.local_power.as_deref().is_some_and(|p| p != "on") {
         // Switched off: no network check, so an off model costs nothing and nothing starts it.
         info.path = Some(provider.base_url.into());
@@ -5629,11 +5630,55 @@ exit 1"#
     }
 
     #[test]
+    fn api_prompt_access_remains_chat() {
+        assert_eq!(
+            super::prompt_access(super::Kind::CustomApi, super::Access::Unrestricted),
+            super::Access::Chat
+        );
+    }
+
+    #[test]
     fn built_in_flagship_agents_are_not_local() {
         for id in ["gpt", "claude", "gemini"] {
             let a = by_id(id).expect("builtin agent exists");
             assert!(!is_local(a), "{id} should be cloud/flagship, not local");
             assert!(!is_local_id(id), "{id} id check should not be local");
         }
+    }
+}
+
+#[cfg(test)]
+mod api_power_status_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offline_local_model_retains_configured_access_without_probing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let agent = crate::customai::test_agent(
+            serde_json::from_value(serde_json::json!({
+                "id": "offline-access-fixture",
+                "name": "Offline access fixture",
+                "base_url": format!("http://{}/v1", listener.local_addr().unwrap()),
+                "model": "fixture",
+                "local": true
+            })).unwrap()
+        );
+        let provider = provider_of(agent).unwrap();
+
+        let info = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            api_status(agent, provider, true, Access::Unrestricted, Some("off")),
+        ).await.expect("offline status must return without a network probe");
+
+        assert_eq!(info.local_power.as_deref(), Some("off"));
+        assert_eq!(
+            serde_json::to_value(&info).unwrap()["access"],
+            serde_json::to_value(Access::Unrestricted).unwrap()
+        );
+        assert!(matches!(
+            listener.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
     }
 }

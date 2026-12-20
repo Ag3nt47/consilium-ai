@@ -497,6 +497,93 @@ pub fn reassign_with_capacity(
     ready: &[String],
     capacity: &std::collections::HashMap<String, u8>,
 ) -> Result<Option<String>, String> {
+    reassign_with_handoffs(None, conversations, conversation, unavailable, ready, capacity)
+}
+
+fn handoff_excerpt(text: &str, limit: usize) -> String {
+    let flattened = text.split_whitespace().collect::<Vec<_>>().join(" ")
+        .replace("\u{60}\u{60}\u{60}", "[code fence]");
+    let mut characters = flattened.chars();
+    let mut excerpt: String = characters.by_ref().take(limit).collect();
+    if characters.next().is_some() {
+        excerpt.push('\u{2026}');
+    }
+    excerpt
+}
+
+fn task_owner_message(event: &crate::store::Event, owner: &str) -> bool {
+    if event.kind != "message" {
+        return false;
+    }
+    match split_remote(owner) {
+        Some((agent, computer)) => {
+            event.sender == agent
+                && event.via.as_deref().is_some_and(|via| {
+                    crate::prompt::slug(via) == computer
+                })
+        }
+        None => event.sender == owner && event.via.is_none(),
+    }
+}
+
+const TASK_HANDOFF_FIELDS: [&str; 9] = [
+    "Workspace",
+    "Branch",
+    "Changed files",
+    "Completed work",
+    "Remaining steps",
+    "Next command",
+    "Verification command",
+    "Expected result",
+    "Blocker",
+];
+
+fn task_handoff_packet(text: &str, id: u32) -> Option<Vec<Option<String>>> {
+    let header = format!("HANDOFF #{id}");
+    let mut lines = text.lines().map(str::trim);
+    lines.find(|line| *line == header.as_str())?;
+
+    let mut fields = vec![None; TASK_HANDOFF_FIELDS.len()];
+    for line in lines {
+        if line == "END HANDOFF" {
+            return Some(fields);
+        }
+        let (label, value) = line.split_once(':')?;
+        let index = TASK_HANDOFF_FIELDS.iter().position(|field| *field == label)?;
+        if fields[index].is_some() {
+            return None;
+        }
+        let value = value.trim();
+        if value.contains("\u{60}\u{60}\u{60}") {
+            return None;
+        }
+        fields[index] = Some(if value.chars().count() > 300 {
+            "Unknown (read original event; field too long)".into()
+        } else {
+            value.to_string()
+        });
+    }
+    None
+}
+
+fn task_update_excerpt(text: &str, id: u32) -> Option<String> {
+    let marker = format!("#{id}");
+    text.match_indices(marker.as_str())
+        .find(|(offset, _)| {
+            text.as_bytes().get(offset + marker.len())
+                .is_none_or(|next| !next.is_ascii_digit())
+        })
+        .map(|(offset, _)| handoff_excerpt(&text[offset..], 600))
+}
+
+pub(crate) fn reassign_with_handoffs(
+    events: Option<&[crate::store::Event]>,
+    conversations: &Path,
+    conversation: &str,
+    unavailable: &[String],
+    ready: &[String],
+    capacity: &std::collections::HashMap<String, u8>,
+) -> Result<Option<String>, String> {
     let unavailable: std::collections::HashSet<&str> = unavailable.iter().map(String::as_str).collect();
     let mut seen = std::collections::HashSet::new();
     let ready: Vec<&str> = ready
@@ -576,10 +663,37 @@ pub fn reassign_with_capacity(
     let now = crate::store::now_ms();
     let mut changes = Vec::with_capacity(work.len());
     let mut receipt_changes = Vec::with_capacity(work.len());
+    let mut handoffs = Vec::new();
     for (offset, (task_index, target)) in assignments.into_iter().enumerate() {
         let target = target.as_str();
         let task = &mut board.tasks[task_index];
         let previous = task.owner.replace(target.to_string()).unwrap_or_default();
+        if let Some(events) = events {
+            let note = task.note.as_deref()
+                .filter(|note| !note.trim().is_empty())
+                .map(|note| handoff_excerpt(note, 300))
+                .unwrap_or_else(|| "No recorded note".into());
+            let update = events.iter().rev()
+                .filter(|event| task_owner_message(event, &previous))
+                .find_map(|event| task_update_excerpt(&event.text, task.id)
+                    .map(|excerpt| format!("Event {}: {}", event.seq, excerpt)))
+                .unwrap_or_else(|| "No matching update in this conversation".into());
+            let (source, fields) = events.iter().rev()
+                .filter(|event| task_owner_message(event, &previous))
+                .find_map(|event| task_handoff_packet(&event.text, task.id)
+                    .map(|fields| (format!("Event {}", event.seq), fields)))
+                .unwrap_or_else(|| ("Unknown".into(), vec![None; TASK_HANDOFF_FIELDS.len()]));
+            let details = TASK_HANDOFF_FIELDS.iter().zip(fields)
+                .map(|(label, value)| format!("{label}: {}", value.as_deref()
+                    .filter(|value| !value.is_empty()).unwrap_or("Unknown")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            handoffs.push(format!(
+                "Task #{}: {}. Previous owner: {}. New owner: {}. Previous status {:?}. Recorded note: {}. Latest owner update: {}\nHandoff packet source: {}\n{}",
+                task.id, handoff_excerpt(&task.title, 300), name(&previous), name(target),
+                task.status, note, update, source, details
+            ));
+        }
         if task.status != Status::Blocked {
             task.status = Status::Doing;
             task.note = None;
@@ -602,11 +716,15 @@ pub fn reassign_with_capacity(
             name(target)
         ));
     }
-    let note = format!(
+    let mut note = format!(
         "Tasks: Consilium {} because the previous owner is unavailable. {}",
         changes.join("; "),
         board.progress()
     );
+    if !handoffs.is_empty() {
+        note.push_str("\n\nTask handoff context. Verify the current files, remaining work and test evidence before continuing.\n");
+        note.push_str(&handoffs.join("\n"));
+    }
     save_pending_reassignment(
         conversations,
         conversation,
@@ -2021,6 +2139,102 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn handoff_update_matches_complete_task_id() {
+        assert_eq!(
+            task_update_excerpt("#123 unrelated #12 correct update", 12).as_deref(),
+            Some("#12 correct update")
+        );
+        assert_eq!(task_update_excerpt("#123 unrelated", 12), None);
+    }
+
+    #[test]
+    fn handoff_packet_rejects_invalid_input_and_preserves_commands() {
+        assert!(task_handoff_packet("HANDOFF #12\nBranch: main\nEND HANDOFF", 1).is_none());
+        assert!(task_handoff_packet("HANDOFF #1\nBranch: main", 1).is_none());
+        assert!(task_handoff_packet("HANDOFF #1\nBranch: main\nBranch: other\nEND HANDOFF", 1).is_none());
+
+        let packet = task_handoff_packet(
+            "HANDOFF #1\nNext command: echo \"two  spaces\"\nEND HANDOFF",
+            1,
+        ).unwrap();
+        assert_eq!(packet[5].as_deref(), Some("echo \"two  spaces\""));
+
+        let oversized = format!("HANDOFF #1\nNext command: {}\nEND HANDOFF", "x".repeat(301));
+        let packet = task_handoff_packet(&oversized, 1).unwrap();
+        assert_eq!(packet[5].as_deref(), Some("Unknown (read original event; field too long)"));
+    }
+
+    #[test]
+    fn handoff_preserves_remote_owner_update_and_replays_receipt() {
+        let d = dir();
+        apply(&d, "c", "human", &[Op::Add {
+            title: "Remote task".into(),
+            owner: Some("claude-test-remote".into()),
+            priority: Priority::Normal,
+        }]).unwrap();
+
+        let event = |seq: u64, via: Option<&str>, text: &str| -> crate::store::Event {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("event-{seq}"),
+                "seq": seq,
+                "ts": seq,
+                "conversation": "c",
+                "sender": "claude",
+                "kind": "message",
+                "to": [],
+                "text": text,
+                "via": via
+            })).unwrap()
+        };
+
+        let events = [
+            event(1, Some("Test Remote"), "#10 unrelated #1 remote progress\nHANDOFF #1\nWorkspace: /test/worktree\nBranch: test-handoff\nNext command: git status\nVerification command: cargo test --lib\nExpected result: Tests pass\nEND HANDOFF"),
+            event(2, None, "#1 local progress\nHANDOFF #1\nWorkspace: /wrong-local\nEND HANDOFF"),
+            event(3, Some("Another Computer"), "#1 other computer progress\nHANDOFF #1\nWorkspace: /wrong-remote\nEND HANDOFF"),
+        ];
+
+        assert!(task_owner_message(&events[1], "claude"));
+        assert!(!task_owner_message(&events[0], "claude"));
+
+        let note = reassign_with_handoffs(
+            Some(&events),
+            &d,
+            "c",
+            &["claude-test-remote".into()],
+            &["qwencoder".into()],
+            &std::collections::HashMap::from([("qwencoder".into(), 100)]),
+        ).unwrap().unwrap();
+
+        assert!(note.contains("Event 1: #1 remote progress"), "{note}");
+        assert!(note.contains("Task #1: Remote task"), "{note}");
+        assert!(note.contains("Handoff packet source: Event 1"), "{note}");
+        assert!(note.contains("Workspace: /test/worktree"), "{note}");
+        assert!(note.contains("Branch: test-handoff"), "{note}");
+        assert!(note.contains("Next command: git status"), "{note}");
+        assert!(note.contains("Verification command: cargo test --lib"), "{note}");
+        assert!(note.contains("Expected result: Tests pass"), "{note}");
+        assert!(note.contains("Blocker: Unknown"), "{note}");
+        assert!(!note.contains("#10 unrelated"), "{note}");
+        assert!(!note.contains("local progress"), "{note}");
+        assert!(!note.contains("other computer progress"), "{note}");
+        assert!(!note.contains("/wrong-local"), "{note}");
+        assert!(!note.contains("/wrong-remote"), "{note}");
+
+        let replay = reassign_with_handoffs(
+            None,
+            &d,
+            "c",
+            &[],
+            &[],
+            &std::collections::HashMap::new(),
+        ).unwrap();
+
+        assert_eq!(replay.as_deref(), Some(note.as_str()));
+        assert_eq!(load(&d, "c").tasks[0].owner.as_deref(), Some("qwencoder"));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

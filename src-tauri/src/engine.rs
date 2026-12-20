@@ -983,7 +983,16 @@ impl Engine {
         let config = self.config.get();
         let local_priority = config.local_ai_priority();
         let ready = crate::task_balance::new_work_owners(&ready, &capacity, &local_priority);
-        let Some(note) = crate::tasks::reassign_with_capacity(
+        if ready.is_empty() && !pending {
+            return Ok(None);
+        }
+        let events = if unavailable.is_empty() || ready.is_empty() {
+            None
+        } else {
+            Some(self.store.load(conversation).unwrap_or_default())
+        };
+        let Some(note) = crate::tasks::reassign_with_handoffs(
+            events.as_deref(),
             self.store.dir(),
             conversation,
             unavailable,

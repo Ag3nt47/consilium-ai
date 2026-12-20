@@ -471,9 +471,11 @@ mod tests {
         assert_eq!(c.access("gpt"), Access::Chat);
         c.set_member("gemini", true).unwrap();
         c.set_access("gpt", Access::Own).unwrap();
+        c.set_access("qwencoder", Access::Unrestricted).unwrap();
         let again = Config::load(p.clone());
         assert_eq!(again.get().members, vec!["gpt", "claude", "gemini"]);
         assert_eq!(again.access("gpt"), Access::Own);
+        assert_eq!(again.access("qwencoder"), Access::Unrestricted);
         let _ = std::fs::remove_file(p);
     }
 
