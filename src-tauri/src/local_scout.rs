@@ -7,8 +7,10 @@
 //! cloud AIs run out or when the council or the human calls for a local model.
 //!
 //! The ranking is an estimate from file size, parameter count, quantisation and the model's name.
-//! It measures memory and processor cores, not the graphics card, so on a computer with a large
-//! graphics card a bigger model than the one it picks may also run well.
+//! It measures memory, processor cores and the graphics card: NVIDIA cards on every system
+//! (through `nvidia-smi`), AMD cards on Linux, and the graphics chip of an Apple Silicon Mac,
+//! which shares the computer's memory. Other cards are not measured, so with one of those a
+//! bigger model than the one it picks may also run well.
 
 use crate::customai::LocalModel;
 use crate::ollama::OllamaTagModel;
@@ -23,6 +25,8 @@ const CONTEXT_MB: u64 = 1024;
 const COMFORTABLE: f64 = 0.75;
 /// A model file smaller than this is a pointer to a cloud model, not weights on this computer.
 const SMALLEST_MODEL_MB: u64 = 50;
+/// A card with less memory than this is the one built into the processor, not one to load a model onto.
+const SMALLEST_CARD_MB: u64 = 3 * 1024;
 
 /// What the scout knows about this computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -30,15 +34,76 @@ pub struct Machine {
     pub total_memory_mb: u64,
     pub available_memory_mb: u64,
     pub cores: usize,
+    /// Memory of the graphics cards a model can be loaded onto, 0 when none was found.
+    pub gpu_memory_mb: u64,
+    /// The graphics chip shares the computer's memory (Apple Silicon), so a model that fits in
+    /// memory runs on it.
+    pub gpu_shared: bool,
+}
+
+/// What `nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits` lists, in MiB: one
+/// line a card. Ollama spreads a model over several cards, so they count together.
+fn nvidia_memory_mb(output: &str) -> u64 {
+    output.lines().filter_map(|line| line.split_whitespace().next()?.trim_end_matches(',').parse::<u64>().ok()).sum()
+}
+
+/// The largest AMD card Linux lists under `drm` (`/sys/class/drm`), in MiB.
+fn amd_memory_mb(drm: &std::path::Path) -> u64 {
+    let Ok(cards) = std::fs::read_dir(drm) else { return 0 };
+    cards
+        .filter_map(|entry| entry.ok())
+        // `card0`, not its outputs (`card0-HDMI-A-1`).
+        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with("card") && !name.contains('-')))
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("device").join("mem_info_vram_total")).ok())
+        .filter_map(|bytes| bytes.trim().parse::<u64>().ok())
+        .map(|bytes| bytes / (1024 * 1024))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The graphics memory a model can use here, and whether it is the computer's own memory.
+/// Measured once: a card does not change while the app runs.
+fn graphics() -> (u64, bool) {
+    static GRAPHICS: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
+    *GRAPHICS.get_or_init(|| {
+        if std::env::consts::OS == "macos" && std::env::consts::ARCH == "aarch64" {
+            return (0, true);
+        }
+        let nvidia = crate::ci::run_with_timeout(
+            std::path::Path::new("nvidia-smi"),
+            &std::env::temp_dir(),
+            &["--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            std::time::Duration::from_secs(4),
+        )
+        .map(|output| nvidia_memory_mb(&output))
+        .unwrap_or(0);
+        let amd = if std::env::consts::OS == "linux" { amd_memory_mb(std::path::Path::new("/sys/class/drm")) } else { 0 };
+        let card = nvidia.max(amd);
+        (if card >= SMALLEST_CARD_MB { card } else { 0 }, false)
+    })
 }
 
 impl Machine {
     pub fn sample() -> Machine {
         let pressure = crate::pressure::sample();
+        let (gpu_memory_mb, gpu_shared) = graphics();
         Machine {
             total_memory_mb: pressure.total_memory_mb,
             available_memory_mb: pressure.available_memory_mb,
             cores: pressure.cores,
+            gpu_memory_mb,
+            gpu_shared,
+        }
+    }
+
+    /// This computer in a few words, for the summary.
+    fn described(&self) -> String {
+        if self.gpu_memory_mb > 0 {
+            format!("{} of memory, {} processor cores, {} of graphics memory", gib(self.total_memory_mb), self.cores, gib(self.gpu_memory_mb))
+        } else if self.gpu_shared {
+            format!("{} of memory shared with its graphics chip, {} processor cores", gib(self.total_memory_mb), self.cores)
+        } else {
+            format!("{} of memory, {} processor cores", gib(self.total_memory_mb), self.cores)
         }
     }
 
@@ -188,15 +253,27 @@ fn candidate(model: &OllamaTagModel, machine: &Machine, council: &[LocalModel], 
     // A computer whose memory could not be read is not one where nothing fits: the model is
     // ranked by what it is, and the reason says the fit is not known.
     let measured = machine.total_memory_mb > 0;
-    if measured && needs_mb > budget {
+    // What fits on the graphics card does not take the computer's memory; a model larger than
+    // the card is split between the two.
+    let card = machine.gpu_memory_mb;
+    let on_card = card > 0 && needs_mb <= card;
+    let room = budget + card;
+    if measured && !on_card && needs_mb > room {
         out.fit = Fit::TooBig;
-        out.why = format!(
-            "Too big for this computer: it needs about {} and {} can be spared of the {} installed.",
-            gib(needs_mb), gib(budget), gib(machine.total_memory_mb)
-        );
+        out.why = if card > 0 {
+            format!(
+                "Too big for this computer: it needs about {}; the graphics card holds {} and {} of memory can be spared.",
+                gib(needs_mb), gib(card), gib(budget)
+            )
+        } else {
+            format!(
+                "Too big for this computer: it needs about {} and {} can be spared of the {} installed.",
+                gib(needs_mb), gib(budget), gib(machine.total_memory_mb)
+            )
+        };
         return out;
     }
-    out.fit = if !measured || needs_mb as f64 <= budget as f64 * COMFORTABLE { Fit::Comfortable } else { Fit::Tight };
+    out.fit = if on_card || !measured || needs_mb as f64 <= room as f64 * COMFORTABLE { Fit::Comfortable } else { Fit::Tight };
     // More parameters answer better, with less gained from each doubling.
     let mut score = (f64::from(parameters_b) + 1.0).log2() * 100.0;
     let mut why = vec![format!("{parameters_b:.1} billion parameters, needs about {}", gib(needs_mb))];
@@ -208,7 +285,9 @@ fn candidate(model: &OllamaTagModel, machine: &Machine, council: &[LocalModel], 
         score *= 0.8;
         why.push("heavily compressed, so less accurate".into());
     }
-    if !measured {
+    if on_card {
+        why.push(format!("fits on the graphics card ({})", gib(card)));
+    } else if !measured {
         why.push("this computer's memory could not be read, so whether it fits is not known".into());
     } else if out.fit == Fit::Tight {
         score *= 0.7;
@@ -216,8 +295,19 @@ fn candidate(model: &OllamaTagModel, machine: &Machine, council: &[LocalModel], 
     } else {
         why.push("fits with room to spare".into());
     }
-    // Without a graphics card a model answers at roughly this pace per core; past it, replies crawl.
-    if f64::from(parameters_b) > machine.cores as f64 * 2.0 {
+    // Without a graphics card a model answers at roughly this pace per core; past it, replies
+    // crawl. A card that holds the whole model, or an Apple chip, takes that work.
+    let heavy = f64::from(parameters_b) > machine.cores as f64 * 2.0;
+    if on_card || machine.gpu_shared {
+        if heavy && machine.gpu_shared {
+            why.push("the Mac's graphics chip runs it".into());
+        }
+    } else if card > 0 {
+        why.push(format!("larger than the graphics card ({}), so part of it runs on the processor", gib(card)));
+        if heavy {
+            score *= 0.8;
+        }
+    } else if heavy {
         score *= 0.6;
         why.push(format!("slow on {} processor cores unless a graphics card helps", machine.cores));
     }
@@ -255,10 +345,7 @@ pub fn rank(models: &[OllamaTagModel], machine: Machine, council: &[LocalModel],
                 (Some(_), false) => "It was added to Consilium but is not in the council.",
                 (None, _) => "It is installed but has never been added to the council.",
             };
-            format!(
-                "{} is the best fit for this computer ({} of memory, {} processor cores). {} {place}",
-                best.model, gib(machine.total_memory_mb), machine.cores, best.why
-            )
+            format!("{} is the best fit for this computer ({}). {} {place}", best.model, machine.described(), best.why)
         }
     };
     Report { machine, budget_mb: machine.budget_mb(), best: best.map(|c| c.model.clone()), unused, candidates, summary }
@@ -364,7 +451,55 @@ mod tests {
     }
 
     fn machine(memory_gb: u64, cores: usize) -> Machine {
-        Machine { total_memory_mb: memory_gb * 1024, available_memory_mb: memory_gb * 512, cores }
+        Machine { total_memory_mb: memory_gb * 1024, available_memory_mb: memory_gb * 512, cores, gpu_memory_mb: 0, gpu_shared: false }
+    }
+
+    #[test]
+    fn a_graphics_card_earns_a_bigger_model_than_memory_and_cores_alone() {
+        // 32 GB and 8 cores alone: the 32-billion model fits in memory but would crawl.
+        assert_eq!(best(32, 8).as_deref(), Some("qwen2.5-coder:14b"));
+        // With a 24 GB card it runs on the card, and the summary says what was measured.
+        let card = Machine { gpu_memory_mb: 24 * 1024, ..machine(32, 8) };
+        let report = rank(&installed(), card, &[], &[]);
+        assert_eq!(report.best.as_deref(), Some("qwen2.5-coder:32b"));
+        let best = &report.candidates[0];
+        assert!(best.fit == Fit::Comfortable && best.why.contains("fits on the graphics card (24.0 GB)") && !best.why.contains("slow on"), "{best:?}");
+        assert!(report.summary.contains("(32.0 GB of memory, 8 processor cores, 24.0 GB of graphics memory)"), "{}", report.summary);
+        // A model larger than the card is split, which is said, and is too big only past both.
+        let roomy = rank(&installed(), Machine { gpu_memory_mb: 24 * 1024, ..machine(64, 8) }, &[], &[]);
+        assert_eq!(roomy.best.as_deref(), Some("qwen2.5-coder:32b"), "what runs wholly on the card beats a bigger model that is split");
+        let seventy = roomy.candidates.iter().find(|c| c.model == "llama3.3:70b").unwrap();
+        assert!(seventy.fit != Fit::TooBig && seventy.why.contains("larger than the graphics card (24.0 GB), so part of it runs on the processor"), "{seventy:?}");
+        let small = rank(&installed(), Machine { gpu_memory_mb: 8 * 1024, ..machine(16, 8) }, &[], &[]);
+        let seventy = small.candidates.iter().find(|c| c.model == "llama3.3:70b").unwrap();
+        assert!(seventy.fit == Fit::TooBig && seventy.why.contains("the graphics card holds 8.0 GB"), "{seventy:?}");
+        // An Apple chip shares the memory: what fits is not marked slow for its core count.
+        let mac = rank(&installed(), Machine { gpu_shared: true, ..machine(64, 10) }, &[], &[]);
+        assert_eq!(mac.best.as_deref(), Some("qwen2.5-coder:32b"));
+        assert!(mac.summary.contains("64.0 GB of memory shared with its graphics chip, 10 processor cores"), "{}", mac.summary);
+        assert!(!mac.candidates[0].why.contains("slow on"), "{:?}", mac.candidates[0]);
+    }
+
+    #[test]
+    fn graphics_memory_is_read_from_what_the_system_reports() {
+        assert_eq!(nvidia_memory_mb("24564\n"), 24564);
+        assert_eq!(nvidia_memory_mb("24564\r\n24564\r\n"), 49128, "two cards hold one model between them");
+        assert_eq!(nvidia_memory_mb("24564 MiB\n"), 24564);
+        assert_eq!(nvidia_memory_mb("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n"), 0);
+        assert_eq!(nvidia_memory_mb(""), 0);
+
+        let drm = std::env::temp_dir().join(format!("consilium-drm-{}", uuid::Uuid::new_v4()));
+        for (card, bytes) in [("card0", "536870912"), ("card1", "17163091968"), ("card1-DP-1", "99999999999999")] {
+            std::fs::create_dir_all(drm.join(card).join("device")).unwrap();
+            std::fs::write(drm.join(card).join("device").join("mem_info_vram_total"), format!("{bytes}\n")).unwrap();
+        }
+        std::fs::create_dir_all(drm.join("card2").join("device")).unwrap();
+        assert_eq!(amd_memory_mb(&drm), 16368, "the largest card, not an output of one");
+        assert_eq!(amd_memory_mb(&drm.join("missing")), 0);
+        let _ = std::fs::remove_dir_all(drm);
+        // Whatever this computer has, sampling it does not fail.
+        let here = Machine::sample();
+        assert!(here.cores >= 1 && !(here.gpu_shared && here.gpu_memory_mb > 0));
     }
 
     fn best(memory_gb: u64, cores: usize) -> Option<String> {
@@ -453,7 +588,7 @@ mod tests {
 
     #[test]
     fn a_computer_whose_memory_cannot_be_read_still_gets_a_ranking() {
-        let report = rank(&installed(), Machine { total_memory_mb: 0, available_memory_mb: 0, cores: 8 }, &[], &[]);
+        let report = rank(&installed(), Machine { total_memory_mb: 0, available_memory_mb: 0, cores: 8, gpu_memory_mb: 0, gpu_shared: false }, &[], &[]);
         let best = report.candidates.iter().find(|c| Some(&c.model) == report.best.as_ref()).expect("a best model");
         assert!(best.fit == Fit::Comfortable && best.why.contains("memory could not be read"), "{best:?}");
         assert!(!report.candidates.iter().any(|c| c.fit == Fit::TooBig), "nothing is ruled out on a number that was never measured");

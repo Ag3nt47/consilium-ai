@@ -1,7 +1,7 @@
 # Toolbox: ready-made tools that come with Consilium
 
 Six ready-made tools: repo state, CI checks, build commands, programs, silenced checks, safe edits.
-Keywords: tool, tools, toolbox, script, helper, status, repo-status, ci-status, project-check, tool-check, cheat-check, edit-file, packaged, ready-made, installed, what can I use
+Keywords: tool, tools, toolbox, script, helper, status, repo-status, ci-status, project-check, tool-check, cheat-check, docs-search, edit-file, hooks-setup, sandbox-run, signature, hook, pre-commit, sandbox, container, packaged, ready-made, installed, what can I use
 
 Each tool is one command. Use it instead of working the same thing out with several commands.
 In this library the commands below are already filled in for your computer: copy them as they
@@ -16,7 +16,10 @@ are.
 | `project-check` | What kind of project this is and its build and test commands | No |
 | `tool-check` | Which developer programs are installed, with versions | No |
 | `cheat-check` | Lines in your change that silence a check: an ignored type error, a skipped test, an empty catch | No |
+| `docs-search` | Where a name is defined in the installed packages, with the line that shows its signature | No |
 | `edit-file` | Replaces one exact piece of text in a file, only if it is found exactly once | Yes: that file |
+| `hooks-setup` | Adds a pre-commit hook that stops a commit holding a key or a silenced check | Yes: the project's pre-commit hook |
+| `sandbox-run` | Runs one command in a container with no network that sees only this folder | Whatever the command changes in this folder |
 
 ```{shell}
 {tool:repo-status}
@@ -38,6 +41,18 @@ are.
 {tool:cheat-check}
 ```
 
+```{shell}
+{tool:docs-search} NAME
+```
+
+```{shell}
+{tool:hooks-setup}
+```
+
+```{shell}
+{tool:sandbox-run} COMMAND
+```
+
 ## When to use which
 
 - New to a project folder: `project-check` once, then you know how to build and test it.
@@ -47,6 +62,17 @@ are.
 - A build or test passes at last, and before you say the work is done: `cheat-check`. `RESULT: CLEAN`
   means nothing in your change silences a check. Anything it lists, fix the fault behind it.
 - Changing a few lines of a file: `edit-file`.
+- About to call a function, class or type from a package and not sure of its name or arguments:
+  `docs-search NAME`. It reads the version that is installed here. `RESULT: NOT FOUND` means the
+  name does not exist in that version, so do not call it. Add a second word to look in one
+  package only: `docs-search lastPage pagerkit`.
+- Once per project, before the first commit: `hooks-setup`. From then on Git itself stops a commit
+  whose staged change holds a key or token, or silences a check. `hooks-setup remove` takes the
+  hook out. It never replaces a hook somebody else wrote.
+- A script or build step you did not write and cannot read fully: `sandbox-run COMMAND`. It runs in
+  a container with no network that sees only this folder. It needs docker or podman and an image
+  that is already on this computer, and never downloads one; when it cannot run it says why and
+  runs nothing. `--net` lets the command reach the network, `--image NAME` picks the image.
 
 ## edit-file
 

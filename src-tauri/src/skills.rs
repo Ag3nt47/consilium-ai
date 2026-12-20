@@ -71,7 +71,8 @@ pub struct Tool {
     pub name: &'static str,
     /// What it is for, as the prompt says it.
     pub does: &'static str,
-    /// It only reads and reports. The one that does not is `edit-file`.
+    /// It only reads and reports. `edit-file` and `hooks-setup` write a file, and `sandbox-run`
+    /// runs the command it is given.
     pub read_only: bool,
     /// Its answer comes from somewhere else and changes by itself (checks still running), so
     /// running it again with nothing changed here is not a repeat.
@@ -100,7 +101,10 @@ pub const TOOLS: &[Tool] = &[
     tool!("project-check", "this project's build and test commands", true, false),
     tool!("tool-check", "which developer programs are installed", true, false),
     tool!("cheat-check", "lines in your change that silence a check instead of fixing it", true, false),
+    tool!("docs-search", "where a name is defined in the installed packages", true, false),
     tool!("edit-file", "replace exact text in a file; how to use it is in kit-toolbox", false, false),
+    tool!("hooks-setup", "add a commit hook that stops keys and silenced checks", false, false),
+    tool!("sandbox-run", "run a command in a container with no network", false, false),
 ];
 const TOOLS_DIR: &str = "tools";
 
@@ -500,7 +504,7 @@ mod tests {
             }
             assert!(tool.does.chars().count() <= 70, "{} is one short line in the prompt", tool.name);
         }
-        assert_eq!(TOOLS.iter().filter(|tool| !tool.read_only).map(|tool| tool.name).collect::<Vec<_>>(), ["edit-file"]);
+        assert_eq!(TOOLS.iter().filter(|tool| !tool.read_only).map(|tool| tool.name).collect::<Vec<_>>(), ["edit-file", "hooks-setup", "sandbox-run"]);
         // The tools folder holds no runbook, so the index is not padded with scripts.
         assert!(index(&d).iter().all(|skill| skill.name.starts_with("kit-") || skill.name == "consilium-known-issues"));
 
@@ -513,7 +517,7 @@ mod tests {
         }
         let windows = for_local(Path::new("C:/Users/me/skills"), &[], "windows", None);
         assert!(windows.contains("```powershell\n& \"C:\\Users\\me\\skills\\tools\\NAME.ps1\"\n```"), "{windows}");
-        assert!(toolbox(unix, "linux").chars().count() < 700, "the toolbox costs a small prompt little");
+        assert!(toolbox(unix, "linux").chars().count() < 900, "the toolbox costs a small prompt little");
 
         // A shipped runbook names a tool by a placeholder; what is written to disk is the command.
         let text = "```{shell}\n{tool:ci-status}\n```\nbash \"{tools}/edit-file.sh\" FILE";
@@ -623,6 +627,76 @@ mod tests {
         let (said, ok) = run_tool(&library, &project, "cheat-check", &["no-such-branch"], "");
         assert!(!ok && said.contains("There is no commit named no-such-branch to compare with."), "{said}");
         std::fs::remove_file(project.join("pager.test.ts")).unwrap();
+        // docs-search reads the installed packages: a definition, a name that is only used, and
+        // one that does not exist in the installed version.
+        let package = project.join("node_modules").join("pagerkit");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("index.d.ts"), "export declare function lastPage(pages: number, size?: number): number;\nexport { firstPage } from './first';\n").unwrap();
+        let (said, ok) = run_tool(&library, &project, "docs-search", &["lastPage"], "");
+        assert!(ok && said.contains("node_modules/pagerkit/index.d.ts:1:") && said.contains("size?: number") && said.contains("RESULT: 1 definition(s) of lastPage"), "{said}");
+        let (said, ok) = run_tool(&library, &project, "docs-search", &["lastPage", "pager"], "");
+        assert!(ok && said.contains("RESULT: 1 definition(s)"), "{said}");
+        let (said, ok) = run_tool(&library, &project, "docs-search", &["firstPage"], "");
+        assert!(ok && said.contains("RESULT: MENTIONED ONLY") && said.contains("index.d.ts:2:"), "{said}");
+        let (said, ok) = run_tool(&library, &project, "docs-search", &["lastPageOrNone"], "");
+        assert!(!ok && said.contains("RESULT: NOT FOUND") && said.contains("do not call it"), "{said}");
+        let (said, ok) = run_tool(&library, &project, "docs-search", &["lastPage", "nosuchpackage"], "");
+        assert!(!ok && said.contains("No installed package here has nosuchpackage in its name."), "{said}");
+        let (said, ok) = run_tool(&library, &project, "docs-search", &[], "");
+        assert!(!ok && said.contains("Usage: docs-search NAME"), "{said}");
+
+        // hooks-setup: after it, a commit that holds a token or silences a check is stopped by
+        // Git itself, and a clean one goes through.
+        std::fs::write(project.join(".gitignore"), "node_modules/\ncrlf.txt\n").unwrap();
+        let (said, ok) = run_tool(&library, &project, "hooks-setup", &[], "");
+        assert!(ok && said.contains("Added the pre-commit hook"), "{said}");
+        let commit = |message: &str| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", message])
+                .current_dir(&project)
+                .output()
+                .unwrap();
+            (format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr)), done.status.success())
+        };
+        // Put together here, so no file in this repository holds anything shaped like a token.
+        let token = format!("gh{}_{}", "p", "a1B2c3D4".repeat(5));
+        std::fs::write(project.join("deploy.sh"), format!("curl -H \"Authorization: token {token}\" https://example.com\n")).unwrap();
+        git(&project, &["add", "-A"]);
+        let (said, ok) = commit("Add deploy");
+        assert!(!ok && said.contains("Commit stopped: the staged change looks like it holds a key or token in:") && said.contains("deploy.sh"), "{said}");
+        assert!(!said.contains(&token), "the token itself is not printed: {said}");
+        std::fs::write(project.join("deploy.sh"), "curl -H \"Authorization: token $DEPLOY_TOKEN\" https://example.com\n").unwrap();
+        std::fs::write(project.join("pager.test.ts"), "// @ts-ignore\nexpect(last(3)).toBe(2);\n").unwrap();
+        git(&project, &["add", "-A"]);
+        let (said, ok) = commit("Add deploy");
+        assert!(!ok && said.contains("silences a TypeScript error") && said.contains("Commit stopped: fix what cheat-check lists above"), "{said}");
+        std::fs::write(project.join("pager.test.ts"), "expect(last(3)).toBe(3);\n").unwrap();
+        git(&project, &["add", "-A"]);
+        let (said, ok) = commit("Add deploy");
+        assert!(ok, "{said}");
+        // Asked twice it writes the same hook; a hook someone else wrote is left alone.
+        let (said, ok) = run_tool(&library, &project, "hooks-setup", &[], "");
+        assert!(ok && said.contains("Added the pre-commit hook"), "{said}");
+        let (said, ok) = run_tool(&library, &project, "hooks-setup", &["remove"], "");
+        assert!(ok && said.contains("Removed the Consilium hook"), "{said}");
+        let hook = project.join(".git").join("hooks").join("pre-commit");
+        assert!(!hook.exists());
+        std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        let (said, ok) = run_tool(&library, &project, "hooks-setup", &[], "");
+        assert!(!ok && said.contains("already has a pre-commit hook that Consilium did not write"), "{said}");
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), "#!/bin/sh\nexit 0\n");
+        let (said, ok) = run_tool(&library, &project, "hooks-setup", &["remove"], "");
+        assert!(ok && said.contains("There is no Consilium hook in this project.") && hook.exists(), "{said}");
+
+        // sandbox-run never runs a command outside a container and never downloads an image:
+        // without a container program, a running one, or the image, it says which and stops.
+        let marker = project.join("ran-outside");
+        let (said, ok) = run_tool(&library, &project, "sandbox-run", &["--image", "consilium-no-such-image:0", "touch", "ran-outside"], "");
+        assert!(!ok && said.contains("so the command was not run"), "{said}");
+        assert!(!marker.exists());
+        let (said, ok) = run_tool(&library, &project, "sandbox-run", &[], "");
+        assert!(!ok && said.contains("Usage: sandbox-run"), "{said}");
+
         // ci-status has no GitHub project here and says so without asking the network anything.
         let (said, ok) = run_tool(&library, &project, "ci-status", &[], "");
         assert!(!ok && (said.contains("not on github.com") || said.contains("gh) is not installed")), "{said}");

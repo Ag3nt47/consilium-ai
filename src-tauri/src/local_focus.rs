@@ -1066,7 +1066,8 @@ fn edits(block: &runcmd::Block) -> bool {
     }
     parsed.pipelines.iter().flatten().any(|words| {
         let (name, args) = program(words);
-        if packaged_tool(&name, &args).is_some_and(|tool| !tool.read_only) {
+        // `sandbox-run` runs a command; the other tools that are not read-only write a file.
+        if packaged_tool(&name, &args).is_some_and(|tool| !tool.read_only && tool.name != "sandbox-run") {
             return true;
         }
         match name.as_str() {

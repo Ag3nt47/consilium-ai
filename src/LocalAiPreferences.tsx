@@ -239,7 +239,12 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
                 </ol>
               )}
               <p className="muted small">
-                An estimate from each model's size against {gigabytes(report.machine.total_memory_mb)} of memory and {report.machine.cores} processor cores. A graphics card is not measured.
+                An estimate from each model's size against {gigabytes(report.machine.total_memory_mb)} of memory and {report.machine.cores} processor cores.{" "}
+                {report.machine.gpu_memory_mb
+                  ? `A graphics card with ${gigabytes(report.machine.gpu_memory_mb)} was found and counted.`
+                  : report.machine.gpu_shared
+                    ? "This Mac's graphics chip shares that memory and was counted."
+                    : "No graphics card was measured: NVIDIA cards are read on every system and AMD cards on Linux."}
               </p>
             </>
           )}

@@ -180,7 +180,7 @@ export interface ScoutCandidate {
 }
 
 export interface ScoutReport {
-  machine: { total_memory_mb: number; available_memory_mb: number; cores: number };
+  machine: { total_memory_mb: number; available_memory_mb: number; cores: number; gpu_memory_mb?: number; gpu_shared?: boolean };
   budget_mb: number;
   candidates: ScoutCandidate[];
   /** The tag of the recommended model, when any installed model can run here. */
