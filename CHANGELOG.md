@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.83
+
+- Fit a local AI's prompt to the window Ollama really loaded it with. Ollama's default is 4,096
+  tokens and it silently drops the start of a longer prompt, which is the instructions; on a long
+  conversation a local model lost its rules. Consilium now reads the window from Ollama and cuts
+  the prompt itself, keeping the rules and the newest part of the conversation. When Consilium
+  starts Ollama itself on a computer with 16 GB or more it asks for 8,192 tokens, unless you set
+  `OLLAMA_CONTEXT_LENGTH` yourself or the graphics memory makes Ollama choose more.
+- A practice run. **Local AIs → Practice run** gives the favourite one small real task in a
+  conversation and folder of its own, with Auto-run on there and the other AIs switched off.
+  **Show the last result** says how it went, the model's window, and what to try.
+- On Windows, a command box whose program failed is now reported as failed. PowerShell ended
+  every script with exit 0, so a failing command read "exit 0, succeeded" and the three-failure
+  hand-over never tripped there.
+- The app's check run no longer holds a check against a local AI when it already failed before
+  the change: the check is run once in a clean copy of the last commit, and an identical failure
+  is named and not counted. Not when the request is to make a check pass. A Node project's copy
+  has no packages, so there an old failure still counts.
+- `page-check` joins the toolbox: it loads one of the project's own pages in an installed Chrome,
+  Edge, Chromium or Brave with no window and reports a blank page, script errors and files that
+  did not load. It opens a file in the project or an address on this computer only.
+- The hand-over log pairs a cloud AI's reply with its hand-over after a restart too.
+
 ## 0.3.82
 
 - Check a local AI's work before it counts as done. In a chat with Auto-run on, when a local

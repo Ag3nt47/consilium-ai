@@ -462,6 +462,9 @@ fn spawn(launcher: &Launcher) -> Result<std::process::Child, String> {
         Launcher::Ollama => {
             let mut c = std::process::Command::new("ollama");
             c.arg("serve");
+            if let Some(window) = crate::ollama::serve_window() {
+                c.env(crate::ollama::WINDOW_VARIABLE, window.to_string());
+            }
             c
         }
     };

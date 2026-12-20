@@ -1130,6 +1130,10 @@ const appApi = {
   setRuleBooksDepth: (depth: RuleBookDepth) => invoke<void>("set_rule_books_depth", { depth }),
   /** Asks the favourite local AI the rule-book check now; returns what Consilium says about its answers. */
   checkRuleBooks: (conversation?: string | null) => invoke<string>("check_rule_books", { conversation }),
+  /** Makes a practice folder with a small task for the local AI `agent`; gives the folder and the request to send. */
+  practiceBegin: (conversation: string, agent: string) => invoke<{ folder: string; request: string }>("practice_begin", { conversation, agent }),
+  /** How the last practice run went, in plain words. */
+  practiceReport: () => invoke<string>("practice_report"),
   localModels: () => invoke<LocalModelConfig[]>("get_local_models"),
   setLocalModelHost: (id: string, host: string | null) =>
     invoke<void>("set_local_model_host", { id, host }),

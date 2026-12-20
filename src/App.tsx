@@ -3408,6 +3408,23 @@ export default function App() {
     setShowLocalAiPreferences(false);
     localAiPreferencesTrigger.current?.focus();
   }
+
+  /** One small real task for a local AI, in a conversation and folder of its own. */
+  async function startPracticeRun(agent: AgentInfo) {
+    const fresh = await api.create();
+    const practice = await api.practiceBegin(fresh.id, agent.id);
+    await api.rename(fresh.id, `Practice run: ${agent.name}`);
+    await api.setWorkspace(fresh.id, practice.folder);
+    // Only the AI on trial answers: a hand-over then names no cloud AI and costs nothing.
+    for (const other of members) {
+      if (other.id !== agent.id) await api.setAiOn(fresh.id, other.id, false);
+    }
+    await api.setChatAutoRun(fresh.id, true);
+    await refreshList();
+    setCurrent(fresh.id);
+    closeLocalAiPreferences();
+    await api.send(fresh.id, practice.request, [agent.id], 1);
+  }
   // AIs switched off in this conversation with the Start/Stop button in their council box.
   const [offHere, setOffHere] = useState<string[]>([]);
   useEffect(() => {
@@ -6000,6 +6017,8 @@ export default function App() {
           onSave={saveLocalAiPreferences}
           onScout={() => api.scoutLocalModels()}
           onAdopt={adoptLocalModel}
+          onPractice={startPracticeRun}
+          onPracticeReport={() => api.practiceReport()}
           onClose={closeLocalAiPreferences}
         />
       )}

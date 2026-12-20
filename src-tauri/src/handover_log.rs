@@ -50,10 +50,42 @@ pub fn path(data: &Path) -> PathBuf {
     data.join("logs").join(FILE)
 }
 
-/// Hand-overs waiting for the cloud AI's reply: (conversation, cloud AI) to the hand-over's id.
-fn pending() -> &'static Mutex<HashMap<(String, String), String>> {
-    static PENDING: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+/// Hand-overs waiting for the cloud AI's reply, per data folder: (conversation, cloud AI) to the
+/// hand-over's id. `None` until the folder's log has been read, which happens once, so a
+/// hand-over made before a restart is still paired with the reply that comes after it.
+type Waiting = HashMap<(String, String), String>;
+
+fn pending() -> &'static Mutex<HashMap<PathBuf, Waiting>> {
+    static PENDING: OnceLock<Mutex<HashMap<PathBuf, Waiting>>> = OnceLock::new();
     PENDING.get_or_init(Default::default)
+}
+
+/// The hand-overs in `data`'s log that were given to a cloud AI and have no resolution yet.
+fn unresolved(data: &Path) -> Waiting {
+    let mut open: HashMap<String, (String, String)> = HashMap::new();
+    for entry in std::fs::read_to_string(path(data)).unwrap_or_default().lines().filter_map(|line| serde_json::from_str::<Entry>(line).ok()) {
+        match entry {
+            Entry::Handover { id, conversation, handed_to: Some(cloud), .. } => {
+                // A later hand-over to the same AI in the same conversation replaces the earlier one.
+                open.retain(|_, key| *key != (conversation.clone(), cloud.clone()));
+                open.insert(id, (conversation, cloud));
+            }
+            Entry::Handover { .. } => {}
+            Entry::Resolution { handover, .. } => {
+                open.remove(&handover);
+            }
+        }
+    }
+    open.into_iter().map(|(id, key)| (key, id)).collect()
+}
+
+/// Runs `with` on the hand-overs waiting in `data`, reading its log first if this is the first use.
+fn waiting<T>(data: &Path, with: impl FnOnce(&mut Waiting) -> T) -> T {
+    let mut all = pending().lock().unwrap();
+    if !all.contains_key(data) {
+        all.insert(data.to_path_buf(), unresolved(data));
+    }
+    with(all.get_mut(data).expect("inserted above"))
 }
 
 /// `text` as it may be written: secrets masked, the home folder shortened, and cut to `max`.
@@ -105,9 +137,11 @@ pub fn record(data: &Path, handover: &Handover) -> Option<String> {
         reason: clean(handover.reason, 400),
         handed_to: handover.handed_to.map(str::to_string),
     };
+    // Read what is already waiting before this entry is written, so it is not counted twice.
+    waiting(data, |_| ());
     append(data, &entry).ok()?;
     if let Some(cloud) = handover.handed_to {
-        pending().lock().unwrap().insert((handover.conversation.to_string(), cloud.to_string()), id.clone());
+        waiting(data, |open| open.insert((handover.conversation.to_string(), cloud.to_string()), id.clone()));
     }
     Some(id)
 }
@@ -118,7 +152,7 @@ pub fn resolve(data: &Path, conversation: &str, by: &str, reply: &str) -> bool {
     if reply.trim().is_empty() {
         return false;
     }
-    let Some(handover) = pending().lock().unwrap().remove(&(conversation.to_string(), by.to_string())) else { return false };
+    let Some(handover) = waiting(data, |open| open.remove(&(conversation.to_string(), by.to_string()))) else { return false };
     let entry = Entry::Resolution { handover, ts: crate::store::now_ms(), by: by.to_string(), reply: clean(reply, REPLY_CHARS) };
     append(data, &entry).is_ok()
 }
@@ -178,6 +212,15 @@ mod tests {
         record(&data, &Handover { conversation: "conv-3", agent: "Qwen", model: "m", request: "r", attempt: "a", reason: "b", handed_to: None }).unwrap();
         assert!(!resolve(&data, "conv-3", "claude", "Late."));
         assert_eq!(entries(&data).len(), 3);
+        // After a restart nothing is held in memory: the log itself says what is still waiting.
+        let before = record(&data, &Handover { conversation: "conv-4", agent: "Qwen", model: "m", request: "r", attempt: "a", reason: "b", handed_to: Some("claude") }).unwrap();
+        record(&data, &Handover { conversation: "conv-5", agent: "Qwen", model: "m", request: "r", attempt: "a", reason: "b", handed_to: Some("gemini") }).unwrap();
+        assert!(resolve(&data, "conv-5", "gemini", "Done before the restart."));
+        pending().lock().unwrap().remove(&data);
+        assert!(!resolve(&data, "conv-5", "gemini", "Already resolved."));
+        assert!(!resolve(&data, "conv-1", "claude", "Resolved long ago."));
+        assert!(resolve(&data, "conv-4", "claude", "Picked up after the restart."));
+        assert!(matches!(entries(&data).last(), Some(Entry::Resolution { handover, .. }) if *handover == before));
         // Long text is cut, so one runaway reply cannot fill the log.
         assert!(clean(&"x".repeat(9_000), ATTEMPT_CHARS).chars().count() <= ATTEMPT_CHARS + 2);
         let _ = std::fs::remove_dir_all(data);

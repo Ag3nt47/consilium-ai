@@ -21,7 +21,7 @@ Keywords: verify, verification, check, gate, test, tests, lint, typecheck, faili
 | 1 | Syntax and types | `tsc --noEmit`, `mypy`, `cargo check`, `go vet` | After every change |
 | 2 | Lint and security | ESLint, Ruff, Clippy, Semgrep, Bandit, Gitleaks | Gate 1 passes |
 | 3 | Targeted tests | Only the tests for the files you changed | Gate 2 passes |
-| 4 | UI check | Open the page headless; check the element, its role and its name | A frontend file changed |
+| 4 | UI check | Open the page headless (`page-check` in the toolbox); check the element, its role and its name | A frontend file changed |
 
 - **Do:** use the project's own commands. The toolbox tool `project-check` finds them; `cheat-check` scans your change for silenced gates.
 - **Don't:** run the whole test suite to check one function; run the test that covers it.

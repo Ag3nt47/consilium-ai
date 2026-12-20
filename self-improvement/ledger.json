@@ -192,12 +192,12 @@
   {
     "id": "work-check-no-baseline",
     "status": "open",
-    "severity": "medium",
+    "severity": "low",
     "source": "local-ai-enforcement",
-    "title": "The app's check run does not compare with the state before the change",
-    "evidence": "work_check::run fails on any failing check, so in a project whose checks already fail every local task is handed over after three failures.",
+    "title": "The check run's baseline does not work for Node projects",
+    "evidence": "Since 0.3.83 a failing check is run in a clean copy of the last commit and an identical failure is not counted. The copy has no node_modules, so a Node project's old failure fails differently there and still counts.",
     "found": "2026-12-20",
-    "fix": "Record which checks fail before the first change of a request and count only new failures; until then .consilium/checks.txt or the setting."
+    "fix": "Give the copy the project's installed packages safely, or record a baseline before the model's first change."
   },
   {
     "id": "new-tools-linux-only",
@@ -211,22 +211,42 @@
   },
   {
     "id": "handover-log-pending-in-memory",
-    "status": "open",
+    "status": "fixed",
     "severity": "low",
     "source": "local-ai-enforcement",
     "title": "A hand-over waiting for its resolution is forgotten on restart",
     "evidence": "handover_log::pending is an in-memory map, so a cloud AI's reply after a restart is not paired and the curation script drops the hand-over as unresolved.",
     "found": "2026-12-20",
-    "fix": "Find the open hand-over in the log file when a cloud AI replies."
+    "fix": "Fixed in 0.3.83: the log is read once per data folder for hand-overs still waiting."
   },
   {
     "id": "windows-command-box-exit-code",
-    "status": "open",
+    "status": "fixed",
     "severity": "medium",
     "source": "local-ai-enforcement",
     "title": "On Windows a command box whose program fails is reported as exit 0, succeeded",
     "evidence": "powershell.exe -File ends with exit 0 unless the script calls exit, so runcmd reports a failing program as a success. Found when the app's check run counted `git no-such-command-consilium` as passed on the Windows runner; the check run now passes the result on (work_check::check_script), ordinary command boxes do not. The retry cap counts failed reports, so it does not trip on Windows.",
     "found": "2026-12-20",
-    "fix": "Give ordinary PowerShell command boxes the last program's exit code as well, after trying multi-line scripts on Windows PowerShell 5.1."
+    "fix": "Fixed in 0.3.83: runcmd::PWSH_RESULT ends a PowerShell box with the result of its last statement; run in Windows PowerShell on the Windows check."
+  },
+  {
+    "id": "ollama-window-per-request",
+    "status": "open",
+    "severity": "medium",
+    "source": "local-ai-enforcement",
+    "title": "Consilium fits the prompt to Ollama's window but cannot ask for a larger one per request",
+    "evidence": "Requests go to Ollama's OpenAI-style endpoint, which takes no num_ctx. A larger window is only asked for when Consilium starts ollama serve itself (OLLAMA_CONTEXT_LENGTH=8192 on 16 GB or more). An Ollama that was already running keeps its 4,096 default, where half of the local instructions are cut.",
+    "found": "2026-12-20",
+    "fix": "Send local Ollama requests to /api/chat with options.num_ctx sized to the computer, after trying it against a real Ollama."
+  },
+  {
+    "id": "web-resource-links-unverified",
+    "status": "open",
+    "severity": "low",
+    "source": "local-ai-enforcement",
+    "title": "Most links in the web-resources runbook are still unverified",
+    "evidence": "Fetch-tested on 2026-12-20: 8 of 50 load, 2 refuse automated fetches, 40 could not be reached from the build sandbox's network.",
+    "found": "2026-12-20",
+    "fix": "Fetch-test them from an unrestricted network and drop the dead ones."
   }
 ]

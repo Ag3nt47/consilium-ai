@@ -27,7 +27,7 @@ const FIT_LABEL: Record<ScoutCandidate["fit"], string> = {
 
 const gigabytes = (mb: number) => `${(mb / 1024).toFixed(1)} GB`;
 
-export function LocalAiPreferences({ agents, favorite, order, customOrder, onSave, onScout, onAdopt, onClose }: {
+export function LocalAiPreferences({ agents, favorite, order, customOrder, onSave, onScout, onAdopt, onPractice, onPracticeReport, onClose }: {
   agents: AgentInfo[];
   favorite: string | null;
   order: string[];
@@ -37,6 +37,10 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
   onScout: () => Promise<ScoutReport>;
   /** Makes an installed model the favourite, adding it to the council if needed. */
   onAdopt: (model: string) => Promise<void>;
+  /** Starts a practice run for this local AI in a new conversation and opens it. */
+  onPractice: (agent: AgentInfo) => Promise<void>;
+  /** How the last practice run went, in plain words. */
+  onPracticeReport: () => Promise<string>;
   onClose: () => void;
 }) {
   const title = useId();
@@ -46,6 +50,33 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
   const [scouting, setScouting] = useState(false);
   const [report, setReport] = useState<ScoutReport | null>(null);
   const ids = agents.map((agent) => agent.id);
+  const [practising, setPractising] = useState(false);
+  const [practiceResult, setPracticeResult] = useState("");
+  // The favourite is the one that takes over, so it is the one worth trying; else the first backup.
+  const practiceAgent = agents.find((agent) => agent.id === favorite) ?? agents[0] ?? null;
+
+  async function practise() {
+    if (!practiceAgent || practising || saving) return;
+    setPractising(true);
+    setError("");
+    try {
+      await onPractice(practiceAgent);
+    } catch (error) {
+      setError(`Couldn't start the practice run: ${error}`);
+      setPractising(false);
+    }
+  }
+
+  async function showPracticeResult() {
+    if (practising) return;
+    setError("");
+    try {
+      setPracticeResult(await onPracticeReport());
+    } catch (error) {
+      setPracticeResult("");
+      setError(`${error}`);
+    }
+  }
 
   async function scout() {
     if (scouting || saving) return;
@@ -248,6 +279,25 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
               </p>
             </>
           )}
+        </div>
+        <div className="local-ai-scout">
+          <div className="local-ai-scout-head">
+            <strong>Practice run</strong>
+            <span className="row">
+              <button type="button" className="btn ghost small-btn" aria-disabled={practising} onClick={() => void showPracticeResult()}>
+                Show the last result
+              </button>
+              <button type="button" className="btn ghost small-btn" aria-disabled={!practiceAgent || practising || saving} onClick={() => void practise()}>
+                {practising ? "Starting…" : practiceAgent ? `Try ${practiceAgent.name}` : "Try a local AI"}
+              </button>
+            </span>
+          </div>
+          <p className="muted small">
+            Gives {practiceAgent ? practiceAgent.name : "a local AI"} one small real task in a new conversation: correct a wrong total in a three-line file, in a
+            practice folder inside Consilium's own data folder. Auto-run is switched on in that conversation, so its commands run by themselves there, and the
+            other AIs are switched off in it. Come back here for the result when it stops.
+          </p>
+          {practiceResult && <pre className="small local-ai-practice-result" role="status">{practiceResult}</pre>}
         </div>
         {error && <p className="error small" role="alert">{error}</p>}
         {saving && <span className="visually-hidden" role="status">Saving local AI preferences…</span>}

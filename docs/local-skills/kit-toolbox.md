@@ -1,7 +1,7 @@
 # Toolbox: ready-made tools that come with Consilium
 
-Six ready-made tools: repo state, CI checks, build commands, programs, silenced checks, safe edits.
-Keywords: tool, tools, toolbox, script, helper, status, repo-status, ci-status, project-check, tool-check, cheat-check, docs-search, edit-file, hooks-setup, sandbox-run, signature, hook, pre-commit, sandbox, container, packaged, ready-made, installed, what can I use
+Ten ready-made tools: repo state, CI, build commands, silenced checks, page check, safe edits.
+Keywords: tool, tools, toolbox, script, helper, status, repo-status, ci-status, project-check, tool-check, cheat-check, docs-search, page-check, edit-file, hooks-setup, sandbox-run, signature, page, browser, blank, render, html, hook, pre-commit, sandbox, container, packaged, ready-made, installed, what can I use
 
 Each tool is one command. Use it instead of working the same thing out with several commands.
 In this library the commands below are already filled in for your computer: copy them as they
@@ -17,6 +17,7 @@ are.
 | `tool-check` | Which developer programs are installed, with versions | No |
 | `cheat-check` | Lines in your change that silence a check: an ignored type error, a skipped test, an empty catch | No |
 | `docs-search` | Where a name is defined in the installed packages, with the line that shows its signature | No |
+| `page-check` | Loads one of this project's pages in a browser with no window: its title, how much text it shows, script errors, files that did not load | No |
 | `edit-file` | Replaces one exact piece of text in a file, only if it is found exactly once | Yes: that file |
 | `hooks-setup` | Adds a pre-commit hook that stops a commit holding a key or a silenced check | Yes: the project's pre-commit hook |
 | `sandbox-run` | Runs one command in a container with no network that sees only this folder | Whatever the command changes in this folder |
@@ -46,6 +47,10 @@ are.
 ```
 
 ```{shell}
+{tool:page-check} FILE.html
+```
+
+```{shell}
 {tool:hooks-setup}
 ```
 
@@ -66,6 +71,12 @@ are.
   `docs-search NAME`. It reads the version that is installed here. `RESULT: NOT FOUND` means the
   name does not exist in that version, so do not call it. Add a second word to look in one
   package only: `docs-search lastPage pagerkit`.
+- You changed a page (HTML, a component, its script or styles) and before you say it works:
+  `page-check FILE.html`, or `page-check http://localhost:PORT/path` when the project's server is
+  running. `Text: none` means the page is blank, which is what a script error leaves behind; the
+  error is listed under it. `RESULT: OK` means it loaded and showed text, not that it looks right.
+  It opens a file here or an address on this computer only, and needs Chrome, Edge, Chromium or
+  Brave; when none is installed it says so.
 - Once per project, before the first commit: `hooks-setup`. From then on Git itself stops a commit
   whose staged change holds a key or token, or silences a check. `hooks-setup remove` takes the
   hook out. It never replaces a hook somebody else wrote.
