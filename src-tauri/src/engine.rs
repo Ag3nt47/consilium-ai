@@ -779,6 +779,7 @@ impl Engine {
     /// `join` and an AI's as `heard`. Otherwise this computer's council members answer it in a
     /// turn of their own, if `may_start` allows (it limits how often AIs alone can start one).
     pub fn from_linked(self: &Arc<Self>, id: &str, event: &Event, may_start: &dyn Fn() -> bool) {
+        crate::schedule_command_reviews(self.clone(), event, false);
         if event.sender == "human" {
             let _ = crate::waiting::clear_conversation(self.store.dir(), id);
         }
@@ -2264,6 +2265,25 @@ don't repeat changes that are already made.",
         let e = self.store.append(conversation, council::CONSILIUM, "system", vec![], text)?;
         self.ui.event(&e);
         Ok(e)
+    }
+
+    /// Records a cloud-supervision result and delivers it to only the requesting local model.
+    pub(crate) fn supervision_note(
+        self: &Arc<Self>, conversation: &str, text: &str, target: &str,
+    ) -> Result<Event, String> {
+        let targets = vec![target.to_string()];
+        let event = self.store.append(conversation, council::CONSILIUM, "system", targets.clone(), text)?;
+        self.ui.event(&event);
+        let mut running = self.running.lock().unwrap();
+        if let Some(active) = running.get(conversation) {
+            let council = active.council.clone();
+            drop(running);
+            council.mentioned(&event, &targets, self.spawn.as_ref());
+            return Ok(event);
+        }
+        let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(event) };
+        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &event), Arc::new(lock), event.seq)?;
+        Ok(event)
     }
 
     /// Keeps this process in step with the other one, until the process ends: joins messages sent

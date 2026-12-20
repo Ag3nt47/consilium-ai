@@ -8,6 +8,7 @@ mod apiagent;
 mod attach;
 mod autocontinue;
 mod completion_audit;
+mod command_supervision;
 mod computer_control;
 mod azure_speech;
 mod bench;
@@ -232,6 +233,7 @@ impl engine::Ui for Window {
         peer_sync::share(e);
         if let Some(state) = self.0.try_state::<AppState>() {
             auto_run_commands(state.engine.clone(), e);
+            schedule_command_reviews(state.engine.clone(), e, false);
         }
     }
     fn turn(&self, t: TurnState) {
@@ -1805,6 +1807,379 @@ async fn run_command(state: State<'_, AppState>, id: String, event_id: String, i
     run_block(state.engine.clone(), &id, &event_id, index).await
 }
 
+/// Applies one structured decision stored in a cloud AI's reply. The caller supplies no reviewer
+/// identity or command text: both are re-read from the conversation journal.
+#[tauri::command]
+async fn supervise_command(
+    state: State<'_, AppState>,
+    id: String,
+    review_event_id: String,
+    source_event_id: String,
+    index: usize,
+    action: command_supervision::Action,
+) -> Result<Option<Event>, String> {
+    supervise_command_inner(
+        state.engine.clone(), &id, &review_event_id, &source_event_id, index, action, false,
+    )
+    .await
+}
+
+fn schedule_command_reviews(engine: Arc<Engine>, event: &Event, recover: bool) {
+    for review in command_supervision::reviews_in(&event.text) {
+        let engine = engine.clone();
+        let conversation = event.conversation.clone();
+        let review_event_id = event.id.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = supervise_command_inner(
+                engine,
+                &conversation,
+                &review_event_id,
+                &review.source_event_id,
+                review.index,
+                review.action,
+                recover,
+            )
+            .await
+            {
+                eprintln!("consilium: cloud command review {review_event_id} was not applied: {error}");
+            }
+        });
+    }
+}
+
+fn supervision_audit(
+    engine: &Arc<Engine>,
+    record: &command_supervision::ClaimRecord,
+    status: command_supervision::AuditStatus,
+    message: String,
+    result_event_id: Option<String>,
+    target: Option<&str>,
+) -> Result<Event, String> {
+    let audit = command_supervision::Audit {
+        version: command_supervision::VERSION,
+        reviewer: record.reviewer.clone(),
+        review_event_id: record.review_event_id.clone(),
+        review_source: record.review_source.clone(),
+        action: record.action,
+        status,
+        conversation: record.conversation.clone(),
+        origin_host: record.origin_host.clone(),
+        source_event_id: record.source_event_id.clone(),
+        source_local_event_id: Some(record.source_local_event_id.clone()),
+        source_sha256: record.source_sha256.clone(),
+        index: record.index,
+        message,
+        result_event_id,
+    };
+    let text = command_supervision::audit_text(&audit)?;
+    match target.filter(|agent| {
+        engine.config.is_member(agent)
+            && !crate::switched::is_off(engine.store.dir(), &record.conversation, agent)
+    }) {
+        Some(agent) => engine.supervision_note(&record.conversation, &text, agent),
+        None => engine.note(&record.conversation, &text),
+    }
+}
+
+fn joined_message(review: &command_supervision::Review, detail: &str) -> String {
+    match (review.message.trim(), detail.trim()) {
+        ("", detail) => detail.to_string(),
+        (message, "") => message.to_string(),
+        (message, detail) => format!("{message} {detail}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise_command_inner(
+    engine: Arc<Engine>,
+    id: &str,
+    review_event_id: &str,
+    source_event_id: &str,
+    index: usize,
+    action: command_supervision::Action,
+    recover: bool,
+) -> Result<Option<Event>, String> {
+    let events = engine.store.load(id)?;
+    let review_event = events
+        .iter()
+        .find(|event| event.id == review_event_id)
+        .ok_or("the cloud review is not in this conversation")?;
+    command_supervision::reviewer_is_current_cloud(
+        review_event,
+        engine.config.is_member(&review_event.sender),
+    )?;
+    let review = command_supervision::matching_review(review_event, source_event_id, index, action)?;
+    let local_node = crate::link_handle().map(|link| link.node_id()).unwrap_or_default();
+    let source = command_supervision::resolve_source(&events, source_event_id, &local_node)
+        .ok_or("the reviewed local AI command is not in this conversation")?;
+    command_supervision::source_is_current_local(
+        source.event,
+        engine.config.is_member(&source.event.sender),
+    )?;
+    let block = command_supervision::inspect_block(source.event, index)?;
+    let review_source = command_supervision::event_source(review_event);
+    let record = command_supervision::ClaimRecord {
+        version: command_supervision::VERSION,
+        conversation: id.to_string(),
+        origin_host: source.origin_host.clone(),
+        source_event_id: source_event_id.to_string(),
+        source_local_event_id: source.event.id.clone(),
+        index,
+        action,
+        reviewer: review_event.sender.clone(),
+        review_event_id: review_event.id.clone(),
+        review_source,
+        source_sha256: command_supervision::source_fingerprint(source.event),
+    };
+
+    match command_supervision::claim_review(&engine.data, &record)? {
+        command_supervision::Claim::New => {}
+        command_supervision::Claim::Existing(_) if !recover => return Ok(None),
+        command_supervision::Claim::Existing(_) => {
+            let already_audited = events.iter().any(|event| {
+                event.sender == council::CONSILIUM
+                    && event.kind == "system"
+                    && event.via.is_none()
+                    && event.source_event.is_none()
+                    && command_supervision::audits_in(&event.text).into_iter().any(|audit| {
+                        audit.review_source == record.review_source
+                            && audit.source_event_id == record.source_event_id
+                            && audit.index == record.index
+                            && audit.action == record.action
+                    })
+            });
+            if already_audited {
+                return Ok(None);
+            }
+            let terminal = action.terminal().then(|| command_supervision::existing_terminal(&engine.data, &record)).transpose()?;
+            let (status, detail, target) = match terminal {
+                Some(Some(saved)) if saved.action == command_supervision::Action::Deny && source.local => (
+                    command_supervision::AuditStatus::Denied,
+                    "Recovered the durable denial after restart; it was not applied again.",
+                    Some(source.event.sender.as_str()),
+                ),
+                Some(Some(saved)) if saved.action == action => (
+                    command_supervision::AuditStatus::Recovered,
+                    "Recovered the durable terminal decision after restart; it was not applied again.",
+                    None,
+                ),
+                Some(Some(_)) => (
+                    command_supervision::AuditStatus::Rejected,
+                    "Another terminal decision already owns this command; this review was not applied.",
+                    None,
+                ),
+                Some(None) => (
+                    command_supervision::AuditStatus::Rejected,
+                    "The review was saved before a terminal decision was claimed; it was not applied after restart.",
+                    None,
+                ),
+                None if !source.local => (
+                    command_supervision::AuditStatus::Forwarded,
+                    "Recovered the review on a linked copy; only the command's originating computer may act on it.",
+                    None,
+                ),
+                None => (
+                    command_supervision::AuditStatus::Recovered,
+                    "Recovered the nonterminal review after restart; it was not applied again.",
+                    None,
+                ),
+            };
+            let note = supervision_audit(
+                &engine,
+                &record,
+                status,
+                joined_message(&review, detail),
+                None,
+                target,
+            )?;
+            return Ok(Some(note));
+        }
+    }
+
+    if !source.local {
+        let note = supervision_audit(
+            &engine,
+            &record,
+            command_supervision::AuditStatus::Forwarded,
+            joined_message(&review, "The authenticated review was recorded here; only the command's originating computer may claim or execute it."),
+            None,
+            None,
+        )?;
+        return Ok(Some(note));
+    }
+
+    match action {
+        command_supervision::Action::Verify => {
+            let eligibility = if crate::runcmd::auto_runnable(&block) {
+                "The stored command passed Consilium's automatic-execution safety check; Execute would still recheck live access and provenance."
+            } else {
+                "The stored command is not eligible for cloud execution; it may still require the human's native Run review."
+            };
+            let note = supervision_audit(
+                &engine,
+                &record,
+                command_supervision::AuditStatus::Verified,
+                joined_message(&review, eligibility),
+                None,
+                None,
+            )?;
+            Ok(Some(note))
+        }
+        command_supervision::Action::Respond => {
+            let note = supervision_audit(
+                &engine,
+                &record,
+                command_supervision::AuditStatus::Responded,
+                review.message,
+                None,
+                Some(&source.event.sender),
+            )?;
+            Ok(Some(note))
+        }
+        command_supervision::Action::Deny | command_supervision::Action::Execute => {
+            match command_supervision::claim_terminal(&engine.data, &record)? {
+                command_supervision::Claim::New => {}
+                command_supervision::Claim::Existing(existing) => {
+                    let note = supervision_audit(
+                        &engine,
+                        &record,
+                        command_supervision::AuditStatus::Rejected,
+                        joined_message(
+                            &review,
+                            &format!(
+                                "The command already has a terminal {:?} decision from {} and was not acted on again.",
+                                existing.action, existing.reviewer
+                            ),
+                        ),
+                        None,
+                        None,
+                    )?;
+                    return Ok(Some(note));
+                }
+            }
+
+            let reject = |reason: String| -> Result<Option<Event>, String> {
+                supervision_audit(
+                    &engine,
+                    &record,
+                    command_supervision::AuditStatus::Rejected,
+                    joined_message(&review, &reason),
+                    None,
+                    Some(&source.event.sender),
+                )
+                .map(Some)
+            };
+
+            // Terminal claims precede these live checks. A downgrade, source change, or stale
+            // request makes this one cloud decision terminally rejected without blocking a later
+            // native human review of the command box.
+            let fresh = match engine.store.load(id) {
+                Ok(events) => events,
+                Err(error) => return reject(format!("The conversation could not be reloaded: {error}")),
+            };
+            let current_review = match fresh.iter().find(|event| event.id == review_event_id) {
+                Some(event) => event,
+                None => return reject("The cloud review disappeared after its terminal claim.".into()),
+            };
+            if let Err(error) = command_supervision::reviewer_is_current_cloud(
+                current_review,
+                engine.config.is_member(&current_review.sender),
+            ) {
+                return reject(error);
+            }
+            if let Err(error) = command_supervision::matching_review(current_review, source_event_id, index, action) {
+                return reject(error);
+            }
+            let current_source = match command_supervision::resolve_source(&fresh, source_event_id, &local_node)
+                .filter(|resolved| resolved.local)
+            {
+                Some(source) => source,
+                None => return reject("The command is no longer on its originating computer.".into()),
+            };
+            if let Err(error) = command_supervision::source_is_current_local(
+                current_source.event,
+                engine.config.is_member(&current_source.event.sender),
+            ) {
+                return reject(error);
+            }
+            if command_supervision::source_fingerprint(current_source.event) != record.source_sha256 {
+                let error = "the reviewed command changed after the cloud decision";
+                let _ = supervision_audit(
+                    &engine,
+                    &record,
+                    command_supervision::AuditStatus::Rejected,
+                    joined_message(&review, error),
+                    None,
+                    Some(&source.event.sender),
+                );
+                return Err(error.into());
+            }
+
+            if action == command_supervision::Action::Deny {
+                if runcmd::handled(&fresh, &current_source.event.id, index)
+                    || runcmd::is_running(&current_source.event.id, index)
+                {
+                    return reject("The command was already run, denied, or is currently running, so the cloud denial was not applied.".into());
+                }
+                if let Err(error) = command_supervision::denial_policy(current_source.event) {
+                    return reject(error);
+                }
+                let note = supervision_audit(
+                    &engine,
+                    &record,
+                    command_supervision::AuditStatus::Denied,
+                    review.message,
+                    None,
+                    Some(&current_source.event.sender),
+                )?;
+                return Ok(Some(note));
+            }
+
+            let current_block = match command_supervision::inspect_block(current_source.event, index) {
+                Ok(block) => block,
+                Err(error) => return reject(error),
+            };
+            if let Err(error) = command_supervision::execution_policy(
+                engine.config.access(&current_source.event.sender),
+                current_source.event,
+                current_review,
+                &current_block,
+                store::now_ms(),
+            ) {
+                return reject(error);
+            }
+
+            let claim = match runcmd::take(&fresh, &current_source.event.id, index) {
+                Ok(claim) => claim,
+                Err(error) => return reject(format!("Execution was not started: {error}")),
+            };
+            if command_supervision::source_fingerprint(&claim.0) != record.source_sha256
+                || !runcmd::auto_runnable(&claim.1)
+            {
+                return reject("The stored command changed or stopped meeting the automatic-execution policy.".into());
+            }
+            let cwd = match command_workspace(&engine, id) {
+                Ok(cwd) => cwd,
+                Err(error) => return reject(format!("Execution was not started: {error}")),
+            };
+            match run_claimed_block(&engine, id, index, claim, &cwd, false).await {
+                Ok(result) => {
+                    let audit = supervision_audit(
+                        &engine,
+                        &record,
+                        command_supervision::AuditStatus::Executed,
+                        review.message,
+                        Some(result.id.clone()),
+                        None,
+                    )?;
+                    Ok(Some(audit))
+                }
+                Err(error) => reject(format!("Execution did not complete: {error}")),
+            }
+        }
+    }
+}
+
 /// Opens the native window picker for one stored request from this computer's AI.
 #[tauri::command]
 async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
@@ -2813,6 +3188,21 @@ pub fn run() {
                 Err(e) => eprintln!("link: {e}"),
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
+            // A crash after a durable cloud decision but before its audit/result is reconciled on
+            // the next start. Normal event delivery uses the same idempotent path without replay.
+            {
+                let engine = app.state::<AppState>().engine.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    for conversation in engine.store.list() {
+                        if let Ok(events) = engine.store.load(&conversation.id) {
+                            for event in events {
+                                schedule_command_reviews(engine.clone(), &event, true);
+                            }
+                        }
+                    }
+                });
+            }
             let deleting = app.state::<AppState>().engine.clone();
             let retract_emitter = app.handle().clone();
             peer_sync::on_retracted(move |id, gone| {
@@ -2998,6 +3388,7 @@ pub fn run() {
             ci_status_of,
             ingest_repo,
             run_command,
+            supervise_command,
             run_computer_control,
             run_edited_command,
             update_available,

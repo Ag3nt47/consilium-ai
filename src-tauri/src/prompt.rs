@@ -1382,6 +1382,7 @@ fn transcript_within(events: &[Event], me: &str, limits: &Limits, handoff: Optio
     }
     out.push_str(&parts.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n"));
     out.push_str(&command_boxes_note(events, me, crate::runcmd::is_running));
+    out.push_str(&crate::command_supervision::for_cloud(events, me));
     out.push_str(&open_requests_note(events, me));
     out.push_str(&format!("{END_MARKER}{} now.", label(me)));
     out

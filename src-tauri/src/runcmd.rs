@@ -116,7 +116,7 @@ pub fn handled(events: &[Event], event_id: &str, index: usize) -> bool {
             .map(|e| (e.sender.as_str(), e.kind.as_str(), e.text.as_str())),
         &r,
         &unknown_outcome_note(event_id, index),
-    )
+    ) || crate::command_supervision::denied_by_cloud(events, event_id, index)
 }
 
 /// Marks a box Consilium found started earlier with no saved result. Its receipt is kept, so it

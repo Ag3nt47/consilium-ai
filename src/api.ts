@@ -345,6 +345,7 @@ export interface ReconnectSyncStatus {
 
 /** How much an AI may do in a conversation's project folder. */
 export type Access = "chat" | "read" | "edit" | "own" | "unrestricted";
+export type CommandSupervisionAction = "verify" | "execute" | "deny" | "respond";
 
 export interface Council {
   members: string[];
@@ -953,6 +954,14 @@ const appApi = {
   linkLanNotes: () => invoke<LanNote[]>("link_lan_notes"),
   linkSendLanNote: (nodeId: string, text: string) => invoke<string>("link_send_lan_note", { nodeId, text }),
   runCommand: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_command", { id, eventId, index }),
+  /** Applies the matching structured action stored in a cloud AI review event. */
+  superviseCommand: (
+    id: string,
+    reviewEventId: string,
+    sourceEventId: string,
+    index: number,
+    action: CommandSupervisionAction,
+  ) => invoke<ChatEvent | null>("supervise_command", { id, reviewEventId, sourceEventId, index, action }),
   /** Opens the native window picker for a stored action. Approval is made in the picker. */
   runComputerControl: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_computer_control", { id, eventId, index }),
   runEditedCommand: (id: string, eventId: string, index: number, editedCode: string) =>
