@@ -3399,6 +3399,9 @@ button.attachment {
   grid-template-rows: 0fr;
   opacity: 0;
   transform: translateY(-3px);
+  transition: none;
+}
+[data-effects="on"]:not([data-performance="eco"]) .chat-card-expansion {
   transition: grid-template-rows 300ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease, transform 260ms ease;
 }
 .chat-card-expansion[data-open="true"] {
@@ -6030,6 +6033,9 @@ button.attachment {
   grid-template-rows: 0fr;
   opacity: 0;
   transform: translateY(-3px);
+  transition: none;
+}
+[data-effects="on"]:not([data-performance="eco"]) .request-tray-expansion {
   transition: grid-template-rows 280ms cubic-bezier(.2, .8, .2, 1), opacity 170ms ease, transform 240ms ease;
 }
 .request-tray-expansion[data-open="true"] {
@@ -7254,14 +7260,20 @@ button.attachment {
 /* Netrunner snaps open in hard steps; Retro '84 glides like a neon tube warming up. */
 [data-theme="netrunner"] { --chooser-line-time: 260ms; --chooser-line-ease: steps(8, end); }
 [data-theme="retro84"] { --chooser-line-time: 380ms; --chooser-line-ease: cubic-bezier(0.3, 0.7, 0.2, 1); }
+@supports selector(details::details-content) {
+  @media (prefers-reduced-motion: reduce) {
+    .command-disclosure::details-content {
+      transition: none !important;
+    }
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) :is(.folder-root, .folder-cascade) > .folder-panel,
   [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) :is(.folder-root, .folder-cascade)::before {
     animation: none;
   }
   .chat-card-expansion,
-  .request-tray-expansion,
-  .command-disclosure::details-content {
+  .request-tray-expansion {
     transition: none !important;
     transform: none !important;
   }
@@ -7296,6 +7308,9 @@ button.attachment {
     block-size: 0;
     opacity: 0;
     overflow: clip;
+    transition: none;
+  }
+  [data-effects="on"]:not([data-performance="eco"]) .command-disclosure::details-content {
     transition: block-size 280ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease,
       content-visibility 280ms allow-discrete;
   }
