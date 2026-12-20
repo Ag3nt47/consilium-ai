@@ -1094,7 +1094,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: local AIs get short instructions built around your request and one retry when a reply wanders; a task beyond one is handed to a cloud AI with a BEYOND line. Local AIs in the Council sidebar ranks the installed models for this computer and marks the favourite with a gold star. Rule books in Settings hold the standards the local AIs work to, and the favourite is checked on them when it comes online. Council members can check, start and clean up local AIs with LOCAL_AI lines. None of this has been tried with a real local model yet, so report what goes wrong.";
+const WHATS_NEW: &str = "What's new: with Auto-run on, Consilium runs a project's checks itself when a local AI says it has finished, and holds done until they pass. Local AIs can work in plan or debug mode (Settings, or start a message with /plan, /debug or /code). AIs keep a project memory in the project's memory folder with MEMORY lines. Commands that drop a database or read a key file now wait for your click. The toolbox gains docs-search, hooks-setup and sandbox-run, and the model scout counts the graphics card. None of this has been tried with a real local model yet, so report what goes wrong.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs

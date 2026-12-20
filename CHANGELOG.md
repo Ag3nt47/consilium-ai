@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.82
 
 - Check a local AI's work before it counts as done. In a chat with Auto-run on, when a local
   model reports its work finished, Consilium runs the project's own checks: a scan for silenced
