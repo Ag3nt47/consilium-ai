@@ -86,6 +86,7 @@ import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
 import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
 import { CardReveal, RevealOnArrival, commandRevealOutcomes, commandRevealReceipt, createCardArrivals, nestedRevealStyle, type CardArrivals, type CommandRevealState } from "./CardReveal";
+import { commandDisclosure } from "./command-disclosure.mjs";
 import { ChatAttachments } from "./ChatAttachments";
 import { ChatQuickHints } from "./ChatQuickHints";
 import { isMaterialLanguage } from "./materials.mjs";
@@ -597,9 +598,10 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
     (original.kind === "message" || original.kind === "error")
     ? fencedBlocks(original.text)[receipt.blockIndex]
     : undefined;
+  const originalShell = originalFence?.closed ? shellName(originalFence.lang) : null;
   const output = receipt ? {
     outcome: receipt.outcome,
-    label: originalFence?.closed && shellName(originalFence.lang) === "PowerShell" ? "PowerShell" : "Command output",
+    label: originalShell ?? "Command output",
     exitCode: receipt.exitCode,
     elapsedSeconds: receipt.elapsedSeconds,
   } : undefined;
@@ -619,21 +621,20 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
             output={commandOutput}
             actions={event.sender === "human" || !fence.closed ? undefined : commands} />;
           const commandKey = `${event.id}#${fi}`;
-          const promptOutcome = event.sender !== "human" && fence.closed &&
-            shellName(fence.lang) === "PowerShell" && !commands?.running.has(commandKey)
-            ? commands?.collapse.prompts.get(commandKey)
-            : undefined;
-          const outputOutcome = commandOutput?.label === "PowerShell" && commands?.collapse.outputs.has(event.id)
-            ? commandOutput.outcome
-            : undefined;
-          const outcome = outputOutcome ?? promptOutcome;
-          if (!outcome) return box;
+          const disclosure = commandDisclosure({
+            promptShell: event.sender !== "human" && fence.closed ? shellName(fence.lang) : null,
+            promptOutcome: commands?.collapse.prompts.get(commandKey),
+            running: commands?.running.has(commandKey),
+            outputShell: commandOutput ? originalShell : null,
+            outputOutcome: commandOutput?.outcome,
+            collapseOutput: commands?.collapse.outputs.has(event.id),
+          });
+          if (!disclosure) return box;
 
-          const label = outputOutcome ? "PowerShell output" : "PowerShell command";
-          const status = outcome === "success" ? "Succeeded" : outcome === "failed" ? "Failed" : "Finished";
+          const status = disclosure.outcome === "success" ? "Succeeded" : disclosure.outcome === "failed" ? "Failed" : "Finished";
           return (
             <details key={i} className="command-disclosure">
-              <summary>{label}<span className="command-disclosure-status">{status}</span></summary>
+              <summary>{disclosure.label}<span className="command-disclosure-status">{status}</span></summary>
               {box}
             </details>
           );
