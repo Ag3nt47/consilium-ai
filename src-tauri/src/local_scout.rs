@@ -106,7 +106,7 @@ pub(crate) fn canonical(tag: &str) -> String {
 }
 
 /// "7.6B" or "494.03M" as billions.
-fn billions(text: &str) -> Option<f32> {
+pub(crate) fn billions(text: &str) -> Option<f32> {
     let text = text.trim().to_lowercase();
     let (number, scale) = match text.chars().last()? {
         'b' => (&text[..text.len() - 1], 1.0),
@@ -144,7 +144,7 @@ fn not_for_chat(model: &OllamaTagModel, size_mb: u64) -> Option<&'static str> {
     None
 }
 
-fn is_coder(name: &str) -> bool {
+pub(crate) fn is_coder(name: &str) -> bool {
     has_any(&name.to_lowercase(), &["coder", "code", "devstral", "starcoder", "codestral", "granite-code"])
 }
 

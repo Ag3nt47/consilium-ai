@@ -1,2 +1,3 @@
 # Scripts that ship inside the app for bash keep Unix line ends on every system that builds it.
 docs/local-skills/tools/*.sh text eol=lf
+docs/rulebooks/*.md text eol=lf

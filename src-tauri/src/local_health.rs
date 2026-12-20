@@ -8,7 +8,7 @@
 //!   other council members see what is wrong and can help.
 //! - Council members act with a line of their own in a reply: `LOCAL_AI: check @id`,
 //!   `LOCAL_AI: start @id`, `LOCAL_AI: force @id` (start even when memory is short),
-//!   `LOCAL_AI: stop @id` and `LOCAL_AI: cleanup`.
+//!   `LOCAL_AI: stop @id`, `LOCAL_AI: rules @id` (the rule-book check) and `LOCAL_AI: cleanup`.
 //! - `cleanup` frees what is safe to free: memory held by local models nobody is using, and
 //!   Consilium's own leftover temporary files. It never closes the person's apps and never deletes
 //!   their files or models; it lists those as commands for the person to approve.
@@ -41,6 +41,8 @@ pub enum Directive {
     Check(String),
     Start { id: String, force: bool },
     Stop(String),
+    /// Ask it the rule-book check (see `rulebooks::confirm`).
+    Rules(String),
     Cleanup,
 }
 
@@ -71,6 +73,7 @@ pub fn directives(reply: &str) -> Vec<Directive> {
             ("start" | "on", Some(id)) => Directive::Start { id, force: false },
             ("force", Some(id)) => Directive::Start { id, force: true },
             ("stop" | "off", Some(id)) => Directive::Stop(id),
+            ("rules" | "rulebooks" | "rule-books", Some(id)) => Directive::Rules(id),
             _ => continue,
         };
         if !out.contains(&directive) && out.len() < MAX_DIRECTIVES {
@@ -668,7 +671,32 @@ pub async fn cleanup(data: &Path, busy: &[String], keep: &[String]) -> Cleaned {
 /// goes first and spares the models the same reply starts, so "force it on, then clean up" does
 /// not switch off what it has just started. `stopped` is asked before each line: after Stop,
 /// nothing more is started or switched off.
-pub async fn act(directives: Vec<Directive>, by: &str, data: &Path, busy: &[String], stopped: &(dyn Fn() -> bool + Send + Sync)) -> Vec<String> {
+/// How a local model answered the rule-book check, as a note.
+async fn rule_book_check(entry: &CustomAi, data: &Path) -> String {
+    let dir = crate::rulebooks::library_dir(data);
+    // Counted as at work, so nothing switches it off between the question and the answer.
+    let _asking = crate::auto_power::global().busy(&entry.id);
+    match crate::rulebooks::confirm(entry, &dir).await {
+        Ok(checked) => checked.note(),
+        Err(why) => format!(
+            "{} could not be asked the rule-book check: {}. `LOCAL_AI: check @{}` says what is wrong with it.",
+            entry.name,
+            why.trim_end_matches('.'),
+            entry.id
+        ),
+    }
+}
+
+/// Carries out `LOCAL_AI:` lines. `favourite` is the favourite local model: when a line switches
+/// it on, it is asked the rule-book check as it comes online.
+pub async fn act(
+    directives: Vec<Directive>,
+    by: &str,
+    data: &Path,
+    busy: &[String],
+    favourite: Option<&str>,
+    stopped: &(dyn Fn() -> bool + Send + Sync),
+) -> Vec<String> {
     let starting: Vec<String> = directives
         .iter()
         .filter_map(|directive| match directive {
@@ -693,6 +721,14 @@ pub async fn act(directives: Vec<Directive>, by: &str, data: &Path, busy: &[Stri
                     found.report(std::env::consts::OS)
                 }
                 Ok(entry) => examine(&entry, data, true).await.report(std::env::consts::OS),
+            },
+            Directive::Rules(id) => match local_entry(&id) {
+                Err(why) => why,
+                // The questions would queue behind the answer it is giving and time out.
+                Ok(entry) if answering(busy, &id) => {
+                    format!("{} is answering right now. Ask for its rule-book check again when it has finished.", entry.name)
+                }
+                Ok(entry) => rule_book_check(&entry, data).await,
             },
             Directive::Stop(id) => match local_entry(&id) {
                 Err(why) => why,
@@ -722,6 +758,12 @@ pub async fn act(directives: Vec<Directive>, by: &str, data: &Path, busy: &[Stri
                         let found = examine(&entry, data, true).await;
                         note.push('\n');
                         note.push_str(&found.report(std::env::consts::OS));
+                        // The favourite shows it has read the rules as it comes online.
+                        let dir = crate::rulebooks::library_dir(data);
+                        if found.runs() && favourite == Some(id.as_str()) && crate::rulebooks::check_due(&dir, &id) {
+                            note.push('\n');
+                            note.push_str(&rule_book_check(&entry, data).await);
+                        }
                     } else if !force && matches!(&result, Ok(report) if report.short_by_mb.is_some()) {
                         note.push_str(&format!(
                             "\n`LOCAL_AI: cleanup` frees memory held by idle local models; `LOCAL_AI: force @{id}` starts it anyway."
@@ -747,7 +789,8 @@ pub fn for_council(locals: &[(String, String)]) -> String {
         "\n\nLOCAL AI CARE\nThe local models in this council ({}) run on this computer and can fail to start or to answer. When that happens \
          Consilium posts a \"Local AI check\" note saying what is wrong and how to fix it: help put it right, then verify. A line of its own in \
          your reply acts: `LOCAL_AI: check @id` tests that the model really answers and posts the result; `LOCAL_AI: start @id` switches it \
-         on; `LOCAL_AI: force @id` starts it even when memory is short; `LOCAL_AI: stop @id` switches it off; `LOCAL_AI: cleanup` frees memory \
+         on; `LOCAL_AI: force @id` starts it even when memory is short; `LOCAL_AI: stop @id` switches it off; `LOCAL_AI: rules @id` asks it the rule-book check and posts \
+         how it answered (the favourite gets it by itself when it comes online); `LOCAL_AI: cleanup` frees memory \
          held by idle local models and removes Consilium's leftover temporary files (it never closes the human's apps or deletes their files or \
          models). Installing software, pulling a model or deleting one changes the human's computer: post the exact command as a command box \
          or install request and say why.",
@@ -790,6 +833,7 @@ mod tests {
             Directive::Stop("phi".into()),
         ], "a few per reply, each once");
         assert_eq!(directives("LOCAL_AI: clean-up"), [Directive::Cleanup]);
+        assert_eq!(directives("LOCAL_AI: rules @qwen"), [Directive::Rules("qwen".into())]);
         // Talking about the lines, or quoting them in a command box, does nothing.
         assert!(directives("You can write `LOCAL_AI: force @qwen` to start it.\n```text\nLOCAL_AI: cleanup\n```\nLOCAL_AI: start\nLOCAL_AI: dance @qwen").is_empty());
     }
@@ -979,10 +1023,12 @@ mod tests {
         let data = std::env::temp_dir().join(format!("consilium-health-act-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&data).unwrap();
         let lines = || vec![Directive::Start { id: "health-test-none".into(), force: true }, Directive::Cleanup];
-        let notes = act(lines(), "GPT", &data, &[], &|| false).await;
+        let notes = act(lines(), "GPT", &data, &[], None, &|| false).await;
         assert_eq!(notes.len(), 2);
         assert!(notes[0].starts_with("GPT asked for a clean-up.\nLocal AI clean-up") && notes[1].contains("@health-test-none is not a local model"), "{notes:?}");
-        assert!(act(lines(), "GPT", &data, &[], &|| true).await.is_empty());
+        assert!(act(lines(), "GPT", &data, &[], None, &|| true).await.is_empty());
+        let asked = act(vec![Directive::Rules("health-test-none".into())], "GPT", &data, &[], None, &|| false).await;
+        assert!(asked[0].contains("@health-test-none is not a local model"), "{asked:?}");
         std::fs::remove_dir_all(data).unwrap();
         // Registry names are compared as Ollama writes them.
         assert!(same_model("qwen2.5-coder", "Qwen2.5-Coder:latest") && same_model("localhost:5000/team/qwen", "localhost:5000/team/qwen:latest"));

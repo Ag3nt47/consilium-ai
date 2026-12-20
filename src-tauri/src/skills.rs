@@ -201,7 +201,7 @@ pub fn index(dir: &Path) -> Vec<Skill> {
     out
 }
 
-fn summary(text: &str) -> String {
+pub(crate) fn summary(text: &str) -> String {
     let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("---"));
     let line = lines()
         .find(|l| !l.starts_with('#'))
@@ -217,7 +217,7 @@ fn summary(text: &str) -> String {
 }
 
 /// The words of a runbook's `Keywords:` line (in its first lines), lower case.
-fn keywords(text: &str) -> Vec<String> {
+pub(crate) fn keywords(text: &str) -> Vec<String> {
     text.lines()
         .take(12)
         .find_map(|line| crate::store::strip_prefix_ignore_ascii_case(line.trim(), "Keywords:"))
@@ -332,6 +332,21 @@ pub fn for_flagship(dir: &Path, locals: &[String]) -> String {
          adding a near-copy. Before debugging Consilium itself, read \
          `consilium-known-issues.md` there: the problems already seen and their fixes.",
         locals.join(", "),
+        dir.display()
+    )
+}
+
+/// The prompt section that gives a cloud AI the same ready-made tools and runbooks.
+pub fn for_cloud(dir: &Path, os: &str) -> String {
+    let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
+    format!(
+        "\n\nCONSILIUM TOOLBOX\nReady-made tools that come with Consilium are yours to run as well: {}. Each prints one \
+         short report: the state of the repository and its branch, the checks on a commit and why one failed, the project's \
+         own build and tests, which tools are installed. Run one as `{}` with its name for NAME; the first lines of each script say how to \
+         call it. The runbooks in {} (`kit-github`, `kit-git`, `kit-run-tests` and the rest) hold the exact commands for \
+         pushing, pulling, branches and pull requests.",
+        names.join(", "),
+        tool_command(dir, os, "NAME").replace('"', "'"),
         dir.display()
     )
 }
