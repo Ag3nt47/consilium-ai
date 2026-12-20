@@ -2904,7 +2904,8 @@ checking what it would remove (list the folder first), so everything else still 
             let reply = match (focus.as_ref(), checked_project.as_deref(), reply) {
                 (Some(focus), Some(project), Ok(first)) if focus.reports_finished(&first.text) => {
                     let checks = crate::work_check::plan(project, std::env::consts::OS, &crate::skills::library_dir(&data));
-                    let verdict = crate::work_check::run(&checks, project, &data.join("run"), std::env::consts::OS, &cancel, |check| {
+                    let compare = !crate::work_check::asks_for_a_passing_check(&focus.task);
+                    let verdict = crate::work_check::run(&checks, project, &data.join("run"), std::env::consts::OS, &cancel, compare, |check| {
                         activity(agents::ActivitySignal {
                             kind: "thinking".into(),
                             label: format!("Checking {}'s work", agent.name),

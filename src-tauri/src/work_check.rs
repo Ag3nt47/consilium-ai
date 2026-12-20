@@ -215,7 +215,17 @@ fn check_script(command: &str, os: &str) -> String {
     .join("\n")
 }
 
-/// Runs `checks` in `workspace` in order and stops at the first failure. `before` is told each
+/// Whether `request` asks for a check to pass (a failing test fixed, the build made green). Then a
+/// check that was failing before the change is the work itself, so it still counts.
+pub fn asks_for_a_passing_check(request: &str) -> bool {
+    let words: Vec<String> = request.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_string).collect();
+    let about_result = ["pass", "passes", "passing", "failing", "fails", "failed", "failure", "failures", "green", "broken", "red"];
+    let checks = ["test", "tests", "build", "check", "checks", "lint", "ci", "typecheck", "compile", "compiles"];
+    words.iter().any(|word| about_result.contains(&word.as_str())) || words.windows(3).any(|near| near[0] == "fix" && near.iter().skip(1).any(|word| checks.contains(&word.as_str())))
+}
+
+/// Runs `checks` in `workspace` in order and stops at the first failure. With `compare`, a check
+/// that fails the same way on the project's last commit is named and not counted. `before` is told each
 /// check as it starts. An error only when the turn was stopped.
 pub async fn run(
     checks: &[Check],
@@ -223,6 +233,7 @@ pub async fn run(
     scratch: &Path,
     os: &str,
     stop: &CancellationToken,
+    compare: bool,
     mut before: impl FnMut(&Check),
 ) -> Result<Verdict, String> {
     let lang = if os == "windows" { "powershell" } else { "bash" };
@@ -251,7 +262,7 @@ pub async fn run(
         } else {
             let evidence = evidence(&outcome.output);
             // The model is answerable for what its change broke, not for what was broken already.
-            if check.kind != "cheats" && failed_before(check, workspace, scratch, os, stop, &evidence).await? {
+            if compare && check.kind != "cheats" && failed_before(check, workspace, scratch, os, stop, &evidence).await? {
                 skipped.push(format!("`{}` ({ALREADY_FAILING})", check.shown));
                 continue;
             }
@@ -586,6 +597,13 @@ mod tests {
         assert_eq!(baseline_copy(project, Path::new("/data/run")), baseline_copy(project, Path::new("/data/run")), "one copy per project");
         assert_ne!(baseline_copy(project, Path::new("/data/run")), baseline_copy(Path::new("/work/blog"), Path::new("/data/run")));
         assert_eq!(baseline_command("npm test", project, "linux"), "npm test", "only a Rust project with a target folder shares it");
+        // A request to make a check pass keeps an old failure counted.
+        for request in ["Fix the failing test in pager.rs", "make the check pass", "Get the build green again", "@Qwen fix the lint", "the upload is broken"] {
+            assert!(asks_for_a_passing_check(request), "{request}");
+        }
+        for request in ["Add a last_page function to pager.rs", "Rename the password field", "Write the README", "fix the typo in the heading"] {
+            assert!(!asks_for_a_passing_check(request), "{request}");
+        }
     }
 
     /// A real Git project and real commands: a check that fails the same way on the last commit
@@ -611,19 +629,21 @@ mod tests {
         let (old_failure, new_failure) = ("git show HEAD:missing.txt", "git diff --exit-code --stat");
 
         std::fs::write(project.join("notes.txt"), "one\ntwo\n").unwrap();
-        match run(&[check(old_failure), check(new_failure)], &project, &run_dir, os, &stop, |_| {}).await.unwrap() {
+        match run(&[check(old_failure), check(new_failure)], &project, &run_dir, os, &stop, true, |_| {}).await.unwrap() {
             Verdict::Failed { check, .. } => assert_eq!(check, new_failure, "the change's own failure still counts"),
             other => panic!("{other:?}"),
         }
-        match run(&[check(old_failure), check("git --version")], &project, &run_dir, os, &stop, |_| {}).await.unwrap() {
+        match run(&[check(old_failure), check("git --version")], &project, &run_dir, os, &stop, true, |_| {}).await.unwrap() {
             Verdict::Passed { ran, skipped, .. } => {
                 assert_eq!(ran, vec!["git --version".to_string()]);
                 assert_eq!(skipped, vec![format!("`{old_failure}` (already failing before this change)")]);
             }
             other => panic!("{other:?}"),
         }
+        // When the request is to make the check pass, the old failure is the work and counts.
+        assert!(matches!(run(&[check(old_failure)], &project, &run_dir, os, &stop, false, |_| {}).await.unwrap(), Verdict::Failed { .. }));
         // With nothing else to run the note still says why nothing was held.
-        let only = run(&[check(old_failure)], &project, &run_dir, os, &stop, |_| {}).await.unwrap();
+        let only = run(&[check(old_failure)], &project, &run_dir, os, &stop, true, |_| {}).await.unwrap();
         let note = passed_note(&only).unwrap();
         assert!(note.starts_with("[Consilium check] passed: nothing new failed (") && note.ends_with("Not counted: `git show HEAD:missing.txt` (already failing before this change)."), "{note}");
         assert_eq!(recorded(&note), vec![Recorded::Passed]);
@@ -635,7 +655,7 @@ mod tests {
         // Outside Git nothing can be compared, so the failure counts.
         let plain = dir.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        assert!(matches!(run(&[check("git no-such-command-consilium")], &plain, &run_dir, os, &stop, |_| {}).await.unwrap(), Verdict::Failed { .. }));
+        assert!(matches!(run(&[check("git no-such-command-consilium")], &plain, &run_dir, os, &stop, true, |_| {}).await.unwrap(), Verdict::Failed { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -675,7 +695,7 @@ mod tests {
         let seen = std::sync::Mutex::new(Vec::new());
 
         let fails = [check("git --version"), check("git no-such-command-consilium"), check("git init never-reached")];
-        let verdict = run(&fails, &dir, &dir.join("scratch"), os, &stop, |check| seen.lock().unwrap().push(check.shown.clone())).await.unwrap();
+        let verdict = run(&fails, &dir, &dir.join("scratch"), os, &stop, true, |check| seen.lock().unwrap().push(check.shown.clone())).await.unwrap();
         match verdict {
             Verdict::Failed { check, evidence } => {
                 assert_eq!(check, "git no-such-command-consilium");
@@ -690,7 +710,7 @@ mod tests {
         let mut slow = check(wait);
         slow.limit = Duration::from_millis(500);
         let mixed = [check("git --version"), slow, check("no-such-program-anywhere --version")];
-        match run(&mixed, &dir, &dir.join("scratch"), os, &stop, |_| {}).await.unwrap() {
+        match run(&mixed, &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await.unwrap() {
             Verdict::Passed { ran, skipped, .. } => {
                 assert_eq!(ran, vec!["git --version".to_string()]);
                 assert_eq!(skipped.len(), 2, "{skipped:?}");
@@ -698,8 +718,8 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(run(&[check("no-such-program-anywhere")], &dir, &dir.join("scratch"), os, &stop, |_| {}).await.unwrap(), Verdict::Nothing);
-        assert_eq!(run(&[], &dir, &dir.join("scratch"), os, &stop, |_| {}).await.unwrap(), Verdict::Nothing);
+        assert_eq!(run(&[check("no-such-program-anywhere")], &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await.unwrap(), Verdict::Nothing);
+        assert_eq!(run(&[], &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await.unwrap(), Verdict::Nothing);
 
         // Stopping the turn stops the check.
         let stopping = stop.clone();
@@ -708,7 +728,7 @@ mod tests {
             stopping.cancel();
         });
         let started = std::time::Instant::now();
-        assert_eq!(run(&[check(wait)], &dir, &dir.join("scratch"), os, &stop, |_| {}).await, Err("stopped".into()));
+        assert_eq!(run(&[check(wait)], &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await, Err("stopped".into()));
         assert!(started.elapsed() < Duration::from_secs(15));
         let _ = std::fs::remove_dir_all(&dir);
     }
