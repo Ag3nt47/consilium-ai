@@ -886,6 +886,11 @@ pub fn check_gave_up(check: &str, times: usize, evidence: &str) -> String {
     )
 }
 
+/// The reason a reply gives on its `BEYOND:` line, if it has one.
+pub fn beyond_reason(reply: &str) -> Option<String> {
+    beyond_in(reply).map(|(_, why)| why)
+}
+
 /// Whether a reply says its task is beyond a local model.
 pub fn says_beyond(reply: &str) -> bool {
     beyond_in(reply).is_some()

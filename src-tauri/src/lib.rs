@@ -39,6 +39,7 @@ mod ui_request;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
 mod materials;
+mod handover_log;
 mod memory;
 mod memory_bank;
 mod modules;
@@ -580,6 +581,11 @@ fn set_auto_run_commands(state: State<AppState>, on: bool) -> Result<(), String>
 #[tauri::command]
 fn set_local_focus(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_focus(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_handover_log(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_handover_log(on).map(|_| ())
 }
 
 #[tauri::command]
@@ -2990,6 +2996,7 @@ pub fn run() {
             set_local_checks,
             set_project_memory,
             set_local_mode,
+            set_handover_log,
             set_auto_install_updates,
             stress_test_link,
             release_check_requested,

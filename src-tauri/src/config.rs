@@ -92,6 +92,10 @@ pub struct Council {
     /// plan (read only) or debug (reproduce before changing). See `local_focus::Mode`.
     #[serde(default)]
     pub local_mode: crate::local_focus::Mode,
+    /// Keep a log of hand-overs from local AIs to cloud AIs for fine-tuning offline (see
+    /// `handover_log`). Off unless the person turns it on.
+    #[serde(default)]
+    pub handover_log: bool,
 }
 
 impl Council {
@@ -134,6 +138,7 @@ impl Default for Council {
             local_checks: true,
             project_memory: true,
             local_mode: crate::local_focus::Mode::Code,
+            handover_log: false,
         }
     }
 }
@@ -365,6 +370,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.local_focus = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_handover_log(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.handover_log = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

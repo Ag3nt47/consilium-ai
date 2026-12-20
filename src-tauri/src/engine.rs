@@ -2600,6 +2600,9 @@ impl council::Host for RealHost {
             .flatten()
             .map(|focus| focus.in_mode(settings.local_mode));
         let continuing = focus.as_ref().is_some_and(crate::local_focus::Focus::continuing);
+        // What a hand-over is logged with, when the person turned the log on.
+        let handover_request = focus.as_ref().filter(|_| settings.handover_log).map(|focus| focus.task.clone());
+        let handover_model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
         let council_members = focused.then(|| members.clone());
         let mut system = if focused {
             crate::local_focus::system(
@@ -2980,6 +2983,17 @@ checking what it would remove (list the folder first), so everything else still 
                     let board = crate::tasks::load(workload_host.store.dir(), &workload_host.conversation);
                     let cloud = workload_host.cloud_helper(members, &|a| agents::installed(a));
                     if let Some(text) = crate::local_focus::hand_over(&reply.text, agent.id, &board, cloud.as_deref(), continuing) {
+                        if let Some(request) = handover_request.as_deref() {
+                            crate::handover_log::record(&data, &crate::handover_log::Handover {
+                                conversation: &workload_host.conversation,
+                                agent: agent.name,
+                                model: handover_model.as_deref().unwrap_or(agent.name),
+                                request,
+                                attempt: &reply.text,
+                                reason: &crate::local_focus::beyond_reason(&reply.text).unwrap_or_default(),
+                                handed_to: cloud.as_deref(),
+                            });
+                        }
                         reply.text = text;
                     }
                 }
@@ -3074,6 +3088,13 @@ checking what it would remove (list the folder first), so everything else still 
         let reply = if agents::is_local(agent) { "" } else { reply };
         let workspace = self.workspace();
         crate::rulebooks::after_reply(&dir, reply, agent.name, workspace.as_deref().map(std::path::Path::new))
+    }
+
+    fn answered(&self, agent: &'static Agent, reply: &str) {
+        // A cloud AI's reply closes the hand-over it was given, when the log is on.
+        if self.config.get().handover_log && !agents::is_local(agent) {
+            crate::handover_log::resolve(&self.data, &self.conversation, agent.id, reply);
+        }
     }
 
     fn project_memory(&self, agent: &'static Agent, reply: &str) -> Option<String> {
@@ -3696,6 +3717,26 @@ mod tests {
                 assert_eq!(board.tasks[0].status, Status::Blocked);
             }
         }
+        // The hand-over log is off unless the person turns it on; on, it holds the request, the
+        // attempt and who took it.
+        let log = crate::handover_log::path(&engine.data);
+        assert!(!log.exists(), "nothing is logged by default");
+        engine.config.set_handover_log(true).unwrap();
+        let (_, _) = ask_local_model(&engine, &conv, "FocusG", vec![beyond, search]).await;
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        match serde_json::from_str::<crate::handover_log::Entry>(logged.trim()).unwrap() {
+            crate::handover_log::Entry::Handover { agent, model, request, attempt, reason, handed_to, .. } => {
+                // A test AI is not in the list of added models, so its name stands in for the model.
+                assert_eq!((agent.as_str(), model.as_str()), ("FocusG", "FocusG"));
+                assert_eq!(request, "Fix the off-by-one error in src/pager.rs so the last page is shown");
+                assert_eq!((attempt.as_str(), reason.as_str()), (beyond, "needs the internet to download the font files"));
+                assert_eq!(handed_to, helper);
+            }
+            other => panic!("{other:?}"),
+        }
+        engine.config.set_handover_log(false).unwrap();
+
         // Only a cloud AI that is in the council, set up here and not switched off in this chat
         // is offered the task; one that can answer now comes before one that is resting.
         assert!(members.iter().any(|id| id == "gpt") && members.iter().any(|id| id == "claude"), "{members:?}");

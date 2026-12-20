@@ -6238,6 +6238,22 @@ export default function App() {
               what is current, and past decisions), and can add what they finished or decided. The files stay in the project, where
               you can read, edit or delete them.
             </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.handover_log ?? false}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setHandoverLog(on).then(() => setCouncil((c) => (c ? { ...c, handover_log: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep a log of hand-overs for fine-tuning
+            </label>
+            <p className="muted small">
+              Off unless you turn it on. When a local AI hands a request to a cloud AI, the request, the local attempt and the cloud
+              AI's next reply are saved to <code>logs/handovers.jsonl</code> in Consilium's data folder, with keys and tokens masked.
+              Nothing is uploaded. <code>scripts/curate-handovers.mjs</code> turns the log into training pairs for you to review.
+            </p>
             <div className="section-label">Rule books</div>
             <p className="muted small">
               The standards your AIs work to: coding, Git and CI, security, UI, verification and more. Local AIs get the core rules with
