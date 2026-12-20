@@ -5,6 +5,7 @@ import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCom
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
 import { CommandEditDialog } from "./CommandEditDialog";
 import { hiddenFromTray } from "./tray-filter.mjs";
+import { SMOOTH_CHAT_FOLLOW_MS, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
@@ -97,7 +98,12 @@ import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
-import { explainabilityRow, cycleWindow } from "./explainability-rows.mjs";
+import {
+  createExplainabilityFeed,
+  explainabilityRow,
+  nextExplainabilityFeed,
+  type ExplainabilityFeedState,
+} from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
   EXPLAINABILITY_SETTLE_MS,
@@ -1125,25 +1131,29 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
           {collapsed ? "▴" : "▾"}
         </button>
       </div>
-      {!collapsed && item.kind === "request" && (
-        <div className="request request-tray-body">
-          <div className="request-tray-text"><span className="request-label">REQUEST:</span> <Inline text={item.text} agents={agents} /></div>
-          <RequestActions
-            key={item.key}
-            answer={answered.get(item.key)}
-            pending={deciding.has(item.key)}
-            onDecide={(ok) => decide(item.key, item.text, item.event.sender, ok)}
-            onAlways={hasExactCommand(item.text) ? () => decide(item.key, item.text, item.event.sender, true, true) : undefined}
-            onRespond={(response) => respond(item.key, item.text, item.event.sender, response)}
-          />
+      <div className="request-tray-expansion" data-open={!collapsed ? "true" : "false"} aria-hidden={collapsed}>
+        <div className="request-tray-expansion-inner" inert={collapsed ? true : undefined}>
+          {item.kind === "request" && (
+            <div className="request request-tray-body">
+              <div className="request-tray-text"><span className="request-label">REQUEST:</span> <Inline text={item.text} agents={agents} /></div>
+              <RequestActions
+                key={item.key}
+                answer={answered.get(item.key)}
+                pending={deciding.has(item.key)}
+                onDecide={(ok) => decide(item.key, item.text, item.event.sender, ok)}
+                onAlways={hasExactCommand(item.text) ? () => decide(item.key, item.text, item.event.sender, true, true) : undefined}
+                onRespond={(response) => respond(item.key, item.text, item.event.sender, response)}
+              />
+            </div>
+          )}
+          {item.kind === "command" && (
+            <RevealOnArrival key={item.key} arrivals={arrivals} eventId={item.event.id} surface={`tray:${item.key}`} enabled={reveal}>
+              {(active) => <TrayCommand item={item} commands={commands} reveal={active} writing={writing} />}
+            </RevealOnArrival>
+          )}
+          {item.kind === "control" && <TrayControl item={item} controls={controls} />}
         </div>
-      )}
-      {!collapsed && item.kind === "command" && (
-        <RevealOnArrival key={item.key} arrivals={arrivals} eventId={item.event.id} surface={`tray:${item.key}`} enabled={reveal}>
-          {(active) => <TrayCommand item={item} commands={commands} reveal={active} writing={writing} />}
-        </RevealOnArrival>
-      )}
-      {!collapsed && item.kind === "control" && <TrayControl item={item} controls={controls} />}
+      </div>
     </div>
   );
 }
@@ -2605,6 +2615,7 @@ export default function App() {
   const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const lastScrollTopRef = useRef(0);
+  const smoothFollowUntilRef = useRef(0);
   const seenCountRef = useRef(0);
   // Set when the human sends from this window, so only their own new message pulls the chat down.
   // Command output, "Approved:" lines and messages from a linked computer are also sent as the
@@ -2617,6 +2628,9 @@ export default function App() {
   usageVisible.current = showUsage;
 
   const adaptiveMode = pressure?.adaptive_mode ?? "balanced";
+  const reducedMotion = typeof window !== "undefined"
+    && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  const smoothChatMotion = chatMotionEnabled(prefs.effects, adaptiveMode, reducedMotion);
   const cardReveal = prefs.effects && adaptiveMode !== "eco";
   const cardWriting = cardReveal && (prefs.theme === "netrunner" || prefs.theme === "retro84");
 
@@ -3157,14 +3171,19 @@ export default function App() {
     if (followRef.current || mine) {
       followRef.current = true;
       setUnseen(0);
-      endRef.current?.scrollIntoView({ behavior: prefs.effects ? "smooth" : "auto" });
+      // An update to an existing event may be streamed text. The resize observer follows that
+      // growth; restarting native smooth scrolling on every chunk makes the chat feel springy.
+      if (shown > 0 || mine) {
+        if (smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+        endRef.current?.scrollIntoView({ behavior: chatScrollBehavior(smoothChatMotion) });
+      }
     } else if (shown > 0) {
       setUnseen((n) => n + shown);
     }
     // While following the newest message, the oldest drawn ones are dropped so the chat stays the
     // same size however long the council runs. A reader who scrolled up keeps what they see.
     setWindowStart((start) => advanceStart(start, events.length, followRef.current));
-  }, [events, prefs.effects]);
+  }, [events, smoothChatMotion]);
 
   // "Show earlier messages" draws more above the view. The view keeps its distance from the end
   // of the list, so the message being read stays where it was.
@@ -3198,17 +3217,25 @@ export default function App() {
     // Scrollbar drags hit the list itself; clicks on message controls (Collapse, Reply) hit children.
     const onPointer = (e: PointerEvent) => { if (e.target === el) mark(); };
     const onKey = (e: KeyboardEvent) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) mark(); };
+    const onClick = (e: MouseEvent) => {
+      if (!followRef.current || !smoothChatMotion || !(e.target instanceof Element)) return;
+      if (e.target.closest("summary, [data-chat-expands]")) {
+        smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+      }
+    };
     el.addEventListener("wheel", onWheel, { passive: true });
     el.addEventListener("touchmove", mark, { passive: true });
     el.addEventListener("pointerdown", onPointer);
     el.addEventListener("keydown", onKey);
+    el.addEventListener("click", onClick);
     return () => {
       el.removeEventListener("wheel", onWheel);
       el.removeEventListener("touchmove", mark);
       el.removeEventListener("pointerdown", onPointer);
       el.removeEventListener("keydown", onKey);
+      el.removeEventListener("click", onClick);
     };
-  }, [current]);
+  }, [current, smoothChatMotion]);
 
   function onMessagesScroll() {
     const el = messagesRef.current;
@@ -3235,8 +3262,9 @@ export default function App() {
     let frame = 0;
     const syncScroll = () => {
       if (!followRef.current) return;
-      el.scrollTop = el.scrollHeight;
-      lastScrollTopRef.current = el.scrollTop;
+      const glide = smoothChatMotion && performance.now() < smoothFollowUntilRef.current;
+      scrollChatToEnd(el, chatScrollBehavior(glide));
+      if (!glide) lastScrollTopRef.current = el.scrollTop;
     };
     const stick = () => {
       if (frame) return;
@@ -3263,12 +3291,13 @@ export default function App() {
       mo.disconnect();
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [current]);
+  }, [current, smoothChatMotion]);
 
   function scrollToLatest() {
     followRef.current = true;
     setUnseen(0);
-    endRef.current?.scrollIntoView({ behavior: prefs.effects ? "smooth" : "auto" });
+    if (smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+    endRef.current?.scrollIntoView({ behavior: chatScrollBehavior(smoothChatMotion) });
   }
 
   useEffect(() => {
@@ -3353,19 +3382,61 @@ export default function App() {
       ...explainabilityRow(task, percent, activity, "Working"),
     })),
   ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.colorLabel) }));
-  // Show at most three AIs at once; when more are active, page through them every few seconds.
-  const [activityStart, setActivityStart] = useState(0);
-  const activityOverflow = activityLines.length > 3;
-  useEffect(() => {
-    if (!activityOverflow) {
-      setActivityStart(0);
-      return;
+  type ActivityFeedRow = (typeof activityLines)[number];
+  const activityListRef = useRef<HTMLDivElement>(null);
+  const activityFollowRef = useRef(true);
+  const activityScrollIntentRef = useRef(0);
+  const lastActivityScrollTopRef = useRef(0);
+  const lastScrolledExplainabilityKeyRef = useRef<string | null>(null);
+  const [activityFeed, setActivityFeed] = useState<ExplainabilityFeedState<ActivityFeedRow>>(() =>
+    createExplainabilityFeed<ActivityFeedRow>(),
+  );
+  useLayoutEffect(() => {
+    activityFollowRef.current = true;
+    lastActivityScrollTopRef.current = 0;
+    lastScrolledExplainabilityKeyRef.current = null;
+    setActivityFeed(createExplainabilityFeed<ActivityFeedRow>());
+  }, [current]);
+  useLayoutEffect(() => {
+    setActivityFeed((prev) => nextExplainabilityFeed(prev, activityLines, hasProgress));
+    if (!hasProgress) {
+      activityFollowRef.current = true;
+      lastActivityScrollTopRef.current = 0;
+      lastScrolledExplainabilityKeyRef.current = null;
     }
-    const timer = window.setInterval(() => setActivityStart((start) => start + 3), 4000);
-    return () => window.clearInterval(timer);
-  }, [activityOverflow]);
-  const shownActivityLines = cycleWindow(activityLines, activityStart, 3);
-  const leadActivityColor = activityLines[0]?.group.color;
+  }, [activityLines, hasProgress]);
+  const shownActivityLines = activityFeed.entries;
+  const latestActivityRow = shownActivityLines[shownActivityLines.length - 1];
+  const latestActivityEntryKey = latestActivityRow?.entryKey ?? null;
+  const smoothExplainability = prefs.effects
+    && adaptiveMode !== "eco"
+    && (typeof window === "undefined" || !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  useLayoutEffect(() => {
+    const el = activityListRef.current;
+    if (!el || !latestActivityEntryKey) return;
+    if (latestActivityEntryKey === lastScrolledExplainabilityKeyRef.current) return;
+    lastScrolledExplainabilityKeyRef.current = latestActivityEntryKey;
+    if (!activityFollowRef.current) return;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: smoothExplainability ? "smooth" : "auto" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    lastActivityScrollTopRef.current = el.scrollTop;
+  }, [latestActivityEntryKey, smoothExplainability]);
+  function onActivityScroll() {
+    const el = activityListRef.current;
+    if (!el) return;
+    const top = el.scrollTop;
+    const nearBottom = el.scrollHeight - top - el.clientHeight <= 4;
+    if (top < lastActivityScrollTopRef.current - 2 && Date.now() - activityScrollIntentRef.current < 400) {
+      activityFollowRef.current = false;
+    } else if (nearBottom) {
+      activityFollowRef.current = true;
+    }
+    lastActivityScrollTopRef.current = top;
+  }
+  const leadActivityColor = latestActivityRow?.group.color ?? activityLines[0]?.group.color;
   const seenByMessage = useMemo(() => receiptsByMessage(events), [events]);
   const latestHumanMessage = useMemo(
     () => events.slice().reverse().find((event) => event.kind === "message" && event.sender === "human") ?? null,
@@ -5585,13 +5656,21 @@ export default function App() {
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
                 <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
-                {activityLines.length > 0 ? (
-                  <div className="activity-lines">
+                {shownActivityLines.length > 0 ? (
+                  <div
+                    ref={activityListRef}
+                    className="activity-lines"
+                    onScroll={onActivityScroll}
+                    onWheel={(e) => { if (e.deltaY < 0) activityScrollIntentRef.current = Date.now(); }}
+                    onTouchMove={() => { activityScrollIntentRef.current = Date.now(); }}
+                    onPointerDown={(e) => { if (e.target === e.currentTarget) activityScrollIntentRef.current = Date.now(); }}
+                    onKeyDown={(e) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) activityScrollIntentRef.current = Date.now(); }}
+                  >
                     {shownActivityLines.map((activity) => {
                       const description = activity.detail ? `${activity.label} · ${activity.detail}` : activity.label;
                       return (
                         <span
-                          key={activity.key}
+                          key={activity.entryKey}
                           className="activity-line"
                           style={{ "--activity": activity.group.color } as CSSProperties}
                           title={`${activity.name} · ${activity.group.label} · ${description}`}

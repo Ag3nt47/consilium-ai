@@ -5,7 +5,7 @@
   --rv-box-delay: 90ms;
   --rv-box-duration: 250ms;
   --rv-content-delay: 160ms;
-  --rv-content-duration: 160ms;
+  --rv-content-duration: 260ms;
   --rv-ease: cubic-bezier(.16, 1, .3, 1);
   --rv-anchor-height: 2px;
   --rv-anchor-radius: 0;
@@ -112,7 +112,7 @@
 }
 
 @keyframes card-content-lock {
-  from { opacity: 0; transform: translateY(2px); }
+  from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: none; }
 }
 
