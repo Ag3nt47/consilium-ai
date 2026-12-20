@@ -113,6 +113,7 @@ mod switched;
 mod hivemind_status;
 mod waiting;
 pub mod wallpaper;
+mod practice;
 mod work_check;
 mod worktree;
 
@@ -1666,6 +1667,27 @@ async fn check_rule_books(state: State<'_, AppState>, conversation: Option<Strin
     Ok(note)
 }
 
+/// Prepares a practice run for the local AI `agent` in `conversation`: a folder of its own with a
+/// three-line task and its check. The window then points the conversation at the folder, turns
+/// Auto-run on and sends the request.
+#[tauri::command]
+fn practice_begin(state: State<AppState>, conversation: String, agent: String) -> Result<practice::Begun, String> {
+    let entry = customai::entry(&agent).filter(|entry| entry.local).ok_or("A practice run is for a local AI in the council.")?;
+    practice::begin(&state.engine.data, std::env::consts::OS, &conversation, &agent, &entry.name)
+}
+
+/// How the last practice run went, in plain words.
+#[tauri::command]
+async fn practice_report(state: State<'_, AppState>) -> Result<String, String> {
+    let latest = practice::latest(&state.engine.data).ok_or("No practice run has been started yet.")?;
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        let events = engine.store.load(&latest.conversation).map_err(|_| "The practice run's conversation is no longer there.".to_string())?;
+        Ok(practice::report(&latest, &events))
+    })
+    .await
+}
+
 /// Turns a local model off and ends the server Consilium started for it.
 #[tauri::command]
 async fn local_power_off(
@@ -2942,6 +2964,8 @@ pub fn run() {
             set_rule_books_audience,
             set_rule_books_depth,
             check_rule_books,
+            practice_begin,
+            practice_report,
             get_local_models,
             set_local_model_host,
             system_pressure,

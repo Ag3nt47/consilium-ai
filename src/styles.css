@@ -3061,6 +3061,12 @@ pre {
   border-top: 1px solid var(--border);
 }
 
+.local-ai-practice-result {
+  margin: 0;
+  white-space: pre-wrap;
+  font-family: inherit;
+}
+
 .local-ai-scout-head {
   display: flex;
   align-items: center;
