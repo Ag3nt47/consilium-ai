@@ -1,6 +1,6 @@
 # Toolbox: ready-made tools that come with Consilium
 
-Ten ready-made tools: repo state, CI checks, build commands, programs, silenced checks, signatures, page check, safe edits, commit hook, sandbox.
+Ten ready-made tools: repo state, CI, build commands, silenced checks, page check, safe edits.
 Keywords: tool, tools, toolbox, script, helper, status, repo-status, ci-status, project-check, tool-check, cheat-check, docs-search, page-check, edit-file, hooks-setup, sandbox-run, signature, page, browser, blank, render, html, hook, pre-commit, sandbox, container, packaged, ready-made, installed, what can I use
 
 Each tool is one command. Use it instead of working the same thing out with several commands.

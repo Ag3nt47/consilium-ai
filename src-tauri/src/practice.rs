@@ -138,6 +138,20 @@ fn inventory(folder: &Path) -> Inventory {
     }
 }
 
+/// What to say about the window the model is loaded with; None when its server does not say.
+pub fn window_line(window: Option<usize>) -> Option<String> {
+    let window = window?;
+    let shown = if window >= 1000 { format!("{},{:03}", window / 1000, window % 1000) } else { window.to_string() };
+    Some(if window <= crate::apiagent::OLLAMA_DEFAULT_WINDOW {
+        format!(
+            "- It is loaded with a {shown}-token window, which is small: Consilium cuts its instructions and the conversation to fit, and that costs focus.              To double it, set {}=8192 before Ollama starts, or raise Context length in the Ollama app's settings.",
+            crate::ollama::WINDOW_VARIABLE
+        )
+    } else {
+        format!("- It is loaded with a {shown}-token window.")
+    })
+}
+
 fn times(count: usize) -> String {
     if count == 1 { "once".into() } else { format!("{count} times") }
 }
@@ -311,6 +325,10 @@ mod tests {
         assert!(report(&latest, &[event("claude", "message", "BEYOND: not mine")]).starts_with("Practice run with Qwen: PASSED"));
 
         std::fs::write(folder.join(FILE), "apples 4\npears 3\nplums 4\ntotal 11\n").unwrap();
+        assert_eq!(window_line(None), None);
+        assert_eq!(window_line(Some(32768)).unwrap(), "- It is loaded with a 32,768-token window.");
+        let small = window_line(Some(4096)).unwrap();
+        assert!(small.starts_with("- It is loaded with a 4,096-token window, which is small") && small.contains("OLLAMA_CONTEXT_LENGTH=8192"), "{small}");
         let bent = report(&latest, &[event("qwen", "message", "Done.")]);
         assert!(bent.starts_with("Practice run with Qwen: NOT DONE\n") && bent.contains("changed the items"), "{bent}");
         let _ = std::fs::remove_dir_all(data);

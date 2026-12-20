@@ -43,7 +43,7 @@ $code = 0
 try {
   $dom = Join-Path $work "dom.html"
   $log = Join-Path $work "log.txt"
-  $list = "--headless --disable-gpu --no-first-run --no-default-browser-check --disable-extensions `"--user-data-dir=$work\profile`" --virtual-time-budget=5000 --enable-logging=stderr --v=0 --dump-dom `"$url`""
+  $list = "--headless --disable-gpu --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-component-update --disable-sync --no-pings `"--user-data-dir=$work\profile`" --virtual-time-budget=5000 --enable-logging=stderr --v=0 --dump-dom `"$url`""
   $run = Start-Process -FilePath $browser -ArgumentList $list -RedirectStandardOutput $dom -RedirectStandardError $log -WindowStyle Hidden -PassThru
   if (-not $run.WaitForExit(45000)) {
     try { $run.Kill() } catch { }

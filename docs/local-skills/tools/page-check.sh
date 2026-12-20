@@ -38,7 +38,7 @@ if [ -z "$browser" ] || [ ! -x "$browser" ]; then
 fi
 work=$(mktemp -d 2>/dev/null || mktemp -d -t page-check)
 trap 'rm -rf "$work"' EXIT # its own temporary folder
-args=(--headless --disable-gpu --no-first-run --no-default-browser-check --disable-extensions --user-data-dir="$work/profile" --virtual-time-budget=5000 --enable-logging=stderr --v=0)
+args=(--headless --disable-gpu --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-component-update --disable-sync --no-pings --user-data-dir="$work/profile" --virtual-time-budget=5000 --enable-logging=stderr --v=0)
 if [ "$(id -u)" = "0" ]; then args+=(--no-sandbox); fi
 "$browser" "${args[@]}" --dump-dom "$url" > "$work/dom.html" 2> "$work/log.txt" & # its own temporary folder
 pid=$!

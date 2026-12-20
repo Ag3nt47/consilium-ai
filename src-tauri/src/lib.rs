@@ -1680,10 +1680,19 @@ fn practice_begin(state: State<AppState>, conversation: String, agent: String) -
 #[tauri::command]
 async fn practice_report(state: State<'_, AppState>) -> Result<String, String> {
     let latest = practice::latest(&state.engine.data).ok_or("No practice run has been started yet.")?;
+    let window = match agents::by_id(&latest.agent).and_then(agents::provider_of) {
+        Some(provider) => apiagent::local_window(provider).await,
+        None => None,
+    };
     let engine = state.engine.clone();
     ui_request::blocking(move || {
         let events = engine.store.load(&latest.conversation).map_err(|_| "The practice run's conversation is no longer there.".to_string())?;
-        Ok(practice::report(&latest, &events))
+        let report = practice::report(&latest, &events);
+        // The window goes before the closing advice, with the other facts.
+        Ok(match (practice::window_line(window), report.rsplit_once('\n')) {
+            (Some(line), Some((facts, advice))) => format!("{facts}\n{line}\n{advice}"),
+            _ => report,
+        })
     })
     .await
 }
