@@ -131,11 +131,18 @@ library on every start, so it is replaced on update. Add new findings to
   folder and the name lower-case letters, digits and hyphens. The note in the conversation says which.
 - **A local AI's commands stop running and a `BEYOND:` line appears.** The same command failed
   three times, so Consilium handed the task over. Code: `local_focus.rs` `RETRY_CAP`, `give_up`.
-- **On Windows a command that failed is reported as "exit 0, succeeded".** `powershell.exe -File`
-  ends with exit 0 unless the script calls `exit`, so a PowerShell command box loses its program's
-  exit code. The app's own check run passes it on (`work_check.rs` `check_script`); ordinary
-  command boxes do not yet, so the three-failure hand-over does not trip on Windows. Until that is
-  fixed, end a command box with `exit $LASTEXITCODE`.
+- **A local AI forgets its instructions in a long conversation.** Ollama loads a model with a
+  4,096-token window by default and drops the start of a longer prompt. Since 0.3.83 Consilium
+  reads the window and cuts the prompt itself, so the rules stay, but a small window still holds
+  little. **Local AIs → Practice run → Show the last result** names the window. To double it, set
+  `OLLAMA_CONTEXT_LENGTH=8192` before Ollama starts, or raise Context length in the Ollama app's
+  settings. Code: `apiagent.rs` `local_window`, `ollama.rs` `serve_window`.
+- **A check is "not counted: already failing before this change".** It fails the same way on the
+  project's last commit, so it is not the local AI's doing. To have it count, ask for it ("make
+  the tests pass"). In a Node project an old failure still counts, because the clean copy has no
+  packages; list the checks that should count in `.consilium/checks.txt`.
+- **`page-check` says no browser was found.** It needs Chrome, Edge, Chromium or Brave. Set
+  `PAGE_CHECK_BROWSER` to the program's full path when it is installed somewhere unusual.
 
 ## Builds, releases, updates
 - **Computers don't auto-update.** The release workflow publishes only when the version in

@@ -622,7 +622,7 @@ mod tests {
         };
         git_in(&["init", "-q"]);
         git_in(&["add", "notes.txt"]);
-        git_in(&["-c", "user.name=Consilium test", "-c", "user.email=test@consilium.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"]);
+        git_in(&["-c", "user.name=Consilium test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"]);
         let stop = CancellationToken::new();
         let check = |command: &str| Check::new("project", command, Duration::from_secs(180));
         // Fails on the last commit and with the change alike; fails only once a file has changed.
