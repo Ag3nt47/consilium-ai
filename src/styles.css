@@ -6293,11 +6293,14 @@ button.attachment {
   flex-shrink: 0;
 }
 .settings-grid {
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
+  min-width: 0;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  grid-template-rows: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: minmax(210px, 1fr);
+  overflow-y: auto;
+  overflow-x: hidden;
   gap: 12px;
 }
 .settings-pane {
@@ -6330,15 +6333,12 @@ button.attachment {
 @media (max-width: 1050px) {
   .settings-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-template-rows: repeat(3, minmax(0, 1fr));
   }
 }
 @media (max-width: 700px) {
   .settings-grid {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: none;
     grid-auto-rows: max-content;
-    overflow-y: auto;
   }
   .settings-pane {
     min-height: 200px;

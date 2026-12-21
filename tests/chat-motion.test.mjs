@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   SMOOTH_CHAT_FOLLOW_MS,
+  chatAtEnd,
   chatMotionEnabled,
   chatScrollBehavior,
   scrollChatToEnd,
@@ -26,6 +27,12 @@ test("scrolling to the end uses the current height and requested behavior", () =
   };
   scrollChatToEnd(element, "smooth");
   assert.deepEqual(calls, [{ top: 840, behavior: "smooth" }]);
+});
+
+test("entry waits until the following transcript reaches its bottom threshold", () => {
+  assert.equal(chatAtEnd({ scrollHeight: 900, scrollTop: 600, clientHeight: 300 }), true);
+  assert.equal(chatAtEnd({ scrollHeight: 900, scrollTop: 596, clientHeight: 300 }), true);
+  assert.equal(chatAtEnd({ scrollHeight: 900, scrollTop: 595, clientHeight: 300 }), false);
 });
 
 test("message and card motion is one-shot and accessibility safe", () => {
