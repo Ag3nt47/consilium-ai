@@ -347,13 +347,15 @@ mod tests {
     fn compact_context_never_splits_a_command_or_repeats_secrets() {
         let value = "x".repeat(290);
         let text = format!("HANDOFF #1\nRemaining steps: Verify the result\nBlocker: {}\nVerification command: check {}\nNext command: run {}\nExpected result: {}\nCompleted work: {}\nEND HANDOFF",
-            ["api", "_key", "=example-value-for-test"].concat(), value, value, value, value);
+            ["api", "_key", "=fixture-value-123", " ", "api", "_key", "=example-value-for-test"].concat(), value, value, value, value);
         let events = [message(1, Some("Test Remote"), &text)];
         let refs = HashMap::from([(1, reference(&events[0], 1).unwrap())]);
         let prompt = for_granted(&refs, &[1], &events);
         assert!(prompt.contains("Remaining steps: Verify the result"));
         assert!(prompt.chars().count() <= MAX_CONTEXT);
-        assert!(!prompt.contains("example-value-for-test"));
+        assert!(!prompt.contains("fixture-value-123"));
+        assert!(prompt.contains("Blocker: api_key=[REDACTED value]"));
+        assert!(prompt.contains("example-value-for-test"));
         assert!(prompt.contains(&format!("Verification command: check {value}")));
         assert!(
             !prompt.contains("Next command:")
