@@ -963,23 +963,22 @@ impl Engine {
         let members = self.config.get().members;
         let mut ready = self.automatic_members(conversation, &members);
         if let Some(link) = crate::link_handle() {
+            let shared_off = crate::switched::shared_off(self.store.dir(), conversation);
             for peer in link.status().peers.into_iter().filter(|peer| peer.connected) {
                 let computer = link.peer_name(&peer.node_id);
                 ready.extend(
                     peer.handshake
                         .into_iter()
-                        .filter(|ai| ai.side == "there")
+                        .filter(|ai| ai.side == "there" && crate::peer_sync::linked_ai_enabled(conversation, &peer.node_id, &ai.ai)
+                            .unwrap_or_else(|| !shared_off.contains(&ai.ai)))
                         .map(move |ai| crate::prompt::handle(&ai.ai, &computer).trim_start_matches('@').to_string()),
                 );
             }
         }
+        // Local physical power and host-only stops were checked for local candidates above;
+        // a similarly named model on a different computer has a separate state.
         let mut seen = HashSet::new();
-        ready.retain(|owner| {
-            seen.insert(owner.clone())
-                && crate::tasks::owner_agent(owner).is_some_and(|agent| {
-                    !crate::switched::is_off(self.store.dir(), conversation, agent)
-                })
-        });
+        ready.retain(|owner| seen.insert(owner.clone()) && crate::tasks::owner_agent(owner).is_some());
         ready
     }
 
@@ -2565,7 +2564,7 @@ don't repeat changes that are already made.",
 
     /// Applies a local or authenticated linked per-chat switch without echoing it back over Link.
     pub(crate) fn apply_chat_switch(self: &Arc<Self>, conversation: &str, agent: &str, on: bool) -> Result<Vec<String>, String> {
-        let now_off = crate::switched::set(self.store.dir(), conversation, agent, on)?;
+        let now_off = crate::switched::set_local(self.store.dir(), conversation, agent, on)?;
         self.chat_switch_changed(conversation, agent, on);
         Ok(now_off)
     }

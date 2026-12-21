@@ -1695,11 +1695,20 @@ impl Sync {
             local
         };
 
-        let was_on = !crate::switched::is_chat_off(self.store.dir(), &local_conv, &payload.agent);
-        crate::switched::set(self.store.dir(), &local_conv, &payload.agent, payload.on)?;
+        let was_on = !crate::switched::shared_off(self.store.dir(), &local_conv).contains(&payload.agent);
+        let now_off = crate::switched::set(self.store.dir(), &local_conv, &payload.agent, payload.on)?;
         if let Some(changed) = self.switch_changed.get() {
-            changed(&local_conv, &payload.agent, payload.on);
+            changed(&local_conv, &payload.agent, !now_off.contains(&payload.agent));
         }
+        // A later legacy switch may supersede the last confirmed host-specific decision on
+        // the computer that sent it. Its old receipt remains in the journal, but its current
+        // per-host state has to be confirmed again. Never discard an outstanding request.
+        let mut mirrors = self.mirrors.lock().unwrap();
+        if let Some(states) = mirrors.linked_switches.get_mut(&local_conv) {
+            states.retain(|state| state.node != packet.node_id || state.agent != payload.agent || state.applied.is_none());
+        }
+        self.save(&mirrors)?;
+        drop(mirrors);
         self.take_control_once(packet)?;
 
         if is_owner {
@@ -1840,7 +1849,7 @@ impl Sync {
         } else {
             let applied = self.switch_member.get().is_some_and(|member| member(&request.agent));
             if applied {
-                crate::switched::set(self.store.dir(), &local, &request.agent, request.on)?;
+                crate::switched::set_targeted(self.store.dir(), &local, &request.agent, request.on)?;
                 if let Some(changed) = self.switch_changed.get() { changed(&local, &request.agent, request.on); }
             }
             let outcome = LinkedSwitchOutcome { request, applied };
@@ -2681,7 +2690,7 @@ impl Sync {
                 continue;
             };
             let mut packets = vec![packet];
-            for agent in crate::switched::off(self.store.dir(), &c.id) {
+            for agent in crate::switched::shared_off(self.store.dir(), &c.id) {
                 packets.push(self.switched_state_packet(c.id.clone(), None, &agent, false)
                     .ok_or_else(|| "cannot encode catch-up switch state".to_string())?);
             }
@@ -3594,7 +3603,7 @@ pub fn share(e: &Event) {
     if let Some(history) = s.history_for(e) {
         let _ = link.send(PacketKind::Chat, history);
         let _ = s.poll_board_sync(link);
-        for agent in crate::switched::off(s.store.dir(), &e.conversation) {
+        for agent in crate::switched::shared_off(s.store.dir(), &e.conversation) {
             if let Some(switched) = s.switched_packet(&e.conversation, &agent, false) {
                 let _ = link.send(PacketKind::Chat, switched);
             }
@@ -3676,6 +3685,19 @@ fn switch_peer_observed(s: &Sync, conversation: &str, peer: &crate::link::PeerVi
 
 pub fn linked_ai_switches(conversation: &str) -> Vec<LinkedSwitchState> {
     SYNC.get().map_or_else(Vec::new, |s| s.linked_switch_states(conversation))
+}
+
+/// A confirmed per-host switch supersedes the chat-wide default for that host. Avoid handing
+/// a new task to a peer while a Stop is outstanding; execution still belongs to the peer.
+pub(crate) fn linked_ai_enabled(conversation: &str, node: &str, agent: &str) -> Option<bool> {
+    let sync = SYNC.get()?;
+    let mirrors = sync.mirrors.lock().unwrap();
+    let state = mirrors.linked_switches.get(conversation)?.iter().find(|state| state.node == node && state.agent == agent)?;
+    match state.applied {
+        Some(true) => Some(state.on),
+        None if !state.on => Some(false),
+        _ => None,
+    }
 }
 
 pub fn set_linked_ai_on(conversation: &str, node: &str, agent: &str, on: bool) -> Result<(), String> {
