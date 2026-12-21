@@ -31,7 +31,8 @@ pub struct Entry {
     pub author_agent: String,
     pub confidence: f64,
     pub source_ref: String,
-    pub timestamp: u64,
+    /// Milliseconds since the epoch, using SQLite's signed INTEGER representation.
+    pub timestamp: i64,
     pub supersedes_id: Option<String>,
     pub pinned: bool,
     pub active: bool,
@@ -279,7 +280,7 @@ impl Bank {
             author_agent: ctx.author.to_owned(),
             confidence: draft.confidence,
             source_ref: source,
-            timestamp: crate::store::now_ms(),
+            timestamp: i64::try_from(crate::store::now_ms()).map_err(err)?,
             supersedes_id: supersedes.map(str::to_owned),
             pinned: draft.pinned || previous.as_ref().is_some_and(|e| e.pinned),
             active: true,
@@ -317,7 +318,12 @@ impl Bank {
     fn audit(db: &Connection, id: &str, action: &str, author: &str) -> Result<(), String> {
         db.execute(
             "INSERT INTO audit(memory_id,action,author,timestamp) VALUES (?1,?2,?3,?4)",
-            params![id, action, author, crate::store::now_ms()],
+            params![
+                id,
+                action,
+                author,
+                i64::try_from(crate::store::now_ms()).map_err(err)?
+            ],
         )
         .map_err(err)?;
         Ok(())
@@ -425,7 +431,7 @@ impl Bank {
 pub struct Audit {
     action: String,
     author: String,
-    timestamp: u64,
+    timestamp: i64,
 }
 
 /// Only the addressed agent's scratchpad and current project's entries are retrieved.
