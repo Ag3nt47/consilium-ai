@@ -891,7 +891,12 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
 /// own power registry. A stale or missing GUI observation never probes a powered-off model.
 pub(crate) async fn status_for_cli(agent: &Agent, member: bool, access: Access, gui_power: Option<&'static str>) -> AgentInfo {
     if let Some(provider) = provider_of(agent).filter(|provider| provider.local && crate::localpower::controlled(agent.id)) {
-        return api_status(agent, provider, member, access, Some(gui_power.unwrap_or("unknown"))).await;
+        // An interactive terminal may own its own running model. Standalone status reads the
+        // GUI's verified observation when the terminal has no such active card.
+        let observed = crate::localpower::state(agent.id)
+            .filter(|state| matches!(*state, "on" | "starting"))
+            .or(gui_power).unwrap_or("unknown");
+        return api_status(agent, provider, member, access, Some(observed)).await;
     }
     status(agent, member, access).await
 }
