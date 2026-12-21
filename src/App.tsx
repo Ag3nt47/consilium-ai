@@ -5661,10 +5661,10 @@ export default function App() {
                         >
                           <span className="visually-hidden">{activity.name} · {description}{activity.percent != null && ` · ${activity.percent}%`}</span>
                           <span className="activity-agent" aria-hidden="true" style={{ color: activity.nameColor }}>{activity.name}</span>
-                          <span aria-hidden="true">·</span>
+                          <span aria-hidden="true">{" · "}</span>
                           <span className="activity-task" aria-hidden="true">
                             <TypedText text={description} enabled />
-                          </span>{activity.percent != null && <span className="activity-percent" aria-hidden="true">{activity.percent}%</span>}
+                          </span>{activity.percent != null && <>{" "}<span className="activity-percent" aria-hidden="true">{activity.percent}%</span></>}
                         </span>
                       );
                     })}

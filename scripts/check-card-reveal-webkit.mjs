@@ -353,8 +353,14 @@ async function checkExplainabilityBounds(page) {
       const entry = expected[index];
       const range = document.createRange();
       range.selectNodeContents(task.querySelector(".typed"));
+      const visual = row.cloneNode(true);
+      visual.querySelectorAll(".visually-hidden").forEach(node => node.remove());
+      const accessible = row.querySelector(":scope > .visually-hidden");
       return {
-        text: row.textContent,
+        text: visual.textContent,
+        accessible: accessible?.textContent,
+        statusRole: row.getAttribute("role"),
+        accessibleClipped: accessible?.getBoundingClientRect().width <= 1 && accessible?.getBoundingClientRect().height <= 1,
         agent: agent.textContent,
         task: task.textContent,
         taskLines: new Set(Array.from(range.getClientRects(), rect => rect.top)).size,
@@ -364,7 +370,7 @@ async function checkExplainabilityBounds(page) {
         expectedTaskColor: paint(row, "color-mix(in srgb, " + entry.color + " 55%, var(--text))"),
       };
     });
-    return { rows, text: region.textContent, chips: region.querySelectorAll(".activity-chip").length };
+    return { rows, text: rows.map(row => row.text).join("\n"), chips: region.querySelectorAll(".activity-chip").length };
   }, activityFixtures);
   assert.equal(explainability.chips, 0, "Explainability uses text rows without pills");
   assert.equal(explainability.rows.length, activityFixtures.length);
@@ -374,6 +380,9 @@ async function checkExplainabilityBounds(page) {
     assert.equal(row.task, "Reported task " + activityDetail);
     assert.equal(row.taskLines, 1, "long task text stays on one visual line");
     assert.equal(row.text, name + " · " + row.task + " " + (completed * 100 / 4) + "%");
+    assert.equal(row.accessible, name + " · " + row.task + " · " + (completed * 100 / 4) + "%");
+    assert.equal(row.statusRole, "status", "the fully written status is announced independently of typing");
+    assert.equal(row.accessibleClipped, true, "assistive status text does not duplicate the visual row");
     assert.equal(explainability.text.split(name).length - 1, 1, "each AI name occurs once");
     assert.equal(explainability.text.split(label).length - 1, 0, "a reported plan task replaces the activity label");
     assert.equal(row.agentColor, row.expectedAgentColor, "name uses its AI identity color");
@@ -404,7 +413,55 @@ async function checkExplainabilityBounds(page) {
     assert.ok(box.left >= bounds.left - 1 && box.right <= bounds.right + 1 && box.scroll <= 1,
       box.name + " stays inside .main " + JSON.stringify({ box, left: bounds.left, right: bounds.right }));
   }
-  return { ...bounds, rows: explainability.rows };
+  const liveRows = await checkCurrentExplainabilityRows(page);
+  return { ...bounds, rows: explainability.rows, liveRows };
+}
+
+async function checkCurrentExplainabilityRows(page) {
+  const updated = "Compile the current change";
+  const agents = [...activityFixtures.map(({ id }) => id), "grok", "deepseek"];
+  await page.evaluate(({ conversation, agents, updated }) => {
+    const fixture = window.cardRevealFixture;
+    fixture.originalActivityRow = document.querySelector(".activity-line");
+    fixture.turnCallback({ conversation, state: "running", agent: "gpt", agents, round: 1, rounds: 2 });
+    const stamp = Date.now() + 1000;
+    for (const id of ["gpt", "grok", "deepseek"]) {
+      fixture.activityCallback({ conversation, agent: id, kind: "running", label: id === "gpt" ? updated : "Running current checks", detail: "", started_at: stamp, updated_at: stamp });
+    }
+  }, { conversation, agents, updated });
+  await page.waitForFunction(({ count, updated }) => document.querySelectorAll(".activity-line").length === count
+    && document.querySelector(".activity-line .activity-task")?.textContent === updated,
+  { count: agents.length, updated });
+  const live = await page.evaluate(() => {
+    const fixture = window.cardRevealFixture;
+    const lines = document.querySelector(".activity-lines");
+    const rows = Array.from(lines.querySelectorAll(".activity-line"));
+    return {
+      stableRow: fixture.originalActivityRow === rows[0],
+      firstTask: rows[0].querySelector(".activity-task").textContent,
+      firstStatus: rows[0].querySelector(".visually-hidden").textContent,
+      count: rows.length,
+      overflow: getComputedStyle(lines).overflowY,
+      scrollHeight: lines.scrollHeight,
+      clientHeight: lines.clientHeight,
+      allVisible: rows.every(row => row.getBoundingClientRect().bottom <= lines.getBoundingClientRect().bottom + 1),
+    };
+  });
+  assert.equal(live.stableRow, true, "current activity replaces its existing worker row");
+  assert.equal(live.firstTask, updated);
+  assert.equal(live.firstStatus, "ChatGPT · " + updated);
+  assert.equal(live.count, agents.length, "there is still one row per active worker");
+  assert.equal(live.overflow, "visible", "the current rows do not scroll");
+  assert.ok(live.scrollHeight <= live.clientHeight + 1 && live.allVisible, "all five workers fit without clipping");
+  await page.evaluate(conversation => {
+    const stamp = Date.now() + 2000;
+    window.cardRevealFixture.activityCallback({ conversation, agent: "claude", kind: "completed", label: "Finished", detail: "", started_at: stamp, updated_at: stamp });
+  }, conversation);
+  await page.waitForFunction(count => document.querySelectorAll(".activity-line").length === count, agents.length - 1);
+  assert.deepEqual(await page.locator(".activity-agent").filter({ hasText: "Claude" }).count(), 0, "a completed worker's row disappears");
+  await page.evaluate(conversation => window.cardRevealFixture.turnCallback({ conversation, state: "idle", agent: null, agents: [], round: 1, rounds: 2 }), conversation);
+  await page.locator(".activity-lines").waitFor({ state: "detached" });
+  return { ...live, completedRowRemoved: true, idlePanelRemoved: true };
 }
 
 async function runCase(origin, theme, reduced, width = 1240) {
@@ -553,9 +610,16 @@ try {
       enforce: "pre",
       transform(source, id) {
         if (!id.replaceAll("\\", "/").endsWith("/src/api.ts")) return;
-        const signature = "export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {";
-        assert.ok(source.includes(signature), "the app exposes the actual event subscription");
-        return source.replace(signature, signature + "\n  const fixture = (window as any).cardRevealFixture;\n  if (fixture) { fixture.callback = fn; return Promise.resolve(() => { if (fixture.callback === fn) fixture.callback = null; }); }\n");
+        const subscriptions = [
+          ["export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {", "callback"],
+          ["export function onActivity(fn: (activity: AgentActivity) => void): Promise<UnlistenFn> {", "activityCallback"],
+          ["export function onTurn(fn: (t: TurnState) => void): Promise<UnlistenFn> {", "turnCallback"],
+        ];
+        for (const [signature, key] of subscriptions) {
+          assert.ok(source.includes(signature), "the app exposes the actual " + key + " subscription");
+          source = source.replace(signature, signature + "\n  const fixture = (window as any).cardRevealFixture;\n  if (fixture) { fixture." + key + " = fn; return Promise.resolve(() => { if (fixture." + key + " === fn) fixture." + key + " = null; }); }\n");
+        }
+        return source;
       },
       configureServer(vite) {
         vite.middlewares.use(async (request, response, next) => {
