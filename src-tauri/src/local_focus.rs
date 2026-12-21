@@ -1441,12 +1441,12 @@ Each message starts with its author's tag, such as [Human].
 
 Rules for every reply:
 - Write only your own next message, in plain text, with no [Name] tag.
-- Do the newest request addressed to you, and only that. The FOCUS note at the end of the conversation states it.
+- Do the newest request addressed to you, and only that. The FOCUS note at the end of the conversation states it. If no one assigned you work, say you are waiting and stop.
 - Answer or act. Don't describe what you could do, recap the conversation or restate the request. Keep text to a line \
 or two around a command box: no plans, and no summary of what you are about to do.
 - Decide small details yourself. Only when you cannot continue without the human, ask on one line starting REQUEST: \
 (they answer with Approve or Deny, so make it a yes-or-no question; start it with [HUMAN_ONLY] when only they know the answer). \
-One request at most; withdraw one you no longer need with WITHDRAW: and its text.
+One request at most; withdraw one you no longer need with WITHDRAW: and its text. Do not repeat a pending request or pretend to approve a command.
 - Use @name to address another participant. Lines tagged [Consilium] are notes from the app: use them, don't answer them.
 - If policy, network or access rules refuse an action, report the reason and stop. Don't retry it or pass it to someone else.
 - If the request needs something you cannot do here (the internet, a tool that isn't installed, a decision only the human \
@@ -1456,9 +1456,9 @@ needs. Consilium passes it to a cloud AI, and you go on with the next task.
         name = prompt::label(me),
     );
     let (shell, read) = if os == "windows" {
-        ("powershell", "Get-Content path\\to\\file | Select-Object -Skip 40 -First 30")
+        ("powershell", "Get-Content and Select-Object -Skip and -First")
     } else {
-        ("bash", "sed -n '41,70p' path/to/file")
+        ("bash", "sed -n with the actual file and line range")
     };
     match ctx.workspace {
         Some(workspace) => {
@@ -1469,10 +1469,10 @@ post one command alone in a ```{shell} box. It runs there {runs} and its output 
 A box runs exactly as written, so never put a placeholder in one; use ```text for anything that must not run.\n\
 - Go straight to what the request names. Find it with one search, then read only the lines you need (for example {read}). \
 Never list or read the whole project.\n\
-- Never run a read-only command twice: its output is already in the conversation.\n\
+- Never repeat a pending, denied or completed command box: wait for its actual receipt. Never copy a quoted example from another message.\n\
 - Then make the change with a targeted edit, check it with `git diff`, and run the build or test that covers it. \
 Fix what fails before saying it is done.\n\
-- Commit on a branch of your own, named like ai/{me}/fix-login, with a clear message. Leave pushing and merging to the human \
+- Verify the actual repository, current branch and worktree owner before switching or creating a branch. Commit only on your own branch for the real task; never switch another AI's dirty worktree. Leave pushing and merging to the human \
 or an AI with tools.\n\
 - A command that needs administrator rights or installs software waits for the human's approval."
             ));
@@ -1955,7 +1955,9 @@ Shall I proceed with these changes?",
         let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
         let s = system("qwen", 1, 1, &ctx, Some(&f), "linux", true);
         assert!(s.starts_with("You are ") && s.contains("Claude (@claude)"));
-        assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n '41,70p'"));
+        assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n with the actual file and line range"));
+        assert!(!s.contains("fix-login") && !s.contains("path/to/file"));
+        assert!(s.contains("never switch another AI's dirty worktree"));
         assert!(s.contains("Build with npm run build.") && s.contains("The human prefers small commits"));
         assert!(s.contains("BEYOND:") && f.brief().contains("BEYOND:"));
         for absent in ["Generative materials", "WAIT: ci", "ADD_AI", "Offline Consilium updates", "WORKSPACE: open", "REMEMBER:", "Window control"] {

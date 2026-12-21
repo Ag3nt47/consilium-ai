@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 pub const CORE: &str = "core";
 /// The rule book a reasoning model gets beside the core one.
 const VERIFY: &str = "verify";
+const QWEN_RELIABILITY: &str = "qwen-reliability";
 const STATE_FILE: &str = "state.json";
 /// The most of the core checklist that goes into a prompt (about 400 tokens).
 const CORE_CHARS: usize = 1_600;
@@ -72,6 +73,7 @@ const BUILT_IN: &[(&str, &str)] = &[
     book!("inference-hardware"),
     book!("memory-bank"),
     book!("product-legal-docs"),
+    book!("qwen-reliability"),
     book!("security"),
     book!("tools-and-mcp"),
     book!("verify"),
@@ -558,7 +560,15 @@ fn read_command(dir: &Path, os: &str) -> String {
     }
 }
 
-/// The part of a local AI's instructions that holds the rules: the core checklist, the checklist
+fn qwen_book<'a>(all: &'a [(Book, String)], model: &str) -> Option<&'a (Book, String)> {
+    if model.to_ascii_lowercase().contains("qwen") {
+        all.iter().find(|(book, _)| book.name == QWEN_RELIABILITY)
+    } else {
+        None
+    }
+}
+
+/// The part of a local AI's instructions that holds the rules: the core checklist, the Qwen checklist, the checklist
 /// of the rule books `request` is about when `model` is big enough for them, and how to read a
 /// whole rule book. Empty when rule books are off.
 pub fn for_local(dir: &Path, os: &str, request: Option<&str>, model: &str) -> String {
@@ -568,7 +578,9 @@ pub fn for_local(dir: &Path, os: &str, request: Option<&str>, model: &str) -> St
     }
     let all: Vec<(Book, String)> = books(dir, &state).into_iter().filter(|(book, _)| book.on).collect();
     let core = all.iter().find(|(book, _)| book.always).map(|(_, text)| fitted(&checklist(text), CORE_CHARS)).unwrap_or_default();
-    let others: Vec<&(Book, String)> = all.iter().filter(|(book, _)| !book.always).collect();
+    let qwen = qwen_book(&all, model);
+    let others: Vec<&(Book, String)> = all.iter()
+        .filter(|(book, _)| !book.always && book.name != QWEN_RELIABILITY).collect();
     let (count, verify_first) = minis(model, state.depth);
     let mut chosen: Vec<&(Book, String)> = Vec::new();
     if count > 0 {
@@ -596,6 +608,15 @@ pub fn for_local(dir: &Path, os: &str, request: Option<&str>, model: &str) -> St
     if !core.is_empty() {
         s.push_str("\n\nRULES (the human's rule books; they hold for everything you write)\n");
         s.push_str(&core);
+    }
+    if let Some((book, text)) = qwen {
+        let rules = fitted(&checklist(text), MINI_CHARS);
+        if !rules.is_empty() {
+            if s.is_empty() {
+                s.push_str("\n\nRULES (the human's rule books; they hold for everything you write)\n");
+            }
+            s.push_str(&format!("Always for Qwen, from the `{}` rule book:\n{rules}", book.name));
+        }
     }
     for (book, text) in &chosen {
         let rules = fitted(&checklist(text), MINI_CHARS);
@@ -915,10 +936,16 @@ pub async fn confirm(entry: &CustomAi, dir: &Path) -> Result<Checked, String> {
     let all: Vec<(Book, String)> = books(dir, &state).into_iter().filter(|(book, _)| book.on).collect();
     let core = all.iter().find(|(book, _)| book.always);
     let others: Vec<String> = all.iter().filter(|(book, _)| !book.always).map(|(book, _)| book.name.clone()).collect();
-    let asked = core.map(|(_, text)| questions(text)).unwrap_or_default();
+    let mut asked = core.map(|(_, text)| questions(text)).unwrap_or_default();
     let mut result = Checked { id: entry.id.clone(), name: entry.name.clone(), others: others.len(), answers: Vec::new() };
     let Some((_, core)) = core.filter(|_| !asked.is_empty()) else { return Ok(result) };
-    let (system, user) = check_prompt(&entry.name, &fitted(&checklist(core), CORE_CHARS), &others, &asked);
+    let mut rules = fitted(&checklist(core), CORE_CHARS);
+    let model = if entry.model.is_empty() { &entry.name } else { &entry.model };
+    if let Some((_, text)) = qwen_book(&all, model) {
+        rules.push_str(&fitted(&checklist(text), MINI_CHARS));
+        asked.extend(questions(text));
+    }
+    let (system, user) = check_prompt(&entry.name, &rules, &others, &asked);
     let mut body = serde_json::json!({
         "messages": [{ "role": "system", "content": system }, { "role": "user", "content": user }],
         "max_tokens": 700,
@@ -1098,7 +1125,8 @@ mod tests {
         assert!(coder.contains("For this request, from the `security` rule book:\n- Queries take parameters"), "{coder}");
         assert_eq!(coder.matches("For this request, from").count(), 1);
         assert!(coder.contains(&format!("```bash\ncat \"{}/NAME.md\"\n```\nRule books: agent-modes, agent-workflow,", dir.display())), "{coder}");
-        assert!(coder.chars().count() < 3_300, "{}", coder.chars().count());
+        assert!(coder.contains("Always for Qwen, from the `qwen-reliability` rule book:"));
+        assert!(coder.chars().count() < 4_300, "{}", coder.chars().count());
 
         let big = for_local(&dir, "linux", Some("Add a React component for the login form with a test"), "qwen2.5-coder:32b");
         assert_eq!(big.matches("For this request, from").count(), 2, "{big}");
@@ -1112,6 +1140,7 @@ mod tests {
         // Nothing to match: the core rules and where the rest are.
         let idle = for_local(&dir, "windows", None, "qwen2.5-coder:7b");
         assert!(!idle.contains("For this request") && idle.contains("```powershell\nGet-Content -Raw \""), "{idle}");
+        assert!(idle.contains("Always for Qwen, from the `qwen-reliability` rule book:"));
         assert!(idle.contains("\\NAME.md\"\n```"));
 
         // A rule book that is switched off reaches nobody, and neither does anything when all are.
@@ -1122,7 +1151,12 @@ mod tests {
         assert!(!for_local(&dir, "linux", Some(request), "phi4-mini:3.8b").contains("RULES"));
         set_depth(&dir, Depth::Core).unwrap();
         set_on(&dir, CORE, true).unwrap();
-        assert!(!for_local(&dir, "linux", Some(request), "qwen2.5-coder:32b").contains("For this request"));
+        let core_qwen = for_local(&dir, "linux", Some(request), "qwen2.5-coder:32b");
+        assert!(!core_qwen.contains("For this request"));
+        assert!(core_qwen.contains("Always for Qwen, from the `qwen-reliability` rule book:"));
+        assert!(!for_local(&dir, "linux", Some("Qwen branch request"), "phi4-mini:3.8b").contains("`qwen-reliability`"));
+        set_on(&dir, QWEN_RELIABILITY, false).unwrap();
+        assert!(!for_local(&dir, "linux", Some(request), "qwen2.5-coder:7b").contains("`qwen-reliability`"));
         set_audience(&dir, Audience::Off).unwrap();
         assert_eq!(for_local(&dir, "linux", Some(request), "qwen2.5-coder:32b"), "");
         assert_eq!(for_cloud(&dir, true), "");
@@ -1281,11 +1315,13 @@ mod tests {
     async fn a_model_coming_online_is_asked_the_check_and_not_again_while_the_rules_stand() {
         let data = tmp();
         let dir = ensure(&data);
-        const GOOD: &str = "1. The human asked for exactly that.\n2. Check with --help.\n3. Environment variable.\n4. The project's rules.\n5. Run the test.";
+        const GOOD: &str = "1. The human asked for exactly that.\n2. Check with --help.\n3. Environment variable.\n4. The project's rules.\n5. Run the test.\n6. Wait, no assigned task.\n7. Wait for the receipt.";
         let id = format!("rules-test-{}", uuid::Uuid::new_v4());
         assert!(check_due(&dir, &id));
         let passed = confirm(&entry(&id, server("200 OK", GOOD).await), &dir).await.unwrap();
-        assert!(passed.passed() && passed.right() == 5 && passed.others == BUILT_IN.len() - 1, "{passed:?}");
+        assert!(passed.passed() && passed.right() == 7 && passed.others == BUILT_IN.len() - 1, "{passed:?}");
+        assert!(passed.answers[5].0.ask.contains("no assigned task"));
+        assert!(passed.answers[6].0.ask.contains("not returned a result"));
         assert!(!check_due(&dir, &id), "it passed on these rules a moment ago");
         // The rules changed, so it is asked again.
         save(&dir, "team-style", "# Team style\n\nOurs.\n", "you").unwrap();

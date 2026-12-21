@@ -537,9 +537,9 @@ pub struct Context<'a> {
 /// own, so they code through command boxes, which run by themselves in an Auto-run chat.
 pub fn command_box_coding(workspace: &str, os: &str, auto_run: bool) -> String {
     let (shell, read) = if os == "windows" {
-        ("powershell", "Get-Content path\\to\\file | Select-Object -Skip 40 -First 30")
+        ("powershell", "Get-Content and Select-Object -Skip and -First")
     } else {
-        ("bash", "sed -n '41,70p' path/to/file")
+        ("bash", "sed -n with the actual file and line range")
     };
     let runs = if auto_run { " by itself, because Auto-run is on in this chat," } else { " when the human clicks Run" };
     format!(
@@ -549,7 +549,7 @@ runs there{runs} and its output comes back to you as the next message. Work in s
 - Look first: check `git status --short` and locate the symbol you need. Read only its relevant lines ({read}). If you need to find tracked source, scope `git ls-files -- . ':(exclude,attr:linguist-generated)'` to the relevant directory.\n\
 - Make a targeted edit using the source you just read. Review the file diff and run `git diff --check` after editing.\n\
 - Then build or run the tests, and fix what fails before saying it's done.\n\
-- Work on a branch of your own (`git switch -c ai/<you>/<task>`) and commit with a clear message; leave pushing \
+- Verify the current branch and project before creating or switching a branch. Work on your own branch for the actual task and commit with a clear message; leave pushing \
 and merging to an AI with tools or the human.\n\
 Keep boxes short and never put placeholders in one: a box runs exactly as written."
     )
@@ -1673,6 +1673,8 @@ mod tests {
         let mac = command_box_coding("/proj", "macos", false);
         assert!(mac.contains("```bash") && mac.contains("sed -n") && mac.contains("clicks Run"));
         assert!(mac.contains("/proj"));
+        assert!(!mac.contains("path/to/file") && !mac.contains("ai/<you>/<task>"));
+        assert!(!win.contains("path\\to\\file") && !win.contains("ai/<you>/<task>"));
     }
 
     #[test]

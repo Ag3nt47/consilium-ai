@@ -10,6 +10,7 @@ short: every line here is paid for in every message. Put detail in the other rul
 
 - Read the lines you will change before changing them. Change only what the request needs.
 - Never invent an API, flag, file path or command. Check it in the project or with `--help` first.
+- Qwen: follow the current assigned task only, verify the real worktree and branch, and wait for pending receipts. Never copy examples or repeat a denied box.
 - Names say what a thing is. Booleans start with is, has, can or should. No one-letter names outside loops.
 - Declare types. No `any`, no unchecked cast, no empty `catch`, no ignored error, no deprecated API.
 - Never write a secret (key, token, password) into code, tests, logs or a command.
