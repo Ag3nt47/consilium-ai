@@ -1,7 +1,7 @@
 export const CARD_WRITING_STEP_MS = 31;
 export const HINT_WRITING_DELAY_MS = 90;
-export const NETRUNNER_LINE_MS = 420;
-export const NETRUNNER_BOX_MS = 380;
+export const NETRUNNER_LINE_MS = 200;
+export const NETRUNNER_BOX_MS = 220;
 export const NETRUNNER_CONTENT_START_MS = NETRUNNER_LINE_MS + NETRUNNER_BOX_MS;
 export const NETRUNNER_REVEAL_ACTIVE_MS = 2400;
 

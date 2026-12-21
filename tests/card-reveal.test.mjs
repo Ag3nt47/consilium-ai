@@ -27,8 +27,8 @@ test("the moving trace keeps its horizontal offset inside the keyframes", () => 
 });
 
 test("Netrunner message and nested card phases are sequential with a two-pixel sweep", () => {
-  assert.match(skins, /:is\(\[data-reveal="message"\], \[data-reveal="command"\], \[data-reveal="module"\]\) \{\s*--rv-anchor-duration: 420ms;\s*--rv-box-delay: var\(--rv-anchor-duration\);\s*--rv-box-duration: 380ms;\s*--rv-content-delay: calc\(var\(--rv-anchor-duration\) \+ var\(--rv-box-duration\)\);\s*--rv-anchor-height: 2px;/);
-  assert.match(skins, /animation: netrunner-box-open var\(--rv-box-duration\) cubic-bezier\(\.25, \.1, \.25, 1\)\s+calc\(var\(--rv-reveal-offset\) \+ var\(--rv-box-delay\)\) backwards/);
+  assert.match(skins, /:is\(\[data-reveal="message"\], \[data-reveal="command"\], \[data-reveal="module"\]\) \{\s*--rv-anchor-duration: 200ms;\s*--rv-box-delay: var\(--rv-anchor-duration\);\s*--rv-box-duration: 220ms;\s*--rv-content-delay: calc\(var\(--rv-anchor-duration\) \+ var\(--rv-box-duration\)\);\s*--rv-anchor-height: 2px;/);
+  assert.match(skins, /animation: netrunner-box-open var\(--rv-box-duration\) cubic-bezier\(\.33, 1, \.68, 1\)\s+calc\(var\(--rv-reveal-offset\) \+ var\(--rv-box-delay\)\) backwards/);
   assert.match(skins, /@keyframes netrunner-box-open\s*\{\s*from \{ clip-path: inset\(0 0 100% 0\); \}\s*to \{ clip-path: inset\(0\); \}/);
   assert.match(skins, /data-reveal-speaker="system"[^\n]*\.reveal-anchor\s*\{[\s\S]*?inline-size: 50%;[\s\S]*?transform-origin: left center;/);
   assert.match(skins, /data-reveal-speaker="system"[^\n]*\.reveal-anchor-opposite\s*\{\s*display: block;[\s\S]*?transform-origin: right center;/);

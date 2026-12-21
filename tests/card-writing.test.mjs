@@ -25,10 +25,10 @@ test("the writing head continues from the previous Unicode-safe prefix as tokens
 });
 
 test("Netrunner text starts only after the line sweep and box expansion, including nested cards", () => {
-  assert.equal(NETRUNNER_CONTENT_START_MS, 800);
-  assert.equal(netrunnerNestedWritingDelay(0), 1600);
-  assert.equal(netrunnerNestedWritingDelay(3), 1672);
-  assert.equal(netrunnerNestedWritingDelay(10), 1720);
+  assert.equal(NETRUNNER_CONTENT_START_MS, 420);
+  assert.equal(netrunnerNestedWritingDelay(0), 840);
+  assert.equal(netrunnerNestedWritingDelay(3), 912);
+  assert.equal(netrunnerNestedWritingDelay(10), 960);
   assert.ok(NETRUNNER_REVEAL_ACTIVE_MS > netrunnerNestedWritingDelay(10) + 18 * CARD_WRITING_STEP_MS,
     "the parent reveal remains active until the last nested writer has finished");
 });
