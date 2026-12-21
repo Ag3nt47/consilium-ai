@@ -40,7 +40,7 @@ test("message and card motion is one-shot and accessibility safe", () => {
   const material = readFileSync(new URL("../src/MaterialCard.tsx", import.meta.url), "utf8");
   const reveal = readFileSync(new URL("../src/card-reveal.css", import.meta.url), "utf8");
   const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  assert.match(app, /if \(shown > 0 \|\| mine\)[\s\S]*?scrollIntoView/);
+  assert.match(app, /if \(shown > 0 \|\| mine\)[\s\S]*?scrollChatToEnd\(messagesRef\.current/);
   assert.match(reveal, /card-content-lock[\s\S]*?translateY\(6px\)/);
   assert.match(styles, /\.request-tray-expansion\s*\{[\s\S]*?grid-template-rows: 0fr/);
   assert.match(styles, /\.chat-card-expansion\[data-open="true"\]/);
