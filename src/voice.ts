@@ -135,6 +135,7 @@ export class Speaker {
   private gen = 0;
   private watchdog: number | undefined;
   private paused = false;
+  private deferredEnd: { retry?: QueuedSpeech } | null = null;
   constructor(private onPlayback: (state: VoicePlaybackState) => void, private readonly packPlayback?: PackPlaybackFactory) {}
 
   private report() {
@@ -166,12 +167,12 @@ export class Speaker {
 
   /** Quick spoken acknowledgement in voice chat while an AI prepares its answer. */
   sayThinking(agent = "gemini", name = "Gemini") {
-    if ((!synth && !this.packPlayback) || this.current || this.queue.length > 0) return;
+    if (!synth || this.current || this.queue.length > 0) return;
     const phrases = ["Thinking…", "One moment…", "On it…", "Checking that…"];
     const phrase = phrases[Math.floor(Math.random() * phrases.length)];
     // Acknowledgements use the same generation, retry, watchdog and queue path as replies. If the
     // answer arrives before this phrase ends, completing the phrase advances to that answer once.
-    this.queue.push({ agent, name, text: phrase, rate: 1.15 });
+    this.queue.push({ agent, name, text: phrase, rate: 1.15, skipPack: true, localOnly: true });
     this.next();
   }
 
@@ -190,7 +191,15 @@ export class Speaker {
     this.natural = null;
   }
 
-  private next() {
+  private next(retry?: QueuedSpeech) {
+    // An end/error callback may already be queued when the listener pauses playback.
+    // Keep the interrupted text available for echo detection until resume, skip or stop.
+    if (this.paused) {
+      this.deferredEnd ??= { retry };
+      return;
+    }
+    this.deferredEnd = null;
+    if (retry) this.queue.unshift(retry);
     this.clearWatchdog();
     this.stopAzure();
     this.stopNatural();
@@ -211,8 +220,7 @@ export class Speaker {
     if (!item.skipPack && this.packPlayback) {
       const playback = this.packPlayback(item.agent, item.name, item.text, localOnly, (retry) => {
         if (gen !== this.gen || this.natural?.playback !== playback) return;
-        if (retry) this.queue.unshift({ ...item, skipPack: true, localOnly: true });
-        this.next();
+        this.next(retry ? { ...item, skipPack: true, localOnly: true } : undefined);
       });
       if (playback) {
         this.natural = { playback, text: item.text };
@@ -226,11 +234,8 @@ export class Speaker {
     if (cloudVoice) {
       const playback = new AzurePlayback((retryLocally) => {
         if (gen !== this.gen || this.azure?.playback !== playback) return;
-        if (retryLocally) {
-          onlineVoicesFailedUntil = Date.now() + 60_000;
-          this.queue.unshift({ ...item, localOnly: true });
-        }
-        this.next();
+        if (retryLocally) onlineVoicesFailedUntil = Date.now() + 60_000;
+        this.next(retryLocally ? { ...item, localOnly: true } : undefined);
       });
       this.azure = { playback, text: item.text };
       void playback.start(cloudVoice, item.text);
@@ -261,8 +266,7 @@ export class Speaker {
       const retry = !item.localOnly && !sounded && v && !v.localService && ev.error !== "canceled" && ev.error !== "interrupted";
       if (retry && gen === this.gen && this.utterance === u) {
         onlineVoicesFailedUntil = Date.now() + 60_000;
-        this.queue.unshift({ ...item, localOnly: true });
-        this.next();
+        this.next({ ...item, localOnly: true });
         return;
       }
       done();
@@ -323,7 +327,14 @@ export class Speaker {
   resume() {
     if (!this.paused) return;
     this.paused = false;
-    if (this.natural) this.natural.playback.resume();
+    if (this.deferredEnd) {
+      // Web Speech pauses the whole synthesizer, even when the utterance has ended.
+      if (this.utterance) {
+        this.utterance = null;
+        synth?.resume();
+      }
+      this.next(this.deferredEnd.retry);
+    } else if (this.natural) this.natural.playback.resume();
     else if (this.azure) this.azure.playback.resume();
     else synth?.resume();
   }
@@ -331,23 +342,29 @@ export class Speaker {
   /** Stops the reply being read now and moves on to the next one. */
   skip() {
     if (!this.current) return;
-    this.gen++; // the cancelled utterance's end event must not advance twice
-    this.paused = false;
-    if (!this.azure && !this.natural) synth?.cancel();
+    this.cancelCurrent();
     this.next();
+  }
+
+  private cancelCurrent() {
+    this.clearWatchdog();
+    this.deferredEnd = null;
+    this.gen++; // the cancelled utterance's end event must not advance twice
+    if (this.natural) this.stopNatural();
+    else if (this.azure) this.stopAzure();
+    else {
+      synth?.cancel();
+      if (this.paused) synth?.resume();
+    }
+    this.paused = false;
+    this.utterance = null;
   }
 
   /** Stops speaking and drops everything queued. */
   stop() {
-    this.clearWatchdog();
-    this.paused = false;
-    this.gen++;
+    this.cancelCurrent();
     this.queue = [];
-    if (this.natural) this.stopNatural();
-    else if (this.azure) this.stopAzure();
-    else synth?.cancel();
     this.current = null;
-    this.utterance = null;
     this.report();
   }
 }

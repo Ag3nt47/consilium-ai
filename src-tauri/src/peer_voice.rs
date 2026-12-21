@@ -278,8 +278,27 @@ pub(crate) async fn run(
 }
 
 pub(crate) fn stop_hosted() {
-    for request in hosted().lock().unwrap().values() {
-        request.cancel.cancel();
+    stop_sharing(hosted(), send_error);
+}
+
+fn stop_sharing(
+    requests: &Mutex<HashMap<Route, Hosted>>,
+    mut notify: impl FnMut(&Route, &str) -> Result<(), String>,
+) {
+    // Keep each entry until its worker finishes cleanup. The worker suppresses errors for
+    // cancelled requests, so notify only the callers we cancel here, after releasing the lock.
+    let mut cancelled = Vec::new();
+    {
+        let active = requests.lock().unwrap();
+        for (route, request) in active.iter() {
+            if !request.cancel.is_cancelled() {
+                request.cancel.cancel();
+                cancelled.push(route.clone());
+            }
+        }
+    }
+    for route in cancelled {
+        let _ = notify(&route, "The paired computer stopped sharing local voices.");
     }
 }
 
@@ -590,6 +609,55 @@ mod tests {
         );
         assert_eq!(receiver.try_recv().unwrap().unwrap(), audio);
         assert!(!waiting().lock().unwrap().contains_key(&route));
+    }
+
+    #[test]
+    fn disabling_sharing_notifies_only_newly_cancelled_routes_once() {
+        let route = Route {
+            node: "node-one".into(),
+            generation: 2,
+            request_id: uuid::Uuid::new_v4().to_string(),
+        };
+        let previous = Route {
+            generation: 1,
+            ..route.clone()
+        };
+        let cancel = CancellationToken::new();
+        let already_cancelled = CancellationToken::new();
+        already_cancelled.cancel();
+        let requests = Mutex::new(HashMap::from([
+            (
+                route.clone(),
+                Hosted {
+                    cancel: cancel.clone(),
+                    ack: None,
+                },
+            ),
+            (
+                previous,
+                Hosted {
+                    cancel: already_cancelled,
+                    ack: None,
+                },
+            ),
+        ]));
+        let mut notifications = Vec::new();
+        for _ in 0..2 {
+            stop_sharing(&requests, |target, message| {
+                assert!(requests.try_lock().is_ok());
+                assert!(cancel.is_cancelled());
+                notifications.push((target.clone(), message.to_owned()));
+                Ok(())
+            });
+        }
+        assert_eq!(
+            notifications,
+            vec![(
+                route,
+                "The paired computer stopped sharing local voices.".into()
+            )]
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
     }
 
     #[test]
