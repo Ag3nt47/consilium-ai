@@ -600,6 +600,7 @@ export interface WifiStatus {
   rssi_dbm?: number | null;
   link_mbps?: number | null;
   ethernet?: { connected: boolean; link_mbps?: number | null } | null;
+  recovery_detail?: string;
 }
 
 /** Authenticated capacity report from one linked computer. */

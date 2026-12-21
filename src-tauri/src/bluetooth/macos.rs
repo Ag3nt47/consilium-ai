@@ -35,7 +35,6 @@ const MAX_RECEIVE_CALLBACK: usize = 64 * 1024;
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static GENERATIONS: ListenerGenerations = ListenerGenerations::new();
 static ENDPOINT: Mutex<Option<(u64, String)>> = Mutex::new(None);
-static RECOVERY_FAILURE: Mutex<Option<String>> = Mutex::new(None);
 
 thread_local! {
     static SERVER: RefCell<Option<Server>> = const { RefCell::new(None) };
@@ -50,19 +49,15 @@ pub fn local_endpoint() -> Option<String> {
     ENDPOINT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, endpoint)| endpoint.clone())
 }
 
-pub fn recovery_failure() -> Option<String> {
-    RECOVERY_FAILURE.lock().unwrap_or_else(|error| error.into_inner()).clone()
-}
-
 /// Powers on Bluetooth only after the saved Consilium opt-in has supplied a
 /// live generation token. The undocumented setter is never linked directly:
 /// it is capability-probed at runtime, invoked on the main thread, and followed
 /// by bounded verification through the public host-controller state.
-pub async fn recover_radio_power(authorized: CancellationToken) -> Result<bool, String> {
+pub async fn recover_radio_power(authorized: super::RadioAuthorization) -> Result<bool, String> {
     const VERIFY_ATTEMPTS: usize = 8;
     const VERIFY_PAUSE: Duration = Duration::from_millis(250);
 
-    let recovery = async {
+    let recovery: Result<bool, String> = async {
         if authorized.is_cancelled() {
             return Err("Native Bluetooth recovery is no longer enabled".into());
         }
@@ -78,9 +73,9 @@ pub async fn recover_radio_power(authorized: CancellationToken) -> Result<bool, 
         })
         .await?;
         for _ in 0..VERIFY_ATTEMPTS {
-            tokio::time::sleep(VERIFY_PAUSE).await;
-            if authorized.is_cancelled() {
-                return Err("Native Bluetooth recovery was cancelled while verifying the radio".into());
+            tokio::select! {
+                _ = authorized.cancelled() => return Err("Native Bluetooth recovery was cancelled while verifying the radio".into()),
+                _ = tokio::time::sleep(VERIFY_PAUSE) => {},
             }
             if controller_powered().await? {
                 return Ok(true);
@@ -90,12 +85,7 @@ pub async fn recover_radio_power(authorized: CancellationToken) -> Result<bool, 
     }
     .await;
 
-    let mut failure = RECOVERY_FAILURE.lock().unwrap_or_else(|error| error.into_inner());
-    match &recovery {
-        Ok(_) => *failure = None,
-        Err(error) => *failure = Some(format!("{error}. Automatic recovery is fail-closed; use System Settings → Bluetooth.")),
-    }
-    recovery
+    recovery.map_err(|error| format!("{error}. Use System Settings → Bluetooth if automatic recovery is unavailable."))
 }
 
 async fn controller_powered() -> Result<bool, String> {
@@ -114,11 +104,17 @@ async fn on_main_thread<T: Send + 'static>(
 ) -> Result<T, String> {
     let app = APP.get().ok_or("Bluetooth main-thread dispatcher is not initialized")?.clone();
     let (send, receive) = oneshot::channel();
+    let dispatch = CancellationToken::new();
+    let _cancel_on_exit = dispatch.clone().drop_guard();
     app.run_on_main_thread(move || {
-        let _ = send.send(work());
+        if !dispatch.is_cancelled() {
+            let _ = send.send(work());
+        }
     })
     .map_err(|error| format!("Dispatch Bluetooth radio recovery: {error}"))?;
-    receive.await.map_err(|_| "Bluetooth radio recovery was interrupted".into())?
+    tokio::time::timeout(Duration::from_secs(3), receive).await
+        .map_err(|_| "Bluetooth main-thread recovery timed out".to_string())?
+        .map_err(|_| "Bluetooth radio recovery was interrupted".to_string())?
 }
 
 fn private_power_on() -> Result<(), String> {

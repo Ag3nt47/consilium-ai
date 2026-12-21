@@ -17,6 +17,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 mod ethernet;
+#[cfg(windows)]
+mod windows_radio;
+#[cfg(any(target_os = "linux", test))]
+mod linux_radio;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 pub struct EthernetStatus {
@@ -37,14 +41,16 @@ pub struct WifiStatus {
     pub link_mbps: Option<f64>,
     /// None when the Ethernet probe cannot determine the link state.
     pub ethernet: Option<EthernetStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_detail: Option<String>,
 }
 
 impl WifiStatus {
     fn off() -> Self {
-        Self { connected: false, percent: 0, rssi_dbm: None, link_mbps: None, ethernet: None }
+        Self { connected: false, percent: 0, rssi_dbm: None, link_mbps: None, ethernet: None, recovery_detail: None }
     }
     fn from_dbm(dbm: i32, link_mbps: Option<f64>) -> Self {
-        Self { connected: true, percent: quality_from_dbm(dbm), rssi_dbm: Some(dbm), link_mbps, ethernet: None }
+        Self { connected: true, percent: quality_from_dbm(dbm), rssi_dbm: Some(dbm), link_mbps, ethernet: None, recovery_detail: None }
     }
 }
 
@@ -78,6 +84,7 @@ type Cached<T> = Option<(Instant, Duration, T)>;
 
 static WIFI_CACHE: Mutex<Cached<WifiStatus>> = Mutex::new(None);
 static WIFI_PROBING: Mutex<()> = Mutex::new(());
+static RECOVERY_DETAIL: Mutex<Option<String>> = Mutex::new(None);
 static ETHERNET_CACHE: Mutex<Cached<Option<EthernetStatus>>> = Mutex::new(None);
 static ETHERNET_PROBING: Mutex<()> = Mutex::new(());
 
@@ -95,7 +102,34 @@ pub fn sample() -> WifiStatus {
     status.ethernet = sample_with(&ETHERNET_CACHE, &ETHERNET_PROBING, || {
         (ethernet::probe(), Cost::Cheap)
     });
+    if !status.connected {
+        status.recovery_detail = RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    }
     status
+}
+
+/// Recovery is enabled only by the PeerLink supervisor for a disconnected saved peer. The
+/// platform adapter may enable a verified software-disabled Wi-Fi radio, never hardware blocks,
+/// and only verified readback may invalidate the cached status.
+pub(crate) fn recover_radio_power(
+    authorized: tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    let outcome = recover_macos_radio_power(&authorized);
+    #[cfg(windows)]
+    let outcome = windows_radio::recover(&authorized);
+    #[cfg(target_os = "linux")]
+    let outcome = linux_radio::recover(&authorized);
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    let outcome = Ok(false);
+    if !authorized.is_cancelled() {
+        *RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()) =
+            outcome.as_ref().err().cloned();
+        if matches!(outcome, Ok(true)) {
+            *WIFI_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+    outcome
 }
 
 /// Turns on the default macOS Wi-Fi interface through Apple's public CoreWLAN
@@ -103,8 +137,8 @@ pub fn sample() -> WifiStatus {
 /// never turns a radio off, never changes the joined network, and verifies the
 /// resulting power state before reporting success.
 #[cfg(target_os = "macos")]
-pub(crate) fn recover_radio_power(
-    authorized: tokio_util::sync::CancellationToken,
+fn recover_macos_radio_power(
+    authorized: &tokio_util::sync::CancellationToken,
 ) -> Result<bool, String> {
     const VERIFY_ATTEMPTS: usize = 8;
     const VERIFY_PAUSE: Duration = Duration::from_millis(250);
@@ -135,22 +169,10 @@ pub(crate) fn recover_radio_power(
         }
         // SAFETY: Read-only CoreWLAN state query on the same interface object.
         if unsafe { interface.powerOn() } {
-            // Do not leave the sidebar displaying the cached off state for a
-            // minute after recovery has verified that the radio is on.
-            *WIFI_CACHE
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             return Ok(true);
         }
     }
     Err("Automatic Wi-Fi recovery did not verify that Wi-Fi turned on; use System Settings".into())
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn recover_radio_power(
-    _authorized: tokio_util::sync::CancellationToken,
-) -> Result<bool, String> {
-    Ok(false)
 }
 
 /// Cache lookup plus single-flight probing; split out so tests can count probe calls.
@@ -181,10 +203,20 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
 /// Runs a tool with stdout captured, killing and reaping it if it outlives `timeout`.
 #[allow(dead_code)]
 fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    run_tool(program, args, timeout, None)
+}
+
+fn run_tool(
+    program: &str, args: &[&str], timeout: Duration,
+    authorized: Option<&tokio_util::sync::CancellationToken>,
+) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // nmcli state labels must be stable across desktop locales.
+    if program == "nmcli" { cmd.env("LC_ALL", "C"); }
+    if authorized.is_some_and(|token| token.is_cancelled()) { return None; }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -202,7 +234,9 @@ fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<S
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) if Instant::now() < deadline && !authorized.is_some_and(|token| token.is_cancelled()) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -311,7 +345,7 @@ fn parse_netsh(text: &str) -> Option<WifiStatus> {
     let percent = percent.min(100);
     // Inverse of the quality mapping, so the tooltip can still show an approximate dBm.
     let dbm = i32::from(percent) / 2 - 100;
-    Some(WifiStatus { connected: true, percent, rssi_dbm: Some(dbm), link_mbps: rate, ethernet: None })
+    Some(WifiStatus { connected: true, percent, rssi_dbm: Some(dbm), link_mbps: rate, ethernet: None, recovery_detail: None })
 }
 
 /// `/proc/net/wireless`: `wlan0: 0000   54.  -56.  -256 ...` (level in dBm on modern drivers).
