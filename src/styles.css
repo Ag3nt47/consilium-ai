@@ -1826,6 +1826,12 @@ pre {
   color: color-mix(in srgb, var(--request) 45%, white);
 }
 
+.request-answer.waiting {
+  color: var(--muted);
+  font-weight: 600;
+  margin-left: 0;
+}
+
 .request-label {
   color: var(--request);
   font-weight: 800;

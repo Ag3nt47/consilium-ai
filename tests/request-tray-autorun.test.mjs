@@ -40,13 +40,15 @@ test("auto-continue notes never mark human-only, install, or elevation requests 
   assert.match(app, /function requiresHumanApproval\(request: string\): boolean/);
   assert.match(app, /\^\\s\*\\\[HUMAN_ONLY\\\]/);
   assert.match(app, /if \(!request \|\| requiresHumanApproval\(request\)\) continue;/);
-  assert.match(app, /if \(e\.seq <= afterSeq && !requiresHumanApproval\(request\)\) continue;/);
-  assert.match(app, /if \(autoApproves && !requiresHumanApproval\(request\)\) continue;/);
+  assert.match(app, /if \(e\.seq <= afterSeq && !structured && !requiresHumanApproval\(request\)\) continue;/);
+  assert.doesNotMatch(app, /if \(autoApproves && !requiresHumanApproval\(request\)\) continue;/);
+  assert.match(app, /Auto-approval pending/);
+  assert.match(app, /Awaiting approval on \$\{peer\}/);
 });
 
 test("an auto-run chat rechecks a newly visible local ordinary request", () => {
   assert.match(app, /const autoApprovalWakeKey = useMemo\(/);
-  assert.match(app, /localAutoApprovalSignature\(events, unanswered, autoApproves, offHere\)/);
+  assert.match(app, /localAutoApprovalSignature\(events, unanswered, autoApproves, offHere, members\.map/);
   assert.match(app, /if \(event\.sender === "human" \|\| event\.via \|\| off\.includes\(event\.sender\)\) continue;/);
   assert.match(app, /autoApprovalWoken\.current\.get\(current\)\?\.signature === autoApprovalWakeKey\) return;/,
     "revisiting a chat must not ask again for the same requests");
