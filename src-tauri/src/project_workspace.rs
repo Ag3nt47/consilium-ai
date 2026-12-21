@@ -33,9 +33,13 @@ pub(crate) const LINKED_PREFIX: &str = "@linked/";
 /// carrying the Project Workspace name. Remote Material frames keep their existing behavior.
 #[cfg(windows)]
 pub mod windows_navigation {
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
 
     static READY: AtomicBool = AtomicBool::new(false);
+    static MODULE_FRAMES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+    const MODULE_FRAME_PREFIX: &str = "consilium-workspace-module-renderer-";
 
     fn allowed(uri: &str) -> bool {
         uri == "about:blank"
@@ -45,6 +49,24 @@ pub mod windows_navigation {
 
     pub fn ready() -> bool {
         READY.load(Ordering::Acquire)
+    }
+
+    fn module_frame(name: &str) -> bool {
+        name.strip_prefix(MODULE_FRAME_PREFIX).is_some_and(|nonce| {
+            nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    }
+
+    pub fn module_ready(name: &str) -> bool {
+        ready() && module_frame(name) && MODULE_FRAMES.lock().unwrap().iter().any(|frame| frame == name)
+    }
+
+    fn module_navigation_allowed(uri: &str, loaded: &AtomicBool) -> bool {
+        if uri == "about:srcdoc" {
+            !loaded.swap(true, Ordering::AcqRel)
+        } else {
+            uri == "about:blank" && !loaded.load(Ordering::Acquire)
+        }
     }
 
     pub fn install(window: &tauri::WebviewWindow) -> tauri::Result<()> {
@@ -68,16 +90,27 @@ pub mod windows_navigation {
                     let frame = unsafe { args.Frame()? };
                     let mut name = PWSTR::null();
                     unsafe { frame.Name(&mut name)? };
-                    if take_pwstr(name) != "consilium-project-workspace-preview" {
+                    let name = take_pwstr(name);
+                    let module = module_frame(&name);
+                    if !module && name != "consilium-project-workspace-preview" {
                         return Ok(());
                     }
                     let frame2: ICoreWebView2Frame2 = frame.cast()?;
+                    let module_loaded = AtomicBool::new(false);
                     let navigation =
-                        FrameNavigationStartingEventHandler::create(Box::new(|_, args| {
+                        FrameNavigationStartingEventHandler::create(Box::new(move |_, args| {
                             if let Some(args) = args {
                                 let mut uri = PWSTR::null();
                                 unsafe { args.Uri(&mut uri)? };
-                                if !allowed(&take_pwstr(uri)) {
+                                let uri = take_pwstr(uri);
+                                // The parent arms a module once, using srcdoc. Allow its initial
+                                // empty frame, but no self-navigation after the document is armed.
+                                let permitted = if module {
+                                    module_navigation_allowed(&uri, &module_loaded)
+                                } else {
+                                    allowed(&uri)
+                                };
+                                if !permitted {
                                     unsafe { args.SetCancel(true)? };
                                 }
                             }
@@ -85,6 +118,13 @@ pub mod windows_navigation {
                         }));
                     let mut token = 0;
                     unsafe { frame2.add_NavigationStarting(&navigation, &mut token)? };
+                    if module {
+                        // Keep bounded native evidence for unique, short-lived renderer names.
+                        // A previous document cannot arm a new frame with a different nonce.
+                        let mut frames = MODULE_FRAMES.lock().unwrap();
+                        if frames.len() >= 128 { frames.pop_front(); }
+                        frames.push_back(name);
+                    }
                     Ok(())
                 }));
                 let mut token = 0;
@@ -96,6 +136,22 @@ pub mod windows_navigation {
                 Err(error) => eprintln!("Project Workspace navigation guard: {error}"),
             }
         })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn module_frame_allows_only_a_single_parent_armed_document() {
+        let loaded = AtomicBool::new(false);
+        assert!(module_frame(&format!("{MODULE_FRAME_PREFIX}{}", "a".repeat(32))));
+        assert!(!module_frame(MODULE_FRAME_PREFIX));
+        assert!(module_navigation_allowed("about:blank", &loaded));
+        for uri in ["https://example.invalid/", "data:text/html,hello", "javascript:alert(1)", "http://consilium-workspace.localhost/file"] {
+            assert!(!module_navigation_allowed(uri, &loaded));
+        }
+        assert!(module_navigation_allowed("about:srcdoc", &loaded));
+        assert!(!module_navigation_allowed("about:srcdoc", &loaded));
+        assert!(!module_navigation_allowed("about:blank", &loaded));
+        assert!(!module_navigation_allowed("https://example.invalid/", &loaded));
     }
 }
 

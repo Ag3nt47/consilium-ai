@@ -2263,6 +2263,15 @@ async fn project_workspace_preview(
     .map_err(|error| error.to_string())?
 }
 
+/// A renderer may receive file bytes only after native navigation isolation attaches to its frame.
+#[tauri::command]
+fn project_workspace_module_guard(name: String) -> serde_json::Value {
+    #[cfg(windows)]
+    { serde_json::json!({ "supported": true, "ready": project_workspace::windows_navigation::module_ready(&name) }) }
+    #[cfg(not(windows))]
+    { let _ = name; serde_json::json!({ "supported": false, "ready": false }) }
+}
+
 /// Sends the open file and only its bounded project-local references to linked computers. The
 /// receiver stores a read-only attachment-style copy instead of writing into its project folder.
 #[tauri::command]
@@ -3305,6 +3314,7 @@ pub fn run() {
             project_workspace_preview,
             project_workspace_save,
             project_workspace_share,
+            project_workspace_module_guard,
             project_workspace_stage_html_draft,
             project_workspace_release_html_draft,
             github_projects,

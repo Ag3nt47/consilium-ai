@@ -13,6 +13,14 @@ export default function WorkspaceModel({ preview, url, eco }: { preview: Project
     let frame = 0;
     let observer: ResizeObserver | null = null;
     const cleanups: Array<() => void> = [];
+    const abort = new AbortController();
+    const release = () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      observer?.disconnect();
+      for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+      element.replaceChildren();
+    };
+    setError(null);
 
     void (async () => {
       try {
@@ -45,7 +53,7 @@ export default function WorkspaceModel({ preview, url, eco }: { preview: Project
         let object: InstanceType<typeof THREE.Object3D>;
         const extension = preview.path.split(".").pop()?.toLowerCase();
         if (extension === "stl") {
-          const response = await fetch(previewUrl, { cache: "no-store" });
+          const response = await fetch(previewUrl, { cache: "no-store", signal: abort.signal });
           if (!response.ok) throw new Error(`Could not read STL (${response.status}).`);
           const geometry = new STLLoader().parse(await response.arrayBuffer());
           geometry.computeVertexNormals();
@@ -74,16 +82,26 @@ export default function WorkspaceModel({ preview, url, eco }: { preview: Project
           const loaded = await new GLTFLoader(manager).loadAsync(previewUrl);
           object = loaded.scene;
           cleanups.push(() => {
+            const geometries = new Set<InstanceType<typeof THREE.BufferGeometry>>();
+            const materials = new Set<InstanceType<typeof THREE.Material>>();
+            const textures = new Set<InstanceType<typeof THREE.Texture>>();
             loaded.scene.traverse((child) => {
               const mesh = child as InstanceType<typeof THREE.Mesh>;
-              mesh.geometry?.dispose?.();
-              const materials = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
-              for (const material of materials) material.dispose?.();
+              if (mesh.geometry) geometries.add(mesh.geometry);
+              const childMaterials = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+              for (const material of childMaterials) materials.add(material);
             });
+            for (const material of materials) {
+              for (const value of Object.values(material)) if (value instanceof THREE.Texture) textures.add(value);
+              material.dispose();
+            }
+            for (const texture of textures) texture.dispose();
+            for (const geometry of geometries) geometry.dispose();
           });
         }
         if (disposed) {
-          for (const cleanup of cleanups.reverse()) cleanup();
+          // Asynchronous loading can finish after a new preview has mounted in this host.
+          for (const cleanup of cleanups.splice(0).reverse()) cleanup();
           return;
         }
         scene.add(object);
@@ -122,21 +140,23 @@ export default function WorkspaceModel({ preview, url, eco }: { preview: Project
         frame = window.requestAnimationFrame(draw);
         setError(null);
       } catch (reason) {
-        if (!disposed) setError(reason instanceof Error ? reason.message : String(reason));
+        if (!disposed) {
+          release();
+          setError(reason instanceof Error ? reason.message : String(reason));
+        }
       }
     })();
 
     return () => {
       disposed = true;
-      if (frame) window.cancelAnimationFrame(frame);
-      observer?.disconnect();
-      for (const cleanup of cleanups.reverse()) cleanup();
-      element.replaceChildren();
+      abort.abort();
+      release();
     };
   }, [eco, preview.path, preview.revision, url]);
 
   return (
-    <div className="workspace-model" ref={host}>
+    <div className="workspace-model">
+      <div className="workspace-model-canvas" ref={host} />
       {error && <div className="workspace-renderer-error" role="alert"><b>3D preview unavailable.</b><span>{error}</span></div>}
       {!error && <span className="workspace-model-help">Drag to orbit · wheel to zoom · right-drag to pan</span>}
     </div>

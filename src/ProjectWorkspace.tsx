@@ -536,8 +536,8 @@ function PaneCard({
                 setShareNotice(null);
                 void api.projectWorkspaceShare(conversation, pane.path, root).then((count) => {
                   setShareNotice(count > 0
-                    ? `Shared with ${count} linked computer${count === 1 ? "" : "s"}`
-                    : "No linked computer needed this revision");
+                    ? `Queued for ${count} linked computer${count === 1 ? "" : "s"}`
+                    : "No connected computer shares this conversation");
                 }).catch((reason) => setShareNotice(String(reason))).finally(() => setSharing(false));
               }}>{sharing ? "Sharing…" : "Share"}</button>
           )}
