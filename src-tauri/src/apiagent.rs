@@ -272,6 +272,15 @@ pub async fn check(agent: &str, name: &str, provider: &Provider) -> Result<Strin
 }
 
 async fn model_for(agent: &str, name: &str, provider: &Provider, key: &str) -> Result<String, String> {
+    // A local provider may have changed its configured model or loaded a different default.
+    // Its current selection takes precedence over model hints cached with an older API key.
+    if provider.local && provider.family.is_empty() {
+        if let Some(model) = provider.prefer.first() { return Ok(model.to_string()); }
+        let ids = models(name, provider, key).await?;
+        let model = listed_local_model(provider, &ids).ok_or_else(|| format!("{name}: the server did not list a model"))?;
+        remember_model(agent, &model);
+        return Ok(model);
+    }
     if let Some(m) = load().get(agent).and_then(|e| e.model.clone()) {
         return Ok(m);
     }
@@ -685,6 +694,12 @@ mod tests {
         let generic = Provider { base_url: "http://127.0.0.1:8080/v1", prefer: &["fixture-model"], ..blank };
         assert_eq!(listed_local_model(&generic, &["fixture-model".into()]).as_deref(), Some("fixture-model"));
         assert!(listed_local_model(&generic, &["different-model".into()]).is_none());
+    }
+
+    #[tokio::test]
+    async fn named_local_dispatch_uses_current_configuration_without_probing_an_old_endpoint() {
+        let named = Provider { base_url: "http://127.0.0.1:1/v1", env_var: "", key_page: "", prefer: &["new-local-model"], family: "", local: true };
+        assert_eq!(model_for("local-config-fixture", "Fixture", &named, "").await.unwrap(), "new-local-model");
     }
 
     #[test]
