@@ -22,6 +22,7 @@ pub mod bridge;
 pub mod cli;
 pub mod escalation;
 mod config;
+mod conversation_cleanup;
 mod customai;
 pub mod auto_power;
 mod council;
@@ -257,6 +258,13 @@ impl engine::Ui for Window {
     }
     fn task_board_changed(&self) {
         let _ = self.0.emit(TASK_BOARD_CHANGED, ());
+    }
+    fn conversations_cleared(&self, ids: &[String]) {
+        let handle = self.0.clone();
+        let ids = ids.to_vec();
+        let _ = self.0.run_on_main_thread(move || {
+            let _ = handle.emit("consilium://conversations-cleared", ids);
+        });
     }
     fn specialist_voice(&self, result: &agent_roster::SpecialistVoiceResult) {
         let _ = self.0.emit("specialist-voice-result", result);
@@ -953,11 +961,17 @@ fn deleted_message_note(stopped: bool) -> String {
 }
 
 #[tauri::command]
-async fn delete_all_conversations(state: State<'_, AppState>) -> Result<usize, String> {
-    let conversations = state.engine.store.list();
-    let ids: Vec<String> = conversations.into_iter().map(|conversation| conversation.id).collect();
-    state.engine.stop_many_and_wait(&ids).await?;
-    state.engine.store.delete_many(&ids)
+async fn prepare_delete_all_conversations(state: State<'_, AppState>, operation_id: String) -> Result<conversation_cleanup::CleanupPreview, String> {
+    let store = state.engine.store.clone();
+    ui_request::blocking(move || {
+        let targets = the_link()?.cleanup_targets();
+        conversation_cleanup::prepare(&store, &operation_id, targets)
+    }).await
+}
+
+#[tauri::command]
+async fn delete_all_conversations(state: State<'_, AppState>, operation_id: Option<String>) -> Result<usize, String> {
+    conversation_cleanup::confirm(&state.engine, operation_id).await
 }
 
 /// Voice chat changes how every AI should answer, so switching it posts a Consilium note that all
@@ -2945,7 +2959,7 @@ pub fn run() {
                 // without putting WebView dispatch on the serial peer delivery worker.
                 // History batches already publish every recovered event. Keep their
                 // final event out of live-message speech and other live side effects.
-                if let Some(event) = peer_sync::receive(p).filter(|_| {
+                if let Some(event) = peer_sync::receive(p)?.filter(|_| {
                     !matches!(p.payload.get("kind").and_then(|kind| kind.as_str()),
                         Some("history" | "chat_sync_page"))
                 }) {
@@ -2996,6 +3010,7 @@ pub fn run() {
             // Only now: a message the replay files and then deletes must reach the deletion
             // handler registered above, which stops its turn and clears its unfinished tasks.
             peer_sync::start_inbox_replay();
+            conversation_cleanup::start(&app.state::<AppState>().engine);
             let emitter = app.handle().clone();
             peer_sync::set_focus_notifier(Box::new(move |focus| {
                 let handle = emitter.clone();
@@ -3144,6 +3159,7 @@ pub fn run() {
             rename_conversation,
             delete_conversation,
             delete_message,
+            prepare_delete_all_conversations,
             delete_all_conversations,
             export_markdown,
             materials::save_material,

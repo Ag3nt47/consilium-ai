@@ -906,7 +906,9 @@ const appApi = {
   tokenUsage: (id: string, dayStart: number) => invoke<TokenUsageReport>("token_usage_report", { id, dayStart }),
   rename: (id: string, title: string) => invoke<Conversation>("rename_conversation", { id, title }),
   remove: (id: string) => invoke<void>("delete_conversation", { id }),
-  removeAll: () => invoke<number>("delete_all_conversations"),
+  prepareRemoveAll: (operationId: string) =>
+    invoke<{ peers: { id: string; name: string }[] }>("prepare_delete_all_conversations", { operationId }),
+  removeAll: (operationId: string) => invoke<number>("delete_all_conversations", { operationId }),
   /** Deletes one of the human's messages: the AIs stop seeing it and unfinished tasks it started are dropped. */
   removeMessage: (id: string, event: string) => invoke<void>("delete_message", { id, event }),
   exportMarkdown: (id: string) => invoke<string>("export_markdown", { id }),
@@ -1233,6 +1235,12 @@ export const api: typeof appApi = IN_APP ? appApi : ({
 export function onConversationSyncChanged(fn: () => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen("conversation-sync-changed", fn);
+}
+
+/** A linked cleanup removed these local conversation IDs. */
+export function onConversationsCleared(fn: (conversations: string[]) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<string[]>("consilium://conversations-cleared", (event) => fn(event.payload));
 }
 
 /** The startup inbox replay finished; payload is the ids of the conversations it added to. */

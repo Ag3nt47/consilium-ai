@@ -500,6 +500,7 @@ export const demoApi = {
   },
   remove: async () => undefined,
   removeMessage: async () => undefined,
+  prepareRemoveAll: async () => ({ peers: [] }),
   removeAll: async () => listedConversations().length,
   exportMarkdown: async () => "",
   saveMaterial: async () => undefined,
