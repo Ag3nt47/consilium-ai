@@ -4968,11 +4968,16 @@ mod tests {
         std::fs::create_dir(&receipts).unwrap();
         let targets = vec!["gpt".into()];
         assert!(app.send(&conversation, "Desktop A", targets.clone(), 1).is_err());
-        assert!(!app.busy(&conversation));
+        // A failed admission must not start an in-process Council or replace the durable turn.
+        // A concurrent process can briefly retain an OS lease; wait for its actual release before
+        // testing the next send, while preserving the journal and original message assertions.
+        assert!(!app.running_here(&conversation));
         assert_eq!(app.journal.pending(&conversation), Some(saved.clone()));
         let first = app.store.load(&conversation).unwrap().into_iter()
             .find(|event| event.sender == "human" && event.text == "Desktop A").unwrap();
         assert!(!app.mine.lock().unwrap().contains(&first.id));
+        until_idle(&[&app], &conversation).await;
+        assert!(!app.busy(&conversation));
         std::fs::remove_dir(&receipts).unwrap();
 
         let second = app.send(&conversation, "Desktop B", targets.clone(), 1).unwrap();
