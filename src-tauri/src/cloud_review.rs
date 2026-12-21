@@ -258,7 +258,7 @@ pub(crate) fn next_invitation_where(
             reviewer: reviewer.into(),
             workspace: workspace.clone(),
             deny_only: off(&event.sender)
-                || crate::local_focus::bare_request_text(text)
+                || crate::local_focus::untargeted_local_request_text(text)
                 || invalid_batch(event),
         };
         return Some((invite, text.to_owned()));
@@ -660,9 +660,9 @@ mod tests {
             1,
             "local-fixture",
             "message",
-            "REQUEST: Continue the focused task?",
+            "REQUEST: Continue the focused task #12?",
         );
-        source.requests.push("Continue the focused task?".into());
+        source.requests.push("Continue the focused task #12?".into());
         let (invite, _) = next_invitation(
             &[source],
             2,

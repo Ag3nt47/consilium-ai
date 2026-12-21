@@ -3444,7 +3444,11 @@ checking what it would remove (list the folder first), so everything else still 
                 }
                 if let Some((text, count)) = crate::local_focus::hold_bare_local_requests(local, &answer.text) {
                     answer.text = text;
-                    held.push(format!("Consilium held {count} incomplete REQUEST directive(s) from {}. Ask only one specific, necessary yes-or-no question.", agent.name));
+                    held.push(format!("Consilium held {count} REQUEST(s) from {} that name no task number or `quoted` command. Name the #task and the exact action, or reply IDLE.", agent.name));
+                }
+                if let Some((text, count)) = crate::local_focus::hold_decided_local_requests(local, &answer.text, &events) {
+                    answer.text = text;
+                    held.push(format!("Consilium held {count} REQUEST(s) from {} that repeat a question the human already answered.", agent.name));
                 }
                 if let Some((text, count)) = crate::local_focus::hold_local_protocol_boxes(local, &answer.text) {
                     answer.text = text;
