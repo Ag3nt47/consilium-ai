@@ -3785,6 +3785,8 @@ button.attachment {
 
 .modal.pc-detail[data-processes="true"] { width: min(1060px, 100%); }
 .process-inventory-explanation { margin: 0; }
+.process-inventory-host { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.process-inventory-host select { max-width: 100%; }
 .process-inventory-toolbar {
   display: flex;
   align-items: end;

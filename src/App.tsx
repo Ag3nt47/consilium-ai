@@ -2005,7 +2005,7 @@ function EthernetDetail({ ethernet }: { ethernet: WifiStatus["ethernet"] }) {
 const HOVER_OPEN_DELAY_MS = 150;
 
 /** Hover reveals the live readout without taking focus. Click or keyboard activation opens its dialog. */
-function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
+function SystemStatusBox({ pressure, wifi, names, linkStatus }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string>; linkStatus: LinkStatus | null }) {
   const [open, setOpen] = useState(false);
   const [showProcesses, setShowProcesses] = useState(false);
   const [preview, setPreview] = useState<CSSProperties | null>(null);
@@ -2239,7 +2239,7 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
           <div id={detailId} className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby={`${detailId}-title`}
             data-processes={showProcesses ? "true" : undefined}
             onClick={(e) => e.stopPropagation()}>
-            {showProcesses ? <ProcessInventoryView titleId={`${detailId}-title`} /> : <>{details}</>}
+            {showProcesses ? <ProcessInventoryView titleId={`${detailId}-title`} peers={linkStatus?.enabled ? linkStatus.peers : []} /> : <>{details}</>}
             <div className="confirm-actions">
               {showProcesses
                 ? <button className="btn ghost" onClick={() => {
@@ -5402,7 +5402,7 @@ export default function App() {
           </button>
         </div>
         <div className="sidebar-foot">
-        <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} />
+        <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} linkStatus={linkStatus} />
         {prefs.backdrop.enabled && (
           <button type="button" className="btn ghost small-btn" title="Cycle the performance backdrop (Ctrl+Shift+M)"
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>

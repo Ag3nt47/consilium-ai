@@ -570,7 +570,7 @@ export interface SystemPressure {
   agents?: Record<string, number>;
 }
 
-/** Read-only local process sample from the existing host pressure sampler. */
+/** Read-only process sample from the selected computer's pressure sampler. */
 export interface ProcessInventoryRow {
   pid: number;
   parent_pid: number | null;
@@ -1146,6 +1146,7 @@ const appApi = {
   systemPressure: () => invoke<SystemPressure>("system_pressure"),
   /** Reads the latest local process sample without starting another OS process scan. */
   processInventory: () => invoke<ProcessInventory>("process_inventory"),
+  remoteProcessInventory: (nodeId: string) => invoke<ProcessInventory>("remote_process_inventory", { nodeId }),
   /** Samples Wi-Fi link quality (0-100%). */
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
