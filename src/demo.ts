@@ -581,6 +581,7 @@ export const demoApi = {
     };
   },
   requestProcessStop: async () => ({ state: "failed" as const, detail: "Process actions require the desktop app." }),
+  requestProcessPolicy: async () => ({ state: "failed" as const, detail: "Executable policies require the desktop app." }),
   wifiStatus: async () => ({
     connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400,
     ethernet: { connected: true, link_mbps: 1000 },

@@ -128,6 +128,16 @@ fn validate_and_sanitize_inventory(
     if !matches!(inventory.io_scope.as_str(), "all_io" | "disk_io") {
         return Err("The paired computer returned an invalid process inventory.".into());
     }
+    if inventory.policy_rules.len() > crate::process_policy::MAX_POLICIES {
+        return Err("The paired computer returned too many executable rules.".into());
+    }
+    let mut policy_keys = HashSet::new();
+    for rule in &mut inventory.policy_rules {
+        if !crate::process_policy::valid_executable(&rule.executable) || rule.revision == 0 || !policy_keys.insert(rule.executable.key.clone()) {
+            return Err("The paired computer returned an invalid executable policy.".into());
+        }
+        rule.last_enforcement = rule.last_enforcement.as_deref().map(|detail| sanitize_text(detail, MAX_ERROR_CHARS));
+    }
     for row in &mut inventory.processes {
         row.name = sanitize_text(&row.name, 160);
         row.status = row
@@ -325,6 +335,8 @@ mod tests {
             interval_ms: Some(2_000),
             io_scope: "disk_io".into(),
             supports_stop: false,
+            supports_policy: false,
+            policy_rules: vec![],
             processes,
         }
     }

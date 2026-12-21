@@ -17,6 +17,18 @@ export function processStopStatus(result) {
   return "No confirmed process-action result. Refresh the inventory.";
 }
 
+export function processPolicyStatus(result) {
+  if (result.state === "declined") return "Executable policy change cancelled.";
+  if (result.state === "failed") return result.detail;
+  if (result.state === "policy_result") {
+    const detail = result.rule?.decision === "block" ? "Block rule saved. Consilium will monitor matching running instances when enforcement is available."
+      : result.rule?.decision === "allow" ? "Allow rule saved. Consilium permits matching instances."
+      : "Previous policy removed.";
+    return `${detail} Receipt ${result.receipt_id}.`;
+  }
+  return "No confirmed policy result. Refresh the executable policy.";
+}
+
 /** Share a pending read for the same host across a quick close/reopen or React's remount. */
 export function createProcessInventoryReader(read) {
   const pending = new Map();
@@ -32,7 +44,14 @@ export function createProcessInventoryReader(read) {
 export function rememberProcessSample(previous, sample) {
   const last = previous[previous.length - 1];
   if (last?.generation === sample.generation) {
-    return last.sampled_at_ms === sample.sampled_at_ms ? previous : [sample];
+    if (last.sampled_at_ms !== sample.sampled_at_ms) return [sample];
+    // Policy revisions and last enforcement results can change between two reads of the
+    // same pressure sample. Replace that observation without counting another CPU interval.
+    if (last.supports_stop !== sample.supports_stop || last.supports_policy !== sample.supports_policy
+        || JSON.stringify(last.policy_rules ?? []) !== JSON.stringify(sample.policy_rules ?? [])) {
+      return [...previous.slice(0, -1), sample];
+    }
+    return previous;
   }
   if (last && sample.generation < last.generation) return [sample];
   return [...previous.slice(-2), sample];

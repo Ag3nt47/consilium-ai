@@ -5,6 +5,7 @@
 
 use crate::peer_protocol::{PacketKind, PeerPacket};
 use crate::process_control_native::{self, ProcessIdentity, ProcessTarget, StopOutcome};
+use crate::process_policy::{self, Decision, PolicyAction, PolicyReview, Proposal, PublicRule};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
@@ -30,6 +31,15 @@ const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
 enum Operation {
     Prepare { target: ProcessTarget },
     Stop { identity: ProcessIdentity },
+    ReviewPolicy { subject: PolicySubject },
+    ApplyPolicy { proposal: Proposal },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum PolicySubject {
+    Process { target: ProcessTarget },
+    Rule { key: String, revision: u64 },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,6 +56,13 @@ pub(crate) enum ActionResult {
     },
     StopResult {
         outcome: StopOutcome,
+        receipt_id: String,
+    },
+    PolicyPrepared {
+        review: PolicyReview,
+    },
+    PolicyResult {
+        rule: Option<PublicRule>,
         receipt_id: String,
     },
     Declined,
@@ -209,6 +226,7 @@ pub(crate) fn take_response(packet: &PeerPacket, text: &str) {
         let result = match response.result {
             ActionResult::Failed { detail } => failed(&detail),
             ActionResult::StopResult { ref receipt_id, .. }
+            | ActionResult::PolicyResult { ref receipt_id, .. }
                 if receipt_id != &response.request_id =>
             {
                 failed("The paired computer returned a mismatched process-action receipt.")
@@ -233,10 +251,6 @@ async fn confirm(
     peer: Option<&str>,
     remote_request: bool,
 ) -> Result<bool, String> {
-    if REVIEWING.swap(true, Ordering::AcqRel) {
-        return Err("A process action is already being reviewed on this computer.".into());
-    }
-    let _guard = ReviewGuard;
     let review = if let Some(requester) = peer {
         format!("The paired computer {requester} requests an exact process stop on this computer.")
     } else {
@@ -253,12 +267,25 @@ async fn confirm(
         ""
     };
     let detail = format!("{review}\n\n{} (PID {})\nStart identity: {}\n\nStopping can discard unsaved work. The process identity is checked again immediately before stopping.{remote_review}", identity.name, identity.pid, identity.token);
+    native_confirm(window, "Review process stop", detail, action).await
+}
+
+async fn native_confirm(
+    window: &WebviewWindow,
+    title: &str,
+    detail: String,
+    action: &str,
+) -> Result<bool, String> {
+    if REVIEWING.swap(true, Ordering::AcqRel) {
+        return Err("A process action is already being reviewed on this computer.".into());
+    }
+    let _guard = ReviewGuard;
     let (decision, result) = oneshot::channel();
     window
         .app_handle()
         .dialog()
         .message(detail)
-        .title("Review process stop")
+        .title(title)
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
             action.into(),
@@ -271,6 +298,48 @@ async fn confirm(
     Ok(matches!(result.await, Ok(MessageDialogResult::Custom(button)) if button == action))
 }
 
+async fn confirm_policy(
+    window: &WebviewWindow,
+    proposal: &Proposal,
+    destination: &str,
+    peer: Option<&str>,
+    remote_request: bool,
+) -> Result<bool, String> {
+    let request = if let Some(requester) = peer {
+        format!("The paired computer {requester} requests this policy change on this computer.")
+    } else {
+        format!("Review executable policy on {destination}.")
+    };
+    let effect = match proposal.resulting_decision() {
+        Some(Decision::Allow) => "Allow removes Consilium's executable block for matching instances.",
+        Some(Decision::Block) => "Block applies to current and future same-account instances of this exact executable version while Consilium is open. It monitors matching running process names and stops only instances with the verified executable identity. A shared executable can run different work, including unrelated scripts. Stopping can discard unsaved work. Brief or renamed instances may escape monitoring.",
+        None => "Undo removes the most recent policy change and leaves no executable rule.",
+    };
+    let remote_review = if remote_request {
+        " The paired computer must also review this change in its own native window."
+    } else {
+        ""
+    };
+    let unavailable = if !remote_request
+        && proposal.resulting_decision() == Some(Decision::Block)
+        && !process_policy::supported()
+    {
+        " Native executable enforcement is currently unavailable on this computer."
+    } else {
+        ""
+    };
+    let detail = format!("{request}\n\n{}: {}\nExecutable identity: {}\n\n{effect} The rule is stored on the owning computer. Enforcement runs only while Consilium is open. Undo changes the rule and cannot restart ended processes.{unavailable}{remote_review}", proposal.action.label(), proposal.executable.name, proposal.executable.key);
+    let action = match (remote_request, proposal.action) {
+        (true, PolicyAction::Allow) => "Request allow",
+        (true, PolicyAction::Block) => "Request block",
+        (true, PolicyAction::Undo) => "Request undo",
+        (false, PolicyAction::Allow) => "Allow executable",
+        (false, PolicyAction::Block) => "Block executable",
+        (false, PolicyAction::Undo) => "Undo policy change",
+    };
+    native_confirm(window, "Review executable policy", detail, action).await
+}
+
 async fn prepare(target: ProcessTarget) -> ActionResult {
     if !valid_target(&target) {
         return failed("Refresh the process inventory and choose a known process instance.");
@@ -279,6 +348,50 @@ async fn prepare(target: ProcessTarget) -> ActionResult {
         Ok(Ok(identity)) => ActionResult::Prepared { identity },
         Ok(Err(error)) => failed(&error),
         Err(error) => failed(&error.to_string()),
+    }
+}
+
+async fn prepare_policy(subject: PolicySubject) -> ActionResult {
+    let result = tokio::task::spawn_blocking(move || match subject {
+        PolicySubject::Process { target } if valid_target(&target) => {
+            process_policy::review_process(&target)
+        }
+        PolicySubject::Process { .. } => {
+            Err("Refresh the process inventory and choose a known process instance.".into())
+        }
+        PolicySubject::Rule { key, revision } => process_policy::review_rule(&key, revision),
+    })
+    .await;
+    match result {
+        Ok(Ok(review)) => ActionResult::PolicyPrepared { review },
+        Ok(Err(error)) => failed(&error),
+        Err(error) => failed(&error.to_string()),
+    }
+}
+
+fn matches_policy_subject(subject: &PolicySubject, review: &PolicyReview) -> bool {
+    if !process_policy::valid_executable(&review.executable) {
+        return false;
+    }
+    if review
+        .rule
+        .as_ref()
+        .is_some_and(|rule| rule.executable != review.executable || rule.revision == 0)
+    {
+        return false;
+    }
+    match subject {
+        PolicySubject::Process { target } => review
+            .identity
+            .as_ref()
+            .is_some_and(|identity| matches_target(target, identity)),
+        PolicySubject::Rule { key, revision } => {
+            review.identity.is_none()
+                && review
+                    .rule
+                    .as_ref()
+                    .is_some_and(|rule| &rule.executable.key == key && &rule.revision == revision)
+        }
     }
 }
 
@@ -297,6 +410,25 @@ struct Receipt<'a> {
     identity: &'a ProcessIdentity,
     approved_at_ms: u64,
     result: Option<&'a ActionResult>,
+}
+
+fn claim_receipt(path: &Path, receipt: &impl Serialize) -> std::io::Result<()> {
+    std::fs::create_dir_all(
+        path.parent()
+            .ok_or_else(|| std::io::Error::other("Process-action receipt has no parent"))?,
+    )?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(&serde_json::to_vec(receipt).map_err(std::io::Error::other)?)?;
+    file.sync_all()
+}
+
+fn finish_receipt(path: &Path, receipt: &impl Serialize) -> std::io::Result<()> {
+    serde_json::to_vec(receipt)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| crate::store::write_atomic(path, &bytes))
 }
 
 fn execute(
@@ -319,16 +451,7 @@ fn execute(
         result: None,
     };
     // Claim before any OS action; a crash or replay may leave an unknown result but cannot repeat it.
-    let claim = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        file.write_all(&serde_json::to_vec(&receipt).map_err(std::io::Error::other)?)?;
-        file.sync_all()
-    })();
-    if let Err(error) = claim {
+    if let Err(error) = claim_receipt(&path, &receipt) {
         return failed(&format!(
             "Process action was already claimed or could not be recorded: {error}"
         ));
@@ -341,13 +464,69 @@ fn execute(
         Err(error) => failed(&error),
     };
     receipt.result = Some(&result);
-    let persisted = serde_json::to_vec(&receipt)
-        .map_err(std::io::Error::other)
-        .and_then(|bytes| crate::store::write_atomic(&path, &bytes));
+    let persisted = finish_receipt(&path, &receipt);
     if persisted.is_err() {
         return failed("The process action finished, but its final receipt could not be saved. Do not retry until you refresh the process inventory.");
     }
     result
+}
+
+#[derive(Serialize)]
+struct PolicyReceipt<'a> {
+    request_id: &'a str,
+    origin: &'a str,
+    proposal: &'a Proposal,
+    approved_at_ms: u64,
+    result: Option<&'a ActionResult>,
+}
+
+fn execute_policy(
+    data: &Path,
+    request_id: &str,
+    origin: &str,
+    proposal: &Proposal,
+) -> ActionResult {
+    let Ok(path) = receipt_path(data, request_id) else {
+        return failed("Invalid process-action request identifier.");
+    };
+    let mut receipt = PolicyReceipt {
+        request_id,
+        origin,
+        proposal,
+        approved_at_ms: crate::store::now_ms(),
+        result: None,
+    };
+    if let Err(error) = claim_receipt(&path, &receipt) {
+        return failed(&format!(
+            "Policy action was already claimed or could not be recorded: {error}"
+        ));
+    }
+    let result = match process_policy::apply(proposal) {
+        Ok(rule) => ActionResult::PolicyResult {
+            rule,
+            receipt_id: request_id.into(),
+        },
+        Err(error) => failed(&error),
+    };
+    receipt.result = Some(&result);
+    if finish_receipt(&path, &receipt).is_err() {
+        return failed("The policy review finished, but its final receipt could not be saved. Refresh the executable policy before retrying.");
+    }
+    result
+}
+
+async fn approved_policy(request_id: String, origin: String, proposal: Proposal) -> ActionResult {
+    let Some(data) = crate::data_dir() else {
+        return failed("Process-action receipt storage is unavailable.");
+    };
+    match tokio::task::spawn_blocking(move || {
+        execute_policy(&data, &request_id, &origin, &proposal)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => failed(&error.to_string()),
+    }
 }
 
 async fn approved_stop(
@@ -397,23 +576,91 @@ pub(crate) async fn request_stop(
         ActionResult::Prepared { .. } => {
             return Err("The process changed before review. Refresh the inventory.".into())
         }
-        ActionResult::StopResult { .. } => {
+        result @ (ActionResult::Declined | ActionResult::Failed { .. }) => return Ok(result),
+        _ => {
             return Err("The paired computer did not return a process identity for review.".into())
         }
-        other => return Ok(other),
     };
     if !confirm(&window, &identity, &destination, None, node.is_some()).await? {
         return Ok(ActionResult::Declined);
     }
     if let Some(node) = node {
         match fetch(&node, Operation::Stop { identity }, STOP_TIMEOUT).await? {
-            ActionResult::Prepared { .. } => Err(
+            result @ (ActionResult::StopResult { .. }
+            | ActionResult::Declined
+            | ActionResult::Failed { .. }) => Ok(result),
+            _ => Err(
                 "The paired computer did not return a stop outcome. Refresh the inventory.".into(),
             ),
-            result => Ok(result),
         }
     } else {
         Ok(approved_stop(uuid::Uuid::new_v4().to_string(), "local".into(), identity).await)
+    }
+}
+
+pub(crate) async fn request_policy(
+    window: WebviewWindow,
+    node: Option<String>,
+    action: PolicyAction,
+    subject: PolicySubject,
+) -> Result<ActionResult, String> {
+    if window.label() != "main" {
+        return Err("Review executable policies in the main Consilium window.".into());
+    }
+    let (destination, prepared) = if let Some(node) = &node {
+        let name = peer_name(node).ok_or("Choose a connected paired computer.")?;
+        let result = fetch(
+            node,
+            Operation::ReviewPolicy {
+                subject: subject.clone(),
+            },
+            INSPECT_TIMEOUT,
+        )
+        .await?;
+        (name, result)
+    } else {
+        (
+            "this computer".into(),
+            prepare_policy(subject.clone()).await,
+        )
+    };
+    let review = match prepared {
+        ActionResult::PolicyPrepared { review } if matches_policy_subject(&subject, &review) => {
+            review
+        }
+        result @ (ActionResult::Declined | ActionResult::Failed { .. }) => return Ok(result),
+        _ => {
+            return Err(
+                "The executable policy changed or could not be reviewed. Refresh the inventory."
+                    .into(),
+            )
+        }
+    };
+    if action == PolicyAction::Undo && review.rule.is_none() {
+        return Err("There is no executable rule to undo.".into());
+    }
+    let proposal = Proposal::for_review(action, review);
+    if !confirm_policy(&window, &proposal, &destination, None, node.is_some()).await? {
+        return Ok(ActionResult::Declined);
+    }
+    if let Some(node) = node {
+        let result = fetch(
+            &node,
+            Operation::ApplyPolicy {
+                proposal: proposal.clone(),
+            },
+            STOP_TIMEOUT,
+        )
+        .await?;
+        match &result {
+            ActionResult::PolicyResult { rule, .. }
+                if rule.as_ref().map(|rule| rule.decision) == proposal.resulting_decision()
+                    && rule.as_ref().is_none_or(|rule| rule.executable == proposal.executable && rule.revision > 0) => Ok(result),
+            ActionResult::Declined | ActionResult::Failed { .. } => Ok(result),
+            _ => Err("The paired computer did not return a policy result. Refresh the executable policy.".into()),
+        }
+    } else {
+        Ok(approved_policy(uuid::Uuid::new_v4().to_string(), "local".into(), proposal).await)
     }
 }
 
@@ -453,9 +700,48 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
             Operation::Stop { identity } => {
                 review_remote_stop(&node, &requester, &request.request_id, identity, received).await
             }
+            Operation::ReviewPolicy { subject } => prepare_policy(subject).await,
+            Operation::ApplyPolicy { proposal } => {
+                review_remote_policy(&node, &requester, &request.request_id, proposal, received)
+                    .await
+            }
         };
         send_response(&node, request.request_id, result);
     });
+}
+
+async fn review_remote_policy(
+    node: &str,
+    requester: &str,
+    request_id: &str,
+    proposal: Proposal,
+    received: Instant,
+) -> ActionResult {
+    let Some(data) = crate::data_dir() else {
+        return failed("Process-action receipt storage is unavailable.");
+    };
+    if receipt_path(&data, request_id).is_ok_and(|path| path.exists()) {
+        return failed("This policy-action request was already reviewed or claimed.");
+    }
+    let checked = proposal.clone();
+    match tokio::task::spawn_blocking(move || process_policy::check_proposal(&checked)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return failed(&error),
+        Err(error) => return failed(&error.to_string()),
+    }
+    let Some(window) = APP.get().and_then(|app| app.get_webview_window("main")) else {
+        return failed("The owning computer has no native review window.");
+    };
+    match confirm_policy(&window, &proposal, "this computer", Some(requester), false).await {
+        Ok(true) if received.elapsed() <= REVIEW_TIME && peer_name(node).is_some() => {
+            approved_policy(request_id.into(), node.into(), proposal).await
+        }
+        Ok(true) => {
+            failed("The policy-action review expired or the requesting computer disconnected.")
+        }
+        Ok(false) => ActionResult::Declined,
+        Err(error) => failed(&error),
+    }
 }
 
 async fn review_remote_stop(

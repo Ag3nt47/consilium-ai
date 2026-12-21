@@ -62,6 +62,7 @@ mod peer_model;
 mod peer_processes;
 mod process_actions;
 mod process_control_native;
+mod process_policy;
 mod pressure;
 mod wifi;
 #[cfg(windows)]
@@ -2397,6 +2398,17 @@ async fn request_process_stop(
     process_actions::request_stop(window, node_id, target).await
 }
 
+/// Reviews an executable policy change on its owning computer through native human consent.
+#[tauri::command]
+async fn request_process_policy(
+    window: tauri::WebviewWindow,
+    node_id: Option<String>,
+    action: process_policy::PolicyAction,
+    subject: process_actions::PolicySubject,
+) -> Result<process_actions::ActionResult, String> {
+    process_actions::request_policy(window, node_id, action, subject).await
+}
+
 /// Samples Wi-Fi link quality (0-100%, red to green) for the bar under PC pressure.
 #[tauri::command]
 async fn wifi_status() -> Result<wifi::WifiStatus, String> {
@@ -2849,6 +2861,9 @@ pub fn run() {
                 tauri::async_runtime::spawn(task);
             });
             let engine = Arc::new(Engine::open(&data, ui, spawn)?);
+            if let Err(error) = process_policy::initialize(&data) {
+                eprintln!("Executable policy unavailable: {error}");
+            }
             let transcription = Arc::new(transcription::Transcriber::open(&data));
             announce_update(&engine, &data);
             // End AI turns orphaned by a force-quit or freeze, then resume them. Off the setup
@@ -3149,6 +3164,7 @@ pub fn run() {
             process_inventory,
             remote_process_inventory,
             request_process_stop,
+            request_process_policy,
             wifi_status,
             messaging_status,
             signal_relay_status,
