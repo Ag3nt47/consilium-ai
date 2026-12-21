@@ -788,9 +788,6 @@ impl Engine {
     /// `join` and an AI's as `heard`. Otherwise this computer's council members answer it in a
     /// turn of their own, if `may_start` allows (it limits how often AIs alone can start one).
     pub fn from_linked(self: &Arc<Self>, id: &str, event: &Event, may_start: &dyn Fn() -> bool) {
-        if event.sender == "human" {
-            let _ = crate::waiting::clear_conversation(self.store.dir(), id);
-        }
         // A retried board snapshot reuses its saved Consilium event. Its assigned work is already
         // visible to a running turn, and an answer after the event proves a completed dispatch.
         if event.sender == council::CONSILIUM
@@ -806,6 +803,17 @@ impl Engine {
             .into_iter()
             .filter(|m| !crate::switched::is_off(self.store.dir(), id, m))
             .collect();
+        let human_targets = if event.sender == "human" {
+            let targets = if event.via.is_some() {
+                prompt::linked_human_mentions(&event.text, &event.to, &prompt::here_slug()).unwrap_or_else(|| members.clone())
+            } else {
+                self.addressed(if event.to.is_empty() { members.clone() } else { event.to.clone() }, &event.text)
+            };
+            let targets: Vec<String> = targets.into_iter().filter(|id| members.contains(id)).collect();
+            if targets.is_empty() { return; }
+            let _ = crate::waiting::clear_agents(self.store.dir(), id, &targets);
+            targets
+        } else { vec![] };
         // Another computer's AI may address AIs here by handle, e.g. "@claude-<this computer>".
         let addressed: Vec<String> = if event.sender == "human" {
             vec![]
@@ -825,7 +833,7 @@ impl Engine {
             let live = self.running.lock().unwrap().get(id).map(|r| (r.council.clone(), r.turn.clone()));
             if let Some((council, turn)) = live.filter(|(_, t)| tried.as_deref() != Some(t.as_str())) {
                 let taken = if event.sender == "human" {
-                    match self.join_turn(&council, id, &turn, event, &members) {
+                    match self.join_turn(&council, id, &turn, event, &human_targets) {
                         JoinResult::Joined => true,
                         JoinResult::Closed => false,
                         JoinResult::Deferred(_) => return,
@@ -847,7 +855,7 @@ impl Engine {
             // all finished, blocked or owned elsewhere. Explicit handoffs by handle and the
             // human's direct messages still start their normal one-round turn.
             let targets = if event.sender == "human" {
-                members.clone()
+                human_targets.clone()
             } else if !addressed.is_empty() {
                 addressed.clone()
             } else {
@@ -6183,6 +6191,19 @@ mod tests {
         let peer = app.store.append_imported(&conv, "gpt", "message", vec![], "Waiting.", Some("Mac".into()), None).unwrap();
         app.from_linked(&conv, &peer, &|| panic!("uninstalled AIs must not consume another peer turn"));
         assert!(!app.busy(&conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_human_targeting_the_origin_model_does_not_wake_this_council() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("origin-only local work").unwrap().id;
+        let human = app.store.append_imported(&conv, "human", "message", vec!["phi".into()],
+            "@phi review the existing receipt, no other AI should answer.", Some("Mac".into()), None).unwrap();
+        app.from_linked(&conv, &human, &|| panic!("an origin-only handle must not start a linked turn"));
+        assert!(!app.busy(&conv));
+        assert!(!term.busy(&conv));
+        assert_eq!(said(&app, &conv).len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
