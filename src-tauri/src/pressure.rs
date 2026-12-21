@@ -204,16 +204,16 @@ fn sample_with(host: &Mutex<HostSampler>, initialize: impl FnOnce() -> Result<Sy
 
 /// The last ordinary System Status sample, read without another OS process refresh.
 /// No process arguments, environment, executable paths or account data are serialized.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProcessInventory {
     pub generation: u64,
     pub sampled_at_ms: u64,
     pub interval_ms: Option<u64>,
-    pub io_scope: &'static str,
+    pub io_scope: String,
     pub processes: Vec<ProcessInventoryEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProcessInventoryEntry {
     pub pid: u32,
     pub parent_pid: Option<u32>,
@@ -234,6 +234,26 @@ pub struct ProcessInventoryEntry {
 pub fn process_inventory() -> Result<ProcessInventory, String> {
     let sampler = HOST.get_or_init(|| Mutex::new(HostSampler::default()));
     let sampler = sampler.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    inventory_from(&sampler)
+}
+
+/// Returns a fresh process inventory snapshot, sampling once if no recent System Status sample exists.
+pub fn fresh_process_inventory() -> Result<ProcessInventory, String> {
+    fresh_inventory_with(HOST.get_or_init(|| Mutex::new(HostSampler::default())), System::new_all)
+}
+
+fn fresh_inventory_with(
+    host: &Mutex<HostSampler>,
+    initialize: impl FnOnce() -> Result<System, sysinfo::Error>,
+) -> Result<ProcessInventory, String> {
+    {
+        let sampler = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(inventory) = inventory_from(&sampler) {
+            return Ok(inventory);
+        }
+    }
+    let _ = sample_with(host, initialize);
+    let sampler = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     inventory_from(&sampler)
 }
 
@@ -277,7 +297,7 @@ fn inventory_from(sampler: &HostSampler) -> Result<ProcessInventory, String> {
         generation: sampler.generation,
         sampled_at_ms: observed.at_ms,
         interval_ms: observed.interval_ms,
-        io_scope: if cfg!(windows) { "all_io" } else { "disk_io" },
+        io_scope: if cfg!(windows) { "all_io" } else { "disk_io" }.into(),
         processes,
     })
 }
@@ -480,6 +500,28 @@ mod tests {
         assert!(row.cpu_percent.is_none() && row.io_read_bytes.is_none() && row.io_write_bytes.is_none());
         state.observation.as_mut().unwrap().at = Instant::now() - (MAX_INVENTORY_AGE + Duration::from_secs(1));
         assert!(inventory_from(&state).unwrap_err().contains("stale"));
+    }
+
+    #[test]
+    fn fresh_inventory_samples_only_when_missing_or_stale() {
+        let host = Mutex::new(HostSampler::default());
+        assert!(fresh_inventory_with(&host, || Err(sysinfo::Error::Unsupported)).is_err());
+
+        let initial = fresh_inventory_with(&host, System::new_all).unwrap();
+        assert_eq!(initial.generation, 1);
+        assert!(!initial.processes.is_empty());
+
+        let cached = fresh_inventory_with(&host, || panic!("fresh cache must not re-initialize")).unwrap();
+        assert_eq!(cached.generation, 1);
+
+        let encoded = serde_json::to_string(&cached).unwrap();
+        let decoded: ProcessInventory = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, cached);
+
+        host.lock().unwrap().observation.as_mut().unwrap().at =
+            Instant::now() - (MAX_INVENTORY_AGE + Duration::from_secs(1));
+        let refreshed = fresh_inventory_with(&host, || panic!("stale host keeps existing System")).unwrap();
+        assert_eq!(refreshed.generation, 2);
     }
 
     #[test]
