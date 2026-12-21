@@ -186,7 +186,7 @@ class NativePlayback implements PackPlayback {
   private paused = false;
   private begun = false;
   private failed = false;
-  private pending = true;
+  private pending = false;
   private context: AudioContext | null = null;
   private output: AudioNode | null = null;
   private streamDone = false;
@@ -203,8 +203,9 @@ class NativePlayback implements PackPlayback {
     try {
       const remote = profile.id.startsWith("peer:");
       const webAudio = await this.prepareStream(pan);
+      if (this.stopped) return;
+      this.pending = true;
       if (!remote && webAudio) {
-        if (this.stopped) return;
         const onAudio = new Channel<PcmChunk>();
         onAudio.onmessage = (packet) => {
           if (this.stopped) return;
@@ -217,7 +218,6 @@ class NativePlayback implements PackPlayback {
         }
         return;
       }
-      if (this.stopped) return;
       const bytes = await invoke<ArrayBuffer>("voice_synthesize", { requestId: this.requestId, voiceId: profile.id, text });
       this.pending = false;
       if (this.stopped) return;
