@@ -2822,6 +2822,9 @@ checking what it would remove (list the folder first), so everything else still 
                 // A gate error fails forward rather than disabling the council.
                 Some(Err(_)) | None => None,
             };
+            // Do not admit an answer during CLI maintenance. Carry this lease into council's
+            // durable reply commit, including API answers and local post-processing.
+            let maintenance = crate::cli_updates::wait_shared(&cancel).await?;
             // Git can briefly touch many files in a large repository, so keep it off the async
             // executor and bound the wait. A slow/non-git folder must never delay the AI turn.
             // Share one status read between the prompt and the linked-computer summary.
@@ -3041,9 +3044,10 @@ checking what it would remove (list the folder first), so everything else still 
             if let Some(model) = reply.as_ref().ok().and_then(|r| r.model.as_deref()) {
                 record_model(&data, agent.id, model);
             }
-            reply.map(|reply| council::CompletedReply {
+            Ok(council::CompletedReply {
                 reply,
                 workload: Some(workload),
+                maintenance,
             })
         })
     }

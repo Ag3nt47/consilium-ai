@@ -865,6 +865,7 @@ export const demoApi = {
     })),
   restartApp: async () => undefined,
   setAutoInstallUpdates: async () => undefined,
+  setAutoUpdateAgentClis: async () => undefined,
   stageReleaseUpdate: async () => undefined,
   stressTestLink: async () => [],
   pickModulePackage: async () => null,

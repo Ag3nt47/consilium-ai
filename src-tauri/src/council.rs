@@ -35,13 +35,14 @@ pub type Reply = Pin<Box<dyn Future<Output = Result<CompletedReply, String>> + S
 
 /// Keeps successful work reserved until council has saved the reply and its task changes.
 pub struct CompletedReply {
-    pub reply: AgentReply,
+    pub reply: Result<AgentReply, String>,
     pub workload: Option<crate::task_reservations::Lease>,
+    pub maintenance: Option<std::fs::File>,
 }
 
 impl From<AgentReply> for CompletedReply {
     fn from(reply: AgentReply) -> Self {
-        Self { reply, workload: None }
+        Self { reply: Ok(reply), workload: None, maintenance: None }
     }
 }
 
@@ -964,9 +965,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         } else {
             human_context.clone()
         };
-        let (result, _workload) = match s.host.ask(agent, n, rounds, events, mine).await {
-            Ok(completed) => (Ok(completed.reply), completed.workload),
-            Err(error) => (Err(error), None),
+        let (result, _workload, _maintenance) = match s.host.ask(agent, n, rounds, events, mine).await {
+            Ok(completed) => (completed.reply, completed.workload, completed.maintenance),
+            Err(error) => (Err(error), None, None),
         };
         if result.is_ok() {
             if let Some(link) = crate::link_handle() {

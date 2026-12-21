@@ -1,9 +1,9 @@
-//! Read-only version checks for the command-line tools behind council AIs.
+//! Publisher version checks for the command-line tools behind council AIs.
 //!
 //! An update is offered only when Consilium can identify the selected executable's release
 //! channel. In particular, a Codex binary bundled inside ChatGPT/Codex is owned by that desktop
 //! app: comparing it with npm or running `codex update` would target a different installation.
-//! `setup` owns execution and keeps the existing terminal confirmation in front of every update.
+//! `setup` selects the fixed publisher command; `cli_updates` coordinates automatic maintenance.
 
 use crate::agents::Kind;
 use semver::Version;
@@ -20,6 +20,7 @@ const MAX_BODY: usize = 64 * 1024;
 
 const CODEX_LATEST: &str = "https://api.github.com/repos/openai/codex/releases/latest";
 const CLAUDE_LATEST: &str = "https://downloads.claude.ai/claude-code-releases/latest";
+const CLAUDE_STABLE: &str = "https://downloads.claude.ai/claude-code-releases/stable";
 const GEMINI_LATEST: &str = "https://registry.npmjs.org/%40google%2Fgemini-cli/latest";
 const ANTIGRAVITY_MANIFESTS: &str =
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
@@ -28,6 +29,7 @@ const ANTIGRAVITY_MANIFESTS: &str =
 enum ChannelId {
     CodexStable,
     ClaudeStable,
+    ClaudeLatest,
     GeminiStable,
     Antigravity(&'static str),
 }
@@ -108,7 +110,7 @@ fn launcher_mentions(path: &Path, marker: &str) -> bool {
         .contains(marker)
 }
 
-fn node_package(path: &Path, package: &str) -> bool {
+pub(crate) fn node_package(path: &Path, package: &str) -> bool {
     let marker = format!("/node_modules/{}/", package.to_ascii_lowercase());
     normalized(path).contains(&marker)
         || canonical_normalized(path).is_some_and(|p| p.contains(&marker))
@@ -116,12 +118,20 @@ fn node_package(path: &Path, package: &str) -> bool {
 }
 
 fn bundled_codex(path: &Path) -> bool {
-    let p = normalized(path);
-    (p.contains("/chatgpt.app/contents/resources/codex")
-        || p.contains("/codex.app/contents/resources/codex")
-        || p.contains("/chatgpt/") && p.contains("/resources/codex")
-        || p.contains("/openai/chatgpt/") && p.contains("/resources/codex"))
-        && !p.contains("/.codex/packages/standalone/releases/")
+    fn bundled(p: &str) -> bool {
+        if p.contains("/.codex/packages/standalone/releases/") {
+            return false;
+        }
+        p.contains("/chatgpt.app/contents/resources/codex")
+            || p.contains("/codex.app/contents/resources/codex")
+            || p.contains("/chatgpt/") && p.contains("/resources/codex")
+            || p.contains("/windowsapps/openai.codex_")
+            || p.contains("/.codex/packages/app-server-daemon/")
+            || p.contains("/programs/openai/codex/")
+            || p.contains("/programs/codex/")
+            || p.contains("/openai/codex/") && p.ends_with("/bin/codex.exe")
+    }
+    bundled(&normalized(path)) || canonical_normalized(path).is_some_and(|p| bundled(&p))
 }
 
 fn supported_codex(path: &Path) -> bool {
@@ -158,6 +168,122 @@ fn antigravity_platform() -> Option<&'static str> {
     }
 }
 
+fn read_settings(path: &Path) -> Option<Value> {
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.len() <= 1024 * 1024 => serde_json::from_slice(&bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Value::Null),
+        _ => None,
+    }
+}
+
+fn setting_opt_out(value: &Value) -> bool {
+    value.as_bool() == Some(true)
+        || value
+            .as_str()
+            .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+}
+
+fn claude_channel_from(settings: &Value) -> Option<Channel> {
+    if !(settings.is_null() || settings.is_object()) {
+        return None;
+    }
+    if ["DISABLE_AUTOUPDATER", "DISABLE_UPDATES"]
+        .iter()
+        .any(|key| setting_opt_out(&settings["env"][key]))
+    {
+        return None;
+    }
+    let (id, url, source) = match settings["autoUpdatesChannel"].as_str() {
+        Some("stable") => (
+            ChannelId::ClaudeStable,
+            CLAUDE_STABLE,
+            "Anthropic Claude Code stable channel",
+        ),
+        None if !settings["autoUpdatesChannel"].is_null() => return None,
+        None | Some("latest") => (
+            ChannelId::ClaudeLatest,
+            CLAUDE_LATEST,
+            "Anthropic Claude Code latest channel",
+        ),
+        _ => return None,
+    };
+    Some(Channel {
+        id,
+        url: url.into(),
+        source,
+        document: Document::PlainVersion,
+    })
+}
+
+// An enterprise policy may select a different channel or pin the executable. Do not guess when a
+// managed policy is present; leave the publisher's managed updater responsible for it.
+#[cfg(windows)]
+fn claude_registry_policy() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    let key: Vec<u16> = "SOFTWARE\\Policies\\ClaudeCode"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .any(|root| {
+            let mut opened = std::ptr::null_mut();
+            // The key is NUL terminated and opened only for querying policy existence.
+            let status = unsafe { RegOpenKeyExW(root, key.as_ptr(), 0, KEY_READ, &mut opened) };
+            if status == 0 {
+                unsafe {
+                    RegCloseKey(opened);
+                }
+                return true;
+            }
+            status != 2 && status != 3
+        })
+}
+
+#[cfg(not(windows))]
+fn claude_registry_policy() -> bool {
+    false
+}
+
+fn may_exist(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn claude_channel() -> Option<Channel> {
+    let managed = match std::env::consts::OS {
+        "windows" => {
+            std::env::var_os("ProgramFiles").map(|base| Path::new(&base).join("ClaudeCode"))?
+        }
+        "macos" => {
+            if may_exist(Path::new(
+                "/Library/Managed Preferences/com.anthropic.claudecode.plist",
+            )) {
+                return None;
+            }
+            Path::new("/Library/Application Support/ClaudeCode").to_path_buf()
+        }
+        _ => Path::new("/etc/claude-code").to_path_buf(),
+    };
+    if may_exist(&managed.join("managed-settings.json"))
+        || may_exist(&managed.join("managed-settings.d"))
+        || claude_registry_policy()
+    {
+        return None;
+    }
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))?;
+    if !config.is_absolute() {
+        return None;
+    }
+    claude_channel_from(&read_settings(&config.join("settings.json"))?)
+}
+
 fn channel(kind: Kind, path: &Path, installed: &str) -> Result<Option<Channel>, String> {
     Ok(Some(match kind {
         Kind::Codex if bundled_codex(path) => return Ok(None),
@@ -170,14 +296,11 @@ fn channel(kind: Kind, path: &Path, installed: &str) -> Result<Option<Channel>, 
         Kind::Codex => {
             return Err("this Codex build is app-bundled, custom, or pre-release; its owner must update it".into())
         }
-        Kind::ClaudeCode if stable_installed(installed) => Channel {
-            id: ChannelId::ClaudeStable,
-            url: CLAUDE_LATEST.into(),
-            source: "Anthropic Claude Code stable channel",
-            document: Document::PlainVersion,
-        },
+        Kind::ClaudeCode if stable_installed(installed) => {
+            claude_channel().ok_or("Claude Code's update channel is managed by its owner")?
+        }
         Kind::ClaudeCode => {
-            return Err("this Claude Code build is not on the stable channel; Consilium will not switch channels".into())
+            return Err("this Claude Code build is not on a supported release channel".into())
         }
         Kind::GeminiCli if node_package(path, "@google/gemini-cli") && stable_installed(installed) => Channel {
             id: ChannelId::GeminiStable,
@@ -208,7 +331,7 @@ fn managed_source(kind: Kind, path: &Path) -> String {
             "bundled with the ChatGPT/Codex desktop app; updated with that app".into()
         }
         Kind::Codex => "custom or pre-release Codex installation; update channel unchanged".into(),
-        Kind::ClaudeCode => "non-stable Claude Code installation; update channel unchanged".into(),
+        Kind::ClaudeCode => "Claude Code update channel is managed or unavailable".into(),
         Kind::GeminiCli => {
             "non-npm or non-stable Gemini CLI installation; update channel unchanged".into()
         }
@@ -334,12 +457,22 @@ async fn latest(channel: &Channel) -> Result<String, String> {
     result
 }
 
-fn semantic_version(text: &str) -> Option<Version> {
+pub(crate) fn semantic_version(text: &str) -> Option<Version> {
     text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ':' | '='))
         .map(|part| {
             part.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '+'))
         })
         .find_map(parse_exact_version)
+}
+
+pub(crate) fn automatic_source(kind: Kind, path: &Path, installed: &str) -> Option<String> {
+    if !automatic_supported(kind, path) {
+        return None;
+    }
+    channel(kind, path, installed)
+        .ok()
+        .flatten()
+        .map(|channel| channel.source.to_owned())
 }
 
 pub async fn check(kind: Kind, path: &Path, installed_output: &str) -> Check {
@@ -363,6 +496,73 @@ pub async fn check(kind: Kind, path: &Path, installed_output: &str) -> Check {
             error: Some(error),
         },
     }
+}
+
+/// Automatic maintenance is limited to recognized installations. Manual Setup remains available
+/// for installations whose ownership cannot be verified.
+pub(crate) fn automatic_supported(kind: Kind, path: &Path) -> bool {
+    let canonical = canonical_normalized(path).unwrap_or_else(|| normalized(path));
+    let local = dirs::data_local_dir();
+    let home = dirs::home_dir();
+    let same_install = |base: Option<&Path>, relative: &str| {
+        base.is_some_and(|base| {
+            let expected = base.join(relative);
+            normalized(&expected) == normalized(path)
+                || canonical_normalized(&expected).is_some_and(|p| p == canonical)
+        })
+    };
+    match kind {
+        Kind::Codex => {
+            !bundled_codex(path)
+                && (node_package(path, "@openai/codex")
+                    || canonical.contains("/.codex/packages/standalone/releases/"))
+        }
+        Kind::ClaudeCode => {
+            !disabled_by_env("DISABLE_AUTOUPDATER")
+                && !disabled_by_env("DISABLE_UPDATES")
+                && claude_channel().is_some()
+                && (node_package(path, "@anthropic-ai/claude-code")
+                    || home.as_ref().is_some_and(|home| {
+                        let versions = home.join(".local/share/claude/versions");
+                        let versions = canonical_normalized(&versions)
+                            .unwrap_or_else(|| normalized(&versions));
+                        canonical.starts_with(&format!("{versions}/"))
+                            || std::env::consts::OS == "windows"
+                                && same_install(Some(home), ".local/bin/claude.exe")
+                                && std::fs::symlink_metadata(path)
+                                    .is_ok_and(|metadata| !metadata.file_type().is_symlink())
+                    }))
+        }
+        Kind::Antigravity => {
+            !disabled_by_env("AGY_CLI_DISABLE_AUTO_UPDATE")
+                && ([".local/bin/agy", ".local/bin/agy.exe"]
+                    .iter()
+                    .any(|p| same_install(home.as_deref(), p))
+                    || same_install(local.as_deref(), "agy/bin/agy.exe"))
+        }
+        Kind::GeminiCli => {
+            node_package(path, "@google/gemini-cli")
+                && home.as_ref().is_some_and(|home| {
+                    read_settings(&home.join(".gemini/settings.json")).is_some_and(|settings| {
+                        settings["general"]["enableAutoUpdate"].as_bool() != Some(false)
+                    })
+                })
+        }
+        Kind::XaiApi | Kind::DeepSeekApi | Kind::CustomApi => false,
+    }
+}
+
+fn disabled_by_env(name: &str) -> bool {
+    std::env::var(name)
+        .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+pub(crate) fn newer_stable(before: &str, after: &str) -> bool {
+    semantic_version(before)
+        .zip(semantic_version(after))
+        .is_some_and(|(before, after)| {
+            before.pre.is_empty() && after.pre.is_empty() && after.cmp_precedence(&before).is_gt()
+        })
 }
 
 /// The fixed publisher update method for this exact installed executable. The setup terminal turns
@@ -398,7 +598,12 @@ mod tests {
     fn bundled_codex_never_uses_the_npm_or_self_update_channel() {
         let chatgpt = Path::new("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex");
         let codex = Path::new("/Applications/Codex.app/Contents/Resources/codex");
-        for path in [chatgpt, codex] {
+        let windows = Path::new("C:/fixture/AppData/Local/Programs/OpenAI/Codex/bin/codex.exe");
+        let windows_store = Path::new(
+            "C:/Program Files/WindowsApps/OpenAI.Codex_2p2nqsd0c76g0/resources/codex.exe",
+        );
+        let daemon = Path::new("/fixture/.codex/packages/app-server-daemon/releases/0.170.0/codex");
+        for path in [chatgpt, codex, windows, windows_store, daemon] {
             assert!(bundled_codex(path));
             assert!(test_channel(
                 Kind::Codex,
@@ -452,12 +657,42 @@ mod tests {
             "0.75.0-preview.0",
         )
         .is_none());
-        assert!(test_channel(
+        assert!(test_channel(Kind::ClaudeCode, "/opt/claude", "2.2.0-beta.1").is_none());
+    }
+
+    #[test]
+    fn claude_release_channel_follows_the_users_settings() {
+        let stable = serde_json::json!({"autoUpdatesChannel": "stable"});
+        assert_eq!(claude_channel_from(&stable).unwrap().url, CLAUDE_STABLE);
+        assert_eq!(
+            claude_channel_from(&Value::Null).unwrap().url,
+            CLAUDE_LATEST
+        );
+        let opted_out = serde_json::json!({"env": {"DISABLE_AUTOUPDATER": "1"}});
+        assert!(claude_channel_from(&opted_out).is_none());
+        let unknown = serde_json::json!({"autoUpdatesChannel": "custom"});
+        assert!(claude_channel_from(&unknown).is_none());
+    }
+
+    #[test]
+    fn requires_a_real_stable_version_increase() {
+        assert!(newer_stable("codex-cli 0.178.0", "codex-cli 0.179.0"));
+        assert!(!newer_stable("0.178.0", "0.178.0+another-build"));
+        assert!(!newer_stable("0.178.0", "0.177.0"));
+        assert!(!newer_stable("0.178.0", "0.179.0-beta.0"));
+        assert!(!newer_stable("0.178.0", "unreadable"));
+        assert!(!automatic_supported(
+            Kind::Codex,
+            Path::new("/opt/custom/codex")
+        ));
+        assert!(!automatic_supported(
             Kind::ClaudeCode,
-            "/opt/claude",
-            "2.2.0-beta.1"
-        )
-        .is_none());
+            Path::new("/opt/custom/claude")
+        ));
+        assert!(!automatic_supported(
+            Kind::Antigravity,
+            Path::new("/opt/custom/agy")
+        ));
     }
 
     #[test]

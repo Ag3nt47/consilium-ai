@@ -710,7 +710,12 @@ async fn run_specialist(
             specialist.turn_count
         ),
     );
-    let work = run_turn(&pool, &engine, &specialist, &token, requester);
+    // Hold the maintenance lease through specialist result persistence, not just its CLI call.
+    let mut _maintenance_lease = None;
+    let work = async {
+        _maintenance_lease = Some(crate::cli_updates::wait_shared(&token).await?);
+        run_turn(&pool, &engine, &specialist, &token, requester).await
+    };
     tokio::pin!(work);
     let parent_stopped = async {
         if let Some(cancel) = parent_cancel {

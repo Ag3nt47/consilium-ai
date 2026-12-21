@@ -6510,8 +6510,25 @@ export default function App() {
                     .catch((err) => setError(`Couldn't update setting: ${err}`));
                 }}
               />
-              Install updates and restart automatically (the AIs' work resumes after; waits for running commands)
+              Install Consilium updates and restart automatically (the AIs' work resumes after; waits for running commands)
             </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.auto_update_agent_clis ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api
+                    .setAutoUpdateAgentClis(on)
+                    .then(() => setCouncil((c) => (c ? { ...c, auto_update_agent_clis: on } : c)))
+                    .catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Automatically update supported AI command-line tools and restart Consilium when idle
+            </label>
+            <p className="muted small">
+              Checks publisher releases for recognized standalone and npm CLI installations. Desktop-bundled and other managed tools keep their owner's updates.
+            </p>
             <div className="row">
               <button title="Check GitHub for a newer Consilium release now" className="btn ghost" onClick={checkNow}>
                 Check GitHub now

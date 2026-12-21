@@ -5,6 +5,7 @@
 mod agents;
 mod agent_roster;
 mod agent_updates;
+mod cli_updates;
 mod apiagent;
 mod attach;
 mod autocontinue;
@@ -1402,6 +1403,11 @@ fn offline_update_status() -> offline_update::Status {
 #[tauri::command]
 fn set_auto_install_updates(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_auto_install_updates(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_auto_update_agent_clis(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_auto_update_agent_clis(on).map(|_| ())
 }
 
 /// Status of the most recent session safety snapshot.
@@ -2875,6 +2881,7 @@ pub fn run() {
             offline_update::start(app.state::<AppState>().engine.clone(), data.clone());
             // Installs newer builds by itself and restarts, unless turned off in Settings.
             start_auto_install(app.handle().clone(), app.state::<AppState>().engine.clone());
+            cli_updates::start(app.state::<AppState>().engine.clone());
             // Restarts the app if it freezes (a lock that stays taken, a stalled runtime).
             stall::start(app.handle().clone(), app.state::<AppState>().engine.clone(), data.clone());
             // Keeps the council's local models (Ollama) loaded, so they answer without a cold start.
@@ -3079,6 +3086,7 @@ pub fn run() {
             set_local_mode,
             set_handover_log,
             set_auto_install_updates,
+            set_auto_update_agent_clis,
             stress_test_link,
             release_check_requested,
             offline_update_status,

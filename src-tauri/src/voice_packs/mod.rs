@@ -138,6 +138,10 @@ static CACHE_ACCESS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(()
 static INSTALLS: OnceLock<Mutex<HashMap<String, CancellationToken>>> = OnceLock::new();
 static SPEAKING: OnceLock<Mutex<HashMap<String, CancellationToken>>> = OnceLock::new();
 
+pub(crate) fn work_in_progress() -> bool {
+    [INSTALLS.get(), SPEAKING.get()].into_iter().flatten().any(|jobs| !jobs.lock().unwrap().is_empty())
+}
+
 fn settings_path() -> Result<PathBuf, String> {
     crate::data_dir()
         .map(|dir| dir.join("voice-packs.json"))
@@ -608,6 +612,7 @@ fn local_installable(id: &str) -> Result<&'static Pack, String> {
 
 #[tauri::command]
 pub async fn voice_pack_install(id: String) -> Result<VoiceStatus, String> {
+    let _maintenance = crate::cli_updates::try_shared().map_err(|_| "AI CLI maintenance is running. Retry when it finishes.")?;
     let pack = local_installable(&id)?;
     let _guard = CACHE_ACCESS
         .try_write()
@@ -785,6 +790,7 @@ async fn synthesize(
     {
         return Err("Invalid speech synthesis request.".into());
     }
+    let _maintenance = crate::cli_updates::try_shared().map_err(|_| "AI CLI maintenance is running. Retry when it finishes.")?;
     let (pack, profile) = voice(&voice_id)?;
     let _guard = CACHE_ACCESS
         .try_read()

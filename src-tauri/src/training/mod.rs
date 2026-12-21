@@ -20,6 +20,10 @@ const OLLAMA_URL: &str = "http://127.0.0.1:11434";
 static LOCK: Mutex<()> = Mutex::new(());
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
 
+pub(crate) fn work_in_progress() -> bool {
+    JOB.lock().unwrap().is_some()
+}
+
 #[derive(Clone)]
 struct Job {
     name: String,
@@ -27,19 +31,23 @@ struct Job {
 }
 
 /// Only one dependency install, training run or evaluation may use the local runtime at a time.
-struct JobGuard(CancellationToken);
+struct JobGuard {
+    token: CancellationToken,
+    _maintenance: Option<std::fs::File>,
+}
 impl JobGuard {
     fn start(name: &str) -> Result<Self, String> {
         let mut job = JOB.lock().map_err(err)?;
         if job.is_some() {
             return Err("A trainer operation is already running.".into());
         }
+        let maintenance = crate::cli_updates::try_shared().map_err(|_| "AI CLI maintenance is running. Retry when it finishes.")?;
         let token = CancellationToken::new();
         *job = Some(Job {
             name: name.into(),
             cancel: token.clone(),
         });
-        Ok(Self(token))
+        Ok(Self { token, _maintenance: maintenance })
     }
 }
 impl Drop for JobGuard {
@@ -489,7 +497,7 @@ pub async fn training_install(qlora: bool) -> Result<Status, String> {
     if !python.is_file() {
         let mut cmd = system_command(if cfg!(windows) { "python" } else { "python3" })?;
         cmd.arg("-m").arg("venv").arg(runtime(&root)?);
-        run_process(cmd, &root, &job.0).await?;
+        run_process(cmd, &root, &job.token).await?;
     }
     let mut cmd = command(&python);
     cmd.args([
@@ -506,10 +514,10 @@ pub async fn training_install(qlora: bool) -> Result<Status, String> {
     if qlora {
         cmd.arg("bitsandbytes>=0.45,<1");
     }
-    run_process(cmd, &root, &job.0).await?;
+    run_process(cmd, &root, &job.token).await?;
     let mut cmd = command(&python);
     cmd.args(["-c", if qlora { "import torch, transformers, peft, accelerate, safetensors, bitsandbytes; assert torch.cuda.is_available(), 'QLoRA requires CUDA-enabled PyTorch'" } else { "import torch, transformers, peft, accelerate, safetensors" }]);
-    run_process(cmd, &root, &job.0).await?;
+    run_process(cmd, &root, &job.token).await?;
     fs::write(runtime(&root)?.join("lora.ready"), b"1").map_err(err)?;
     if qlora {
         fs::write(runtime(&root)?.join("qlora.ready"), b"1").map_err(err)?;
@@ -648,7 +656,7 @@ pub async fn training_run(
         ("HF_HUB_DISABLE_TELEMETRY", "1"),
         ("WANDB_DISABLED", "true"),
     ]);
-    run_process(cmd, &root, &job.0).await?;
+    run_process(cmd, &root, &job.token).await?;
     // A canceled or failed training run is deliberately not published as a new version.
     if !stage.join("adapter/adapter_model.safetensors").is_file()
         || !stage.join("adapter/adapter_config.json").is_file()
@@ -691,7 +699,7 @@ pub async fn training_run(
     write_json(&stage.join("manifest.json"), &a)?;
     {
         let _lock = LOCK.lock().map_err(err)?;
-        if job.0.is_cancelled() || !settings(&root)?.enabled {
+        if job.token.is_cancelled() || !settings(&root)?.enabled {
             return Err("Training canceled or the approved traces collector was disabled.".into());
         }
         fs::rename(&stage, &final_dir).map_err(err)?;
@@ -860,7 +868,7 @@ pub async fn training_export(version: u32) -> Result<Status, String> {
     let job = JobGuard::start("Exporting merged model for Ollama")?;
     let root = root()?;
     let mut a = adapter(&root, version)?;
-    prepare_export(&root, &mut a, &job.0).await?;
+    prepare_export(&root, &mut a, &job.token).await?;
     drop(job);
     status(&root)
 }
@@ -902,7 +910,7 @@ pub async fn training_evaluate(version: u32) -> Result<Status, String> {
                     .into(),
             );
         }
-        prepare_export(&root, &mut a, &job.0).await?;
+        prepare_export(&root, &mut a, &job.token).await?;
         let mut cmd = system_command("ollama")?;
         cmd.arg("create")
             .arg(&a.candidate_tag)
@@ -910,7 +918,7 @@ pub async fn training_evaluate(version: u32) -> Result<Status, String> {
             .arg(&a.modelfile)
             .current_dir(adapter_dir(&root, version)?)
             .env("OLLAMA_HOST", OLLAMA_URL);
-        run_process(cmd, &root, &job.0).await?;
+        run_process(cmd, &root, &job.token).await?;
         a.candidate_digest = Some(model_digest(&a.candidate_tag).await?);
         save_adapter(&root, &a)?;
     }
@@ -924,8 +932,8 @@ pub async fn training_evaluate(version: u32) -> Result<Status, String> {
         if trace.approved_by != "human" {
             return Err("Held-out dataset contains an unapproved trace.".into());
         }
-        let base = ask(&client, &a.base_tag, &trace.prompt, &job.0).await?;
-        let candidate = ask(&client, &a.candidate_tag, &trace.prompt, &job.0).await?;
+        let base = ask(&client, &a.base_tag, &trace.prompt, &job.token).await?;
+        let candidate = ask(&client, &a.candidate_tag, &trace.prompt, &job.token).await?;
         rows.push(Scored {
             base: score(&base, &trace.response),
             candidate: score(&candidate, &trace.response),

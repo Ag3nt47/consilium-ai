@@ -353,11 +353,14 @@ pub struct Outcome {
 static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 #[derive(Debug)]
-pub struct RunGuard(String);
+pub struct RunGuard {
+    key: String,
+    _cli_lease: Option<std::fs::File>,
+}
 impl Drop for RunGuard {
     fn drop(&mut self) {
         if let Some(set) = RUNNING.lock().unwrap().as_mut() {
-            set.remove(&self.0);
+            set.remove(&self.key);
         }
     }
 }
@@ -373,10 +376,14 @@ pub fn running_keys() -> Vec<String> {
     RUNNING.lock().unwrap().as_ref().map(|set| set.iter().cloned().collect()).unwrap_or_default()
 }
 
-fn claim(key: &str) -> Option<RunGuard> {
+fn claim(key: &str) -> Result<RunGuard, String> {
+    let lease = crate::cli_updates::try_shared().map_err(|_| "AI CLI maintenance is running; retry this command when it finishes")?;
     let mut guard = RUNNING.lock().unwrap();
     let set = guard.get_or_insert_with(HashSet::new);
-    set.insert(key.to_string()).then(|| RunGuard(key.to_string()))
+    if !set.insert(key.to_string()) {
+        return Err("this command is already running".into());
+    }
+    Ok(RunGuard { key: key.to_string(), _cli_lease: lease })
 }
 
 /// Everything that can refuse a block before anything starts.
@@ -616,6 +623,8 @@ async fn run_script(
     check(block)?;
     COMMANDS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _running = CommandRunning;
+    let fallback = tokio_util::sync::CancellationToken::new();
+    let _cli_lease = crate::cli_updates::wait_shared(stop.unwrap_or(&fallback)).await?;
     let shell = shell_for(&block.lang).ok_or("only shell commands can be run")?;
     let plan = plan(shell, &block.code, std::env::consts::OS)?;
     std::fs::create_dir_all(scratch).map_err(|e| format!("couldn't prepare the command: {e}"))?;
@@ -762,7 +771,7 @@ pub fn take(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Bl
     let (event, block) = source_block(events, event_id, index)?;
     check(&block)?;
     check_pending(events, event_id, index)?;
-    let guard = claim(&format!("{event_id}#{index}")).ok_or("this command is already running")?;
+    let guard = claim(&format!("{event_id}#{index}"))?;
     Ok((event.clone(), block, guard))
 }
 
@@ -787,7 +796,7 @@ pub(crate) fn take_edited_command(
     block.code = edited_code;
     check(&block)?;
     check_pending(events, event_id, index)?;
-    let guard = claim(&format!("{event_id}#{index}")).ok_or("this command is already running")?;
+    let guard = claim(&format!("{event_id}#{index}"))?;
     Ok((event.clone(), block, guard))
 }
 
@@ -874,7 +883,7 @@ mod tests {
         let key = "running-keys-test#3";
         let guard = claim(key).expect("first claim");
         assert!(running_keys().iter().any(|k| k == key));
-        assert!(claim(key).is_none(), "a running block can't be claimed twice");
+        assert!(claim(key).is_err(), "a running block can't be claimed twice");
         drop(guard);
         assert!(!running_keys().iter().any(|k| k == key));
     }
