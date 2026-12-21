@@ -11,6 +11,7 @@
 - Auto-run chats can delegate held ordinary local AI requests and command boxes to an authorized cloud council member for approval, editing, denial, or continued review. Decisions are tied to the original item; incomplete reviews and commands without a recorded outcome remain pending.
 - The council access selector reflects the saved access level for API-backed AIs.
 - Background Git status checks avoid unnecessary index writes, and scoped memory uses SQLite-compatible timestamps.
+- The Settings upgrade ledger includes the deferred autonomous self-maintenance and cloud-to-local continuation plan as readable bundled documentation.
 
 ## 0.3.83
 
