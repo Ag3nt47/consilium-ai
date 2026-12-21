@@ -6740,7 +6740,7 @@ mod tests {
         intent.item.digest = "invalid".into();
         changed["text"] = Value::from(serde_json::to_string(&intent).unwrap());
         assert!(accept(&packet("node-owner", "changed", changed.clone()), changed, true).unwrap().is_none());
-        assert!(accept(&packet("impostor", "forged", proposed_request.clone()), proposed_request, true).unwrap().is_none());
+        assert!(accept(&packet("impostor", "forged", proposed_request.clone()), proposed_request.clone(), true).unwrap().is_none());
         assert_eq!(calls.lock().unwrap().len(), 2);
         assert!(origin.owner_review_permits(&mirror, "replacement-pair", now).is_empty());
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now + APPROVAL_INTENT_MAX_AGE_MS + 1).is_empty());
@@ -6771,7 +6771,8 @@ mod tests {
         assert!(is_pair_bound_control(&revoke_packet));
         origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke).unwrap(), "fixture-pair").unwrap();
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty());
-        assert!(accept(&command_packet, proposed_command, true).unwrap().is_none());
+        // The request has no outcome, so only the explicit cutoff can reject this old grant.
+        assert!(accept(&incoming, proposed_request, true).unwrap().is_none());
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty());
         assert_eq!(calls.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&root);
