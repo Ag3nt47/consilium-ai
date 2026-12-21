@@ -76,6 +76,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 type Cached<T> = Option<(Instant, Duration, T)>;
 
+static WIFI_CACHE: Mutex<Cached<WifiStatus>> = Mutex::new(None);
+static WIFI_PROBING: Mutex<()> = Mutex::new(());
+static ETHERNET_CACHE: Mutex<Cached<Option<EthernetStatus>>> = Mutex::new(None);
+static ETHERNET_PROBING: Mutex<()> = Mutex::new(());
+
 fn fresh<T: Clone>(cache: &Mutex<Cached<T>>) -> Option<T> {
     let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
     let (at, ttl, status) = guard.as_ref()?;
@@ -83,11 +88,6 @@ fn fresh<T: Clone>(cache: &Mutex<Cached<T>>) -> Option<T> {
 }
 
 pub fn sample() -> WifiStatus {
-    static WIFI_CACHE: Mutex<Cached<WifiStatus>> = Mutex::new(None);
-    static WIFI_PROBING: Mutex<()> = Mutex::new(());
-    static ETHERNET_CACHE: Mutex<Cached<Option<EthernetStatus>>> = Mutex::new(None);
-    static ETHERNET_PROBING: Mutex<()> = Mutex::new(());
-
     let mut status = sample_with(&WIFI_CACHE, &WIFI_PROBING, || {
         let (status, cost) = probe();
         (status.unwrap_or_else(WifiStatus::off), cost)
@@ -96,6 +96,88 @@ pub fn sample() -> WifiStatus {
         (ethernet::probe(), Cost::Cheap)
     });
     status
+}
+
+/// Turns on the macOS Wi-Fi radio through Apple's built-in `networksetup` tool.
+/// The caller decides whether mesh recovery is warranted; this function never
+/// turns a radio off, never changes the joined network, and verifies the
+/// resulting power state before reporting success.
+#[cfg(target_os = "macos")]
+pub(crate) fn recover_radio_power(authorized: tokio_util::sync::CancellationToken) -> Result<bool, String> {
+    const NETWORK_SETUP: &str = "/usr/sbin/networksetup";
+    const VERIFY_ATTEMPTS: usize = 8;
+    const VERIFY_PAUSE: Duration = Duration::from_millis(250);
+
+    if authorized.is_cancelled() {
+        return Err("Automatic Wi-Fi recovery is no longer enabled".into());
+    }
+    let inventory = run(NETWORK_SETUP, &["-listallhardwareports"])
+        .ok_or("Automatic Wi-Fi recovery could not list the Mac network adapters")?;
+    let device = macos_wifi_device(&inventory)
+        .ok_or("Automatic Wi-Fi recovery could not identify the Mac Wi-Fi adapter")?;
+    let power = run(NETWORK_SETUP, &["-getairportpower", &device])
+        .and_then(|text| parse_macos_wifi_power(&text))
+        .ok_or("Automatic Wi-Fi recovery could not read the Mac Wi-Fi power state")?;
+    if power {
+        return Ok(false);
+    }
+    if authorized.is_cancelled() {
+        return Err("Automatic Wi-Fi recovery was cancelled before changing the radio".into());
+    }
+    if run(NETWORK_SETUP, &["-setairportpower", &device, "on"]).is_none() {
+        return Err("Automatic Wi-Fi recovery failed; turn on Wi-Fi in System Settings".into());
+    }
+    for _ in 0..VERIFY_ATTEMPTS {
+        std::thread::sleep(VERIFY_PAUSE);
+        if authorized.is_cancelled() {
+            return Err("Automatic Wi-Fi recovery was cancelled while verifying the radio".into());
+        }
+        if run(NETWORK_SETUP, &["-getairportpower", &device])
+            .and_then(|text| parse_macos_wifi_power(&text))
+            == Some(true)
+        {
+            // Do not leave the sidebar displaying the cached off state for a
+            // minute after recovery has verified that the radio is on.
+            *WIFI_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            return Ok(true);
+        }
+    }
+    Err("Automatic Wi-Fi recovery did not verify that Wi-Fi turned on; use System Settings".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn recover_radio_power(_authorized: tokio_util::sync::CancellationToken) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_wifi_device(inventory: &str) -> Option<String> {
+    inventory.replace("\r\n", "\n").split("\n\n").find_map(|block| {
+        let mut wifi = false;
+        let mut device = None;
+        for line in block.lines() {
+            let Some((key, value)) = line.split_once(':') else { continue };
+            let (key, value) = (key.trim(), value.trim());
+            if key == "Hardware Port" {
+                wifi = value.eq_ignore_ascii_case("Wi-Fi") || value.eq_ignore_ascii_case("AirPort");
+            } else if key == "Device"
+                && !value.is_empty()
+                && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            {
+                device = Some(value.to_owned());
+            }
+        }
+        wifi.then_some(device).flatten()
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_wifi_power(text: &str) -> Option<bool> {
+    match text.rsplit_once(':')?.1.trim().to_ascii_lowercase().as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
 }
 
 /// Cache lookup plus single-flight probing; split out so tests can count probe calls.
@@ -311,6 +393,16 @@ mod tests {
         assert_eq!(parse_system_profiler(text), Some(WifiStatus::from_dbm(-52, Some(400.0))));
         let off = r#"{"SPAirPortDataType":[{"spairport_airport_interfaces":[{"_name":"en0","spairport_status_information":"spairport_status_off"}]}]}"#;
         assert_eq!(parse_system_profiler(off), Some(WifiStatus::off()));
+    }
+
+    #[test]
+    fn parses_macos_networksetup_radio_inventory_and_power() {
+        let inventory = "Hardware Port: USB Ethernet\nDevice: en4\n\nHardware Port: Wi-Fi\nDevice: en0\nEthernet Address: aa:bb:cc:dd:ee:ff\n";
+        assert_eq!(macos_wifi_device(inventory).as_deref(), Some("en0"));
+        assert_eq!(parse_macos_wifi_power("Wi-Fi Power (en0): On\n"), Some(true));
+        assert_eq!(parse_macos_wifi_power("Wi-Fi Power (en0): Off\n"), Some(false));
+        assert_eq!(parse_macos_wifi_power("not available\n"), None);
+        assert_eq!(macos_wifi_device("Hardware Port: Wi-Fi\nDevice: en0;reboot\n"), None);
     }
 
     #[test]

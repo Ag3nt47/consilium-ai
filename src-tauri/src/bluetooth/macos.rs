@@ -21,6 +21,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +35,7 @@ const MAX_RECEIVE_CALLBACK: usize = 64 * 1024;
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static GENERATIONS: ListenerGenerations = ListenerGenerations::new();
 static ENDPOINT: Mutex<Option<(u64, String)>> = Mutex::new(None);
+static RECOVERY_FAILURE: Mutex<Option<String>> = Mutex::new(None);
 
 thread_local! {
     static SERVER: RefCell<Option<Server>> = const { RefCell::new(None) };
@@ -46,6 +48,100 @@ pub fn initialize(app: tauri::AppHandle) {
 
 pub fn local_endpoint() -> Option<String> {
     ENDPOINT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, endpoint)| endpoint.clone())
+}
+
+pub fn recovery_failure() -> Option<String> {
+    RECOVERY_FAILURE.lock().unwrap_or_else(|error| error.into_inner()).clone()
+}
+
+/// Powers on Bluetooth only after the saved Consilium opt-in has supplied a
+/// live generation token. The undocumented setter is never linked directly:
+/// it is capability-probed at runtime, invoked on the main thread, and followed
+/// by bounded verification through the public host-controller state.
+pub async fn recover_radio_power(authorized: CancellationToken) -> Result<bool, String> {
+    const VERIFY_ATTEMPTS: usize = 8;
+    const VERIFY_PAUSE: Duration = Duration::from_millis(250);
+
+    let recovery = async {
+        if authorized.is_cancelled() {
+            return Err("Native Bluetooth recovery is no longer enabled".into());
+        }
+        if controller_powered().await? {
+            return Ok(false);
+        }
+        let permission = authorized.clone();
+        on_main_thread(move || {
+            if permission.is_cancelled() {
+                return Err("Native Bluetooth recovery was cancelled before changing the radio".into());
+            }
+            private_power_on()
+        })
+        .await?;
+        for _ in 0..VERIFY_ATTEMPTS {
+            tokio::time::sleep(VERIFY_PAUSE).await;
+            if authorized.is_cancelled() {
+                return Err("Native Bluetooth recovery was cancelled while verifying the radio".into());
+            }
+            if controller_powered().await? {
+                return Ok(true);
+            }
+        }
+        Err("Automatic Bluetooth recovery did not verify that Bluetooth turned on; turn it on in System Settings → Bluetooth".into())
+    }
+    .await;
+
+    let mut failure = RECOVERY_FAILURE.lock().unwrap_or_else(|error| error.into_inner());
+    match &recovery {
+        Ok(_) => *failure = None,
+        Err(error) => *failure = Some(format!("{error}. Automatic recovery is fail-closed; use System Settings → Bluetooth.")),
+    }
+    recovery
+}
+
+async fn controller_powered() -> Result<bool, String> {
+    on_main_thread(|| {
+        // SAFETY: IOBluetooth objects are created and queried only on the main
+        // thread, matching the framework's object-lifetime requirements.
+        let controller = unsafe { IOBluetoothHostController::defaultController() }
+            .ok_or("No Bluetooth adapter is available")?;
+        Ok(unsafe { controller.powerState() } == BluetoothHCIPowerState::ON)
+    })
+    .await
+}
+
+async fn on_main_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let app = APP.get().ok_or("Bluetooth main-thread dispatcher is not initialized")?.clone();
+    let (send, receive) = oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = send.send(work());
+    })
+    .map_err(|error| format!("Dispatch Bluetooth radio recovery: {error}"))?;
+    receive.await.map_err(|_| "Bluetooth radio recovery was interrupted".into())?
+}
+
+fn private_power_on() -> Result<(), String> {
+    type SetControllerPower = unsafe extern "C" fn(libc::c_int);
+
+    // SAFETY: IOBluetooth is already loaded by this module. `dlsym` returns a
+    // process-lifetime address or null, and the function's private C signature
+    // is `void (int)`. We resolve it on every bounded recovery attempt so an OS
+    // that removes the symbol fails closed instead of creating a load failure.
+    let address = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"IOBluetoothPreferenceSetControllerPowerState".as_ptr(),
+        )
+    };
+    if address.is_null() {
+        return Err("This macOS version does not provide automatic Bluetooth power recovery".into());
+    }
+    // SAFETY: The non-null symbol was resolved by its exact exported C name and
+    // is invoked only with `1`; Consilium never powers Bluetooth off.
+    let set_power = unsafe { std::mem::transmute::<*mut c_void, SetControllerPower>(address) };
+    unsafe { set_power(1) };
+    Ok(())
 }
 
 struct ListenerGuard {

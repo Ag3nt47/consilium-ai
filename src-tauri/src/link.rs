@@ -74,6 +74,10 @@ const TRIAL_CHUNKS: usize = 4;
 const TRIAL_INTERVAL: Duration = Duration::from_millis(75);
 const BLUETOOTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const AI_STATUS_FRAME_LIMIT: u64 = 16 * 1024;
+/// Radio recovery is deliberately slower than route redial. A disabled radio
+/// gets a bounded enable attempt while ordinary PeerLink authentication keeps
+/// retrying; flapping hardware never creates a hot loop.
+const RADIO_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// The authenticated protocol consumes bytes independently of the physical transport.
 pub trait LinkIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -547,6 +551,12 @@ pub struct Peer {
     /// Hex-encoded 32-byte link key. Never leaves this computer's config file.
     key: String,
     pub addrs: Vec<String>,
+}
+
+fn has_disconnected_saved_peer(peers: &[Peer], states: &HashMap<String, PeerState>) -> bool {
+    peers
+        .iter()
+        .any(|peer| !states.get(&peer.node_id).is_some_and(|state| state.tx.is_some()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2759,6 +2769,7 @@ impl Link {
     async fn supervise(self, token: CancellationToken) {
         let mut backoff: HashMap<String, (Duration, u64)> = HashMap::new();
         let mut pending_dials: HashMap<String, oneshot::Receiver<()>> = HashMap::new();
+        let mut next_radio_recovery = Instant::now();
         loop {
             tokio::select! {
                 _ = token.cancelled() => return,
@@ -2769,6 +2780,16 @@ impl Link {
                 let cfg = self.0.cfg.lock().unwrap();
                 (cfg.node_id.clone(), cfg.peers.clone())
             };
+            let disconnected_saved_peer = {
+                let states = self.0.peers.lock().unwrap();
+                has_disconnected_saved_peer(&peers, &states)
+            };
+            if !cfg!(test) && disconnected_saved_peer && Instant::now() >= next_radio_recovery {
+                next_radio_recovery = Instant::now() + RADIO_RECOVERY_COOLDOWN;
+                let recovering = self.clone();
+                let recovery_token = token.clone();
+                tokio::spawn(async move { recovering.recover_radios(recovery_token).await });
+            }
             pending_dials.retain(|_, dial| {
                 matches!(dial.try_recv(), Err(oneshot::error::TryRecvError::Empty))
             });
@@ -2811,6 +2832,31 @@ impl Link {
             // A working session resets that computer's back-off.
             let states = self.0.peers.lock().unwrap();
             backoff.retain(|id, _| !states.get(id).is_some_and(|s| s.tx.is_some()));
+        }
+    }
+
+    async fn recover_radios(&self, authorized: CancellationToken) {
+        let wifi_token = authorized.clone();
+        let wifi = tokio::task::spawn_blocking(move || crate::wifi::recover_radio_power(wifi_token));
+        let bluetooth = async {
+            if crate::bluetooth::is_enabled() {
+                crate::bluetooth::recover_radio_power().await
+            } else {
+                Ok(false)
+            }
+        };
+        let (wifi, bluetooth) = tokio::join!(wifi, bluetooth);
+        if authorized.is_cancelled() {
+            return;
+        }
+        let wifi = wifi.unwrap_or_else(|error| Err(format!("Automatic Wi-Fi recovery worker failed: {error}")));
+        for error in [wifi.as_ref().err(), bluetooth.as_ref().err()].into_iter().flatten() {
+            eprintln!("peer link radio recovery: {error}");
+        }
+        if wifi.unwrap_or(false) || bluetooth.unwrap_or(false) {
+            // Radio state alone is not success. Wake the ordinary route dialler;
+            // only its authenticated handshake is allowed to publish connected.
+            self.0.wake_dial.notify_waiters();
         }
     }
 
@@ -3834,6 +3880,22 @@ mod ai_probe_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_recovery_requires_a_saved_peer_without_an_authenticated_session() {
+        let peer = Peer {
+            node_id: "saved-peer".into(),
+            name: "PC".into(),
+            key: "42".repeat(32),
+            addrs: vec!["192.168.1.2:8470".into()],
+        };
+        let mut states = HashMap::new();
+        assert!(!has_disconnected_saved_peer(&[], &states));
+        assert!(has_disconnected_saved_peer(std::slice::from_ref(&peer), &states));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        states.insert(peer.node_id.clone(), PeerState { tx: Some(tx), ..PeerState::default() });
+        assert!(!has_disconnected_saved_peer(&[peer], &states));
+    }
 
     fn random_test_key() -> Vec<u8> {
         uuid::Uuid::new_v4()

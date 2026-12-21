@@ -38,9 +38,9 @@ impl Drop for ListenerLease {
 
 pub(super) type ListenerReady = Box<dyn FnOnce() + Send + 'static>;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(super) struct ActiveEpoch {
-    #[cfg(test)]
+    #[cfg(any(target_os = "macos", test))]
     pub(super) id: u64,
     pub(super) token: CancellationToken,
 }
@@ -74,15 +74,28 @@ impl Controller {
 
     pub(super) fn is_enabled(&self) -> bool { self.lock().enabled }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(super) fn active_epoch(&self) -> Option<ActiveEpoch> {
         let state = self.lock();
         // The opt-in check and child acquisition share the transition lock.
         state.enabled.then(|| ActiveEpoch {
-            #[cfg(test)]
+            #[cfg(any(target_os = "macos", test))]
             id: state.id,
             token: state.token.child_token(),
         })
+    }
+
+    /// Retries a failed native listener only if the opt-in generation that
+    /// authorized radio recovery is still current. A disable or a later user
+    /// choice wins and cannot be reversed by delayed recovery completion.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn retry_if_current(&self, epoch: u64) -> bool {
+        let mut state = self.lock();
+        if !state.enabled || state.id != epoch {
+            return false;
+        }
+        self.commit(&mut state, true);
+        true
     }
 
     pub(super) fn set_enabled(&self, enabled: bool, persist: impl FnOnce() -> Result<(), String>) -> Result<u64, String> {
@@ -280,6 +293,20 @@ mod tests {
         let fresh = controller.active_epoch().unwrap();
         assert_ne!(old.id, fresh.id);
         assert!(!fresh.token.is_cancelled());
+    }
+
+    #[test]
+    fn radio_recovery_retries_only_the_authorizing_opt_in_generation() {
+        let controller = Controller::new();
+        let authorized = set(&controller, true);
+        let old = controller.active_epoch().unwrap();
+        assert_eq!(old.id, authorized);
+        assert!(controller.retry_if_current(authorized));
+        assert!(old.token.is_cancelled());
+        assert!(!controller.retry_if_current(authorized), "a delayed completion cannot retry a newer choice");
+        let current = controller.active_epoch().unwrap();
+        set(&controller, false);
+        assert!(!controller.retry_if_current(current.id), "disabled remains disabled");
     }
 
     #[test]

@@ -78,6 +78,25 @@ pub fn is_enabled() -> bool {
     control().is_enabled()
 }
 
+/// Attempts enable-only radio recovery for an opted-in native Bluetooth
+/// listener. On macOS the private power symbol is resolved at runtime; other
+/// platforms leave their OS-specific implementation to the platform owner.
+pub(crate) async fn recover_radio_power() -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let epoch = control().active_epoch().ok_or("Native Bluetooth recovery is not enabled")?;
+        let changed = macos::recover_radio_power(epoch.token.clone()).await?;
+        if changed && !control().retry_if_current(epoch.id) {
+            return Err("Native Bluetooth was disabled while radio recovery was finishing".into());
+        }
+        Ok(changed)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
+}
+
 pub fn status() -> Status {
     let supported = cfg!(any(windows, target_os = "macos"));
     let (enabled, failure) = control().snapshot();
@@ -86,16 +105,25 @@ pub fn status() -> Status {
         "Native Bluetooth is available on Windows and macOS.".into()
     } else if !enabled {
         "Bluetooth is off in Consilium. Enable it on both paired computers to use their native Bluetooth connection.".into()
-    } else if let Some(failure) = failure {
-        failure
     } else if endpoint.is_some() {
         "Bluetooth is ready for a paired Windows computer. PeerLink still verifies each connection.".into()
+    } else if let Some(failure) = macos_recovery_failure() {
+        failure
+    } else if let Some(failure) = failure {
+        failure
     } else if cfg!(windows) {
         "Ready to connect to a paired Mac with Consilium Bluetooth enabled. Keep Ethernet connected while the Mac announces its Bluetooth address.".into()
     } else {
         "Starting Bluetooth. Allow Bluetooth access if macOS asks, and pair the computers in their Bluetooth settings.".into()
     };
     Status { supported, enabled, endpoint, detail }
+}
+
+fn macos_recovery_failure() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return macos::recovery_failure();
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 pub fn set_enabled(enabled: bool) -> Result<Status, String> {
