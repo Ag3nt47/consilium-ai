@@ -5076,7 +5076,7 @@ export default function App() {
                     type="button"
                     className="council-control-action access-picker-btn"
                     onClick={(e) => toggleAccessPicker(a.id, e.currentTarget)}
-                    title={`Access: ${ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access} (click to choose access level)`}
+                    title={`Access: ${ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access} (click to choose access level)${a.transport === "api" ? ". API models use command boxes for project actions." : ""}`}
                     aria-label={`Access picker for ${a.name}`}
                   >
                     <span className="council-control-icon access" aria-hidden="true">{"\u25CF"}</span>
