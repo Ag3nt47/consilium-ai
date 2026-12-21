@@ -1443,6 +1443,11 @@ impl Engine {
         let events = self.store.load(conv).unwrap_or_default();
         let board = crate::tasks::load(self.store.dir(), conv);
         let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
+        // Review uses the actual journal, including held items from stopped local models, before
+        // the usual owner/tier filter removes them. Only the invited cloud member can decide.
+        if auto_run && self.review_local_items(conv, &events, &members) {
+            return;
+        }
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
         if self.completion_audit(conv, &members) {
@@ -1524,6 +1529,163 @@ impl Engine {
             crate::autocontinue::Decision::Recheck => self.recheck_auto_continue(conv),
             crate::autocontinue::Decision::Stop => {}
         }
+    }
+
+    fn cloud_reviewer_permitted(&self, conv: &str, reviewer: &str) -> bool {
+        self.config.is_member(reviewer) && agents::by_id(reviewer).is_some() && !agents::is_local_id(reviewer)
+            && self.config.access(reviewer) == Access::Unrestricted
+            && !crate::switched::is_off(self.store.dir(), conv, reviewer)
+    }
+
+    fn local_review_source_off(&self, conv: &str, agent: &str) -> bool {
+        !self.config.is_member(agent) || crate::switched::is_off(self.store.dir(), conv, agent)
+            || crate::localpower::is_powered_off(agent)
+    }
+
+    fn review_local_items(self: &Arc<Self>, conv: &str, events: &[Event], members: &[String]) -> bool {
+        if !self.can_recheck_auto_run(conv) { return false; }
+        if let Some(decision) = crate::cloud_review::next_decision(events, store::now_ms()) {
+            if let Err(why) = self.apply_cloud_review(conv, events, decision) {
+                eprintln!("cloud review: {why}");
+                self.schedule_auto_run_recheck(conv);
+            }
+            return true;
+        }
+        let started = self.data.join("run-started");
+        let was_started = |event: &str, index| crate::runcmd::was_started(&started, conv, event, index);
+        let Some(reviewer) = members.iter().find(|id| self.cloud_reviewer_permitted(conv, id)) else {
+            if crate::cloud_review::waiting_retry(events, store::now_ms(), was_started) { self.recheck_auto_continue(conv); }
+            return false;
+        };
+        let workspace = self.store.meta(conv).ok().and_then(|m| m.workspace).or_else(|| self.config.get().default_workspace)
+            .map(PathBuf::from).filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok())
+            .map(|p| p.to_string_lossy().into_owned());
+        let Some((invite, proposal)) = crate::cloud_review::next_invitation(events, store::now_ms(), reviewer, workspace,
+            agents::is_local_id, |id| self.local_review_source_off(conv, id), was_started)
+        else {
+            if crate::cloud_review::waiting_retry(events, store::now_ms(), was_started) { self.recheck_auto_continue(conv); }
+            return false;
+        };
+        let note = crate::cloud_review::invitation_note(&invite, &proposal);
+        let through = events.last().map_or(0, |e| e.seq);
+        if !self.note_for_idle_auto_continue(conv, &note, vec![reviewer.clone()], through).unwrap_or(false) {
+            self.schedule_auto_run_recheck(conv);
+        }
+        true
+    }
+
+    /// Commit a review under the same conversation lease used for auto-approval. A denial never
+    /// dispatches a model, and an approval of an ordinary request wakes only its still-on author.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_cloud_review(self: &Arc<Self>, conv: &str, through: u64, note: &str, reviewer: Option<&str>, target: Option<&str>, item: Option<&crate::cloud_review::Item>) -> Result<bool, String> {
+        let mut running = self.running.lock().unwrap();
+        if running.contains_key(conv) { return Ok(false); }
+        let Some(lock) = self.store.try_turn_lock(conv) else { return Ok(false); };
+        if self.store.last_seq(conv) != through || !self.can_recheck_auto_run(conv)
+            || reviewer.is_some_and(|id| !self.cloud_reviewer_permitted(conv, id))
+            || target.is_some_and(|id| self.local_review_source_off(conv, id)) { return Ok(false); }
+        if let Some(item) = item {
+            let current = self.store.load(conv)?;
+            if item.source(&current).is_none() || match item.kind {
+                crate::cloud_review::Kind::Request => !crate::cloud_review::request_pending(&current, item),
+                crate::cloud_review::Kind::Command => crate::runcmd::handled(&current, &item.event_id, item.index)
+                    || crate::runcmd::was_started(&self.data.join("run-started"), conv, &item.event_id, item.index),
+            } { return Ok(false); }
+        }
+        let targets: Vec<String> = target.into_iter().map(str::to_owned).collect();
+        let event = self.store.append(conv, council::CONSILIUM, "system", targets.clone(), note)?;
+        self.ui.event(&event);
+        if !targets.is_empty() {
+            self.begin(&mut running, Pending::for_event(conv, targets, 1, &event), Arc::new(lock), event.seq)?;
+        }
+        Ok(true)
+    }
+
+    fn apply_cloud_review(self: &Arc<Self>, conv: &str, events: &[Event], decision: crate::cloud_review::Decision) -> Result<(), String> {
+        use crate::cloud_review::{Action, Kind, outcome_note};
+        let through = events.last().map_or(0, |e| e.seq);
+        let item = &decision.invite.item;
+        let reviewer = decision.invite.reviewer.as_str();
+        let hold = |why: &str| -> Result<(), String> {
+            let note = outcome_note(&decision, Action::Hold, false, why);
+            let _ = self.commit_cloud_review(conv, through, &note, None, None, None)?;
+            self.schedule_auto_run_recheck(conv);
+            Ok(())
+        };
+        if !self.cloud_reviewer_permitted(conv, reviewer) { return hold("The reviewer's Full capacity permission or membership changed."); }
+        let Some(source) = item.source(events) else { return hold("The original local suggestion changed or was removed."); };
+        let action = decision.response.action;
+        if action == Action::Hold { return hold(&decision.response.reason); }
+        let stopped = self.local_review_source_off(conv, &source.sender);
+        if (decision.invite.deny_only || stopped) && action != Action::Deny {
+            return hold("The originating local AI is stopped or its command batch is held for review.");
+        }
+        if item.kind == Kind::Request {
+            if !crate::cloud_review::request_pending(events, item) || !matches!(action, Action::Approve | Action::Deny) {
+                return hold("The exact ordinary request is no longer pending or the decision is not an approval or denial.");
+            }
+            let mut note = outcome_note(&decision, action, true, &decision.response.reason);
+            if action == Action::Approve {
+                let text = source.requests.get(item.index).ok_or("The original request changed.")?;
+                note.push_str(&format!("\nApproved: {text}"));
+            }
+            let target = (action == Action::Approve).then_some(source.sender.as_str());
+            if !self.commit_cloud_review(conv, through, &note, Some(reviewer), target, Some(item))? || target.is_none() {
+                self.schedule_auto_run_recheck(conv);
+            }
+            return Ok(());
+        }
+        let dir = self.data.join("run-started");
+        if crate::runcmd::was_started(&dir, conv, &item.event_id, item.index) || crate::runcmd::handled(events, &item.event_id, item.index) {
+            return hold("The exact command already started or was resolved.");
+        }
+        if action == Action::Deny {
+            let _guard = match crate::runcmd::take_for_review_denial(events, &item.event_id, item.index) {
+                Ok(guard) => guard,
+                Err(why) => return hold(&why),
+            };
+            if crate::runcmd::was_started(&dir, conv, &item.event_id, item.index) { return hold("The command started during review."); }
+            let note = outcome_note(&decision, Action::Deny, true, &decision.response.reason);
+            let _ = self.commit_cloud_review(conv, through, &note, Some(reviewer), None, Some(item))?;
+            self.schedule_auto_run_recheck(conv);
+            return Ok(());
+        }
+        if crate::cloud_review::invalid_batch(source) { return hold("A malformed local command batch cannot be run by cloud review."); }
+        let edited = action == Action::Edit;
+        let claim = if edited {
+            crate::runcmd::take_edited_command(events, &item.event_id, item.index, decision.response.code.clone().unwrap_or_default())
+        } else { crate::runcmd::take(events, &item.event_id, item.index) };
+        let claim = match claim { Ok(claim) => claim, Err(why) => return hold(&why) };
+        if !crate::runcmd::auto_runnable(&claim.1) { return hold("The reviewed script needs native human review or crosses a protected boundary."); }
+        let cwd = crate::command_workspace(self, conv)?.canonicalize().map_err(|why| why.to_string())?;
+        if decision.invite.workspace.is_none() || decision.invite.workspace.as_deref() != cwd.to_str() {
+            return hold("A project folder is required and must remain the same throughout cloud command review.");
+        }
+        let note = outcome_note(&decision, action, false, &decision.response.reason);
+        if !self.commit_cloud_review(conv, through, &note, Some(reviewer), None, Some(item))? {
+            self.schedule_auto_run_recheck(conv);
+            return Ok(());
+        }
+        let engine = self.clone();
+        let conv = conv.to_owned();
+        let reviewer = reviewer.to_owned();
+        let index = item.index;
+        (self.spawn)(Box::pin(async move {
+            let eligible = engine.can_recheck_auto_run(&conv) && engine.cloud_reviewer_permitted(&conv, &reviewer)
+                && !engine.local_review_source_off(&conv, &claim.0.sender)
+                && crate::command_workspace(&engine, &conv).ok().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&cwd)
+                && engine.store.load(&conv).is_ok_and(|events| crate::runcmd::recheck_edited_command(&events, &claim.0, index).is_ok())
+                && !crate::runcmd::was_started(&engine.data.join("run-started"), &conv, &claim.0.id, index);
+            if eligible {
+                if let Err(why) = crate::run_claimed_block(&engine, &conv, index, claim, &cwd, edited).await {
+                    let _ = engine.note(&conv, &format!("Cloud-reviewed command did not finish: {why}"));
+                }
+            } else {
+                let _ = engine.note(&conv, "Cloud-reviewed command remains pending because its approval, source, folder or local model changed before it could start.");
+            }
+            engine.schedule_auto_run_recheck(&conv);
+        }));
+        Ok(())
     }
 
     /// The human's messages sent from the other process after event `after`, and the newest event.
@@ -2424,6 +2586,7 @@ struct RealHost {
     rounds: u32,
     agent_slot_dir: PathBuf,
     agent_slot_limit: usize,
+    cloud_review_turn: bool,
 }
 
 impl RealHost {
@@ -2442,6 +2605,8 @@ impl RealHost {
             rounds: pending.rounds,
             agent_slot_dir: engine.agent_slot_dir.clone(),
             agent_slot_limit: engine.agent_slot_limit,
+            cloud_review_turn: pending.dispatch_start.is_some_and(|seq| engine.store.load(&pending.conversation)
+                .is_ok_and(|events| crate::cloud_review::invitation_starts_turn(&events, seq))),
         }
     }
 
@@ -2592,7 +2757,9 @@ impl council::Host for RealHost {
         let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
         let access = agents::effective_access(
             agent.id,
-            if workspace.is_some() { configured_access } else { Access::Chat },
+            if workspace.is_none() { Access::Chat } else if self.cloud_review_turn {
+                if configured_access == Access::Unrestricted { Access::Read } else { Access::Chat }
+            } else { configured_access },
             workspace.is_some(),
         );
         // The model chosen in this AI's council box (#29), read fresh like the folder.
@@ -2663,7 +2830,7 @@ impl council::Host for RealHost {
         let mut live = prompt::linked_computers_note(&ctx);
         let specialist_generation = events.iter().rev().find(|event| event.sender == "human" && event.kind == "message")
             .map(|event| event.id.clone());
-        if workspace.is_some() && specialist_generation.is_some() {
+        if workspace.is_some() && specialist_generation.is_some() && !self.cloud_review_turn {
             live.push_str(crate::agent_roster::DELEGATION_PROMPT);
         }
         let memory_query = events.iter().rev().find(|e| e.sender == "human" && e.kind == "message")
@@ -2736,6 +2903,10 @@ impl council::Host for RealHost {
         // The Tools page's Install button: one pinned catalog install for the AI it was sent to.
         if let Some(command) = prompt::catalog_install_grant(&events, agent.id) {
             elevated_commands.push(format!("{}{command}", prompt::INSTALL_GRANT_PREFIX));
+        }
+        if self.cloud_review_turn { elevated_commands.clear(); }
+        if self.cloud_review_turn {
+            system.push_str("\n\nLOCAL AI REVIEW: This is a read-only reviewer turn for one explicit Consilium invitation. Review the quoted proposal against the real task. Do not execute it, request elevation, install software, delegate a specialist, change files, write other directives, or address another AI. Reply only with the invitation's LOCAL_REVIEW JSON decision. The engine, not your reply text, validates and applies an eligible decision.");
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.
         let saved_grants = settings.saved_grants.clone();
@@ -3056,7 +3227,7 @@ checking what it would remove (list the folder first), so everything else still 
             // slot first so a machine with capacity for one provider cannot deadlock itself.
             let mut reply = reply;
             if let Ok(ref mut answer) = reply {
-                if answer.text.contains("SPECIALIST:") {
+                if !workload_host.cloud_review_turn && answer.text.contains("SPECIALIST:") {
                     let specialist_runtime = crate::agent_roster::Runtime {
                         data: workload_host.data.clone(), store: workload_host.store.clone(), config: workload_host.config.clone(),
                         bench: workload_host.bench.clone(), memory: workload_host.memory.clone(), ui: workload_host.ui.clone(),
@@ -3179,6 +3350,22 @@ checking what it would remove (list the folder first), so everything else still 
         // A cloud AI's reply closes the hand-over it was given, when the log is on.
         if self.config.get().handover_log && !agents::is_local(agent) {
             crate::handover_log::resolve(&self.data, &self.conversation, agent.id, reply);
+        }
+    }
+
+    fn review_reply(&self, reply: &Event) {
+        if !crate::auto_run::is_on(self.store.dir(), &self.conversation) || reply.trigger.is_none()
+            || crate::peer_sync::is_mirror(&self.conversation) || !crate::cloud_review::has_response_directive(reply) { return; }
+        if let Ok(events) = self.store.load(&self.conversation) {
+            if let Some(note) = crate::cloud_review::accepted_note(&events, reply, |reviewer| {
+                self.config.is_member(reviewer) && !agents::is_local_id(reviewer)
+                    && self.config.access(reviewer) == Access::Unrestricted
+                    && !crate::switched::is_off(self.store.dir(), &self.conversation, reviewer)
+            }) {
+                if let Ok(event) = self.store.append(&self.conversation, council::CONSILIUM, "system", vec![], &note) {
+                    self.ui.event(&event);
+                }
+            }
         }
     }
 

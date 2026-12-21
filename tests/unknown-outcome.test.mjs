@@ -2,6 +2,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { handledCommands, unknownOutcomeNote } from "../src/command-state.mjs";
 
+test("an exact completed cloud denial closes the original box, but authorization does not", () => {
+  const receipt = { item: { event_id: "event-1", index: 0, kind: "command" }, action: "deny", completed: true };
+  const event = { sender: "consilium", kind: "system", text: "Cloud review outcome: " + JSON.stringify(receipt) };
+  assert.equal(handledCommands([event]).get("event-1#0"), "denied");
+  assert.equal(handledCommands([{ ...event, sender: "gpt" }]).has("event-1#0"), false);
+  assert.equal(handledCommands([{ ...event, via: "Mac" }]).has("event-1#0"), false);
+  assert.equal(handledCommands([{ ...event, text: "Cloud review outcome: " + JSON.stringify({ ...receipt, action: "edit", completed: false }) }]).has("event-1#0"), false);
+});
+
 const key = "event-1#0";
 const note = unknownOutcomeNote("event-1", 0);
 const unknown = { sender: "consilium", kind: "system", text: note };
@@ -67,4 +76,15 @@ test("an ambiguous legacy peer command reference cannot dismiss a different peer
   const exact = { ...ambiguous, text: "Denied command. (command ref ev:mac/original-id#0)" };
   assert.equal(handledCommands([one, two, exact]).get("mirror-a#0"), "denied");
   assert.equal(handledCommands([one, two, exact]).has("mirror-b#0"), false);
+});
+
+test("a linked cloud command denial requires the exact canonical source and original script", () => {
+  const source = { id: "mirror-command", sender: "qwen", kind: "message", text: "```powershell\nGet-Date\n```", via: "Mac", source_event: "ev:mac/command" };
+  const proof = (quote, action = "deny") => ({ sender: "consilium", kind: "system", via: "Mac", source_event: "ev:mac/receipt",
+    text: "Peer cloud review outcome: " + JSON.stringify({ invitation: "review", item: { event_id: source.source_event, index: 0,
+      kind: "command", digest: "a".repeat(64), sender: "qwen" }, reviewer: "claude", action, completed: true, quote }) });
+  const commandQuote = (_, index) => index === 0 ? "powershell\nGet-Date" : null;
+  assert.equal(handledCommands([proof("powershell\nGet-Date"), source], commandQuote).get("mirror-command#0"), "denied");
+  assert.equal(handledCommands([source, proof("powershell\nGet-Item")], commandQuote).has("mirror-command#0"), false);
+  assert.equal(handledCommands([source, proof("powershell\nGet-Date", "approve")], commandQuote).has("mirror-command#0"), false);
 });
