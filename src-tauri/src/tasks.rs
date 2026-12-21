@@ -116,7 +116,7 @@ pub struct Task {
     pub priority: Priority,
     #[serde(default, skip_serializing_if = "Effort::is_normal")]
     pub effort: Effort,
-    /// Why it's blocked, if it is.
+    /// Blocker, or a reference to an explicit handoff while work is in progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Who changed it last, and when (ms since the epoch).
@@ -491,8 +491,10 @@ pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Resu
 pub fn reassign_unavailable(
     conversations: &Path, conversation: &str, unavailable: &[String], ready: &[String],
 ) -> Result<Option<String>, String> {
-    reassign_with_capacity(conversations, conversation, unavailable, ready, &std::collections::HashMap::new())
+    reassign_with_capacity(conversations, conversation, unavailable, ready, &Default::default(), &[])
 }
+
+pub(crate) mod handoff;
 
 pub fn reassign_with_capacity(
     conversations: &Path,
@@ -500,7 +502,10 @@ pub fn reassign_with_capacity(
     unavailable: &[String],
     ready: &[String],
     capacity: &std::collections::HashMap<String, u8>,
+    events: &[crate::store::Event],
 ) -> Result<Option<String>, String> {
+    // Parse once before taking the shared board lock, even for large batch transfers.
+    let references = handoff::references(events, conversation, unavailable);
     let unavailable: std::collections::HashSet<&str> = unavailable.iter().map(String::as_str).collect();
     let mut seen = std::collections::HashSet::new();
     let ready: Vec<&str> = ready
@@ -586,7 +591,7 @@ pub fn reassign_with_capacity(
         let previous = task.owner.replace(target.to_string()).unwrap_or_default();
         if task.status != Status::Blocked {
             task.status = Status::Doing;
-            task.note = None;
+            task.note = references.get(&(task.id, previous.clone())).cloned();
         }
         task.by = "consilium".into();
         task.updated = now.saturating_add(offset as u64);
