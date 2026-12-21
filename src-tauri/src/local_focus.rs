@@ -242,7 +242,7 @@ fn clipped(text: &str, max: usize) -> String {
         return text.to_string();
     }
     let head: String = text.chars().take(max).collect();
-    format!("{} â€¦", head.trim_end())
+    format!("{} …", head.trim_end())
 }
 
 fn has_any(text: &str, needles: &[&str]) -> bool {

@@ -19,7 +19,7 @@ const MAX_SUMMARY_ENTRY_CHARS: usize = 420;
 /// The latest human request gets twice the ordinary allowance so specifications remain intact.
 const MAX_CLOUD_MESSAGE_CHARS: usize = 24_000;
 const MAX_CLOUD_LATEST_HUMAN_CHARS: usize = 48_000;
-/// Local models (Ollama, llama.cpp) run with 4kâ€“32k-token windows, so they get a far smaller
+/// Local models (Ollama, llama.cpp) run with 4k–32k-token windows, so they get a far smaller
 /// transcript, and any one long message (a command's output, a log, an attached file) is offloaded
 /// to a file with only its start, end and error lines kept (see `offload`). The newest message
 /// from the human keeps more, since it usually holds the task itself.
@@ -190,7 +190,7 @@ fn git_capture_until(
 /// council member the same change id and a bounded diff excerpt while still requiring the agent to
 /// re-read files before editing. Non-git folders simply have no snapshot.
 /// A one-line git summary of a project folder for linked computers, such as
-/// "consilium-ai Â· main @ 1a2b3c4 Â· 3 changed". `None` if the folder isn't a git repository.
+/// "consilium-ai · main @ 1a2b3c4 · 3 changed". `None` if the folder isn't a git repository.
 pub fn git_summary(workspace: &Path) -> Option<String> {
     let status = workspace_status(workspace)?;
     Some(summary_from_status(workspace, &status))
@@ -224,14 +224,14 @@ fn summarize_git(folder: &str, header: &str, changed: usize, truncated: bool) ->
     let header = header.trim_start_matches("## ").trim();
     let (branch, rest) = header.split_once("...").map_or((header, ""), |(b, r)| (b, r));
     let branch = branch.trim_start_matches("No commits yet on ").trim();
-    let mut out = format!("{folder} Â· {branch}");
+    let mut out = format!("{folder} · {branch}");
     if let Some(sync) = rest.split_once('[').and_then(|(_, r)| r.split_once(']')).map(|(s, _)| s) {
         out.push_str(&format!(" ({sync})"));
     }
     out.push_str(&match (changed, truncated) {
-        (0, _) => " Â· clean".to_string(),
-        (n, false) => format!(" Â· {n} changed"),
-        (n, true) => format!(" Â· {n}+ changed"),
+        (0, _) => " · clean".to_string(),
+        (n, false) => format!(" · {n} changed"),
+        (n, true) => format!(" · {n}+ changed"),
     });
     out
 }
@@ -415,7 +415,7 @@ fn workspace_prompt(workspace: &Path, status: &GitOutput, detailed: bool) -> Opt
         out.push_str("Git status:\n");
         out.push_str(&status_text);
         if status.truncated || status_end < status.shown.len() {
-            out.push_str("\nâ€¦ status truncated");
+            out.push_str("\n… status truncated");
         }
     }
     for preflight in [tracked, untracked].into_iter().flatten() {
@@ -426,7 +426,7 @@ fn workspace_prompt(workspace: &Path, status: &GitOutput, detailed: bool) -> Opt
         out.push_str("\n\nCurrent diff excerpt (files marked linguist-generated appear in Git status above):\n");
         out.push_str(&diff_text);
         if diff.truncated {
-            out.push_str("\nâ€¦ diff truncated; inspect the workspace for the complete change");
+            out.push_str("\n… diff truncated; inspect the workspace for the complete change");
         }
     }
     out.push_str("\nRe-read any file immediately before changing it; another participant may edit after this snapshot.");
@@ -664,7 +664,7 @@ pub fn elevated_command_grants(events: &[Event], me: &str) -> Vec<String> {
     grants_in_request(request)
 }
 
-/// The install the human asked for from Settings â†’ Tools, when the newest human message is that
+/// The install the human asked for from Settings → Tools, when the newest human message is that
 /// request, is addressed to `me`, and names exactly the catalog's pinned command for the tool.
 pub fn catalog_install_grant(events: &[Event], me: &str) -> Option<String> {
     let newest = events.iter().rev().find(|event| event.kind == "message" && event.sender == "human")?;
@@ -930,7 +930,7 @@ on a Mac. On a linked computer's conversation, a command for that computer goes 
 box here. Consilium shows it with Run, Deny and Copy buttons; Run executes it \
 once in the project folder with no terminal to type into, and the output comes back to you as the human's message. \
 Use `sudo` lines (macOS/Linux) or `Start-Process -Verb RunAs` (Windows) when admin rights are needed: the computer \
-shows its own password prompt. Use other tags (```text, ```rust â€¦) for anything that shouldn't be run. \
+shows its own password prompt. Use other tags (```text, ```rust …) for anything that shouldn't be run. \
 Sketches, script templates with unfilled parameters, and notes belong in ```text blocks so auto-run doesn't \
 execute broken commands. Put slow commands (compiles, downloads) in their own separate blocks so a timeout never \
 masks the output of a preceding step (such as a delete).",
@@ -1212,7 +1212,7 @@ fn clipped(text: &str, max: usize) -> String {
     let mut chars = text.chars();
     let shown: String = chars.by_ref().take(max).collect();
     if chars.next().is_some() {
-        format!("{}â€¦", shown.trim_end())
+        format!("{}…", shown.trim_end())
     } else {
         shown
     }
@@ -1634,9 +1634,9 @@ mod tests {
 
     #[test]
     fn git_summary_line_is_short_and_readable() {
-        assert_eq!(summarize_git("app", "## main...origin/main [ahead 2]", 3, false), "app Â· main (ahead 2) Â· 3 changed");
-        assert_eq!(summarize_git("app", "## main...origin/main", 0, false), "app Â· main Â· clean");
-        assert_eq!(summarize_git("app", "## No commits yet on main", 1, true), "app Â· main Â· 1+ changed");
+        assert_eq!(summarize_git("app", "## main...origin/main [ahead 2]", 3, false), "app · main (ahead 2) · 3 changed");
+        assert_eq!(summarize_git("app", "## main...origin/main", 0, false), "app · main · clean");
+        assert_eq!(summarize_git("app", "## No commits yet on main", 1, true), "app · main · 1+ changed");
     }
 
     #[test]
@@ -1686,7 +1686,7 @@ mod tests {
     #[test]
     fn ais_on_other_computers_are_reached_by_handle() {
         set_here("Windows PC");
-        assert_eq!(slug("Luke's MacBook Pro Â· 1a2b"), "luke-s-macbook-pro-1a2b");
+        assert_eq!(slug("Luke's MacBook Pro · 1a2b"), "luke-s-macbook-pro-1a2b");
         assert_eq!(handle("claude", "Lukes-MBP"), "@claude-lukes-mbp");
         // Here: a plain mention, or this computer's handle; never another computer's.
         assert_eq!(mentioned_agents("@claude and @gemini-windows-pc, ask @gpt-lukes-mbp"), vec!["claude", "gemini"]);
