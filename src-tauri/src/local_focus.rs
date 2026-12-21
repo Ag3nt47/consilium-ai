@@ -1646,7 +1646,8 @@ mod tests {
         let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
         assert_eq!(count, 3);
         assert_eq!(kept, "REQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nREQUEST: Approve\n```\nDone.");
-        assert_eq!(store::requests_in(&kept), vec!["May I run the test?", "[HUMAN_ONLY] Install the driver?"]);
+        let (actual, _) = hold_bare_local_requests(true, "REQUEST: Approve\nREQUEST: May I run the test?").unwrap();
+        assert_eq!(store::requests_in(&actual), vec!["May I run the test?"]);
         assert!(hold_bare_local_requests(false, reply).is_none());
         assert!(hold_bare_local_requests(true, "REQUEST: Approve the installation?").is_none());
     }

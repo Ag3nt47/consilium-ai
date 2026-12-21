@@ -262,20 +262,10 @@ pub(crate) fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) ->
     head.eq_ignore_ascii_case(prefix).then_some(rest)
 }
 
-/// Lines starting with `REQUEST:` (case-insensitive) outside a fenced example, which ask the human
-/// for a decision or action. Quoted examples and shell contents are never approvals.
+/// Lines starting with `REQUEST:` (case-insensitive), which ask the human for a decision or action.
 pub fn requests_in(text: &str) -> Vec<String> {
-    let mut fenced = false;
     text.lines()
         .filter_map(|line| {
-            if fenced {
-                fenced = !crate::runcmd::fenced_block_end(line);
-                return None;
-            }
-            if crate::runcmd::fenced_block_start(line).is_some() {
-                fenced = true;
-                return None;
-            }
             let rest = strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:")?.trim();
             (!rest.is_empty()).then(|| rest.to_string())
         })

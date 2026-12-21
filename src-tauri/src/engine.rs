@@ -2621,6 +2621,20 @@ impl council::Host for RealHost {
         } else {
             prompt::system(agent.id, answer, rounds, &ctx)
         };
+        // Small local contexts retain the start of the system prompt if it must be shortened.
+        // Keep the enabled rule books immediately after the identity, ahead of optional project
+        // context, tool guidance, memory and skill indexes. Cloud ordering stays as before.
+        let rule_books = crate::rulebooks::library_dir(&self.data);
+        if local {
+            let rules = crate::rulebooks::for_local(
+                &rule_books,
+                std::env::consts::OS,
+                focus.as_ref().map(|focus| focus.topic()).as_deref(),
+                handover_model.as_deref().unwrap_or(agent.name),
+            );
+            let after_identity = system.find("\n\n").unwrap_or(system.len());
+            system.insert_str(after_identity, &rules);
+        }
         // Values that change between turns go after the transcript (see prompt::with_live_status),
         // so the system prompt and transcript prefix stay cacheable from one turn to the next.
         let mut live = prompt::linked_computers_note(&ctx);
@@ -2642,9 +2656,6 @@ impl council::Host for RealHost {
                 system.push_str(&prompt::command_box_coding(w, std::env::consts::OS, crate::auto_run::is_on(self.store.dir(), conv)));
             }
         }
-        // The rule books: a local AI gets as much of them as its size can use; a cloud AI is told
-        // where they are and how to keep them for the local AIs.
-        let rule_books = crate::rulebooks::library_dir(&self.data);
         // The project's memory files: an extract sized to the AI, and how to add to them.
         if let Some(project) = workspace.as_deref().filter(|_| settings.project_memory).map(std::path::Path::new) {
             if agents::is_local(agent) {
@@ -2656,13 +2667,6 @@ impl council::Host for RealHost {
         }
         // The skill library: local AIs see its index and pull runbooks; flagship AIs write them.
         if agents::is_local(agent) {
-            let model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
-            system.push_str(&crate::rulebooks::for_local(
-                &rule_books,
-                std::env::consts::OS,
-                focus.as_ref().map(|focus| focus.topic()).as_deref(),
-                model.as_deref().unwrap_or(agent.name),
-            ));
             system.push_str(&crate::skills::for_local(
                 &self.skill_library,
                 &crate::skills::index(&self.skill_library),
@@ -3756,6 +3760,13 @@ mod tests {
         // The core rules are in its instructions, ahead of the runbooks and the toolbox.
         let (rules, library) = (system.find("RULES (the human's rule books").unwrap(), system.find("SKILL LIBRARY").unwrap());
         assert!(rules < library && system[rules..library].contains("- Never invent an API, flag, file path or command."), "{system}");
+        let reliability = system.find("Always for local AIs, from the `local-reliability` rule book:").unwrap();
+        let project = system.find("WORKING ON THE PROJECT").unwrap();
+        assert!(rules < reliability && reliability < project, "mandatory rules precede project context");
+        let oversized_history = "Old conversation. ".repeat(4000);
+        let (fitted, _) = crate::apiagent::fit_to_window(system, &oversized_history, 4096);
+        assert!(fitted.contains("Always for local AIs, from the `local-reliability` rule book:"));
+        assert!(fitted.contains("Use at most one executable shell command box per reply."));
         let (board, focus) = (prompt.find("TASK BOARD").unwrap(), prompt.find("FOCUS (from Consilium, for this reply)").unwrap());
         assert!(board < focus, "the request comes after the board and the live status");
         assert!(prompt[focus..].contains(TASK));
