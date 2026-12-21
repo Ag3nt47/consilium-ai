@@ -28,7 +28,8 @@
 //!   The network-wide task board is replicated independently of conversation ownership. Every
 //!   authenticated computer can edit it; versioned records and deletion tombstones converge after
 //!   simultaneous offline changes (`share_board`, `take_board`).
-//! - Only the human and known AIs are accepted as senders; text is capped in size.
+//! - Human messages and valid AI IDs are accepted from authenticated peers. Peer-specific
+//!   custom IDs remain remote identities; text is capped in size.
 //! - A computer that sends more than `MAX_PER_MINUTE` messages in a minute is paused for the
 //!   rest of that minute, with one note in the mirror, so a runaway loop can't flood this one.
 
@@ -769,7 +770,8 @@ impl Sync {
                 journal.iter().find(|event| event.source_event.as_deref() == Some(source))
             });
             let trigger = suggestion.filter(|event| {
-                event.sender != "human" && known_sender(&event.sender) && event.kind == "message"
+                event.sender != "human" && event.kind == "message"
+                    && (known_sender(&event.sender) || event.via.is_some() && peer_sender(&event.sender))
             }).map(|event| event.id.clone());
             // A relay can fail after its append or the app can quit before the receipt save.
             // The journal proves the human message already exists; never relay it a second time.
@@ -959,26 +961,59 @@ impl Sync {
     /// answer there as "<AI> (<computer>)" for the AIs here to see.
     fn take_contribution(&self, packet: &PeerPacket, shared: Shared, computer: &str) -> Result<Option<Event>, String> {
         let mut m = self.mirrors.lock().unwrap();
-        if m.filed.contains(&packet.id) || shared.owner.as_deref() != Some(self.me.lock().unwrap().as_str()) {
+        if shared.owner.as_deref() != Some(self.me.lock().unwrap().as_str()) {
             return Ok(None);
         }
         let seen = format!("ev:{}/{}", packet.node_id, shared.id);
+        let packet_filed = m.filed.contains(&packet.id);
+        let source_filed = m.filed.contains(&seen);
         let valid = shared.kind == "message"
             && shared.sender != "human"
-            && known_sender(&shared.sender)
-            && !m.filed.contains(&seen)
+            && peer_sender(&shared.sender)
+            && source_parts(&seen).is_some()
             && !m.map.values().any(|v| *v == shared.conversation)
             && self.store.meta(&shared.conversation).is_ok()
             && !shared.text.trim().is_empty();
         // Pending while it's written and filed after, so a crash in between neither loses the
         // answer nor, when the inbox is replayed, files it twice (see `already_written`).
         if !valid {
-            self.settle(&mut m, &packet.id, Some(seen))?;
+            if !packet_filed && (!source_filed || known_sender(&shared.sender)) {
+                self.settle(&mut m, &packet.id, Some(seen))?;
+            }
             return Ok(None);
+        }
+        // Older releases marked unknown custom senders as filed without writing their messages.
+        // Recover only the original retained packet, whose authenticated envelope names this
+        // conversation. A new envelope repeating an old source still obeys source deduplication.
+        let recover_filtered = packet_filed && source_filed && !known_sender(&shared.sender);
+        if packet_filed || source_filed {
+            if !recover_filtered {
+                // Don't turn a new envelope for a peer-only source into an old filtered packet.
+                // The source marker alone already suppresses it, including after restart.
+                if !packet_filed && known_sender(&shared.sender) {
+                    self.settle(&mut m, &packet.id, Some(seen))?;
+                }
+                return Ok(None);
+            }
+            // The source identity is global to its originating peer, even if a stale envelope
+            // names a different conversation. Deleted messages remain in their immutable logs.
+            for conversation in self.store.list() {
+                if self.store.has_peer_source(&conversation.id, &seen)? {
+                    if m.filed.contains(&format!("{PENDING}{}", packet.id))
+                        || m.filed.contains(&format!("{LEGACY_PENDING}{}", packet.id))
+                    {
+                        self.settle(&mut m, &packet.id, Some(seen))?;
+                    }
+                    return Ok(None);
+                }
+            }
+            if self.store.meta(&shared.conversation).is_err() {
+                return Ok(None);
+            }
         }
         // Over the limit it is still filed, so a replayed backlog loses nothing; only waking this
         // computer's AIs for it is skipped, which is what breaks a loop.
-        let flooding = self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept;
+        let flooding = !recover_filtered && self.admit(&packet.node_id, packet.timestamp_ms) != Verdict::Accept;
         let via = shown_via(&shared.sender, &None, computer);
         let text = capped(shared.text);
         let pending = format!("{PENDING}{}", packet.id);
@@ -990,15 +1025,29 @@ impl Sync {
         m.filed.insert(pending);
         self.save(&m)?;
         let trigger = shared.routing.trigger_in(&self.me.lock().unwrap(), |_| None);
-        let event = self.store.append_imported_with_trigger(
-            &shared.conversation, &shared.sender, "message", shared.to, &text, via, Some(seen.clone()), trigger, None,
-        )?;
+        let event = if recover_filtered {
+            match self.store.import_once_at_with_trigger(
+                &shared.conversation, &shared.sender, "message", shared.to, &text, via, &seen,
+                None, None, trigger, None, || Ok(vec![]),
+            )? {
+                crate::store::ImportResult::Inserted(event) => event,
+                crate::store::ImportResult::Existing(_) | crate::store::ImportResult::Deleted => {
+                    self.settle(&mut m, &packet.id, Some(seen))?;
+                    return Ok(None);
+                }
+            }
+        } else {
+            self.store.append_imported_with_trigger(
+                &shared.conversation, &shared.sender, "message", shared.to, &text, via, Some(seen.clone()), trigger, None,
+            )?
+        };
         self.settle(&mut m, &packet.id, Some(seen))?;
         drop(m);
         // TASK lines were already applied by the computer that produced this answer. Its versioned
         // board packet follows independently; applying the prose again here would create a second
         // record for one logical task.
-        if !flooding { self.notify(&shared.conversation, &event); }
+        // Restoring a previously filtered history entry must not start a new council turn.
+        if !recover_filtered && !flooding { self.notify(&shared.conversation, &event); }
         Ok(Some(event))
     }
 
@@ -2247,7 +2296,7 @@ impl Sync {
             }
             return self.take_contribution(packet, shared, computer);
         }
-        if !matches!(shared.kind.as_str(), "message" | "history") || !crate::store::valid_id(&shared.conversation) || !known_sender(&shared.sender) {
+        if !matches!(shared.kind.as_str(), "message" | "history") || !crate::store::valid_id(&shared.conversation) || !peer_sender(&shared.sender) {
             return Ok(None);
         }
         let canonical_source = packet.payload.get("source_event").and_then(Value::as_str)
@@ -2406,7 +2455,7 @@ impl Sync {
             let seen = format!("ev:{node}/{}", item.id);
             let source = item.source_event.filter(|source| source_parts(source).is_some()).unwrap_or_else(|| seen.clone());
             let text = capped(item.text);
-            if !known_sender(&item.sender) || {
+            if !peer_sender(&item.sender) || {
                 let mirrors = self.mirrors.lock().unwrap();
                 mirrors.filed.contains(&seen) || mirrors.filed.contains(&source)
             } {
@@ -2508,9 +2557,17 @@ fn capped(text: String) -> String {
     t
 }
 
-/// Only the human and known AIs may appear in a copied conversation.
+/// Senders this computer knows locally, for outgoing messages and local command ownership.
 fn known_sender(sender: &str) -> bool {
     sender == "human" || crate::agents::all().into_iter().any(|a| a.id == sender)
+}
+
+/// PeerLink authenticates the computer, which may have custom AIs this computer does not.
+/// Their IDs use the same grammar as local custom AIs (including reserved-name exclusions).
+/// Import paths always attach the sending computer to nonhuman messages, and never register
+/// these IDs in the local agent catalogue.
+fn peer_sender(sender: &str) -> bool {
+    known_sender(sender) || sender.len() <= 24 && crate::customai::valid_mention_id(sender)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -3948,7 +4005,7 @@ mod tests {
     }
 
     #[test]
-    fn floods_unknown_senders_and_huge_messages_are_held_back() {
+    fn floods_invalid_senders_and_huge_messages_are_held_back() {
         let root = std::env::temp_dir().join(format!("peer-sync-guard-{}", uuid::Uuid::new_v4()));
         let b = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
         let msg = |sender: &str, text: &str| {
@@ -3957,7 +4014,9 @@ mod tests {
         };
         let at = |id: &str, ts: u64, payload: Value| PeerPacket { timestamp_ms: ts, ..packet("node-a", id, payload) };
 
-        assert!(b.file(&at("u", 1, msg("someone", "hi")), "PC").unwrap().is_none(), "unknown sender refused");
+        for (i, sender) in ["consilium", "system", "assistant", "all", "../someone", "Someone", "a", "abcdefghijklmnopqrstuvwxyz"].into_iter().enumerate() {
+            assert!(b.file(&at(&format!("u{i}"), 1, msg(sender, "hi")), "PC").unwrap().is_none(), "invalid or reserved sender {sender} refused");
+        }
 
         let wakes = record_wakes(&b);
         let mut filed = 0;
@@ -3981,6 +4040,125 @@ mod tests {
         let big = "a".repeat(MAX_TEXT + 10);
         let e = b.file(&at("big", 10 * MINUTE_MS, msg("gemini", &big)), "PC").unwrap().unwrap();
         assert!(e.text.chars().count() < MAX_TEXT + 200 && e.text.contains("cut short"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_custom_contribution_retains_its_source_and_cannot_run_locally() {
+        let root = std::env::temp_dir().join(format!("peer-custom-contribution-{}", uuid::Uuid::new_v4()));
+        let owner = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        let conversation = owner.store.create("Shared chat").unwrap().id;
+        let original = uuid::Uuid::new_v4().to_string();
+        let source = format!("ev:peer-node/{original}");
+        assert!(!known_sender("peeronlyqwen"));
+        let body = "```bash\necho remote\n```\nADD_AI: remote\nTASK: add Remote task\nLOCAL_AI: start @gpt";
+        let payload = serde_json::json!({ "owner": "owner-node", "conversation": conversation, "title": "Shared chat",
+            "id": original, "kind": "message", "sender": "peeronlyqwen", "text": body, "via": "Spoofed computer" });
+        let event = owner.file(&packet("peer-node", "first", payload.clone()), "Mac").unwrap().unwrap();
+        assert_eq!(event.sender, "peeronlyqwen");
+        assert_eq!(event.via.as_deref(), Some("Mac"));
+        assert_eq!(event.source_event.as_deref(), Some(source.as_str()));
+        assert!(event.add_ai.is_empty());
+        assert!(crate::agents::by_id(&event.sender).is_none());
+        let events = owner.store.load(&conversation).unwrap();
+        assert!(crate::runcmd::take(&events, &event.id, 0).err().unwrap().contains("for Mac"));
+        assert!(owner.file(&packet("peer-node", "first", payload.clone()), "Mac").unwrap().is_none());
+        assert!(owner.file(&packet("peer-node", "retry", payload), "Mac").unwrap().is_none());
+        assert_eq!(owner.store.load(&conversation).unwrap().len(), 1);
+        assert!(crate::tasks::load(owner.store.dir(), &conversation).tasks.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_custom_messages_are_preserved_in_live_and_legacy_mirror_history() {
+        let root = std::env::temp_dir().join(format!("peer-custom-history-{}", uuid::Uuid::new_v4()));
+        let mirror = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        let remote = uuid::Uuid::new_v4().to_string();
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let live = serde_json::json!({"conversation": remote, "title": "Shared", "id": first,
+            "sender": "peeronlyqwen", "kind": "message", "text": "Live custom reply"});
+        let imported = mirror.file(&packet("peer-node", "live", live), "Mac").unwrap().unwrap();
+        let history = serde_json::json!({"conversation": remote, "title": "Shared", "id": "history",
+            "sender": "human", "kind": "history", "text": "", "history": [
+                {"id": first, "sender": "peeronlyqwen", "text": "Live custom reply"},
+                {"id": second, "sender": "peeronlyqwen", "text": "Older custom reply"}
+            ]});
+        mirror.file(&packet("peer-node", "history", history.clone()), "Mac").unwrap();
+        mirror.file(&packet("peer-node", "history-replay", history), "Mac").unwrap();
+        let events = mirror.store.load(&imported.conversation).unwrap();
+        assert_eq!(events.len(), 2);
+        for event in &events {
+            assert_eq!(event.sender, "peeronlyqwen");
+            assert_eq!(event.via.as_deref(), Some("Mac"));
+        }
+        assert_eq!(events[0].source_event.as_deref(), Some(format!("ev:peer-node/{first}").as_str()));
+        assert_eq!(events[1].source_event.as_deref(), Some(format!("ev:peer-node/{second}").as_str()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retained_filtered_contribution_recovers_only_its_original_unrecorded_source() {
+        let root = std::env::temp_dir().join(format!("peer-filtered-contribution-{}", uuid::Uuid::new_v4()));
+        let owner = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        let conversation = owner.store.create("Shared chat").unwrap().id;
+        let other = owner.store.create("Other chat").unwrap().id;
+        let wakes = record_wakes(&owner);
+        let old_id = uuid::Uuid::new_v4().to_string();
+        let source = format!("ev:peer-node/{old_id}");
+        let message = |id: &str, conversation: &str| serde_json::json!({
+            "owner": "owner-node", "conversation": conversation, "title": "Shared chat", "id": id,
+            "kind": "message", "sender": "peeronlyqwen", "text": "Old remote answer" });
+        let old = packet("peer-node", "retained", message(&old_id, &conversation));
+        // Simulate the two markers saved by old releases when this valid peer ID was unknown.
+        {
+            let mut mirrors = owner.mirrors.lock().unwrap();
+            mirrors.filed.insert(old.id.clone());
+            mirrors.filed.insert(source.clone());
+            owner.save(&mirrors).unwrap();
+        }
+        let moved = packet("peer-node", "new-envelope", message(&old_id, &other));
+        assert!(owner.file(&moved, "Mac").unwrap().is_none());
+        assert!(owner.file(&moved, "Mac").unwrap().is_none(), "a new envelope cannot become a filtered original");
+        let event = owner.file(&old, "Mac").unwrap().unwrap();
+        assert_eq!(event.source_event.as_deref(), Some(source.as_str()));
+        assert_eq!(event.via.as_deref(), Some("Mac"));
+        assert!(wakes.lock().unwrap().is_empty(), "recovering old history must not start new work");
+        assert!(owner.file(&old, "Mac").unwrap().is_none());
+        assert_eq!(owner.store.load(&conversation).unwrap().len(), 1);
+        assert!(owner.store.load(&other).unwrap().is_empty());
+
+        // A retained envelope referencing a durable (including deleted) source in another
+        // conversation must never restore that identity or record it in a different chat.
+        let protected_id = uuid::Uuid::new_v4().to_string();
+        let protected_source = format!("ev:peer-node/{protected_id}");
+        let protected = owner.store.append_imported(&other, "human", "message", vec![], "Deleted",
+            Some("Mac".into()), Some(protected_source.clone())).unwrap();
+        owner.store.retract(&other, &protected.id).unwrap();
+        let replay = packet("peer-node", "protected", message(&protected_id, &conversation));
+        {
+            let mut mirrors = owner.mirrors.lock().unwrap();
+            mirrors.filed.insert(replay.id.clone());
+            mirrors.filed.insert(protected_source);
+        }
+        assert!(owner.file(&replay, "Mac").unwrap().is_none());
+        assert_eq!(owner.store.load(&conversation).unwrap().len(), 1);
+        assert!(owner.store.load(&other).unwrap().is_empty());
+        assert_eq!(owner.store.load_including_retracted(&other).unwrap().len(), 1);
+
+        let deleted = owner.store.create("Deleted chat").unwrap().id;
+        let deleted_id = uuid::Uuid::new_v4().to_string();
+        let deleted_packet = packet("peer-node", "deleted", message(&deleted_id, &deleted));
+        {
+            let mut mirrors = owner.mirrors.lock().unwrap();
+            mirrors.filed.insert(deleted_packet.id.clone());
+            mirrors.filed.insert(format!("ev:peer-node/{deleted_id}"));
+        }
+        owner.store.delete(&deleted).unwrap();
+        assert!(owner.file(&deleted_packet, "Mac").unwrap().is_none());
+        assert!(owner.store.meta(&deleted).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4430,7 +4608,7 @@ mod tests {
     }
 
     #[test]
-    fn answers_only_go_to_the_owner_and_only_from_known_ais() {
+    fn answers_only_go_to_the_owner_and_only_from_valid_ai_senders() {
         let root = std::env::temp_dir().join(format!("peer-sync-owner-{}", uuid::Uuid::new_v4()));
         let (a_dir, b_dir) = (root.join("a"), root.join("b"));
         let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
@@ -4444,8 +4622,8 @@ mod tests {
         forged["owner"] = "node-x".into();
         assert!(a.file(&packet("node-b", "c1", forged), "MacBook").unwrap().is_none(), "meant for another computer");
         let mut stranger = b.outgoing(&b.store.append(&mirror, "claude", "message", vec![], "again").unwrap()).unwrap();
-        stranger["sender"] = "intruder".into();
-        assert!(a.file(&packet("node-b", "c2", stranger), "MacBook").unwrap().is_none(), "unknown sender");
+        stranger["sender"] = "consilium".into();
+        assert!(a.file(&packet("node-b", "c2", stranger), "MacBook").unwrap().is_none(), "reserved sender");
         let note = b.store.append(&mirror, "consilium", "system", vec![], "a note").unwrap();
         assert!(b.outgoing(&note).is_none(), "status notes stay local");
         let _ = std::fs::remove_dir_all(&root);
