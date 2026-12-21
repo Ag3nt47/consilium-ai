@@ -581,20 +581,18 @@ pub async fn cleanup(data: &Path, busy: &[String], keep: &[String]) -> Cleaned {
     let in_use = |entry: &CustomAi| keep.contains(&entry.id) || answering(busy, &entry.id);
 
     // Local model servers that are on with nobody using them. Only those Consilium switched on by
-    // itself are its to switch off; `release_if_idle` checks and lets go in one step, so a model
+    // itself are its to switch off; `turn_off_if_auto_idle` checks ownership and busy state before changing power, so a model
     // that starts answering in another conversation meanwhile stays on.
     for entry in locals.iter().filter(|entry| !in_use(entry)) {
         if !(crate::localpower::controlled(&entry.id) && crate::localpower::is_on(&entry.id)) {
             continue;
         }
-        if !crate::auto_power::global().release_if_idle(&entry.id) {
-            if !crate::auto_power::global().is_busy(&entry.id) {
-                cleaned.left_on.push((entry.name.clone(), entry.id.clone()));
-            }
-            continue;
-        }
-        if switch_off(&entry.id).await.is_some() {
+        let id = entry.id.clone();
+        let switched = tokio::task::spawn_blocking(move || crate::localpower::turn_off_if_auto_idle(&id)).await.ok().flatten();
+        if switched.is_some() {
             cleaned.done.push(format!("Turned off {}, which Consilium had switched on and nobody was using. `LOCAL_AI: start @{}` turns it back on.", entry.name, entry.id));
+        } else if !crate::auto_power::global().is_busy(&entry.id) {
+            cleaned.left_on.push((entry.name.clone(), entry.id.clone()));
         }
     }
 

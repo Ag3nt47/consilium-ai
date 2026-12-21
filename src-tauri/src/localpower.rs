@@ -226,7 +226,7 @@ fn release(power: &mut Power, id: &str) -> Released {
 /// Publishes `id` as on, using the server at `key` and the process its start spawned, if any.
 /// Returns whether it was published (false when its start was cancelled meanwhile), whether the
 /// server is one Consilium started, and a process that must be ended because it was not kept.
-fn promote(id: &str, key: &str, cancel: &AtomicBool) -> (bool, bool, Option<Ending>) {
+fn promote(id: &str, key: &str, cancel: &AtomicBool, fallback: bool) -> (bool, bool, Option<Ending>) {
     with_power(|power| {
         let process = power
             .starting
@@ -258,6 +258,11 @@ fn promote(id: &str, key: &str, cancel: &AtomicBool) -> (bool, bool, Option<Endi
         }
         let owned = server.child.is_some();
         power.members.insert(id.to_string(), key.to_string());
+        if fallback {
+            crate::auto_power::global().claim(id);
+        } else {
+            crate::auto_power::global().release(id);
+        }
         (true, owned, leftover)
     })
 }
@@ -547,10 +552,27 @@ fn end(mut child: std::process::Child) {
 /// Switches a local model off. A start in progress is cancelled; the server Consilium started
 /// ends once no card that is on still uses it.
 pub fn turn_off(id: &str) -> PowerReport {
+    turn_off_inner(id, false).expect("manual off is always admitted")
+}
+
+/// Recovery only switches off a still-owned idle model. A manual takeover and a newly busy
+/// worker are checked before changing the card's state, under the same lock as power-on.
+pub(crate) fn turn_off_if_auto_idle(id: &str) -> Option<PowerReport> {
+    turn_off_inner(id, true)
+}
+
+fn turn_off_inner(id: &str, automatic: bool) -> Option<PowerReport> {
     let (cancelled, pending, released) = with_power(|power| {
+        if automatic {
+            if !crate::auto_power::global().release_if_idle(id) {
+                return None;
+            }
+        } else {
+            crate::auto_power::global().release(id);
+        }
         let (cancelled, pending) = cancel_start(power, id);
-        (cancelled, pending, release(power, id))
-    });
+        Some((cancelled, pending, release(power, id)))
+    })?;
     if let Some(pending) = pending {
         pending.finish();
     }
@@ -564,7 +586,7 @@ pub fn turn_off(id: &str) -> PowerReport {
         Released::NotOn if cancelled => "Turned off while it was starting; the server it was starting was stopped.".to_string(),
         Released::NotOn => "It was already off.".to_string(),
     };
-    report(id, "off", Vec::new(), 0, available_mb(), None, Vec::new(), detail)
+    Some(report(id, "off", Vec::new(), 0, available_mb(), None, Vec::new(), detail))
 }
 
 /// Ends every server Consilium started, including ones still starting, before it returns;
@@ -684,15 +706,28 @@ fn split_at_work(servers: Vec<Vec<String>>, at_work: &dyn Fn(&str) -> bool) -> (
 /// Turns a local model on: frees room if needed, starts its server and waits for it to answer.
 /// With `force`, it starts even when memory still looks short after freeing what it safely can.
 pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
+    turn_on_inner(id, force, false).await
+}
+
+/// Automatic standby must never displace a model the user already switched on.
+/// Claim ownership only if this start actually changes the card from off to on.
+pub(crate) async fn turn_on_for_fallback(id: &str) -> Result<PowerReport, String> {
+    turn_on_inner(id, false, true).await
+}
+
+async fn turn_on_inner(id: &str, force: bool, fallback: bool) -> Result<PowerReport, String> {
     if !controlled(id) {
         return Err("Only local models on this computer have an on/off switch.".into());
-    }
-    if is_on(id) {
-        return Ok(report(id, "on", Vec::new(), 0, available_mb(), None, Vec::new(), "It's already on.".into()));
     }
     let cancel = with_power(|power| {
         if power.closing {
             return Err("Consilium is quitting.".to_string());
+        }
+        if power.members.contains_key(id) {
+            if !fallback {
+                crate::auto_power::global().release(id);
+            }
+            return Ok(None);
         }
         if let Some(start) = power.starting.get(id) {
             return Err(if start.cancel.load(Ordering::SeqCst) {
@@ -703,17 +738,32 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
         }
         let flag = Arc::new(AtomicBool::new(false));
         power.starting.insert(id.to_string(), Starting { cancel: flag.clone(), process: None });
-        Ok(flag)
+        Ok(Some(flag))
     })?;
+    let Some(cancel) = cancel else {
+        return Ok(report(id, "on", Vec::new(), 0, available_mb(), None, Vec::new(), "It's already on.".into()));
+    };
     let _guard = StartingGuard(id.to_string(), cancel.clone());
     let entry = crate::customai::entry(id).ok_or("unknown local model")?;
     let base_url = entry.base_url.clone();
     let key = endpoint_key(&base_url);
     let cancelled_note = || format!("{} was turned off while it was starting, so it stays off.", entry.name);
 
+    // An answering shared server may still need to load this model. Automatic standby
+    // must have room even in that case, since loading it could otherwise evict another model.
+    if fallback {
+        let need = need_mb(launcher_for(id).as_ref());
+        let avail = available_mb();
+        if avail < need {
+            return Ok(report(id, "off", Vec::new(), need, avail, Some(need - avail), Vec::new(), format!(
+                "{} needs about {:.1} GB of free memory and {:.1} GB is free. Automatic standby leaves other models on.",
+                entry.name, need as f64 / 1024.0, avail as f64 / 1024.0,
+            )));
+        }
+    }
     // A server already answering at this address: share it.
     if answers(&base_url).await {
-        let (published, owned, _) = promote(id, &key, &cancel);
+        let (published, owned, _) = promote(id, &key, &cancel, fallback);
         if !published {
             return Err(cancelled_note());
         }
@@ -733,7 +783,7 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
     // Make room: stop the other local model servers Consilium started.
     let mut freed = Vec::new();
     let mut avail = available_mb();
-    if avail < need {
+    if avail < need && !fallback {
         let others: Vec<Vec<String>> = with_power(|power| {
             power.servers.iter().filter(|(k, s)| **k != key && s.child.is_some()).map(|(_, s)| s.users.clone()).collect()
         });
@@ -799,7 +849,7 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
             return Err(format!("{}'s server didn't answer within {} s, so it was stopped again.", entry.name, START_TIMEOUT.as_secs()));
         }
     }
-    let (published, _, leftover) = promote(id, &key, &cancel);
+    let (published, _, leftover) = promote(id, &key, &cancel, fallback);
     if let Some(extra) = leftover {
         extra.in_background();
     }
@@ -898,9 +948,28 @@ mod tests {
     }
 
     #[test]
+    fn fallback_ownership_is_only_released_while_still_automatic_and_idle() {
+        let id = "fallback-ownership-fixture";
+        let flag = AtomicBool::new(false);
+        let (published, _, _) = promote(id, "loopback:65009", &flag, true);
+        assert!(published && crate::auto_power::global().owns(id));
+        let busy = crate::auto_power::global().busy(id);
+        assert!(turn_off_if_auto_idle(id).is_none());
+        assert!(is_on(id));
+        drop(busy);
+        // A manual on-card promotion transfers ownership away from automatic recovery.
+        let (published, _, _) = promote(id, "loopback:65009", &flag, false);
+        assert!(published && !crate::auto_power::global().owns(id));
+        assert!(turn_off_if_auto_idle(id).is_none());
+        assert!(is_on(id));
+        turn_off(id);
+        assert!(!is_on(id));
+    }
+
+    #[test]
     fn a_cancelled_start_never_publishes_and_hands_its_process_back() {
         let flag = AtomicBool::new(true);
-        let (published, _, leftover) = promote("qwen-test-cancelled", "loopback:65001", &flag);
+        let (published, _, leftover) = promote("qwen-test-cancelled", "loopback:65001", &flag, false);
         assert!(!published && leftover.is_none());
         assert!(!is_on("qwen-test-cancelled"));
     }
@@ -913,7 +982,7 @@ mod tests {
         let r = turn_off(id);
         assert!(flag.load(Ordering::SeqCst), "the start must see the cancel");
         assert!(r.detail.contains("while it was starting"));
-        let (published, _, _) = promote(id, "loopback:65002", &flag);
+        let (published, _, _) = promote(id, "loopback:65002", &flag, false);
         assert!(!published && !is_on(id));
         with_power(|p| p.starting.remove(id));
     }
@@ -998,7 +1067,7 @@ mod tests {
             turn_off(id);
             assert!(!group_alive(pgid), "Turn Off must end the starting server before it returns");
             assert!(matches!(poll_pending(id, &cancel), Pending::Cancelled(None)));
-            let (published, _, leftover) = promote(id, "loopback:65005", &cancel);
+            let (published, _, leftover) = promote(id, "loopback:65005", &cancel, false);
             assert!(!published && leftover.is_none() && !is_on(id));
             with_power(|p| p.starting.remove(id));
         }
