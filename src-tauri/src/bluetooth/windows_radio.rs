@@ -135,29 +135,34 @@ pub(super) async fn recover_radio_power(
     }
     let operation = Radio::GetRadiosAsync().map_err(manual)?;
     let cancel = operation.clone();
-    let all = bounded(
-        &authorized,
-        Duration::from_secs(5),
-        "Enumerate Windows radio devices",
-        async { operation.await },
-        || {
-            let _ = cancel.Cancel();
-        },
-    )
-    .await?;
-    let mut radios = Vec::new();
-    let mut states = Vec::new();
-    let count = all.Size().map_err(manual)?;
-    if count > 64 {
-        return Err(manual("Windows reported an invalid radio count"));
-    }
-    for index in 0..count {
-        let radio = all.GetAt(index).map_err(manual)?;
-        if radio.Kind().map_err(manual)? == RadioKind::Bluetooth {
-            states.push(radio.State().map_err(manual)?);
-            radios.push(radio);
+    // The WinRT collection is apartment-bound; copy out the agile Radio handles before
+    // awaiting consent or power operations on the async runtime.
+    let (radios, states) = {
+        let all = bounded(
+            &authorized,
+            Duration::from_secs(5),
+            "Enumerate Windows radio devices",
+            async { operation.await },
+            || {
+                let _ = cancel.Cancel();
+            },
+        )
+        .await?;
+        let mut radios = Vec::new();
+        let mut states = Vec::new();
+        let count = all.Size().map_err(manual)?;
+        if count > 64 {
+            return Err(manual("Windows reported an invalid radio count"));
         }
-    }
+        for index in 0..count {
+            let radio = all.GetAt(index).map_err(manual)?;
+            if radio.Kind().map_err(manual)? == RadioKind::Bluetooth {
+                states.push(radio.State().map_err(manual)?);
+                radios.push(radio);
+            }
+        }
+        (radios, states)
+    };
     let Some(index) = choose_radio(&states)? else {
         return Ok(false);
     };
@@ -229,6 +234,17 @@ mod tests {
         assert!(access_result(RadioAccessStatus::Allowed).is_ok());
         assert!(access_result(RadioAccessStatus::DeniedByUser).is_err());
         assert!(access_result(RadioAccessStatus::DeniedBySystem).is_err());
+    }
+
+    #[test]
+    fn radio_worker_future_is_send() {
+        fn require_send(_: impl Send) {}
+        let authorization = RadioAuthorization {
+            link: CancellationToken::new(),
+            opt_in: CancellationToken::new(),
+        };
+        // Construct and drop the future; no OS enumeration or power action runs.
+        require_send(recover_radio_power(authorization, 1));
     }
 
     #[tokio::test]
