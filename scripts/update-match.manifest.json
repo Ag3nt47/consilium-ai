@@ -21,7 +21,23 @@
         "reason": "The first window controller uses the native macOS Accessibility picker and adapter. Windows and Linux are pending."
       }
     },
-    "backend": {}
+    "backend": {
+      "src-tauri/src/bluetooth/controller.rs": {
+        "maxChecks": 9,
+        "task": "#4447",
+        "reason": "macOS automatic Bluetooth radio recovery is implemented; the Windows backend and Linux fallback remain in the shared radio-recovery task."
+      },
+      "src-tauri/src/bluetooth/mod.rs": {
+        "maxChecks": 32,
+        "task": "#4447",
+        "reason": "macOS automatic Bluetooth radio recovery is implemented; the Windows backend and Linux fallback remain in the shared radio-recovery task."
+      },
+      "src-tauri/src/wifi.rs": {
+        "maxChecks": 9,
+        "task": "#4447",
+        "reason": "macOS automatic Wi-Fi radio recovery is implemented; the Windows backend and Linux fallback remain in the shared radio-recovery task."
+      }
+    }
   },
   "frontend": {
     "src/App.tsx": {
