@@ -1,0 +1,281 @@
+[
+  {
+    "id": "kokoro",
+    "name": "Kokoro-82M ONNX INT8",
+    "kind": "engine",
+    "engine": "kokoro",
+    "category": "local_fast",
+    "hardware_target": "CPU / ONNX",
+    "approx_size_mb": 420,
+    "license": "Apache-2.0 (model), MIT (runtime)",
+    "version": "0.6.1",
+    "sha256": "ae315a79b623f244700e4afb9246c46a26066782e049ba174bf3ba433970ee9c",
+    "download_url_or_pip": "kokoro-onnx==0.6.1",
+    "install_subdir": "kokoro",
+    "pip": [
+      "kokoro-onnx==0.6.1"
+    ],
+    "artifacts": [
+      {
+        "filename": "kokoro.onnx",
+        "url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.int8.onnx",
+        "sha256": "ae315a79b623f244700e4afb9246c46a26066782e049ba174bf3ba433970ee9c",
+        "bytes": 114119327
+      }
+    ]
+  },
+  {
+    "id": "kokoro-voices",
+    "name": "Kokoro English voice library",
+    "kind": "voice_pack",
+    "engine": "kokoro",
+    "category": "local_fast",
+    "hardware_target": "CPU / ONNX",
+    "approx_size_mb": 28,
+    "license": "Apache-2.0 (model voice library)",
+    "version": "1",
+    "sha256": "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d",
+    "download_url_or_pip": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin",
+    "install_subdir": "kokoro-voices",
+    "artifacts": [
+      {
+        "filename": "voices.bin",
+        "url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin",
+        "sha256": "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d",
+        "bytes": 28214398
+      }
+    ],
+    "voices": [
+      {
+        "id": "kokoro/af_heart",
+        "name": "Heart · US",
+        "lang": "en-us"
+      },
+      {
+        "id": "kokoro/af_sarah",
+        "name": "Sarah · US",
+        "lang": "en-us"
+      },
+      {
+        "id": "kokoro/af_bella",
+        "name": "Bella · US",
+        "lang": "en-us"
+      },
+      {
+        "id": "kokoro/am_michael",
+        "name": "Michael · US",
+        "lang": "en-us"
+      },
+      {
+        "id": "kokoro/am_adam",
+        "name": "Adam · US",
+        "lang": "en-us"
+      },
+      {
+        "id": "kokoro/bf_emma",
+        "name": "Emma · UK",
+        "lang": "en-gb"
+      },
+      {
+        "id": "kokoro/bm_george",
+        "name": "George · UK",
+        "lang": "en-gb"
+      }
+    ]
+  },
+  {
+    "id": "piper",
+    "name": "Piper TTS",
+    "kind": "engine",
+    "engine": "piper",
+    "category": "local_fast",
+    "hardware_target": "CPU / ONNX",
+    "approx_size_mb": 260,
+    "license": "GPL-3.0-or-later (runtime)",
+    "version": "1.9.2",
+    "sha256": null,
+    "download_url_or_pip": "piper-tts==1.9.2",
+    "install_subdir": "piper",
+    "pip": [
+      "piper-tts==1.9.2"
+    ]
+  },
+  {
+    "id": "piper-lessac",
+    "name": "Piper · Lessac",
+    "kind": "voice_pack",
+    "engine": "piper",
+    "category": "local_fast",
+    "hardware_target": "CPU / ONNX",
+    "approx_size_mb": 63,
+    "license": "Lessac / Blizzard 2013 dataset terms (see upstream model card)",
+    "version": "1",
+    "sha256": "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f",
+    "download_url_or_pip": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
+    "install_subdir": "piper-lessac",
+    "artifacts": [
+      {
+        "filename": "voice.onnx",
+        "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
+        "sha256": "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f",
+        "bytes": 63201294
+      },
+      {
+        "filename": "voice.onnx.json",
+        "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json",
+        "sha256": "efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0",
+        "bytes": 4885
+      }
+    ],
+    "voices": [
+      {
+        "id": "piper/lessac",
+        "name": "Lessac · US",
+        "lang": "en-us"
+      }
+    ]
+  },
+  {
+    "id": "piper-ryan",
+    "name": "Piper · Ryan",
+    "kind": "voice_pack",
+    "engine": "piper",
+    "category": "local_fast",
+    "hardware_target": "CPU / ONNX",
+    "approx_size_mb": 63,
+    "license": "CC BY-NC-SA 4.0 (RyanSpeech dataset)",
+    "version": "1",
+    "sha256": "33b53106e049f68a51f014e4fa10bf5a04e0f7d6668692dc05228cc4554c1d71",
+    "download_url_or_pip": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/ryan/medium/en_US-ryan-medium.onnx",
+    "install_subdir": "piper-ryan",
+    "artifacts": [
+      {
+        "filename": "voice.onnx",
+        "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/ryan/medium/en_US-ryan-medium.onnx",
+        "sha256": "33b53106e049f68a51f014e4fa10bf5a04e0f7d6668692dc05228cc4554c1d71",
+        "bytes": 63221984
+      },
+      {
+        "filename": "voice.onnx.json",
+        "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json",
+        "sha256": "d29061675e660113d51f81650e922134d94cab750271f9ce2bcb05121f925a60",
+        "bytes": 6382
+      }
+    ],
+    "voices": [
+      {
+        "id": "piper/ryan",
+        "name": "Ryan · US",
+        "lang": "en-us"
+      }
+    ]
+  },
+  {
+    "id": "chatterbox",
+    "name": "Chatterbox (expressive adapter interface)",
+    "kind": "engine",
+    "engine": "chatterbox",
+    "category": "local_expressive",
+    "hardware_target": "CUDA / macOS MPS",
+    "approx_size_mb": 2500,
+    "license": "MIT",
+    "version": "0.1.7",
+    "sha256": null,
+    "download_url_or_pip": "chatterbox-tts==0.1.7",
+    "install_subdir": "chatterbox",
+    "planned": true
+  },
+  {
+    "id": "openai",
+    "name": "OpenAI · gpt-4o-mini-tts (retires Jan 6, 2027)",
+    "kind": "engine",
+    "engine": "openai",
+    "category": "cloud",
+    "hardware_target": "Cloud",
+    "approx_size_mb": 0,
+    "license": "Proprietary service",
+    "version": "1",
+    "sha256": null,
+    "download_url_or_pip": "https://platform.openai.com/docs/guides/text-to-speech",
+    "install_subdir": "openai",
+    "voices": [
+      {
+        "id": "openai/alloy",
+        "name": "Alloy",
+        "lang": "en-us"
+      },
+      {
+        "id": "openai/ash",
+        "name": "Ash",
+        "lang": "en-us"
+      },
+      {
+        "id": "openai/coral",
+        "name": "Coral",
+        "lang": "en-us"
+      },
+      {
+        "id": "openai/sage",
+        "name": "Sage",
+        "lang": "en-us"
+      },
+      {
+        "id": "openai/nova",
+        "name": "Nova",
+        "lang": "en-us"
+      }
+    ]
+  },
+  {
+    "id": "elevenlabs",
+    "name": "ElevenLabs · Flash v2.5",
+    "kind": "engine",
+    "engine": "elevenlabs",
+    "category": "cloud",
+    "hardware_target": "Cloud",
+    "approx_size_mb": 0,
+    "license": "Proprietary service",
+    "version": "1",
+    "sha256": null,
+    "download_url_or_pip": "https://elevenlabs.io/docs/api-reference/text-to-speech/convert",
+    "install_subdir": "elevenlabs",
+    "voices": [
+      {
+        "id": "elevenlabs/JBFqnCBsd6RMkjVDRZzb",
+        "name": "George",
+        "lang": "en-us"
+      },
+      {
+        "id": "elevenlabs/pNInz6obpgDQGcFmaJgB",
+        "name": "Adam",
+        "lang": "en-us"
+      }
+    ]
+  },
+  {
+    "id": "cartesia",
+    "name": "Cartesia · Sonic",
+    "kind": "engine",
+    "engine": "cartesia",
+    "category": "cloud",
+    "hardware_target": "Cloud",
+    "approx_size_mb": 0,
+    "license": "Proprietary service",
+    "version": "1",
+    "sha256": null,
+    "download_url_or_pip": "https://docs.cartesia.ai/api-reference/tts/bytes",
+    "install_subdir": "cartesia",
+    "voices": [
+      {
+        "id": "cartesia/47c38ca4-5f35-497b-b1a3-415245fb35e1",
+        "name": "Daniel",
+        "lang": "en-us"
+      },
+      {
+        "id": "cartesia/db6b0ed5-d5d3-463d-ae85-518a07d3c2b4",
+        "name": "Skylar",
+        "lang": "en-us"
+      }
+    ]
+  }
+]

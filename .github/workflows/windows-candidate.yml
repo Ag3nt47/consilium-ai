@@ -1,8 +1,8 @@
 name: Windows candidate installer
 
-# Builds one immutable Windows installer for acceptance tests which must happen before a PR can
-# merge. The dispatch accepts only an exact commit with a successful CI run. It never creates or
-# edits a GitHub release, and every job has read-only repository permissions.
+# Builds an immutable Windows installer and its verified executable for acceptance tests before
+# a PR can merge. The dispatch accepts only an exact commit with a successful CI run. It never
+# creates or edits a GitHub release, and every job has read-only repository permissions.
 on:
   workflow_dispatch:
     inputs:
@@ -98,10 +98,9 @@ jobs:
             throw 'Candidate SHA differs from the checked-out commit.'
           }
           New-Item -ItemType Directory -Path candidate -Force | Out-Null
-          $installer = Get-ChildItem -Path src-tauri/target -Recurse -Filter '*-setup.exe' |
-            Where-Object { $_.FullName -match '[\\/]bundle[\\/]' } |
-            Select-Object -First 1
-          if (-not $installer) { throw 'No Windows NSIS installer was built.' }
+          $installers = @(Get-ChildItem -LiteralPath src-tauri/target/release/bundle/nsis -File -Filter '*-setup.exe')
+          if ($installers.Count -ne 1) { throw 'Expected exactly one Windows NSIS installer.' }
+          $installer = $installers[0]
           $out = Join-Path $PWD 'candidate/Consilium-Windows-Setup.exe'
           Copy-Item -LiteralPath $installer.FullName -Destination $out
           $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -119,13 +118,60 @@ jobs:
           ./scripts/windows-preview-instance-smoke.ps1 -Installer $installer.Path
           $installed = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe')
           $expected = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
+          $expectedProduct = (Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).productName
+          if ($installed.VersionInfo.ProductName -ne $expectedProduct) {
+            throw "Expected $expectedProduct, found $($installed.VersionInfo.ProductName)."
+          }
           if ($installed.VersionInfo.ProductVersion -ne $expected) {
             throw "Expected Consilium $expected, found $($installed.VersionInfo.ProductVersion)."
           }
           "Verified installed Windows candidate behavior for Consilium $expected."
+      - name: Collect and hash the verified portable candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installed = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe')
+          $built = Get-Item -LiteralPath 'src-tauri/target/release/consilium.exe'
+          $builtHash = (Get-FileHash -LiteralPath $built.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $installedHash = (Get-FileHash -LiteralPath $installed.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($installedHash -cne $builtHash) {
+            # Tauri patches the first bundle-type marker for NSIS, then restores the unbundled
+            # executable in target/release. Prove the installed copy differs only by that patch.
+            $builtBytes = [IO.File]::ReadAllBytes($built.FullName)
+            $marker = '__TAURI_BUNDLE_TYPE_VAR_UNK'
+            $nsisMarker = [Text.Encoding]::ASCII.GetBytes('__TAURI_BUNDLE_TYPE_VAR_NSS')
+            $markerOffset = [Text.Encoding]::Latin1.GetString($builtBytes).IndexOf($marker, [StringComparison]::Ordinal)
+            if ($markerOffset -lt 0) { throw 'Unbundled Tauri executable is missing its bundle-type marker.' }
+            [Array]::Copy($nsisMarker, 0, $builtBytes, $markerOffset, $nsisMarker.Length)
+            $expectedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($builtBytes)).ToLowerInvariant()
+            if ($installedHash -cne $expectedHash) {
+              throw 'The smoke-tested installed executable differs beyond the expected Tauri NSIS bundle marker.'
+            }
+            'Verified exact executable parity after the Tauri NSIS bundle-type patch.'
+          }
+          New-Item -ItemType Directory -Path candidate-portable -Force | Out-Null
+          $out = Join-Path $PWD 'candidate-portable/consilium.exe'
+          Copy-Item -LiteralPath $installed.FullName -Destination $out
+          $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne $installedHash) { throw 'The portable candidate copy differs from the verified executable.' }
+          "$hash *consilium.exe" |
+            Set-Content -LiteralPath candidate-portable/SHA256SUMS.txt -Encoding ascii
+          Copy-Item -LiteralPath candidate/CANDIDATE_COMMIT.txt -Destination candidate-portable/CANDIDATE_COMMIT.txt
       - uses: actions/upload-artifact@v7
         with:
           name: Consilium-Windows-candidate-${{ needs.verify.outputs.sha }}
-          path: candidate/
+          path: |
+            candidate/Consilium-Windows-Setup.exe
+            candidate/SHA256SUMS.txt
+            candidate/CANDIDATE_COMMIT.txt
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Consilium-Windows-portable-candidate-${{ needs.verify.outputs.sha }}
+          path: |
+            candidate-portable/consilium.exe
+            candidate-portable/SHA256SUMS.txt
+            candidate-portable/CANDIDATE_COMMIT.txt
           if-no-files-found: error
           retention-days: 14

@@ -82,10 +82,13 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '  });',
   '}',
   'fixture.article = text => Array.from(document.querySelectorAll("article.msg")).find(node => node.textContent.includes(text));',
-  'const getParts = node => Array.from(node.querySelectorAll(".card-writing")).map(cell => ({',
-  '  full: cell.querySelector(".card-writing-reserve")?.textContent, shown: cell.querySelector(".card-writing-overlay")?.textContent,',
-  '  code: !!cell.closest("pre"), hidden: cell.querySelector(".card-writing-overlay")?.getAttribute("aria-hidden"),',
-  '}));',
+  'const getParts = node => Array.from(node.querySelectorAll(".card-writing")).map(cell => {',
+  '  const overlay = cell.querySelector(".card-writing-overlay");',
+  '  const text = overlay?.cloneNode(true);',
+  '  text?.querySelectorAll(".card-writing-cursor").forEach(cursor => cursor.remove());',
+  '  return { full: cell.querySelector(".card-writing-reserve")?.textContent, shown: text?.textContent,',
+  '    code: !!cell.closest("pre"), hidden: overlay?.getAttribute("aria-hidden"), cursor: overlay?.querySelector(".card-writing-cursor")?.textContent ?? null };',
+  '});',
   'fixture.watchNotes = notes => {',
   '  const observer = new MutationObserver(() => {',
   '    for (const [speaker, text] of Object.entries(notes)) {',
@@ -106,10 +109,12 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '    fixture.frames.push([article, ...article.querySelectorAll("[data-reveal]")].map(node => {',
   '      const aperture = node.querySelector(":scope > .reveal-decoration > .reveal-aperture");',
   '      const anchor = node.querySelector(":scope > .reveal-decoration > .reveal-anchor");',
+  '      const content = node.querySelector(":scope > .reveal-content");',
   '      return { kind: node.dataset.reveal, active: node.dataset.revealActive === "true", width: node.offsetWidth, height: node.offsetHeight,',
-  '        anchor: getComputedStyle(anchor).animationName, anchorDelay: getComputedStyle(anchor).animationDelay,',
+  '        anchor: getComputedStyle(anchor).animationName, anchorDelay: getComputedStyle(anchor).animationDelay, anchorDuration: getComputedStyle(anchor).animationDuration,',
   '        aperture: getComputedStyle(aperture).animationName, apertureDelay: getComputedStyle(aperture).animationDelay,',
-  '        apertureDuration: getComputedStyle(aperture).animationDuration };',
+  '        apertureDuration: getComputedStyle(aperture).animationDuration, contentAnimation: getComputedStyle(content).animationName,',
+  '        contentDelay: getComputedStyle(content).animationDelay, contentDuration: getComputedStyle(content).animationDuration };',
   '    }));',
   '  }',
   '  const observer = new MutationObserver(() => {',
@@ -145,6 +150,67 @@ const ms = value => {
   return Number.parseFloat(first) * (first.endsWith("ms") ? 1 : 1000);
 };
 const geometry = frame => frame.map(({ kind, width, height }) => ({ kind, width, height }));
+
+// Inspect exact boundary frames without depending on the host's animation frame rate.
+// The live fixture below independently checks that the real React card writes and retires.
+async function checkStrictNetrunnerPhases(page) {
+  const cards = await page.evaluate(text => {
+    const probe = window.cardRevealFixture.article(text).cloneNode(true);
+    const wrapper = document.createElement("div");
+    wrapper.className = "messages";
+    wrapper.style.cssText = "position:fixed;inset:0;pointer-events:none;";
+    const cards = [probe, ...probe.querySelectorAll("[data-reveal]")];
+    cards.forEach(card => card.dataset.revealActive = "true");
+    wrapper.append(probe);
+    document.body.append(wrapper);
+    try {
+      probe.offsetHeight;
+      const animations = document.getAnimations().filter(animation => {
+        const target = animation.effect?.target;
+        return target instanceof Element && wrapper.contains(target);
+      });
+      const offsets = [0, 420, 444];
+      return cards.map((card, index) => {
+        const line = card.querySelector(":scope > .reveal-decoration > .reveal-anchor");
+        const box = card.querySelector(":scope > .reveal-decoration > .reveal-aperture");
+        const content = card.querySelector(":scope > .reveal-content");
+        // Sampling one millisecond beyond the exact CSS boundary avoids WebKit's fractional
+        // animation-clock rounding at the last step while still checking 419 ms is hidden.
+        const samples = [0, 100, 199, 200, 310, 419, 421].map(time => {
+          animations.forEach(animation => { animation.pause(); animation.currentTime = offsets[index] + time; });
+          return {
+            time,
+            lineWidth: line.getBoundingClientRect().width,
+            lineHeight: line.getBoundingClientRect().height,
+            boxHeight: box.getBoundingClientRect().height,
+            boxOpacity: Number(getComputedStyle(box).opacity),
+            opacity: Number(getComputedStyle(content).opacity),
+            visibility: getComputedStyle(content).visibility,
+          };
+        });
+        return { kind: card.dataset.reveal, samples };
+      });
+    } finally { wrapper.remove(); }
+  }, replyText);
+
+  for (const { kind, samples } of cards) {
+    const [initial, sweep, swept, opening, mid, preText, complete] = samples;
+    assert.ok(initial.lineWidth <= 1 && sweep.lineWidth > 1 && sweep.lineWidth < swept.lineWidth,
+      kind + " sweeps horizontally from zero width");
+    assert.ok(samples.every(frame => Math.abs(frame.lineHeight - 2) <= 0.5), kind + " keeps the luminous rail two pixels high");
+    assert.ok([initial, sweep, swept, opening].every(frame => frame.boxHeight <= 2.5 && frame.boxOpacity === 0),
+      kind + " keeps the box closed throughout the 200 ms sweep");
+    assert.ok(mid.boxHeight > opening.boxHeight && mid.boxHeight < complete.boxHeight && mid.boxOpacity > 0 && mid.boxOpacity < 1,
+      kind + " grows and fades in only during the 220 ms box phase");
+    assert.ok(samples.slice(0, -1).every(frame => frame.opacity === 0 && frame.visibility === "hidden"),
+      kind + " keeps text invisible through the entire opening sequence");
+    assert.equal(preText.opacity, 0);
+    assert.equal(complete.boxOpacity, 1);
+    assert.equal(complete.opacity, 1);
+    assert.equal(complete.visibility, "visible", kind + " makes text visible after the 420 ms boundary");
+  }
+  return cards;
+}
 
 async function checkQuickHints(page) {
   const reply = page.locator("article.msg").filter({ hasText: replyText })
@@ -378,18 +444,31 @@ async function runCase(origin, theme, reduced, width = 1240) {
     assert.deepEqual(initial.map(card => card.kind), ["message", "command", "module"]);
     for (const frame of frames) assert.deepEqual(geometry(frame), geometry(initial), "card geometry stays fixed");
     assert.ok(final.every(card => !card.active), "the one-shot reveal retires");
-    const active = frames.find(frame => frame.every(card => card.active));
-    assert.ok(active, "new parent and nested surfaces get a reveal");
-
     if (reduced) {
-      assert.ok(active.every(card => card.anchor === "none" && card.aperture === "none"), "reduced motion removes opening movement");
+      assert.ok(frames.every(frame => frame.every(card => !card.active && card.anchor === "none" && card.aperture === "none")),
+        "reduced motion never starts an opening animation");
     } else {
+      const active = frames.find(frame => frame.every(card => card.active));
+      assert.ok(active, "new parent and nested surfaces get a reveal");
       const [parent, child] = active;
       assert.match(parent.anchor, /card-anchor-extend/);
-      const duration = { netrunner: 190, retro84: 220, glass: 260 }[theme];
+      const duration = { netrunner: 220, retro84: 220, glass: 260 }[theme];
       assert.ok(active.every(card => Math.abs(ms(card.apertureDuration) - duration) <= 1),
         "the parent and nested boxes use the theme's expansion duration");
-      assert.ok(Math.abs(ms(child.anchorDelay) - ms(parent.apertureDelay) - 90) <= 2, "child starts 90 ms after the parent aperture");
+      if (theme === "netrunner") {
+        for (const card of active) {
+          assert.equal(card.aperture, "netrunner-box-open");
+          assert.equal(ms(card.anchorDuration), 200);
+          assert.equal(ms(card.apertureDelay) - ms(card.anchorDelay), 200);
+          assert.equal(card.contentAnimation, "netrunner-content-ready");
+          assert.equal(ms(card.contentDelay), ms(card.anchorDelay));
+          assert.equal(ms(card.contentDuration), 420);
+        }
+        assert.equal(ms(child.anchorDelay), 420, "nested command begins after the parent box opens");
+        assert.equal(ms(active[2].anchorDelay), 444, "the module starts after the parent box and its ordered offset");
+      } else {
+        assert.ok(Math.abs(ms(child.anchorDelay) - ms(parent.apertureDelay) - 90) <= 2, "child starts 90 ms after the parent aperture");
+      }
     }
 
     const typing = !reduced && theme !== "glass";
@@ -399,8 +478,18 @@ async function runCase(origin, theme, reduced, width = 1240) {
         const parts = observed.flat().filter(part => part.code === code);
         assert.ok(parts.some(part => part.shown && part.shown !== part.full), "visual text passes through a partial prefix");
         assert.ok(parts.every(part => part.hidden === "true"), "the animated overlay always stays hidden from assistive technologies");
-        const prefixes = new Set(parts.map(part => part.shown).filter(Boolean));
-        assert.ok(prefixes.size <= 18, "typing stays within the capped frame count");
+        for (const full of new Set(parts.map(part => part.full))) {
+          const matching = parts.filter(part => part.full === full);
+          const prefixes = new Set(matching.map(part => part.shown).filter(Boolean));
+          assert.ok(prefixes.size <= 18, "typing stays within the capped frame count per text");
+          assert.ok([...prefixes].every(prefix => full.startsWith(prefix)), "visual frames preserve the text prefix");
+        }
+        if (theme === "netrunner") {
+          assert.ok(parts.some(part => part.shown && part.shown !== part.full && part.cursor === "█"), "Netrunner shows the block cursor while typing");
+          // A prose line's cursor can rest after its last character while the shared writing head
+          // moves through a newline. Independent code writers remove the cursor as soon as done.
+          if (code) assert.ok(parts.filter(part => part.shown === part.full).every(part => part.cursor === null), "completed code removes its cursor");
+        }
       }
       assert.ok(observed.flat().some(part => part.code && /\n {2}Write-Output/.test(part.full)), "layout reserve keeps complete multiline PowerShell");
       const finalText = await page.evaluate(text => {
@@ -409,6 +498,7 @@ async function runCase(origin, theme, reduced, width = 1240) {
       }, replyText);
       assert.ok(finalText.reply.includes(replyText), "the complete reply is visible once the reveal retires");
       assert.equal(finalText.command, "Write-Output 'fixture first line'\n  Write-Output 'fixture second line'");
+      assert.equal(await page.locator(".card-writing-cursor").count(), 0, "no typing cursor remains after the reveal");
     } else {
       assert.ok(observed.every(parts => parts.length === 0), "Glass and reduced motion show static text");
     }
@@ -422,6 +512,7 @@ async function runCase(origin, theme, reduced, width = 1240) {
       return { count: matching.length, active: matching[0]?.dataset.revealActive === "true" };
     }, replyText);
     assert.deepEqual(repeated, { count: 1, active: false }, "duplicate live receipt does not replay the reveal");
+    const strictPhases = boundsCase ? await checkStrictNetrunnerPhases(page) : null;
     const quickHints = theme === "glass" && !reduced;
     if (quickHints) await checkQuickHints(page);
     if (theme === "glass") await checkGlobalHoverHint(page, reduced);
@@ -430,7 +521,7 @@ async function runCase(origin, theme, reduced, width = 1240) {
     const explainabilityBounds = boundsCase ? await checkExplainabilityBounds(page) : null;
     if (quickHints) await checkCompletedPowerShellPrompt(page);
     assert.deepEqual(errors, [], "no unhandled JavaScript errors");
-    return { name, geometry: geometry(initial), frames: frames.length, typing, quickHints, freshHumanAndSystem, explainabilityBounds };
+    return { name, geometry: geometry(initial), frames: frames.length, typing, strictPhases, quickHints, freshHumanAndSystem, explainabilityBounds };
   } finally {
     await context.close();
   }

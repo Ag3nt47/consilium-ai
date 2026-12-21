@@ -1,0 +1,30 @@
+{
+  "_note": "A dry-run starting point, not a tested recipe. Nothing in Consilium reads this file. Check every value against your trainer's documentation before a real run.",
+  "dry_run": true,
+  "base_model": "the base model your local AI runs, in the format your trainer expects",
+  "train_file": "~/consilium-training/sft.jsonl",
+  "eval_file": "~/consilium-training/eval.jsonl",
+  "output_name": "adapter-v1",
+  "never_overwrite": ["the tag Consilium uses now"],
+  "method": "lora",
+  "lora": {
+    "rank": 16,
+    "alpha": 32,
+    "dropout": 0.05,
+    "target_modules": "the attention and projection layers your trainer recommends for this model family"
+  },
+  "quantization": "4-bit for QLoRA on a small card; none when memory allows",
+  "training": {
+    "epochs": 2,
+    "learning_rate": 0.0002,
+    "batch_size": 4,
+    "max_sequence_length": 4096,
+    "seed": 1
+  },
+  "promotion_gate": {
+    "script": "scripts/shadow-eval.mjs",
+    "min_held_out_rows": 20,
+    "margin": 0.02,
+    "rollback": "choose the base tag again in Consilium"
+  }
+}

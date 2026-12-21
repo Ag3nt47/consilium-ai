@@ -1,0 +1,36 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { parseUpgradeProgress } from "../src/upgrade-progress.mjs";
+
+function documentSection(number, status = "✅") {
+  return `## Document ${number}: Blueprint ${number}\n\n| Item | Status | Notes |\n|---|---|---|\n| Example | ${status} | |\n`;
+}
+
+const requiredNumbers = [1, 2, 3, 4, 5, 6, 7];
+
+test("the upgrade ledger keeps every required document while allowing additional sections", () => {
+  const ledger = readFileSync(new URL("../docs/UPGRADE_STATUS.md", import.meta.url), "utf8");
+  const documents = parseUpgradeProgress(ledger);
+  for (const number of requiredNumbers) {
+    assert.ok(documents.some((document) => document.number === String(number)));
+  }
+  assert.deepEqual(parseUpgradeProgress(ledger + "\n" + documentSection(100)), [
+    ...documents,
+    { number: "100", title: "Blueprint 100", done: 1, total: 1, active: 0, excluded: 0, percentage: 100, activePercentage: 0 },
+  ]);
+});
+
+test("additional documents cannot replace missing required sections", () => {
+  for (const missing of requiredNumbers) {
+    const ledger = requiredNumbers.filter((number) => number !== missing).map((number) => documentSection(number)).join("\n");
+    assert.throws(() => parseUpgradeProgress(ledger + "\n" + documentSection(8)), /required document sections 1 through 7/);
+  }
+});
+
+test("required and additional documents must each have a feasible item", () => {
+  const ledger = requiredNumbers.map((number) => documentSection(number)).join("\n");
+  assert.throws(() => parseUpgradeProgress(ledger + "\n" + documentSection(8, "⛔")), /at least one feasible item each/);
+  const noFeasibleRequired = requiredNumbers.map((number) => documentSection(number, number === 7 ? "⛔" : "✅")).join("\n");
+  assert.throws(() => parseUpgradeProgress(noFeasibleRequired), /at least one feasible item each/);
+});

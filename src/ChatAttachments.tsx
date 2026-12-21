@@ -65,25 +65,33 @@ function AttachmentCard({ conversation, attachment, onError }: {
 
   return (
     <div ref={card} className={`chat-attachment-card attachment-${attachment.kind}`}>
-      {attachment.kind === "image" && expanded && preview?.kind === "image" && (
-        <button type="button" className="chat-image-preview" onClick={open} title={`Open ${attachment.name}`}>
-          <img src={preview.content} alt={attachment.name} loading="lazy" />
-        </button>
-      )}
+      <div className="chat-card-expansion" data-open={attachment.kind === "image" && expanded && preview?.kind === "image" ? "true" : "false"}>
+        <div className="chat-card-expansion-inner">
+          {attachment.kind === "image" && preview?.kind === "image" && (
+            <button type="button" className="chat-image-preview" onClick={open} title={`Open ${attachment.name}`}>
+              <img src={preview.content} alt={attachment.name} loading="lazy" />
+            </button>
+          )}
+        </div>
+      </div>
       <div className="chat-attachment-head">
         <span className="chat-attachment-icon" aria-hidden="true">{icon(attachment.kind)}</span>
         <span className="chat-attachment-name" title={attachment.name}>{attachment.name}</span>
         <small>{fileSize(attachment.size)}</small>
         {attachment.kind === "text" && (
-          <button type="button" className="btn small-btn" onClick={toggleText}>{expanded ? "Hide" : "Preview"}</button>
+          <button type="button" className="btn small-btn" data-chat-expands onClick={toggleText}>{expanded ? "Hide" : "Preview"}</button>
         )}
         <button type="button" className="btn small-btn" onClick={open}>Open</button>
       </div>
       {loading && <div className="chat-attachment-note" role="status">Loading preview…</div>}
       {previewError && <div className="chat-attachment-note">{previewError}</div>}
-      {attachment.kind === "text" && expanded && preview?.kind === "text" && (
-        <pre className="chat-document-preview">{preview.content}</pre>
-      )}
+      <div className="chat-card-expansion" data-open={attachment.kind === "text" && expanded && preview?.kind === "text" ? "true" : "false"}>
+        <div className="chat-card-expansion-inner">
+          {attachment.kind === "text" && preview?.kind === "text" && (
+            <pre className="chat-document-preview">{preview.content}</pre>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

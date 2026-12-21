@@ -850,6 +850,26 @@ mod tests {
         }
     }
 
+    /// Whether the detached-exit lock can be taken again once its holder has let go.
+    ///
+    /// The lock belongs to the open file, not to this process alone. A test on another thread
+    /// that starts a program at that moment hands its child a copy of the open file, and the
+    /// lock stays held until the child replaces itself with the program a moment later. So a
+    /// lock that was just dropped can read as held for an instant; one still held by its owner
+    /// stays held for the whole wait and fails here.
+    fn claim_is_released(data: &Path) -> bool {
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if detached_claim(data).is_ok() {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn nonce() -> String {
         uuid::Uuid::new_v4().simple().to_string()
     }
@@ -1187,7 +1207,7 @@ mod tests {
         assert!(detached_claim(&scratch.0).is_err());
         drop(first);
         assert!(scratch.0.join("watchdog/detached-exit.lock").is_file());
-        assert!(detached_claim(&scratch.0).is_ok());
+        assert!(claim_is_released(&scratch.0));
     }
 
     #[test]
@@ -1286,7 +1306,7 @@ mod tests {
         assert!(dir.join("ready.json").is_file());
         assert!(!dir.join("armed.json").exists());
         assert!(!scratch.0.join("update/installing.lock").exists());
-        assert!(detached_claim(&scratch.0).is_ok());
+        assert!(claim_is_released(&scratch.0));
         assert_eq!(capture(parent.pid).unwrap(), Some(parent));
     }
 
@@ -1318,7 +1338,7 @@ mod tests {
         assert!(!dir.join("ready.json").exists());
         assert!(!dir.join("armed.json").exists());
         assert!(!scratch.0.join("update/installing.lock").exists());
-        assert!(detached_claim(&scratch.0).is_ok());
+        assert!(claim_is_released(&scratch.0));
         assert_eq!(capture(parent.pid).unwrap(), Some(parent));
     }
 

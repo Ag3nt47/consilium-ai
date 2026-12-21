@@ -1,10 +1,12 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
-import { CardWriting, TypedText } from "./typed";
+import { CardWriting, CardWritingView, TypedText, useCardTyping } from "./typed";
+import { NETRUNNER_CONTENT_START_MS, netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
 import { CommandEditDialog } from "./CommandEditDialog";
 import { hiddenFromTray } from "./tray-filter.mjs";
+import { SMOOTH_CHAT_FOLLOW_MS, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
@@ -61,9 +63,15 @@ import {
 } from "./api";
 import { LocalPowerButton, isLocalOffline } from "./localpower";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
-import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
+import { RuleBooks } from "./RuleBooks";
+import { ProcessInventoryView } from "./ProcessInventoryView";
+import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, startsInterrupt, voiceOn } from "./voice";
+import { onSpecialistVoice, refreshVoicePacks, VoiceDirector } from "./voice-packs";
+import { VoicePackPrompt, VoicePacksSettings } from "./VoicePacksSettings";
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
+import { TrainingPacks } from "./TrainingPacks";
+import { MemoryInspector } from "./MemoryInspector";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
 import { FOLDER_HOVER_CLOSE_MS, FOLDER_HOVER_OPEN_MS, UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
 import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
@@ -91,11 +99,16 @@ import { TaskBoardPanel } from "./tasks";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
-import { demoAddAi, demoDraft, demoSettings, demoTheme } from "./demo";
+import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./demo";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
-import { explainabilityRow, cycleWindow } from "./explainability-rows.mjs";
+import {
+  createExplainabilityFeed,
+  explainabilityRow,
+  nextExplainabilityFeed,
+  type ExplainabilityFeedState,
+} from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
   EXPLAINABILITY_SETTLE_MS,
@@ -111,6 +124,7 @@ const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
 const ModulesPanel = lazy(() => import("./ModulesPanel"));
+const AgentRoster = lazy(() => import("./AgentRoster"));
 
 const THEMES = [
   { id: "glass", name: "GlassOS", note: "Translucent spatial panes, soft depth and liquid highlights" },
@@ -351,15 +365,21 @@ function formatTokens(n: number): string {
 }
 
 /** A line of text with `inline code` spans and @participant mentions rendered cleanly. */
-function Inline({ text, agents = [], writingDelay }: { text: string; agents?: readonly AgentInfo[]; writingDelay?: number }) {
+type InlineProgress = { visible: number; cursor: boolean };
+
+function Inline({ text, agents = [], writingDelay, progress }: { text: string; agents?: readonly AgentInfo[]; writingDelay?: number; progress?: InlineProgress }) {
   const tokens = tokenizeInline(text, agents);
   if (writingDelay !== undefined && tokens.length === 1 && tokens[0].type === "text") {
     return <CardWriting text={tokens[0].text} enabled delay={writingDelay} />;
   }
-  return (
-    <>
-      {tokens.map((tok, i) => {
-        if (tok.type === "code") return <code key={i}>{tok.text}</code>;
+  const render = (length: number) => {
+    let offset = 0;
+    return tokens.map((tok, i) => {
+        const codeMark = tok.type === "code" ? 1 : 0;
+        const shown = tok.text.slice(0, Math.max(0, length - offset - codeMark));
+        offset += tok.text.length + 2 * codeMark;
+        if (!shown) return null;
+        if (tok.type === "code") return <code key={i}>{shown}</code>;
         if (tok.type === "mention") {
           return (
             <span
@@ -368,14 +388,17 @@ function Inline({ text, agents = [], writingDelay }: { text: string; agents?: re
               style={{ "--mention-color": tok.color } as CSSProperties}
               title={tok.computer ? `${tok.id} on ${tok.computer}` : undefined}
             >
-              {tok.text}
+              {shown}
             </span>
           );
         }
-        return tok.text;
-      })}
-    </>
-  );
+        return shown;
+    });
+  };
+  if (progress && (progress.visible < text.length || progress.cursor)) {
+    return <CardWritingView full={render(text.length)} visible={render(progress.visible)} cursor={progress.cursor} />;
+  }
+  return render(text.length);
 }
 
 /** The human's answer to a request, as sent by the Approve and Deny buttons. */
@@ -393,6 +416,17 @@ function responseText(request: string, response: string): string {
 
 function requestKey(eventId: string, line: number): string {
   return `${eventId}:${line}`;
+}
+
+function requestResponseTargets(
+  events: ChatEvent[], key: string, requester: string, memberIds: readonly string[],
+  selected: { to: string[]; useLocalFallback: boolean },
+): { to: string[]; useLocalFallback: boolean } {
+  const eventId = key.slice(0, key.lastIndexOf(":"));
+  const linked = events.some((event) => event.id === eventId && !!event.via);
+  const direct = !linked && memberIds.includes(requester);
+  const to = direct ? [requester] : selected.to;
+  return { to, useLocalFallback: !direct && (selected.useLocalFallback || (linked && to.length === 0)) };
 }
 
 /**
@@ -420,6 +454,34 @@ function requiresHumanApproval(request: string): boolean {
 
 function requestText(line: string): string | null {
   return /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim() ?? null;
+}
+
+/**
+ * Stable identity of the ordinary local requests that should wake an already-enabled Auto-run
+ * chat. Depending on the request keys, rather than only whether one exists, also wakes when one
+ * request is resolved and another appears in the same event snapshot.
+ */
+function localAutoApprovalSignature(
+  events: ChatEvent[],
+  unanswered: readonly string[],
+  autoApproves: boolean,
+  off: readonly string[] = [],
+): string {
+  if (!autoApproves || !unanswered.length) return "";
+  const pending = new Set(unanswered);
+  const keys: string[] = [];
+  for (const event of events) {
+    // A linked computer approves its own AI requests. Rechecking those here would create two
+    // competing approval receipts when Auto-run is enabled at both ends. The backend also skips
+    // AIs switched off in this chat, so asking for them would only keep a recheck loop alive.
+    if (event.sender === "human" || event.via || off.includes(event.sender)) continue;
+    for (const [index, line] of event.text.split(/\r?\n/).entries()) {
+      const request = requestText(line);
+      const key = requestKey(event.id, index);
+      if (request && pending.has(key) && !requiresHumanApproval(request)) keys.push(key);
+    }
+  }
+  return keys.join("\n");
 }
 
 function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
@@ -540,7 +602,7 @@ type Decide = (key: string, request: string, requester: string, approved: boolea
 type Respond = (key: string, request: string, requester: string, response: string) => Promise<void>;
 
 /** Message text with REQUEST:, ADD_AI:, TASK:, and directive lines highlighted, with decision controls when supplied. */
-function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, reveal = false, writing = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; reveal?: boolean; writing?: boolean }) {
+function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, reveal = false, writing = false, netrunner = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; reveal?: boolean; writing?: boolean; netrunner?: boolean }) {
   const text = event.text;
   const lines = text.split("\n");
   const fences = fencedBlocks(text);
@@ -558,17 +620,29 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
   } : undefined;
   const fenceAt = new Map(fences.map((f, index) => [f.start, index]));
   const inside = new Set(fences.flatMap((f) => Array.from({ length: f.end - f.start }, (_, k) => f.start + 1 + k)));
+  // Ordinary lines share one writing head and one cursor. Fenced cards have their own entrance.
+  const prose = lines.map((line, index) => fenceAt.has(index) || inside.has(index) ? "" : line);
+  const proseText = prose.join("\n");
+  const written = useCardTyping(proseText, writing && netrunner, NETRUNNER_CONTENT_START_MS);
+  let proseOffset = 0;
+  const inlineProgress = (index: number, content: string): InlineProgress | undefined => {
+    if (!writing || !netrunner) return undefined;
+    const offset = Math.max(0, lines[index].indexOf(content));
+    const visible = Math.max(0, written.length - proseOffset - offset);
+    return { visible, cursor: Boolean(content) && written !== proseText && written.length >= proseOffset + offset && visible <= content.length };
+  };
   return (
     <div className="body">
       {lines.map((line, i) => {
+        if (i > 0) proseOffset += prose[i - 1].length + 1;
         const fi = fenceAt.get(i);
         if (fi !== undefined) {
           const fence = fences[fi];
-          if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} />;
+          if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
             actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
           const commandOutput = fence.closed && fence.lang === "text" ? output : undefined;
-          const box = <CommandBox key={i} event={event} fence={fence} index={fi} reveal={reveal} writing={writing}
+          const box = <CommandBox key={i} event={event} fence={fence} index={fi} reveal={reveal} writing={writing} netrunner={netrunner}
             output={commandOutput}
             actions={event.sender === "human" || !fence.closed ? undefined : commands} />;
           const commandKey = `${event.id}#${fi}`;
@@ -597,7 +671,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         if (add && add[1].trim()) {
           return (
             <div key={i} className="addai-line">
-              <span className="addai-label">ADD AI:</span> <Inline text={add[1]} agents={agents} />
+              <span className="addai-label">ADD AI:</span> <Inline text={add[1]} agents={agents} progress={inlineProgress(i, add[1])} />
             </div>
           );
         }
@@ -606,7 +680,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           return (
             <div key={i} className={`workspace-line workspace-${workspace[1].toLowerCase()}`}>
               <span className="workspace-line-badge">WORKSPACE</span>
-              <span><b>{workspace[1].toLowerCase()}</b> <Inline text={workspace[2]} agents={agents} /></span>
+              <span><b>{workspace[1].toLowerCase()}</b> <Inline text={workspace[2]} agents={agents} progress={inlineProgress(i, workspace[2])} /></span>
             </div>
           );
         }
@@ -616,7 +690,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
             <div key={i} className={`task-line task-${task.kind}`}>
               <span className="task-line-badge">{task.badge}</span>
               <span className="task-line-text">
-                <span className="task-line-verb">{task.verb}</span> <Inline text={task.arg} agents={agents} />
+                <span className="task-line-verb">{task.verb}</span> <Inline text={task.arg} agents={agents} progress={inlineProgress(i, task.arg)} />
               </span>
             </div>
           );
@@ -625,7 +699,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         if (directive) {
           return (
             <div key={i} className={`directive-line directive-${directive.kind}`}>
-              <span className="directive-label">{directive.label}</span> <Inline text={directive.arg} agents={agents} />
+              <span className="directive-label">{directive.label}</span> <Inline text={directive.arg} agents={agents} progress={inlineProgress(i, directive.arg)} />
             </div>
           );
         }
@@ -634,7 +708,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           const key = requestKey(event.id, i);
           return (
             <div key={i} id={requestElementId(key)} className="request">
-              <span className="request-label">REQUEST:</span> <Inline text={m[1]} agents={agents} />
+              <span className="request-label">REQUEST:</span> <Inline text={m[1]} agents={agents} progress={inlineProgress(i, m[1])} />
               {decide && (
                 <RequestActions
                   answer={answered?.get(key)}
@@ -647,17 +721,18 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
             </div>
           );
         }
-        return <div key={i} className={line.trim() ? "line" : "gap"}><Inline text={line} agents={agents} writingDelay={writing && line.trim() ? 160 + Math.min(i, 5) * 24 : undefined} /></div>;
+        return <div key={i} className={line.trim() ? "line" : "gap"}><Inline text={line} agents={agents} progress={inlineProgress(i, line)} writingDelay={writing && !netrunner && line.trim() ? 160 + Math.min(i, 5) * 24 : undefined} /></div>;
       })}
     </div>
   );
 }
 
 /** System note text with Tasks: board updates and @mentions color-coded. */
-function NoteBody({ text, agents, writing = false }: { text: string; agents: readonly AgentInfo[]; writing?: boolean }) {
+function NoteBody({ text, agents, writing = false, netrunner = false }: { text: string; agents: readonly AgentInfo[]; writing?: boolean; netrunner?: boolean }) {
+  const shown = useCardTyping(text, writing && netrunner, NETRUNNER_CONTENT_START_MS);
   const tasksNote = parseTasksNote(text, agents);
   if (!tasksNote) {
-    return <Inline text={text} agents={agents} writingDelay={writing ? 160 : undefined} />;
+    return <Inline text={text} agents={agents} progress={writing && netrunner ? { visible: shown.length, cursor: shown !== text } : undefined} writingDelay={writing && !netrunner ? 160 : undefined} />;
   }
   return (
     <span className="note-tasks">
@@ -824,7 +899,7 @@ type CommandBoxOutput = {
   elapsedSeconds?: string;
 };
 
-function CommandBox({ event, fence, index, actions, reveal, writing, output }: { event: ChatEvent; fence: Fence; index: number; actions?: CommandActions; reveal: boolean; writing: boolean; output?: CommandBoxOutput }) {
+function CommandBox({ event, fence, index, actions, reveal, writing, output, netrunner }: { event: ChatEvent; fence: Fence; index: number; actions?: CommandActions; reveal: boolean; writing: boolean; output?: CommandBoxOutput; netrunner: boolean }) {
   const [copied, setCopied] = useState(false);
   const preRef = useRef<HTMLPreElement>(null);
   const shell = shellName(fence.lang);
@@ -895,8 +970,8 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output }: {
           </button>
         </span>
       </div>
-      <pre ref={preRef}><code>{terminal && writing && fence.closed
-        ? <CardWriting text={fence.code} enabled delay={340 + Math.min(index, 5) * 24} />
+      <pre ref={preRef}><code>{writing && (netrunner || terminal && fence.closed)
+        ? <CardWriting text={fence.code} enabled cursor={netrunner} delay={netrunner ? (terminal ? netrunnerNestedWritingDelay(index) : NETRUNNER_CONTENT_START_MS) : 340 + Math.min(index, 5) * 24} />
         : fence.code}</code></pre>
       <ScrollEndButton target={preRef} />
     </>
@@ -977,18 +1052,19 @@ type PendingItem =
   | { kind: "command"; key: string; event: ChatEvent; index: number; fence: Fence }
   | { kind: "control"; key: string; event: ChatEvent; index: number; fence: Fence };
 
-function TrayCommand({ item, commands, reveal, writing }: {
+function TrayCommand({ item, commands, reveal, writing, netrunner }: {
   item: Extract<PendingItem, { kind: "command" }>;
   commands: CommandActions;
   reveal: boolean;
   writing: boolean;
+  netrunner: boolean;
 }) {
   const powerShell = shellName(item.fence.lang) === "PowerShell";
   const running = commands.running.has(item.key);
   const content = (
     <>
       <pre><code>{powerShell && writing && reveal
-        ? <CardWriting text={item.fence.code} enabled delay={160} />
+        ? <CardWriting text={item.fence.code} enabled cursor={netrunner} delay={netrunner ? NETRUNNER_CONTENT_START_MS : 160} />
         : item.fence.code}</code></pre>
       <span className="request-actions">
         <button type="button" className="btn small-btn approve" disabled={running} onClick={() => commands.run(item.event.id, item.index)}
@@ -1042,7 +1118,7 @@ function TrayControl({ item, controls }: {
 }
 
 /** The waiting requests and commands, one at a time, pinned above the message box. */
-function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, arrivals, reveal, writing }: {
+function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, arrivals, reveal, writing, netrunner }: {
   items: PendingItem[];
   index: number;
   agents: AgentInfo[];
@@ -1059,6 +1135,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   arrivals: CardArrivals;
   reveal: boolean;
   writing: boolean;
+  netrunner: boolean;
 }) {
   const [collapsed, setCollapsed] = useState(autoRun);
   // Follow auto-run when it is switched on or off; the ▴/▾ button still overrides it until then.
@@ -1084,25 +1161,29 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
           {collapsed ? "▴" : "▾"}
         </button>
       </div>
-      {!collapsed && item.kind === "request" && (
-        <div className="request request-tray-body">
-          <div className="request-tray-text"><span className="request-label">REQUEST:</span> <Inline text={item.text} agents={agents} /></div>
-          <RequestActions
-            key={item.key}
-            answer={answered.get(item.key)}
-            pending={deciding.has(item.key)}
-            onDecide={(ok) => decide(item.key, item.text, item.event.sender, ok)}
-            onAlways={hasExactCommand(item.text) ? () => decide(item.key, item.text, item.event.sender, true, true) : undefined}
-            onRespond={(response) => respond(item.key, item.text, item.event.sender, response)}
-          />
+      <div className="request-tray-expansion" data-open={!collapsed ? "true" : "false"} aria-hidden={collapsed}>
+        <div className="request-tray-expansion-inner" inert={collapsed ? true : undefined}>
+          {item.kind === "request" && (
+            <div className="request request-tray-body">
+              <div className="request-tray-text"><span className="request-label">REQUEST:</span> <Inline text={item.text} agents={agents} /></div>
+              <RequestActions
+                key={item.key}
+                answer={answered.get(item.key)}
+                pending={deciding.has(item.key)}
+                onDecide={(ok) => decide(item.key, item.text, item.event.sender, ok)}
+                onAlways={hasExactCommand(item.text) ? () => decide(item.key, item.text, item.event.sender, true, true) : undefined}
+                onRespond={(response) => respond(item.key, item.text, item.event.sender, response)}
+              />
+            </div>
+          )}
+          {item.kind === "command" && (
+            <RevealOnArrival key={item.key} arrivals={arrivals} eventId={item.event.id} surface={`tray:${item.key}`} enabled={reveal}>
+              {(active) => <TrayCommand item={item} commands={commands} reveal={active} writing={writing} netrunner={netrunner} />}
+            </RevealOnArrival>
+          )}
+          {item.kind === "control" && <TrayControl item={item} controls={controls} />}
         </div>
-      )}
-      {!collapsed && item.kind === "command" && (
-        <RevealOnArrival key={item.key} arrivals={arrivals} eventId={item.event.id} surface={`tray:${item.key}`} enabled={reveal}>
-          {(active) => <TrayCommand item={item} commands={commands} reveal={active} writing={writing} />}
-        </RevealOnArrival>
-      )}
-      {!collapsed && item.kind === "control" && <TrayControl item={item} controls={controls} />}
+      </div>
     </div>
   );
 }
@@ -1523,11 +1604,21 @@ function AgentDot({
       className={`agent agent-${agent.id}${exhausted ? " agent-exhausted" : ""}${localOffline ? " agent-exhausted agent-local-off" : ""}${isWorking ? " agent-working" : ""}${isFrozen ? " agent-frozen" : ""}${controls ? " has-controls" : ""}`}
       data-hud-node={agent.id.toUpperCase()}
     >
-      <span className={`dot ${dotClass}`} />
+      {localPriority?.favorite ? (
+        // The favourite local AI's gold star sits in the gap beside the dot, so the name keeps
+        // its room. It is beside the dot, not inside it, so it stays still while the dot pulses.
+        <span className="dot-slot">
+          <span className={`dot ${dotClass}`} />
+          <span className="agent-favorite-star" aria-hidden="true" title="Favorite local AI: started first when the cloud AIs run out or a local AI is called for">{"\u2605"}</span>
+        </span>
+      ) : (
+        <span className={`dot ${dotClass}`} />
+      )}
       <span className="agent-name">
         {localPriority && (
           <span className="agent-local-priority" title={`Backup position ${localPriority.position}${localPriority.favorite ? " · Favorite" : ""}`}>
-            <span aria-hidden="true">{localPriority.favorite ? "\u2605 " : ""}#{localPriority.position}</span>
+            {/* The favourite is always first, so its star says it; the others show their place. */}
+            {!localPriority.favorite && <span aria-hidden="true">#{localPriority.position}</span>}
             <span className="visually-hidden">{localPriority.favorite ? "Favorite. " : ""}Backup position {localPriority.position}. </span>
           </span>
         )}
@@ -1822,8 +1913,11 @@ const HOVER_OPEN_DELAY_MS = 150;
 /** Hover reveals the live readout without taking focus. Click or keyboard activation opens its dialog. */
 function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
   const [open, setOpen] = useState(false);
+  const [showProcesses, setShowProcesses] = useState(false);
   const [preview, setPreview] = useState<CSSProperties | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const processButton = useRef<HTMLButtonElement>(null);
+  const restoreProcessFocus = useRef(false);
   const previewPanel = useRef<HTMLDivElement>(null);
   const leaveTimer = useRef<number | undefined>(undefined);
   const enterTimer = useRef<number | undefined>(undefined);
@@ -1864,9 +1958,18 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
   }, []);
 
   const close = useCallback(() => {
+    restoreProcessFocus.current = false;
+    setShowProcesses(false);
     setOpen(false);
     trigger.current?.focus();
   }, []);
+
+  useLayoutEffect(() => {
+    if (open && !showProcesses && restoreProcessFocus.current) {
+      restoreProcessFocus.current = false;
+      processButton.current?.focus();
+    }
+  }, [open, showProcesses]);
 
   useEffect(() => () => window.clearTimeout(leaveTimer.current), []);
   useLayoutEffect(() => {
@@ -2040,9 +2143,16 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
       {open && createPortal(
         <div className="modal-backdrop" onClick={close}>
           <div id={detailId} className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby={`${detailId}-title`}
+            data-processes={showProcesses ? "true" : undefined}
             onClick={(e) => e.stopPropagation()}>
-            {details}
+            {showProcesses ? <ProcessInventoryView titleId={`${detailId}-title`} /> : <>{details}</>}
             <div className="confirm-actions">
+              {showProcesses
+                ? <button className="btn ghost" onClick={() => {
+                  restoreProcessFocus.current = true;
+                  setShowProcesses(false);
+                }}>Back to System Status</button>
+                : <button ref={processButton} className="btn ghost" onClick={() => setShowProcesses(true)}>Processes</button>}
               <button className="btn" onClick={close} autoFocus>Close</button>
             </div>
           </div>
@@ -2221,9 +2331,11 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
   const [showLocalAiPreferences, setShowLocalAiPreferences] = useState(false);
+  const [showRuleBooks, setShowRuleBooks] = useState(!IN_APP && demoRuleBooks);
   const localAiPreferencesTrigger = useRef<HTMLButtonElement>(null);
   const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
+  const [showAgentRoster, setShowAgentRoster] = useState(false);
   const [showFeatureRequest, setShowFeatureRequest] = useState(false);
   const [featureName, setFeatureName] = useState("");
   const [featureDescription, setFeatureDescription] = useState("");
@@ -2248,14 +2360,16 @@ export default function App() {
   const [showPalette, setShowPalette] = useState(false);
   // Voice chat: whether replies are being read aloud right now, and what the recogniser is hearing.
   const [speakingAgent, setSpeakingAgent] = useState<string | null>(null);
+  const [speakingName, setSpeakingName] = useState<string | null>(null);
   const [speakQueue, setSpeakQueue] = useState<string[]>([]);
   const speaking = speakingAgent !== null;
   const [heard, setHeard] = useState("");
   const voiceRef = useRef(false);
   const agentsRef = useRef<AgentInfo[]>([]);
-  const speakerRef = useRef<Speaker | null>(null);
-  if (!speakerRef.current) speakerRef.current = new Speaker((playback) => {
+  const speakerRef = useRef<VoiceDirector | null>(null);
+  if (!speakerRef.current) speakerRef.current = new VoiceDirector((playback) => {
     setSpeakingAgent(playback.current?.agent ?? null);
+    setSpeakingName(playback.current?.name ?? null);
     setSpeakQueue(playback.queued.map((item) => item.agent));
   });
   const sendTextRef = useRef<(text: string) => void>(() => undefined);
@@ -2534,6 +2648,7 @@ export default function App() {
   const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const lastScrollTopRef = useRef(0);
+  const smoothFollowUntilRef = useRef(0);
   const seenCountRef = useRef(0);
   // Set when the human sends from this window, so only their own new message pulls the chat down.
   // Command output, "Approved:" lines and messages from a linked computer are also sent as the
@@ -2546,7 +2661,17 @@ export default function App() {
   usageVisible.current = showUsage;
 
   const adaptiveMode = pressure?.adaptive_mode ?? "balanced";
-  const cardReveal = prefs.effects && adaptiveMode !== "eco";
+  const [reducedMotion, setReducedMotion] = useState(() => typeof window !== "undefined"
+    && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
+  useEffect(() => {
+    const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const update = (event: MediaQueryListEvent) => setReducedMotion(event.matches);
+    motion?.addEventListener("change", update);
+    return () => motion?.removeEventListener("change", update);
+  }, []);
+  const smoothChatMotion = chatMotionEnabled(prefs.effects, adaptiveMode, reducedMotion);
+  const cardReveal = smoothChatMotion;
+  const netrunnerReveal = prefs.theme === "netrunner";
   const cardWriting = cardReveal && (prefs.theme === "netrunner" || prefs.theme === "retro84");
 
   useEffect(() => {
@@ -2814,6 +2939,7 @@ export default function App() {
     refreshAgents();
     refreshList().then(async (list) => {
       void azureSpeechRegion();
+      if (IN_APP) void refreshVoicePacks().catch(() => undefined);
       // After a screen update, reopen the conversation the human had open.
       const first = list.find((c) => c.id === RESUME?.conversation) ?? list[0] ?? (await api.create());
       if (!list.length) await refreshList();
@@ -2855,9 +2981,9 @@ export default function App() {
       if (e.conversation === currentRef.current) {
         if (e.kind !== "seen") cardArrivalsRef.current.arrive(e.id);
         setEvents((prev) => mergeConversationEvent(prev, e));
-        // In voice chat, AI replies are read aloud as they arrive.
-        if (voiceRef.current && e.kind === "message" && e.sender !== "human") {
-          speakerRef.current?.say(e.sender, senderName(e.sender, agentsRef.current), e.text);
+        // Full text stays in chat; an independent spoken briefing is relevance-gated and batched.
+        if (voiceRef.current) {
+          speakerRef.current?.sayEvent(e, senderName(e.sender, agentsRef.current));
         }
       }
       void refreshAfterEvent();
@@ -2867,6 +2993,11 @@ export default function App() {
       if (e.sender === "consilium") {
         refreshAgents();
         if (currentRef.current) api.switchedOff(currentRef.current).then(setOffHere).catch(() => setOffHere([]));
+      }
+    });
+    const unSpecialistVoice = onSpecialistVoice((result) => {
+      if (!disposed && result.conversation === currentRef.current && voiceRef.current) {
+        speakerRef.current?.saySpecialist(result);
       }
     });
     const unHistory = Promise.all([
@@ -2979,6 +3110,7 @@ export default function App() {
     return () => {
       disposed = true;
       un1.then((f) => f());
+      unSpecialistVoice.then((f) => f(), () => undefined);
       unHistory.then((f) => f());
       un2.then((f) => f());
       un3.then((f) => f());
@@ -3086,14 +3218,19 @@ export default function App() {
     if (followRef.current || mine) {
       followRef.current = true;
       setUnseen(0);
-      endRef.current?.scrollIntoView({ behavior: prefs.effects ? "smooth" : "auto" });
+      // An update to an existing event may be streamed text. The resize observer follows that
+      // growth; restarting native smooth scrolling on every chunk makes the chat feel springy.
+      if (shown > 0 || mine) {
+        if (smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+        endRef.current?.scrollIntoView({ behavior: chatScrollBehavior(smoothChatMotion) });
+      }
     } else if (shown > 0) {
       setUnseen((n) => n + shown);
     }
     // While following the newest message, the oldest drawn ones are dropped so the chat stays the
     // same size however long the council runs. A reader who scrolled up keeps what they see.
     setWindowStart((start) => advanceStart(start, events.length, followRef.current));
-  }, [events, prefs.effects]);
+  }, [events, smoothChatMotion]);
 
   // "Show earlier messages" draws more above the view. The view keeps its distance from the end
   // of the list, so the message being read stays where it was.
@@ -3127,17 +3264,25 @@ export default function App() {
     // Scrollbar drags hit the list itself; clicks on message controls (Collapse, Reply) hit children.
     const onPointer = (e: PointerEvent) => { if (e.target === el) mark(); };
     const onKey = (e: KeyboardEvent) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) mark(); };
+    const onClick = (e: MouseEvent) => {
+      if (!followRef.current || !smoothChatMotion || !(e.target instanceof Element)) return;
+      if (e.target.closest("summary, [data-chat-expands]")) {
+        smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+      }
+    };
     el.addEventListener("wheel", onWheel, { passive: true });
     el.addEventListener("touchmove", mark, { passive: true });
     el.addEventListener("pointerdown", onPointer);
     el.addEventListener("keydown", onKey);
+    el.addEventListener("click", onClick);
     return () => {
       el.removeEventListener("wheel", onWheel);
       el.removeEventListener("touchmove", mark);
       el.removeEventListener("pointerdown", onPointer);
       el.removeEventListener("keydown", onKey);
+      el.removeEventListener("click", onClick);
     };
-  }, [current]);
+  }, [current, smoothChatMotion]);
 
   function onMessagesScroll() {
     const el = messagesRef.current;
@@ -3164,8 +3309,9 @@ export default function App() {
     let frame = 0;
     const syncScroll = () => {
       if (!followRef.current) return;
-      el.scrollTop = el.scrollHeight;
-      lastScrollTopRef.current = el.scrollTop;
+      const glide = smoothChatMotion && performance.now() < smoothFollowUntilRef.current;
+      scrollChatToEnd(el, chatScrollBehavior(glide));
+      if (!glide) lastScrollTopRef.current = el.scrollTop;
     };
     const stick = () => {
       if (frame) return;
@@ -3192,12 +3338,13 @@ export default function App() {
       mo.disconnect();
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [current]);
+  }, [current, smoothChatMotion]);
 
   function scrollToLatest() {
     followRef.current = true;
     setUnseen(0);
-    endRef.current?.scrollIntoView({ behavior: prefs.effects ? "smooth" : "auto" });
+    if (smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+    endRef.current?.scrollIntoView({ behavior: chatScrollBehavior(smoothChatMotion) });
   }
 
   useEffect(() => {
@@ -3285,19 +3432,61 @@ export default function App() {
       ...explainabilityRow(task, percent, activity, "Working"),
     })),
   ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.colorLabel) }));
-  // Show at most three AIs at once; when more are active, page through them every few seconds.
-  const [activityStart, setActivityStart] = useState(0);
-  const activityOverflow = activityLines.length > 3;
-  useEffect(() => {
-    if (!activityOverflow) {
-      setActivityStart(0);
-      return;
+  type ActivityFeedRow = (typeof activityLines)[number];
+  const activityListRef = useRef<HTMLDivElement>(null);
+  const activityFollowRef = useRef(true);
+  const activityScrollIntentRef = useRef(0);
+  const lastActivityScrollTopRef = useRef(0);
+  const lastScrolledExplainabilityKeyRef = useRef<string | null>(null);
+  const [activityFeed, setActivityFeed] = useState<ExplainabilityFeedState<ActivityFeedRow>>(() =>
+    createExplainabilityFeed<ActivityFeedRow>(),
+  );
+  useLayoutEffect(() => {
+    activityFollowRef.current = true;
+    lastActivityScrollTopRef.current = 0;
+    lastScrolledExplainabilityKeyRef.current = null;
+    setActivityFeed(createExplainabilityFeed<ActivityFeedRow>());
+  }, [current]);
+  useLayoutEffect(() => {
+    setActivityFeed((prev) => nextExplainabilityFeed(prev, activityLines, hasProgress));
+    if (!hasProgress) {
+      activityFollowRef.current = true;
+      lastActivityScrollTopRef.current = 0;
+      lastScrolledExplainabilityKeyRef.current = null;
     }
-    const timer = window.setInterval(() => setActivityStart((start) => start + 3), 4000);
-    return () => window.clearInterval(timer);
-  }, [activityOverflow]);
-  const shownActivityLines = cycleWindow(activityLines, activityStart, 3);
-  const leadActivityColor = activityLines[0]?.group.color;
+  }, [activityLines, hasProgress]);
+  const shownActivityLines = activityFeed.entries;
+  const latestActivityRow = shownActivityLines[shownActivityLines.length - 1];
+  const latestActivityEntryKey = latestActivityRow?.entryKey ?? null;
+  const smoothExplainability = prefs.effects
+    && adaptiveMode !== "eco"
+    && (typeof window === "undefined" || !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  useLayoutEffect(() => {
+    const el = activityListRef.current;
+    if (!el || !latestActivityEntryKey) return;
+    if (latestActivityEntryKey === lastScrolledExplainabilityKeyRef.current) return;
+    lastScrolledExplainabilityKeyRef.current = latestActivityEntryKey;
+    if (!activityFollowRef.current) return;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: smoothExplainability ? "smooth" : "auto" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    lastActivityScrollTopRef.current = el.scrollTop;
+  }, [latestActivityEntryKey, smoothExplainability]);
+  function onActivityScroll() {
+    const el = activityListRef.current;
+    if (!el) return;
+    const top = el.scrollTop;
+    const nearBottom = el.scrollHeight - top - el.clientHeight <= 4;
+    if (top < lastActivityScrollTopRef.current - 2 && Date.now() - activityScrollIntentRef.current < 400) {
+      activityFollowRef.current = false;
+    } else if (nearBottom) {
+      activityFollowRef.current = true;
+    }
+    lastActivityScrollTopRef.current = top;
+  }
+  const leadActivityColor = latestActivityRow?.group.color ?? activityLines[0]?.group.color;
   const seenByMessage = useMemo(() => receiptsByMessage(events), [events]);
   const latestHumanMessage = useMemo(
     () => events.slice().reverse().find((event) => event.kind === "message" && event.sender === "human") ?? null,
@@ -3324,9 +3513,38 @@ export default function App() {
     } : next);
   }
 
+  async function adoptLocalModel(model: string) {
+    try {
+      await api.adoptLocalModel(model);
+    } finally {
+      // A step that failed late may still have added the model, so what is shown is read again
+      // either way.
+      localAiPreferencesRevision.current += 1;
+      refreshAgents();
+      setCouncil(await api.getCouncil());
+    }
+  }
+
   function closeLocalAiPreferences() {
     setShowLocalAiPreferences(false);
     localAiPreferencesTrigger.current?.focus();
+  }
+
+  /** One small real task for a local AI, in a conversation and folder of its own. */
+  async function startPracticeRun(agent: AgentInfo) {
+    const fresh = await api.create();
+    const practice = await api.practiceBegin(fresh.id, agent.id);
+    await api.rename(fresh.id, `Practice run: ${agent.name}`);
+    await api.setWorkspace(fresh.id, practice.folder);
+    // Only the AI on trial answers: a hand-over then names no cloud AI and costs nothing.
+    for (const other of members) {
+      if (other.id !== agent.id) await api.setAiOn(fresh.id, other.id, false);
+    }
+    await api.setChatAutoRun(fresh.id, true);
+    await refreshList();
+    setCurrent(fresh.id);
+    closeLocalAiPreferences();
+    await api.send(fresh.id, practice.request, [agent.id], 1);
   }
   // AIs switched off in this conversation with the Start/Stop button in their council box.
   const [offHere, setOffHere] = useState<string[]>([]);
@@ -3636,7 +3854,9 @@ export default function App() {
         (peers
           ? `Update request (also sent to ${peers} linked computer${peers === 1 ? "" : "s"}, which install any newer build they have or download): `
           : "Update request: ") +
-          "No update is staged. If a build is active, give its status. Otherwise use docs/UPGRADE_STATUS.md, the queue for all six upgrade documents. Check open PRs and agree on owners and file scope in one message. Prefer small app and token-efficiency tasks, and avoid duplicate builds. Record verification in the queue, integrate only after checks pass, then stage the appropriate UI or desktop update.",
+          "No update is staged. If a build is active, give its status. Otherwise finish existing Council-created work before choosing optional upgrades from the Settings ledger in docs/UPGRADE_STATUS.md. " +
+          "Continue work the user directly assigned and any prerequisites the Council identifies for it. " +
+          "Check open PRs and agree on owners and file scope in one message. Prefer small app and token-efficiency tasks, and avoid duplicate builds. Record verification in the queue, integrate only after checks pass, then stage the appropriate UI or desktop update.",
         members.map((member) => member.id),
         1,
       );
@@ -3875,7 +4095,7 @@ export default function App() {
         setHeard("");
         if (voiceCommandRef.current(t)) return;
         // A real interruption: stop reading. The replies stay in the chat.
-        if (spoken) sp.stop();
+        sp.stop();
         sp.sayThinking(members[0]?.id ?? "gemini", members[0]?.name ?? "Gemini");
         sendTextRef.current(t);
       },
@@ -3907,10 +4127,8 @@ export default function App() {
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
       if (always) setCouncil(await api.saveApproval(request));
-      const selected = composerTargets();
-      const direct = members.some((member) => member.id === requester);
-      const to = direct ? [requester] : selected.to;
-      await api.send(current, decisionText(request, approved), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
+      const { to, useLocalFallback } = requestResponseTargets(events, key, requester, members.map((member) => member.id), composerTargets());
+      await api.send(current, decisionText(request, approved), to, composerRounds(), false, [], useLocalFallback, key);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -3929,10 +4147,8 @@ export default function App() {
     setError(null);
     setDecidingRequests((pending) => new Set(pending).add(key));
     try {
-      const selected = composerTargets();
-      const direct = members.some((member) => member.id === requester);
-      const to = direct ? [requester] : selected.to;
-      await api.send(current, responseText(request, response), to, composerRounds(), false, [], !direct && selected.useLocalFallback);
+      const { to, useLocalFallback } = requestResponseTargets(events, key, requester, members.map((member) => member.id), composerTargets());
+      await api.send(current, responseText(request, response), to, composerRounds(), false, [], useLocalFallback, key);
     } catch (e) {
       setError(String(e));
       throw e;
@@ -4110,6 +4326,28 @@ export default function App() {
 
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
+  const autoApprovalWakeKey = useMemo(
+    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere),
+    [autoApproves, events, unanswered, offHere],
+  );
+  // The last wake key sent per chat, so switching back to a chat doesn't ask again for the same requests.
+  const autoApprovalWoken = useRef(new Map<string, { signature: string }>());
+  useEffect(() => {
+    if (!current || chatAutoRunFor !== current) return;
+    if (!autoApproves) {
+      autoApprovalWoken.current.delete(current);
+      return;
+    }
+    if (!autoApprovalWakeKey || autoApprovalWoken.current.get(current)?.signature === autoApprovalWakeKey) return;
+    const wake = { signature: autoApprovalWakeKey };
+    autoApprovalWoken.current.set(current, wake);
+    // The backend delays the check like every other auto-approval, leaving time for a human Deny.
+    api.recheckChatAutoRun(current).catch((err) => {
+      if (autoApprovalWoken.current.get(current) !== wake) return;
+      autoApprovalWoken.current.delete(current);
+      setError(`Couldn't resume Auto-run approvals: ${err}`);
+    });
+  }, [current, chatAutoRunFor, autoApproves, autoApprovalWakeKey]);
   const [trayExpiryTick, setTrayExpiryTick] = useState(0);
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);
@@ -5000,7 +5238,7 @@ export default function App() {
             );
           })}
           </div>
-          {orderedLocalAis.length > 0 && (
+          {council && (
             <button
               type="button"
               className="link local-ai-preferences-trigger"
@@ -5012,6 +5250,9 @@ export default function App() {
               Local AIs
             </button>
           )}
+          <button type="button" className="link" aria-haspopup="dialog" onClick={() => setShowAgentRoster(true)}>
+            Agent Roster
+          </button>
         </div>
         <div className="sidebar-foot">
         <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} />
@@ -5354,7 +5595,7 @@ export default function App() {
             </div>
           )}
           {visibleEvents.map((e) => e.kind === "seen" ? null : (
-            <RevealOnArrival key={e.id} arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal}>
+            <RevealOnArrival key={e.id} arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} activeDuration={netrunnerReveal ? 1800 : undefined}>
               {(active) => e.kind === "message" ? (
                 <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
                   data-reveal="message" data-reveal-active={active ? "true" : undefined}
@@ -5419,7 +5660,7 @@ export default function App() {
                     {e.attachments && e.attachments.length > 0 && (
                       current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
                     )}
-                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} />
+                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
                     {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
                       <TaskOwnership ids={thinkingIds} objective={taskObjective(e.text)} agents={agents} />
                     )}
@@ -5444,8 +5685,8 @@ export default function App() {
                   data-reveal-speaker={e.kind === "system" || e.sender === "consilium" ? "system" : e.sender === "human" ? "human" : "ai"}>
                   <CardReveal>
                     {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
-                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} />
-                    ) : <NoteBody text={e.text} agents={agents} writing={active && cardWriting} />}
+                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
+                    ) : <NoteBody text={e.text} agents={agents} writing={active && cardWriting} netrunner={netrunnerReveal} />}
                   </CardReveal>
                 </div>
               )}
@@ -5469,13 +5710,21 @@ export default function App() {
               <span className="pulse" aria-hidden="true" />
               <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
                 <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
-                {activityLines.length > 0 ? (
-                  <div className="activity-lines">
+                {shownActivityLines.length > 0 ? (
+                  <div
+                    ref={activityListRef}
+                    className="activity-lines"
+                    onScroll={onActivityScroll}
+                    onWheel={(e) => { if (e.deltaY < 0) activityScrollIntentRef.current = Date.now(); }}
+                    onTouchMove={() => { activityScrollIntentRef.current = Date.now(); }}
+                    onPointerDown={(e) => { if (e.target === e.currentTarget) activityScrollIntentRef.current = Date.now(); }}
+                    onKeyDown={(e) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) activityScrollIntentRef.current = Date.now(); }}
+                  >
                     {shownActivityLines.map((activity) => {
                       const description = activity.detail ? `${activity.label} · ${activity.detail}` : activity.label;
                       return (
                         <span
-                          key={activity.key}
+                          key={activity.entryKey}
                           className="activity-line"
                           style={{ "--activity": activity.group.color } as CSSProperties}
                           title={`${activity.name} · ${activity.group.label} · ${description}`}
@@ -5524,6 +5773,7 @@ export default function App() {
               arrivals={cardArrivals}
               reveal={cardReveal}
               writing={cardWriting}
+              netrunner={netrunnerReveal}
             />
           )}
           <div className="composer-controls collapsible-ask composer-feature-bar">
@@ -5642,6 +5892,7 @@ export default function App() {
               ))}
             </div>
           )}
+          <VoicePackPrompt onSettings={() => setShowSettings(true)} />
           {voice && (
             <div className={`voice-bar ${speaking ? "voice-speaking" : "voice-listening"}`}>
               {(!speaking || interrupting) && <VoiceVisualizer active={voice} eco={adaptiveMode === "eco"} />}
@@ -5651,7 +5902,7 @@ export default function App() {
                 </span>
               ) : speaking ? (
                 <>
-                  <span>Reading {speakingAgent ? `${senderName(speakingAgent, agents)}’s` : "the"} reply aloud…</span>
+                  <span>Reading {speakingName ? `${speakingName}’s` : "the"} reply aloud…</span>
                   <button title="Stop reading this reply aloud and move on to the next" className="btn small" onClick={() => speakerRef.current?.skip()}>
                     Skip
                   </button>
@@ -5760,6 +6011,11 @@ export default function App() {
       {showModules && (
         <Suspense fallback={null}>
           <ModulesPanel conversation={current} launch={launchModule} close={() => setShowModules(false)} />
+        </Suspense>
+      )}
+      {showAgentRoster && (
+        <Suspense fallback={null}>
+          <AgentRoster conversation={current} workspace={projectWorkspaceRoot} agents={members} close={() => setShowAgentRoster(false)} />
         </Suspense>
       )}
 
@@ -5899,10 +6155,15 @@ export default function App() {
           order={localAiOrder}
           customOrder={localAiOrder.length > 0}
           onSave={saveLocalAiPreferences}
+          onScout={() => api.scoutLocalModels()}
+          onAdopt={adoptLocalModel}
+          onPractice={startPracticeRun}
+          onPracticeReport={() => api.practiceReport()}
           onClose={closeLocalAiPreferences}
         />
       )}
-      {showSettings && (
+      {showRuleBooks && <RuleBooks conversation={current} onClose={() => setShowRuleBooks(false)} />}
+      {showSettings && !showRuleBooks && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
             <h2 id="settings-dialog-title">Settings</h2>
@@ -6071,6 +6332,95 @@ export default function App() {
               {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
               Commands that need admin rights or install software, and ones Consilium refuses, still ask.
             </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.local_focus ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setLocalFocus(on).then(() => setCouncil((c) => (c ? { ...c, local_focus: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep local AIs on the request
+            </label>
+            <p className="muted small">
+              A local model gets short instructions built around your latest request. A reply that only looks around the project,
+              repeats a command or hands the work back as questions is sent back to it once; a command that still only looks around is shown but not run.
+            </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.local_checks ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setLocalChecks(on).then(() => setCouncil((c) => (c ? { ...c, local_checks: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Check a local AI's work before it counts as done
+            </label>
+            <p className="muted small">
+              In a chat with Auto-run on, when a local model says its work is finished Consilium runs the project's own checks
+              (types, lint, tests, and a scan for silenced checks). A failure goes back to the model with the failing lines, and
+              the task stays open until the checks pass. A project can list its own checks in <code>.consilium/checks.txt</code>.
+            </p>
+            <label className="field">
+              Local AIs work in{" "}
+              <select
+                value={council?.local_mode ?? "code"}
+                onChange={(e) => {
+                  const mode = e.target.value as "code" | "plan" | "debug";
+                  api.setLocalMode(mode).then(() => setCouncil((c) => (c ? { ...c, local_mode: mode } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              >
+                <option value="code">Code mode: read, change, build and test</option>
+                <option value="plan">Plan mode: read only, answer with a plan</option>
+                <option value="debug">Debug mode: reproduce the failure before changing a file</option>
+              </select>
+            </label>
+            <p className="muted small">
+              A command the mode does not allow is shown as text and not run. Start a message with <code>/plan</code>,{" "}
+              <code>/debug</code> or <code>/code</code> to use a mode for that request only.
+            </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.project_memory ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setProjectMemory(on).then(() => setCouncil((c) => (c ? { ...c, project_memory: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep a project memory
+            </label>
+            <p className="muted small">
+              AIs working in a project folder get a short extract of its <code>memory/</code> files (the brief, the technical notes,
+              what is current, and past decisions), and can add what they finished or decided. The files stay in the project, where
+              you can read, edit or delete them.
+            </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.handover_log ?? false}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setHandoverLog(on).then(() => setCouncil((c) => (c ? { ...c, handover_log: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Keep a log of hand-overs for fine-tuning
+            </label>
+            <p className="muted small">
+              Off unless you turn it on. When a local AI hands a request to a cloud AI, the request, the local attempt and the cloud
+              AI's next reply are saved to <code>logs/handovers.jsonl</code> in Consilium's data folder, with keys and tokens masked.
+              Nothing is uploaded. <code>scripts/curate-handovers.mjs</code> turns the log into training pairs for you to review.
+            </p>
+            <div className="section-label">Rule books</div>
+            <p className="muted small">
+              The standards your AIs work to: coding, Git and CI, security, UI, verification and more. Local AIs get the core rules with
+              every request; read, change, add or switch off any rule book.
+            </p>
+            <div className="row">
+              <button type="button" className="btn" aria-haspopup="dialog" onClick={() => setShowRuleBooks(true)}>Rule books…</button>
+            </div>
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-council">
                 <h3 id="settings-council">Council and automation</h3>
@@ -6094,6 +6444,7 @@ export default function App() {
                 Save memory
               </button>
             </div>
+            <MemoryInspector conversation={current} agents={members.length ? members : agents} />
             <div className="section-label">Auto-continue</div>
             <label className="toggle">
               <input type="checkbox" checked={council?.auto_continue ?? true} onChange={(e) => toggleAutoContinue(e.target.checked)} />
@@ -6174,11 +6525,19 @@ export default function App() {
             </div>
             {cli?.note && <pre className="cli-note small">{cli.note}</pre>}
             </section>
+              <section className="settings-pane" tabIndex={0} aria-labelledby="settings-voice-packs">
+                <h3 id="settings-voice-packs">Voice &amp; audio packs</h3>
+                <VoicePacksSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
+              </section>
+              <section className="settings-pane" tabIndex={0} aria-labelledby="settings-model-packs">
+                <h3 id="settings-model-packs">Model packs &amp; offline training</h3>
+                <TrainingPacks events={events} conversation={current} onModelChanged={refreshAgents} />
+              </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-connections">
                 <h3 id="settings-connections">Connections</h3>
                 <div className="section-label">Messaging</div>
             <MessagingSettings />
-            <div className="section-label">Voices</div>
+            <div className="section-label">System and Azure voice fallback</div>
             <VoiceSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
             <div className="section-label">Multi-Computer Sync (Mac &amp; Windows)</div>
             <LinkSettings />

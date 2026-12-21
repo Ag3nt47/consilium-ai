@@ -3,6 +3,7 @@
 //! `engine`, on one shared data folder.
 
 mod agents;
+mod agent_roster;
 mod agent_updates;
 mod apiagent;
 mod attach;
@@ -20,6 +21,7 @@ pub mod cli;
 pub mod escalation;
 mod config;
 mod customai;
+pub mod auto_power;
 mod council;
 #[cfg(windows)]
 mod crash_guardian;
@@ -29,13 +31,21 @@ mod follow;
 mod link;
 mod lan_notes;
 mod live_turns;
+mod local_focus;
+mod local_health;
+mod local_scout;
 mod localpower;
 mod liveui;
 mod ui_request;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
 mod materials;
+mod handover_log;
 mod memory;
+mod memory_bank;
+mod scoped_memory;
+mod training;
+mod voice_packs;
 mod modules;
 mod module_connectors;
 mod module_packages;
@@ -66,6 +76,7 @@ mod repo;
 mod runcmd;
 mod redact;
 mod resume;
+mod rulebooks;
 mod setup;
 mod skills;
 mod stall;
@@ -103,8 +114,11 @@ mod watchdog_sleep;
 mod usage;
 mod claude_resets;
 mod switched;
+mod hivemind_status;
 mod waiting;
 pub mod wallpaper;
+mod practice;
+mod work_check;
 mod worktree;
 
 use config::Access;
@@ -236,6 +250,9 @@ impl engine::Ui for Window {
     }
     fn task_board_changed(&self) {
         let _ = self.0.emit(TASK_BOARD_CHANGED, ());
+    }
+    fn specialist_voice(&self, result: &agent_roster::SpecialistVoiceResult) {
+        let _ = self.0.emit("specialist-voice-result", result);
     }
 }
 
@@ -546,6 +563,18 @@ fn chat_auto_run(state: State<AppState>, conversation: String) -> bool {
     auto_run::is_on(state.engine.store.dir(), &conversation)
 }
 
+/// Gives an already-enabled Auto-run chat another chance to approve an ordinary request.
+///
+/// The window calls this when it actually sees a pending local request. That closes the small
+/// race where the answer reaches the window after startup catch-up ran, or while the turn that
+/// produced it is still winding down. `auto_continue` replays durable approval receipts, so
+/// repeated calls are harmless and human-only/install/elevation requests remain manual.
+#[tauri::command]
+fn recheck_chat_auto_run(state: State<AppState>, conversation: String) {
+    // The GUI owns this check, even if a terminal process currently holds the turn lease.
+    state.engine.schedule_auto_run_recheck(&conversation);
+}
+
 /// The AIs switched off in one conversation.
 #[tauri::command]
 fn switched_off(state: State<AppState>, conversation: String) -> Vec<String> {
@@ -555,6 +584,32 @@ fn switched_off(state: State<AppState>, conversation: String) -> Vec<String> {
 #[tauri::command]
 fn set_auto_run_commands(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_auto_run_commands(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_local_focus(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_focus(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_handover_log(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_handover_log(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_local_mode(state: State<AppState>, mode: String) -> Result<(), String> {
+    let mode = local_focus::Mode::parse(&mode).ok_or_else(|| format!("unknown mode: {mode}"))?;
+    state.engine.config.set_local_mode(mode).map(|_| ())
+}
+
+#[tauri::command]
+fn set_project_memory(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_project_memory(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_local_checks(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_checks(on).map(|_| ())
 }
 
 #[tauri::command]
@@ -592,6 +647,7 @@ async fn agent_branches(state: State<'_, AppState>, conversation: Option<String>
 #[tauri::command]
 async fn merge_agent_branch(state: State<'_, AppState>, conversation: Option<String>, repo: String, agent: String) -> Result<String, String> {
     let ws = workspace_for(&state, conversation)?;
+    let _specialist_lease = agent_roster::reserve_worktree(&state.engine.data, &agent)?;
     tokio::task::spawn_blocking(move || worktree::merge(&ws, &repo, &agent)).await.map_err(|e| e.to_string())?
 }
 
@@ -599,6 +655,7 @@ async fn merge_agent_branch(state: State<'_, AppState>, conversation: Option<Str
 #[tauri::command]
 async fn discard_agent_branch(state: State<'_, AppState>, conversation: Option<String>, repo: String, agent: String) -> Result<(), String> {
     let ws = workspace_for(&state, conversation)?;
+    let _specialist_lease = agent_roster::reserve_worktree(&state.engine.data, &agent)?;
     let data = state.engine.data.clone();
     tokio::task::spawn_blocking(move || worktree::discard(&data, &ws, &repo, &agent)).await.map_err(|e| e.to_string())?
 }
@@ -952,11 +1009,12 @@ async fn send_message(
     interrupt: Option<bool>,
     attachments: Option<Vec<attach::Attachment>>,
     use_local_fallback: Option<bool>,
+    request_key: Option<String>,
 ) -> Result<Event, String> {
     // `interrupt` is accepted from older UIs and ignored: sending never interrupts.
     let _ = interrupt;
     state.engine.send_from_composer(
-        &id, &text, attachments.unwrap_or_default(), targets, rounds, use_local_fallback.unwrap_or(false),
+        &id, &text, attachments.unwrap_or_default(), targets, rounds, use_local_fallback.unwrap_or(false), request_key.as_deref(),
     )
 }
 
@@ -1064,7 +1122,7 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: Signal shows active AI usage, ready local AIs and Hive Mind connection changes. Signal reports command status while detailed command text and output stay in Consilium. Completed PowerShell command boxes close immediately, and pending local shell commands can be edited before confirmation. Hover descriptions and Council settings use the connector, panel and typed-text effects.";
+const WHATS_NEW: &str = "What's new: a local AI's prompt is now cut to fit the window Ollama really loaded it with, so its rules are no longer dropped in a long conversation. Local AIs, Practice run tries a local AI on one small real task and says how it did. On Windows a command that failed is now reported as failed. A check that was already failing before a local AI's change is no longer held against it. The toolbox gains page-check, which loads a project page with no window and reports a blank page or script errors. None of this has been tried with a real local model yet, so run a practice run and report what goes wrong.";
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
@@ -1536,7 +1594,134 @@ async fn local_power_on(
     note_local_power(&state, conversation.as_deref(), &format!("Local model {name}: turning on. Consilium is checking free memory and starting its server."));
     let result = localpower::turn_on(&id, force).await;
     note_local_power(&state, conversation.as_deref(), &localpower::status_note(&name, &result));
+    // The favourite shows it has read the rule books as it comes online. The questions are asked
+    // beside the answer to this click, which never waits for them.
+    let on = matches!(&result, Ok(report) if report.state == "on");
+    let favourite = state.engine.config.get().local_ai_favorite.as_deref() == Some(id.as_str());
+    if let (true, true, Some(conversation)) = (on, favourite, conversation.filter(|c| !c.is_empty())) {
+        let engine = state.engine.clone();
+        tauri::async_runtime::spawn(async move {
+            let dir = rulebooks::library_dir(&engine.data);
+            let _asking = auto_power::global().busy(&id);
+            if let Some(note) = rulebooks::confirm_online(&id, &dir).await {
+                let _ = engine.note(&conversation, &note);
+            }
+        });
+    }
     result
+}
+
+/// What the Rule books menu shows: every rule book, who gets them, and the favourite local AI.
+#[derive(serde::Serialize)]
+struct RuleBooks {
+    #[serde(flatten)]
+    overview: rulebooks::Overview,
+    /// The favourite local AI, which is asked the rule-book check: `(id, name)`.
+    favourite: Option<(String, String)>,
+}
+
+fn rule_books_overview(state: &AppState) -> RuleBooks {
+    let dir = rulebooks::ensure(&state.engine.data);
+    let favourite = state
+        .engine
+        .config
+        .get()
+        .local_ai_favorite
+        .and_then(|id| customai::entry(&id).filter(|entry| entry.local).map(|entry| (id, entry.name)));
+    RuleBooks { overview: rulebooks::list(&dir), favourite }
+}
+
+#[tauri::command]
+fn list_rule_books(state: State<'_, AppState>) -> RuleBooks {
+    rule_books_overview(&state)
+}
+
+/// A rule book's text, and the text it shipped with when it has been changed.
+#[tauri::command]
+fn read_rule_book(state: State<'_, AppState>, name: String) -> Result<(String, Option<String>), String> {
+    let dir = rulebooks::library_dir(&state.engine.data);
+    let text = rulebooks::read(&dir, &name)?;
+    let shipped = rulebooks::shipped_text(&name).filter(|shipped| *shipped != text).map(str::to_string);
+    Ok((text, shipped))
+}
+
+#[tauri::command]
+fn save_rule_book(state: State<'_, AppState>, name: String, text: String) -> Result<rulebooks::Book, String> {
+    rulebooks::save(&rulebooks::library_dir(&state.engine.data), name.trim(), &text, "you")
+}
+
+#[tauri::command]
+fn restore_rule_book(state: State<'_, AppState>, name: String) -> Result<rulebooks::Book, String> {
+    rulebooks::restore(&rulebooks::library_dir(&state.engine.data), &name)
+}
+
+#[tauri::command]
+fn delete_rule_book(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    rulebooks::delete(&rulebooks::library_dir(&state.engine.data), &name)
+}
+
+#[tauri::command]
+fn set_rule_book_on(state: State<'_, AppState>, name: String, on: bool) -> Result<(), String> {
+    rulebooks::set_on(&rulebooks::library_dir(&state.engine.data), &name, on)
+}
+
+#[tauri::command]
+fn set_rule_books_audience(state: State<'_, AppState>, audience: rulebooks::Audience) -> Result<(), String> {
+    rulebooks::set_audience(&rulebooks::library_dir(&state.engine.data), audience)
+}
+
+#[tauri::command]
+fn set_rule_books_depth(state: State<'_, AppState>, depth: rulebooks::Depth) -> Result<(), String> {
+    rulebooks::set_depth(&rulebooks::library_dir(&state.engine.data), depth)
+}
+
+/// Asks the favourite local AI the rule-book check now and returns what Consilium says about its
+/// answers; the same note is posted in `conversation` when one is open.
+#[tauri::command]
+async fn check_rule_books(state: State<'_, AppState>, conversation: Option<String>) -> Result<String, String> {
+    let id = state.engine.config.get().local_ai_favorite.ok_or("No local AI is the favourite yet. Choose one in Local AIs.")?;
+    let entry = customai::entry(&id).filter(|entry| entry.local).ok_or("The favourite local AI is no longer in Consilium.")?;
+    if localpower::is_powered_off(&id) {
+        return Err(format!("{} is switched off. Switch it on first; it is asked by itself as it comes online.", entry.name));
+    }
+    let dir = rulebooks::library_dir(&state.engine.data);
+    let _asking = auto_power::global().busy(&id);
+    let note = rulebooks::confirm(&entry, &dir)
+        .await
+        .map(|checked| checked.note())
+        .map_err(|why| format!("{} could not be asked: {}.", entry.name, why.trim_end_matches('.')))?;
+    note_local_power(&state, conversation.as_deref(), &note);
+    Ok(note)
+}
+
+/// Prepares a practice run for the local AI `agent` in `conversation`: a folder of its own with a
+/// three-line task and its check. The window then points the conversation at the folder, turns
+/// Auto-run on and sends the request.
+#[tauri::command]
+fn practice_begin(state: State<AppState>, conversation: String, agent: String) -> Result<practice::Begun, String> {
+    let entry = customai::entry(&agent).filter(|entry| entry.local).ok_or("A practice run is for a local AI in the council.")?;
+    practice::begin(&state.engine.data, std::env::consts::OS, &conversation, &agent, &entry.name)
+}
+
+/// How the last practice run went, in plain words.
+#[tauri::command]
+async fn practice_report(state: State<'_, AppState>) -> Result<String, String> {
+    let latest = practice::latest(&state.engine.data).ok_or("No practice run has been started yet.")?;
+    let window = match agents::by_id(&latest.agent).and_then(agents::provider_of) {
+        Some(provider) => apiagent::local_window(provider).await,
+        None => None,
+    };
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        let events = engine.store.load(&latest.conversation).map_err(|_| "The practice run's conversation is no longer there.".to_string())?;
+        let report = practice::report(&latest, &events);
+        // The window goes before the closing advice, with the other facts.
+        Ok(match (practice::window_line(window), report.rsplit_once('\n')) {
+            (Some(line), Some((facts, advice))) => format!("{facts}\n{line}\n{advice}"),
+            _ => report,
+        })
+    })
+    .await
 }
 
 /// Turns a local model off and ends the server Consilium started for it.
@@ -1583,6 +1768,19 @@ async fn probe_strata(base_url: Option<String>) -> Result<Vec<strata::StrataMode
 fn import_ollama_model(model: ollama::OllamaTagModel, base_url: Option<String>) -> Result<String, String> {
     let custom = ollama::to_custom_ai(&model, base_url.as_deref())?;
     customai::add(&custom.name, &custom.base_url, &custom.model, custom.local)
+}
+
+/// Ranks every model Ollama has installed for this computer, including those not in the council.
+#[tauri::command]
+async fn scout_local_models(state: State<'_, AppState>, base_url: Option<String>) -> Result<local_scout::Report, String> {
+    let members = state.engine.config.get().members;
+    local_scout::scan(base_url.as_deref(), &members).await
+}
+
+/// Makes an installed Ollama model the favourite local AI, adding it to the council if needed.
+#[tauri::command]
+async fn adopt_local_model(state: State<'_, AppState>, model: String, base_url: Option<String>) -> Result<String, String> {
+    local_scout::adopt(&state.engine.config, &model, base_url.as_deref()).await
 }
 
 /// Local-model placement metadata without API keys or endpoint addresses.
@@ -2146,6 +2344,15 @@ fn system_pressure() -> pressure::SystemPressure {
     pressure::sample()
 }
 
+/// Reads the cached local System Status process sample without refreshing OS processes.
+#[tauri::command]
+async fn process_inventory(window: tauri::WebviewWindow) -> Result<pressure::ProcessInventory, String> {
+    if window.label() != "main" {
+        return Err("Open the process inventory in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(pressure::process_inventory).await.map_err(|error| error.to_string())?
+}
+
 /// Samples Wi-Fi link quality (0-100%, red to green) for the bar under PC pressure.
 #[tauri::command]
 async fn wifi_status() -> Result<wifi::WifiStatus, String> {
@@ -2635,6 +2842,27 @@ pub fn run() {
                 });
             }
             app.manage(AppState { engine, transcription, live });
+            // Publishes this computer's busy state for heartbeats and writes hivemind-status.json
+            // (see `hivemind_status`). No link means no file, which readers treat as unknown.
+            {
+                let engine = app.state::<AppState>().engine.clone();
+                std::thread::spawn(move || {
+                    let mut writer = hivemind_status::Writer::default();
+                    loop {
+                        let local = hivemind_status::gather(&engine.store);
+                        hivemind_status::publish_local(local.state());
+                        if let (Some(link), Some(dir)) = (link_handle(), data_dir()) {
+                            let now = std::time::Instant::now();
+                            let at = hivemind_status::now_ms();
+                            let snap = hivemind_status::snapshot(&local, &link.hivemind_peers(), now, at);
+                            if let Err(e) = writer.write(&dir, &snap, now, at) {
+                                eprintln!("hivemind status: {e}");
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                });
+            }
             // Direct link to the user's other paired computers. Off until they pair or turn it on.
             let emitter = app.handle().clone();
             let history_emitter = emitter.clone();
@@ -2798,6 +3026,45 @@ pub fn run() {
             set_local_ai_preferences,
             get_memory,
             set_memory,
+            scoped_memory::memory_search,
+            scoped_memory::memory_write,
+            scoped_memory::memory_pin,
+            scoped_memory::memory_forget,
+            scoped_memory::memory_promote,
+            scoped_memory::memory_audit,
+            training::training_status,
+            training::training_set_enabled,
+            training::training_approve,
+            training::training_remove_trace,
+            training::training_install,
+            training::training_cancel,
+            training::training_run,
+            training::training_export,
+            training::training_evaluate,
+            training::training_activate,
+            training::training_rollback,
+            agent_roster::roster_list,
+            agent_roster::roster_configure,
+            agent_roster::roster_spawn,
+            agent_roster::roster_wake,
+            agent_roster::roster_clone,
+            agent_roster::roster_edit,
+            agent_roster::roster_promote,
+            agent_roster::roster_terminate,
+            voice_packs::voice_pack_status,
+            voice_packs::voice_pack_set_storage,
+            voice_packs::voice_pack_install,
+            voice_packs::voice_pack_cancel,
+            voice_packs::voice_pack_verify,
+            voice_packs::voice_pack_uninstall,
+            voice_packs::voice_pack_set_key,
+            voice_packs::voice_synthesize,
+            voice_packs::voice_synthesize_stream,
+            voice_packs::voice_cancel,
+            voice_packs::voice_briefing,
+            voice_packs::voice_pack_set_persona,
+            voice_packs::voice_pack_decline,
+            voice_packs::voice_pack_set_options,
             list_conversations,
             new_conversation,
             load_conversation,
@@ -2820,9 +3087,23 @@ pub fn run() {
             probe_ollama,
             probe_strata,
             import_ollama_model,
+            scout_local_models,
+            adopt_local_model,
+            list_rule_books,
+            read_rule_book,
+            save_rule_book,
+            restore_rule_book,
+            delete_rule_book,
+            set_rule_book_on,
+            set_rule_books_audience,
+            set_rule_books_depth,
+            check_rule_books,
+            practice_begin,
+            practice_report,
             get_local_models,
             set_local_model_host,
             system_pressure,
+            process_inventory,
             wifi_status,
             messaging_status,
             signal_relay_status,
@@ -2868,9 +3149,15 @@ pub fn run() {
             set_ai_on,
             set_chat_auto_run,
             chat_auto_run,
+            recheck_chat_auto_run,
             switched_off,
             set_isolate_agents,
             set_auto_run_commands,
+            set_local_focus,
+            set_local_checks,
+            set_project_memory,
+            set_local_mode,
+            set_handover_log,
             set_auto_install_updates,
             stress_test_link,
             release_check_requested,

@@ -27,6 +27,10 @@ pub struct Dispatch {
     pub seq: u64,
     #[serde(default)]
     peer_receipt: bool,
+    /// An unanswered request recovered across a stopped turn needs its own reply, even if it
+    /// was sent from the desktop and a later desktop request has already arrived.
+    #[serde(default)]
+    recovered: bool,
 }
 
 impl From<&crate::store::Event> for Dispatch {
@@ -34,13 +38,17 @@ impl From<&crate::store::Event> for Dispatch {
         let peer_receipt = event.sender == "human" && event.via.is_some()
             && event.source_event.is_some() && event.trigger.is_some()
             && crate::signal_chat::signal_text::command_outcome(event).is_some();
-        Self { id: event.id.clone(), seq: event.seq, peer_receipt }
+        Self { id: event.id.clone(), seq: event.seq, peer_receipt, recovered: false }
     }
 }
 
 impl Dispatch {
     pub(crate) fn is_peer_receipt(&self) -> bool {
         self.peer_receipt
+    }
+
+    pub(crate) fn requires_exact_reply(&self, events: &[crate::store::Event]) -> bool {
+        self.recovered || self.comes_from_signal(events)
     }
 
     /// Follow exact earlier journal links, including the suggestion behind a command receipt.
@@ -77,6 +85,10 @@ pub struct Pending {
     /// restart resumes that budget rather than counting answers from earlier linked turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
+    /// Stop retired this worker, but its cursor must remain durable until the late-message scan
+    /// either installs a successor or proves that there is nothing left to recover.
+    #[serde(default)]
+    pub stopped: bool,
     /// Extra answers and their recipients granted during this turn, including those in flight.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub extra: HashMap<String, u32>,
@@ -97,7 +109,8 @@ impl Pending {
     pub fn new(conversation: &str, targets: Vec<String>, rounds: u32) -> Self {
         Pending {
             conversation: conversation.into(), targets, rounds, attempts: 0,
-            turn: uuid::Uuid::new_v4().to_string(), after: None, extra: HashMap::new(), pulled_in: 0,
+            turn: uuid::Uuid::new_v4().to_string(), after: None, stopped: false,
+            extra: HashMap::new(), pulled_in: 0,
             dispatches: HashMap::new(),
             dispatch_start: None,
             recorded_dispatches: HashMap::new(),
@@ -137,6 +150,9 @@ impl Pending {
     }
 
     fn inherit_recovery_scope(&mut self, previous: &Self) {
+        if previous.stopped {
+            return;
+        }
         self.dispatch_start = match (self.dispatch_start, previous.dispatch_start) {
             (Some(next), Some(previous)) => Some(next.min(previous)),
             (next, previous) => next.or(previous),
@@ -150,14 +166,28 @@ impl Pending {
         }
     }
 
-    /// Restores a Signal message committed to chat before its dispatch was written into the turn.
+    /// Restores unfinished exact dispatches from a previous live turn and any unanswered human
+    /// requests after a stopped cursor. Ordinary live desktop turns still coalesce their work.
     /// Previously admitted requests stay admitted even if their worker finished or passed.
-    pub(crate) fn recover_signal_dispatches(
+    pub(crate) fn recover_dispatches(
         &mut self,
         events: &[crate::store::Event],
         previous: Option<&Self>,
         accepts: impl Fn(&crate::store::Event, &str, bool) -> bool,
     ) -> bool {
+        let recovering_stopped = previous.is_some_and(|pending| pending.stopped);
+        if let Some(stopped) = previous.filter(|pending| pending.stopped) {
+            // Stop cancels everything through its late-scan cursor, but a new turn still owes
+            // scoped requests filed after that cursor. Never inherit the stopped worker's queue.
+            let cursor = stopped.after.or(stopped.dispatch_start).unwrap_or(0);
+            self.dispatch_start = Some(cursor);
+            for dispatch in self.dispatches.values_mut().flatten() {
+                if dispatch.seq > cursor {
+                    dispatch.recovered = true;
+                }
+            }
+        }
+        let previous = previous.filter(|pending| !pending.stopped);
         if let Some(previous) = previous {
             self.inherit_recovery_scope(previous);
         }
@@ -170,13 +200,13 @@ impl Pending {
             .collect();
         let mut recovered = false;
         if let Some(previous) = previous {
-            // A previous live turn can leave both queued and not-yet-admitted Signal work.
+            // A previous live turn can leave queued exact dispatches and not-yet-admitted Signal work.
             // Restore its unfinished queue while keeping consumed dispatches in the ledger.
             for (agent, queue) in &previous.dispatches {
                 for dispatch in queue {
                     let Some(event) = events.iter().find(|event| event.id == dispatch.id) else { continue; };
                     if accepts(event, agent, true) && !answered.contains(&(agent.as_str(), dispatch.id.as_str()))
-                        && dispatch.comes_from_signal(events)
+                        && dispatch.requires_exact_reply(events)
                     {
                         recovered |= self.insert_dispatch(agent, dispatch);
                     }
@@ -185,10 +215,12 @@ impl Pending {
         }
         for event in events.iter().filter(|event| {
             event.seq > start && event.sender == "human" && event.kind == "message"
-                && (event.signal_group.is_some() || event.trigger.is_some())
+                && (recovering_stopped || event.signal_group.is_some() || event.trigger.is_some())
         }) {
-            let dispatch = Dispatch::from(event);
-            if !dispatch.comes_from_signal(events) {
+            let mut dispatch = Dispatch::from(event);
+            if recovering_stopped {
+                dispatch.recovered = true;
+            } else if !dispatch.comes_from_signal(events) {
                 continue;
             }
             for agent in &event.to {
@@ -206,7 +238,8 @@ impl Pending {
 
     fn insert_dispatch(&mut self, agent: &str, dispatch: &Dispatch) -> bool {
         let queue = self.dispatches.entry(agent.into()).or_default();
-        if queue.iter().any(|queued| queued.id == dispatch.id) {
+        if let Some(queued) = queue.iter_mut().find(|queued| queued.id == dispatch.id) {
+            queued.recovered |= dispatch.recovered;
             return false;
         }
         let index = queue.iter().position(|queued| queued.seq > dispatch.seq).unwrap_or(queue.len());
@@ -229,6 +262,9 @@ pub struct Journal {
     before_handoff_save: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     on_failed_handoff_save: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    after_pending_read: Mutex<Option<Box<dyn FnMut(bool) + Send>>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -281,6 +317,8 @@ impl Journal {
             before_handoff_save: Mutex::new(None),
             #[cfg(test)]
             on_failed_handoff_save: Mutex::new(None),
+            #[cfg(test)]
+            after_pending_read: Mutex::new(None),
         }
     }
 
@@ -318,11 +356,14 @@ impl Journal {
     }
 
     fn update<R: Default>(&self, f: impl FnOnce(&mut HashMap<String, Pending>) -> (R, bool)) -> R {
-        self.update_state(|state| f(&mut state.turns))
+        self.try_update(f).unwrap_or_default()
     }
 
-    fn update_state<R: Default>(&self, f: impl FnOnce(&mut JournalState) -> (R, bool)) -> R {
-        self.with_write_lock(|state| Ok(f(state))).unwrap_or_default()
+    fn try_update<R>(
+        &self,
+        f: impl FnOnce(&mut HashMap<String, Pending>) -> (R, bool),
+    ) -> std::io::Result<R> {
+        self.with_write_lock(|state| Ok(f(&mut state.turns)))
     }
 
     /// Read, validate and atomically replace the same state under both journal locks.
@@ -373,7 +414,7 @@ impl Journal {
             if let Some(previous) = previous.filter(|old| old.turn != p.turn) {
                 if previous_turn == Some(previous.turn.as_str()) {
                     p.inherit_recovery_scope(previous);
-                } else if previous.dispatch_start.is_some() {
+                } else if previous.stopped || previous.dispatch_start.is_some() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
                         "the saved predecessor must be recovered before replacing its dispatches",
@@ -394,9 +435,7 @@ impl Journal {
         });
         #[cfg(test)]
         if (previous_turn.is_some() || handoff.is_some()) && saved.is_err() {
-            if let Some(hook) = self.on_failed_handoff_save.lock().unwrap().as_mut() {
-                hook();
-            }
+            self.failed_handoff_save_for_test();
         }
         saved
     }
@@ -415,14 +454,20 @@ impl Journal {
         self.read().turns.contains_key(conversation)
     }
 
-    /// Read under the conversation turn lock before a replacement reads its predecessor's
-    /// recovery scope. The saved entry can outlive its worker if a handoff write fails.
+    #[cfg(test)]
     pub(crate) fn pending(&self, conversation: &str) -> Option<Pending> {
         self.pending_checked(conversation).ok().flatten()
     }
 
+    /// Read under the conversation turn lock before a replacement reads its predecessor's
+    /// recovery scope. The saved entry can outlive its worker if a handoff write fails.
     pub(crate) fn pending_checked(&self, conversation: &str) -> std::io::Result<Option<Pending>> {
-        Ok(self.read_checked()?.turns.remove(conversation))
+        let result = self.read_checked().map(|mut state| state.turns.remove(conversation));
+        #[cfg(test)]
+        if let Some(hook) = self.after_pending_read.lock().unwrap().as_mut() {
+            hook(result.is_ok());
+        }
+        result
     }
 
     /// Conversations with a turn recorded as in progress.
@@ -491,6 +536,44 @@ impl Journal {
         self.save_dispatches(conversation, turn, dispatches, true)
     }
 
+    /// Keep a stopped turn's entry with its late-scan cursor, so a crash or a failed successor
+    /// save can't lose requests that arrived after Stop. Returns whether the entry was saved.
+    pub(crate) fn mark_stopped(
+        &self,
+        conversation: &str,
+        turn: &str,
+        cursor: u64,
+    ) -> std::io::Result<bool> {
+        self.try_update(|items| {
+            match items
+                .get_mut(conversation)
+                .filter(|pending| pending.turn == turn)
+            {
+                Some(pending) => {
+                    pending.stopped = true;
+                    pending.after = Some(pending.after.map_or(cursor, |after| after.max(cursor)));
+                    (true, true)
+                }
+                None => (false, false),
+            }
+        })
+    }
+
+    /// Like `finish`, but keeps a stopped entry: its late-scan cursor outlives the worker.
+    pub(crate) fn finish_unstopped(&self, conversation: &str, turn: &str) {
+        self.update(|items| {
+            if items
+                .get(conversation)
+                .is_some_and(|pending| pending.turn == turn && !pending.stopped)
+            {
+                items.remove(conversation);
+                ((), true)
+            } else {
+                ((), false)
+            }
+        })
+    }
+
     fn save_dispatches(
         &self,
         conversation: &str,
@@ -519,7 +602,11 @@ impl Journal {
 
     /// Forgets the turn `turn` in `conversation`, if it is still the one recorded there.
     pub fn finish(&self, conversation: &str, turn: &str) {
-        self.update(|items| {
+        let _ = self.finish_checked(conversation, turn);
+    }
+
+    pub(crate) fn finish_checked(&self, conversation: &str, turn: &str) -> std::io::Result<()> {
+        self.try_update(|items| {
             if items.get(conversation).is_some_and(|p| p.turn == turn) {
                 items.remove(conversation);
                 ((), true)
@@ -546,18 +633,24 @@ impl Journal {
                 if let Some(hook) = hook { hook(); }
             }
             let (mut resume, mut give_up) = (Vec::new(), Vec::new());
+            let mut changed = false;
             for p in items.values_mut().filter(|p| take(p)) {
-                if p.attempts >= MAX_ATTEMPTS {
+                if p.stopped {
+                    // This is a late-message scan, not another attempt to run the stopped turn.
+                    // Its own capped retry loop keeps trying until storage accepts a successor.
+                    resume.push(p.clone());
+                } else if p.attempts >= MAX_ATTEMPTS {
                     give_up.push(p.clone());
+                    changed = true;
                 } else {
                     p.attempts += 1;
                     resume.push(p.clone());
+                    changed = true;
                 }
             }
             for p in &give_up {
                 items.remove(&p.conversation);
             }
-            let changed = !resume.is_empty() || !give_up.is_empty();
             ((resume, give_up), changed)
         })
     }
@@ -576,6 +669,18 @@ impl Journal {
     #[cfg(test)]
     pub(crate) fn on_failed_handoff_save_for_test(&self, hook: impl FnMut() + Send + 'static) {
         *self.on_failed_handoff_save.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_handoff_save_for_test(&self) {
+        if let Some(hook) = self.on_failed_handoff_save.lock().unwrap().as_mut() {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_pending_read_for_test(&self, hook: impl FnMut(bool) + Send + 'static) {
+        *self.after_pending_read.lock().unwrap() = Some(Box::new(hook));
     }
 }
 
@@ -612,6 +717,61 @@ mod tests {
         assert!(give_up.is_empty());
         assert_eq!((resume[0].conversation.as_str(), resume[0].rounds, resume[0].attempts), ("c1", 3, 1));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_failed_stopped_cursor_write_leaves_the_previous_entry_intact() {
+        let path = temp();
+        let backup = path.with_extension("before-stopped-cursor");
+        let journal = Journal::load(path.clone());
+        let mut pending = Pending::new("c", vec!["gpt".into()], 1);
+        pending.after = Some(42);
+        journal.begin(pending.clone());
+
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(journal.mark_stopped("c", &pending.turn, 99).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        assert_eq!(journal.pending("c"), Some(pending.clone()));
+
+        assert!(journal.mark_stopped("c", &pending.turn, 99).unwrap());
+        let stopped = journal.pending("c").unwrap();
+        assert!(stopped.stopped);
+        assert_eq!(stopped.after, Some(99));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stopped_recovery_never_scans_before_the_cursor_for_an_older_explicit_dispatch() {
+        let dir = std::env::temp_dir().join(format!("consilium-stopped-floor-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        let conversation = store.create("Stopped recovery floor").unwrap().id;
+        let targets = vec!["gpt".into()];
+        let signal = |text: &str| {
+            store.append_human_with_context(
+                &conversation, targets.clone(), text, vec![], Some("Signal"), None,
+                crate::store::DeliveryContext { trigger: None, signal_group: Some("A=".into()) },
+            ).unwrap()
+        };
+        let explicit = signal("Explicit older dispatch");
+        let canceled = signal("Canceled request");
+        let at_stop = signal("Last request before Stop");
+        let late = signal("Late request");
+        let mut stopped = Pending::for_event(&conversation, targets.clone(), 1, &canceled);
+        stopped.stopped = true;
+        stopped.after = Some(at_stop.seq);
+        let mut successor = Pending::for_event(&conversation, targets, 1, &explicit);
+        let events = store.load(&conversation).unwrap();
+
+        // An explicitly authorized older dispatch, such as a verified deferred receipt, stays
+        // queued. It must not lower the stopped cursor and revive unrelated canceled requests.
+        assert!(successor.recover_dispatches(&events, Some(&stopped), |_, _, _| true));
+        assert_eq!(successor.dispatch_start, Some(at_stop.seq));
+        assert!(!successor.recover_dispatches(&events, None, |_, _, _| true));
+        let queued: Vec<_> = successor.dispatches["gpt"].iter().map(|dispatch| dispatch.id.as_str()).collect();
+        assert_eq!(queued, vec![explicit.id.as_str(), late.id.as_str()]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -759,7 +919,7 @@ mod tests {
         let path = temp();
         let journal = Journal::load(path.clone());
         let mut pending = Pending::new("active", vec!["gpt".into()], 1);
-        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true };
+        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true, recovered: false };
         pending.dispatches.insert("gpt".into(), VecDeque::from([receipt]));
         journal.begin(pending.clone());
         let legacy = serde_json::from_str::<HashMap<String, Pending>>(&std::fs::read_to_string(&path).unwrap()).unwrap();
