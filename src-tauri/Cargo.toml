@@ -36,6 +36,7 @@ chacha20poly1305 = "0.11"
 if-addrs = "0.15"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 same-file = "1"
 tauri-plugin-dialog = "2"
 sysinfo = "0.40"

@@ -1068,9 +1068,11 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             Ok(reply) => {
                 s.bench.clear(&id);
                 answered_again(&s.turn.conversation, &id);
-                let to = prompt::mentioned_agents(&reply.text);
+                let public_reply = crate::scoped_memory::strip_directives(&reply.text);
+                let to = prompt::mentioned_agents(&public_reply);
+                let displayed = if public_reply.trim().is_empty() { "Scoped memory request." } else { &public_reply };
                 let Ok(ev) = s.store.append_answer_with_trigger(
-                    &s.turn.conversation, &id, to.clone(), &reply.text, reply.usage, human_context, trigger,
+                    &s.turn.conversation, &id, to.clone(), displayed, reply.usage, human_context, trigger,
                 )
                 else {
                     finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
@@ -1081,24 +1083,24 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 // deleted the message it answers) is kept as text, but its memory and TASK
                 // lines aren't acted on: a stop must win over work committed afterwards.
                 if !s.cancel.is_cancelled() {
-                    if let Some(note) = s.host.remember(agent, &reply.text) {
+                    if let Some(note) = s.host.remember(agent, &public_reply) {
                         note_as(&s, &id, &note);
                     }
-                    if let Some(note) = s.host.tasks(agent, &reply.text) {
+                    if let Some(note) = s.host.tasks(agent, &public_reply) {
                         if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
                             s.host.event(&e);
                         }
                     }
-                    if let Some(note) = s.host.rulebooks(agent, &reply.text) {
+                    if let Some(note) = s.host.rulebooks(agent, &public_reply) {
                         note_as(&s, CONSILIUM, &note);
                     }
                     if let Some(note) = s.host.project_memory(agent, &reply.text) {
                         note_as(&s, CONSILIUM, &note);
                     }
-                    s.host.answered(agent, &reply.text);
+                    s.host.answered(agent, &public_reply);
                     // Starting a model can take a minute; the turn goes on meanwhile.
                     let busy = s.state.lock().unwrap().live.iter().filter(|live| **live != id).cloned().collect();
-                    if let Some(work) = s.host.local_ai(agent, &reply.text, busy, s.cancel.clone()) {
+                    if let Some(work) = s.host.local_ai(agent, &public_reply, busy, s.cancel.clone()) {
                         let shared = s.clone();
                         tokio::spawn(async move {
                             // What was done before a Stop is still reported.

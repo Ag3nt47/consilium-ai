@@ -147,6 +147,15 @@ pub(crate) fn azure_speech_config() -> Option<(String, String)> {
     Some((region, entry.key))
 }
 
+/// Voice providers opt in through their own Settings panel, independent of chat API keys.
+pub(crate) fn voice_key(engine: &str) -> Option<String> {
+    load().remove(&format!(":voice-{engine}")).map(|entry| entry.key).filter(|key| !key.is_empty())
+}
+
+pub(crate) fn set_voice_key(engine: &str, key: &str) -> Result<(), String> {
+    set_key(&format!(":voice-{engine}"), key)
+}
+
 pub(crate) fn set_azure_speech_config(config: Option<(String, String)>) -> Result<(), String> {
     let _guard = LOCK.lock().unwrap();
     let mut all = load();

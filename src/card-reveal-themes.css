@@ -88,6 +88,22 @@
   padding-block-start: 16px;
 }
 
+/* The card's visible area is sequential, while its final layout is reserved so a
+   new line can't pull a reader away from an older message. Hints keep their short reveal. */
+[data-theme="netrunner"] :is([data-reveal="message"], [data-reveal="command"], [data-reveal="module"]) {
+  --rv-anchor-duration: 200ms;
+  --rv-box-delay: var(--rv-anchor-duration);
+  --rv-box-duration: 220ms;
+  --rv-content-delay: calc(var(--rv-anchor-duration) + var(--rv-box-duration));
+  --rv-anchor-height: 2px;
+  --rv-anchor-origin: left center;
+  --rv-anchor-shadow: 0 0 8px #00f0ff, 0 0 14px rgb(0 240 255 / 42%);
+}
+
+[data-theme="netrunner"] :is([data-reveal="command"], [data-reveal="module"])[data-reveal-nested="true"] {
+  --rv-reveal-offset: calc(var(--rv-content-delay) + var(--reveal-order, 0) * 24ms);
+}
+
 /* Retro '84 */
 [data-theme="retro84"] [data-reveal] {
   --rv-signal: #ff2a85;
@@ -353,6 +369,47 @@
   35% { opacity: .75; }
   80% { opacity: .4; }
   100% { background-position: -40% 0; opacity: 0; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-effects="on"][data-theme="netrunner"] :is([data-reveal="message"], [data-reveal="command"], [data-reveal="module"])[data-reveal-active="true"] > .reveal-decoration > .reveal-anchor {
+    animation:
+      card-anchor-extend var(--rv-anchor-duration) cubic-bezier(.16, 1, .3, 1) var(--rv-reveal-offset) both,
+      card-anchor-settle var(--rv-box-duration) ease-out calc(var(--rv-reveal-offset) + var(--rv-box-delay)) forwards;
+  }
+
+  [data-effects="on"][data-theme="netrunner"] :is([data-reveal="message"], [data-reveal="command"], [data-reveal="module"])[data-reveal-active="true"] > .reveal-decoration > .reveal-aperture {
+    animation: netrunner-box-open var(--rv-box-duration) cubic-bezier(.215, .61, .355, 1)
+      calc(var(--rv-reveal-offset) + var(--rv-box-delay)) backwards;
+  }
+
+  [data-effects="on"][data-theme="netrunner"] :is([data-reveal="message"], [data-reveal="command"], [data-reveal="module"])[data-reveal-active="true"] > .reveal-content {
+    animation: netrunner-content-ready var(--rv-content-delay) steps(1, end) var(--rv-reveal-offset) both;
+  }
+
+  /* No second rail, trace dot, or module text may leak outside the initial two-pixel line. */
+  [data-effects="on"][data-theme="netrunner"] :is([data-reveal="message"], [data-reveal="command"], [data-reveal="module"])[data-reveal-active="true"] > .reveal-decoration::before,
+  [data-effects="on"][data-theme="netrunner"] :is([data-reveal="message"], [data-reveal="command"], [data-reveal="module"])[data-reveal-active="true"] > .reveal-decoration::after {
+    content: none;
+  }
+
+  [data-effects="on"][data-theme="netrunner"] [data-reveal="module"][data-reveal-active="true"] > .reveal-decoration > .reveal-aperture > .reveal-surface::after {
+    animation: netrunner-content-ready var(--rv-content-delay) steps(1, end) var(--rv-reveal-offset) both;
+  }
+}
+
+@keyframes netrunner-box-open {
+  from { max-height: 2px; opacity: 0; overflow: hidden; }
+  to { max-height: 100%; opacity: 1; overflow: hidden; }
+}
+
+@keyframes netrunner-content-ready {
+  from { opacity: 0; visibility: hidden; }
+  to { opacity: 1; visibility: visible; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-theme="netrunner"] :is([data-reveal="message"], [data-reveal="command"], [data-reveal="module"])[data-reveal-active="true"] > .reveal-content { animation: none; }
 }
 
 /* Match the live Explainability capsule without changing its layout or typing. */

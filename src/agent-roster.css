@@ -1,0 +1,21 @@
+.roster-modal { width: min(800px, 94vw); }
+.roster-form, .roster-group { display: grid; gap: 12px; margin-block: 16px; }
+.roster-form h3, .roster-group > h3 { margin-block: 0; }
+.roster-controls, .roster-persona-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 12px; }
+.roster-persona-fields { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); margin-top: 10px; }
+.roster-wide { grid-column: 1 / -1; }
+.roster-form label:not(.toggle) { display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+.roster-form :is(input:not([type="checkbox"]), select, textarea) { width: 100%; min-width: 0; box-sizing: border-box; font: inherit; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 7px; }
+.roster-form textarea { resize: vertical; }
+.roster-form :is(details, fieldset) { padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.roster-form summary, .roster-card summary { cursor: pointer; }
+.roster-scopes label { margin: 3px 0; }
+.roster-card { display: grid; gap: 8px; }
+.roster-card > p { margin: 0; }
+.roster-card h3 { overflow-wrap: anywhere; }
+.roster-status { font-size: 12px; color: var(--muted); text-align: right; max-width: 45%; overflow-wrap: anywhere; }
+.roster-status.active, .roster-promoted { color: var(--accent); }
+.roster-promoted { font-size: 11px; }
+.roster-path { color: var(--muted); overflow-wrap: anywhere; }
+.roster-task { overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.roster-result { font: inherit; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow-y: auto; }

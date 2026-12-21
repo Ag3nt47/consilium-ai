@@ -48,11 +48,12 @@ export function createCardArrivals() {
 
 export type CardArrivals = ReturnType<typeof createCardArrivals>;
 
-export function RevealOnArrival({ arrivals, eventId, surface, enabled, children }: {
+export function RevealOnArrival({ arrivals, eventId, surface, enabled, activeDuration = REVEAL_ACTIVE_MS, children }: {
   arrivals: CardArrivals;
   eventId: string;
   surface: string;
   enabled: boolean;
+  activeDuration?: number;
   children: (active: boolean) => ReactNode;
 }) {
   const [started, setStarted] = useState<{ arrivals: CardArrivals; eventId: string; surface: string } | null>(null);
@@ -64,9 +65,9 @@ export function RevealOnArrival({ arrivals, eventId, surface, enabled, children 
     if (!started) return;
     const timer = window.setTimeout(() => {
       setStarted((current) => current === started ? null : current);
-    }, REVEAL_ACTIVE_MS);
+    }, activeDuration);
     return () => window.clearTimeout(timer);
-  }, [started]);
+  }, [started, activeDuration]);
   return children(enabled && started?.arrivals === arrivals && started.eventId === eventId && started.surface === surface);
 }
 
