@@ -53,7 +53,9 @@ test("an auto-run chat rechecks a newly visible local ordinary request", () => {
   assert.match(app, /autoApprovalWoken\.current\.get\(current\)\?\.signature === autoApprovalWakeKey\) return;/,
     "revisiting a chat must not ask again for the same requests");
   assert.match(backend, /state\.engine\.schedule_auto_run_recheck\(&conversation\)/);
-  assert.match(engine, /fn can_recheck_auto_run\(&self, conv: &str\)[\s\S]*?!crate::peer_sync::is_mirror\(conv\)/);
+  assert.match(engine, /fn can_recheck_auto_run\(&self, conv: &str\)[\s\S]*?crate::auto_run::is_on\(self\.store\.dir\(\), conv\)/);
+  const recheck = engine.match(/fn can_recheck_auto_run\(&self, conv: &str\)[\s\S]*?\n    }/)?.[0];
+  assert.ok(recheck && !recheck.includes("is_mirror"), "local requests in a linked mirror also deserve a recovery check");
   assert.match(app, /pending\.has\(key\) && !requiresHumanApproval\(request\)/);
   assert.match(app, /\[current, chatAutoRunFor, autoApproves, autoApprovalWakeKey\]/);
   assert.match(app, /api\.recheckChatAutoRun\(current\)/);
