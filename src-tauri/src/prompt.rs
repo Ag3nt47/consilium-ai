@@ -760,7 +760,7 @@ and dashboards; and `link` with one HTTPS URL for an external website or live ma
 the human explicitly clicks Load live to embed it in a sandboxed chat frame, or Open website to use their browser.";
 
 /// How to show a project file beside the chat (see `project_workspace`).
-pub(crate) const PROJECT_WORKSPACE_GUIDANCE: &str = "\n\nProject Workspace: to show a real project file beside chat, put `WORKSPACE: open <project-relative path> [as <title>]` on its own line. Opening the same path updates or joins its existing pane. Use `WORKSPACE: close <project-relative path>` to close the pane without deleting the file. HTML, Markdown, images/SVG and text/code files have read-only live previews; edit the real file with your normal tools, then open it. Do not put these directives inside a code fence.";
+pub(crate) const PROJECT_WORKSPACE_GUIDANCE: &str = "\n\nProject Workspace: to show a real project file beside chat, put `WORKSPACE: open <project-relative path> [as <title>]` on its own line. Opening the same path updates or joins its existing pane. After changing a file with your normal tools, put `WORKSPACE: update <project-relative path>` on its own line so the live pane reloads and credits the change to you. Use `WORKSPACE: close <project-relative path>` to close the pane without deleting the file. The human can edit HTML and Markdown/book files in place. Saves use the loaded file hash and show both versions when a newer revision is detected before replacement. Images/SVG and text/code files remain read-only. Do not put these directives inside a code fence.";
 
 /// What an AI is told about its place in a discussion of several rounds; empty for a single answer.
 pub(crate) fn discussion_round(me: &str, round: u32, rounds: u32, ctx: &Context) -> String {
@@ -1810,7 +1810,9 @@ mod tests {
         assert!(s.contains("Generative materials:") && s.contains("one closed `material` fence"));
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
         assert!(s.contains("Project Workspace:") && s.contains("WORKSPACE: open <project-relative path>"));
-        assert!(s.contains("WORKSPACE: close <project-relative path>") && s.contains("read-only live previews"));
+        assert!(s.contains("WORKSPACE: close <project-relative path>")
+            && s.contains("Saves use the loaded file hash")
+            && s.contains("text/code files remain read-only"));
         assert!(s.contains("use your CLI's native task plan"));
         assert!(s.contains("never invent a percentage or post repeated progress messages"));
         assert!(s.contains("On a linked computer's conversation"));
