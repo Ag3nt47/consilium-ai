@@ -132,24 +132,37 @@ fn bluetooth_error(error: io::Error) -> String {
     }
 }
 
+fn rfcomm_diagnostic(channel: u32, stage: &str, guidance: &str, code: Option<i32>) -> String {
+    let native_error = code.map_or_else(
+        || "No Winsock error code".to_string(),
+        |code| format!("Winsock error {code}"),
+    );
+    format!("{guidance} Fresh SDP RFCOMM channel {channel}. Stage {stage}. {native_error}.")
+}
+
+fn rfcomm_error(channel: u32, stage: &str, error: io::Error) -> String {
+    let code = error.raw_os_error();
+    rfcomm_diagnostic(channel, stage, &bluetooth_error(error), code)
+}
+
 fn open_rfcomm(address: u64, pump: &NativePump, wake: &Event, token: &CancellationToken) -> Result<(Socket, Event, RouteEvidence), String> {
     let cancelled = || pump.is_closed() || token.is_cancelled();
     let deadline = Instant::now() + CONNECT_LIMIT;
     let channel = super::sdp::resolve_channel(address, deadline, cancelled)?;
-    if cancelled() { return Err("Bluetooth connection cancelled.".into()); }
-    if Instant::now() >= deadline { return Err("Bluetooth connection timed out.".into()); }
+    if cancelled() { return Err(rfcomm_diagnostic(channel, "after service discovery", "Bluetooth connection cancelled.", None)); }
+    if Instant::now() >= deadline { return Err(rfcomm_diagnostic(channel, "after service discovery", "Bluetooth connection timed out.", None)); }
     // SAFETY: these parameters select the native Windows RFCOMM provider.
     let raw = unsafe { socket(AF_BTH as i32, SOCK_STREAM, BTHPROTO_RFCOMM as i32) };
-    if raw == INVALID_SOCKET { return Err(bluetooth_error(last_error())); }
+    if raw == INVALID_SOCKET { return Err(rfcomm_error(channel, "socket creation", last_error())); }
     let socket = Socket(raw);
     let enabled = 1u32;
-    for option in [SO_BTH_AUTHENTICATE, SO_BTH_ENCRYPT] {
+    for (option, stage) in [(SO_BTH_AUTHENTICATE, "socket authentication"), (SO_BTH_ENCRYPT, "socket encryption")] {
         // SAFETY: options require a pointer to ULONG TRUE and sizeof(ULONG).
         if unsafe { setsockopt(raw, SOL_RFCOMM as i32, option as i32, (&enabled as *const u32).cast(), size_of::<u32>() as i32) } != 0 {
-            return Err(bluetooth_error(last_error()));
+            return Err(rfcomm_error(channel, stage, last_error()));
         }
     }
-    let events = attach_events(raw).map_err(bluetooth_error)?;
+    let events = attach_events(raw).map_err(|error| rfcomm_error(channel, "socket event registration", error))?;
     let remote = SOCKADDR_BTH {
         addressFamily: AF_BTH,
         btAddr: address,
@@ -164,26 +177,28 @@ fn open_rfcomm(address: u64, pump: &NativePump, wake: &Event, token: &Cancellati
     if result != 0 {
         let error = last_error();
         if !matches!(error.raw_os_error(), Some(WSAEWOULDBLOCK | WSAEINPROGRESS | WSAEALREADY)) {
-            return Err(bluetooth_error(error));
+            return Err(rfcomm_error(channel, "RFCOMM connect", error));
         }
         loop {
-            if cancelled() { return Err("Bluetooth connection cancelled.".into()); }
-            if Instant::now() >= deadline { return Err("Bluetooth connection timed out while opening the selected RFCOMM channel.".into()); }
-            let network = wait_events(raw, &events, wake).map_err(bluetooth_error)?;
+            if cancelled() { return Err(rfcomm_diagnostic(channel, "RFCOMM connection wait", "Bluetooth connection cancelled.", None)); }
+            if Instant::now() >= deadline { return Err(rfcomm_diagnostic(channel, "RFCOMM connection wait", "Bluetooth connection timed out while opening the selected RFCOMM channel.", None)); }
+            let network = wait_events(raw, &events, wake).map_err(|error| rfcomm_error(channel, "RFCOMM connection wait", error))?;
             if network.lNetworkEvents & FD_CONNECT as i32 != 0 {
                 let error = network.iErrorCode[FD_CONNECT_BIT as usize];
-                if error != 0 { return Err(bluetooth_error(io::Error::from_raw_os_error(error))); }
+                if error != 0 { return Err(rfcomm_error(channel, "RFCOMM connect notification", io::Error::from_raw_os_error(error))); }
                 break;
             }
             if network.lNetworkEvents & FD_CLOSE as i32 != 0 {
-                return Err("The remote Bluetooth service closed before connecting.".into());
+                let code = network.iErrorCode[FD_CLOSE_BIT as usize];
+                return Err(rfcomm_diagnostic(channel, "RFCOMM close notification", "The remote Bluetooth service closed before connecting.", Some(code)));
             }
         }
     }
-    socket_error(raw).map_err(bluetooth_error)?;
-    let local = socket_address(raw, false).map_err(bluetooth_error)?;
-    let peer = socket_address(raw, true).map_err(bluetooth_error)?;
-    let channel = verified_channel(peer, address, channel)?;
+    socket_error(raw).map_err(|error| rfcomm_error(channel, "connected socket status", error))?;
+    let local = socket_address(raw, false).map_err(|error| rfcomm_error(channel, "local socket identity", error))?;
+    let peer = socket_address(raw, true).map_err(|error| rfcomm_error(channel, "remote socket identity", error))?;
+    let channel = verified_channel(peer, address, channel)
+        .map_err(|error| rfcomm_diagnostic(channel, "connected route verification", &error, None))?;
     let evidence = RouteEvidence::BluetoothRfcomm {
         local_adapter: format_address(local.btAddr),
         remote_device: format_address(peer.btAddr),
@@ -303,6 +318,19 @@ fn pump_write(socket: SOCKET, pump: &NativePump) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfcomm_diagnostics_report_fresh_channel_stage_and_native_error() {
+        let error = rfcomm_error(7, "RFCOMM connect notification", io::Error::from_raw_os_error(WSAETIMEDOUT));
+        assert!(error.contains("The selected computer's Bluetooth service did not answer."));
+        assert!(error.contains("Fresh SDP RFCOMM channel 7."));
+        assert!(error.contains("Stage RFCOMM connect notification."));
+        assert!(error.contains("Winsock error 10060."));
+        let deadline = rfcomm_diagnostic(7, "RFCOMM connection wait", "Bluetooth connection timed out.", None);
+        assert!(deadline.contains("Bluetooth connection timed out."));
+        assert!(deadline.contains("Fresh SDP RFCOMM channel 7."));
+        assert!(deadline.contains("No Winsock error code."));
+    }
 
     #[test]
     fn route_evidence_requires_the_exact_resolved_channel_and_radio() {
