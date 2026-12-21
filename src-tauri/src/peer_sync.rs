@@ -228,6 +228,7 @@ pub struct Sync {
     relay: OnceLock<Relay>,
     relay_recovery: OnceLock<RelayRecovery>,
     wake: OnceLock<Wake>,
+    owner_approval: OnceLock<OwnerApproval>,
     /// Per conversation: the human message the AIs here last started a turn of their own to react
     /// to another computer's answer for (its sequence number).
     reacted: Mutex<HashMap<String, u64>>,
@@ -290,6 +291,8 @@ static SYNC: OnceLock<Sync> = OnceLock::new();
 const RETRACT_KIND: &str = "retract";
 /// Only explicit, locally journaled ordinary automatic approvals use this control frame.
 const AUTO_APPROVAL_KIND: &str = "auto_approval_v1";
+const AUTO_APPROVAL_REQUEST_KIND: &str = "auto_approval_request_v1";
+const APPROVAL_INTENT_MAX_AGE_MS: u64 = 120_000;
 const MAX_APPROVAL_REFS: usize = 1024;
 
 /// Runs after a linked computer's deletion is applied here (stops the turn, drops its tasks).
@@ -299,6 +302,14 @@ static RETRACTED: OnceLock<RetractedHandler> = OnceLock::new();
 /// Sets what happens here after a linked computer deletes one of the human's messages.
 pub fn on_retracted(handler: impl Fn(&str, &Event) + Send + std::marker::Sync + 'static) {
     let _ = RETRACTED.set(Box::new(handler));
+}
+
+/// Pending owner requests are cheap to retry even in a large unchanged conversation.
+struct OwnerApprovalSnapshot {
+    log_len: u64,
+    updated: u64,
+    retracted: HashSet<String>,
+    requests: Vec<crate::autocontinue::RemoteApprovalRequest>,
 }
 
 /// The wire form of one shared message.
@@ -463,6 +474,7 @@ type RelayRecovery = Box<dyn Fn(&Event) -> Result<(), String> + Send + std::mark
 /// Lets this computer's AIs answer a message filed from a linked computer:
 /// (conversation, the event, whether they may start a turn of their own). See `Engine::from_linked`.
 type Wake = Box<dyn Fn(&str, &Event, &dyn Fn() -> bool) + Send + std::marker::Sync>;
+type OwnerApproval = Box<dyn Fn(&str, &[(String, usize)]) + Send + std::marker::Sync>;
 type BoardChange = Box<dyn Fn() + Send + std::marker::Sync>;
 type SyncNote = Box<dyn Fn(&str, &str) + Send + std::marker::Sync>;
 
@@ -496,6 +508,7 @@ impl Sync {
             relay: OnceLock::new(),
             relay_recovery: OnceLock::new(),
             wake: OnceLock::new(),
+            owner_approval: OnceLock::new(),
             reacted: Mutex::new(HashMap::new()),
             addressed: Mutex::new(HashMap::new()),
             resources: Mutex::new(HashMap::new()),
@@ -1969,6 +1982,12 @@ impl Sync {
         }
     }
 
+    fn approval_destination(&self, conversation: &str, peer: &str) -> bool {
+        if let Some((owner, _)) = self.origin(conversation) { return owner == peer; }
+        if self.is_mirror(conversation) { return false; }
+        self.mirrors.lock().unwrap().shared_with.get(conversation).is_some_and(|peers| peers.contains(peer))
+    }
+
     /// Convert a locally committed approval to canonical request identities. Neither an AI's
     /// message nor a peer's imported note can mint a proof for this computer.
     fn approval_packet(&self, event: &Event, events: &[Event]) -> Option<Value> {
@@ -1995,9 +2014,8 @@ impl Sync {
             if crate::prompt::requires_human_approval(text) { return None; }
             canonical.push((canonical_source_of(request, &me)?, index));
         }
-        let title = self.store.meta(&event.conversation).ok()?.title;
         Some(serde_json::json!({
-            "conversation": conversation, "owner": owner, "title": title, "id": event.id,
+            "conversation": conversation, "owner": owner, "title": "", "id": event.id,
             "sender": crate::council::CONSILIUM, "kind": AUTO_APPROVAL_KIND,
             "text": serde_json::to_string(&canonical).ok()?,
         }))
@@ -2021,26 +2039,9 @@ impl Sync {
         let local = if owner == me {
             if self.is_mirror(&shared.conversation) || self.store.meta(&shared.conversation).is_err() { return Ok(None); }
             shared.conversation
-        } else if owner == packet.node_id {
-            let mut mirrors = self.mirrors.lock().unwrap();
-            let key = format!("{owner}/{}", shared.conversation);
-            match mirrors.map.get(&key) {
-                Some(id) if self.store.meta(id).is_ok() => id.clone(),
-                Some(_) => return Ok(None), // Never resurrect a deleted mirror.
-                None => {
-                    let title = if shared.title.trim().is_empty() { "Conversation" } else { &shared.title };
-                    let meta = self.store.create(title)?;
-                    mirrors.map.insert(key.clone(), meta.id.clone());
-                    if let Err(error) = self.save(&mirrors) {
-                        mirrors.map.remove(&key);
-                        return Err(error);
-                    }
-                    self.remember_mirror(owner, &shared.conversation, &meta.id);
-                    meta.id
-                }
-            }
         } else {
-            // Two peers may both mirror the same owner. Accept only an already known mapping.
+            // A proof must not introduce an unexpected conversation. Ordinary chat/history
+            // sharing creates the mapping first, and a deleted mirror remains a tombstone.
             let mirrors = self.mirrors.lock().unwrap();
             let Some(id) = mirrors.map.get(&format!("{owner}/{}", shared.conversation)) else { return Ok(None) };
             if self.store.meta(id).is_err() { return Ok(None); }
@@ -2060,12 +2061,53 @@ impl Sync {
         } else { Ok(None) }
     }
 
+    /// A signed conversation owner can request ordinary approval of its peer's exact asks.
+    /// No setting is copied to the mirror and stale queued authorization expires. The origin
+    /// independently checks pending state, requester availability, and the turn lease.
+    fn take_owner_approval(&self, packet: &PeerPacket, shared: Shared) -> Result<Option<Event>, String> {
+        if shared.owner.as_deref() != Some(packet.node_id.as_str()) || shared.sender != crate::council::CONSILIUM
+            || !crate::store::valid_id(&shared.conversation) || !shared.attachments.is_empty()
+            || shared.text.len() > 128 * 1024 || crate::store::now_ms().abs_diff(packet.timestamp_ms) > APPROVAL_INTENT_MAX_AGE_MS
+        { return Ok(None); }
+        let me = self.me.lock().unwrap().clone();
+        let Ok(references) = serde_json::from_str::<Vec<(String, usize)>>(&shared.text) else { return Ok(None) };
+        if me.is_empty() || references.is_empty() || references.len() > MAX_APPROVAL_REFS { return Ok(None); }
+        let local_refs: Option<Vec<_>> = references.iter().map(|(source, index)| {
+            let (node, id) = source_parts(source)?;
+            (node == me).then(|| (id.to_string(), *index))
+        }).collect();
+        let Some(local_refs) = local_refs else { return Ok(None) };
+        let conversation = {
+            let mirrors = self.mirrors.lock().unwrap();
+            mirrors.map.get(&format!("{}/{}", packet.node_id, shared.conversation)).cloned()
+        };
+        let Some(conversation) = conversation else { return Ok(None) };
+        if self.store.meta(&conversation).is_err() { return Ok(None); }
+        if let Some(approve) = self.owner_approval.get() { approve(&conversation, &local_refs); }
+        Ok(None)
+    }
+
+    fn owner_approval_packet(&self, conversation: &str, peer: &str, requests: &[crate::autocontinue::RemoteApprovalRequest], now: u64) -> Option<Value> {
+        if self.is_mirror(conversation) || !crate::auto_run::is_on(self.store.dir(), conversation) { return None; }
+        let me = self.me.lock().unwrap().clone();
+        if me.is_empty() { return None; }
+        let refs: Vec<_> = requests.iter().filter(|request| request.fresh_and_ready(now)
+            && source_parts(&request.source).is_some_and(|(node, _)| node == peer))
+            .take(MAX_APPROVAL_REFS).map(|request| (&request.source, request.index)).collect();
+        if refs.is_empty() { return None; }
+        Some(serde_json::json!({
+            "conversation": conversation, "owner": me, "title": "", "id": uuid::Uuid::new_v4().to_string(),
+            "sender": crate::council::CONSILIUM, "kind": AUTO_APPROVAL_REQUEST_KIND,
+            "text": serde_json::to_string(&refs).ok()?,
+        }))
+    }
+
     /// A reconnect/startup replays recent durable decisions even if the previous process ended
     /// before queue admission. Read only recently updated conversations once per peer session;
     /// receiving the same proof twice is harmless because its source identity is immutable.
-    fn queue_approval_replay(&self, now: u64, mut queue: impl FnMut(Value) -> Result<(), String>) -> Result<(), String> {
+    fn queue_approval_replay(&self, peer: &str, now: u64, mut queue: impl FnMut(Value) -> Result<(), String>) -> Result<(), String> {
         let cutoff = now.saturating_sub(crate::prompt::STALE_REQUEST_MS);
-        for meta in self.store.list().into_iter().filter(|meta| meta.updated >= cutoff) {
+        for meta in self.store.list().into_iter().filter(|meta| meta.updated >= cutoff && self.approval_destination(&meta.id, peer)) {
             let events = match self.store.load(&meta.id) {
                 Ok(events) => events,
                 // A deleted conversation can vanish between list and load. Its old proofs
@@ -2344,6 +2386,9 @@ impl Sync {
         let shared: Shared = serde_json::from_value(packet.payload.clone()).map_err(|e| e.to_string())?;
         if shared.kind == AUTO_APPROVAL_KIND {
             return self.take_auto_approval(packet, shared, computer);
+        }
+        if shared.kind == AUTO_APPROVAL_REQUEST_KIND {
+            return self.take_owner_approval(packet, shared);
         }
         if shared.kind == "attachment_chunk" {
             self.take_attachment_chunk(packet, &shared)?;
@@ -2815,6 +2860,10 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
             waking.from_linked(conversation, e, may_start)
         },
     ));
+    let approval_engine = engine.clone();
+    let _ = s.owner_approval.set(Box::new(move |conversation, references| {
+        approval_engine.approve_peer_requests(conversation, references);
+    }));
     let board_engine = engine.clone();
     let _ = s.board_change.set(Box::new(move || {
         board_engine.ui.task_board_changed();
@@ -2833,6 +2882,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     spawner.spawn_task(Box::pin(async move {
         let mut resource_peers = Vec::new();
         let mut approval_sessions = HashMap::new();
+        let mut owner_approvals = HashMap::<String, OwnerApprovalSnapshot>::new();
         let mut advertised_models = Vec::new();
         let mut models_advertised_at = std::time::Instant::now();
         loop {
@@ -2871,7 +2921,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     for node in &connected {
                         let Some(session) = link.session_generation(node) else { continue };
                         if approval_sessions.get(node) == Some(&session) { continue; }
-                        if s.queue_approval_replay(now, |payload| link.send_to(node, PacketKind::Chat, payload).map(|_| ())).is_ok() {
+                        if s.queue_approval_replay(node, now, |payload| link.send_to(node, PacketKind::Chat, payload).map(|_| ())).is_ok() {
                             approval_sessions.insert(node.clone(), session);
                             reconnected = true;
                         }
@@ -2883,6 +2933,37 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                             engine.schedule_auto_run_recheck(&meta.id);
                         }
                     }
+                    // Only the owner of an Auto-run conversation can offer a peer's exact
+                    // pending requests for approval. Retry while connected, without changing
+                    // the peer's saved setting or treating an intent as a decision receipt.
+                    if engine.config.get().auto_continue && !connected.is_empty() {
+                        let mut active = HashSet::new();
+                        for meta in engine.store.list().into_iter().filter(|meta| {
+                            !s.is_mirror(&meta.id) && meta.updated >= now.saturating_sub(crate::prompt::STALE_REQUEST_MS)
+                                && crate::auto_run::is_on(s.store.dir(), &meta.id)
+                        }) {
+                            active.insert(meta.id.clone());
+                            let log_len = s.store.log_len(&meta.id);
+                            let retracted = s.store.retracted(&meta.id);
+                            if owner_approvals.get(&meta.id).is_none_or(|saved| {
+                                saved.log_len != log_len || saved.updated != meta.updated || saved.retracted != retracted
+                            }) {
+                                let Ok(events) = s.store.load(&meta.id) else { owner_approvals.remove(&meta.id); continue };
+                                owner_approvals.insert(meta.id.clone(), OwnerApprovalSnapshot {
+                                    log_len, updated: meta.updated, retracted,
+                                    requests: crate::autocontinue::remote_approval_candidates(&events, now),
+                                });
+                            }
+                            if let Some(saved) = owner_approvals.get(&meta.id).filter(|saved| s.store.log_len(&meta.id) == saved.log_len) {
+                                for node in &connected {
+                                    if let Some(payload) = s.owner_approval_packet(&meta.id, node, &saved.requests, now) {
+                                        let _ = link.send_connected_to(node, PacketKind::Chat, payload);
+                                    }
+                                }
+                            }
+                        }
+                        owner_approvals.retain(|conversation, _| active.contains(conversation));
+                    } else { owner_approvals.clear(); }
                     let _ = s.poll_board_sync(link);
                     let models = crate::customai::local_model_capabilities();
                     if model_capabilities_need_advertisement(
@@ -2905,6 +2986,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                 } else {
                     resource_peers.clear();
                     approval_sessions.clear();
+                    owner_approvals.clear();
                     s.refresh_board_sessions(&[]);
                 }
             }
@@ -3089,10 +3171,13 @@ pub fn share(e: &Event) {
         return;
     }
     if crate::autocontinue::approval_refs(e).is_some() {
-        let queued = s.store.load(&e.conversation).ok()
-            .and_then(|events| s.approval_packet(e, &events))
-            .is_some_and(|payload| link.send(PacketKind::Chat, payload).is_ok());
-        if !queued { s.approval_replay_needed.store(true, Ordering::Release); }
+        let payload = s.store.load(&e.conversation).ok().and_then(|events| s.approval_packet(e, &events));
+        if let Some(payload) = payload {
+            let peers: Vec<_> = link.status().peers.into_iter().filter(|peer| s.approval_destination(&e.conversation, &peer.node_id)).collect();
+            if peers.is_empty() || peers.iter().any(|peer| link.send_to(&peer.node_id, PacketKind::Chat, payload.clone()).is_err()) {
+                s.approval_replay_needed.store(true, Ordering::Release);
+            }
+        } else { s.approval_replay_needed.store(true, Ordering::Release); }
         return;
     }
     if let Some(history) = s.history_for(e) {
@@ -4809,6 +4894,47 @@ mod tests {
     }
 
     #[test]
+    fn owner_approval_intent_obeys_the_owner_toggle_and_only_reaches_its_existing_mirror() {
+        let root = std::env::temp_dir().join(format!("peer-owner-approval-{}", uuid::Uuid::new_v4()));
+        let a_dir = root.join("a");
+        let b_dir = root.join("b");
+        let owner = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let origin = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        *owner.me.lock().unwrap() = "node-a".into();
+        *origin.me.lock().unwrap() = "node-b".into();
+        let conv = owner.store.create("Owner approval").unwrap();
+        let ask = owner.store.append(&conv.id, "human", "message", vec![], "Run tests").unwrap();
+        let mirror = origin.file(&packet("node-a", "start", owner.outgoing(&ask).unwrap()), "Windows").unwrap().unwrap().conversation;
+        let request = origin.store.append(&mirror, "claude", "message", vec![], "REQUEST: Run tests?").unwrap();
+        owner.file(&packet("node-b", "request", origin.outgoing(&request).unwrap()), "Mac").unwrap();
+        let events = owner.store.load(&conv.id).unwrap();
+        let now = crate::store::now_ms() + crate::autocontinue::AUTO_RUN_DELAY_SECS * 1000;
+        let requests = crate::autocontinue::remote_approval_candidates(&events, now);
+        assert!(owner.owner_approval_packet(&conv.id, "node-b", &requests, now).is_none());
+        crate::auto_run::set(owner.store.dir(), &conv.id, true).unwrap();
+        let payload = owner.owner_approval_packet(&conv.id, "node-b", &requests, now).unwrap();
+        assert!(owner.owner_approval_packet(&conv.id, "unrelated-peer", &requests, now).is_none());
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let calls = dispatched.clone();
+        let _ = origin.owner_approval.set(Box::new(move |id, refs| { calls.lock().unwrap().push((id.to_string(), refs.to_vec())); }));
+        let mut incoming = packet("node-a", "owner-intent", payload.clone());
+        incoming.timestamp_ms = crate::store::now_ms();
+        assert!(origin.file(&incoming, "Windows").unwrap().is_none(), "intent itself is not a receipt");
+        assert_eq!(*dispatched.lock().unwrap(), vec![(mirror.clone(), vec![(request.id, 0)])]);
+        let mut forged = packet("other-node", "forged-intent", payload.clone());
+        forged.timestamp_ms = crate::store::now_ms();
+        origin.file(&forged, "Other").unwrap();
+        let mut expired = packet("node-a", "expired-intent", payload);
+        expired.timestamp_ms = crate::store::now_ms().saturating_sub(APPROVAL_INTENT_MAX_AGE_MS + 5_000);
+        origin.file(&expired, "Windows").unwrap();
+        assert_eq!(dispatched.lock().unwrap().len(), 1);
+        assert!(!crate::auto_run::is_on(origin.store.dir(), &mirror));
+        crate::auto_run::set(owner.store.dir(), &conv.id, false).unwrap();
+        assert!(owner.owner_approval_packet(&conv.id, "node-b", &requests, now).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn auto_approval_proof_survives_reconnect_before_its_request_and_cannot_resolve_another_node() {
         let root = std::env::temp_dir().join(format!("peer-auto-approval-{}", uuid::Uuid::new_v4()));
         let a_dir = root.join("a");
@@ -4832,8 +4958,15 @@ mod tests {
         let restarted = Sync::new(mirror.store.clone(), &b_dir);
         *restarted.me.lock().unwrap() = "node-b".into();
         let mut replayed = vec![];
-        restarted.queue_approval_replay(crate::store::now_ms(), |payload| { replayed.push(payload); Ok(()) }).unwrap();
+        restarted.queue_approval_replay("node-a", crate::store::now_ms(), |payload| { replayed.push(payload); Ok(()) }).unwrap();
         assert_eq!(replayed, vec![expected.clone()]);
+        restarted.queue_approval_replay("unrelated-node", crate::store::now_ms(), |_| {
+            panic!("a mirror approval is only sent back to its known owner")
+        }).unwrap();
+        let stranger = Sync::new(Arc::new(Store::new(root.join("stranger/c")).unwrap()), &root.join("stranger"));
+        *stranger.me.lock().unwrap() = "unrelated-node".into();
+        assert!(stranger.file(&packet("node-b", "unexpected-proof", expected.clone()), "Mac").unwrap().is_none());
+        assert!(stranger.store.list().is_empty(), "a proof must never create an unshared mirror");
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = wakes.clone();
         let _ = owner.wake.set(Box::new(move |_, _, _| { counted.fetch_add(1, Ordering::SeqCst); }));

@@ -2225,13 +2225,33 @@ don't repeat changes that are already made.",
     /// before appending one, so another process cannot accept the same request or strand it
     /// behind a turn that starts between the idle probe and the note.
     fn note_for_idle_auto_continue(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>, through: u64) -> Result<bool, String> {
+        self.admit_idle_approval(conversation, text, targets, through, false)
+    }
+
+    /// The authenticated owner authorized only exact ordinary requests in this mirror. It does
+    /// not enable Auto-run here, and cannot wake a stopped, unavailable, or local model.
+    pub(crate) fn approve_peer_requests(self: &Arc<Self>, conversation: &str, references: &[(String, usize)]) {
+        let Some(_guard) = self.continuing.enter(conversation) else { return };
+        if self.busy(conversation) { return; }
+        let Ok(events) = self.store.load(conversation) else { return };
+        let mut members = self.automatic_members(conversation, &self.config.get().members);
+        members.retain(|id| !self.store.is_waiting(conversation, id) && !agents::is_local_id(id));
+        let Some((note, targets)) = crate::autocontinue::delegated_approval(&events, references, &members) else { return };
+        let through = events.last().map_or(0, |event| event.seq);
+        if let Err(error) = self.admit_idle_approval(conversation, &note, targets, through, true) {
+            eprintln!("linked auto-approval: {error}");
+        }
+    }
+
+    fn admit_idle_approval(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>, through: u64, peer_owner: bool) -> Result<bool, String> {
         let mut running = self.running.lock().unwrap();
         if running.contains_key(conversation) {
             return Ok(false);
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(false) };
         if self.store.last_seq(conversation) != through
-            || !self.can_recheck_auto_run(conversation)
+            || (!peer_owner && !self.can_recheck_auto_run(conversation))
+            || targets.iter().any(|id| crate::switched::is_off(self.store.dir(), conversation, id))
         {
             return Ok(false);
         }
@@ -5903,6 +5923,28 @@ mod tests {
         assert!(!app.busy(&conv));
         assert_eq!(said(&app, &conv).len(), 3, "the same approval is never redispatched");
         assert!(crate::auto_run::is_on(app.store.dir(), &conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delegated_peer_approval_resumes_only_its_active_ordinary_asker_once() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("owner-authorized linked approval").unwrap().id;
+        let ordinary = app.store.append(&conv, "claude", "message", vec![], "REQUEST: Run tests?").unwrap();
+        let manual = app.store.append(&conv, "claude", "message", vec![], "REQUEST: [HUMAN_ONLY] Publish?").unwrap();
+        let stopped = app.store.append(&conv, "gpt", "message", vec![], "REQUEST: Run the build?").unwrap();
+        crate::switched::set(app.store.dir(), &conv, "gpt", false).unwrap();
+        let refs = vec![(ordinary.id.clone(), 0), (manual.id, 0), (stopped.id, 0)];
+        assert!(!crate::auto_run::is_on(app.store.dir(), &conv));
+        app.approve_peer_requests(&conv, &refs);
+        until_idle(&[&app, &term], &conv).await;
+        app.approve_peer_requests(&conv, &refs);
+        assert!(!app.busy(&conv));
+        assert!(!crate::auto_run::is_on(app.store.dir(), &conv), "owner approval does not alter the mirror setting");
+        let events = app.store.load(&conv).unwrap();
+        let notes: Vec<_> = events.iter().filter_map(crate::autocontinue::approval_refs).collect();
+        assert_eq!(notes, vec![vec![(ordinary.id, 0)]], "only active ordinary request was approved and only once");
+        assert_eq!(events.iter().filter(|event| event.kind == "message" && event.sender == "claude" && event.seq > stopped.seq).count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
