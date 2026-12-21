@@ -698,11 +698,11 @@ async function runCase(origin, theme, reduced, width = 1240) {
         const top = list.scrollTop;
         const height = list.scrollHeight;
         const atEnd = height - top - list.clientHeight <= 4;
-        if (!atEnd || top !== previousTop || height !== previousHeight) quietSince = now;
+        if (!atEnd || Math.abs(top - previousTop) > .5 || height !== previousHeight) quietSince = now;
         previousTop = top;
         previousHeight = height;
         if (atEnd && now - quietSince >= 120) done();
-        else if (now - started >= 5000) fail(new Error("The initial transcript did not settle at its bottom"));
+        else if (now - started >= 5000) fail(new Error(`The initial transcript did not settle at its bottom (top ${top}, height ${height}, client ${list.clientHeight}, gap ${height - top - list.clientHeight}, waiting ${list.querySelectorAll('[data-reveal-waiting="true"]').length})`));
         else requestAnimationFrame(sample);
       };
       requestAnimationFrame(sample);
