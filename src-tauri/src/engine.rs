@@ -1533,8 +1533,12 @@ impl Engine {
 
     fn cloud_reviewer_permitted(&self, conv: &str, reviewer: &str) -> bool {
         self.config.is_member(reviewer) && agents::by_id(reviewer).is_some() && !agents::is_local_id(reviewer)
-            && self.config.access(reviewer) == Access::Unrestricted
             && !crate::switched::is_off(self.store.dir(), conv, reviewer)
+    }
+
+    fn cloud_reviewer_can_execute(&self, conv: &str, reviewer: &str) -> bool {
+        self.cloud_reviewer_permitted(conv, reviewer)
+            && self.config.access(reviewer) == Access::Unrestricted
     }
 
     fn local_review_source_off(&self, conv: &str, agent: &str) -> bool {
@@ -1553,12 +1557,20 @@ impl Engine {
         }
         let started = self.data.join("run-started");
         let was_started = |event: &str, index| crate::runcmd::was_started(&started, conv, event, index);
-        let reviewer = members.iter().find(|id| self.cloud_reviewer_permitted(conv, id));
+        // Prefer a Full-capacity reviewer so eligible commands can proceed. When none is ready,
+        // a chat-only cloud member can still resolve ordinary requests and deny unsafe commands.
+        let reviewer = members
+            .iter()
+            .find(|id| self.cloud_reviewer_can_execute(conv, id))
+            .or_else(|| members.iter().find(|id| self.cloud_reviewer_permitted(conv, id)));
+        let reviewer_can_execute =
+            reviewer.is_some_and(|id| self.cloud_reviewer_can_execute(conv, id));
         let workspace = self.store.meta(conv).ok().and_then(|m| m.workspace).or_else(|| self.config.get().default_workspace)
             .map(PathBuf::from).filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok())
             .map(|p| p.to_string_lossy().into_owned());
         let Some((invite, proposal)) = crate::cloud_review::next_invitation(events, store::now_ms(), reviewer.map(String::as_str).unwrap_or(""), workspace,
             !crate::peer_sync::is_mirror(conv),
+            reviewer_can_execute,
             agents::is_local_id, |id| self.local_review_source_off(conv, id), was_started)
         else {
             if crate::cloud_review::waiting_retry(events, store::now_ms(), was_started) { self.recheck_auto_continue(conv); }
@@ -1616,7 +1628,7 @@ impl Engine {
             self.schedule_auto_run_recheck(conv);
             Ok(())
         };
-        if !self.cloud_reviewer_permitted(conv, reviewer) { return hold("The reviewer's Full capacity permission or membership changed."); }
+        if !self.cloud_reviewer_permitted(conv, reviewer) { return hold("The reviewer's membership or enabled state changed."); }
         let Some(source) = item.source(events) else { return hold("The original local suggestion changed or was removed."); };
         let action = decision.response.action;
         if action == Action::Hold { return hold(&decision.response.reason); }
@@ -1654,6 +1666,9 @@ impl Engine {
             self.schedule_auto_run_recheck(conv);
             return Ok(());
         }
+        if !self.cloud_reviewer_can_execute(conv, reviewer) {
+            return hold("The reviewer does not have Full capacity permission to run or edit commands.");
+        }
         if crate::cloud_review::invalid_batch(source) { return hold("A malformed local command batch cannot be run by cloud review."); }
         let edited = action == Action::Edit;
         let claim = if edited {
@@ -1675,7 +1690,7 @@ impl Engine {
         let reviewer = reviewer.to_owned();
         let index = item.index;
         (self.spawn)(Box::pin(async move {
-            let eligible = engine.can_recheck_auto_run(&conv) && engine.cloud_reviewer_permitted(&conv, &reviewer)
+            let eligible = engine.can_recheck_auto_run(&conv) && engine.cloud_reviewer_can_execute(&conv, &reviewer)
                 && !engine.local_review_source_off(&conv, &claim.0.sender)
                 && crate::command_workspace(&engine, &conv).ok().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&cwd)
                 && engine.store.load(&conv).is_ok_and(|events| crate::runcmd::recheck_edited_command(&events, &claim.0, index).is_ok())
@@ -3372,7 +3387,6 @@ checking what it would remove (list the folder first), so everything else still 
         if let Ok(events) = self.store.load(&self.conversation) {
             if let Some(note) = crate::cloud_review::accepted_note(&events, reply, |reviewer| {
                 self.config.is_member(reviewer) && !agents::is_local_id(reviewer)
-                    && self.config.access(reviewer) == Access::Unrestricted
                     && !crate::switched::is_off(self.store.dir(), &self.conversation, reviewer)
             }) {
                 if let Ok(event) = self.store.append(&self.conversation, council::CONSILIUM, "system", vec![], &note) {
