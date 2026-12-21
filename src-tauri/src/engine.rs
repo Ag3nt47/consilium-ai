@@ -2591,6 +2591,7 @@ struct RealHost {
     agent_slot_dir: PathBuf,
     agent_slot_limit: usize,
     cloud_review_turn: bool,
+    review_dispatch: bool,
 }
 
 impl RealHost {
@@ -2611,6 +2612,7 @@ impl RealHost {
             agent_slot_limit: engine.agent_slot_limit,
             cloud_review_turn: pending.dispatch_start.is_some_and(|seq| engine.store.load(&pending.conversation)
                 .is_ok_and(|events| crate::cloud_review::invitation_starts_turn(&events, seq))),
+            review_dispatch: false,
         }
     }
 
@@ -2744,12 +2746,17 @@ fn can_recover_cloud_message(local_process: bool, access: Access, workspace: Opt
 }
 
 impl council::Host for RealHost {
+    fn ask_review(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+        let mut host = self.clone();
+        host.review_dispatch = true;
+        host.ask(agent, answer, rounds, events, cancel)
+    }
+
     fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, mut events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
         // Imported offline messages retain their original time but necessarily have later local
         // sequence numbers. Give every AI the same chronological transcript the window shows.
         store::order_chronologically(&mut events);
-        let reviewing = self.cloud_review_turn && events.iter().max_by_key(|e| e.seq)
-            .is_some_and(|e| crate::cloud_review::invitation_for_dispatch(&events, &e.id));
+        let reviewing = self.review_dispatch;
         let conv = self.conversation.as_str();
         // One settings read per answer keeps UI/terminal changes fresh without reparsing
         // council.json separately for access, model, members, grants and isolation.
