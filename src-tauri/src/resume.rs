@@ -100,6 +100,9 @@ pub struct Pending {
     /// An immutable boundary for journal repair. Earlier messages belong to previous turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) dispatch_start: Option<u64>,
+    /// A standby-card activation before normal task ownership/dispatch is recomputed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fallback_activation: Option<String>,
     /// Dispatches already admitted in this turn, including ones that have left the queue.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     recorded_dispatches: HashMap<String, HashSet<String>>,
@@ -113,6 +116,7 @@ impl Pending {
             extra: HashMap::new(), pulled_in: 0,
             dispatches: HashMap::new(),
             dispatch_start: None,
+            fallback_activation: None,
             recorded_dispatches: HashMap::new(),
         }
     }

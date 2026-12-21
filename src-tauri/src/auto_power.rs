@@ -59,6 +59,14 @@ impl Registry {
         !inner.busy.contains_key(id) && inner.owned.remove(id)
     }
 
+    /// Snapshot of automatically owned cards. Actual shutdown rechecks ownership and busy
+    /// state while holding the card's power-state lock.
+    pub(crate) fn owned_ids(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self.inner.lock().unwrap().owned.iter().cloned().collect();
+        ids.sort();
+        ids
+    }
+
     /// Forgets and returns every model Consilium switched on that no answer is using.
     pub fn release_idle(&self) -> Vec<String> {
         let mut guard = self.inner.lock().unwrap();

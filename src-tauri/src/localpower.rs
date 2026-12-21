@@ -13,6 +13,7 @@
 //!   resources, not this one's.
 
 use std::collections::HashMap;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -226,7 +227,7 @@ fn release(power: &mut Power, id: &str) -> Released {
 /// Publishes `id` as on, using the server at `key` and the process its start spawned, if any.
 /// Returns whether it was published (false when its start was cancelled meanwhile), whether the
 /// server is one Consilium started, and a process that must be ended because it was not kept.
-fn promote(id: &str, key: &str, cancel: &AtomicBool) -> (bool, bool, Option<Ending>) {
+fn promote(id: &str, key: &str, cancel: &AtomicBool, fallback: bool) -> (bool, bool, Option<Ending>) {
     with_power(|power| {
         let process = power
             .starting
@@ -258,6 +259,11 @@ fn promote(id: &str, key: &str, cancel: &AtomicBool) -> (bool, bool, Option<Endi
         }
         let owned = server.child.is_some();
         power.members.insert(id.to_string(), key.to_string());
+        if fallback {
+            crate::auto_power::global().claim(id);
+        } else {
+            crate::auto_power::global().release(id);
+        }
         (true, owned, leftover)
     })
 }
@@ -453,7 +459,139 @@ pub(crate) fn top_apps(limit: usize) -> Vec<String> {
 async fn answers(base_url: &str) -> bool {
     let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(3)).build() else { return false };
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    client.get(url).send().await.is_ok_and(|r| r.status().is_success())
+    match client.get(url).send().await {
+        Ok(response) if response.status().is_success() => response.json::<serde_json::Value>().await
+            .is_ok_and(|body| body.get("data").is_some_and(serde_json::Value::is_array)),
+        _ => false,
+    }
+}
+
+/// A slow or nonresponsive listener is not evidence that its address is vacant. Recheck an
+/// existing listener a bounded number of times before reporting it as not ready. Never launch
+/// another server over a socket that is accepting connections.
+async fn existing_server(base_url: &str) -> Result<bool, String> {
+    if answers(base_url).await {
+        return Ok(true);
+    }
+    let url = reqwest::Url::parse(base_url).map_err(|_| "The configured local server address is invalid.")?;
+    let host = url.host_str().ok_or("The configured local server address has no host.")?.trim_matches(['[', ']']);
+    let port = url.port_or_known_default().ok_or("The configured local server address has no port.")?;
+    match tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect((host, port))).await {
+        Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => Ok(false),
+        Ok(Ok(socket)) => {
+            drop(socket);
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if answers(base_url).await {
+                    return Ok(true);
+                }
+            }
+            Err("A server is already listening at the configured address, but its model listing is not responding yet. Consilium left it running; retry when it has recovered.".into())
+        }
+        _ => Err("Consilium could not confirm that the configured server address is free. No new server was started; retry when the address is reachable.".into()),
+    }
+}
+
+const START_DIAGNOSTIC_LIMIT: usize = 8192;
+
+#[derive(Default)]
+struct StartupStderr {
+    // Raw stderr never leaves this in-memory buffer. Dropping the startup capture clears it
+    // and the reader continues draining the child until EOF, preventing a blocked launcher.
+    tail: Mutex<Option<Vec<u8>>>,
+    finished: tokio::sync::Notify,
+}
+
+impl StartupStderr {
+    fn record(&self, bytes: &[u8]) {
+        if let Some(tail) = self.tail.lock().unwrap().as_mut() {
+            let keep = bytes.len().min(START_DIAGNOSTIC_LIMIT);
+            let excess = (tail.len() + keep).saturating_sub(START_DIAGNOSTIC_LIMIT);
+            drop(tail.drain(..excess));
+            tail.extend_from_slice(&bytes[bytes.len() - keep..]);
+        }
+    }
+}
+
+struct StartupCapture(Arc<StartupStderr>);
+
+impl StartupCapture {
+    fn new() -> Self {
+        Self(Arc::new(StartupStderr { tail: Mutex::new(Some(Vec::new())), ..StartupStderr::default() }))
+    }
+
+    fn attach(&self, mut stderr: std::process::ChildStderr) -> std::io::Result<()> {
+        let capture = self.0.clone();
+        let _reader = std::thread::Builder::new().name("local-server-stderr".into()).spawn(move || {
+            let mut bytes = [0; 1024];
+            loop {
+                let n = match stderr.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                capture.record(&bytes[..n]);
+            }
+            capture.finished.notify_one();
+        })?;
+        Ok(())
+    }
+
+    async fn failure(&self) -> StartupFailure {
+        // The direct child may exit before its stderr reader or a descendant closes the pipe.
+        // A short wait captures its final error without waiting for an inherited handle forever.
+        let _ = tokio::time::timeout(Duration::from_millis(200), self.0.finished.notified()).await;
+        let guard = self.0.tail.lock().unwrap();
+        startup_failure(&String::from_utf8_lossy(guard.as_deref().unwrap_or_default()))
+    }
+}
+
+impl Drop for StartupCapture {
+    fn drop(&mut self) {
+        drop(self.0.tail.lock().unwrap().take());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupFailure {
+    AddressInUse,
+    Memory,
+    Permission,
+    Model,
+    Hardware,
+    Unknown,
+}
+
+fn startup_failure(stderr: &str) -> StartupFailure {
+    let text = stderr.to_ascii_lowercase();
+    let contains = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
+    if contains(&["address already in use", "only one usage of each socket address", "eaddrinuse"]) {
+        StartupFailure::AddressInUse
+    } else if contains(&["out of memory", "not enough memory", "insufficient memory", "requires more system memory", "failed to allocate memory"]) {
+        StartupFailure::Memory
+    } else if contains(&["permission denied", "access is denied", "operation not permitted"]) {
+        StartupFailure::Permission
+    } else if contains(&["model not found", "failed to load model", "no such file or directory", "the system cannot find the file specified"]) {
+        StartupFailure::Model
+    } else if contains(&["cuda error", "failed to initialize cuda", "failed to initialize gpu", "unsupported gpu"]) {
+        StartupFailure::Hardware
+    } else {
+        StartupFailure::Unknown
+    }
+}
+
+impl StartupFailure {
+    fn explanation(self) -> &'static str {
+        match self {
+            Self::AddressInUse => "The launcher reported that its server address is already in use.",
+            Self::Memory => "The launcher reported an out-of-memory or allocation failure. Retry after memory becomes available.",
+            Self::Permission => "The launcher reported a permission failure. Check its existing local configuration.",
+            Self::Model => "The launcher reported a missing file or model-load failure. Check the configured model and launcher.",
+            Self::Hardware => "The launcher reported a GPU or runtime initialization failure. Check its local runtime configuration.",
+            Self::Unknown => "The launcher did not report a recognized startup cause.",
+        }
+    }
 }
 
 fn spawn(launcher: &Launcher) -> Result<std::process::Child, String> {
@@ -468,7 +606,7 @@ fn spawn(launcher: &Launcher) -> Result<std::process::Child, String> {
             c
         }
     };
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -547,10 +685,27 @@ fn end(mut child: std::process::Child) {
 /// Switches a local model off. A start in progress is cancelled; the server Consilium started
 /// ends once no card that is on still uses it.
 pub fn turn_off(id: &str) -> PowerReport {
+    turn_off_inner(id, false).expect("manual off is always admitted")
+}
+
+/// Recovery only switches off a still-owned idle model. A manual takeover and a newly busy
+/// worker are checked before changing the card's state, under the same lock as power-on.
+pub(crate) fn turn_off_if_auto_idle(id: &str) -> Option<PowerReport> {
+    turn_off_inner(id, true)
+}
+
+fn turn_off_inner(id: &str, automatic: bool) -> Option<PowerReport> {
     let (cancelled, pending, released) = with_power(|power| {
+        if automatic {
+            if !crate::auto_power::global().release_if_idle(id) {
+                return None;
+            }
+        } else {
+            crate::auto_power::global().release(id);
+        }
         let (cancelled, pending) = cancel_start(power, id);
-        (cancelled, pending, release(power, id))
-    });
+        Some((cancelled, pending, release(power, id)))
+    })?;
     if let Some(pending) = pending {
         pending.finish();
     }
@@ -564,7 +719,7 @@ pub fn turn_off(id: &str) -> PowerReport {
         Released::NotOn if cancelled => "Turned off while it was starting; the server it was starting was stopped.".to_string(),
         Released::NotOn => "It was already off.".to_string(),
     };
-    report(id, "off", Vec::new(), 0, available_mb(), None, Vec::new(), detail)
+    Some(report(id, "off", Vec::new(), 0, available_mb(), None, Vec::new(), detail))
 }
 
 /// Ends every server Consilium started, including ones still starting, before it returns;
@@ -664,14 +819,18 @@ fn poll_pending(id: &str, cancel: &AtomicBool) -> Pending {
 /// deletion and quitting take, so none of them can run between the process's creation and its
 /// ownership. Nothing is spawned when the start was already cancelled or the app is quitting
 /// (`Err(None)`); `Err(Some(_))` is a spawn failure.
-fn spawn_into(power: &mut Power, id: &str, cancel: &AtomicBool, launcher: &Launcher) -> Result<(), Option<String>> {
+fn spawn_into(power: &mut Power, id: &str, cancel: &AtomicBool, launcher: &Launcher, capture: &StartupCapture) -> Result<(), Option<String>> {
     if cancel.load(Ordering::SeqCst) || power.closing {
         return Err(None);
     }
     let Some(start) = power.starting.get_mut(id).filter(|start| start.is(cancel)) else { return Err(None) };
-    let child = spawn(launcher).map_err(Some)?;
+    let mut child = spawn(launcher).map_err(Some)?;
+    let stderr = child.stderr.take();
     let registered = crate::reaper::Registered::new(Some(child.id()));
     start.process = Some((child, registered));
+    if let Some(stderr) = stderr {
+        capture.attach(stderr).map_err(|error| Some(format!("couldn't monitor the model server's startup: {error}")))?;
+    }
     Ok(())
 }
 
@@ -681,18 +840,44 @@ fn split_at_work(servers: Vec<Vec<String>>, at_work: &dyn Fn(&str) -> bool) -> (
     servers.into_iter().partition(|users| users.iter().any(|user| at_work(user)))
 }
 
+fn share_existing_server(id: &str, key: &str, cancel: &AtomicBool, fallback: bool, name: &str, freed: Vec<String>) -> Result<PowerReport, String> {
+    let (published, owned, _) = promote(id, key, cancel, fallback);
+    if !published {
+        return Err(format!("{name} was turned off while it was starting, so it stays off."));
+    }
+    let detail = if owned {
+        "Turned on. It shares the server Consilium started for another local model; that server stops when the last model using it is turned off."
+    } else {
+        "Turned on. Its server was already running, so Consilium will leave it running when turned off."
+    };
+    Ok(report(id, "on", freed, 0, available_mb(), None, Vec::new(), detail.into()))
+}
+
 /// Turns a local model on: frees room if needed, starts its server and waits for it to answer.
 /// With `force`, it starts even when memory still looks short after freeing what it safely can.
 pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
+    turn_on_inner(id, force, false).await
+}
+
+/// Automatic standby must never displace a model the user already switched on.
+/// Claim ownership only if this start actually changes the card from off to on.
+pub(crate) async fn turn_on_for_fallback(id: &str) -> Result<PowerReport, String> {
+    turn_on_inner(id, false, true).await
+}
+
+async fn turn_on_inner(id: &str, force: bool, fallback: bool) -> Result<PowerReport, String> {
     if !controlled(id) {
         return Err("Only local models on this computer have an on/off switch.".into());
-    }
-    if is_on(id) {
-        return Ok(report(id, "on", Vec::new(), 0, available_mb(), None, Vec::new(), "It's already on.".into()));
     }
     let cancel = with_power(|power| {
         if power.closing {
             return Err("Consilium is quitting.".to_string());
+        }
+        if power.members.contains_key(id) {
+            if !fallback {
+                crate::auto_power::global().release(id);
+            }
+            return Ok(None);
         }
         if let Some(start) = power.starting.get(id) {
             return Err(if start.cancel.load(Ordering::SeqCst) {
@@ -703,26 +888,35 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
         }
         let flag = Arc::new(AtomicBool::new(false));
         power.starting.insert(id.to_string(), Starting { cancel: flag.clone(), process: None });
-        Ok(flag)
+        Ok(Some(flag))
     })?;
+    let Some(cancel) = cancel else {
+        return Ok(report(id, "on", Vec::new(), 0, available_mb(), None, Vec::new(), "It's already on.".into()));
+    };
     let _guard = StartingGuard(id.to_string(), cancel.clone());
     let entry = crate::customai::entry(id).ok_or("unknown local model")?;
     let base_url = entry.base_url.clone();
     let key = endpoint_key(&base_url);
     let cancelled_note = || format!("{} was turned off while it was starting, so it stays off.", entry.name);
 
-    // A server already answering at this address: share it.
-    if answers(&base_url).await {
-        let (published, owned, _) = promote(id, &key, &cancel);
-        if !published {
-            return Err(cancelled_note());
+    // An answering shared server may still need to load this model. Automatic standby
+    // must have room even in that case, since loading it could otherwise evict another model.
+    if fallback {
+        let need = need_mb(launcher_for(id).as_ref());
+        let avail = available_mb();
+        if avail < need {
+            return Ok(report(id, "off", Vec::new(), need, avail, Some(need - avail), Vec::new(), format!(
+                "{} needs about {:.1} GB of free memory and {:.1} GB is free. Automatic standby leaves other models on.",
+                entry.name, need as f64 / 1024.0, avail as f64 / 1024.0,
+            )));
         }
-        let detail = if owned {
-            "Turned on. It shares the server Consilium started for another local model; that server stops when the last model using it is turned off."
-        } else {
-            "Turned on. Its server was already running, so Consilium will leave it running when turned off."
-        };
-        return Ok(report(id, "on", Vec::new(), 0, available_mb(), None, Vec::new(), detail.into()));
+    }
+    // A healthy existing server is shared. An occupied but temporarily slow address must
+    // never trigger a duplicate launcher; only a confirmed vacant socket can be started.
+    let existing = existing_server(&base_url).await;
+    if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
+    if existing? {
+        return share_existing_server(id, &key, &cancel, fallback, &entry.name, Vec::new());
     }
 
     let launcher = launcher_for(id).ok_or_else(|| {
@@ -733,7 +927,7 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
     // Make room: stop the other local model servers Consilium started.
     let mut freed = Vec::new();
     let mut avail = available_mb();
-    if avail < need {
+    if avail < need && !fallback {
         let others: Vec<Vec<String>> = with_power(|power| {
             power.servers.iter().filter(|(k, s)| **k != key && s.child.is_some()).map(|(_, s)| s.users.clone()).collect()
         });
@@ -768,9 +962,17 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
         )));
     }
 
+    // Memory admission may take seconds. Recheck that nobody started an existing listener
+    // meanwhile, before spawning anything ourselves.
+    let existing = existing_server(&base_url).await;
+    if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
+    if existing? {
+        return share_existing_server(id, &key, &cancel, fallback, &entry.name, freed);
+    }
+    let capture = StartupCapture::new();
     // From here the process lives in this start's entry, where Turn Off, deletion and quitting
     // can end it synchronously; this task only polls it.
-    match with_power(|power| spawn_into(power, id, &cancel, &launcher)) {
+    match with_power(|power| spawn_into(power, id, &cancel, &launcher, &capture)) {
         Ok(()) => {}
         Err(Some(error)) => return Err(error),
         Err(None) => return Err(cancelled_note()),
@@ -778,6 +980,9 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
     let deadline = std::time::Instant::now() + START_TIMEOUT;
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
+        // A listing may be from an external server that won a bind race. Inspect the owned
+        // launcher after the request so an already-exited child cannot be published as its owner.
+        let ready = answers(&base_url).await;
         match poll_pending(id, &cancel) {
             Pending::Cancelled(child) => {
                 if let Some(child) = child {
@@ -787,19 +992,30 @@ pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
             }
             Pending::Exited(status, child) => {
                 child.in_background();
-                return Err(format!("{}'s server stopped while starting ({status}). It may not have enough memory.", entry.name));
+                let cause = capture.failure().await;
+                if cause == StartupFailure::AddressInUse {
+                    // Another process may have bound the address between our final socket
+                    // check and spawn. Adopt only a genuinely answering shared endpoint.
+                    let existing = existing_server(&base_url).await;
+                    if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
+                    if matches!(existing, Ok(true)) {
+                        return share_existing_server(id, &key, &cancel, fallback, &entry.name, freed);
+                    }
+                }
+                return Err(format!("{}'s server stopped while starting ({status}). {}", entry.name, cause.explanation()));
             }
+            Pending::Running if ready => break,
             Pending::Running => {}
-        }
-        if answers(&base_url).await {
-            break;
         }
         if std::time::Instant::now() > deadline {
             // The guard ends the process this start still owns.
-            return Err(format!("{}'s server didn't answer within {} s, so it was stopped again.", entry.name, START_TIMEOUT.as_secs()));
+            let cause = capture.failure().await;
+            let mut why = format!("{}'s server didn't answer within {} s, so it was stopped again.", entry.name, START_TIMEOUT.as_secs());
+            if cause != StartupFailure::Unknown { why.push(' '); why.push_str(cause.explanation()); }
+            return Err(why);
         }
     }
-    let (published, _, leftover) = promote(id, &key, &cancel);
+    let (published, _, leftover) = promote(id, &key, &cancel, fallback);
     if let Some(extra) = leftover {
         extra.in_background();
     }
@@ -843,6 +1059,80 @@ pub fn status_note(name: &str, result: &Result<PowerReport, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_failures_classify_evidence_without_exposing_stderr() {
+        assert_eq!(startup_failure("Error: listen tcp 127.0.0.1:11434: bind: Only one usage of each socket address is normally permitted."), StartupFailure::AddressInUse);
+        assert_eq!(startup_failure("model requires more system memory than is available"), StartupFailure::Memory);
+        assert_eq!(startup_failure("GPU initialized; worker killed"), StartupFailure::Unknown);
+        assert_eq!(startup_failure("failed to load model: private path"), StartupFailure::Model);
+        assert_eq!(startup_failure("Error: Access is denied"), StartupFailure::Permission);
+        assert!(!StartupFailure::Model.explanation().contains("private path"));
+        assert!(!StartupFailure::Unknown.explanation().contains("memory"));
+    }
+
+    #[tokio::test]
+    async fn startup_stderr_is_bounded_and_discarded_when_start_finishes() {
+        let capture = StartupCapture::new();
+        let inner = capture.0.clone();
+        inner.record(&vec![b'x'; START_DIAGNOSTIC_LIMIT * 2]);
+        inner.record(b"\nError: address already in use\n");
+        assert_eq!(inner.tail.lock().unwrap().as_ref().unwrap().len(), START_DIAGNOSTIC_LIMIT);
+        inner.finished.notify_one();
+        assert_eq!(capture.failure().await, StartupFailure::AddressInUse);
+        drop(capture);
+        inner.record(b"later server output");
+        assert!(inner.tail.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_existing_listener_is_rechecked_and_never_treated_as_vacant() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}/v1");
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = requests.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let observed = observed.clone();
+                tokio::spawn(async move {
+                    let mut input = [0; 2048];
+                    if !matches!(stream.read(&mut input).await, Ok(n) if n > 0) { return; }
+                    let count = observed.fetch_add(1, Ordering::SeqCst);
+                    let status = if count == 0 { "503 Service Unavailable" } else { "200 OK" };
+                    let body = r#"{"data":[]}"#;
+                    let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        assert!(existing_server(&base).await.unwrap());
+        assert!(requests.load(Ordering::SeqCst) >= 2, "existing listener is probed again");
+        server.abort();
+        let _ = server.await;
+        assert!(!existing_server(&base).await.unwrap(), "a refused local connection is vacant");
+    }
+
+    #[tokio::test]
+    async fn an_occupied_but_unready_address_never_admits_a_launcher() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut input = [0; 2048];
+                    if matches!(stream.read(&mut input).await, Ok(n) if n > 0) {
+                        let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+        let error = existing_server(&base).await.unwrap_err();
+        assert!(error.contains("already listening"));
+        server.abort();
+    }
 
     #[test]
     fn launcher_scripts_report_their_port_and_weights() {
@@ -898,9 +1188,28 @@ mod tests {
     }
 
     #[test]
+    fn fallback_ownership_is_only_released_while_still_automatic_and_idle() {
+        let id = "fallback-ownership-fixture";
+        let flag = AtomicBool::new(false);
+        let (published, _, _) = promote(id, "loopback:65009", &flag, true);
+        assert!(published && crate::auto_power::global().owns(id));
+        let busy = crate::auto_power::global().busy(id);
+        assert!(turn_off_if_auto_idle(id).is_none());
+        assert!(is_on(id));
+        drop(busy);
+        // A manual on-card promotion transfers ownership away from automatic recovery.
+        let (published, _, _) = promote(id, "loopback:65009", &flag, false);
+        assert!(published && !crate::auto_power::global().owns(id));
+        assert!(turn_off_if_auto_idle(id).is_none());
+        assert!(is_on(id));
+        turn_off(id);
+        assert!(!is_on(id));
+    }
+
+    #[test]
     fn a_cancelled_start_never_publishes_and_hands_its_process_back() {
         let flag = AtomicBool::new(true);
-        let (published, _, leftover) = promote("qwen-test-cancelled", "loopback:65001", &flag);
+        let (published, _, leftover) = promote("qwen-test-cancelled", "loopback:65001", &flag, false);
         assert!(!published && leftover.is_none());
         assert!(!is_on("qwen-test-cancelled"));
     }
@@ -913,7 +1222,7 @@ mod tests {
         let r = turn_off(id);
         assert!(flag.load(Ordering::SeqCst), "the start must see the cancel");
         assert!(r.detail.contains("while it was starting"));
-        let (published, _, _) = promote(id, "loopback:65002", &flag);
+        let (published, _, _) = promote(id, "loopback:65002", &flag, false);
         assert!(!published && !is_on(id));
         with_power(|p| p.starting.remove(id));
     }
@@ -998,7 +1307,7 @@ mod tests {
             turn_off(id);
             assert!(!group_alive(pgid), "Turn Off must end the starting server before it returns");
             assert!(matches!(poll_pending(id, &cancel), Pending::Cancelled(None)));
-            let (published, _, leftover) = promote(id, "loopback:65005", &cancel);
+            let (published, _, leftover) = promote(id, "loopback:65005", &cancel, false);
             assert!(!published && leftover.is_none() && !is_on(id));
             with_power(|p| p.starting.remove(id));
         }
@@ -1110,7 +1419,7 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            assert!(matches!(spawn_into(&mut power, "qwen-test-late", &cancel, &Launcher::Program(script)), Err(None)));
+            assert!(matches!(spawn_into(&mut power, "qwen-test-late", &cancel, &Launcher::Program(script), &StartupCapture::new()), Err(None)));
             std::thread::sleep(Duration::from_millis(300));
             assert!(!marker.exists(), "nothing may be spawned after quitting drained the starts");
             assert!(power.starting["qwen-test-late"].process.is_none());
@@ -1130,7 +1439,7 @@ mod tests {
                 std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
                 std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            spawn_into(&mut power, "qwen-test-owned", &cancel, &Launcher::Program(script.clone())).unwrap();
+            spawn_into(&mut power, "qwen-test-owned", &cancel, &Launcher::Program(script.clone()), &StartupCapture::new()).unwrap();
             let children = drain_for_exit(&mut power);
             assert_eq!(children.len(), 1);
             let pgid = children[0].id();

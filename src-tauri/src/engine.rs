@@ -1123,6 +1123,7 @@ impl Engine {
         let council = Council::new_with_allowance(
             turn, self.store.clone(), self.bench.clone(), host, token.clone(),
             pending.after, (pending.extra.clone(), pending.pulled_in), pending.dispatches.clone(),
+            pending.fallback_activation.clone(),
         );
         let live = Running {
             turn: pending.turn.clone(),
@@ -1391,6 +1392,92 @@ impl Engine {
         self.auto_continue_once(conv);
     }
 
+    /// Select a ranked dormant card only when the normal automatic task dispatch has no
+    /// ready owner. Keep the activation in the same durable turn journal as normal answers.
+    fn prepare_idle_fallback(self: &Arc<Self>, conv: &str, events: &[Event], board: &crate::tasks::Board) -> Result<bool, String> {
+        let config = self.config.get();
+        let priority = config.local_ai_priority();
+        if priority.is_empty() {
+            return Ok(false);
+        }
+        let now = store::now_ms();
+        let ready = self.ready_task_owners(conv);
+        let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &ready, now);
+        if !crate::task_balance::new_work_owners(&ready, &capacity, &priority).is_empty() {
+            return Ok(false);
+        }
+        let mut local = crate::autocontinue::local_board(board, &config.members, &prompt::here_slug());
+        // A durable wait or explicit Stop is the user's boundary, even if this task remains open.
+        local.tasks.retain(|task| task.owner.as_deref().is_none_or(|owner| {
+            !crate::switched::is_chat_off(self.store.dir(), conv, owner) && !self.store.is_waiting(conv, owner)
+        }));
+        if !local.tasks.iter().any(|task| matches!(task.status, crate::tasks::Status::Todo | crate::tasks::Status::Doing)) {
+            return Ok(false);
+        }
+        let events = crate::autocontinue::local_events(events, &config.members);
+        let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
+        let started = self.data.join("run-started");
+        let pending = auto_run && crate::autocontinue::pending_boxes(&events, now, |id, i| {
+            crate::runcmd::was_started(&started, conv, id, i) && !crate::runcmd::is_running(id, i)
+        });
+        let decision = if auto_run {
+            crate::autocontinue::decide_with_fresh_requests(&events, &local, pending)
+        } else {
+            crate::autocontinue::decide_with(&events, &local, false, pending)
+        };
+        // Do not substitute standby activation for an approval receipt or a pending command.
+        match decision {
+            crate::autocontinue::Decision::Continue(note) if note.starts_with("Auto-continue (round ") => {}
+            crate::autocontinue::Decision::Recheck => {
+                self.recheck_auto_continue(conv);
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        }
+        let probe = Pending::new(conv, vec![], 1);
+        let host = (self.make_host)(self, &probe);
+        let blocked = council::policy_blocks(&events);
+        let mut deferred = false;
+        let candidate = priority.iter().find(|id| {
+            if !config.members.contains(id) || blocked.contains(*id)
+                || crate::switched::is_chat_off(self.store.dir(), conv, id)
+                || self.store.is_waiting(conv, id)
+                || !host.local_powered_off(id)
+                || !host.resolve_agent(id).is_some_and(|a| agents::is_local(a) && host.installed(a)) {
+                return false;
+            }
+            if self.bench.until(id, now).is_some() || self.bench.local_unavailable_until(id, now).is_some() {
+                deferred = true;
+                return false;
+            }
+            true
+        });
+        let Some(id) = candidate else {
+            if deferred { self.recheck_auto_continue(conv); }
+            return Ok(deferred);
+        };
+        let mut running = self.running.lock().unwrap();
+        if running.contains_key(conv) { return Ok(false); }
+        let Some(lock) = self.store.try_turn_lock(conv) else { return Ok(false); };
+        let through = events.last().map_or(0, |event| event.seq);
+        let latest = self.config.get();
+        if self.store.last_seq(conv) != through || !latest.auto_continue || self.store.meta(conv).is_err()
+            || !latest.members.contains(id) || !latest.local_ai_priority().contains(id)
+            || crate::switched::is_chat_off(self.store.dir(), conv, id) {
+            return Ok(false);
+        }
+        let name = host.resolve_agent(id).map_or(id.as_str(), |a| a.name);
+        let note = format!("Consilium is preparing ranked fallback {name} so pending tasks can continue.");
+        let event = self.store.append(conv, council::CONSILIUM, "system", vec![], &note)?;
+        self.ui.event(&event);
+        let mut pending = Pending::new(conv, vec![id.clone()], 1);
+        pending.after = Some(event.seq);
+        pending.dispatch_start = Some(event.seq);
+        pending.fallback_activation = Some(id.clone());
+        self.begin(&mut running, pending, Arc::new(lock), event.seq)?;
+        Ok(true)
+    }
+
     fn auto_continue_once(self: &Arc<Self>, conv: &str) {
         if self.running_here(conv) {
             return;
@@ -1447,6 +1534,13 @@ impl Engine {
         // the usual owner/tier filter removes them. Only the invited cloud member can decide.
         if auto_run && self.review_local_items(conv, &events, &members) {
             return;
+        }
+        if ranked && members.is_empty() {
+            match self.prepare_idle_fallback(conv, &events, &board) {
+                Ok(true) => return,
+                Ok(false) => {},
+                Err(error) => { eprintln!("local fallback: {error}"); self.recheck_auto_continue(conv); return; }
+            }
         }
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
@@ -4876,6 +4970,10 @@ mod tests {
         // Await the old owner's actual late decision. Merely observing its idle notification
         // would be too early, since that notification runs before attempting late catch-up.
         tokio::time::timeout(Duration::from_secs(5), first_task).await.unwrap().unwrap();
+        // The old owner must never begin a successor here. The replacement's legitimate
+        // stopped-cursor retirement can still hold its own turn lease after its idle signal.
+        assert!(!app.running_here(&conversation));
+        until_scoped_replies_settled(&app, &conversation, &[]).await;
         assert!(!app.busy(&conversation));
         assert!(!app.journal.has_pending(&conversation));
         let events = app.store.load(&conversation).unwrap();
