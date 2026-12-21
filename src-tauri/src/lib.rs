@@ -607,6 +607,17 @@ fn set_ai_on(state: State<AppState>, conversation: String, agent: String, on: bo
     Ok(off)
 }
 
+/// A host-specific per-chat switch request, acknowledged only by its originating computer.
+#[tauri::command]
+fn set_linked_ai_on(conversation: String, peer_node: String, agent: String, on: bool) -> Result<(), String> {
+    peer_sync::set_linked_ai_on(&conversation, &peer_node, &agent, on)
+}
+
+#[tauri::command]
+fn linked_ai_switches(conversation: String) -> Vec<peer_sync::LinkedSwitchState> {
+    peer_sync::linked_ai_switches(&conversation)
+}
+
 /// "Auto-run this chat" on or off for one conversation (after the warning). A note tells the AIs.
 #[tauri::command]
 fn set_chat_auto_run(state: State<AppState>, conversation: String, on: bool) -> Result<bool, String> {
@@ -3263,6 +3274,8 @@ pub fn run() {
             set_reset_forecast,
             set_auto_continue,
             set_ai_on,
+            set_linked_ai_on,
+            linked_ai_switches,
             set_chat_auto_run,
             chat_auto_run,
             recheck_chat_auto_run,

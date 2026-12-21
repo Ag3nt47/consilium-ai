@@ -965,23 +965,22 @@ impl Engine {
         let members = self.config.get().members;
         let mut ready = self.automatic_members(conversation, &members);
         if let Some(link) = crate::link_handle() {
+            let shared_off = crate::switched::shared_off(self.store.dir(), conversation);
             for peer in link.status().peers.into_iter().filter(|peer| peer.connected) {
                 let computer = link.peer_name(&peer.node_id);
                 ready.extend(
                     peer.handshake
                         .into_iter()
-                        .filter(|ai| ai.side == "there")
+                        .filter(|ai| ai.side == "there" && crate::peer_sync::linked_ai_enabled(conversation, &peer.node_id, &ai.ai)
+                            .unwrap_or_else(|| !shared_off.contains(&ai.ai)))
                         .map(move |ai| crate::prompt::handle(&ai.ai, &computer).trim_start_matches('@').to_string()),
                 );
             }
         }
+        // Local physical power and host-only stops were checked for local candidates above;
+        // a similarly named model on a different computer has a separate state.
         let mut seen = HashSet::new();
-        ready.retain(|owner| {
-            seen.insert(owner.clone())
-                && crate::tasks::owner_agent(owner).is_some_and(|agent| {
-                    !crate::switched::is_off(self.store.dir(), conversation, agent)
-                })
-        });
+        ready.retain(|owner| seen.insert(owner.clone()) && crate::tasks::owner_agent(owner).is_some());
         ready
     }
 
@@ -2557,20 +2556,29 @@ don't repeat changes that are already made.",
             return Err("unknown conversation".into());
         }
         if crate::agents::by_id(agent).is_none() {
-            return Err("unknown AI".into());
+            crate::peer_sync::switch_observed_ai(conversation, agent, on)?;
+            return Ok(self.switched_off(conversation));
         }
-        let now_off = crate::switched::set(self.store.dir(), conversation, agent, on)?;
-        if !on {
-            // Switching it off also ends what it is doing now in this chat (its CLI or its local
-            // model's request), not only its next turns.
-            let council = self.running.lock().unwrap().get(conversation).map(|r| r.council.clone());
-            if let Some(c) = council {
-                c.stop_agent(agent);
-            }
-        }
+        let now_off = self.apply_chat_switch(conversation, agent, on)?;
         crate::peer_sync::share_switched(conversation, agent, on);
-        if on { self.schedule_auto_run_recheck(conversation); }
         Ok(now_off)
+    }
+
+    /// Applies a local or authenticated linked per-chat switch without echoing it back over Link.
+    pub(crate) fn apply_chat_switch(self: &Arc<Self>, conversation: &str, agent: &str, on: bool) -> Result<Vec<String>, String> {
+        let now_off = crate::switched::set_local(self.store.dir(), conversation, agent, on)?;
+        self.chat_switch_changed(conversation, agent, on);
+        Ok(now_off)
+    }
+
+    pub(crate) fn chat_switch_changed(self: &Arc<Self>, conversation: &str, agent: &str, on: bool) {
+        if on {
+            self.schedule_auto_run_recheck(conversation);
+        } else {
+            // End the live request in this chat as well as blocking all future dispatches.
+            let council = self.running.lock().unwrap().get(conversation).map(|r| r.council.clone());
+            if let Some(c) = council { c.stop_agent(agent); }
+        }
     }
 
     /// A note from Consilium itself, which the human and the AIs see.
@@ -2606,6 +2614,9 @@ don't repeat changes that are already made.",
                 .map(|(k, r)| (k.clone(), r.turn.clone(), r.started, r.council.clone(), r.cursor.clone()))
                 .collect();
             for (conv, turn, started, council, cursor) in &here {
+                for agent in crate::switched::off(self.store.dir(), conv) {
+                    council.stop_agent(&agent);
+                }
                 if self.store.take_stop_request(conv, *started) {
                     // A retained Stop lease may wait for storage. Keep watching other turns.
                     let (engine, conv, turn) = (self.clone(), conv.clone(), turn.clone());
@@ -6778,6 +6789,27 @@ mod tests {
         assert!(turn_table_free, "the send held the turn table while waiting for disk");
         assert!(app.mine.lock().unwrap().contains(&event.id));
         assert!(app.sent_elsewhere(&conv, 0).0.is_empty(), "a local send was treated as external");
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn imported_chat_stop_cancels_the_live_answer() {
+        let dir = std::env::temp_dir().join(format!("consilium-linked-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        let gate = GateEcho::new();
+        let app = manual_echo_engine(&dir, gate.clone());
+        let conv = app.store.create("linked stop").unwrap().id;
+        app.send(&conv, "@gpt answer", vec!["gpt".into()], 1).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
+        // The peer-sync receiver saves the per-chat switch before notifying the running engine.
+        crate::switched::set(app.store.dir(), &conv, "gpt", false).unwrap();
+        app.chat_switch_changed(&conv, "gpt", false);
+        gate.release.notify_one();
+        until_idle(&[&app], &conv).await;
+        assert!(!app.store.load(&conv).unwrap().iter().any(|event| event.sender == "gpt" && event.kind == "message"));
+        assert!(crate::switched::is_chat_off(app.store.dir(), &conv, "gpt"));
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
     }
