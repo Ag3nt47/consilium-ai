@@ -350,7 +350,7 @@ fn failed_attempt_file(dir: &Path, kind: Kind, path: &Path) -> PathBuf {
 fn install_key(path: &Path) -> String {
     use sha2::{Digest, Sha256};
     let path = canonical(path).unwrap_or_else(|| path.to_path_buf());
-    format!("{:x}", Sha256::digest(path.to_string_lossy().as_bytes()))
+    crate::watchdog::hex_encode(&Sha256::digest(path.as_os_str().as_encoded_bytes()))
 }
 
 fn failure_recent(
