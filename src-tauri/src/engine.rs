@@ -4947,6 +4947,10 @@ mod tests {
         // Await the old owner's actual late decision. Merely observing its idle notification
         // would be too early, since that notification runs before attempting late catch-up.
         tokio::time::timeout(Duration::from_secs(5), first_task).await.unwrap().unwrap();
+        // The old owner must never begin a successor here. The replacement's legitimate
+        // stopped-cursor retirement can still hold its own turn lease after its idle signal.
+        assert!(!app.running_here(&conversation));
+        until_scoped_replies_settled(&app, &conversation, &[]).await;
         assert!(!app.busy(&conversation));
         assert!(!app.journal.has_pending(&conversation));
         let events = app.store.load(&conversation).unwrap();
