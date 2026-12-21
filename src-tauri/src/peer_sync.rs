@@ -143,6 +143,11 @@ struct Mirrors {
     /// state survives restart; only the destination's authenticated receipt can confirm it.
     #[serde(default)]
     linked_switches: HashMap<String, Vec<LinkedSwitchState>>,
+    /// Exact, short-lived review grants from a mirror's authenticated conversation owner.
+    #[serde(default)]
+    owner_review_permits: HashMap<String, Vec<OwnerReviewPermit>>,
+    #[serde(default)]
+    owner_review_cutoffs: HashMap<String, OwnerReviewCutoff>,
 }
 
 const LINKED_SWITCH_KIND: &str = "linked_ai_switch_v1";
@@ -288,6 +293,7 @@ pub struct Sync {
     relay_recovery: OnceLock<RelayRecovery>,
     wake: OnceLock<Wake>,
     owner_approval: OnceLock<OwnerApproval>,
+    owner_review: OnceLock<OwnerReview>,
     switch_changed: OnceLock<SwitchChanged>,
     switch_member: OnceLock<SwitchMember>,
     switch_send: Mutex<()>,
@@ -338,6 +344,8 @@ pub struct PeerResourceReport {
     request_id: Option<String>,
     /// Credential-free local model routes learned from this authenticated peer packet.
     model_capabilities: Vec<crate::customai::ModelCapability>,
+    /// Local classification is independent of the optional provider model name.
+    local_review_agents: Vec<String>,
     voice_capabilities: Vec<crate::voice_packs::VoiceProfile>,
 }
 
@@ -376,6 +384,8 @@ const RETRACT_KIND: &str = "retract";
 const AUTO_APPROVAL_KIND: &str = "auto_approval_v1";
 const AUTO_APPROVAL_REQUEST_KIND: &str = "auto_approval_request_v1";
 const CLOUD_REVIEW_OUTCOME_KIND: &str = "cloud_review_outcome_v1";
+const LOCAL_REVIEW_INTENT_KIND: &str = "local_review_intent_v1";
+const LOCAL_REVIEW_REVOKE_KIND: &str = "local_review_revoke_v1";
 pub(crate) const PEER_CLOUD_REVIEW_OUTCOME: &str = "Peer cloud review outcome: ";
 const APPROVAL_INTENT_MAX_AGE_MS: u64 = 120_000;
 const MAX_APPROVAL_REFS: usize = 1024;
@@ -395,6 +405,35 @@ struct OwnerApprovalSnapshot {
     updated: u64,
     retracted: HashSet<String>,
     requests: Vec<crate::autocontinue::RemoteApprovalRequest>,
+    reviews: Vec<RemoteReviewItem>,
+}
+
+#[derive(Clone)]
+struct RemoteReviewItem {
+    item: crate::cloud_review::Item,
+    ts: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct OwnerReviewIntent {
+    item: crate::cloud_review::Item,
+    issued_ms: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct OwnerReviewPermit {
+    item: crate::cloud_review::Item,
+    owner: String,
+    pairing: String,
+    issued_ms: u64,
+    expires_ms: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct OwnerReviewCutoff {
+    owner: String,
+    pairing: String,
+    issued_ms: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -421,6 +460,42 @@ fn review_quote(event: &Event, kind: crate::cloud_review::Kind, index: usize) ->
             crate::runcmd::closed_shell_box(&block).then(|| format!("{}\n{}", block.lang, block.code))
         }
     }
+}
+
+fn remote_review_candidates(events: &[Event], requests: &[crate::autocontinue::RemoteApprovalRequest], now: u64) -> Vec<RemoteReviewItem> {
+    use crate::cloud_review::{Item, Kind, MAX_AGE, MAX_PROPOSAL};
+    let proofs: Vec<_> = events.iter().filter_map(peer_cloud_review_proof).collect();
+    let mut requests_by_source = HashMap::<&str, Vec<_>>::new();
+    for request in requests { requests_by_source.entry(&request.source).or_default().push(request); }
+    let cutoff = now.saturating_sub(MAX_AGE);
+    let mut candidates = Vec::new();
+    for event in events.iter().filter(|event| event.via.is_some() && event.ts >= cutoff
+        && event.sender != "human" && event.sender != crate::council::CONSILIUM
+        && matches!(event.kind.as_str(), "message" | "error")) {
+        let Some(source) = event.source_event.as_ref().filter(|source| source_parts(source).is_some()) else { continue };
+        let asks = requests_by_source.get(source.as_str());
+        let blocks = if event.kind == "message" && event.text.contains("```") { crate::runcmd::fenced_blocks(&event.text) } else { vec![] };
+        if asks.is_none() && blocks.is_empty() { continue; }
+        let mut original = event.clone();
+        original.requests = crate::store::requests_in(&original.text);
+        let digest = crate::cloud_review::source_digest(&original);
+        let make_item = |index, kind| Item { event_id: source.clone(), index, kind, digest: digest.clone(), sender: event.sender.clone() };
+        for request in asks.into_iter().flatten() {
+            if review_quote(event, Kind::Request, request.index).is_some_and(|quote| quote.len() <= MAX_PROPOSAL) {
+                candidates.push(RemoteReviewItem { item: make_item(request.index, Kind::Request), ts: event.ts });
+            }
+        }
+        let Some((_, source_id)) = source_parts(source) else { continue };
+        for (index, block) in blocks.into_iter().enumerate() {
+            if !crate::runcmd::closed_shell_box(&block) || block.code.len() > MAX_PROPOSAL { continue; }
+            let item = make_item(index, Kind::Command);
+            let quote = format!("{}\n{}", block.lang, block.code);
+            if proofs.iter().any(|proof| proof.receipt.item == item && proof.quote == quote)
+                || crate::runcmd::handled(events, &event.id, index) || crate::runcmd::handled(events, source_id, index) { continue; }
+            candidates.push(RemoteReviewItem { item, ts: event.ts });
+        }
+    }
+    candidates
 }
 
 /// Imported cloud-review notes are evidence only. The originating node must match the
@@ -653,6 +728,7 @@ type RelayRecovery = Box<dyn Fn(&Event) -> Result<(), String> + Send + std::mark
 /// (conversation, the event, whether they may start a turn of their own). See `Engine::from_linked`.
 type Wake = Box<dyn Fn(&str, &Event, &dyn Fn() -> bool) + Send + std::marker::Sync>;
 type OwnerApproval = Box<dyn Fn(&str, &[(String, usize)]) + Send + std::marker::Sync>;
+type OwnerReview = Box<dyn Fn(&str, &crate::cloud_review::Item) + Send + std::marker::Sync>;
 type SwitchChanged = Box<dyn Fn(&str, &str, bool) + Send + std::marker::Sync>;
 type SwitchMember = Box<dyn Fn(&str) -> bool + Send + std::marker::Sync>;
 type BoardChange = Box<dyn Fn() + Send + std::marker::Sync>;
@@ -689,6 +765,7 @@ impl Sync {
             relay_recovery: OnceLock::new(),
             wake: OnceLock::new(),
             owner_approval: OnceLock::new(),
+            owner_review: OnceLock::new(),
             switch_changed: OnceLock::new(),
             switch_member: OnceLock::new(),
             switch_send: Mutex::new(()),
@@ -1665,6 +1742,9 @@ impl Sync {
                 .and_then(Value::as_array).into_iter().flatten()
                 .filter_map(|value| serde_json::from_value(value.clone()).ok())
                 .filter(valid_model_capability).take(16).collect();
+            let local_review_agents = packet.payload.get("local_review_agents").and_then(Value::as_array)
+                .into_iter().flatten().filter_map(Value::as_str).filter(|agent| *agent != "human" && peer_sender(agent))
+                .take(32).map(str::to_owned).collect();
             let mut seen_voice_ids = HashSet::new();
             let voice_capabilities = packet.payload.get("voice_capabilities")
                 .and_then(Value::as_array).into_iter().flatten()
@@ -1676,6 +1756,7 @@ impl Sync {
                 supports_request_id: correlation.is_some(),
                 request_id: correlation.and_then(Value::as_str).map(str::to_owned),
                 model_capabilities,
+                local_review_agents,
                 voice_capabilities,
             });
         }
@@ -2127,6 +2208,7 @@ impl Sync {
             "kind": "resources",
             "resource_request_id": request_id,
             "model_capabilities": crate::customai::local_model_capabilities(),
+            "local_review_agents": crate::agents::all().into_iter().filter(|agent| crate::agents::is_local(agent)).map(|agent| agent.id).collect::<Vec<_>>(),
             "voice_capabilities": crate::voice_packs::local_voice_capabilities(),
             "to": [],
             "text": serialized,
@@ -2854,9 +2936,7 @@ impl Sync {
         if self.is_mirror(conversation) || !crate::auto_run::is_on(self.store.dir(), conversation) { return None; }
         let me = self.me.lock().unwrap().clone();
         if me.is_empty() { return None; }
-        let local_models: HashSet<String> = self.resources.lock().unwrap().get(peer)
-            .map(|report| report.model_capabilities.iter().map(|model| model.agent.clone()).collect())
-            .unwrap_or_default();
+        let local_models = self.peer_local_review_agents(peer);
         let refs: Vec<_> = requests.iter().filter(|request| request.fresh_and_ready(now)
             && !local_models.contains(&request.sender)
             && source_parts(&request.source).is_some_and(|(node, _)| node == peer))
@@ -2867,6 +2947,120 @@ impl Sync {
             "sender": crate::council::CONSILIUM, "kind": AUTO_APPROVAL_REQUEST_KIND,
             "text": serde_json::to_string(&refs).ok()?,
         }))
+    }
+
+    fn peer_local_review_agents(&self, peer: &str) -> HashSet<String> {
+        self.resources.lock().unwrap().get(peer).map(|report| report.model_capabilities.iter()
+            .map(|model| model.agent.clone()).chain(report.local_review_agents.iter().cloned()).collect()).unwrap_or_default()
+    }
+
+    fn owner_review_packet(&self, conversation: &str, peer: &str, reviews: &[RemoteReviewItem], now: u64, cursor: usize) -> Option<Value> {
+        if self.is_mirror(conversation) || !crate::auto_run::is_on(self.store.dir(), conversation)
+            || self.linked_switch_origin(conversation, peer).is_none() { return None; }
+        let me = self.me.lock().unwrap().clone();
+        if me.is_empty() { return None; }
+        let local = self.peer_local_review_agents(peer);
+        let eligible: Vec<_> = reviews.iter().filter(|candidate| local.contains(&candidate.item.sender)
+            && source_parts(&candidate.item.event_id).is_some_and(|(node, _)| node == peer)
+            && (crate::autocontinue::AUTO_RUN_DELAY_SECS * 1000..crate::cloud_review::MAX_AGE).contains(&now.saturating_sub(candidate.ts)))
+            .collect();
+        let selected = eligible.get(cursor.checked_rem(eligible.len())?)?;
+        let intent = OwnerReviewIntent { item: selected.item.clone(), issued_ms: now };
+        Some(serde_json::json!({"conversation": conversation, "owner": me, "title": "", "id": uuid::Uuid::new_v4().to_string(),
+            "sender": crate::council::CONSILIUM, "kind": LOCAL_REVIEW_INTENT_KIND,
+            "text": serde_json::to_string(&intent).ok()? }))
+    }
+
+    fn take_owner_review(&self, packet: &PeerPacket, shared: Shared, pairing: &str, is_local: impl Fn(&str) -> bool) -> Result<Option<Event>, String> {
+        use crate::cloud_review::{Kind, MAX_AGE, MAX_PROPOSAL};
+        if shared.owner.as_deref() != Some(packet.node_id.as_str()) || shared.sender != crate::council::CONSILIUM
+            || !crate::store::valid_id(&shared.conversation) || !shared.attachments.is_empty() || shared.text.len() > 4096 { return Ok(None); }
+        let Ok(intent) = serde_json::from_str::<OwnerReviewIntent>(&shared.text) else { return Ok(None) };
+        let now = crate::store::now_ms();
+        if intent.issued_ms > now.saturating_add(30_000) || now.saturating_sub(intent.issued_ms) >= APPROVAL_INTENT_MAX_AGE_MS {
+            return Ok(None);
+        }
+        let Some((node, event_id)) = source_parts(&intent.item.event_id) else { return Ok(None) };
+        if node != *self.me.lock().unwrap() || !is_local(&intent.item.sender) { return Ok(None); }
+        let Some(conversation) = self.mirrors.lock().unwrap().map.get(&format!("{}/{}", packet.node_id, shared.conversation)).cloned() else { return Ok(None) };
+        if self.store.meta(&conversation).is_err() { return Ok(None); }
+        let item = crate::cloud_review::Item { event_id: event_id.into(), ..intent.item };
+        let events = self.store.load(&conversation)?;
+        let Some(source) = events.iter().find(|event| event.id == item.event_id && event.sender == item.sender
+            && event.via.is_none() && event.source_event.is_none() && now.saturating_sub(event.ts) < MAX_AGE
+            && crate::cloud_review::source_digest(event) == item.digest) else { return Ok(None) };
+        let valid = match item.kind {
+            Kind::Request => source.requests.get(item.index).is_some_and(|text| text.len() <= MAX_PROPOSAL
+                && !crate::prompt::requires_human_approval(text)) && crate::cloud_review::request_pending(&events, &item),
+            Kind::Command => source.kind == "message" && crate::runcmd::fenced_blocks(&source.text).get(item.index)
+                .is_some_and(|block| crate::runcmd::closed_native_shell_box(block) && block.code.len() <= MAX_PROPOSAL)
+                && !crate::runcmd::handled(&events, &item.event_id, item.index),
+        };
+        if !valid { return Ok(None); }
+        let expires_ms = intent.issued_ms.saturating_add(APPROVAL_INTENT_MAX_AGE_MS).min(now.saturating_add(APPROVAL_INTENT_MAX_AGE_MS));
+        let permit = OwnerReviewPermit { item: item.clone(), owner: packet.node_id.clone(), pairing: pairing.into(), issued_ms: intent.issued_ms, expires_ms };
+        {
+            let mut mirrors = self.mirrors.lock().unwrap();
+            if mirrors.owner_review_cutoffs.get(&conversation).is_some_and(|cutoff| cutoff.owner == packet.node_id
+                && cutoff.pairing == pairing && intent.issued_ms <= cutoff.issued_ms) { return Ok(None); }
+            // Keep bounded, exact permissions. Repeated packets cannot extend an old grant;
+            // only a newly issued authorization from the owner can refresh it.
+            let original = mirrors.owner_review_permits.get(&conversation).cloned();
+            let permits = mirrors.owner_review_permits.entry(conversation.clone()).or_default();
+            // An active retry may wake the same item without changing its persisted grant.
+            if !permits.iter().any(|saved| saved.item == item && saved.pairing == pairing && saved.expires_ms >= expires_ms) {
+                permits.retain(|saved| saved.expires_ms > now && saved.pairing == pairing && saved.item != item);
+                if permits.len() >= 32 { permits.remove(0); }
+                permits.push(permit);
+                if let Err(error) = self.save(&mirrors) {
+                    if let Some(original) = original { mirrors.owner_review_permits.insert(conversation.clone(), original); }
+                    else { mirrors.owner_review_permits.remove(&conversation); }
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(review) = self.owner_review.get() { review(&conversation, &item); }
+        Ok(None)
+    }
+
+    fn owner_review_revoke_packet(&self, conversation: &str, peer: &str, issued_ms: u64) -> Option<Value> {
+        if self.is_mirror(conversation) || self.linked_switch_origin(conversation, peer).is_none() { return None; }
+        let me = self.me.lock().unwrap().clone();
+        if me.is_empty() { return None; }
+        Some(serde_json::json!({"conversation": conversation, "owner": me, "title": "", "id": uuid::Uuid::new_v4().to_string(),
+            "sender": crate::council::CONSILIUM, "kind": LOCAL_REVIEW_REVOKE_KIND, "text": issued_ms.to_string() }))
+    }
+
+    fn take_owner_review_revoke(&self, packet: &PeerPacket, shared: Shared, pairing: &str) -> Result<Option<Event>, String> {
+        if shared.owner.as_deref() != Some(packet.node_id.as_str()) || shared.sender != crate::council::CONSILIUM
+            || !crate::store::valid_id(&shared.conversation) || !shared.attachments.is_empty() { return Ok(None); }
+        let Ok(issued_ms) = shared.text.parse::<u64>() else { return Ok(None) };
+        if issued_ms > crate::store::now_ms().saturating_add(30_000) { return Ok(None); }
+        let mut mirrors = self.mirrors.lock().unwrap();
+        let Some(conversation) = mirrors.map.get(&format!("{}/{}", packet.node_id, shared.conversation)).cloned() else { return Ok(None) };
+        if self.store.meta(&conversation).is_err() { return Ok(None); }
+        if mirrors.owner_review_cutoffs.get(&conversation).is_some_and(|cutoff| cutoff.owner == packet.node_id
+            && cutoff.pairing == pairing && cutoff.issued_ms >= issued_ms) { return Ok(None); }
+        let original = mirrors.owner_review_cutoffs.insert(conversation.clone(), OwnerReviewCutoff {
+            owner: packet.node_id.clone(), pairing: pairing.into(), issued_ms,
+        });
+        if let Err(error) = self.save(&mirrors) {
+            if let Some(original) = original { mirrors.owner_review_cutoffs.insert(conversation, original); }
+            else { mirrors.owner_review_cutoffs.remove(&conversation); }
+            return Err(error);
+        }
+        Ok(None)
+    }
+
+    fn owner_review_permits(&self, conversation: &str, pairing: &str, now: u64) -> Vec<OwnerReviewPermit> {
+        let Some((owner, _)) = self.origin(conversation) else { return vec![] };
+        if self.store.meta(conversation).is_err() { return vec![]; }
+        let mirrors = self.mirrors.lock().unwrap();
+        let cutoff = mirrors.owner_review_cutoffs.get(conversation)
+            .filter(|cutoff| cutoff.owner == owner && cutoff.pairing == pairing).map(|cutoff| cutoff.issued_ms);
+        mirrors.owner_review_permits.get(conversation).into_iter().flatten()
+            .filter(|permit| permit.owner == owner && permit.pairing == pairing && permit.expires_ms > now
+                && cutoff.is_none_or(|cutoff| permit.issued_ms > cutoff)).cloned().collect()
     }
 
     /// A reconnect/startup replays recent durable decisions even if the previous process ended
@@ -3794,6 +3988,12 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     let _ = s.owner_approval.set(Box::new(move |conversation, references| {
         approval_engine.approve_peer_requests(conversation, references);
     }));
+    let reviewing = engine.clone();
+    let _ = s.owner_review.set(Box::new(move |conversation, item| {
+        let (engine, conversation, item) = (reviewing.clone(), conversation.to_owned(), item.clone());
+        // Keep provider readiness probing out of the serial peer inbox handler.
+        reviewing.spawn_task(Box::pin(async move { engine.review_peer_item(&conversation, &item); }));
+    }));
     let switching = engine.clone();
     let _ = s.switch_changed.set(Box::new(move |conversation, agent, on| {
         switching.chat_switch_changed(conversation, agent, on);
@@ -3822,6 +4022,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
         let mut approval_sessions = HashMap::new();
         let mut owner_approvals = HashMap::<String, OwnerApprovalSnapshot>::new();
         let mut approval_retries = HashMap::<(String, String), OwnerApprovalRetry>::new();
+        let mut review_positions = HashMap::<(String, String), usize>::new();
         let mut advertised_models = Vec::new();
         let mut advertised_voices = Vec::new();
         let mut models_advertised_at = std::time::Instant::now();
@@ -3898,13 +4099,23 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                                 saved.log_len != log_len || saved.updated != meta.updated || saved.retracted != retracted
                             }) {
                                 let Ok(events) = s.store.load(&meta.id) else { owner_approvals.remove(&meta.id); continue };
+                                let requests = crate::autocontinue::remote_approval_candidates(&events, now);
+                                let reviews = remote_review_candidates(&events, &requests, now);
                                 owner_approvals.insert(meta.id.clone(), OwnerApprovalSnapshot {
-                                    log_len, updated: meta.updated, retracted,
-                                    requests: crate::autocontinue::remote_approval_candidates(&events, now),
+                                    log_len, updated: meta.updated, retracted, requests, reviews,
                                 });
                             }
                             if let Some(saved) = owner_approvals.get(&meta.id).filter(|saved| s.store.log_len(&meta.id) == saved.log_len) {
                                 for node in &connected {
+                                    let key = (meta.id.clone(), node.clone());
+                                    let cursor = review_positions.get(&key).copied().unwrap_or(0);
+                                    if let Some(payload) = s.owner_review_packet(&meta.id, node, &saved.reviews, now, cursor) {
+                                        if let Some(pairing) = link.pairing_binding(node) {
+                                            if link.send_bound_chat(node, &pairing, payload, true).is_ok() {
+                                                review_positions.insert(key, cursor.wrapping_add(1));
+                                            }
+                                        }
+                                    }
                                     if let Some(payload) = s.owner_approval_packet(&meta.id, node, &saved.requests, now) {
                                         let Some(references) = payload.get("text").and_then(Value::as_str).map(str::to_owned) else { continue };
                                         let key = (meta.id.clone(), node.clone());
@@ -3921,7 +4132,8 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         }
                         owner_approvals.retain(|conversation, _| active.contains(conversation));
                         approval_retries.retain(|key, _| pending_retries.contains(key));
-                    } else { owner_approvals.clear(); approval_retries.clear(); }
+                        review_positions.retain(|(conversation, node), _| active.contains(conversation) && connected.contains(node));
+                    } else { owner_approvals.clear(); approval_retries.clear(); review_positions.clear(); }
                     let _ = s.poll_board_sync(link);
                     let models = crate::customai::local_model_capabilities();
                     let voices = crate::voice_packs::local_voice_capabilities();
@@ -3949,6 +4161,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     approval_sessions.clear();
                     owner_approvals.clear();
                     approval_retries.clear();
+                    review_positions.clear();
                     s.refresh_board_sessions(&[]);
                 }
             }
@@ -4259,6 +4472,32 @@ pub fn share_retraction(conversation: &str, e: &Event) {
     }
 }
 
+pub(crate) fn owner_review_permits(conversation: &str) -> Vec<crate::cloud_review::Item> {
+    let Some((sync, link)) = SYNC.get().zip(crate::link_handle().filter(|link| link.enabled())) else { return vec![] };
+    let Some((owner, _)) = sync.origin(conversation) else { return vec![] };
+    if link.session_generation(&owner).is_none() { return vec![]; }
+    let Some(pairing) = link.pairing_binding(&owner) else { return vec![] };
+    sync.owner_review_permits(conversation, &pairing, crate::store::now_ms()).into_iter().map(|permit| permit.item).collect()
+}
+
+pub(crate) fn owner_review_authorized(conversation: &str, item: &crate::cloud_review::Item) -> bool {
+    owner_review_permits(conversation).contains(item)
+}
+
+/// The local owner explicitly turned this chat's Auto-run off. Send a pairing-bound cutoff to
+/// existing connected mirrors. Earlier grants expire even if a route prevents delivery.
+pub(crate) fn revoke_owner_review(conversation: &str) {
+    let Some((sync, link)) = SYNC.get().zip(crate::link_handle().filter(|link| link.enabled())) else { return };
+    let now = crate::store::now_ms();
+    for peer in link.status().peers.into_iter().filter(|peer| peer.connected) {
+        if let Some(payload) = sync.owner_review_revoke_packet(conversation, &peer.node_id, now) {
+            if let Some(pairing) = link.pairing_binding(&peer.node_id) {
+                let _ = link.send_bound_chat(&peer.node_id, &pairing, payload, true);
+            }
+        }
+    }
+}
+
 /// An authenticated peer's model is eligible only after it actually contributed to this chat
 /// (or is currently reported working in it by that authenticated peer).
 fn switch_peer_observed(s: &Sync, conversation: &str, peer: &crate::link::PeerView, agent: &str) -> bool {
@@ -4408,7 +4647,7 @@ pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
 pub(crate) fn is_pair_bound_control(packet: &PeerPacket) -> bool {
     packet.kind == PacketKind::Chat && (crate::conversation_cleanup::is_control(packet)
         || matches!(packet.payload.get("kind").and_then(Value::as_str), Some(
-            LINKED_SWITCH_KIND | LINKED_SWITCH_OUTCOME_KIND
+            LINKED_SWITCH_KIND | LINKED_SWITCH_OUTCOME_KIND | LOCAL_REVIEW_INTENT_KIND | LOCAL_REVIEW_REVOKE_KIND
             | crate::process_actions::REQUEST_KIND | crate::process_actions::RESPONSE_KIND)))
 }
 
@@ -4427,6 +4666,14 @@ fn file_received(sync: &Sync, link: &crate::link::Link, packet: &PeerPacket) -> 
                 return sync.take_linked_switch(packet, shared, &computer, |node, payload| {
                     link.send_bound_chat(node, &pairing, payload, false).map(|_| ())
                 });
+            }
+            Some(LOCAL_REVIEW_REVOKE_KIND) => {
+                let shared = serde_json::from_value(packet.payload.clone()).map_err(|error| error.to_string())?;
+                return sync.take_owner_review_revoke(packet, shared, &pairing);
+            }
+            Some(LOCAL_REVIEW_INTENT_KIND) => {
+                let shared = serde_json::from_value(packet.payload.clone()).map_err(|error| error.to_string())?;
+                return sync.take_owner_review(packet, shared, &pairing, crate::agents::is_local_id);
             }
             Some(LINKED_SWITCH_OUTCOME_KIND) => {
                 let shared = serde_json::from_value(packet.payload.clone()).map_err(|error| error.to_string())?;
@@ -6415,6 +6662,94 @@ mod tests {
         assert!(!crate::auto_run::is_on(origin.store.dir(), &mirror));
         crate::auto_run::set(owner.store.dir(), &conv.id, false).unwrap();
         assert!(owner.owner_approval_packet(&conv.id, "node-b", &requests, now).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn owner_local_review_grants_one_exact_item_without_enabling_mirror_auto_run() {
+        use crate::cloud_review::Kind;
+        let root = std::env::temp_dir().join(format!("peer-owner-local-review-{}", uuid::Uuid::new_v4()));
+        let owner_dir = root.join("owner");
+        let source_dir = root.join("source");
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("c")).unwrap()), &owner_dir);
+        let origin = Sync::new(Arc::new(Store::new(source_dir.join("c")).unwrap()), &source_dir);
+        *owner.me.lock().unwrap() = "node-owner".into();
+        *origin.me.lock().unwrap() = "node-source".into();
+        let conv = owner.store.create("Local review").unwrap().id;
+        let human = owner.store.append(&conv, "human", "message", vec![], "Find the actual project fix").unwrap();
+        let mirror = origin.file(&packet("node-owner", "chat", owner.outgoing(&human).unwrap()), "Owner").unwrap().unwrap().conversation;
+        owner.mirrors.lock().unwrap().backfilled.insert(conv.clone());
+        let sample = crate::resources::HostResources { computer: "Origin".into(), os: std::env::consts::OS.into(),
+            build_arch: None, free_disk_bytes: 100, total_disk_bytes: 1000, cpu_percent: 0, memory_percent: 0,
+            total_memory_mb: 4096, available_memory_mb: Some(2048), cores: 2, tools: vec![], updated_at: crate::store::now_ms() };
+        // The local ID is advertised even when the optional provider model name is blank.
+        let resource = serde_json::json!({"conversation":"", "title":"", "id":"resource", "sender":"system", "kind":"resources",
+            "local_review_agents":["peeronlyqwen"], "text":serde_json::to_string(&sample).unwrap()});
+        owner.file(&packet("node-source", "resources", resource), "Origin").unwrap();
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        let request = origin.store.append(&mirror, "peeronlyqwen", "message", vec![], "REQUEST: Review the exact patch?").unwrap();
+        let command = origin.store.append(&mirror, "peeronlyqwen", "message", vec![], &format!("```{shell}\ngit status\n```" )).unwrap();
+        let cloud = origin.store.append(&mirror, "gpt", "message", vec![], "REQUEST: Cloud request?").unwrap();
+        for event in [&request, &command, &cloud] {
+            let contribution = serde_json::json!({"owner":"node-owner", "conversation":conv, "title":"Local review",
+                "id":event.id, "sender":event.sender, "kind":"message", "text":event.text});
+            owner.file(&packet("node-source", &event.id, contribution), "Origin").unwrap().unwrap();
+        }
+        let now = crate::store::now_ms() + crate::autocontinue::AUTO_RUN_DELAY_SECS * 1000;
+        let events = owner.store.load(&conv).unwrap();
+        let requests = crate::autocontinue::remote_approval_candidates(&events, now);
+        let candidates = remote_review_candidates(&events, &requests, now);
+        assert!(owner.owner_review_packet(&conv, "node-source", &candidates, now, 0).is_none());
+        crate::auto_run::set(owner.store.dir(), &conv, true).unwrap();
+        assert!(owner.owner_review_packet(&conv, "unrelated", &candidates, now, 0).is_none());
+        let proposed_request = owner.owner_review_packet(&conv, "node-source", &candidates, now, 0).unwrap();
+        let proposed_command = owner.owner_review_packet(&conv, "node-source", &candidates, now, 1).unwrap();
+        let cloud_approval = owner.owner_approval_packet(&conv, "node-source", &requests, now).unwrap();
+        let cloud_refs: Vec<(String, usize)> = serde_json::from_str(cloud_approval["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cloud_refs, vec![(format!("ev:node-source/{}", cloud.id), 0)]);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        assert!(origin.owner_review.set(Box::new(move |conversation, item| seen.lock().unwrap().push((conversation.to_owned(), item.clone())))).is_ok());
+        let accept = |packet: &PeerPacket, payload: Value, classified| origin.take_owner_review(packet, serde_json::from_value(payload).unwrap(), "fixture-pair", move |agent| classified && agent == "peeronlyqwen");
+        let incoming = packet("node-owner", "review-request", proposed_request.clone());
+        assert!(is_pair_bound_control(&incoming));
+        assert!(accept(&incoming, proposed_request.clone(), false).unwrap().is_none());
+        assert!(calls.lock().unwrap().is_empty(), "origin must independently classify the AI as local");
+        assert!(accept(&incoming, proposed_request.clone(), true).unwrap().is_none());
+        let grants = origin.owner_review_permits(&mirror, "fixture-pair", now);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].item.event_id, request.id);
+        assert_eq!(grants[0].item.kind, Kind::Request);
+        let command_packet = packet("node-owner", "review-command", proposed_command.clone());
+        assert!(accept(&command_packet, proposed_command.clone(), true).unwrap().is_none());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(calls.lock().unwrap()[1].1.event_id, command.id);
+        let mut expired = proposed_command.clone();
+        let mut intent: OwnerReviewIntent = serde_json::from_str(expired["text"].as_str().unwrap()).unwrap();
+        intent.issued_ms = crate::store::now_ms().saturating_sub(APPROVAL_INTENT_MAX_AGE_MS + 1);
+        expired["text"] = Value::from(serde_json::to_string(&intent).unwrap());
+        assert!(accept(&packet("node-owner", "restamped", expired.clone()), expired, true).unwrap().is_none());
+        let mut changed = proposed_command.clone();
+        let mut intent: OwnerReviewIntent = serde_json::from_str(changed["text"].as_str().unwrap()).unwrap();
+        intent.item.digest = "invalid".into();
+        changed["text"] = Value::from(serde_json::to_string(&intent).unwrap());
+        assert!(accept(&packet("node-owner", "changed", changed.clone()), changed, true).unwrap().is_none());
+        assert!(accept(&packet("impostor", "forged", proposed_request.clone()), proposed_request, true).unwrap().is_none());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert!(origin.owner_review_permits(&mirror, "replacement-pair", now).is_empty());
+        assert!(origin.owner_review_permits(&mirror, "fixture-pair", now + APPROVAL_INTENT_MAX_AGE_MS + 1).is_empty());
+        assert!(!crate::auto_run::is_on(origin.store.dir(), &mirror));
+        assert!(!origin.store.load(&mirror).unwrap().iter().any(|event| event.sender == crate::council::CONSILIUM));
+        crate::auto_run::set(owner.store.dir(), &conv, false).unwrap();
+        assert!(owner.owner_review_packet(&conv, "node-source", &candidates, now, 0).is_none());
+        let revoke = owner.owner_review_revoke_packet(&conv, "node-source", now + 1).unwrap();
+        let revoke_packet = packet("node-owner", "revoke", revoke.clone());
+        assert!(is_pair_bound_control(&revoke_packet));
+        origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke).unwrap(), "fixture-pair").unwrap();
+        assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty());
+        assert!(accept(&command_packet, proposed_command, true).unwrap().is_none());
+        assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty());
+        assert_eq!(calls.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -622,6 +622,7 @@ fn linked_ai_switches(conversation: String) -> Vec<peer_sync::LinkedSwitchView> 
 #[tauri::command]
 fn set_chat_auto_run(state: State<AppState>, conversation: String, on: bool) -> Result<bool, String> {
     let now = auto_run::set(state.engine.store.dir(), &conversation, on)?;
+    if !now { peer_sync::revoke_owner_review(&conversation); }
     let text = if now {
         "Auto-run is on in this chat. Cloud AI command boxes run automatically. Local AIs must be active in this chat; risky, install, administrator and Git-publishing commands from them wait for review. The human can turn Auto-run off with the red badge."
     } else {

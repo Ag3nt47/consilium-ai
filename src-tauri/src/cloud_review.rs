@@ -10,8 +10,8 @@ const INVITATION: &str = "Cloud review invitation: ";
 const ACCEPTED: &str = "Cloud review response accepted: ";
 const OUTCOME: &str = "Cloud review outcome: ";
 const RESPONSE: &str = "LOCAL_REVIEW: ";
-const MAX_AGE: u64 = 24 * 60 * 60 * 1000;
-const MAX_PROPOSAL: usize = 16 * 1024;
+pub(crate) const MAX_AGE: u64 = 24 * 60 * 60 * 1000;
+pub(crate) const MAX_PROPOSAL: usize = 16 * 1024;
 const RETRY_AFTER: u64 = 2 * 60 * 1000;
 const MAX_ATTEMPTS: usize = 3;
 
@@ -220,8 +220,19 @@ pub(crate) fn invalid_batch(event: &Event) -> bool {
 
 /// Only pending ordinary requests and held native shell boxes from local models here.
 /// A stopped local model may be reviewed for dismissal, but is never sent another command.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn next_invitation(
+    events: &[Event], now: u64, reviewer: &str, workspace: Option<String>,
+    native_auto_run_available: bool, reviewer_can_execute: bool,
+    is_local: impl Fn(&str) -> bool, off: impl Fn(&str) -> bool, started: impl Fn(&str, usize) -> bool,
+) -> Option<(Invitation, String)> {
+    next_invitation_where(events, now, reviewer, workspace, native_auto_run_available, reviewer_can_execute,
+        is_local, off, started, |_| true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn next_invitation_where(
     events: &[Event],
     now: u64,
     reviewer: &str,
@@ -231,6 +242,7 @@ pub(crate) fn next_invitation(
     is_local: impl Fn(&str) -> bool,
     off: impl Fn(&str) -> bool,
     started: impl Fn(&str, usize) -> bool,
+    allowed: impl Fn(&Item) -> bool,
 ) -> Option<(Invitation, String)> {
     let cutoff = now.saturating_sub(MAX_AGE);
     for (event, index, text) in autocontinue::pending_review_requests(events, cutoff) {
@@ -238,7 +250,7 @@ pub(crate) fn next_invitation(
             continue;
         }
         let item = item(event, index, Kind::Request);
-        if reviewed(events, &item, now) || text.len() > MAX_PROPOSAL {
+        if !allowed(&item) || reviewed(events, &item, now) || text.len() > MAX_PROPOSAL {
             continue;
         }
         let invite = Invitation {
@@ -271,7 +283,7 @@ pub(crate) fn next_invitation(
                 continue;
             }
             let item = item(event, index, Kind::Command);
-            if reviewed(events, &item, now) {
+            if !allowed(&item) || reviewed(events, &item, now) {
                 continue;
             }
             let invite = Invitation {
@@ -366,7 +378,12 @@ pub(crate) struct Decision {
 }
 
 /// Replay an accepted review once. It stays pending until an actual disposition is posted.
+#[cfg(test)]
 pub(crate) fn next_decision(events: &[Event], now: u64) -> Option<Decision> {
+    next_decision_where(events, now, |_| true)
+}
+
+pub(crate) fn next_decision_where(events: &[Event], now: u64, allowed: impl Fn(&Item) -> bool) -> Option<Decision> {
     for marker in events
         .iter()
         .filter_map(|e| system_value::<Accepted>(e, ACCEPTED))
@@ -381,7 +398,7 @@ pub(crate) fn next_decision(events: &[Event], now: u64) -> Option<Decision> {
         let Some(invite_event) = events.iter().find(|e| e.id == marker.invitation) else {
             continue;
         };
-        let Some(invite) = invitation(invite_event) else {
+        let Some(invite) = invitation(invite_event).filter(|invite| allowed(&invite.item)) else {
             continue;
         };
         let Some(reply) = events.iter().find(|e| {
@@ -416,7 +433,7 @@ pub(crate) fn next_decision(events: &[Event], now: u64) -> Option<Decision> {
         .filter_map(|event| invitation(event).map(|invite| (event, invite)))
     {
         let prior = invitations_for(events, &invite.item);
-        if prior.len() >= MAX_ATTEMPTS
+        if allowed(&invite.item) && prior.len() >= MAX_ATTEMPTS
             && prior.last().is_some_and(|last| last.id == event.id)
             && !has_response(events, &event.id)
             && now.saturating_sub(event.ts) >= RETRY_AFTER
@@ -511,6 +528,23 @@ mod tests {
             deny_only: false,
         };
         (source, invite)
+    }
+
+    #[test]
+    fn owner_review_selects_only_its_exact_item_and_denies_only_if_stopped() {
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        let first = event(1, 1, "local-fixture", "message", &format!("```{shell}\necho first\n```"));
+        let second = event(2, 2, "local-fixture", "message", &format!("```{shell}\necho second\n```"));
+        let wanted = item(&second, 0, Kind::Command);
+        let events = [first, second];
+        let local = |id: &str| id == "local-fixture";
+        let (invite, proposal) = next_invitation_where(&events, 3, "claude", None, false, true,
+            local, |_| true, |_, _| false, |item| item == &wanted).unwrap();
+        assert_eq!(invite.item, wanted);
+        assert!(proposal.contains("echo second"));
+        assert!(invite.deny_only);
+        assert!(next_invitation_where(&events, 3, "claude", None, false, true,
+            local, |_| false, |_, _| false, |_| false).is_none());
     }
 
     #[test]

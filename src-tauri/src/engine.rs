@@ -1513,6 +1513,13 @@ impl Engine {
             return;
         }
         let config = self.config.get();
+        // An exact owner-authorized review can finish in a mirror with its own Auto-run off.
+        // This path never enables the mirror's general automatic rounds or command boxes.
+        if !self.can_recheck_auto_run(conv) && !crate::peer_sync::owner_review_permits(conv).is_empty() {
+            let events = self.store.load(conv).unwrap_or_default();
+            let members = self.automatic_members(conv, &config.members);
+            if self.review_local_items(conv, &events, &members, None) { return; }
+        }
         if !config.auto_continue {
             // The completion check doesn't depend on Auto-continue: it runs whenever the board
             // reaches 100%, even when no further automatic rounds will follow.
@@ -1556,7 +1563,7 @@ impl Engine {
         let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
         // Review uses the actual journal, including held items from stopped local models, before
         // the usual owner/tier filter removes them. Only the invited cloud member can decide.
-        if auto_run && self.review_local_items(conv, &events, &members) {
+        if auto_run && self.review_local_items(conv, &events, &members, None) {
             return;
         }
         if ranked && members.is_empty() {
@@ -1664,9 +1671,27 @@ impl Engine {
             || crate::localpower::is_powered_off(agent)
     }
 
-    fn review_local_items(self: &Arc<Self>, conv: &str, events: &[Event], members: &[String]) -> bool {
-        if !self.can_recheck_auto_run(conv) { return false; }
-        if let Some(decision) = crate::cloud_review::next_decision(events, store::now_ms()) {
+    fn can_review_item(&self, conv: &str, item: &crate::cloud_review::Item) -> bool {
+        self.can_recheck_auto_run(conv) || crate::peer_sync::owner_review_authorized(conv, item)
+    }
+
+    /// One authenticated owner grant can wake only this exact pending local item. A busy
+    /// mirror leaves it pending, so the owner's bounded retry can try when the lease is free.
+    pub(crate) fn review_peer_item(self: &Arc<Self>, conv: &str, item: &crate::cloud_review::Item) {
+        let Some(_guard) = self.continuing.enter(conv) else { return };
+        if self.busy(conv) || !crate::peer_sync::owner_review_authorized(conv, item) { return; }
+        let Ok(events) = self.store.load(conv) else { return };
+        let members = self.automatic_members(conv, &self.config.get().members);
+        self.review_local_items(conv, &events, &members, Some(item));
+    }
+
+    fn review_local_items(self: &Arc<Self>, conv: &str, events: &[Event], members: &[String], exact: Option<&crate::cloud_review::Item>) -> bool {
+        let local_auto_run = self.can_recheck_auto_run(conv);
+        let permits = if local_auto_run { vec![] } else { crate::peer_sync::owner_review_permits(conv) };
+        if !local_auto_run && permits.is_empty() { return false; }
+        let allowed = |item: &crate::cloud_review::Item| exact.is_none_or(|wanted| wanted == item)
+            && (local_auto_run || permits.contains(item));
+        if let Some(decision) = crate::cloud_review::next_decision_where(events, store::now_ms(), &allowed) {
             if let Err(why) = self.apply_cloud_review(conv, events, decision) {
                 eprintln!("cloud review: {why}");
                 self.schedule_auto_run_recheck(conv);
@@ -1686,12 +1711,12 @@ impl Engine {
         let workspace = self.store.meta(conv).ok().and_then(|m| m.workspace).or_else(|| self.config.get().default_workspace)
             .map(PathBuf::from).filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok())
             .map(|p| p.to_string_lossy().into_owned());
-        let Some((invite, proposal)) = crate::cloud_review::next_invitation(events, store::now_ms(), reviewer.map(String::as_str).unwrap_or(""), workspace,
-            !crate::peer_sync::is_mirror(conv),
+        let Some((invite, proposal)) = crate::cloud_review::next_invitation_where(events, store::now_ms(), reviewer.map(String::as_str).unwrap_or(""), workspace,
+            local_auto_run && !crate::peer_sync::is_mirror(conv),
             reviewer_can_execute,
-            agents::is_local_id, |id| self.local_review_source_off(conv, id), was_started)
+            agents::is_local_id, |id| self.local_review_source_off(conv, id), was_started, &allowed)
         else {
-            if crate::cloud_review::waiting_retry(events, store::now_ms(), was_started) { self.recheck_auto_continue(conv); }
+            if local_auto_run && crate::cloud_review::waiting_retry(events, store::now_ms(), was_started) { self.recheck_auto_continue(conv); }
             return false;
         };
         let Some(reviewer) = reviewer else {
@@ -1702,7 +1727,7 @@ impl Engine {
         };
         let note = crate::cloud_review::invitation_note(&invite, &proposal);
         let through = events.last().map_or(0, |e| e.seq);
-        if !self.note_for_idle_auto_continue(conv, &note, vec![reviewer.clone()], through).unwrap_or(false) {
+        if !self.admit_idle_approval(conv, &note, vec![reviewer.clone()], through, false, Some(&invite.item)).unwrap_or(false) {
             self.schedule_auto_run_recheck(conv);
         }
         true
@@ -1711,11 +1736,11 @@ impl Engine {
     /// Commit a review under the same conversation lease used for auto-approval. A denial never
     /// dispatches a model, and an approval of an ordinary request wakes only its still-on author.
     #[allow(clippy::too_many_arguments)]
-    fn commit_cloud_review(self: &Arc<Self>, conv: &str, through: u64, note: &str, reviewer: Option<&str>, target: Option<&str>, item: Option<&crate::cloud_review::Item>) -> Result<bool, String> {
+    fn commit_cloud_review(self: &Arc<Self>, conv: &str, through: u64, note: &str, reviewer: Option<&str>, target: Option<&str>, authority: &crate::cloud_review::Item, item: Option<&crate::cloud_review::Item>) -> Result<bool, String> {
         let mut running = self.running.lock().unwrap();
         if running.contains_key(conv) { return Ok(false); }
         let Some(lock) = self.store.try_turn_lock(conv) else { return Ok(false); };
-        if self.store.last_seq(conv) != through || !self.can_recheck_auto_run(conv)
+        if self.store.last_seq(conv) != through || !self.can_review_item(conv, authority)
             || reviewer.is_some_and(|id| !self.cloud_reviewer_permitted(conv, id))
             || target.is_some_and(|id| self.local_review_source_off(conv, id)) { return Ok(false); }
         if let Some(item) = item {
@@ -1742,7 +1767,7 @@ impl Engine {
         let reviewer = decision.invite.reviewer.as_str();
         let hold = |why: &str| -> Result<(), String> {
             let note = outcome_note(&decision, Action::Hold, false, why);
-            let _ = self.commit_cloud_review(conv, through, &note, None, None, None)?;
+            let _ = self.commit_cloud_review(conv, through, &note, None, None, item, None)?;
             self.schedule_auto_run_recheck(conv);
             Ok(())
         };
@@ -1764,7 +1789,7 @@ impl Engine {
                 note.push_str(&format!("\nApproved: {text}"));
             }
             let target = (action == Action::Approve).then_some(source.sender.as_str());
-            if !self.commit_cloud_review(conv, through, &note, Some(reviewer), target, Some(item))? || target.is_none() {
+            if !self.commit_cloud_review(conv, through, &note, Some(reviewer), target, item, Some(item))? || target.is_none() {
                 self.schedule_auto_run_recheck(conv);
             }
             return Ok(());
@@ -1780,7 +1805,7 @@ impl Engine {
             };
             if crate::runcmd::was_started(&dir, conv, &item.event_id, item.index) { return hold("The command started during review."); }
             let note = outcome_note(&decision, Action::Deny, true, &decision.response.reason);
-            let _ = self.commit_cloud_review(conv, through, &note, Some(reviewer), None, Some(item))?;
+            let _ = self.commit_cloud_review(conv, through, &note, Some(reviewer), None, item, Some(item))?;
             self.schedule_auto_run_recheck(conv);
             return Ok(());
         }
@@ -1799,7 +1824,7 @@ impl Engine {
             return hold("A project folder is required and must remain the same throughout cloud command review.");
         }
         let note = outcome_note(&decision, action, false, &decision.response.reason);
-        if !self.commit_cloud_review(conv, through, &note, Some(reviewer), None, Some(item))? {
+        if !self.commit_cloud_review(conv, through, &note, Some(reviewer), None, item, Some(item))? {
             self.schedule_auto_run_recheck(conv);
             return Ok(());
         }
@@ -1807,8 +1832,9 @@ impl Engine {
         let conv = conv.to_owned();
         let reviewer = reviewer.to_owned();
         let index = item.index;
+        let authority = item.clone();
         (self.spawn)(Box::pin(async move {
-            let eligible = engine.can_recheck_auto_run(&conv) && engine.cloud_reviewer_can_execute(&conv, &reviewer)
+            let eligible = engine.can_review_item(&conv, &authority) && engine.cloud_reviewer_can_execute(&conv, &reviewer)
                 && !engine.local_review_source_off(&conv, &claim.0.sender)
                 && crate::command_workspace(&engine, &conv).ok().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&cwd)
                 && engine.store.load(&conv).is_ok_and(|events| crate::runcmd::recheck_edited_command(&events, &claim.0, index).is_ok())
@@ -2524,7 +2550,7 @@ don't repeat changes that are already made.",
     /// before appending one, so another process cannot accept the same request or strand it
     /// behind a turn that starts between the idle probe and the note.
     fn note_for_idle_auto_continue(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>, through: u64) -> Result<bool, String> {
-        self.admit_idle_approval(conversation, text, targets, through, false)
+        self.admit_idle_approval(conversation, text, targets, through, false, None)
     }
 
     /// The authenticated owner authorized only exact ordinary requests in this mirror. It does
@@ -2537,19 +2563,19 @@ don't repeat changes that are already made.",
         members.retain(|id| !self.store.is_waiting(conversation, id) && !agents::is_local_id(id));
         let Some((note, targets)) = crate::autocontinue::delegated_approval(&events, references, &members) else { return };
         let through = events.last().map_or(0, |event| event.seq);
-        if let Err(error) = self.admit_idle_approval(conversation, &note, targets, through, true) {
+        if let Err(error) = self.admit_idle_approval(conversation, &note, targets, through, true, None) {
             eprintln!("linked auto-approval: {error}");
         }
     }
 
-    fn admit_idle_approval(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>, through: u64, peer_owner: bool) -> Result<bool, String> {
+    fn admit_idle_approval(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>, through: u64, peer_owner: bool, review: Option<&crate::cloud_review::Item>) -> Result<bool, String> {
         let mut running = self.running.lock().unwrap();
         if running.contains_key(conversation) {
             return Ok(false);
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(false) };
         if self.store.last_seq(conversation) != through
-            || (!peer_owner && !self.can_recheck_auto_run(conversation))
+            || (!peer_owner && !review.map_or_else(|| self.can_recheck_auto_run(conversation), |item| self.can_review_item(conversation, item)))
             || targets.iter().any(|id| crate::switched::is_off(self.store.dir(), conversation, id))
         {
             return Ok(false);
@@ -3010,7 +3036,7 @@ impl council::Host for RealHost {
         // The focused local instructions already say how, in fewer words.
         if agents::is_api(agents::effective_kind(agent)) && !focused {
             if let Some(w) = workspace.as_deref() {
-                system.push_str(&prompt::command_box_coding(w, std::env::consts::OS, crate::auto_run::is_on(self.store.dir(), conv)));
+                system.push_str(&prompt::command_box_coding(w, std::env::consts::OS, !crate::peer_sync::is_mirror(conv) && crate::auto_run::is_on(self.store.dir(), conv)));
             }
         }
         // The project's memory files: an extract sized to the AI, and how to add to them.
@@ -3077,14 +3103,18 @@ impl council::Host for RealHost {
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.
         let saved_grants = settings.saved_grants.clone();
-        if access == Access::Unrestricted && settings.auto_run_commands {
-            system.push_str(
-                "\n\nAlways run is on: command boxes you post run on this computer by themselves and the output comes back to you, \
+        if access == Access::Unrestricted && settings.auto_run_commands && !reviewing {
+            if crate::peer_sync::is_mirror(conv) {
+                system.push_str("\n\nGlobal Always run is on. This linked mirror's command boxes wait for native review on their originating computer. The owner can authorize exact cloud reviews of local AI proposals; wait for the native result. Install and administrator actions require human approval.");
+            } else {
+                system.push_str(
+                    "\n\nGlobal Always run is on (the per-chat Auto-run switch separately controls chat approvals): eligible command boxes you post run on this computer by themselves and the output comes back to you, \
 so the human isn't asked to click Run. Prefer running commands yourself; admin and install commands still wait for the human. \
 So does any box that deletes or overwrites files, rewrites git history, uninstalls software, stops programs or runs a \
 downloaded script: it waits for the human's click, with a note saying why. Put such a step in a box of its own, after \
 checking what it would remove (list the folder first), so everything else still runs by itself.",
-            );
+                );
+            }
         }
         if access == Access::Unrestricted || access == Access::Own {
             // The list is long; a local model can still use the grants, it just isn't shown them.
@@ -3529,8 +3559,9 @@ checking what it would remove (list the folder first), so everything else still 
     }
 
     fn review_reply(&self, reply: &Event) {
-        if !crate::auto_run::is_on(self.store.dir(), &self.conversation) || reply.trigger.is_none()
-            || !crate::cloud_review::has_response_directive(reply) { return; }
+        if reply.trigger.is_none() || !crate::cloud_review::has_response_directive(reply) { return; }
+        // Retain the response to the actual invitation even if the source's authorization
+        // expires while the reviewer answers. Applying the decision rechecks exact authority.
         if let Ok(events) = self.store.load(&self.conversation) {
             if let Some(note) = crate::cloud_review::accepted_note(&events, reply, |reviewer| {
                 self.config.is_member(reviewer) && !agents::is_local_id(reviewer)
