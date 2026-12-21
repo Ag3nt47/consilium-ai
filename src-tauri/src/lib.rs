@@ -2113,9 +2113,8 @@ fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
 mod command_outcomes;
 
 fn load_reconciled_conversation(engine: &Engine, conversation: &str) -> Result<Vec<Event>, String> {
-    if crate::peer_sync::is_mirror(conversation) {
-        return engine.store.load(conversation);
-    }
+    // Cloud-reviewed source-local commands can run in a mirror. Reconciliation only examines
+    // this computer's own events and its durable start receipts, never relayed command boxes.
     command_outcomes::load_reconciled(
         &engine.store,
         &engine.data.join("run-started"),

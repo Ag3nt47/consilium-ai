@@ -799,6 +799,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
                   answer={answered?.get(key)}
                   pending={deciding?.has(key)}
                   automatic={autoApprovalKeys?.has(key)}
+                  cloudReview={autoApproves && !event.via && event.ts >= Date.now() - STALE_AFTER_MS && !requiresHumanApproval(m[1]) && agents.some((agent) => agent.id === event.sender && agent.local_model)}
                   peer={autoApproves && !requiresHumanApproval(m[1]) ? event.via : undefined}
                   onDecide={(ok) => decide(key, m[1], event.sender, ok)}
                   onAlways={hasExactCommand(m[1]) ? () => decide(key, m[1], event.sender, true, true) : undefined}
@@ -1083,7 +1084,7 @@ function hasExactCommand(request: string): boolean {
   return /(ELEVATED|INSTALL)_COMMAND_JSON:\s*"/.test(request);
 }
 
-function RequestActions({ answer, pending, automatic, peer, onDecide, onAlways, onRespond }: { answer?: RequestResolution; pending?: boolean; automatic?: boolean; peer?: string | null; onDecide: (approved: boolean) => void; onAlways?: () => void; onRespond: (response: string) => Promise<void> }) {
+function RequestActions({ answer, pending, automatic, cloudReview, peer, onDecide, onAlways, onRespond }: { answer?: RequestResolution; pending?: boolean; automatic?: boolean; cloudReview?: boolean; peer?: string | null; onDecide: (approved: boolean) => void; onAlways?: () => void; onRespond: (response: string) => Promise<void> }) {
   const [response, setResponse] = useState("");
   if (answer !== undefined) {
     const label =
@@ -1101,9 +1102,9 @@ function RequestActions({ answer, pending, automatic, peer, onDecide, onAlways, 
   };
   return (
     <span className="request-actions">
-      {(automatic || peer) && <span className="request-answer waiting" aria-live="polite">{automatic ? "Auto-approval pending" : `Awaiting approval on ${peer}`}</span>}
+      {(automatic || cloudReview || peer) && <span className="request-answer waiting" aria-live="polite">{cloudReview ? "Awaiting cloud review" : automatic ? "Auto-approval pending" : `Awaiting approval on ${peer}`}</span>}
       <button title="Say yes: posts “Approved: …” to the council so the AI that asked can go ahead" type="button" className="btn small-btn approve" disabled={pending} onClick={() => onDecide(true)} aria-label="Approve this request">
-        {pending ? "Sending…" : automatic ? "Approve now" : "Approve"}
+        {pending ? "Sending…" : automatic || cloudReview ? "Approve now" : "Approve"}
       </button>
       {onAlways && (
         <button title="Approve, and remember this exact command on this computer so no AI has to ask for it again. Remove it any time in Settings → Saved approvals." type="button" className="btn small-btn approve always" disabled={pending} onClick={onAlways} aria-label="Approve and always allow this exact command">
@@ -1261,6 +1262,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
                 answer={answered.get(item.key)}
                 pending={deciding.has(item.key)}
                 automatic={autoApprovalKeys.has(item.key)}
+                cloudReview={autoApproves && !item.event.via && !requiresHumanApproval(item.text) && agents.some((agent) => agent.id === item.event.sender && agent.local_model)}
                 peer={autoApproves && !requiresHumanApproval(item.text) ? item.event.via : undefined}
                 onDecide={(ok) => decide(item.key, item.text, item.event.sender, ok)}
                 onAlways={hasExactCommand(item.text) ? () => decide(item.key, item.text, item.event.sender, true, true) : undefined}

@@ -204,11 +204,13 @@ pub(crate) fn invalid_batch(event: &Event) -> bool {
 
 /// Only pending ordinary requests and held native shell boxes from local models here.
 /// A stopped local model may be reviewed for dismissal, but is never sent another command.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn next_invitation(
     events: &[Event],
     now: u64,
     reviewer: &str,
     workspace: Option<String>,
+    native_auto_run_available: bool,
     is_local: impl Fn(&str) -> bool,
     off: impl Fn(&str) -> bool,
     started: impl Fn(&str, usize) -> bool,
@@ -226,7 +228,9 @@ pub(crate) fn next_invitation(
             item,
             reviewer: reviewer.into(),
             workspace: workspace.clone(),
-            deny_only: off(&event.sender),
+            deny_only: off(&event.sender)
+                || crate::local_focus::bare_request_text(text)
+                || invalid_batch(event),
         };
         return Some((invite, text.to_owned()));
     }
@@ -246,7 +250,7 @@ pub(crate) fn next_invitation(
                 continue;
             }
             // Ordinary safe active-local boxes already have the native auto-run path.
-            if !stopped && !batch && runcmd::local_auto_runnable(&block) {
+            if native_auto_run_available && !stopped && !batch && runcmd::local_auto_runnable(&block) {
                 continue;
             }
             let item = item(event, index, Kind::Command);
@@ -526,6 +530,7 @@ mod tests {
             3,
             "gpt",
             Some("project".into()),
+            true,
             local,
             |_| true,
             |_, _| false,
@@ -540,6 +545,7 @@ mod tests {
                 3,
                 "gpt",
                 Some("project".into()),
+                true,
                 local,
                 |_| false,
                 |_, _| false
@@ -553,6 +559,7 @@ mod tests {
                 3,
                 "gpt",
                 Some("project".into()),
+                true,
                 local,
                 |_| true,
                 |_, _| true
@@ -560,6 +567,22 @@ mod tests {
             .is_none(),
             "commands with durable start receipts cannot receive another review"
         );
+        let (mirrored, _) = next_invitation(&events, 3, "gpt", Some("project".into()), false, local, |_| false, |_, _| false).unwrap();
+        assert_eq!(mirrored.item.event_id, "e2");
+        assert!(!mirrored.deny_only, "a source-local shell box in a mirror may use authorized cloud review");
+    }
+
+    #[test]
+    fn historical_bare_and_malformed_local_requests_can_only_be_dismissed_or_held() {
+        let mut bare = event(1, 1, "local-fixture", "message", "REQUEST: Approve");
+        bare.requests.push("Approve".into());
+        let mut batch = event(2, 2, "local-fixture", "message", "REQUEST: Run tests?\n```bash\ngit status\n```\n```bash\ngit push\n```");
+        batch.requests.push("Run tests?".into());
+        for source in [bare, batch] {
+            let (invite, _) = next_invitation(&[source], 3, "gpt", None, true, |id| id == "local-fixture", |_| false, |_, _| false).unwrap();
+            assert_eq!(invite.item.kind, Kind::Request);
+            assert!(invite.deny_only);
+        }
     }
 
     #[test]
