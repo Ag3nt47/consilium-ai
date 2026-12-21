@@ -888,27 +888,52 @@ pub(crate) fn hold_local_command_batch(local: bool, reply: &str) -> Option<(Stri
     Some((out, count))
 }
 
-/// Bare approval words are not actionable requests. Hold them only when a local model puts them
-/// in a REQUEST directive outside a fenced example; real questions and explicit human-only
-/// requests keep their original text and behavior.
+/// Bare approval words do not describe an action. Keep real questions and explicit human-only
+/// requests unmodified.
+fn bare_request(line: &str) -> bool {
+    store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:").is_some_and(|request| {
+        let bare = request.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()).to_ascii_lowercase();
+        matches!(bare.as_str(), "" | "approve" | "approved" | "deny" | "yes" | "no" | "ok" | "okay" | "proceed" | "continue")
+    })
+}
+
+/// Hold a local model's bare requests before they can create an approval card. A bare directive
+/// inside a runnable shell fence invalidates the whole box. Other fenced examples keep their
+/// content with an example label, so legacy text-based request collectors cannot act on it.
 pub(crate) fn hold_bare_local_requests(local: bool, reply: &str) -> Option<(String, usize)> {
-    if !local { return None; }
+    if !local || !reply.lines().any(bare_request) { return None; }
+    let blocks = runcmd::fenced_blocks(reply);
+    let mut remaining = blocks.iter();
     let mut out = String::new();
-    let mut fenced = false;
+    let mut open: Option<bool> = None;
     let mut held = 0;
     for line in reply.split_inclusive('\n') {
-        if fenced {
-            fenced = !runcmd::fenced_block_end(line);
-        } else if runcmd::fenced_block_start(line).is_some() {
-            fenced = true;
-        } else if let Some(request) = store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:") {
-            let bare = request.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()).to_ascii_lowercase();
-            if matches!(bare.as_str(), "" | "approve" | "approved" | "deny" | "yes" | "no" | "ok" | "okay" | "proceed" | "continue") {
+        if let Some(hold_shell) = open {
+            if bare_request(line) {
                 held += 1;
-                continue;
+                if !hold_shell {
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    out.push_str(indent);
+                    out.push_str("Example: ");
+                    out.push_str(line.trim_start());
+                }
+            } else if !hold_shell {
+                out.push_str(line);
             }
+            if runcmd::fenced_block_end(line) {
+                open = None;
+            }
+        } else if runcmd::fenced_block_start(line).is_some() {
+            let hold_shell = remaining.next().is_some_and(|block| runcmd::closed_shell_box(block) && block.code.lines().any(bare_request));
+            open = Some(hold_shell);
+            if !hold_shell {
+                out.push_str(line);
+            }
+        } else if bare_request(line) {
+            held += 1;
+        } else {
+            out.push_str(line);
         }
-        out.push_str(line);
     }
     (held > 0).then_some((out, held))
 }
@@ -1641,15 +1666,25 @@ mod tests {
     }
 
     #[test]
-    fn bare_local_requests_are_held_without_changing_real_questions_or_examples() {
+    fn bare_local_requests_are_neutralized_without_changing_real_questions() {
         let reply = "REQUEST: Approve!\nREQUEST:\nrequest: yes?\nREQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nREQUEST: Approve\n```\nDone.";
         let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
-        assert_eq!(count, 3);
-        assert_eq!(kept, "REQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nREQUEST: Approve\n```\nDone.");
-        let (actual, _) = hold_bare_local_requests(true, "REQUEST: Approve\nREQUEST: May I run the test?").unwrap();
-        assert_eq!(store::requests_in(&actual), vec!["May I run the test?"]);
+        assert_eq!(count, 4);
+        assert_eq!(kept, "REQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nExample: REQUEST: Approve\n```\nDone.");
+        assert_eq!(store::requests_in(&kept), vec!["May I run the test?", "[HUMAN_ONLY] Install the driver?"]);
         assert!(hold_bare_local_requests(false, reply).is_none());
         assert!(hold_bare_local_requests(true, "REQUEST: Approve the installation?").is_none());
+    }
+
+    #[test]
+    fn a_bare_request_in_a_runnable_shell_fence_holds_the_entire_fence() {
+        let reply = "Before.\n```bash\necho before\nREQUEST: yes\necho after\n```\nREQUEST: May I run the test?";
+        let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(kept, "Before.\nREQUEST: May I run the test?");
+        assert!(runcmd::fenced_blocks(&kept).is_empty());
+        assert_eq!(store::requests_in(&kept), vec!["May I run the test?"]);
+        assert!(hold_bare_local_requests(false, reply).is_none());
     }
 
     #[test]
