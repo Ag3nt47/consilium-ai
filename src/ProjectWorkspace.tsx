@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { api, IN_APP, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
+import { api, IN_APP, onProjectWorkspaceSync, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
 import { completeScopedWorkspaceSave, openScopedWorkspaceFile, reconcileWorkspaceSave, stageScopedWorkspaceDraft, workspacePreviewUrl } from "./project-workspace-actions.mjs";
+import WorkspaceMermaid from "./WorkspaceMermaid";
+import WorkspaceModel from "./WorkspaceModel";
+import WorkspaceModuleRenderer from "./WorkspaceModuleRenderer";
 import {
   applyWorkspaceEvents,
   closeWorkspacePane,
@@ -26,10 +29,13 @@ type LayoutUpdate = WorkspaceLayout | ((layout: WorkspaceLayout) => WorkspaceLay
 export function useProjectWorkspace(conversation: string | null, events: ChatEvent[]) {
   const [stored, setStored] = useState<WorkspaceLayout>(emptyWorkspaceLayout);
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
+  const activeConversation = useRef(conversation);
 
   useLayoutEffect(() => {
+    activeConversation.current = conversation;
     setStored(loadWorkspaceLayout(localStorage, conversation));
     setLoadedFor(conversation);
+    return () => { activeConversation.current = null; };
   }, [conversation]);
 
   useEffect(() => {
@@ -42,6 +48,32 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
     if (!conversation || loadedFor !== conversation) return;
     saveWorkspaceLayout(localStorage, conversation, stored);
   }, [conversation, loadedFor, stored]);
+
+  useEffect(() => {
+    if (!conversation || loadedFor !== conversation) return;
+    let live = true;
+    let unlisten: (() => void) | undefined;
+    void onProjectWorkspaceSync((notice) => {
+      if (!live || activeConversation.current !== conversation || notice.conversation !== conversation) return;
+      const title = notice.omitted > 0
+        ? `${notice.name} · ${notice.omitted} linked asset${notice.omitted === 1 ? "" : "s"} omitted`
+        : notice.name;
+      setStored((layout) => recordWorkspaceRevision(
+        openWorkspacePane(layout, notice.path, `peer:${notice.computer}`, title),
+        notice.path,
+        notice.revision,
+        `peer:${notice.computer}`,
+        Date.now(),
+      ));
+    }).then((stop) => {
+      if (live) unlisten = stop;
+      else stop();
+    });
+    return () => {
+      live = false;
+      unlisten?.();
+    };
+  }, [conversation, loadedFor]);
 
   const layout = loadedFor === conversation ? stored : emptyWorkspaceLayout();
   const update = useCallback((change: LayoutUpdate) => {
@@ -76,6 +108,7 @@ type HtmlDraftRequest = {
 function ownerName(id: string, agents: readonly AgentInfo[]) {
   if (id === "human") return "You";
   if (id === "external") return "another app or unreported AI";
+  if (id.startsWith("peer:")) return id.slice(5);
   return agents.find((agent) => agent.id === id)?.name ?? id;
 }
 
@@ -203,7 +236,7 @@ function WorkspacePreview({
 
   const save = async () => {
     const scope = editorScope.current;
-    if (!scope || !preview || preview.path !== scope.path || !baseRevision || saving || !dirty || conflict) return;
+    if (!scope || scope.path.startsWith("@linked/") || !preview || preview.path !== scope.path || !baseRevision || saving || !dirty || conflict) return;
     const submitted = draftRef.current;
     setSaving(true);
     setNotice(null);
@@ -269,16 +302,20 @@ function WorkspacePreview({
     setView("split");
   };
 
-  const editable = preview?.kind === "html" || preview?.kind === "markdown";
+  const linked = pane.path.startsWith("@linked/");
+  const editable = !linked && (preview?.kind === "html" || preview?.kind === "markdown");
+  const protocolPreviewUrl = IN_APP && preview?.url
+    ? workspacePreviewUrl(convertFileSrc("", "consilium-workspace"), preview.url, preview.revision)
+    : "";
   const showPreview = view === "preview" || view === "split";
   const htmlRoute = preview?.kind === "html" ? preview.url : null;
   const previewRoot = preview?.workspace_root;
   const previewPath = preview?.path;
   const previewContent = preview?.content;
   const draftRequest = useMemo<HtmlDraftRequest | null>(() => {
-    if (!IN_APP || hidden || !showPreview || !htmlRoute || !previewRoot || previewPath !== pane.path || renderedDraft === previewContent) return null;
+    if (!IN_APP || linked || hidden || !showPreview || !htmlRoute || !previewRoot || previewPath !== pane.path || renderedDraft === previewContent) return null;
     return { conversation, path: pane.path, root: previewRoot, token: htmlRoute.split("/")[0], content: renderedDraft };
-  }, [conversation, root, pane.path, hidden, showPreview, htmlRoute, previewRoot, previewPath, previewContent, renderedDraft]);
+  }, [conversation, root, pane.path, linked, hidden, showPreview, htmlRoute, previewRoot, previewPath, previewContent, renderedDraft]);
 
   useLayoutEffect(() => {
     draftGeneration.current = draftRequest;
@@ -406,9 +443,26 @@ function WorkspacePreview({
   return (
     <div className="project-workspace-preview" data-kind={preview.kind}>
       {error && <div className="project-workspace-stale" role="status">Preview refresh failed: {error}</div>}
+      {linked && preview.kind === "html" && protocolPreviewUrl && (
+        <iframe
+          key={preview.revision}
+          name="consilium-project-workspace-preview"
+          title={`Live project preview: ${preview.name}`}
+          sandbox="allow-scripts"
+          referrerPolicy="no-referrer"
+          src={protocolPreviewUrl}
+        />
+      )}
+      {linked && liveDocument && (
+        <iframe key={preview.revision} title={`Linked ${preview.kind} preview: ${preview.name}`}
+          sandbox="" referrerPolicy="no-referrer" srcDoc={liveDocument} />
+      )}
       {(preview.kind === "image" || preview.kind === "svg") && (
         <div className="project-workspace-image"><img src={preview.content} alt={preview.name} /></div>
       )}
+      {preview.kind === "mermaid" && <WorkspaceMermaid source={preview.content} eco={eco} />}
+      {preview.kind === "model" && <WorkspaceModel preview={preview} url={protocolPreviewUrl} eco={eco} />}
+      {(preview.kind === "step" || preview.kind === "module") && <WorkspaceModuleRenderer preview={preview} url={protocolPreviewUrl} />}
       {preview.kind === "code" && <pre><code>{preview.content}</code></pre>}
     </div>
   );
@@ -435,6 +489,8 @@ function PaneCard({
 }) {
   const selected = layout.selected === pane.path;
   const maximized = layout.maximized === pane.path;
+  const [sharing, setSharing] = useState(false);
+  const [shareNotice, setShareNotice] = useState<string | null>(null);
   const resolve = useCallback((requested: string, resolved: string) => {
     update((current) => resolveWorkspacePane(current, requested, resolved));
   }, [update]);
@@ -459,6 +515,7 @@ function PaneCard({
               Changed by {ownerName(pane.lastActor, agents)} {changeTime(pane.lastChangedAt)}
             </small>
           )}
+          {shareNotice && <small className="project-workspace-change" role="status">{shareNotice}</small>}
         </div>
         <div className="project-workspace-owners" aria-label="Pane collaborators">
           {pane.owners.map((owner) => (
@@ -469,6 +526,21 @@ function PaneCard({
           {pane.owners.length > 1 && <em>shared</em>}
         </div>
         <div className="project-workspace-pane-actions">
+          {!pane.path.startsWith("@linked/") && (
+            <button type="button" className="link" disabled={sharing}
+              title="Share this bounded file bundle with linked computers"
+              aria-label={`Share ${pane.path} with linked computers`}
+              onClick={(event) => {
+                event.stopPropagation();
+                setSharing(true);
+                setShareNotice(null);
+                void api.projectWorkspaceShare(conversation, pane.path, root).then((count) => {
+                  setShareNotice(count > 0
+                    ? `Shared with ${count} linked computer${count === 1 ? "" : "s"}`
+                    : "No linked computer needed this revision");
+                }).catch((reason) => setShareNotice(String(reason))).finally(() => setSharing(false));
+              }}>{sharing ? "Sharing…" : "Share"}</button>
+          )}
           <button type="button" className="link" title="Move pane left" aria-label={`Move ${pane.path} left`}
             onClick={(event) => { event.stopPropagation(); update((current) => moveWorkspacePane(current, pane.path, -1)); }}>←</button>
           <button type="button" className="link" title="Move pane right" aria-label={`Move ${pane.path} right`}
@@ -568,10 +640,12 @@ export function createProjectWorkspaceActions({
   return async () => {
     if (!conversation || !root) return;
     try {
+      const catalog = await api.modulesCatalog().catch(() => null);
+      const moduleExtensions = catalog?.modules.flatMap((module) => module.renderers.flatMap((renderer) => renderer.extensions)) ?? [];
       const result = await openScopedWorkspaceFile({
         conversation,
         root,
-        pick: api.pickWorkspaceFile,
+        pick: (workspace) => api.pickWorkspaceFile(workspace, moduleExtensions),
         preview: api.projectWorkspacePreview,
         isCurrent,
         commit: (preview) => update((current) => openWorkspacePane(current, preview.path, "human", preview.name)),

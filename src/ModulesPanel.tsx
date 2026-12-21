@@ -110,6 +110,10 @@ export default function ModulesPanel({ conversation, launch, close }: {
     () => catalog?.modules.reduce((count, module) => count + module.actions.length, 0) ?? 0,
     [catalog],
   );
+  const rendererCount = useMemo(
+    () => catalog?.modules.reduce((count, module) => count + module.renderers.length, 0) ?? 0,
+    [catalog],
+  );
 
   const busy = Boolean(running) || busyPackage;
 
@@ -270,9 +274,9 @@ export default function ModulesPanel({ conversation, launch, close }: {
         <div className="modules-heading">
           <div>
             <h2 id="modules-title" tabIndex={-1} ref={heading}>Modules</h2>
-            <p className="muted small">Optional local workflows that run through the same council, permissions, and approvals as an ordinary message.</p>
+            <p className="muted small">Optional workflows plus network-blocked Project Workspace renderers. Workflows use ordinary council permissions; renderers receive only selected file bytes in a sandbox.</p>
           </div>
-          <span className="module-count" aria-label={`${actionCount} module actions`}>{actionCount}</span>
+          <span className="module-count" aria-label={`${actionCount} module actions and ${rendererCount} renderers`}>{actionCount} · {rendererCount} view</span>
         </div>
 
         <div className="module-toolbar">
@@ -374,6 +378,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
                 <span>Key fingerprint: <code title={inspection.key_fingerprint}>{inspection.key_fingerprint.slice(0, 23)}…</code></span>
               )}
               <span>Actions ({inspection.actions.length}): {inspection.actions.join(", ")}</span>
+              <span>Workspace renderers ({inspection.renderers.length}): {inspection.renderers.join(", ") || "none"}</span>
               {inspection.connector_adapter && <span>Connector: <code>{inspection.connector_adapter}</code></span>}
             </div>
             {inspection.block_reason && (
@@ -483,6 +488,15 @@ export default function ModulesPanel({ conversation, launch, close }: {
                 <span className="module-update-scope">
                   Supported update scope: {module.connector.supported_updates.join(" · ")}
                 </span>
+              </div>
+            )}
+            {module.renderers.length > 0 && (
+              <div className="module-renderers" aria-label={`${module.name} Project Workspace renderers`}>
+                {module.renderers.map((renderer) => (
+                  <span key={renderer.id} title={renderer.description || "Sandboxed Project Workspace renderer"}>
+                    {renderer.name} · {renderer.extensions.map((value) => `.${value}`).join(", ")}
+                  </span>
+                ))}
               </div>
             )}
             <div className="module-actions">
