@@ -1641,7 +1641,7 @@ rather than guessing."
         s.push_str(prompt::PROJECT_WORKSPACE_GUIDANCE);
     }
     if crate::computer_control::AVAILABLE && about(&["app", "window", "click", "press", "button", "menu", "type ", "control"]) {
-        s.push_str(prompt::COMPUTER_CONTROL_GUIDANCE);
+        s.push_str(&prompt::computer_control_guidance());
     }
     if prompt::may_prepare_offline_update(true, ctx) && about(&["update", "upgrade", "offline"]) {
         s.push_str(prompt::OFFLINE_UPDATE_GUIDANCE);
