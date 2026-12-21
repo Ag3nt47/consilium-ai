@@ -6,7 +6,6 @@ type FreshArrival = { expires: number; presented: Set<string> };
 const FRESH_MS = 1800;
 const RECENT_DELIVERY_MS = 30_000;
 const REVEAL_ACTIVE_MS = 1250;
-const MAX_FOLLOW_WAIT_MS = 1800;
 
 /** Tracks real arrivals independently of which transcript rows are mounted. */
 export function createCardArrivals() {
@@ -70,10 +69,9 @@ export function RevealOnArrival({ arrivals, eventId, surface, enabled, activeDur
       // keep an early scroll-anchoring adjustment from starting the entrance in mid-glide.
       let frame = 0;
       let settled = 0;
-      const begin = performance.now();
-      const check = (now: number) => {
+      const check = () => {
         settled = !readyToReveal || readyToReveal() ? settled + 1 : 0;
-        if (settled >= 2 || now - begin >= MAX_FOLLOW_WAIT_MS) {
+        if (settled >= 2) {
           setStarted(current => current === started ? { ...current, waiting: false } : current);
         } else {
           frame = requestAnimationFrame(check);

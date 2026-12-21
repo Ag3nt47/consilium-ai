@@ -2735,15 +2735,37 @@ export default function App() {
     }
   };
   const [cli, setCli] = useState<CliInstall | null>(null);
-  const endRef = useRef<HTMLDivElement>(null);
   // Follow new messages only while the human is at the bottom of the chat. Scrolling up to read
   // (or jumping to a request) pins the view until they scroll back down or press "New messages".
   const messagesRef = useRef<HTMLElement>(null);
   const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
+  const arrivalScrollSample = useRef<{ top: number; height: number; viewport: number; changedAt: number } | null>(null);
   const readyForArrival = useCallback(() => {
     const messages = messagesRef.current;
-    return !followRef.current || !messages || chatAtEnd(messages);
+    if (!followRef.current || !messages) {
+      arrivalScrollSample.current = null;
+      return true;
+    }
+    const now = performance.now();
+    const sample = arrivalScrollSample.current;
+    const top = messages.scrollTop;
+    const height = messages.scrollHeight;
+    const viewport = messages.clientHeight;
+    if (!sample || Math.abs(sample.top - top) > .5 || sample.height !== height || sample.viewport !== viewport) {
+      arrivalScrollSample.current = { top, height, viewport, changedAt: now };
+      return false;
+    }
+    // Keep the final viewport steady before starting the line, even if a worker's status
+    // panel or an attachment changes height beside the transcript during the scroll.
+    if (chatAtEnd(messages)) return now - sample.changedAt >= 80;
+    if (now - sample.changedAt >= 180) {
+      // A stopped native smooth scroll may have ended at an old target. Resume toward the
+      // actual bottom instead of exposing the new card before it has reached its location.
+      scrollChatToEnd(messages, "smooth");
+      sample.changedAt = now;
+    }
+    return false;
   }, []);
   const lastScrollTopRef = useRef(0);
   const smoothFollowUntilRef = useRef(0);
@@ -3323,7 +3345,7 @@ export default function App() {
       // growth; restarting native smooth scrolling on every chunk makes the chat feel springy.
       if (shown > 0 || mine) {
         if (smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
-        endRef.current?.scrollIntoView({ behavior: chatScrollBehavior(smoothChatMotion) });
+        if (messagesRef.current) scrollChatToEnd(messagesRef.current, chatScrollBehavior(smoothChatMotion));
       }
     } else if (shown > 0) {
       setUnseen((n) => n + shown);
@@ -3445,7 +3467,7 @@ export default function App() {
     followRef.current = true;
     setUnseen(0);
     if (smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
-    endRef.current?.scrollIntoView({ behavior: chatScrollBehavior(smoothChatMotion) });
+    if (messagesRef.current) scrollChatToEnd(messagesRef.current, chatScrollBehavior(smoothChatMotion));
   }
 
   useEffect(() => {
@@ -5791,7 +5813,6 @@ export default function App() {
             ))}
             </Fragment>
           ))}
-          <div ref={endRef} />
           {awayFromLatest && (
             <div className="jump-latest-wrap">
               <button type="button" className="jump-latest" onClick={scrollToLatest} title="Jump to the newest message" aria-label="Jump to the newest message">

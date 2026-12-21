@@ -767,7 +767,7 @@ async function runCase(origin, theme, reduced, width = 1240) {
     if (!reduced) {
       const firstActive = follow.frames.find(frame => frame.active);
       assert.ok(follow.frames.some(frame => frame.waiting), "a fresh card reserves its geometry before playing the entrance");
-      assert.ok(firstActive && firstActive.gap <= 5, "the entrance begins only after the following transcript reaches its final position");
+      assert.ok(firstActive && firstActive.gap <= 5, `the entrance begins only after the following transcript reaches its final position (first active gap: ${firstActive?.gap})`);
       assert.ok(follow.frames.every(frame => !frame.historyActive), "following the new card never restarts an older card");
       if (firstActive.top > follow.before.top + 20) {
         assert.ok(follow.frames.some(frame => frame.waiting && frame.top > follow.before.top + 1 && frame.top < firstActive.top - 1),
