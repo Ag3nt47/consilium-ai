@@ -3045,16 +3045,15 @@ impl Sync {
         let mut mirrors = self.mirrors.lock().unwrap();
         let Some(conversation) = mirrors.map.get(&format!("{}/{}", packet.node_id, shared.conversation)).cloned() else { return Ok(None) };
         if self.store.meta(&conversation).is_err() { return Ok(None); }
-        if mirrors.owner_review_cutoffs.get(&conversation).is_some_and(|cutoff| cutoff.owner == packet.node_id
-            && cutoff.pairing == pairing && cutoff.issued_ms >= issued_ms) { return Ok(None); }
-        let original = mirrors.owner_review_cutoffs.insert(conversation.clone(), OwnerReviewCutoff {
-            owner: packet.node_id.clone(), pairing: pairing.into(), issued_ms,
-        });
-        if let Err(error) = self.save(&mirrors) {
-            if let Some(original) = original { mirrors.owner_review_cutoffs.insert(conversation, original); }
-            else { mirrors.owner_review_cutoffs.remove(&conversation); }
-            return Err(error);
+        if !mirrors.owner_review_cutoffs.get(&conversation).is_some_and(|cutoff| cutoff.owner == packet.node_id
+            && cutoff.pairing == pairing && cutoff.issued_ms >= issued_ms) {
+            mirrors.owner_review_cutoffs.insert(conversation, OwnerReviewCutoff {
+                owner: packet.node_id.clone(), pairing: pairing.into(), issued_ms,
+            });
         }
+        // Revoke in memory even when the disk refuses the write. A replay of the exact or
+        // older cutoff retries the durable snapshot rather than restoring active grants.
+        self.save(&mirrors)?;
         Ok(None)
     }
 
@@ -4674,7 +4673,7 @@ fn file_received(sync: &Sync, link: &crate::link::Link, packet: &PeerPacket) -> 
                 });
             }
             Some(LOCAL_REVIEW_REVOKE_KIND) => {
-                let shared = serde_json::from_value(packet.payload.clone()).map_err(|error| error.to_string())?;
+                let Ok(shared) = serde_json::from_value(packet.payload.clone()) else { return Ok(None) };
                 return sync.take_owner_review_revoke(packet, shared, &pairing);
             }
             Some(LOCAL_REVIEW_INTENT_KIND) => {
@@ -4696,9 +4695,12 @@ pub fn receive(packet: &PeerPacket) -> Result<Option<Event>, String> {
     let Some((sync, link)) = SYNC.get().zip(crate::link_handle()) else { return Ok(None) };
     wait_for_replay();
     let result = file_received(sync, link, packet);
-    // Cleanup controls have their own durable work journal. Retry a failed admission; ordinary
-    // chat continues with the existing replay behavior.
-    if crate::conversation_cleanup::is_control(packet) { result } else { Ok(result.ok().flatten()) }
+    // Retry failed durable cleanup and review revocation writes. Invalid/stale controls are
+    // terminal; ordinary chat and renewable review intents keep their existing replay behavior.
+    if crate::conversation_cleanup::is_control(packet) || (packet.kind == PacketKind::Chat
+        && packet.payload.get("kind").and_then(Value::as_str) == Some(LOCAL_REVIEW_REVOKE_KIND)) {
+        result
+    } else { Ok(result.ok().flatten()) }
 }
 
 pub(crate) fn lan_notes() -> Result<Vec<crate::lan_notes::Note>, String> {
@@ -6769,8 +6771,15 @@ mod tests {
         let revoke = owner.owner_review_revoke_packet(&conv, "node-source", now + 1).unwrap();
         let revoke_packet = packet("node-owner", "revoke", revoke.clone());
         assert!(is_pair_bound_control(&revoke_packet));
+        let fault = origin.path.with_extension("json.tmp");
+        std::fs::create_dir(&fault).unwrap();
+        assert!(origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke.clone()).unwrap(), "fixture-pair").is_err());
+        assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty(), "a failed write must not restore live authority");
+        std::fs::remove_dir(&fault).unwrap();
         origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke).unwrap(), "fixture-pair").unwrap();
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty());
+        let reopened = Sync::new(origin.store.clone(), &source_dir);
+        assert!(reopened.owner_review_permits(&mirror, "fixture-pair", now).is_empty(), "same-packet retry persisted the cutoff");
         // The request has no outcome, so only the explicit cutoff can reject this old grant.
         assert!(accept(&incoming, proposed_request, true).unwrap().is_none());
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty());
