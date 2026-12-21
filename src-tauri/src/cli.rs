@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const COMMANDS: &[&str] =
-    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage"];
+    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage"];
 
 /// Whether the program was started as the terminal command rather than to open the window.
 pub fn wants_cli(args: &[String]) -> bool {
@@ -33,6 +33,7 @@ Usage:
   consilium stop [options]           stop the AIs in a conversation (here or in the app)
   consilium status                   the council: who is in it, signed in, access
   consilium check                    one tiny test message to every AI (uses a little allowance)
+  consilium task-audit               review the shared task ledger and duplicate candidates (JSON)
   consilium install-cli              install this `consilium` command for your terminal
   consilium watchdog-signal setup    set up the private Signal restart group (Windows)
   consilium watchdog-signal commands post the Watchdog command list to Signal
@@ -439,6 +440,14 @@ pub fn main(args: Vec<String>) -> i32 {
         "--version" | "-V" => {
             print(&format!("consilium {}\n", env!("CARGO_PKG_VERSION")));
             return 0;
+        }
+        "task-audit" => {
+            if args.len() != 1 { return fail("task-audit does not take arguments"); }
+            let Some(data) = crate::data_dir() else { return fail("couldn't find this computer's app data folder") };
+            return match crate::tasks::audit(&data.join("conversations")).and_then(|audit| serde_json::to_string_pretty(&audit).map_err(|e| e.to_string())) {
+                Ok(report) => { print(&format!("{report}\n")); 0 }
+                Err(error) => fail(&error),
+            };
         }
         "install-cli" => {
             return match install() {
