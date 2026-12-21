@@ -228,7 +228,37 @@ async function checkQuickHints(page) {
     assert.deepEqual(await describedBy(), initial, "Escape removes only the tooltip description");
   }
 
-  await reply.hover();
+  // Native scrolling can continue after Playwright has positioned an element for hover.
+  // The real tooltip deliberately dismisses on scroll, so position the message first and
+  // enter the button only after its hit-tested geometry and scroll events have settled.
+  await page.mouse.move(0, 0);
+  await reply.scrollIntoViewIfNeeded();
+  const anchor = await reply.evaluate(button => new Promise((done, fail) => {
+    const started = performance.now();
+    let quietSince = started;
+    let previousGeometry = "";
+    const scrolled = () => { quietSince = performance.now(); };
+    window.addEventListener("scroll", scrolled, true);
+    function sample(now) {
+      const rect = button.getBoundingClientRect();
+      const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      const geometry = [rect.left, rect.top, rect.width, rect.height].join(",");
+      const hittable = rect.width > 0 && rect.height > 0 && button.contains(document.elementFromPoint(point.x, point.y));
+      if (geometry !== previousGeometry || !hittable) quietSince = now;
+      previousGeometry = geometry;
+      if (hittable && now - quietSince >= 100) {
+        window.removeEventListener("scroll", scrolled, true);
+        done(point);
+      } else if (now - started >= 5000) {
+        window.removeEventListener("scroll", scrolled, true);
+        fail(new Error("The Reply button never settled in view before hover"));
+      } else {
+        requestAnimationFrame(sample);
+      }
+    }
+    requestAnimationFrame(sample);
+  }));
+  await page.mouse.move(anchor.x, anchor.y);
   await tooltip.locator(".card-writing-overlay").waitFor({ state: "visible" });
   assert.equal(await tooltip.getAttribute("data-reveal-active"), "true", "hover reveals and types the chat hint");
   await checkShownAndDismiss();
