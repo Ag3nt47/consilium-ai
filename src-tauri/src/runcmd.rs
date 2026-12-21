@@ -1240,6 +1240,20 @@ mod tests {
     }
 
     #[test]
+    fn local_prose_and_untyped_fences_never_become_command_boxes() {
+        let command = "Select-String -LiteralPath 'docs/rulebooks/local-reliability.md' -SimpleMatch -Pattern 'A Denied receipt closes that command'";
+        let untyped = format!("```\n[Phi] Run the command: {command} | Out-String | Select-Object -Index 0\n```");
+        let inline = format!("[Phi (you)] ```powershell\n{command}\n```");
+        for reply in [untyped, inline] {
+            assert!(!fenced_blocks(&reply).iter().any(closed_shell_box));
+        }
+        let typed = fenced_blocks(&format!("```powershell\n{command}\n```"));
+        assert_eq!(typed.len(), 1);
+        assert!(closed_shell_box(&typed[0]));
+        assert_eq!(typed[0].code, command);
+    }
+
+    #[test]
     fn plans_each_shell_per_system() {
         let mac = plan(Shell::Posix, "$ sudo softwareupdate -l\necho ok", "macos").unwrap();
         assert_eq!(mac.program, "/usr/bin/osascript");

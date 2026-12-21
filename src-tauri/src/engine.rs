@@ -4210,6 +4210,7 @@ mod tests {
         let (fitted, _) = crate::apiagent::fit_to_window(system, &oversized_history, 4096);
         assert!(fitted.contains("Always for local AIs, from the `local-reliability` rule book:"));
         assert!(fitted.contains("Use at most one executable shell command box per reply."));
+        assert!(fitted.contains("Open and close your OS-tagged shell fence on separate lines; no prose inside. Copy an exact authorized command unchanged."));
         let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
         assert!(fitted.contains(&format!("post one command alone in a ```{shell} box")), "the command instructions survive a 4096-token window");
         let (board, focus) = (prompt.find("TASK BOARD").unwrap(), prompt.find("FOCUS (from Consilium, for this reply)").unwrap());
