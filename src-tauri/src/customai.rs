@@ -260,6 +260,11 @@ pub fn local_model_capabilities() -> Vec<ModelCapability> {
         .collect()
 }
 
+/// Local power cards include providers whose optional model name is blank.
+pub(crate) fn local_power_entries() -> Vec<CustomAi> {
+    load().into_iter().filter(|entry| entry.local && validate(entry).is_ok()).take(MAX_AIS).collect()
+}
+
 pub fn local_models() -> Vec<LocalModel> {
     load().into_iter()
         .filter(|entry| entry.local && !entry.model.is_empty() && validate(entry).is_ok())

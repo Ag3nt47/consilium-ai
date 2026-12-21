@@ -2,6 +2,8 @@
 
 Status: deferred to a later app update at the user's request. This document is the implementation plan for that future release.
 
+The shared task-board audit is a separate, bounded maintenance feature. It checks for duplicate records periodically, keeps the evidence for compatible explicit merges, and gives the Council existing task numbers to review. The autonomous idle self-maintenance cycle described below remains deferred.
+
 ## Idle self-maintenance
 
 - Give the owner an explicit automatic self-maintenance setting for Consilium itself. When enabled, an idle council should initiate a maintenance cycle without waiting for a human message, while yielding to human-assigned work, active commands, and pending installations.

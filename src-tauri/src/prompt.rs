@@ -1075,7 +1075,7 @@ fn successful_command_output(event: &Event) -> Option<(&str, &str, &str)> {
     receipt.0.contains("(exit 0, succeeded, ").then_some(receipt)
 }
 
-fn command_output(event: &Event) -> Option<(&str, &str, &str)> {
+pub(crate) fn command_output(event: &Event) -> Option<(&str, &str, &str)> {
     if event.kind != "message" || event.sender != "human" || !event.attachments.is_empty() {
         return None;
     }
@@ -1566,6 +1566,20 @@ pub fn mentioned_agents(text: &str) -> Vec<String> {
     dedup(mentions(text).into_iter().filter(|(_, c)| c.as_ref().is_none_or(|c| !here.is_empty() && slug(c) == here)).map(|(id, _)| id))
 }
 
+/// A linked human message with specific handles is for those computers. Unqualified handles
+/// refer to the sending computer, including custom IDs that are unknown to this recipient.
+/// A message without handles keeps the ordinary linked Council broadcast behavior.
+pub(crate) fn linked_human_mentions(text: &str, source_targets: &[String], local_computer: &str) -> Option<Vec<String>> {
+    let named = mentions(text);
+    let explicitly_addressed_source = text.split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '@' | '-' | '_')))
+        .any(|token| token.strip_prefix('@').is_some_and(|handle|
+            source_targets.iter().any(|id| id.eq_ignore_ascii_case(handle))));
+    if named.is_empty() && !explicitly_addressed_source { return None; }
+    let local = slug(local_computer);
+    Some(dedup(named.into_iter().filter(|(_, computer)| computer.as_ref().is_some_and(|computer|
+        !local.is_empty() && slug(computer) == local)).map(|(id, _)| id)))
+}
+
 /// Raw computer names and their displayed, disambiguated nicknames both identify enrolled peers.
 pub(crate) fn names_enrolled_computer(computer: &str, peers: &[(String, String)]) -> bool {
     let computer = slug(computer);
@@ -1598,6 +1612,14 @@ pub fn mentioned_here(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_human_handles_do_not_wake_unaddressed_local_models() {
+        assert_eq!(linked_human_mentions("@gpt-lukes-mbp verify only #4703", &["gpt".into()], "Lukes-MBP"), Some(vec!["gpt".into()]));
+        assert_eq!(linked_human_mentions("@phi report the existing receipt", &["phi".into()], "Lukes-MBP"), Some(vec![]));
+        assert_eq!(linked_human_mentions("@gpt-windows-pc continue", &["gpt".into()], "Lukes-MBP"), Some(vec![]));
+        assert_eq!(linked_human_mentions("Please have the council review the results", &["gpt".into()], "Lukes-MBP"), None);
+    }
 
     #[test]
     fn live_status_goes_after_the_conversation_and_before_the_closing_line() {

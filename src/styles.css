@@ -3226,7 +3226,7 @@ pre {
 
 /* Semantic color tokens for TASK: lines and Tasks: system notes */
 .task-take { --task-color: var(--task-take); }
-.task-hand { --task-color: var(--task-hand); }
+.task-hand, .task-merge { --task-color: var(--task-hand); }
 .task-done { --task-color: var(--task-done); }
 .task-blocked { --task-color: var(--task-blocked); }
 .task-add { --task-color: var(--task-add); }

@@ -37,6 +37,7 @@ mod local_focus;
 mod local_health;
 mod local_scout;
 mod localpower;
+mod local_power_status;
 mod liveui;
 mod ui_request;
 #[cfg(any(target_os = "macos", test))]
@@ -59,6 +60,7 @@ pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;
 mod peer_model;
+mod peer_voice;
 mod peer_processes;
 mod process_actions;
 mod process_control_native;
@@ -2878,6 +2880,33 @@ pub fn run() {
             }
             // Keeps the window in step with the terminal command.
             tauri::async_runtime::spawn(engine.clone().watch(true));
+            // Review the shared board without spending an AI turn. Only explicitly marked,
+            // equivalent inactive duplicates can be consolidated automatically.
+            {
+                let engine = engine.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    loop {
+                        let e = engine.clone();
+                        let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                            let Some(conv) = e.store.list().into_iter().find(|m| !peer_sync::is_mirror(&m.id)) else { return Ok(()) };
+                            if let Some(note) = tasks::maintain_duplicates(e.store.dir())? {
+                                e.ui.task_board_changed();
+                                peer_sync::share_board(&conv.id);
+                                e.note(&conv.id, &note)?;
+                                e.board_changed(Some(&conv.id));
+                            }
+                            Ok(())
+                        }).await;
+                        match result {
+                            Ok(Ok(())) => {},
+                            Ok(Err(error)) => eprintln!("Task board review: {error}"),
+                            Err(error) => eprintln!("Task board review: {error}"),
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
+                    }
+                });
+            }
             // Reads each active project's GitHub checks and posts a note when they finish.
             tauri::async_runtime::spawn(ci::watch(engine.clone()));
             // Carries the newest conversation to and from Signal once setup is verified.
@@ -2905,7 +2934,11 @@ pub fn run() {
                 let engine = app.state::<AppState>().engine.clone();
                 std::thread::spawn(move || {
                     let mut writer = hivemind_status::Writer::default();
+                    let mut power_writer = local_power_status::Writer::default();
                     loop {
+                        if let Err(e) = power_writer.write(&engine.data) {
+                            eprintln!("local power status: {e}");
+                        }
                         let local = hivemind_status::gather(&engine.store);
                         hivemind_status::publish_local(local.state());
                         if let (Some(link), Some(dir)) = (link_handle(), data_dir()) {
@@ -2949,7 +2982,9 @@ pub fn run() {
                 Ok(l) => {
                     if l.enabled() {
                         let started = l.clone();
-                        tauri::async_runtime::spawn(async move { started.start() });
+                        tauri::async_runtime::spawn(async move {
+                            started.start_with_radio_recovery().await
+                        });
                     }
                     let _ = LINK.set(l);
                 }
@@ -3121,6 +3156,7 @@ pub fn run() {
             voice_packs::voice_cancel,
             voice_packs::voice_briefing,
             voice_packs::voice_pack_set_persona,
+            voice_packs::voice_pack_set_sharing,
             voice_packs::voice_pack_decline,
             voice_packs::voice_pack_set_options,
             list_conversations,
