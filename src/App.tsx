@@ -1947,12 +1947,12 @@ function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
   const color = wifiColor(pct);
   return (
     <div className="wifi-strength" role="meter" aria-label="Wi-Fi strength" aria-valuemin={0} aria-valuemax={100}
-      aria-valuenow={pct} aria-valuetext={wifi.connected ? `${pct}%, ${wifiLabel(pct)}` : "Off"} title={wifiDetail(wifi)}>
+      aria-valuenow={pct} aria-valuetext={wifi.connected ? `${pct}%, ${wifiLabel(pct)}` : "No link"} title={wifiDetail(wifi)}>
       <div className="pc-pressure-header">
         <span className="pc-pressure-title">Wi-Fi</span>
         {wifi.connected
           ? <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
-          : <span className="pc-pressure-val muted">Off</span>}
+          : <span className="pc-pressure-val muted">No link</span>}
       </div>
       <div className="pc-pressure-track">
         {wifi.connected && (
@@ -1966,7 +1966,7 @@ function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
 /** Wi-Fi section of the System Status dialog: connection, link quality, signal and link rate. */
 function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
   if (!wifi) return <p className="muted small">Wi-Fi status isn't available on this computer.</p>;
-  if (!wifi.connected) return <p className="muted small">Wi-Fi is off or not connected.</p>;
+  if (!wifi.connected) return <p className="muted small">{wifi.recovery_detail || "Wi-Fi is off or not connected."}</p>;
   const pct = Math.min(100, Math.max(0, Math.round(wifi.percent)));
   const color = wifiColor(pct);
   return (

@@ -619,6 +619,7 @@ dependencies = [
  "libc",
  "mdns-sd",
  "objc2",
+ "objc2-core-wlan",
  "objc2-foundation",
  "objc2-io-bluetooth",
  "png",
@@ -646,6 +647,7 @@ dependencies = [
  "uuid",
  "webview2-com",
  "whisper-rs",
+ "windows",
  "windows-core",
  "windows-sys 0.61.2",
 ]
@@ -2697,6 +2699,16 @@ dependencies = [
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
+]
+
+[[package]]
+name = "objc2-core-wlan"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c71e34919aba0d701380d911702455038a8a3587467fe0141d6a71501e7ffe48"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
 ]
 
 [[package]]

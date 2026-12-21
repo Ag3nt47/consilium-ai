@@ -30,6 +30,8 @@ use controller::SessionRelay;
 mod macos;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_radio;
 #[cfg(any(windows, target_os = "macos", test))]
 mod stream;
 
@@ -65,7 +67,9 @@ fn control() -> &'static Controller { CONTROL.get_or_init(Controller::new) }
 pub fn initialize(app: tauri::AppHandle) {
     #[cfg(target_os = "macos")]
     macos::initialize(app);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    windows_radio::initialize(app);
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = app;
     let settings = crate::data_dir()
         .and_then(|dir| std::fs::read(dir.join("native-bluetooth.json")).ok())
@@ -78,6 +82,67 @@ pub fn is_enabled() -> bool {
     control().is_enabled()
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
+#[derive(Clone)]
+pub(super) struct RadioAuthorization {
+    link: CancellationToken,
+    opt_in: CancellationToken,
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl RadioAuthorization {
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.link.is_cancelled() || self.opt_in.is_cancelled()
+    }
+
+    pub(super) async fn cancelled(&self) {
+        tokio::select! {
+            _ = self.link.cancelled() => {},
+            _ = self.opt_in.cancelled() => {},
+        }
+    }
+}
+
+/// A failure is valid only for the Bluetooth opt-in generation that encountered it.
+#[cfg(any(windows, target_os = "macos"))]
+static RECOVERY_FAILURE: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
+
+/// Both PeerLink and the native Bluetooth opt-in must remain enabled through the
+/// side effect and readback. A hardware or OS policy block stays visible.
+pub(crate) async fn recover_radio_power(link: CancellationToken) -> Result<bool, String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let epoch = control().active_epoch().ok_or("Native Bluetooth recovery is not enabled")?;
+        let authorized = RadioAuthorization { link, opt_in: epoch.token.clone() };
+        if authorized.is_cancelled() { return Err("Native Bluetooth recovery was cancelled.".into()); }
+        #[cfg(target_os = "macos")]
+        let outcome = macos::recover_radio_power(authorized.clone()).await;
+        #[cfg(windows)]
+        let outcome = windows_radio::recover_radio_power(authorized.clone(), epoch.id).await;
+        if authorized.is_cancelled() { return Err("Native Bluetooth recovery was cancelled.".into()); }
+        *RECOVERY_FAILURE.lock().unwrap_or_else(|error| error.into_inner()) =
+            outcome.as_ref().err().map(|error| (epoch.id, error.clone()));
+        let changed = outcome?;
+        #[cfg(target_os = "macos")]
+        {
+            // A listener that failed while the radio was off still needs controlled retry
+            // if macOS brought the radio up before this recovery.
+            let retry = changed || control().failed_listener_in_epoch(epoch.id);
+            if retry && (authorized.is_cancelled() || !control().retry_if_current(epoch.id)) {
+                return Err("Native Bluetooth was disabled while radio recovery was finishing.".into());
+            }
+            Ok(retry)
+        }
+        #[cfg(windows)]
+        Ok(changed)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = link;
+        Ok(false)
+    }
+}
+
 pub fn status() -> Status {
     let supported = cfg!(any(windows, target_os = "macos"));
     let (enabled, failure) = control().snapshot();
@@ -86,16 +151,29 @@ pub fn status() -> Status {
         "Native Bluetooth is available on Windows and macOS.".into()
     } else if !enabled {
         "Bluetooth is off in Consilium. Enable it on both paired computers to use their native Bluetooth connection.".into()
-    } else if let Some(failure) = failure {
-        failure
     } else if endpoint.is_some() {
         "Bluetooth is ready for a paired Windows computer. PeerLink still verifies each connection.".into()
+    } else if let Some(failure) = radio_recovery_failure() {
+        failure
+    } else if let Some(failure) = failure {
+        failure
     } else if cfg!(windows) {
         "Ready to connect to a paired Mac with Consilium Bluetooth enabled. Keep Ethernet connected while the Mac announces its Bluetooth address.".into()
     } else {
         "Starting Bluetooth. Allow Bluetooth access if macOS asks, and pair the computers in their Bluetooth settings.".into()
     };
     Status { supported, enabled, endpoint, detail }
+}
+
+fn radio_recovery_failure() -> Option<String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let epoch = control().active_epoch()?;
+        RECOVERY_FAILURE.lock().unwrap_or_else(|error| error.into_inner())
+            .as_ref().filter(|(id, _)| *id == epoch.id).map(|(_, error)| error.clone())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    None
 }
 
 pub fn set_enabled(enabled: bool) -> Result<Status, String> {
@@ -184,6 +262,19 @@ impl AsyncWrite for ManagedStream {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn recovery_requires_both_the_link_and_bluetooth_opt_in() {
+        for cancel_link in [true, false] {
+            let link = tokio_util::sync::CancellationToken::new();
+            let opt_in = tokio_util::sync::CancellationToken::new();
+            let authorized = super::RadioAuthorization { link: link.clone(), opt_in: opt_in.clone() };
+            assert!(!authorized.is_cancelled());
+            if cancel_link { link.cancel(); } else { opt_in.cancel(); }
+            authorized.cancelled().await;
+            assert!(authorized.is_cancelled());
+        }
+    }
+
     #[test]
     fn endpoint_requires_one_canonical_device_without_path_or_channel() {
         assert_eq!(super::device_address("rfcomm://A1b2C3d4E5f6").as_deref(), Some("A1B2C3D4E5F6"));

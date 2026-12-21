@@ -74,6 +74,10 @@ const TRIAL_CHUNKS: usize = 4;
 const TRIAL_INTERVAL: Duration = Duration::from_millis(75);
 const BLUETOOTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const AI_STATUS_FRAME_LIMIT: u64 = 16 * 1024;
+/// Radio recovery is deliberately slower than route redial. A disabled radio
+/// gets a bounded enable attempt while ordinary PeerLink authentication keeps
+/// retrying; flapping hardware never creates a hot loop.
+const RADIO_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// The authenticated protocol consumes bytes independently of the physical transport.
 pub trait LinkIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -549,6 +553,12 @@ pub struct Peer {
     pub addrs: Vec<String>,
 }
 
+fn has_disconnected_saved_peer(peers: &[Peer], states: &HashMap<String, PeerState>) -> bool {
+    peers
+        .iter()
+        .any(|peer| !states.get(&peer.node_id).is_some_and(|state| state.tx.is_some()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LinkConfig {
     pub enabled: bool,
@@ -994,6 +1004,8 @@ struct Inner {
     port: u16,
     seq: AtomicU64,
     running: Mutex<Option<CancellationToken>>,
+    // Single-flight across startup, reconnect retries and overlapping service generations.
+    radio_recovery: tokio::sync::Mutex<Option<Instant>>,
     /// Counts link starts; changed under the `running` lock so readers see it with the token.
     run: AtomicU64,
     error: Mutex<Option<String>>,
@@ -1161,6 +1173,7 @@ impl Link {
             port,
             seq: AtomicU64::new(now_ms()),
             running: Mutex::new(None),
+            radio_recovery: tokio::sync::Mutex::new(None),
             run: AtomicU64::new(0),
             error: Mutex::new(None),
             wake_dial: Notify::new(),
@@ -1195,16 +1208,57 @@ impl Link {
 
     /// Starts listening and dialling paired computers. Idempotent.
     pub fn start(&self) {
+        let Some(token) = self.begin_start() else {
+            return;
+        };
+        self.start_services(token);
+    }
+
+    /// On application startup, restore opted-in radios before publishing
+    /// listeners and discovery. Authentication still decides whether a route
+    /// is connected; a powered interface alone is never treated as success.
+    pub async fn start_with_radio_recovery(&self) {
+        let Some(token) = self.begin_start() else {
+            return;
+        };
+        if !cfg!(test) {
+            let peers = self.0.cfg.lock().unwrap().peers.clone();
+            let needs_recovery = {
+                let states = self.0.peers.lock().unwrap();
+                has_disconnected_saved_peer(&peers, &states)
+            };
+            if needs_recovery {
+                let recovering = self.clone();
+                let permission = token.clone();
+                let mut recovery = tokio::spawn(async move { recovering.recover_radios(permission).await });
+                // OS permission/hardware operations may take longer than startup. Keep the
+                // single-flight worker running, but do not strand listeners and route redial.
+                tokio::select! {
+                    _ = token.cancelled() => {},
+                    _ = tokio::time::timeout(Duration::from_secs(10), &mut recovery) => {},
+                }
+            }
+        }
+        if !token.is_cancelled() {
+            self.start_services(token);
+        }
+    }
+
+    fn begin_start(&self) -> Option<CancellationToken> {
         let token = {
             let mut running = self.0.running.lock().unwrap();
             if running.is_some() {
-                return;
+                return None;
             }
             let token = CancellationToken::new();
             *running = Some(token.clone());
             self.0.run.fetch_add(1, Ordering::SeqCst);
             token
         };
+        Some(token)
+    }
+
+    fn start_services(&self, token: CancellationToken) {
         // Bind now, so a pairing code is only shown once the other computer can actually reach us.
         // Tests listen on loopback only: every rebuilt test binary that listened on all interfaces
         // made the macOS firewall (and Windows Defender) ask the user to allow incoming connections.
@@ -2793,6 +2847,7 @@ impl Link {
     async fn supervise(self, token: CancellationToken) {
         let mut backoff: HashMap<String, (Duration, u64)> = HashMap::new();
         let mut pending_dials: HashMap<String, oneshot::Receiver<()>> = HashMap::new();
+        let mut next_radio_recovery = Instant::now();
         loop {
             tokio::select! {
                 _ = token.cancelled() => return,
@@ -2803,6 +2858,16 @@ impl Link {
                 let cfg = self.0.cfg.lock().unwrap();
                 (cfg.node_id.clone(), cfg.peers.clone())
             };
+            let disconnected_saved_peer = {
+                let states = self.0.peers.lock().unwrap();
+                has_disconnected_saved_peer(&peers, &states)
+            };
+            if !cfg!(test) && disconnected_saved_peer && Instant::now() >= next_radio_recovery {
+                next_radio_recovery = Instant::now() + RADIO_RECOVERY_COOLDOWN;
+                let recovering = self.clone();
+                let recovery_token = token.clone();
+                tokio::spawn(async move { recovering.recover_radios(recovery_token).await });
+            }
             pending_dials.retain(|_, dial| {
                 matches!(dial.try_recv(), Err(oneshot::error::TryRecvError::Empty))
             });
@@ -2845,6 +2910,44 @@ impl Link {
             // A working session resets that computer's back-off.
             let states = self.0.peers.lock().unwrap();
             backoff.retain(|id, _| !states.get(id).is_some_and(|s| s.tx.is_some()));
+        }
+    }
+
+    async fn recover_radios(&self, authorized: CancellationToken) {
+        let Ok(mut last_attempt) = self.0.radio_recovery.try_lock() else { return; };
+        if authorized.is_cancelled() || !self.enabled() || !self.has_peers() {
+            return;
+        }
+        if last_attempt.is_some_and(|last| last.elapsed() < RADIO_RECOVERY_COOLDOWN) {
+            return;
+        }
+        let peers = self.0.cfg.lock().unwrap().peers.clone();
+        if !has_disconnected_saved_peer(&peers, &self.0.peers.lock().unwrap()) { return; }
+        *last_attempt = Some(Instant::now());
+        let attempt = authorized.child_token();
+        let _cancel_on_exit = attempt.clone().drop_guard();
+        let wifi_token = attempt.clone();
+        let wifi = tokio::task::spawn_blocking(move || crate::wifi::recover_radio_power(wifi_token));
+        let bluetooth = async {
+            if crate::bluetooth::is_enabled() {
+                crate::bluetooth::recover_radio_power(attempt.clone()).await
+            } else {
+                Ok(false)
+            }
+        };
+        let (wifi, bluetooth) = tokio::join!(wifi, bluetooth);
+        *last_attempt = Some(Instant::now());
+        if authorized.is_cancelled() {
+            return;
+        }
+        let wifi = wifi.unwrap_or_else(|error| Err(format!("Automatic Wi-Fi recovery worker failed: {error}")));
+        for error in [wifi.as_ref().err(), bluetooth.as_ref().err()].into_iter().flatten() {
+            eprintln!("peer link radio recovery: {error}");
+        }
+        if wifi.unwrap_or(false) || bluetooth.unwrap_or(false) {
+            // Radio state alone is not success. Wake the ordinary route dialler;
+            // only its authenticated handshake is allowed to publish connected.
+            self.0.wake_dial.notify_waiters();
         }
     }
 
@@ -3884,6 +3987,38 @@ mod ai_probe_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_recovery_requires_a_saved_peer_without_an_authenticated_session() {
+        let peer = Peer {
+            node_id: "saved-peer".into(),
+            name: "PC".into(),
+            key: "42".repeat(32),
+            addrs: vec!["192.168.1.2:8470".into()],
+        };
+        let mut states = HashMap::new();
+        assert!(!has_disconnected_saved_peer(&[], &states));
+        assert!(has_disconnected_saved_peer(std::slice::from_ref(&peer), &states));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        states.insert(peer.node_id.clone(), PeerState { tx: Some(tx), ..PeerState::default() });
+        assert!(!has_disconnected_saved_peer(&[peer], &states));
+    }
+
+    #[tokio::test]
+    async fn radio_recovery_is_single_flight_and_cancelled_admission_keeps_state_unchanged() {
+        let dir = std::env::temp_dir().join(format!("link-radio-{}", uuid::Uuid::new_v4()));
+        let (link, _) = node(&dir, "radio");
+        let hold = link.0.radio_recovery.lock().await;
+        let token = CancellationToken::new();
+        // This attempt must return without touching an OS radio while another holds the lease.
+        link.recover_radios(token.clone()).await;
+        assert!(hold.is_none());
+        drop(hold);
+        token.cancel();
+        link.recover_radios(token).await;
+        assert!(link.0.radio_recovery.lock().await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn random_test_key() -> Vec<u8> {
         uuid::Uuid::new_v4()
