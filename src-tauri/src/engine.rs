@@ -3038,6 +3038,22 @@ checking what it would remove (list the folder first), so everything else still 
                         specialist_generation.as_deref(), agent.id, &answer.text, &cancel).await;
                 }
             }
+            // A Qwen final reply with several command boxes is an invalid batch, even when the
+            // optional local focus system is off or there was no current FOCUS request.
+            if let Ok(ref mut answer) = reply {
+                let qwen = local && [agent.id, agent.name, handover_model.as_deref().unwrap_or_default(),
+                    chosen_model.as_deref().unwrap_or_default(), answer.model.as_deref().unwrap_or_default()]
+                    .iter().any(|name| name.to_ascii_lowercase().contains("qwen"));
+                if qwen {
+                    if let Some((text, count)) = crate::local_focus::hold_qwen_command_batch(&answer.text) {
+                        answer.text = if text.trim().is_empty() { "[Consilium held an invalid command batch.]".into() } else { text };
+                        let note = format!("Consilium held all {count} shell command boxes from {}. Retry the assigned task with exactly one verified command box, then wait for its receipt.", agent.name);
+                        if let Ok(event) = workload_host.store.append(&workload_host.conversation, council::CONSILIUM, "system", vec![], &note) {
+                            workload_host.ui.event(&event);
+                        }
+                    }
+                }
+            }
             if let Some(path) = summary_path {
                 refresh_git_summary(path).await;
             }
@@ -3567,9 +3583,14 @@ mod tests {
     /// One answer from a local model reached through the real prompt and HTTP path.
     async fn ask_local_model(engine: &Engine, conv: &str, name: &str, replies: Vec<&'static str>)
         -> (AgentReply, Vec<(String, String)>) {
+        ask_named_local_model(engine, conv, name, "qwen-test", replies).await
+    }
+
+    async fn ask_named_local_model(engine: &Engine, conv: &str, name: &str, model: &str, replies: Vec<&'static str>)
+        -> (AgentReply, Vec<(String, String)>) {
         let (base_url, sent) = scripted_local_model(replies).await;
         let agent = crate::customai::test_agent(crate::customai::CustomAi {
-            id: name.to_lowercase(), name: name.into(), base_url, model: "qwen-test".into(),
+            id: name.to_lowercase(), name: name.into(), base_url, model: model.into(),
             local: true, host: None, launcher: None,
         });
         let host = RealHost::new(engine, &Pending::new(conv, vec![agent.id.into()], 1));
@@ -3591,6 +3612,29 @@ mod tests {
         tick();
         let report = format!("Ran command from {name}'s message (exit 0, succeeded, 0.1 s):\n```text\n(no output)\n```\n{}", crate::runcmd::reference(&said.id, index));
         engine.store.append(conv, "human", "message", vec![who.to_string()], &report).unwrap();
+    }
+
+    #[tokio::test]
+    async fn qwen_final_reply_holds_an_invalid_batch_even_without_local_focus() {
+        let dir = std::env::temp_dir().join(format!("consilium-qwen-batch-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        engine.config.set_local_focus(false).unwrap();
+        let conv = engine.store.create("Qwen command batch").unwrap().id;
+        let spam = "```bash\ngit push origin invalid\n```\n```bash\ngit checkout invalid\n```";
+        let (reply, prompts) = ask_local_model(&engine, &conv, "QwenBatch", vec![spam]).await;
+        assert_eq!(prompts.len(), 1);
+        assert!(crate::runcmd::fenced_blocks(&reply.text).is_empty());
+        let events = engine.store.load(&conv).unwrap();
+        let notes: Vec<_> = events.iter().filter(|e| e.sender == council::CONSILIUM && e.text.contains("held all 2 shell command boxes")).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].text.contains("exactly one verified command box"));
+        let one = "```bash\ngit status --short\n```";
+        let (reply, _) = ask_local_model(&engine, &conv, "QwenBatch", vec![one]).await;
+        assert_eq!(reply.text, one);
+        let (reply, _) = ask_named_local_model(&engine, &conv, "LlamaBatch", "llama-test", vec![spam]).await;
+        assert_eq!(reply.text, spam, "other models retain their existing command-box behavior");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

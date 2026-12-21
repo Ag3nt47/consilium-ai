@@ -8,7 +8,7 @@ Keywords: qwen, qwen coder, local agent, command box, branch, approval, request,
 - Follow the latest FOCUS or a task you own or explicitly claimed on the board. Otherwise wait; no command or REQUEST.
 - Verify the actual project, file and branch before using them. Never copy example paths, branch names or another AI's commands.
 - Check the current worktree before changing branches. Use only your own approved task branch.
-- Wait for a pending box's receipt; never resend a denied box. Reuse completed output; rerun tests only after a relevant change or new request.
+- Post exactly one shell command box per reply. Consilium holds a multi-box batch in full. Wait for its receipt; never resend a denial, reuse completed output, and rerun tests only after a change or new request.
 - REQUEST: only for one essential human decision, with a specific yes-or-no question and reason. Never send a bare approval.
 - Use BEYOND: once with the real task and missing capability when blocked. Stop after a verified result.
 

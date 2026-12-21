@@ -853,6 +853,41 @@ be run until something has been seen to fail.",
     }
 }
 
+/// Qwen sometimes emits an entire batch of shell command boxes without waiting for a receipt.
+/// A multi-box reply is invalid: remove every closed shell block, including its contents, so no
+/// command from that batch is stored or offered for execution. Preserve all other text verbatim.
+pub(crate) fn hold_qwen_command_batch(reply: &str) -> Option<(String, usize)> {
+    let blocks = runcmd::fenced_blocks(reply);
+    let runnable = |block: &runcmd::Block| block.closed && runcmd::shell_for(&block.lang).is_some();
+    let count = blocks.iter().filter(|block| runnable(block)).count();
+    if count <= 1 {
+        return None;
+    }
+    let mut remaining = blocks.iter();
+    let mut out = String::new();
+    let mut open: Option<bool> = None;
+    for line in reply.split_inclusive('\n') {
+        if let Some(held) = open {
+            if !held {
+                out.push_str(line);
+            }
+            if runcmd::fenced_block_end(line) {
+                open = None;
+            }
+        } else {
+            if runcmd::fenced_block_start(line).is_some() {
+                let held = remaining.next().is_some_and(runnable);
+                open = Some(held);
+                if held {
+                    continue;
+                }
+            }
+            out.push_str(line);
+        }
+    }
+    Some((out, count))
+}
+
 /// The `BEYOND:` line of a reply: the task number it names, if any, and the reason.
 fn beyond_in(reply: &str) -> Option<(Option<u32>, String)> {
     let mut fenced = false;
@@ -1442,14 +1477,12 @@ pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context, focus: Option<&F
         .collect();
     let others = if others.is_empty() { "the human (@human)".to_string() } else { format!("the human (@human), {}", others.join(", ")) };
     let mut s = format!(
-        "You are {name}, a local AI model in Consilium, a conversation between a human and AI assistants. Also here: {others}. \
-Each message starts with its author's tag, such as [Human].
+        "You are {name}, a local AI model in Consilium. Also here: {others}. Messages have author tags, such as [Human].
 
 Rules for every reply:
 - Write only your own next message, in plain text, with no [Name] tag.
-- Do the newest request addressed to you, and only that. The FOCUS note at the end of the conversation states it. If no one assigned you work, wait unless the FOCUS note explicitly permits claiming an unowned board task.
-- Answer or act. Don't describe what you could do, recap the conversation or restate the request. Keep text to a line \
-or two around a command box: no plans, and no summary of what you are about to do.
+- Follow only the newest request to you in FOCUS. If unassigned, wait unless FOCUS permits claiming an unowned board task.
+- Answer or act. Keep text short around a command box; no plans, recaps or restated requests.
 - Decide small details yourself. Only when you cannot continue without the human, ask on one line starting REQUEST: \
 (they answer with Approve or Deny, so make it a yes-or-no question; start it with [HUMAN_ONLY] when only they know the answer). \
 One request at most; withdraw one you no longer need with WITHDRAW: and its text. Do not repeat a pending request or pretend to approve a command.
@@ -1473,9 +1506,8 @@ needs. Consilium passes it to a cloud AI, and you go on with the next task.
                 "\n\nWORKING ON THE PROJECT\nYou have no tools of your own. To read, change, build or test anything in {workspace}, \
 post one command alone in a ```{shell} box. It runs there {runs} and its output comes back to you as the next message. \
 A box runs exactly as written, so never put a placeholder in one; use ```text for anything that must not run.\n\
-- Go straight to what the request names. Find it with one search, then read only the lines you need (for example {read}). \
-Never list or read the whole project.\n\
-- Wait for a pending command receipt. Do not repeat a denied box or reuse completed output as a new command. Rerun tests only after a relevant change or a new request. Never copy a quoted example.\n\
+- Find what the request names with one search and read only needed lines (use {read}). Never survey the whole project.\n\
+- Wait for each command receipt. Never repeat a denied box or copy examples; reuse completed output. Rerun tests only after a change or new request.\n\
 - Then make the change with a targeted edit, check it with `git diff`, and run the build or test that covers it. \
 Fix what fails before saying it is done.\n\
 - Verify the actual repository, current branch and worktree owner before switching or creating a branch. Commit only on your own branch for the real task; never switch another AI's dirty worktree. Leave pushing and merging to the human \
@@ -1554,6 +1586,32 @@ mod tests {
 
     fn boxed(command: &str) -> String {
         format!("```bash\n{command}\n```")
+    }
+
+    #[test]
+    fn qwen_command_batch_holds_all_102_closed_shell_boxes() {
+        let spam = (0..102).map(|index| format!("```bash\ngit push origin branch-{index}\n```"))
+            .collect::<Vec<_>>().join("\n");
+        let (kept, count) = hold_qwen_command_batch(&spam).unwrap();
+        assert_eq!(count, 102);
+        assert!(kept.trim().is_empty());
+        assert!(runcmd::fenced_blocks(&kept).is_empty());
+    }
+
+    #[test]
+    fn qwen_command_batch_preserves_prose_non_shell_fences_and_cut_off_fences() {
+        let reply = "Before.\r\n```rust\r\nfn main() {}\r\n```\r\n```shell\r\nls\r\n```\r\nMiddle.\n```text\nexample\n```\n```zsh\nwhoami\n```\n```bash\nincomplete";
+        let (kept, count) = hold_qwen_command_batch(reply).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(kept, "Before.\r\n```rust\r\nfn main() {}\r\n```\r\nMiddle.\n```text\nexample\n```\n```bash\nincomplete");
+        assert!(!runcmd::fenced_blocks(&kept).iter().any(|block| block.closed && runcmd::shell_for(&block.lang).is_some()));
+    }
+
+    #[test]
+    fn qwen_single_command_or_no_command_is_unchanged() {
+        assert_eq!(hold_qwen_command_batch("Plain text only."), None);
+        assert_eq!(hold_qwen_command_batch("```text\nexample\n```"), None);
+        assert_eq!(hold_qwen_command_batch("```bash\nls\n```\n```bash\nincomplete"), None);
     }
 
     #[test]
