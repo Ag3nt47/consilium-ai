@@ -1742,6 +1742,9 @@ impl Sync {
     }
 
     fn linked_switch_origin(&self, conversation: &str, peer: &str) -> Option<(String, String)> {
+        // Shared and mirror mappings intentionally outlive a deleted conversation as tombstones.
+        // They cannot authorize a new or retried per-chat control after Delete All.
+        self.store.meta(conversation).ok()?;
         let (owner, remote) = self.progress_origin(conversation)?;
         if self.is_mirror(conversation) {
             return (owner == peer).then_some((owner, remote));
@@ -1760,6 +1763,7 @@ impl Sync {
     }
 
     fn linked_switch_states(&self, conversation: &str) -> Vec<LinkedSwitchState> {
+        if self.store.meta(conversation).is_err() { return vec![]; }
         self.mirrors.lock().unwrap().linked_switches.get(conversation).cloned().unwrap_or_default()
     }
 
@@ -1805,9 +1809,13 @@ impl Sync {
             states.iter().filter(|state| state.node == node && state.applied.is_none() && state.attempts < 3)
                 .map(|state| (local.clone(), state.clone()))
         }).collect();
-        for (local, pending) in pending.into_iter().take(4) {
-            let Some((owner, conversation)) = self.linked_switch_origin(&local, node) else { continue };
-            if self.store.meta(&local).is_err() { continue; }
+        // Filter deleted chats and obsolete sharing relationships before applying the retry
+        // budget, so four retained tombstones cannot permanently starve a live request.
+        let eligible = pending.into_iter().filter_map(|(local, pending)| {
+            let (owner, conversation) = self.linked_switch_origin(&local, node)?;
+            Some((local, pending, owner, conversation))
+        });
+        for (local, pending, owner, conversation) in eligible.take(4) {
             let mut mirrors = self.mirrors.lock().unwrap();
             let Some(state) = mirrors.linked_switches.get_mut(&local).and_then(|states| {
                 states.iter_mut().find(|state| state.id == pending.id && state.applied.is_none() && state.attempts < 3)
@@ -4627,6 +4635,42 @@ mod tests {
         assert!(!crate::switched::is_chat_off(mirror.store.dir(), &mirror_conv, "peeronlyqwen"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(mirror.file(&packet("node-impostor", "bad-owner", stop), "Impostor").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleted_chats_cannot_issue_or_starve_linked_switches() {
+        let root = std::env::temp_dir().join(format!("linked-switch-delete-{}", uuid::Uuid::new_v4()));
+        let sync = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        *sync.me.lock().unwrap() = "node-owner".into();
+        for _ in 0..6 {
+            let conversation = sync.store.create("Shared chat").unwrap().id;
+            sync.mirrors.lock().unwrap().backfilled.insert(conversation.clone());
+            sync.begin_linked_switch(&conversation, "node-mirror", "peeronlyqwen", false, |_, _| Ok(())).unwrap();
+        }
+        // A restart retains the actual outstanding controls and conversation tombstones.
+        let sync = Sync::new(sync.store.clone(), &root);
+        *sync.me.lock().unwrap() = "node-owner".into();
+        let order: Vec<_> = sync.mirrors.lock().unwrap().linked_switches.keys().cloned().collect();
+        let (removed, surviving) = order.split_at(4);
+        // Exercise the same grouped deletion primitive used by Delete All. Select the first
+        // four saved retry candidates so skipping them after take(4) would send nothing.
+        assert_eq!(sync.store.delete_many(removed).unwrap(), 4);
+        for conversation in removed {
+            assert!(sync.linked_switch_states(conversation).is_empty());
+            assert!(sync.begin_linked_switch(conversation, "node-mirror", "peeronlyqwen", false, |_, _| {
+                panic!("a deleted chat queued a linked Stop");
+            }).is_err());
+        }
+        let mut queued = Vec::new();
+        sync.retry_linked_switches("node-mirror", |payload| {
+            queued.push(payload["conversation"].as_str().unwrap().to_owned());
+            Ok(())
+        }).unwrap();
+        queued.sort();
+        let mut expected = surviving.to_vec();
+        expected.sort();
+        assert_eq!(queued, expected);
         let _ = std::fs::remove_dir_all(&root);
     }
 
