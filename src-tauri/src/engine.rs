@@ -2623,11 +2623,20 @@ impl RealHost {
         let mut note = String::new();
         let mut numbers = HashMap::new();
         let lease = crate::task_reservations::reserve(&self.data.join("task-reservations"), |active| {
-            let (board, keys) = crate::tasks::load_dispatch_snapshot(self.store.dir())
+            let (mut board, mut keys) = crate::tasks::load_dispatch_snapshot(self.store.dir())
                 .map_err(std::io::Error::other)?;
             let now = store::now_ms();
             let blocked = council::policy_blocks(events);
             let config = self.config.get();
+            if agents::is_local(agent) && config.local_focus {
+                if let Some(focus) = crate::local_focus::focus(events, agent.id, true) {
+                    let scoped = focus.explicit_task_numbers();
+                    if !scoped.is_empty() {
+                        board.tasks.retain(|task| scoped.contains(&task.id));
+                        keys.retain(|number, _| scoped.contains(number));
+                    }
+                }
+            }
             let local_priority = config.local_ai_priority();
             let candidates = config.members.iter().filter(|id| {
                 (local_priority.is_empty() || ranked_provider_ready(&self.bench, id, now))

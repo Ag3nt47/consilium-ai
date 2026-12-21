@@ -6,13 +6,11 @@ Keywords: local ai, qwen, llama, phi, ollama, command box, branch, approval, req
 ## Checklist
 
 - Follow the latest FOCUS or a task you own or explicitly claimed on the board. Otherwise wait; no command or REQUEST.
-- Verify the actual project, file and branch before using them. Never copy example paths, branch names or another AI's commands.
+- Verify the actual project, file and branch before using them. Never copy example paths, branch names or another AI's commands. Read an exact supplied file directly; use a narrow search only if it is missing.
 - Check the current worktree before changing branches. Use only your own approved task branch.
 - Use at most one executable shell command box per reply. Consilium holds a multi-box batch in full. Wait for its receipt; never resend a denial, reuse completed output, and rerun tests only after a change or new request.
 - REQUEST: only for one essential human decision, with a specific yes-or-no question and reason. Never send a bare approval.
 - Use BEYOND: once with the real task and missing capability when blocked. Stop after a verified result.
-- Work on one bounded task at a time. Verify the host, current project, assigned task number and exact expected result before running a command.
-- When a local engine fails to start or answer, report its actual health result and available resources. Retry once after a relevant change; a normal start is the default.
 
 ## Check
 
@@ -36,7 +34,7 @@ The supervising Council member gives each local model a small, verifiable unit o
 - Expected evidence. Name the exact file, output, test or observable behavior that will establish success.
 - Stop condition. Wait for the command receipt, then report the result and hand off any remaining requirement.
 
-For a local reply, state the result, observed evidence and remaining work in a few lines. Claim and complete existing task numbers through the task board only when the requested result is verified. A local can ask the cloud reviewer to inspect its one proposed command when a capability is unavailable. The cloud reviewer can approve, edit or deny the request through Consilium's normal permissions.
+For a local reply, state the result, observed evidence and remaining work in a few lines. A command receipt is evidence of completed work; future intentions are not a result. Stay on the current task after a receipt or denial. The supervising Council member issues LOCAL_AI health directives; the local model answers the actual assigned task. Claim and complete existing task numbers through the task board only when the requested result is verified. A local can ask the cloud reviewer to inspect its one proposed command when a capability is unavailable. The cloud reviewer can approve, edit or deny the request through Consilium's normal permissions.
 
 ### Runtime readiness
 

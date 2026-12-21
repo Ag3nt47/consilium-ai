@@ -2073,11 +2073,10 @@ fn for_prompt_inner(board: &Board, agent: &str, compact: bool, hidden: &HashSet<
     reserved: &HashSet<u32>) -> String {
     // A local model works one task at a time: it gets the few actions that needs, in a few words.
     let mut s = String::from(if compact {
-        "\n\nTASK BOARD (shared with the human and the other AIs). Change only a task that is yours or unassigned, \
-one action per line: `TASK: take #n`, `TASK: done #n` (after the work is checked), `TASK: blocked #n - <why>`, `TASK: add <title>` only for new required work. Finish existing tasks before adding more; do not add duplicates or retake completed work."
+        "\n\nTASK BOARD (shared). Use existing task numbers first. Change your or unassigned tasks: `TASK: take #n`, `TASK: done #n` after checks, `TASK: blocked #n - <why>`, `TASK: add <title>` for new required work only. Completed tasks stay done."
     } else {
         "\n\nTASK BOARD (shared across chats and linked computers; human-editable). \
-Finish existing work by task number first. Add independent tasks only for new required work with no existing task covering it. Take high priority first; change only your or unassigned tasks. Claim once, hand off shared edits, and mark done only after commit and checks. Reopen completed work explicitly only for a verified regression. Unfinished tasks remain; only done tasks may be removed. \
+Finish existing tasks by number first. Add only distinct required work. Take high priority first; change your or unassigned tasks. Claim once; mark done after commit and checks. Reopen only verified regressions. Only done tasks may be dropped. \
 One action per line: `TASK: take <title or #n>`, `TASK: done <title or #n>`, `TASK: blocked <#n> - <why>`, \
 `TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: reopen <#n>`, `TASK: priority <#n> <high|normal|low>`, `TASK: effort <#n> <light|normal|heavy>`, `TASK: drop <#n>`. \
 Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>` (max 60 chars)."
