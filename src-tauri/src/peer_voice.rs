@@ -483,6 +483,15 @@ pub(crate) fn take_packet(packet: &PeerPacket, generation: u64) {
 mod tests {
     use super::*;
 
+    fn random_test_key() -> Vec<u8> {
+        uuid::Uuid::new_v4()
+            .as_bytes()
+            .iter()
+            .chain(uuid::Uuid::new_v4().as_bytes())
+            .copied()
+            .collect()
+    }
+
     fn wav(size: usize) -> Vec<u8> {
         let mut audio = vec![0; size];
         audio[..4].copy_from_slice(b"RIFF");
@@ -529,17 +538,18 @@ mod tests {
             data: STANDARD.encode(vec![0; CHUNK_BYTES]),
         };
         let json = serde_json::to_value(frame).unwrap();
+        let key = random_test_key();
         let packet = PeerPacket::signed(
             "node-voice",
             1,
             crate::peer_protocol::PacketKind::Voice,
             1,
             json,
-            &[7; 32],
+            &key,
         )
         .unwrap();
         assert!(serde_json::to_vec(&packet).unwrap().len() < crate::peer_protocol::MAX_FRAME_BYTES);
-        assert!(packet.validate("node-voice", &[7; 32], 1).is_ok());
+        assert!(packet.validate("node-voice", &key, 1).is_ok());
     }
 
     #[test]
@@ -598,6 +608,7 @@ mod tests {
                 ack: Some((3, sender)),
             },
         );
+        let key = random_test_key();
         let packet = |node: &str, frame| {
             PeerPacket::signed(
                 node,
@@ -605,7 +616,7 @@ mod tests {
                 crate::peer_protocol::PacketKind::Voice,
                 1,
                 serde_json::to_value(frame).unwrap(),
-                &[7; 32],
+                &key,
             )
             .unwrap()
         };

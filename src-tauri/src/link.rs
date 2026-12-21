@@ -5430,7 +5430,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("link-voice-{}", uuid::Uuid::new_v4()));
         let (host, received) = node(&dir, "voice-host");
         let requester = "node-voice-requester";
-        let key = vec![42; 32];
+        let key = random_test_key();
         host.remember(Peer {
             node_id: requester.into(), name: "Requester".into(), key: hex(&key), addrs: vec![],
         }).unwrap();
