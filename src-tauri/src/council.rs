@@ -109,6 +109,7 @@ pub trait Host: Send + Sync + 'static {
     fn answered(&self, _agent: &'static Agent, _reply: &str) {}
     /// Accept the authenticated reply to a specific cloud-review invitation only while its turn lives.
     fn review_reply(&self, _reply: &Event) {}
+    fn cloud_review_only(&self) -> bool { false }
     /// Records an answer's `MEMORY:` lines in the project's memory files; returns the note to show.
     fn project_memory(&self, _agent: &'static Agent, _reply: &str) -> Option<String> {
         None
@@ -1234,8 +1235,10 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                         ) {
                             s.host.event(&e);
                         }
-                        alarm(&s, agent, &why);
-                        report_local_trouble(&s, agent);
+                        if !cloud_review {
+                            alarm(&s, agent, &why);
+                            report_local_trouble(&s, agent);
+                        }
                     }
                 }
                 outcome = AnswerOutcome::Failed;
@@ -1256,7 +1259,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
     loop {
         let (outcome, seen) = answer(s.clone(), id.clone(), last_seen).await;
         last_seen = seen;
-        if outcome == AnswerOutcome::Finished && s.host.resolve_agent(&id).is_some_and(|a| !agents::is_local(a)) {
+        if outcome == AnswerOutcome::Finished && !s.host.cloud_review_only() && s.host.resolve_agent(&id).is_some_and(|a| !agents::is_local(a)) {
             switch_off_idle_locals(&s, &id);
         }
         #[cfg(test)]
@@ -1299,7 +1302,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             }
             st.live.remove(&id);
             st.waiting.remove(&id);
-            if outcome == AnswerOutcome::Failed && st.live.is_empty() && !st.paused && !s.cancel.is_cancelled() {
+            if outcome == AnswerOutcome::Failed && !s.host.cloud_review_only() && st.live.is_empty() && !st.paused && !s.cancel.is_cancelled() {
                 let now = now_ms();
                 // An AI switched off in this chat never stands in for one that couldn't answer.
                 let policy_blocked = st.policy_blocked.clone();
