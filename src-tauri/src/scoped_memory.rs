@@ -807,6 +807,11 @@ mod tests {
         let private = bank
             .write(&ctx, draft(Scope::Agent, "private zebra", 0.8), None)
             .unwrap();
+        assert_eq!(
+            bank.search(&ctx, Scope::Agent, "zebra", false).unwrap()[0].timestamp,
+            private.timestamp
+        );
+        assert!(bank.history(&ctx, &private.id).unwrap()[0].timestamp > 0);
         assert!(bank
             .search(&other, Scope::Agent, "zebra", false)
             .unwrap()
