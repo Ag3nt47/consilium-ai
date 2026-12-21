@@ -37,12 +37,15 @@ export interface VoicePersona {
   voice_id: string;
   stereo_pan: number | null;
 }
+export interface PeerVoiceProfile extends VoiceProfile { computer: string }
 export interface VoicePackState {
   storage: string;
   packs: VoicePackItem[];
   personas: Record<string, VoicePersona>;
   declined: Record<string, { last_install_declined_at: number; never: boolean }>;
   options: { briefing_model: string; phonetics: Record<string, string> };
+  share_local_voices: boolean;
+  peer_voices: PeerVoiceProfile[];
 }
 export interface VoicePackMissing {
   agent: string;
@@ -96,6 +99,7 @@ export const verifyVoicePack = (id: string) => command("voice_pack_verify", { id
 export const uninstallVoicePack = (id: string) => command("voice_pack_uninstall", { id });
 export const setVoiceStorage = (storage: string | null) => command("voice_pack_set_storage", { storage });
 export const connectVoiceProvider = (engine: string, key: string) => command("voice_pack_set_key", { engine, key });
+export const setVoiceSharing = (on: boolean) => command("voice_pack_set_sharing", { on });
 export const setVoicePersona = (agent: string, voiceId: string, stereoPan: number | null) =>
   command("voice_pack_set_persona", { agent, voiceId, stereoPan });
 export const declineVoicePack = (id: string, never: boolean) => command("voice_pack_decline", { id, never });
@@ -136,8 +140,15 @@ function promptForMissing(agent: string, name: string, profile: VoiceProfile, it
 
 function pickPackVoice(agent: string, name: string, localOnly: boolean): VoiceProfile | null {
   if (!state) return null;
-  const persona = specialistVoices.get(agent) ?? state.personas[agent];
+  // A specialist's generated blueprint cannot opt into sending speech to another computer.
+  const specialist = specialistVoices.get(agent);
+  const persona = specialist?.voice_id.startsWith("peer:") ? state.personas[agent] : specialist ?? state.personas[agent];
   const chosen = persona?.voice_id;
+  if (chosen?.startsWith("peer:")) {
+    // Native dispatch rechecks the selected host and its current shared capability. A saved
+    // remote selection can recover after reconnect without a settings refresh or reinstall.
+    return state.peer_voices?.find((voice) => voice.id === chosen) ?? { id: chosen, name: "Paired voice", lang: "" };
+  }
   if (chosen) {
     const item = state.packs.find((entry) => entry.pack.voices.some((voice) => voice.id === chosen));
     const profile = item?.pack.voices.find((voice) => voice.id === chosen);
@@ -190,7 +201,9 @@ class NativePlayback implements PackPlayback {
 
   async start(profile: VoiceProfile, text: string, pan: number) {
     try {
-      if (await this.prepareStream(pan)) {
+      const remote = profile.id.startsWith("peer:");
+      const webAudio = await this.prepareStream(pan);
+      if (!remote && webAudio) {
         if (this.stopped) return;
         const onAudio = new Channel<PcmChunk>();
         onAudio.onmessage = (packet) => {
@@ -208,6 +221,25 @@ class NativePlayback implements PackPlayback {
       const bytes = await invoke<ArrayBuffer>("voice_synthesize", { requestId: this.requestId, voiceId: profile.id, text });
       this.pending = false;
       if (this.stopped) return;
+      if (remote && webAudio && this.context && this.output) {
+        // Paired hosts transfer bounded complete WAV files, then playback uses the same stereo
+        // output and pause/stop lifecycle as streamed speech.
+        const buffer = await this.context.decodeAudioData(bytes.slice(0));
+        if (this.stopped) return;
+        const source = this.context.createBufferSource();
+        source.buffer = buffer;
+        source.connect(this.output);
+        this.sources.add(source);
+        this.streamDone = true;
+        source.onended = () => {
+          this.sources.delete(source);
+          source.disconnect();
+          this.finishStream();
+        };
+        source.start();
+        if (!this.paused) this.begun = true;
+        return;
+      }
       const mime = profile.id.startsWith("elevenlabs/") ? "audio/mpeg" : "audio/wav";
       this.url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
       const audio = this.audio = new Audio(this.url);

@@ -23,11 +23,11 @@ struct Artifact {
     bytes: u64,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct VoiceProfile {
-    id: String,
-    name: String,
-    lang: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VoiceProfile {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) lang: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -131,6 +131,8 @@ struct Settings {
     personas: HashMap<String, Persona>,
     declined: HashMap<String, Decline>,
     options: Options,
+    /// The host must opt in before linked computers can use its installed local voices.
+    share_local_voices: bool,
 }
 
 static SETTINGS: Mutex<()> = Mutex::new(());
@@ -318,7 +320,7 @@ impl TTSEngine for LocalEngine<'_> {
     }
 }
 
-const MAX_AUDIO: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_AUDIO: usize = 8 * 1024 * 1024;
 #[derive(Clone, Serialize)]
 pub struct PcmChunk {
     sample_rate: u32,
@@ -469,6 +471,24 @@ pub struct VoiceStatus {
     personas: HashMap<String, Persona>,
     declined: HashMap<String, Decline>,
     options: Options,
+    share_local_voices: bool,
+    peer_voices: Vec<crate::peer_voice::PeerVoice>,
+}
+
+pub(crate) fn local_voice_capabilities() -> Vec<VoiceProfile> {
+    let prefs = settings();
+    let Ok(cache) = root(&prefs) else { return Vec::new(); };
+    shared_voice_profiles(prefs.share_local_voices, |pack| ready(&cache, pack))
+}
+
+fn shared_voice_profiles(sharing: bool, is_ready: impl Fn(&Pack) -> bool) -> Vec<VoiceProfile> {
+    if !sharing { return Vec::new(); }
+    manifest().iter()
+        .filter(|pack| pack.category.starts_with("local_") && !pack.planned
+            && !pack.voices.is_empty() && is_ready(pack))
+        .flat_map(|pack| pack.voices.iter().cloned())
+        .take(64)
+        .collect()
 }
 
 fn installed_engine_ids(root: &Path) -> Vec<&'static str> {
@@ -566,6 +586,8 @@ pub fn voice_pack_status() -> Result<VoiceStatus, String> {
         personas: prefs.personas,
         declined: prefs.declined,
         options: prefs.options,
+        share_local_voices: prefs.share_local_voices,
+        peer_voices: crate::peer_voice::available_voices(),
     })
 }
 
@@ -691,7 +713,14 @@ pub fn voice_pack_set_persona(
     if agent.is_empty() || agent.len() > 128 || agent.chars().any(char::is_control) {
         return Err("Invalid agent ID.".into());
     }
-    if !voice_id.is_empty() {
+    if crate::peer_voice::selection(&voice_id).is_some() {
+        // A saved persona can still change its pan while the host is offline. New choices
+        // require a connected, advertising paired computer.
+        let saved = settings().personas.get(&agent).is_some_and(|persona| persona.voice_id == voice_id);
+        if !saved && !crate::peer_voice::available_voices().iter().any(|profile| profile.id == voice_id) {
+            return Err("The paired voice is unavailable.".into());
+        }
+    } else if !voice_id.is_empty() {
         voice(&voice_id)?;
     }
     if stereo_pan.is_some_and(|v| !v.is_finite() || !(-1.0..=1.0).contains(&v)) {
@@ -706,6 +735,14 @@ pub fn voice_pack_set_persona(
             },
         );
     })?;
+    voice_pack_status()
+}
+
+#[tauri::command]
+pub fn voice_pack_set_sharing(on: bool) -> Result<VoiceStatus, String> {
+    change_settings(|prefs| prefs.share_local_voices = on)?;
+    if !on { crate::peer_voice::stop_hosted(); }
+    let _ = crate::peer_sync::share_resources(crate::data_dir().as_deref());
     voice_pack_status()
 }
 
@@ -760,7 +797,7 @@ pub async fn voice_synthesize(
     voice_id: String,
     text: String,
 ) -> Result<tauri::ipc::Response, String> {
-    synthesize(request_id, voice_id, text, None)
+    synthesize(request_id, voice_id, text, None, None)
         .await
         .map(tauri::ipc::Response::new)
 }
@@ -772,9 +809,18 @@ pub async fn voice_synthesize_stream(
     text: String,
     on_audio: tauri::ipc::Channel<PcmChunk>,
 ) -> Result<(), String> {
-    synthesize(request_id, voice_id, text, Some(on_audio))
+    synthesize(request_id, voice_id, text, Some(on_audio), None)
         .await
         .map(|_| ())
+}
+
+/// Requests received from a paired computer must use installed, explicitly shared local voices.
+pub(crate) async fn synthesize_hosted(
+    voice_id: String,
+    text: String,
+    token: CancellationToken,
+) -> Result<Vec<u8>, String> {
+    synthesize(uuid::Uuid::new_v4().to_string(), voice_id, text, None, Some(token)).await
 }
 
 async fn synthesize(
@@ -782,6 +828,7 @@ async fn synthesize(
     voice_id: String,
     text: String,
     stream: Option<tauri::ipc::Channel<PcmChunk>>,
+    hosted: Option<CancellationToken>,
 ) -> Result<Vec<u8>, String> {
     if request_id.is_empty()
         || request_id.len() > 100
@@ -791,15 +838,8 @@ async fn synthesize(
         return Err("Invalid speech synthesis request.".into());
     }
     let _maintenance = crate::cli_updates::try_shared().map_err(|_| "AI CLI maintenance is running. Retry when it finishes.")?;
-    let (pack, profile) = voice(&voice_id)?;
-    let _guard = CACHE_ACCESS
-        .try_read()
-        .map_err(|_| "A voice pack is being installed.")?;
-    let cache = root(&settings())?;
-    if !ready(&cache, pack) {
-        return Err("Requested voice is unavailable. Install or connect it in Settings.".into());
-    }
-    let token = CancellationToken::new();
+    let local_only = hosted.is_some();
+    let token = hosted.unwrap_or_default();
     let requests = SPEAKING.get_or_init(Default::default);
     {
         let mut active = requests.lock().map_err(|_| "Speech engine unavailable.")?;
@@ -808,26 +848,50 @@ async fn synthesize(
         }
         active.insert(request_id.clone(), token.clone());
     }
-    let work = async {
-        if pack.category == "cloud" {
-            CloudEngine(&pack.engine)
-                .synthesize(&cache, profile, &text, stream)
-                .await
+    let result = if !local_only && crate::peer_voice::selection(&voice_id).is_some() {
+        if stream.is_some() {
+            Err("Paired speech uses complete-file playback.".into())
+        } else if !settings().personas.values().any(|persona| persona.voice_id == voice_id) {
+            Err("Select the paired voice for a persona in Settings first.".into())
         } else {
-            LocalEngine(&pack.engine)
-                .synthesize(&cache, profile, &text, stream)
-                .await
+            crate::peer_voice::run(&voice_id, &text, &token).await
         }
-    };
-    let result = tokio::select! {
-        _ = token.cancelled() => Err("Speech cancelled.".into()),
-        result = tokio::time::timeout(Duration::from_secs(60), work) => result.unwrap_or_else(|_| Err("Speech synthesis timed out.".into())),
+    } else {
+        let work = synthesize_local(&voice_id, &text, stream, local_only);
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err("Speech cancelled.".into()),
+            result = tokio::time::timeout(Duration::from_secs(60), work) => result.unwrap_or_else(|_| Err("Speech synthesis timed out.".into())),
+        }
     };
     requests
         .lock()
         .map_err(|_| "Speech engine unavailable.")?
         .remove(&request_id);
     result
+}
+
+async fn synthesize_local(
+    voice_id: &str,
+    text: &str,
+    stream: Option<tauri::ipc::Channel<PcmChunk>>,
+    local_only: bool,
+) -> Result<Vec<u8>, String> {
+    let (pack, profile) = voice(voice_id)?;
+    let _guard = CACHE_ACCESS.try_read().map_err(|_| "A voice pack is being installed.")?;
+    let prefs = settings();
+    if local_only && (!prefs.share_local_voices || !pack.category.starts_with("local_")) {
+        return Err("The requested local voice is not shared.".into());
+    }
+    let cache = root(&prefs)?;
+    if !ready(&cache, pack) {
+        return Err("Requested voice is unavailable. Install or connect it in Settings.".into());
+    }
+    if pack.category == "cloud" {
+        CloudEngine(&pack.engine).synthesize(&cache, profile, text, stream).await
+    } else {
+        LocalEngine(&pack.engine).synthesize(&cache, profile, text, stream).await
+    }
 }
 
 #[tauri::command]
@@ -980,6 +1044,19 @@ mod tests {
         assert!(voice("piper/ryan").is_ok());
         assert!(voice("kokoro/af_heart").is_ok());
         assert!(voice("unknown/profile").is_err());
+    }
+
+    #[test]
+    fn shared_voice_discovery_is_opt_in_local_and_installed() {
+        assert!(!serde_json::from_str::<Settings>("{}").unwrap().share_local_voices);
+        assert!(shared_voice_profiles(false, |_| panic!("sharing is disabled")).is_empty());
+        let profiles = shared_voice_profiles(true, |pack| {
+            assert!(pack.category.starts_with("local_"));
+            pack.engine == "piper"
+        });
+        assert_eq!(profiles.iter().map(|profile| profile.id.as_str()).collect::<Vec<_>>(),
+            vec!["piper/lessac", "piper/ryan"]);
+        assert!(shared_voice_profiles(true, |_| false).is_empty());
     }
 
     #[test]

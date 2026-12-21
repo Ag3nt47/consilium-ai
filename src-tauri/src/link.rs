@@ -719,6 +719,7 @@ struct PeerState {
     down_since_ms: u64,
     outbox: VecDeque<PeerPacket>,
     supports_lan_notes: bool,
+    supports_voice_frames: bool,
     /// From the peer's latest heartbeat: Signal is running there, and when it was last used.
     signal_on: bool,
     /// A separate clock: unrelated authenticated traffic cannot renew Signal readiness.
@@ -2236,6 +2237,38 @@ impl Link {
         self.send_packet(Some(node_id), true, kind, payload)
     }
 
+    /// Voice frames use the same signed, sealed session as chat. Speech is transient: it is
+    /// never placed in the reliable outbox or replayed on a later connection.
+    pub(crate) fn voice_session(&self, node_id: &str) -> Option<u64> {
+        if !self.enabled() { return None; }
+        self.0.peers.lock().unwrap().get(node_id)
+            .filter(|state| state.tx.is_some() && state.supports_voice_frames)
+            .map(|state| state.generation)
+    }
+
+    pub(crate) fn send_voice_frame(
+        &self, node_id: &str, generation: u64, payload: Value,
+    ) -> Result<(), String> {
+        let (me, peer) = {
+            let cfg = self.0.cfg.lock().unwrap();
+            if !cfg.enabled { return Err("PeerLink is disabled.".into()); }
+            (cfg.node_id.clone(), cfg.peers.iter().find(|peer| peer.node_id == node_id)
+                .cloned().ok_or("The voice computer is no longer paired.")?)
+        };
+        let key = peer_key(&peer)?;
+        let packet = PeerPacket::signed(
+            &me, now_ms(), PacketKind::Voice, self.0.seq.fetch_add(1, Ordering::SeqCst),
+            payload, &key,
+        )?;
+        let line = seal(&me, &key, &packet)?;
+        let peers = self.0.peers.lock().unwrap();
+        let tx = peers.get(node_id)
+            .filter(|state| state.generation == generation && state.supports_voice_frames)
+            .and_then(|state| state.tx.as_ref())
+            .ok_or("The paired voice session ended.")?;
+        tx.send(line).map_err(|_| "The paired voice session ended.".into())
+    }
+
     pub(crate) fn send_lan_note(&self, node_id: &str, payload: Value) -> Result<String, String> {
         let supported = self.0.peers.lock().unwrap().get(node_id)
             .is_some_and(|state| state.tx.is_some() && state.supports_lan_notes);
@@ -2246,6 +2279,7 @@ impl Link {
     }
 
     fn send_packet(&self, recipient: Option<&str>, connected_only: bool, kind: PacketKind, payload: Value) -> Result<String, String> {
+        if kind == PacketKind::Voice { return Err("Voice frames require a live voice session.".into()); }
         let (me, peers) = {
             let cfg = self.0.cfg.lock().unwrap();
             let peers = cfg.peers.iter()
@@ -2981,6 +3015,7 @@ impl Link {
             s.down_since_ms = 0;
             s.packets_in = 0;
             s.supports_lan_notes = false;
+            s.supports_voice_frames = false;
             s.work_activities.clear();
             s.work_reported = None; s.busy_report = None;
             s.reset_signal_report();
@@ -3078,6 +3113,7 @@ impl Link {
                             "git": GIT_SUMMARY.lock().unwrap().clone(),
                             "build": crate::build_id::Build::this(),
                             "lan_notes": true,
+                            "voice_frames": true,
                             "council": ai.council,
                             "read": ai.read,
                             "addrs": local_addrs(self.0.port),
@@ -3129,6 +3165,7 @@ impl Link {
                         s.git = packet.payload.get("git").and_then(Value::as_str).map(clean_status).filter(|g| !g.is_empty());
                         s.build = packet.payload.get("build").and_then(crate::build_id::Build::from_peer);
                         s.supports_lan_notes = packet.payload.get("lan_notes").and_then(Value::as_bool) == Some(true);
+                        s.supports_voice_frames = packet.payload.get("voice_frames").and_then(Value::as_bool) == Some(true);
                         s.record_ai_report(&packet.payload);
                     }
                     if packet.payload.get("addrs").is_some() {
@@ -3138,6 +3175,19 @@ impl Link {
                         }
                     }
                 }
+            }
+            PacketKind::Voice => {
+                if self.voice_session(from) != Some(generation) { return; }
+                // A request has side effects, so retain only its exact replay identity. Audio and
+                // text themselves never reach either durable payload queue. Replies and acks are
+                // admitted by the voice request's peer, session, id and chunk index.
+                if packet.payload.get("type").and_then(Value::as_str) == Some("request")
+                    && (!matches!(self.0.ledger.begin(&packet), Ok(ReplayDisposition::New | ReplayDisposition::Resume))
+                        || !matches!(self.0.ledger.commit(&packet), Ok(true)))
+                {
+                    return;
+                }
+                crate::peer_voice::take_packet(&packet, generation);
             }
             PacketKind::Acknowledgement => {
                 if let Some(id) = packet.payload.get("ack").and_then(Value::as_str) {
@@ -5372,6 +5422,45 @@ mod tests {
         let status = host.status();
         assert_eq!(status.peers.iter().find(|peer| peer.node_id == requester).unwrap().queued, 3);
         assert_eq!(status.peers.iter().find(|peer| peer.node_id == bystander).unwrap().queued, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_frames_are_scoped_to_current_supported_session_and_not_persisted() {
+        let dir = std::env::temp_dir().join(format!("link-voice-{}", uuid::Uuid::new_v4()));
+        let (host, received) = node(&dir, "voice-host");
+        let requester = "node-voice-requester";
+        let key = random_test_key();
+        host.remember(Peer {
+            node_id: requester.into(), name: "Requester".into(), key: hex(&key), addrs: vec![],
+        }).unwrap();
+        host.0.cfg.lock().unwrap().enabled = true;
+        let payload = json!({"type":"cancel","request_id":uuid::Uuid::new_v4().to_string()});
+        assert!(host.send_voice_frame(requester, 3, payload.clone()).is_err());
+        assert!(host.send_to(requester, PacketKind::Voice, payload.clone()).is_err());
+        let (tx, mut output) = mpsc::unbounded_channel();
+        {
+            let mut peers = host.0.peers.lock().unwrap();
+            let peer = peers.entry(requester.to_string()).or_default();
+            peer.generation = 3;
+            peer.tx = Some(tx);
+        }
+        assert!(host.send_voice_frame(requester, 3, payload.clone()).is_err(), "older peer");
+        host.0.peers.lock().unwrap().get_mut(requester).unwrap().supports_voice_frames = true;
+        assert!(host.send_voice_frame(requester, 2, payload.clone()).is_err(), "stale session");
+        host.send_voice_frame(requester, 3, payload.clone()).unwrap();
+        let line = output.try_recv().unwrap();
+        let Wire::Sealed { from, n, c } = serde_json::from_str(&line).unwrap() else { panic!("sealed voice") };
+        let sent = open(&from, &key, &n, &c).unwrap();
+        assert_eq!(sent.kind, PacketKind::Voice);
+        assert_eq!(sent.payload, payload);
+        assert_eq!(host.0.peers.lock().unwrap()[requester].outbox.len(), 0);
+        let (ack, mut acknowledgement) = mpsc::unbounded_channel();
+        let inbound = PeerPacket::signed(requester, now_ms(), PacketKind::Voice, 1, payload, &key).unwrap();
+        host.receive(&from, &key, requester, 3, inbound, &ack);
+        assert!(host.inbox().is_empty());
+        assert!(received.lock().unwrap().is_empty(), "audio/control do not enter chat delivery");
+        assert!(acknowledgement.try_recv().is_err(), "no reliable acknowledgement");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
