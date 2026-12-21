@@ -5,6 +5,7 @@ import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
 import { CommandEditDialog } from "./CommandEditDialog";
+import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
@@ -701,21 +702,20 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
               </details>
             );
           }
-          const promptOutcome = event.sender !== "human" && fence.closed &&
-            shellName(fence.lang) === "PowerShell" && !commands?.running.has(commandKey)
-            ? commands?.collapse.prompts.get(commandKey)
-            : undefined;
+          const powerShellPrompt = event.sender !== "human" && fence.closed && shellName(fence.lang) === "PowerShell";
+          const promptOutcome = powerShellPrompt ? commands?.collapse.prompts.get(commandKey) : undefined;
+          const promptRunning = powerShellPrompt && !event.via && !promptOutcome && commands?.running.has(commandKey);
           const outputOutcome = commandOutput?.label === "PowerShell" && commands?.collapse.outputs.has(event.id)
             ? commandOutput.outcome
             : undefined;
-          const outcome = outputOutcome ?? promptOutcome;
+          const outcome = outputOutcome ?? promptOutcome ?? (promptRunning ? "running" : undefined);
           if (!outcome) return box;
 
           const label = outputOutcome ? "PowerShell output" : "PowerShell command";
-          const status = outcome === "success" ? "Succeeded" : outcome === "failed" ? "Failed" : "Finished";
+          const status = outcome === "running" ? "Running…" : outcome === "success" ? "Succeeded" : outcome === "failed" ? "Failed" : "Finished";
           return (
             <details key={i} className="command-disclosure">
-              <summary>{label}<span className="command-disclosure-status">{status}</span></summary>
+              <summary id={powerShellPrompt ? powerShellSourceId(commandKey) : undefined}>{label}<span className="command-disclosure-status">{status}</span></summary>
               {box}
             </details>
           );
@@ -4212,12 +4212,14 @@ export default function App() {
   };
   const [runningCommands, setRunningCommands] = useState<Set<string>>(() => new Set());
   // Boxes the backend is running right now, including ones auto-run started without a Run click
-  // (runcmd::running_keys). Polled only while auto-run is on, so the tray and its count leave them out.
+  // (runcmd::running_keys). Poll during auto-run or a manual invocation; the latter can then
+  // distinguish a submitted command from a confirmed running command.
   const [backendRunning, setBackendRunning] = useState<Set<string>>(() => new Set());
   const autoRunOn = !!council?.auto_run_commands || chatAutoRun;
+  const monitorCommands = autoRunOn || runningCommands.size > 0;
   useEffect(() => {
     setBackendRunning(new Set());
-    if (!current || !autoRunOn) return;
+    if (!current || !monitorCommands) return;
     let live = true;
     const poll = () => api.runningCommands()
       .then((keys) => {
@@ -4227,7 +4229,7 @@ export default function App() {
     poll();
     const timer = window.setInterval(poll, 2000);
     return () => { live = false; window.clearInterval(timer); };
-  }, [current, autoRunOn]);
+  }, [current, monitorCommands]);
   const busyCommands = useMemo(
     () => (backendRunning.size ? new Set([...runningCommands, ...backendRunning]) : runningCommands),
     [runningCommands, backendRunning],
@@ -4252,6 +4254,47 @@ export default function App() {
     return { prompts, outputs };
   }, [events]);
   const eventsById = useMemo(() => new Map(events.map((event) => [event.id, event])), [events]);
+  const transferArrivals = useMemo(createCardArrivals, [current]);
+  const [transfersSeen, setTransfersSeen] = useState<{ conversation: string | null; keys: Set<string>; direct: Set<string> }>({ conversation: null, keys: new Set(), direct: new Set() });
+  const runningPowerShell = useMemo(() => {
+    const result = new Map<string, ChatEvent>();
+    for (const key of busyCommands) {
+      if (ranCommands.has(key)) continue;
+      const split = key.lastIndexOf("#");
+      if (split < 1) continue;
+      const event = eventsById.get(key.slice(0, split));
+      const index = Number(key.slice(split + 1));
+      if (!event || event.via || event.sender === "human" || event.sender === "consilium" || !Number.isSafeInteger(index)) continue;
+      const fence = fencedBlocks(event.text)[index];
+      if (fence?.closed && shellName(fence.lang) === "PowerShell" && runsOn(fence.lang, OS)) result.set(key, event);
+    }
+    return result;
+  }, [busyCommands, ranCommands, eventsById]);
+  useLayoutEffect(() => {
+    const previous = transfersSeen.conversation === current ? transfersSeen.keys : new Set<string>();
+    const fresh = [...runningPowerShell.keys()].filter(key => !previous.has(key));
+    if (!fresh.length && transfersSeen.conversation === current) return;
+    for (const key of fresh) transferArrivals.arrive(key);
+    if (fresh.length && followRef.current && smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+    const direct = transfersSeen.conversation === current ? transfersSeen.direct : new Set<string>();
+    setTransfersSeen({ conversation: current, keys: new Set([...previous, ...fresh]), direct: new Set([...direct, ...fresh.filter(key => runningCommands.has(key))]) });
+  }, [current, runningPowerShell, runningCommands, transferArrivals, transfersSeen, smoothChatMotion]);
+  const transfersByEvent = useMemo(() => {
+    const result = new Map<string, PowerShellTransferItem[]>();
+    if (transfersSeen.conversation !== current) return result;
+    for (const key of transfersSeen.keys) {
+      const split = key.lastIndexOf("#");
+      const event = eventsById.get(key.slice(0, split));
+      const outcome = commandCollapse.prompts.get(key);
+      if (!event || (!outcome && !runningPowerShell.has(key))) continue;
+      const fence = fencedBlocks(event.text)[Number(key.slice(split + 1))];
+      if (!fence) continue;
+      const items = result.get(event.id) ?? [];
+      items.push({ key, agent: senderName(event.sender, agents), command: fence.code, direct: transfersSeen.direct.has(key), confirmedRunning: backendRunning.has(key), outcome });
+      result.set(event.id, items);
+    }
+    return result;
+  }, [transfersSeen, current, eventsById, commandCollapse, runningPowerShell, backendRunning, agents]);
   const [commandEdit, setCommandEdit] = useState<CommandEditTarget | null>(null);
   const activeCommandEdit = commandEdit && commandEdit.conversation === current && eventsById.has(commandEdit.eventId) &&
     !ranCommands.has(`${commandEdit.eventId}#${commandEdit.index}`)
@@ -5608,7 +5651,8 @@ export default function App() {
             </div>
           )}
           {visibleEvents.map((e) => e.kind === "seen" ? null : (
-            <RevealOnArrival key={e.id} arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} readyToReveal={readyForArrival} activeDuration={netrunnerReveal ? NETRUNNER_REVEAL_ACTIVE_MS : undefined}>
+            <Fragment key={e.id}>
+            <RevealOnArrival arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} readyToReveal={readyForArrival} activeDuration={netrunnerReveal ? NETRUNNER_REVEAL_ACTIVE_MS : undefined}>
               {(active, waiting) => e.kind === "message" ? (
                 <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
                   data-reveal="message" data-reveal-active={active ? "true" : undefined}
@@ -5706,6 +5750,11 @@ export default function App() {
                 </div>
               )}
             </RevealOnArrival>
+            {transfersByEvent.get(e.id)?.map(item => (
+              <PowerShellTransfer key={item.key} item={item} arrivals={transferArrivals} motion={cardReveal}
+                netrunner={netrunnerReveal} readyToReveal={readyForArrival} />
+            ))}
+            </Fragment>
           ))}
           <div ref={endRef} />
           {awayFromLatest && (
