@@ -65,15 +65,23 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '  const history = await load(...args);',
   '  return args[0] === event.conversation ? [...history, { ...event, id: "c6c61cbb-56e9-41f8-a79a-c4f2dc586240", seq: 99990, ts: Date.now() - 10000, text: historyText }] : history;',
   '};',
-  'const fixture = window.cardRevealFixture = { callback: null, frames: [], observed: [], finished: false, step: CARD_WRITING_STEP_MS, noteFrames: {}, followFrames: [] };',
+  'const fixture = window.cardRevealFixture = { callback: null, frames: [], observed: [], finished: false, step: CARD_WRITING_STEP_MS, noteFrames: {}, followFrames: [], nextSeq: event.seq };',
   'api.send = async (conversation, text, to) => {',
-  '  fixture.ack = { ...event, id: "eb7cfe20-9017-4dbd-ba09-a18a6ededd70", seq: 99992, conversation, text, to, sender: "human", ts: Date.now() };',
+  '  fixture.ack = { ...event, id: "eb7cfe20-9017-4dbd-ba09-a18a6ededd70", seq: ++fixture.nextSeq, conversation, text, to, sender: "human", ts: Date.now() };',
   '  return fixture.ack;',
   '};',
-  'fixture.emitSystem = () => fixture.callback({ ...event, id: "78b4af9f-4bdd-4b56-9923-88b2c3db6b66", seq: 99993, kind: "system", sender: "consilium", text: systemText, ts: Date.now() });',
-  'fixture.emitAway = () => fixture.callback({ ...event, id: "52a89fb9-68c1-4786-a292-363420323c2a", seq: 100003, text: awayText, ts: Date.now() });',
-  'fixture.emitCommandResult = () => fixture.callback({ ...event, id: "d9b3c11a-bc83-4cd0-bc72-04d9fc45e959", seq: 100001, sender: "human", ts: Date.now(), text: ["Ran command from Claude\x27s message (edited by you) (exit 0, succeeded, 0.4 s):", "\x60\x60\x60text", commandResult, "\x60\x60\x60", "(command ref " + event.id + "#0)"].join("\\n") });',
-  'fixture.emitAfterCommand = () => fixture.callback({ ...event, id: "86d4f212-c454-44f4-b3c7-3e7cc9e9464f", seq: 100002, sender: "human", ts: Date.now(), text: "Review the next fixture task." });',
+  'fixture.emitSystem = () => fixture.callback({ ...event, id: "78b4af9f-4bdd-4b56-9923-88b2c3db6b66", seq: ++fixture.nextSeq, kind: "system", sender: "consilium", text: systemText, ts: Date.now() });',
+  'fixture.emitAway = () => fixture.callback({ ...event, id: "52a89fb9-68c1-4786-a292-363420323c2a", seq: ++fixture.nextSeq, text: awayText, ts: Date.now() });',
+  'fixture.commandReceipt = () => ({ ...event, id: "d9b3c11a-bc83-4cd0-bc72-04d9fc45e959", seq: ++fixture.nextSeq, sender: "human", ts: Date.now(), text: ["Ran command from Claude\x27s message (edited by you) (exit 0, succeeded, 0.4 s):", "\x60\x60\x60text", commandResult, "\x60\x60\x60", "(command ref " + event.id + "#0)"].join("\\n") });',
+  'fixture.emitCommandResult = () => fixture.callback(fixture.commandReceipt());',
+  'fixture.runningKeys = []; fixture.runCount = 0;',
+  'api.runningCommands = async () => [...fixture.runningKeys];',
+  'api.runCommand = async (conversation, eventId, index) => {',
+  '  if (conversation !== event.conversation || eventId !== event.id || index !== 0) throw Error("Unexpected command identity");',
+  '  fixture.runCount++; fixture.runningKeys = [eventId + "#" + index];',
+  '  return new Promise(resolve => { fixture.finishRun = () => { const receipt = fixture.commandReceipt(); fixture.runningKeys = []; fixture.callback(receipt); resolve(receipt); }; });',
+  '};',
+  'fixture.emitAfterCommand = () => fixture.callback({ ...event, id: "86d4f212-c454-44f4-b3c7-3e7cc9e9464f", seq: ++fixture.nextSeq, sender: "human", ts: Date.now(), text: "Review the next fixture task." });',
   'if (new URLSearchParams(location.search).has("bounds")) {',
   '  const stamp = Date.now();',
   '  api.running = async () => [event.conversation];',
@@ -326,6 +334,48 @@ async function checkCompletedPowerShellPrompt(page) {
   await receipt.locator("details.command-disclosure").waitFor({ state: "attached" });
   assert.equal(await receipt.locator("details.command-disclosure").getAttribute("open"), null,
     "PowerShell output collapses after the conversation moves on");
+}
+
+async function checkPowerShellTransfer(page, reduced) {
+  const prompt = page.locator("article.msg").filter({ hasText: replyText });
+  const source = prompt.locator("details.command-disclosure");
+  const key = event.id + "#0";
+  const transfer = page.locator(`[data-command-transfer="${key}"]`);
+  await prompt.getByRole("button", { name: "Run", exact: true }).click();
+  await source.waitFor({ state: "attached" });
+  await transfer.waitFor({ state: "attached" });
+  assert.equal(await source.getAttribute("open"), null, "an accepted prompt minimizes while its command is starting");
+  assert.match(await source.locator("summary").innerText(), /PowerShell command.*Running/);
+  assert.equal(await page.evaluate(() => window.cardRevealFixture.runCount), 1, "one click submits exactly one command");
+  if (!reduced) await page.waitForFunction(key => document.querySelector(`[data-command-transfer="${key}"]`)?.dataset.transferActive === "true", key);
+  const phase = await transfer.evaluate(node => {
+    const card = node.querySelector(".powershell-transfer-card");
+    const line = node.querySelector(".powershell-transfer-line");
+    const anchor = card.querySelector(".reveal-anchor");
+    const bounds = node.getBoundingClientRect();
+    const recipient = card.getBoundingClientRect();
+    return { rightAligned: Math.abs(recipient.right - bounds.right) <= 2,
+      lineName: getComputedStyle(line).animationName, lineDuration: getComputedStyle(line).animationDuration,
+      anchorDelay: getComputedStyle(anchor).animationDelay };
+  });
+  assert.equal(phase.rightAligned, true, "the recipient execution card is on the human side");
+  if (!reduced) {
+    assert.match(phase.lineName, /powershell-transfer-extend/);
+    assert.equal(ms(phase.anchorDelay), ms(phase.lineDuration), "the horizontal transfer finishes before the recipient card starts opening");
+  } else {
+    assert.equal(phase.lineName, "none", "reduced motion skips the transfer rail");
+  }
+  await transfer.getByText(/Running · waiting for output/).waitFor({ state: "visible" });
+  await page.waitForFunction(key => !document.querySelector(`[data-command-transfer="${key}"]`)?.dataset.transferActive, key);
+  assert.equal(await transfer.locator("pre code").textContent(), "Write-Output 'fixture first line'\n  Write-Output 'fixture second line'", "the submitted command uses its exact source, with no simulated output");
+  assert.equal(await page.locator("article.msg").filter({ hasText: commandResult }).count(), 0, "output appears only after a real receipt");
+  await page.evaluate(() => window.cardRevealFixture.finishRun());
+  await transfer.getByText("PowerShell · Succeeded", { exact: true }).waitFor({ state: "visible" });
+  await page.waitForFunction(key => document.querySelector(`[data-command-transfer="${key}"] .powershell-transfer-expansion`).getBoundingClientRect().height <= 2, key);
+  await page.locator("article.msg").filter({ hasText: commandResult }).getByText(commandResult, { exact: true }).waitFor({ state: "visible" });
+  assert.match(await source.locator("summary").innerText(), /PowerShell command.*Succeeded/);
+  assert.equal(await page.evaluate(() => window.cardRevealFixture.runCount), 1, "the completed visual transfer never runs the command again");
+  return phase;
 }
 
 async function checkGlobalHoverHint(page, reduced) {
@@ -583,6 +633,13 @@ async function runCase(origin, theme, reduced, width = 1240) {
     serviceWorkers: "block",
   });
   try {
+    if (theme === "netrunner") {
+      // Exercise Windows PowerShell UI on both hosted WebKit platforms as well as Chromium.
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, "platform", { get: () => "Win32" });
+        Object.defineProperty(navigator, "userAgent", { get: () => "Fixture Windows NT 10.0" });
+      });
+    }
     await context.route("**/*", route => {
       const url = route.request().url();
       return url.startsWith(origin + "/") || /^(data|blob|about):/.test(url) ? route.continue() : route.abort();
@@ -692,6 +749,7 @@ async function runCase(origin, theme, reduced, width = 1240) {
           "old messages glide upward while the new card waits");
       }
     }
+    const powerShellTransfer = theme === "netrunner" && (width === 1920 || reduced) ? await checkPowerShellTransfer(page, reduced) : null;
     const quickHints = theme === "glass" && !reduced;
     if (quickHints) await checkQuickHints(page);
     if (theme === "glass") await checkGlobalHoverHint(page, reduced);
@@ -708,7 +766,7 @@ async function runCase(origin, theme, reduced, width = 1240) {
       await page.setViewportSize({ width, height: 900 });
     }
     assert.deepEqual(errors, [], "no unhandled JavaScript errors");
-    return { name, geometry: geometry(initial), frames: frames.length, typing, strictPhases, systemPhases, quickHints, freshHumanAndSystem, explainabilityBounds, settingsLayout, awayArrival };
+    return { name, geometry: geometry(initial), frames: frames.length, typing, strictPhases, systemPhases, quickHints, freshHumanAndSystem, explainabilityBounds, settingsLayout, awayArrival, powerShellTransfer };
   } finally {
     await context.close();
   }
