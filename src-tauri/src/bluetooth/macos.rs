@@ -69,6 +69,7 @@ pub async fn recover_radio_power(authorized: super::RadioAuthorization) -> Resul
             if permission.is_cancelled() {
                 return Err("Native Bluetooth recovery was cancelled before changing the radio".into());
             }
+            eprintln!("peer link radio recovery: invoking guarded macOS Bluetooth power-on capability");
             private_power_on()
         })
         .await?;
@@ -78,6 +79,7 @@ pub async fn recover_radio_power(authorized: super::RadioAuthorization) -> Resul
                 _ = tokio::time::sleep(VERIFY_PAUSE) => {},
             }
             if controller_powered().await? {
+                eprintln!("peer link radio recovery: macOS Bluetooth power-on verified");
                 return Ok(true);
             }
         }
