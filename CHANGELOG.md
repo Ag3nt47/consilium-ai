@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.84
+
+- Added conversational voice packs, a council agent roster, scoped memory, and local adapter training. Chat cards use the updated animations and respect reduced-motion preferences.
+- Explainability shows the latest activity for each running AI and removes completed activity without scrolling.
+- Recognized AI CLI installations can be checked, updated, and restarted automatically with coordination for active work. Settings include an opt-out.
+- Improved local AI reliability through focused rulebooks, smaller generation budgets, explicit recipient routing, and review of risky commands. Invalid multi-command batches and invented executable examples are held before dispatch.
+- Linked computers preserve custom AI messages and synchronize exact approval receipts. Pending requests survive reconnects, and eligible approvals resume automatically.
+- The council access selector reflects the saved access level for API-backed AIs.
+- Background Git status checks avoid unnecessary index writes, and scoped memory uses SQLite-compatible timestamps.
+
 ## 0.3.83
 
 - Fit a local AI's prompt to the window Ollama really loaded it with. Ollama's default is 4,096
