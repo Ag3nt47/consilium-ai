@@ -2,8 +2,8 @@
 //! calls, so the localized netsh signal probe is never used to decide radio power.
 use std::{
     ffi::c_void,
-    mem::{offset_of, size_of},
-    ptr,
+    mem::{offset_of, size_of, MaybeUninit},
+    ptr::{self, NonNull},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -26,13 +26,14 @@ impl Drop for Handle {
     }
 }
 
-struct Buffer(*mut c_void);
+/// Owns a successful WLAN API allocation until its copied records have been collected.
+struct Buffer<T>(NonNull<T>);
 
-impl Drop for Buffer {
+impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
-        // SAFETY: only non-null WLAN API allocations are wrapped.
+        // SAFETY: these allocations are returned by WLAN API calls and freed exactly once.
         unsafe {
-            WlanFreeMemory(self.0);
+            WlanFreeMemory(self.0.as_ptr().cast());
         }
     }
 }
@@ -62,34 +63,44 @@ impl Handle {
     }
 
     fn interfaces(&self) -> Result<Vec<GUID>, String> {
-        let mut list: *mut WLAN_INTERFACE_INFO_LIST = ptr::null_mut();
-        // SAFETY: handle remains valid; successful output is allocated by the WLAN service.
+        let mut output = MaybeUninit::<*mut WLAN_INTERFACE_INFO_LIST>::uninit();
+        // SAFETY: the valid output storage receives the uniquely owned list on success.
         result(
-            unsafe { WlanEnumInterfaces(self.0, ptr::null(), &mut list) },
+            unsafe { WlanEnumInterfaces(self.0, ptr::null(), output.as_mut_ptr()) },
             "Enumerate Wi-Fi interfaces",
         )?;
-        if list.is_null() {
-            return Err("Windows WLAN service returned no interface list.".into());
-        }
-        let _buffer = Buffer(list.cast());
-        // SAFETY: the API returns a contiguous list with a documented item count and
-        // variable-length InterfaceInfo tail. Bound enumeration before reading that tail.
-        let count = unsafe { (*list).dwNumberOfItems } as usize;
+        // SAFETY: success guarantees that the WLAN API initialized the output pointer.
+        let list = Buffer(
+            NonNull::new(unsafe { output.assume_init() })
+                .ok_or("Windows WLAN service returned no interface list.")?,
+        );
+        // SAFETY: the documented first field is an initialized, aligned u32 count, even
+        // for an empty variable-length list. No reference to the one-item stub is formed.
+        let count = unsafe { list.0.cast::<u32>().as_ptr().read() } as usize;
         if count > 64 {
             return Err("Windows reported an invalid Wi-Fi interface count.".into());
         }
-        let mut interfaces = Vec::with_capacity(count);
-        let first = unsafe { ptr::addr_of!((*list).InterfaceInfo).cast::<WLAN_INTERFACE_INFO>() };
-        for index in 0..count {
-            interfaces.push(unsafe { (*first.add(index)).InterfaceGuid });
+        if count == 0 {
+            return Ok(Vec::new());
         }
-        Ok(interfaces)
+        // SAFETY: successful WlanEnumInterfaces returns this many records past the header;
+        // the count is bounded and the allocation remains owned by list while we copy them.
+        let first = unsafe {
+            list.0
+                .cast::<u8>()
+                .as_ptr()
+                .add(offset_of!(WLAN_INTERFACE_INFO_LIST, InterfaceInfo))
+                .cast::<WLAN_INTERFACE_INFO>()
+        };
+        let records = unsafe { std::slice::from_raw_parts(first, count) };
+        Ok(records.iter().map(|record| record.InterfaceGuid).collect())
     }
 
     fn states(&self, interface: &GUID) -> Result<Vec<WLAN_PHY_RADIO_STATE>, String> {
-        let mut data = ptr::null_mut();
-        let mut size = 0;
-        // SAFETY: the returned WLAN_RADIO_STATE buffer is released through WlanFreeMemory.
+        let mut output = MaybeUninit::<*mut c_void>::uninit();
+        let mut length = MaybeUninit::<u32>::uninit();
+        // SAFETY: the supplied output storage receives the length and WLAN_RADIO_STATE
+        // allocation on success; the WLAN handle and interface ID remain valid.
         result(
             unsafe {
                 WlanQueryInterface(
@@ -97,30 +108,44 @@ impl Handle {
                     interface,
                     wlan_intf_opcode_radio_state,
                     ptr::null(),
-                    &mut size,
-                    &mut data,
+                    length.as_mut_ptr(),
+                    output.as_mut_ptr(),
                     ptr::null_mut(),
                 )
             },
             "Read Wi-Fi radio power",
         )?;
-        if data.is_null() {
-            return Err("Windows returned no Wi-Fi radio state.".into());
-        }
-        let _buffer = Buffer(data);
+        // SAFETY: a successful query initializes both outputs.
+        let state = Buffer(
+            NonNull::new(unsafe { output.assume_init() })
+                .ok_or("Windows returned no Wi-Fi radio state.")?,
+        );
+        let size = unsafe { length.assume_init() } as usize;
         let prefix = offset_of!(WLAN_RADIO_STATE, PhyRadioState);
-        if (size as usize) < prefix {
+        if size < prefix || size < size_of::<u32>() {
             return Err("Windows returned a short radio state.".into());
         }
-        let state = data.cast::<WLAN_RADIO_STATE>();
-        // SAFETY: the prefix has been checked and the API guarantees properly aligned storage.
-        let count = unsafe { (*state).dwNumberOfPhys } as usize;
-        if count > 64 || (size as usize) < prefix + count * size_of::<WLAN_PHY_RADIO_STATE>() {
+        // SAFETY: the size covers the aligned count at the start of WLAN_RADIO_STATE.
+        // Only the first count PHY entries are defined by the API, so do not borrow the
+        // full 64-entry struct or assume its unused slots are initialized.
+        let count = unsafe { state.0.cast::<u32>().as_ptr().read() } as usize;
+        if !valid_phy_count(size, count) {
             return Err("Windows returned an invalid Wi-Fi PHY count.".into());
         }
-        let first = unsafe { ptr::addr_of!((*state).PhyRadioState).cast::<WLAN_PHY_RADIO_STATE>() };
-        // SAFETY: the validated byte length and bounded count cover these PHY entries.
-        Ok(unsafe { std::slice::from_raw_parts(first, count) }.to_vec())
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: the checked byte length covers exactly these initialized PHY records.
+        let first = unsafe {
+            state
+                .0
+                .cast::<u8>()
+                .as_ptr()
+                .add(prefix)
+                .cast::<WLAN_PHY_RADIO_STATE>()
+        };
+        let records = unsafe { std::slice::from_raw_parts(first, count) };
+        Ok(records.to_vec())
     }
 
     fn enable(&self, interface: &GUID, phy: WLAN_PHY_RADIO_STATE) -> Result<(), String> {
@@ -145,6 +170,13 @@ impl Handle {
             "Enable Windows Wi-Fi",
         )
     }
+}
+
+fn valid_phy_count(bytes: usize, count: usize) -> bool {
+    count <= 64
+        && bytes
+            >= offset_of!(WLAN_RADIO_STATE, PhyRadioState)
+                + count * size_of::<WLAN_PHY_RADIO_STATE>()
 }
 
 fn radio_on(state: &WLAN_PHY_RADIO_STATE) -> bool {
@@ -246,6 +278,18 @@ mod tests {
             dot11SoftwareRadioState: software,
             dot11HardwareRadioState: hardware,
         }
+    }
+
+    #[test]
+    fn phy_output_count_must_fit_the_native_buffer() {
+        let prefix = offset_of!(WLAN_RADIO_STATE, PhyRadioState);
+        let entry = size_of::<WLAN_PHY_RADIO_STATE>();
+        assert!(valid_phy_count(prefix, 0));
+        assert!(valid_phy_count(prefix + entry, 1));
+        assert!(!valid_phy_count(prefix - 1, 0));
+        assert!(!valid_phy_count(prefix + entry - 1, 1));
+        assert!(!valid_phy_count(usize::MAX, 65));
+        assert!(!valid_phy_count(usize::MAX, usize::MAX));
     }
 
     #[test]
