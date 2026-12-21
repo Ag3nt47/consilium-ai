@@ -246,6 +246,7 @@ fn pending_requests_after(
 /// request or a request already answered by a human or by an imported proof.
 pub(crate) struct RemoteApprovalRequest {
     pub source: String,
+    pub sender: String,
     pub index: usize,
     pub ts: u64,
 }
@@ -257,13 +258,22 @@ impl RemoteApprovalRequest {
     }
 }
 
+/// Historical human decisions only name the request text. For delegated automatic actions,
+/// hold any still-pending same-worded occurrence rather than guessing which one was denied.
+fn latest_human_decisions(events: &[Event]) -> std::collections::HashMap<&str, u64> {
+    events.iter().filter(|event| event.sender == "human" && event.kind == "message")
+        .filter_map(|event| decided_request(&event.text).map(|request| (request, event.seq))).collect()
+}
+
 pub(crate) fn remote_approval_candidates(events: &[Event], now: u64) -> Vec<RemoteApprovalRequest> {
     let cutoff = now.saturating_sub(crate::prompt::STALE_REQUEST_MS);
+    let decisions = latest_human_decisions(events);
     pending_requests_after(events, cutoff, true, true).into_iter().filter_map(|request| {
         let event = request.event;
         if event.via.is_none() || source_node(event).is_none()
-            || crate::prompt::requires_human_approval(request.text) { return None; }
-        Some(RemoteApprovalRequest { source: event.source_event.clone()?, index: request.index, ts: event.ts })
+            || crate::prompt::requires_human_approval(request.text)
+            || decisions.get(request.text.trim()).is_some_and(|seq| *seq > event.seq) { return None; }
+        Some(RemoteApprovalRequest { source: event.source_event.clone()?, sender: event.sender.clone(), index: request.index, ts: event.ts })
     }).collect()
 }
 
@@ -280,10 +290,12 @@ pub(crate) fn delegated_approval(events: &[Event], references: &[(String, usize)
     let mut refs = Vec::new();
     let mut targets = Vec::new();
     let now = crate::store::now_ms();
+    let decisions = latest_human_decisions(events);
     for request in pending_owned_after(events, now.saturating_sub(crate::prompt::STALE_REQUEST_MS), false) {
         let event = request.event;
         if event.source_event.is_some() || crate::agents::is_local_id(&event.sender)
             || !candidates.contains(&event.sender) || !request.auto_approvable()
+            || decisions.get(request.text.trim()).is_some_and(|seq| *seq > event.seq)
             || events.iter().any(|later| later.seq > event.seq && later.sender == event.sender
                 && later.via.is_none() && later.kind == "system" && later.text.starts_with("Stopped "))
             || !references.iter().any(|(id, index)| id == &event.id && *index == request.index)
@@ -867,7 +879,31 @@ mod tests {
         events.push(proof);
         assert!(remote_approval_refs(&events, 20_000).is_empty());
         let denial = ev(4, 20_000, "human", "message", "Denied: Run tests?", vec![]);
-        assert!(remote_approval_refs(&[remote, denial], 20_000).is_empty());
+        assert!(remote_approval_refs(&[remote.clone(), denial.clone()], 20_000).is_empty());
+        let mut duplicate = remote.clone();
+        duplicate.seq = 2;
+        duplicate.id = "duplicate".into();
+        duplicate.source_event = Some("ev:mac/duplicate".into());
+        assert!(remote_approval_refs(&[remote.clone(), duplicate.clone(), denial.clone()], 20_000).is_empty(),
+            "an ambiguous same-worded denial must not auto-approve another occurrence");
+        duplicate.seq = 5;
+        assert_eq!(remote_approval_refs(&[remote, denial, duplicate], 20_000), vec![("ev:mac/duplicate".into(), 0)],
+            "a genuinely new occurrence after the decision can be approved");
+    }
+
+    #[test]
+    fn delegated_approval_holds_ambiguous_local_decisions_and_accepts_a_new_exact_request() {
+        let now = crate::store::now_ms();
+        let first = ev(1, now, "claude", "message", "REQUEST: Run tests?", vec!["Run tests?".into()]);
+        let second = ev(2, now, "claude", "message", "REQUEST: Run tests?", vec!["Run tests?".into()]);
+        let denied = ev(3, now, "human", "message", "Denied: Run tests?", vec![]);
+        let mut events = vec![first, second, denied];
+        let candidates = ids(&["claude"]);
+        assert!(delegated_approval(&events, &[("e1".into(), 0), ("e2".into(), 0)], &candidates).is_none());
+        events.push(ev(4, now, "claude", "message", "REQUEST: Run tests?", vec!["Run tests?".into()]));
+        let (note, targets) = delegated_approval(&events, &[("e2".into(), 0), ("e4".into(), 0)], &candidates).unwrap();
+        assert_eq!(targets, candidates);
+        assert!(note.contains(&format!("{APPROVAL_REFS}[[\"e4\",0]]")));
     }
 
     #[test]
