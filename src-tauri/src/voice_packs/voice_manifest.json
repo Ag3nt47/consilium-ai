@@ -187,7 +187,7 @@
   },
   {
     "id": "openai",
-    "name": "OpenAI · gpt-4o-mini-tts (retires Jan 6, 2027)",
+    "name": "OpenAI · Realtime 2.1 mini",
     "kind": "engine",
     "engine": "openai",
     "category": "cloud",
@@ -196,7 +196,7 @@
     "license": "Proprietary service",
     "version": "1",
     "sha256": null,
-    "download_url_or_pip": "https://platform.openai.com/docs/guides/text-to-speech",
+    "download_url_or_pip": "https://developers.openai.com/api/docs/guides/voice-websockets",
     "install_subdir": "openai",
     "voices": [
       {
@@ -220,8 +220,13 @@
         "lang": "en-us"
       },
       {
-        "id": "openai/nova",
-        "name": "Nova",
+        "id": "openai/marin",
+        "name": "Marin",
+        "lang": "en-us"
+      },
+      {
+        "id": "openai/cedar",
+        "name": "Cedar",
         "lang": "en-us"
       }
     ]
@@ -241,13 +246,13 @@
     "install_subdir": "elevenlabs",
     "voices": [
       {
-        "id": "elevenlabs/JBFqnCBsd6RMkjVDRZzb",
-        "name": "George",
-        "lang": "en-us"
+        "id": "elevenlabs/6WwXjDDEMyNmFG95zycZ",
+        "name": "Eldrin · British baritone",
+        "lang": "en-gb"
       },
       {
-        "id": "elevenlabs/pNInz6obpgDQGcFmaJgB",
-        "name": "Adam",
+        "id": "elevenlabs/OZ0L6eISlOejga3XjDFt",
+        "name": "Talia · Warm guide",
         "lang": "en-us"
       }
     ]
