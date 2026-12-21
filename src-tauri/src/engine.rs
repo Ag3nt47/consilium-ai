@@ -2744,6 +2744,8 @@ impl council::Host for RealHost {
         // Imported offline messages retain their original time but necessarily have later local
         // sequence numbers. Give every AI the same chronological transcript the window shows.
         store::order_chronologically(&mut events);
+        let reviewing = self.cloud_review_turn && events.iter().max_by_key(|e| e.seq)
+            .is_some_and(|e| crate::cloud_review::invitation_for_dispatch(&events, &e.id));
         let conv = self.conversation.as_str();
         // One settings read per answer keeps UI/terminal changes fresh without reparsing
         // council.json separately for access, model, members, grants and isolation.
@@ -2757,7 +2759,7 @@ impl council::Host for RealHost {
         let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
         let access = agents::effective_access(
             agent.id,
-            if workspace.is_none() { Access::Chat } else if self.cloud_review_turn {
+            if workspace.is_none() { Access::Chat } else if reviewing {
                 if configured_access == Access::Unrestricted { Access::Read } else { Access::Chat }
             } else { configured_access },
             workspace.is_some(),
@@ -2830,7 +2832,7 @@ impl council::Host for RealHost {
         let mut live = prompt::linked_computers_note(&ctx);
         let specialist_generation = events.iter().rev().find(|event| event.sender == "human" && event.kind == "message")
             .map(|event| event.id.clone());
-        if workspace.is_some() && specialist_generation.is_some() && !self.cloud_review_turn {
+        if workspace.is_some() && specialist_generation.is_some() && !reviewing {
             live.push_str(crate::agent_roster::DELEGATION_PROMPT);
         }
         let memory_query = events.iter().rev().find(|e| e.sender == "human" && e.kind == "message")
@@ -2904,8 +2906,8 @@ impl council::Host for RealHost {
         if let Some(command) = prompt::catalog_install_grant(&events, agent.id) {
             elevated_commands.push(format!("{}{command}", prompt::INSTALL_GRANT_PREFIX));
         }
-        if self.cloud_review_turn { elevated_commands.clear(); }
-        if self.cloud_review_turn {
+        if reviewing { elevated_commands.clear(); }
+        if reviewing {
             system.push_str("\n\nLOCAL AI REVIEW: This is a read-only reviewer turn for one explicit Consilium invitation. Review the quoted proposal against the real task. Do not execute it, request elevation, install software, delegate a specialist, change files, write other directives, or address another AI. Reply only with the invitation's LOCAL_REVIEW JSON decision. The engine, not your reply text, validates and applies an eligible decision.");
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.
@@ -3227,7 +3229,7 @@ checking what it would remove (list the folder first), so everything else still 
             // slot first so a machine with capacity for one provider cannot deadlock itself.
             let mut reply = reply;
             if let Ok(ref mut answer) = reply {
-                if !workload_host.cloud_review_turn && answer.text.contains("SPECIALIST:") {
+                if !reviewing && answer.text.contains("SPECIALIST:") {
                     let specialist_runtime = crate::agent_roster::Runtime {
                         data: workload_host.data.clone(), store: workload_host.store.clone(), config: workload_host.config.clone(),
                         bench: workload_host.bench.clone(), memory: workload_host.memory.clone(), ui: workload_host.ui.clone(),
@@ -3368,6 +3370,8 @@ checking what it would remove (list the folder first), so everything else still 
             }
         }
     }
+
+    fn cloud_review_only(&self) -> bool { self.cloud_review_turn }
 
     fn project_memory(&self, agent: &'static Agent, reply: &str) -> Option<String> {
         let workspace = self.workspace().filter(|_| self.config.get().project_memory);

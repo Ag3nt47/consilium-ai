@@ -48,7 +48,7 @@ impl Dispatch {
     }
 
     pub(crate) fn requires_exact_reply(&self, events: &[crate::store::Event]) -> bool {
-        self.recovered || self.comes_from_signal(events)
+        self.recovered || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
     }
 
     /// Follow exact earlier journal links, including the suggestion behind a command receipt.
