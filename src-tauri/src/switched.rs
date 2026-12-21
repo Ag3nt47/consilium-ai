@@ -18,10 +18,15 @@ pub fn off(dir: impl AsRef<Path>, conversation: &str) -> Vec<String> {
     load(dir.as_ref()).remove(conversation).unwrap_or_default()
 }
 
+/// Whether the human explicitly stopped this AI in this conversation.
+pub(crate) fn is_chat_off(dir: impl AsRef<Path>, conversation: &str, agent: &str) -> bool {
+    off(dir, conversation).iter().any(|a| a == agent)
+}
+
 /// Whether `agent` sits out in `conversation`: switched off there, or a local model on this
 /// computer that is powered off (see `localpower`), which is never asked until turned on.
 pub fn is_off(dir: impl AsRef<Path>, conversation: &str, agent: &str) -> bool {
-    crate::localpower::is_powered_off(agent) || off(dir, conversation).iter().any(|a| a == agent)
+    crate::localpower::is_powered_off(agent) || is_chat_off(dir, conversation, agent)
 }
 
 /// Switches `agent` on or off in `conversation` only. Returns the AIs now off there.

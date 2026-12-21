@@ -788,9 +788,6 @@ impl Engine {
     /// `join` and an AI's as `heard`. Otherwise this computer's council members answer it in a
     /// turn of their own, if `may_start` allows (it limits how often AIs alone can start one).
     pub fn from_linked(self: &Arc<Self>, id: &str, event: &Event, may_start: &dyn Fn() -> bool) {
-        if event.sender == "human" {
-            let _ = crate::waiting::clear_conversation(self.store.dir(), id);
-        }
         // A retried board snapshot reuses its saved Consilium event. Its assigned work is already
         // visible to a running turn, and an answer after the event proves a completed dispatch.
         if event.sender == council::CONSILIUM
@@ -806,6 +803,17 @@ impl Engine {
             .into_iter()
             .filter(|m| !crate::switched::is_off(self.store.dir(), id, m))
             .collect();
+        let human_targets = if event.sender == "human" {
+            let targets = if event.via.is_some() {
+                prompt::linked_human_mentions(&event.text, &event.to, &prompt::here_slug()).unwrap_or_else(|| members.clone())
+            } else {
+                self.addressed(if event.to.is_empty() { members.clone() } else { event.to.clone() }, &event.text)
+            };
+            let targets: Vec<String> = targets.into_iter().filter(|id| members.contains(id)).collect();
+            if targets.is_empty() { return; }
+            let _ = crate::waiting::clear_agents(self.store.dir(), id, &targets);
+            targets
+        } else { vec![] };
         // Another computer's AI may address AIs here by handle, e.g. "@claude-<this computer>".
         let addressed: Vec<String> = if event.sender == "human" {
             vec![]
@@ -825,7 +833,7 @@ impl Engine {
             let live = self.running.lock().unwrap().get(id).map(|r| (r.council.clone(), r.turn.clone()));
             if let Some((council, turn)) = live.filter(|(_, t)| tried.as_deref() != Some(t.as_str())) {
                 let taken = if event.sender == "human" {
-                    match self.join_turn(&council, id, &turn, event, &members) {
+                    match self.join_turn(&council, id, &turn, event, &human_targets) {
                         JoinResult::Joined => true,
                         JoinResult::Closed => false,
                         JoinResult::Deferred(_) => return,
@@ -847,7 +855,7 @@ impl Engine {
             // all finished, blocked or owned elsewhere. Explicit handoffs by handle and the
             // human's direct messages still start their normal one-round turn.
             let targets = if event.sender == "human" {
-                members.clone()
+                human_targets.clone()
             } else if !addressed.is_empty() {
                 addressed.clone()
             } else {
@@ -1123,6 +1131,7 @@ impl Engine {
         let council = Council::new_with_allowance(
             turn, self.store.clone(), self.bench.clone(), host, token.clone(),
             pending.after, (pending.extra.clone(), pending.pulled_in), pending.dispatches.clone(),
+            pending.fallback_activation.clone(),
         );
         let live = Running {
             turn: pending.turn.clone(),
@@ -1391,6 +1400,92 @@ impl Engine {
         self.auto_continue_once(conv);
     }
 
+    /// Select a ranked dormant card only when the normal automatic task dispatch has no
+    /// ready owner. Keep the activation in the same durable turn journal as normal answers.
+    fn prepare_idle_fallback(self: &Arc<Self>, conv: &str, events: &[Event], board: &crate::tasks::Board) -> Result<bool, String> {
+        let config = self.config.get();
+        let priority = config.local_ai_priority();
+        if priority.is_empty() {
+            return Ok(false);
+        }
+        let now = store::now_ms();
+        let ready = self.ready_task_owners(conv);
+        let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &ready, now);
+        if !crate::task_balance::new_work_owners(&ready, &capacity, &priority).is_empty() {
+            return Ok(false);
+        }
+        let mut local = crate::autocontinue::local_board(board, &config.members, &prompt::here_slug());
+        // A durable wait or explicit Stop is the user's boundary, even if this task remains open.
+        local.tasks.retain(|task| task.owner.as_deref().is_none_or(|owner| {
+            !crate::switched::is_chat_off(self.store.dir(), conv, owner) && !self.store.is_waiting(conv, owner)
+        }));
+        if !local.tasks.iter().any(|task| matches!(task.status, crate::tasks::Status::Todo | crate::tasks::Status::Doing)) {
+            return Ok(false);
+        }
+        let events = crate::autocontinue::local_events(events, &config.members);
+        let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
+        let started = self.data.join("run-started");
+        let pending = auto_run && crate::autocontinue::pending_boxes(&events, now, |id, i| {
+            crate::runcmd::was_started(&started, conv, id, i) && !crate::runcmd::is_running(id, i)
+        });
+        let decision = if auto_run {
+            crate::autocontinue::decide_with_fresh_requests(&events, &local, pending)
+        } else {
+            crate::autocontinue::decide_with(&events, &local, false, pending)
+        };
+        // Do not substitute standby activation for an approval receipt or a pending command.
+        match decision {
+            crate::autocontinue::Decision::Continue(note) if note.starts_with("Auto-continue (round ") => {}
+            crate::autocontinue::Decision::Recheck => {
+                self.recheck_auto_continue(conv);
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        }
+        let probe = Pending::new(conv, vec![], 1);
+        let host = (self.make_host)(self, &probe);
+        let blocked = council::policy_blocks(&events);
+        let mut deferred = false;
+        let candidate = priority.iter().find(|id| {
+            if !config.members.contains(id) || blocked.contains(*id)
+                || crate::switched::is_chat_off(self.store.dir(), conv, id)
+                || self.store.is_waiting(conv, id)
+                || !host.local_powered_off(id)
+                || !host.resolve_agent(id).is_some_and(|a| agents::is_local(a) && host.installed(a)) {
+                return false;
+            }
+            if self.bench.until(id, now).is_some() || self.bench.local_unavailable_until(id, now).is_some() {
+                deferred = true;
+                return false;
+            }
+            true
+        });
+        let Some(id) = candidate else {
+            if deferred { self.recheck_auto_continue(conv); }
+            return Ok(deferred);
+        };
+        let mut running = self.running.lock().unwrap();
+        if running.contains_key(conv) { return Ok(false); }
+        let Some(lock) = self.store.try_turn_lock(conv) else { return Ok(false); };
+        let through = events.last().map_or(0, |event| event.seq);
+        let latest = self.config.get();
+        if self.store.last_seq(conv) != through || !latest.auto_continue || self.store.meta(conv).is_err()
+            || !latest.members.contains(id) || !latest.local_ai_priority().contains(id)
+            || crate::switched::is_chat_off(self.store.dir(), conv, id) {
+            return Ok(false);
+        }
+        let name = host.resolve_agent(id).map_or(id.as_str(), |a| a.name);
+        let note = format!("Consilium is preparing ranked fallback {name} so pending tasks can continue.");
+        let event = self.store.append(conv, council::CONSILIUM, "system", vec![], &note)?;
+        self.ui.event(&event);
+        let mut pending = Pending::new(conv, vec![id.clone()], 1);
+        pending.after = Some(event.seq);
+        pending.dispatch_start = Some(event.seq);
+        pending.fallback_activation = Some(id.clone());
+        self.begin(&mut running, pending, Arc::new(lock), event.seq)?;
+        Ok(true)
+    }
+
     fn auto_continue_once(self: &Arc<Self>, conv: &str) {
         if self.running_here(conv) {
             return;
@@ -1447,6 +1542,13 @@ impl Engine {
         // the usual owner/tier filter removes them. Only the invited cloud member can decide.
         if auto_run && self.review_local_items(conv, &events, &members) {
             return;
+        }
+        if ranked && members.is_empty() {
+            match self.prepare_idle_fallback(conv, &events, &board) {
+                Ok(true) => return,
+                Ok(false) => {},
+                Err(error) => { eprintln!("local fallback: {error}"); self.recheck_auto_continue(conv); return; }
+            }
         }
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
@@ -1533,8 +1635,12 @@ impl Engine {
 
     fn cloud_reviewer_permitted(&self, conv: &str, reviewer: &str) -> bool {
         self.config.is_member(reviewer) && agents::by_id(reviewer).is_some() && !agents::is_local_id(reviewer)
-            && self.config.access(reviewer) == Access::Unrestricted
             && !crate::switched::is_off(self.store.dir(), conv, reviewer)
+    }
+
+    fn cloud_reviewer_can_execute(&self, conv: &str, reviewer: &str) -> bool {
+        self.cloud_reviewer_permitted(conv, reviewer)
+            && self.config.access(reviewer) == Access::Unrestricted
     }
 
     fn local_review_source_off(&self, conv: &str, agent: &str) -> bool {
@@ -1553,12 +1659,20 @@ impl Engine {
         }
         let started = self.data.join("run-started");
         let was_started = |event: &str, index| crate::runcmd::was_started(&started, conv, event, index);
-        let reviewer = members.iter().find(|id| self.cloud_reviewer_permitted(conv, id));
+        // Prefer a Full-capacity reviewer so eligible commands can proceed. When none is ready,
+        // a chat-only cloud member can still resolve ordinary requests and deny unsafe commands.
+        let reviewer = members
+            .iter()
+            .find(|id| self.cloud_reviewer_can_execute(conv, id))
+            .or_else(|| members.iter().find(|id| self.cloud_reviewer_permitted(conv, id)));
+        let reviewer_can_execute =
+            reviewer.is_some_and(|id| self.cloud_reviewer_can_execute(conv, id));
         let workspace = self.store.meta(conv).ok().and_then(|m| m.workspace).or_else(|| self.config.get().default_workspace)
             .map(PathBuf::from).filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok())
             .map(|p| p.to_string_lossy().into_owned());
         let Some((invite, proposal)) = crate::cloud_review::next_invitation(events, store::now_ms(), reviewer.map(String::as_str).unwrap_or(""), workspace,
             !crate::peer_sync::is_mirror(conv),
+            reviewer_can_execute,
             agents::is_local_id, |id| self.local_review_source_off(conv, id), was_started)
         else {
             if crate::cloud_review::waiting_retry(events, store::now_ms(), was_started) { self.recheck_auto_continue(conv); }
@@ -1616,7 +1730,7 @@ impl Engine {
             self.schedule_auto_run_recheck(conv);
             Ok(())
         };
-        if !self.cloud_reviewer_permitted(conv, reviewer) { return hold("The reviewer's Full capacity permission or membership changed."); }
+        if !self.cloud_reviewer_permitted(conv, reviewer) { return hold("The reviewer's membership or enabled state changed."); }
         let Some(source) = item.source(events) else { return hold("The original local suggestion changed or was removed."); };
         let action = decision.response.action;
         if action == Action::Hold { return hold(&decision.response.reason); }
@@ -1654,6 +1768,9 @@ impl Engine {
             self.schedule_auto_run_recheck(conv);
             return Ok(());
         }
+        if !self.cloud_reviewer_can_execute(conv, reviewer) {
+            return hold("The reviewer does not have Full capacity permission to run or edit commands.");
+        }
         if crate::cloud_review::invalid_batch(source) { return hold("A malformed local command batch cannot be run by cloud review."); }
         let edited = action == Action::Edit;
         let claim = if edited {
@@ -1675,7 +1792,7 @@ impl Engine {
         let reviewer = reviewer.to_owned();
         let index = item.index;
         (self.spawn)(Box::pin(async move {
-            let eligible = engine.can_recheck_auto_run(&conv) && engine.cloud_reviewer_permitted(&conv, &reviewer)
+            let eligible = engine.can_recheck_auto_run(&conv) && engine.cloud_reviewer_can_execute(&conv, &reviewer)
                 && !engine.local_review_source_off(&conv, &claim.0.sender)
                 && crate::command_workspace(&engine, &conv).ok().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&cwd)
                 && engine.store.load(&conv).is_ok_and(|events| crate::runcmd::recheck_edited_command(&events, &claim.0, index).is_ok())
@@ -2623,11 +2740,20 @@ impl RealHost {
         let mut note = String::new();
         let mut numbers = HashMap::new();
         let lease = crate::task_reservations::reserve(&self.data.join("task-reservations"), |active| {
-            let (board, keys) = crate::tasks::load_dispatch_snapshot(self.store.dir())
+            let (mut board, mut keys) = crate::tasks::load_dispatch_snapshot(self.store.dir())
                 .map_err(std::io::Error::other)?;
             let now = store::now_ms();
             let blocked = council::policy_blocks(events);
             let config = self.config.get();
+            if agents::is_local(agent) && config.local_focus {
+                if let Some(focus) = crate::local_focus::focus(events, agent.id, true) {
+                    let scoped = focus.explicit_task_numbers();
+                    if !scoped.is_empty() {
+                        board.tasks.retain(|task| scoped.contains(&task.id));
+                        keys.retain(|number, _| scoped.contains(number));
+                    }
+                }
+            }
             let local_priority = config.local_ai_priority();
             let candidates = config.members.iter().filter(|id| {
                 (local_priority.is_empty() || ranked_provider_ready(&self.bench, id, now))
@@ -3372,7 +3498,6 @@ checking what it would remove (list the folder first), so everything else still 
         if let Ok(events) = self.store.load(&self.conversation) {
             if let Some(note) = crate::cloud_review::accepted_note(&events, reply, |reviewer| {
                 self.config.is_member(reviewer) && !agents::is_local_id(reviewer)
-                    && self.config.access(reviewer) == Access::Unrestricted
                     && !crate::switched::is_off(self.store.dir(), &self.conversation, reviewer)
             }) {
                 if let Ok(event) = self.store.append(&self.conversation, council::CONSILIUM, "system", vec![], &note) {
@@ -3415,17 +3540,28 @@ checking what it would remove (list the folder first), so everything else still 
         Some(Box::pin(async move { crate::local_health::trouble(&conversation, &id, &data).await }))
     }
 
-    fn tasks(&self, agent: &'static Agent, reply: &str) -> Option<String> {
+    fn tasks(&self, agent: &'static Agent, reply: &str, event: &Event) -> Option<String> {
         let ops = crate::tasks::task_lines(reply);
-        let mut notes: Vec<String> =
-            crate::tasks::apply(self.store.dir(), &self.conversation, agent.id, &ops)
-                .ok()
-                .flatten()
-                .into_iter()
-                .collect();
-        if !notes.is_empty() {
-            self.ui.task_board_changed();
-            crate::peer_sync::share_board(&self.conversation);
+        let mut notes = Vec::new();
+        if !ops.is_empty() {
+            let events = self.store.load(&self.conversation).unwrap_or_default();
+            let direct = event.trigger.as_ref().and_then(|trigger| events.iter().find(|e| &e.id == trigger || e.source_event.as_ref() == Some(trigger)));
+            let allow_new = direct.is_some_and(|request| crate::completion_audit::is_human_request(request)
+                && !request.text.to_ascii_lowercase().contains("no new task")
+                && !request.text.to_ascii_lowercase().contains("do not add new task"));
+            if let Ok((note, held)) = crate::tasks::apply_with_additions(self.store.dir(), &self.conversation, agent.id, &ops, allow_new) {
+                if let Some(note) = note {
+                    notes.push(note);
+                    self.ui.task_board_changed();
+                    crate::peer_sync::share_board(&self.conversation);
+                }
+                if held > 0 {
+                    let note = format!("{} suggested {held} new task(s) during existing work. The board kept its current tasks; new independent work can be assigned by the human.", agent.name);
+                    if !events.iter().rev().take(12).any(|e| e.sender == council::CONSILIUM && e.text.contains(&note)) {
+                        notes.push(note);
+                    }
+                }
+            }
         }
         if let Some(title) = crate::tasks::title_line(reply) {
             let before = self.store.meta(&self.conversation).map(|m| m.title).unwrap_or_default();
@@ -4853,6 +4989,10 @@ mod tests {
         // Await the old owner's actual late decision. Merely observing its idle notification
         // would be too early, since that notification runs before attempting late catch-up.
         tokio::time::timeout(Duration::from_secs(5), first_task).await.unwrap().unwrap();
+        // The old owner must never begin a successor here. The replacement's legitimate
+        // stopped-cursor retirement can still hold its own turn lease after its idle signal.
+        assert!(!app.running_here(&conversation));
+        until_scoped_replies_settled(&app, &conversation, &[]).await;
         assert!(!app.busy(&conversation));
         assert!(!app.journal.has_pending(&conversation));
         let events = app.store.load(&conversation).unwrap();
@@ -6062,6 +6202,19 @@ mod tests {
         let peer = app.store.append_imported(&conv, "gpt", "message", vec![], "Waiting.", Some("Mac".into()), None).unwrap();
         app.from_linked(&conv, &peer, &|| panic!("uninstalled AIs must not consume another peer turn"));
         assert!(!app.busy(&conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_human_targeting_the_origin_model_does_not_wake_this_council() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("origin-only local work").unwrap().id;
+        let human = app.store.append_imported(&conv, "human", "message", vec!["phi".into()],
+            "@phi review the existing receipt, no other AI should answer.", Some("Mac".into()), None).unwrap();
+        app.from_linked(&conv, &human, &|| panic!("an origin-only handle must not start a linked turn"));
+        assert!(!app.busy(&conv));
+        assert!(!term.busy(&conv));
+        assert_eq!(said(&app, &conv).len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

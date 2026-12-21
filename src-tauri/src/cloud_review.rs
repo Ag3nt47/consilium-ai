@@ -227,6 +227,7 @@ pub(crate) fn next_invitation(
     reviewer: &str,
     workspace: Option<String>,
     native_auto_run_available: bool,
+    reviewer_can_execute: bool,
     is_local: impl Fn(&str) -> bool,
     off: impl Fn(&str) -> bool,
     started: impl Fn(&str, usize) -> bool,
@@ -277,7 +278,7 @@ pub(crate) fn next_invitation(
                 item,
                 reviewer: reviewer.into(),
                 workspace: workspace.clone(),
-                deny_only: stopped || batch,
+                deny_only: stopped || batch || !reviewer_can_execute,
             };
             return Some((invite, format!("{}\n{}", block.lang, block.code)));
         }
@@ -290,7 +291,7 @@ pub(crate) fn invitation_note(invite: &Invitation, proposal: &str) -> String {
         .expect("proposal is serializable")
         .replace('@', "\\u0040");
     let limit = if invite.deny_only {
-        "This local AI is stopped or its command batch is malformed. Only deny or hold; do not wake it or run its command."
+        "This review is denial-only because the local AI is stopped, its command batch is malformed, or the reviewer cannot execute commands. Only deny or hold; do not wake the local AI or run its command."
     } else {
         "Decide approve, deny, or hold. Edit is only for a command: supply the complete revised script in the JSON code string. Native policy still checks the actual action."
     };
@@ -547,6 +548,7 @@ mod tests {
             "gpt",
             Some("project".into()),
             true,
+            true,
             local,
             |_| true,
             |_, _| false,
@@ -562,6 +564,7 @@ mod tests {
                 "gpt",
                 Some("project".into()),
                 true,
+                true,
                 local,
                 |_| false,
                 |_, _| false
@@ -576,6 +579,7 @@ mod tests {
                 "gpt",
                 Some("project".into()),
                 true,
+                true,
                 local,
                 |_| true,
                 |_, _| true
@@ -583,9 +587,23 @@ mod tests {
             .is_none(),
             "commands with durable start receipts cannot receive another review"
         );
-        let (mirrored, _) = next_invitation(&events, 3, "gpt", Some("project".into()), false, local, |_| false, |_, _| false).unwrap();
+        let (mirrored, _) = next_invitation(&events, 3, "gpt", Some("project".into()), false, true, local, |_| false, |_, _| false).unwrap();
         assert_eq!(mirrored.item.event_id, "e2");
         assert!(!mirrored.deny_only, "a source-local shell box in a mirror may use authorized cloud review");
+
+        let (chat_only, _) = next_invitation(
+            &events,
+            3,
+            "gpt",
+            Some("project".into()),
+            false,
+            false,
+            local,
+            |_| false,
+            |_, _| false,
+        )
+        .unwrap();
+        assert!(chat_only.deny_only, "a chat-only reviewer may dismiss a command but never run it");
     }
 
     #[test]
@@ -595,10 +613,36 @@ mod tests {
         let mut batch = event(2, 2, "local-fixture", "message", "REQUEST: Run tests?\n```bash\ngit status\n```\n```bash\ngit push\n```");
         batch.requests.push("Run tests?".into());
         for source in [bare, batch] {
-            let (invite, _) = next_invitation(&[source], 3, "gpt", None, true, |id| id == "local-fixture", |_| false, |_, _| false).unwrap();
+            let (invite, _) = next_invitation(&[source], 3, "gpt", None, true, false, |id| id == "local-fixture", |_| false, |_, _| false).unwrap();
             assert_eq!(invite.item.kind, Kind::Request);
             assert!(invite.deny_only);
         }
+    }
+
+    #[test]
+    fn chat_only_reviewers_may_decide_ordinary_requests_without_command_authority() {
+        let mut source = event(
+            1,
+            1,
+            "local-fixture",
+            "message",
+            "REQUEST: Continue the focused task?",
+        );
+        source.requests.push("Continue the focused task?".into());
+        let (invite, _) = next_invitation(
+            &[source],
+            2,
+            "gpt",
+            None,
+            true,
+            false,
+            |id| id == "local-fixture",
+            |_| false,
+            |_, _| false,
+        )
+        .unwrap();
+        assert_eq!(invite.item.kind, Kind::Request);
+        assert!(!invite.deny_only);
     }
 
     #[test]

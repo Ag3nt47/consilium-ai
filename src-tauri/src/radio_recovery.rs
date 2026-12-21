@@ -183,6 +183,9 @@ impl RecoveryCoordinator {
                 state.capped = false;
                 state.last_error = None;
             }
+            RecoveryOutcome::AlreadyOn | RecoveryOutcome::Cancelled => {
+                state.attempts_in_window = state.attempts_in_window.saturating_sub(1);
+            }
             RecoveryOutcome::Failed if state.attempts_in_window >= self.max_attempts => {
                 state.capped = true;
             }
@@ -338,17 +341,21 @@ fn wifi_capability(
                 ),
             },
         ),
-        Some(_) => (
+        Some(status) => (
             RadioPowerState::Off,
-            match auto_recovery {
-                RecoverySupport::Automatic => {
-                    "Wi-Fi disconnected or off; automatic radio recovery is available.".into()
-                }
-                RecoverySupport::ManualOnly => {
-                    "Wi-Fi disconnected or off; enable Wi-Fi in system network settings.".into()
-                }
-                RecoverySupport::Unsupported => {
-                    "Wi-Fi disconnected or off; radio control is unsupported on this OS.".into()
+            if let Some(detail) = status.recovery_detail.as_deref().filter(|d| !d.trim().is_empty()) {
+                detail.to_string()
+            } else {
+                match auto_recovery {
+                    RecoverySupport::Automatic => {
+                        "Wi-Fi disconnected or off; automatic radio recovery is available.".into()
+                    }
+                    RecoverySupport::ManualOnly => {
+                        "Wi-Fi disconnected or off; enable Wi-Fi in system network settings.".into()
+                    }
+                    RecoverySupport::Unsupported => {
+                        "Wi-Fi disconnected or off; radio control is unsupported on this OS.".into()
+                    }
                 }
             },
         ),
@@ -572,6 +579,7 @@ mod tests {
             rssi_dbm: Some(-56),
             link_mbps: Some(866.7),
             ethernet: None,
+            recovery_detail: None,
         };
         let caps = build_capabilities(
             "macos",
@@ -602,5 +610,26 @@ mod tests {
         assert_eq!(clamped.wifi.detail.chars().count(), MAX_DETAIL_CHARS);
         assert_eq!(clamped.recovery.max_attempts, MAX_BOUNDED_LIMIT);
         assert_eq!(clamped.recovery.attempts_in_window, MAX_BOUNDED_LIMIT);
+    }
+
+    #[test]
+    fn already_on_and_cancelled_do_not_consume_failure_budget() {
+        let coordinator = RecoveryCoordinator::new(2, Duration::from_secs(30));
+        let t0 = Instant::now();
+
+        assert_eq!(coordinator.try_begin(t0, 1000, true), AttemptGate::Allowed);
+        coordinator.finish(RecoveryOutcome::AlreadyOn, None);
+        assert_eq!(coordinator.snapshot(t0).attempts_in_window, 0);
+        assert!(!coordinator.snapshot(t0).capped);
+        assert_eq!(
+            coordinator.try_begin(t0 + Duration::from_secs(5), 6000, true),
+            AttemptGate::Cooldown { remaining_ms: 25_000 }
+        );
+
+        let t1 = t0 + Duration::from_secs(30);
+        assert_eq!(coordinator.try_begin(t1, 31_000, true), AttemptGate::Allowed);
+        coordinator.finish(RecoveryOutcome::Cancelled, None);
+        assert_eq!(coordinator.snapshot(t1).attempts_in_window, 0);
+        assert!(!coordinator.snapshot(t1).capped);
     }
 }

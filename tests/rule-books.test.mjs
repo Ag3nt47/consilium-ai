@@ -82,7 +82,9 @@ test("every local AI is asked the rule-book check wherever it comes online", () 
   // Switched on by the person.
   assert.match(lib, /if matches!\(&result, Ok\(report\) if report\.state == "on"\) \{[\s\S]{0,500}rulebooks::confirm_online\(&id, &dir\)\.await/);
   // Switched on by Consilium when the cloud AIs cannot answer.
-  assert.match(council, /s\.host\.auto_power\(\)\.claim\(a\.id\);\s+confirm_rule_books\(&s, a\);/);
+  assert.match(council, /localpower::turn_on_for_fallback\(&id\)\.await/);
+  assert.match(council, /result = s\.host\.power_on_local\(a\.id\)[\s\S]{0,1400}confirm_rule_books\(&s, a\);/);
+  assert.match(read("src-tauri/src/localpower.rs"), /if fallback \{\s+crate::auto_power::global\(\)\.claim\(id\);/);
   assert.match(engine, /fn rulebook_check\([\s\S]{0,300}!agents::is_local\(agent\)/);
   // Switched on by a council member, and on request for any local model.
   assert.match(health, /found\.runs\(\) && !answering\(busy, &id\)[\s\S]{0,240}crate::rulebooks::confirm_online\(&id, &dir\)\.await/);
