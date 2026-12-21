@@ -37,6 +37,10 @@ export function createCardArrivals() {
         }
       }
     },
+    isFresh(id: string) {
+      const arrival = fresh.get(id);
+      return Boolean(arrival && arrival.expires > performance.now());
+    },
     claim(id: string, surface: string) {
       const arrival = fresh.get(id);
       if (!arrival || arrival.expires <= performance.now() || arrival.presented.has(surface)) return false;

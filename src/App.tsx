@@ -2740,6 +2740,15 @@ export default function App() {
   const messagesRef = useRef<HTMLElement>(null);
   const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
+  const followTarget = useRef<{ end: number; smooth: boolean; requestedAt: number } | null>(null);
+  const followToEnd = useCallback((messages: HTMLElement, smooth: boolean, force = false) => {
+    const end = Math.max(0, messages.scrollHeight - messages.clientHeight);
+    // The arrival effect, resize observer and mutation observer can run in the same frame.
+    // Reissuing the same native smooth scroll restarts it, making the old cards stutter.
+    if (!force && smooth && followTarget.current?.smooth && followTarget.current.end === end) return;
+    followTarget.current = { end, smooth, requestedAt: performance.now() };
+    scrollChatToEnd(messages, chatScrollBehavior(smooth));
+  }, []);
   const arrivalScrollSample = useRef<{ top: number; height: number; viewport: number; changedAt: number } | null>(null);
   const readyForArrival = useCallback(() => {
     const messages = messagesRef.current;
@@ -2759,14 +2768,14 @@ export default function App() {
     // Keep the final viewport steady before starting the line, even if a worker's status
     // panel or an attachment changes height beside the transcript during the scroll.
     if (chatAtEnd(messages)) return now - sample.changedAt >= 80;
-    if (now - sample.changedAt >= 180) {
+    if (now - sample.changedAt >= 180 && (!followTarget.current || now - followTarget.current.requestedAt >= 500)) {
       // A stopped native smooth scroll may have ended at an old target. Resume toward the
       // actual bottom instead of exposing the new card before it has reached its location.
-      scrollChatToEnd(messages, "smooth");
+      followToEnd(messages, true, true);
       sample.changedAt = now;
     }
     return false;
-  }, []);
+  }, [followToEnd]);
   const lastScrollTopRef = useRef(0);
   const smoothFollowUntilRef = useRef(0);
   const seenCountRef = useRef(0);
@@ -3325,11 +3334,22 @@ export default function App() {
 
   useEffect(() => {
     followRef.current = true;
+    followTarget.current = null;
+    arrivalScrollSample.current = null;
     seenCountRef.current = 0;
     ownSendRef.current = false;
     setUnseen(0);
     setAwayFromLatest(false);
   }, [current]);
+
+  useLayoutEffect(() => {
+    // Establish the motion window before ResizeObserver can see the newly reserved row.
+    // Historical hydration has no fresh arrivals and must position itself without animation.
+    const fresh = events.slice(Math.min(seenCountRef.current, events.length));
+    if (smoothChatMotion && (followRef.current || ownSendRef.current) && fresh.some(event => cardArrivals.isFresh(event.id))) {
+      smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+    }
+  }, [events, smoothChatMotion, cardArrivals]);
 
   useEffect(() => {
     const fresh = events.slice(Math.min(seenCountRef.current, events.length));
@@ -3344,8 +3364,9 @@ export default function App() {
       // An update to an existing event may be streamed text. The resize observer follows that
       // growth; restarting native smooth scrolling on every chunk makes the chat feel springy.
       if (shown > 0 || mine) {
-        if (smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
-        if (messagesRef.current) scrollChatToEnd(messagesRef.current, chatScrollBehavior(smoothChatMotion));
+        const animate = smoothChatMotion && (mine || fresh.some(event => cardArrivals.isFresh(event.id)) || Boolean(messagesRef.current?.querySelector('[data-reveal-waiting="true"]')));
+        smoothFollowUntilRef.current = animate ? performance.now() + SMOOTH_CHAT_FOLLOW_MS : 0;
+        if (messagesRef.current) followToEnd(messagesRef.current, animate, mine);
       }
     } else if (shown > 0) {
       setUnseen((n) => n + shown);
@@ -3353,7 +3374,7 @@ export default function App() {
     // While following the newest message, the oldest drawn ones are dropped so the chat stays the
     // same size however long the council runs. A reader who scrolled up keeps what they see.
     setWindowStart((start) => advanceStart(start, events.length, followRef.current));
-  }, [events, smoothChatMotion]);
+  }, [events, smoothChatMotion, cardArrivals, followToEnd]);
 
   // "Show earlier messages" draws more above the view. The view keeps its distance from the end
   // of the list, so the message being read stays where it was.
@@ -3390,6 +3411,7 @@ export default function App() {
       // can defer the corresponding scroll event until after its momentum or our own glide.
       if (el.scrollHeight - el.clientHeight > 4) {
         followRef.current = false;
+        followTarget.current = null;
         smoothFollowUntilRef.current = 0;
       }
     };
@@ -3427,6 +3449,7 @@ export default function App() {
     // Only an upward scroll unpins: smooth auto-scrolls and growing content never move scrollTop up.
     if (top < lastScrollTopRef.current - 2 && readerIntent) {
       followRef.current = false;
+      followTarget.current = null;
     } else if (nearBottom && (!readerIntent || top > lastScrollTopRef.current + 2)) {
       followRef.current = true;
       setUnseen(0);
@@ -3443,7 +3466,7 @@ export default function App() {
     const syncScroll = () => {
       if (!followRef.current) return;
       const glide = smoothChatMotion && (performance.now() < smoothFollowUntilRef.current || Boolean(el.querySelector('[data-reveal-waiting="true"]')));
-      scrollChatToEnd(el, chatScrollBehavior(glide));
+      followToEnd(el, glide);
       if (!glide) lastScrollTopRef.current = el.scrollTop;
     };
     const stick = () => {
@@ -3471,13 +3494,13 @@ export default function App() {
       mo.disconnect();
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [current, smoothChatMotion]);
+  }, [current, smoothChatMotion, followToEnd]);
 
   function scrollToLatest() {
     followRef.current = true;
     setUnseen(0);
     if (smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
-    if (messagesRef.current) scrollChatToEnd(messagesRef.current, chatScrollBehavior(smoothChatMotion));
+    if (messagesRef.current) followToEnd(messagesRef.current, smoothChatMotion, true);
   }
 
   useEffect(() => {
