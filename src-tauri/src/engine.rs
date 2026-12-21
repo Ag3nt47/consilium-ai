@@ -3579,7 +3579,7 @@ mod tests {
             .await.expect("the local model answers").unwrap();
         let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
         let prompts = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
-        (done.reply, prompts)
+        (done.reply.expect("the local model produces a reply"), prompts)
     }
 
     /// A command box of `who` that ran and succeeded, as the conversation records it.
