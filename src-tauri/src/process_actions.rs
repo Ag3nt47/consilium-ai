@@ -22,6 +22,9 @@ use tokio::sync::{oneshot, Semaphore};
 pub(crate) const REQUEST_KIND: &str = "process_action_request_v1";
 pub(crate) const RESPONSE_KIND: &str = "process_action_response_v1";
 const MAX_REQUEST_AGE_MS: u64 = 30_000;
+// Permit ordinary clock differences, but a review cannot be made valid by a substantially
+// future-dated payload or by the durable chat packet's reconnect-time re-signing.
+const MAX_FUTURE_SKEW_MS: u64 = 5_000;
 const REVIEW_TIME: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(75);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,6 +48,8 @@ pub(crate) enum PolicySubject {
 #[derive(Debug, Serialize, Deserialize)]
 struct Request {
     request_id: String,
+    /// Original source dispatch time, immutable inside the authenticated control payload.
+    requested_at_ms: u64,
     operation: Operation,
 }
 
@@ -110,6 +115,33 @@ fn failed(detail: &str) -> ActionResult {
 
 fn valid_request_id(request_id: &str) -> bool {
     uuid::Uuid::parse_str(request_id).is_ok_and(|id| id.to_string() == request_id)
+}
+
+fn recent_timestamp(timestamp: u64, now: u64, max_age_ms: u64) -> bool {
+    timestamp != 0
+        && timestamp.saturating_sub(now) <= MAX_FUTURE_SKEW_MS
+        && now.saturating_sub(timestamp) <= max_age_ms
+}
+
+fn fresh_request_times(requested: u64, packet: u64, now: u64, max_age_ms: u64) -> bool {
+    // Packet and payload are both stamped by the source clock. The durable packet may be
+    // signed again later, but the payload must precede it and still be within its own lifetime.
+    requested <= packet
+        && recent_timestamp(requested, now, max_age_ms)
+        && recent_timestamp(packet, now, max_age_ms)
+}
+
+fn review_remaining_ms(requested: u64, now: u64) -> u64 {
+    (REVIEW_TIME.as_millis() as u64).saturating_sub(now.saturating_sub(requested))
+}
+
+fn current_review(requested: u64, deadline: Instant) -> bool {
+    Instant::now() <= deadline
+        && recent_timestamp(
+            requested,
+            crate::store::now_ms(),
+            REVIEW_TIME.as_millis() as u64,
+        )
 }
 
 fn valid_target(target: &ProcessTarget) -> bool {
@@ -181,6 +213,7 @@ async fn fetch(
     let request_id = uuid::Uuid::new_v4().to_string();
     let text = serde_json::to_string(&Request {
         request_id: request_id.clone(),
+        requested_at_ms: crate::store::now_ms(),
         operation,
     })
     .map_err(|error| error.to_string())?;
@@ -676,7 +709,14 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
     let Some(requester) = peer_name(&node) else {
         return;
     };
-    if crate::store::now_ms().abs_diff(packet.timestamp_ms) > MAX_REQUEST_AGE_MS {
+    let max_age = match &request.operation {
+        Operation::Prepare { .. } | Operation::ReviewPolicy { .. } => {
+            INSPECT_TIMEOUT.as_millis() as u64
+        }
+        Operation::Stop { .. } | Operation::ApplyPolicy { .. } => MAX_REQUEST_AGE_MS,
+    };
+    let now = crate::store::now_ms();
+    if !fresh_request_times(request.requested_at_ms, packet.timestamp_ms, now, max_age) {
         send_response(
             &node,
             request.request_id,
@@ -692,18 +732,36 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
         );
         return;
     };
+    // Account for time spent in the durable outbox before this computer received the request.
+    // The monotonic deadline also prevents a local wall-clock adjustment extending a review.
+    let deadline =
+        Instant::now() + Duration::from_millis(review_remaining_ms(request.requested_at_ms, now));
     tauri::async_runtime::spawn(async move {
         let _permit = permit;
-        let received = Instant::now();
         let result = match request.operation {
             Operation::Prepare { target } => prepare(target).await,
             Operation::Stop { identity } => {
-                review_remote_stop(&node, &requester, &request.request_id, identity, received).await
+                review_remote_stop(
+                    &node,
+                    &requester,
+                    &request.request_id,
+                    identity,
+                    request.requested_at_ms,
+                    deadline,
+                )
+                .await
             }
             Operation::ReviewPolicy { subject } => prepare_policy(subject).await,
             Operation::ApplyPolicy { proposal } => {
-                review_remote_policy(&node, &requester, &request.request_id, proposal, received)
-                    .await
+                review_remote_policy(
+                    &node,
+                    &requester,
+                    &request.request_id,
+                    proposal,
+                    request.requested_at_ms,
+                    deadline,
+                )
+                .await
             }
         };
         send_response(&node, request.request_id, result);
@@ -715,7 +773,8 @@ async fn review_remote_policy(
     requester: &str,
     request_id: &str,
     proposal: Proposal,
-    received: Instant,
+    requested_at_ms: u64,
+    deadline: Instant,
 ) -> ActionResult {
     let Some(data) = crate::data_dir() else {
         return failed("Process-action receipt storage is unavailable.");
@@ -732,8 +791,11 @@ async fn review_remote_policy(
     let Some(window) = APP.get().and_then(|app| app.get_webview_window("main")) else {
         return failed("The owning computer has no native review window.");
     };
+    if !current_review(requested_at_ms, deadline) || peer_name(node).is_none() {
+        return failed("The policy-action review expired or the requesting computer disconnected.");
+    }
     match confirm_policy(&window, &proposal, "this computer", Some(requester), false).await {
-        Ok(true) if received.elapsed() <= REVIEW_TIME && peer_name(node).is_some() => {
+        Ok(true) if current_review(requested_at_ms, deadline) && peer_name(node).is_some() => {
             approved_policy(request_id.into(), node.into(), proposal).await
         }
         Ok(true) => {
@@ -749,7 +811,8 @@ async fn review_remote_stop(
     requester: &str,
     request_id: &str,
     identity: ProcessIdentity,
-    received: Instant,
+    requested_at_ms: u64,
+    deadline: Instant,
 ) -> ActionResult {
     if !process_control_native::stop_supported() || !valid_identity(&identity) {
         return failed("Exact-instance process stop is unavailable on this computer.");
@@ -774,8 +837,13 @@ async fn review_remote_stop(
     let Some(window) = APP.get().and_then(|app| app.get_webview_window("main")) else {
         return failed("The owning computer has no native review window.");
     };
+    if !current_review(requested_at_ms, deadline) || peer_name(node).is_none() {
+        return failed(
+            "The process-action review expired or the requesting computer disconnected.",
+        );
+    }
     match confirm(&window, &identity, "this computer", Some(requester), false).await {
-        Ok(true) if received.elapsed() <= REVIEW_TIME && peer_name(node).is_some() => {
+        Ok(true) if current_review(requested_at_ms, deadline) && peer_name(node).is_some() => {
             approved_stop(request_id.into(), node.into(), identity).await
         }
         Ok(true) => {
@@ -789,6 +857,70 @@ async fn review_remote_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_resigning_cannot_refresh_an_old_process_action() {
+        let now = 100_000;
+        let requested = now - MAX_REQUEST_AGE_MS - 1;
+        let request = Request {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            requested_at_ms: requested,
+            operation: Operation::Stop {
+                identity: ProcessIdentity {
+                    pid: 42,
+                    name: "Synthetic".into(),
+                    start_time_secs: 1,
+                    token: "fixture".into(),
+                },
+            },
+        };
+        let text = serde_json::to_string(&request).unwrap();
+        // Link re-signs the durable chat payload at reconnect time. The packet timestamp is
+        // fresh, but the immutable dispatch time inside the authenticated payload is old.
+        let replay = PeerPacket::signed(
+            "paired-host",
+            now,
+            PacketKind::Chat,
+            1,
+            envelope(REQUEST_KIND, text),
+            &[7; 32],
+        )
+        .unwrap();
+        let decoded: Request =
+            serde_json::from_str(replay.payload["text"].as_str().unwrap()).unwrap();
+        assert_eq!(replay.timestamp_ms, now);
+        assert_eq!(decoded.requested_at_ms, requested);
+        assert!(!fresh_request_times(
+            decoded.requested_at_ms,
+            replay.timestamp_ms,
+            now,
+            MAX_REQUEST_AGE_MS
+        ));
+        assert!(fresh_request_times(
+            now - 1_000,
+            now,
+            now,
+            MAX_REQUEST_AGE_MS
+        ));
+        assert!(!fresh_request_times(now + 1, now, now, MAX_REQUEST_AGE_MS));
+        let future = now + MAX_FUTURE_SKEW_MS + 1;
+        assert!(!fresh_request_times(
+            future,
+            future,
+            now,
+            MAX_REQUEST_AGE_MS
+        ));
+        assert!(!fresh_request_times(0, now, now, MAX_REQUEST_AGE_MS));
+        assert!(
+            fresh_request_times(now + 1_000, now + 1_001, now, MAX_REQUEST_AGE_MS),
+            "small ordinary host clock skew is permitted"
+        );
+        let mut missing = serde_json::to_value(request).unwrap();
+        missing.as_object_mut().unwrap().remove("requested_at_ms");
+        assert!(serde_json::from_value::<Request>(missing).is_err());
+        assert_eq!(review_remaining_ms(now - 29_000, now), 31_000);
+        assert_eq!(review_remaining_ms(now - 61_000, now), 0);
+    }
 
     #[test]
     fn only_exact_ready_identity_can_be_reviewed() {

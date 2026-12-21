@@ -5746,6 +5746,7 @@ mod tests {
                 "to": [],
                 "text": serde_json::json!({
                     "request_id": uuid::Uuid::new_v4().to_string(),
+                    "requested_at_ms": crate::store::now_ms(),
                     "operation": { "action": "stop", "identity": {
                         "pid": 42, "name": "Synthetic", "start_time_secs": 1, "token": "synthetic"
                     } }
