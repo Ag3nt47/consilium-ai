@@ -1256,6 +1256,10 @@ fn repair_local_replica(stored: &mut StoredBoard) -> Result<bool, String> {
 }
 
 fn load_stored(conversations: &Path) -> Result<StoredBoard, String> {
+    load_stored_with(conversations, true)
+}
+
+fn load_stored_with(conversations: &Path, persist_repairs: bool) -> Result<StoredBoard, String> {
     let board_path = path(conversations, "");
     let mut stored = match std::fs::read_to_string(&board_path) {
         Ok(text) => match serde_json::from_str::<StoredBoard>(&text) {
@@ -1288,7 +1292,7 @@ fn load_stored(conversations: &Path) -> Result<StoredBoard, String> {
     trim_replica(&mut stored)?;
     changed |= record_count != stored.records.len();
     rebuild_board(&mut stored);
-    if changed {
+    if changed && persist_repairs {
         save_stored(conversations, &stored)?;
     }
     Ok(stored)
@@ -1504,7 +1508,7 @@ impl TaskAudit {
 /// The same read-only audit is available to AIs on demand and is run by the app periodically.
 pub fn audit(conversations: &Path) -> Result<TaskAudit, String> {
     let _guard = lock_board(conversations)?;
-    Ok(TaskAudit::from_board(&load_stored(conversations)?.board))
+    Ok(TaskAudit::from_board(&load_stored_with(conversations, false)?.board))
 }
 
 /// Consolidate only identical, already marked redundant, inactive tasks. Revalidate all pairs
@@ -1726,7 +1730,7 @@ impl Board {
         } else if !self.can_update(i, who) { return None; }
         if source.title.to_lowercase() != target.title.to_lowercase() || source.status == Status::Doing
             || (source.owner.is_some() && source.owner != target.owner)
-            || source.priority < target.priority || source.effort > target.effort
+            || source.priority < target.priority || source.effort.weight() > target.effort.weight()
             || (source.note.is_some() && source.note != target.note && !explicitly_marked)
             || (source.status != target.status && source.status != Status::Todo && !(source.status == Status::Blocked && explicitly_marked)) {
             return None;
@@ -2838,6 +2842,16 @@ mod tests {
         // A human may intentionally add separate work with an identical title.
         assert!(board.apply("human", &add, 7).is_some());
         assert_eq!(board.tasks.len(), 2);
+    }
+
+    #[test]
+    fn audit_of_legacy_board_does_not_persist_repairs() {
+        let d = dir();
+        let path = path(&d, "c1");
+        let legacy = serde_json::to_vec(&Board { tasks: vec![saved_task(8, "Read-only audit")], next: 8 }).unwrap();
+        std::fs::write(&path, &legacy).unwrap();
+        assert_eq!(audit(&d).unwrap().doing, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
     }
 
     #[test]
