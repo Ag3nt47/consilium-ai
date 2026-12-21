@@ -61,6 +61,7 @@ pub mod resources;
 mod peer_sync;
 mod peer_model;
 mod peer_voice;
+mod peer_processes;
 mod pressure;
 mod wifi;
 #[cfg(windows)]
@@ -2374,6 +2375,18 @@ async fn process_inventory(window: tauri::WebviewWindow) -> Result<pressure::Pro
     tokio::task::spawn_blocking(pressure::process_inventory).await.map_err(|error| error.to_string())?
 }
 
+/// Requests a live process inventory snapshot from one authenticated, connected peer computer.
+#[tauri::command]
+async fn remote_process_inventory(
+    window: tauri::WebviewWindow,
+    node_id: String,
+) -> Result<pressure::ProcessInventory, String> {
+    if window.label() != "main" {
+        return Err("Open the process inventory in the main Consilium window.".into());
+    }
+    peer_processes::fetch(&node_id).await
+}
+
 /// Samples Wi-Fi link quality (0-100%, red to green) for the bar under PC pressure.
 #[tauri::command]
 async fn wifi_status() -> Result<wifi::WifiStatus, String> {
@@ -3157,6 +3170,7 @@ pub fn run() {
             set_local_model_host,
             system_pressure,
             process_inventory,
+            remote_process_inventory,
             wifi_status,
             messaging_status,
             signal_relay_status,

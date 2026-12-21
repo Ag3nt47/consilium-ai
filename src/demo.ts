@@ -11,6 +11,7 @@ import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, Rul
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
+let demoRemoteProcessGeneration = 0;
 // `scene=build` swaps in a six-AI council building an app together (the README's animated demo).
 // scene=local is the same stepped scene as scene=build with a different cast and script.
 // scene=rules is scene=local with another script: the rule-book check, a check that keeps
@@ -566,6 +567,19 @@ export const demoApi = {
       { pid: 404, parent_pid: null, name: "System process", start_time_secs: null, cpu_percent: null, cpu_interval_ms: null, memory_bytes: null, io_read_bytes: null, io_write_bytes: null, io_interval_ms: null, status: null },
     ],
   }),
+  remoteProcessInventory: async (nodeId: string): Promise<ProcessInventory> => {
+    if (nodeId !== "demo-node-win") throw new Error("Choose a connected paired computer.");
+    return {
+      generation: ++demoRemoteProcessGeneration,
+      sampled_at_ms: Date.now(),
+      interval_ms: 2000,
+      io_scope: "all_io",
+      processes: [
+        { pid: 101, parent_pid: 4, name: "Consilium.exe", start_time_secs: 1794564001, cpu_percent: 1.5, cpu_interval_ms: 2000, memory_bytes: 153092096, io_read_bytes: 8192, io_write_bytes: 4096, io_interval_ms: 2000, status: "Run" },
+        { pid: 202, parent_pid: 101, name: "ollama.exe", start_time_secs: 1794564101, cpu_percent: 12.8, cpu_interval_ms: 2000, memory_bytes: 1610612736, io_read_bytes: 2048, io_write_bytes: 8192, io_interval_ms: 2000, status: "Run" },
+      ],
+    };
+  },
   wifiStatus: async () => ({
     connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400,
     ethernet: { connected: true, link_mbps: 1000 },

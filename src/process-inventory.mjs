@@ -9,20 +9,23 @@ export function processStatusLabel(status) {
   return status.toLowerCase() === "zombie" ? "Defunct (Zombie)" : status;
 }
 
-/** Share a pending cached read across a quick close/reopen or React's development remount. */
+/** Share a pending read for the same host across a quick close/reopen or React's remount. */
 export function createProcessInventoryReader(read) {
-  let pending = null;
-  return () => {
-    if (pending) return pending;
-    pending = read().finally(() => { pending = null; });
-    return pending;
+  const pending = new Map();
+  return (host) => {
+    if (pending.has(host)) return pending.get(host);
+    const request = read(host).finally(() => { pending.delete(host); });
+    pending.set(host, request);
+    return request;
   };
 }
 
 /** Hold only three distinct observations from this open process view. */
 export function rememberProcessSample(previous, sample) {
   const last = previous[previous.length - 1];
-  if (last?.generation === sample.generation) return previous;
+  if (last?.generation === sample.generation) {
+    return last.sampled_at_ms === sample.sampled_at_ms ? previous : [sample];
+  }
   if (last && sample.generation < last.generation) return [sample];
   return [...previous.slice(-2), sample];
 }

@@ -7,7 +7,7 @@ const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const box = app.slice(app.indexOf("function SystemStatusBox"), app.indexOf("// The prompt box keeps its own text"));
 
 test("PC pressure and Wi-Fi share one System Status box", () => {
-  assert.match(app, /<SystemStatusBox pressure=\{pressure\} wifi=\{wifi\} names=\{agentNames\} \/>/);
+  assert.match(app, /<SystemStatusBox pressure=\{pressure\} wifi=\{wifi\} names=\{agentNames\} linkStatus=\{linkStatus\} \/>/);
   assert.match(css, /\.sidebar \.system-status > :is\(\.pc-pressure, \.wifi-strength\)/);
   for (const theme of ["glass", "netrunner", "retro84"]) {
     assert.match(css, new RegExp(`\\[data-theme="${theme}"\\] :is\\([^)]*\\.system-status`), theme);

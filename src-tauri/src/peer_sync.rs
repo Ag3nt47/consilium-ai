@@ -2607,6 +2607,14 @@ impl Sync {
             if self.take_control_once(packet)? { crate::peer_model::take_cancel(packet, &shared.text); }
             return Ok(None);
         }
+        if shared.kind == crate::peer_processes::REQUEST_KIND {
+            if self.take_control_once(packet)? { crate::peer_processes::take_request(packet, &shared.text); }
+            return Ok(None);
+        }
+        if shared.kind == crate::peer_processes::RESPONSE_KIND {
+            if self.take_control_once(packet)? { crate::peer_processes::take_response(packet, &shared.text); }
+            return Ok(None);
+        }
         if shared.kind == "switched" {
             return self.take_switched(packet, shared, computer);
         }
@@ -5673,6 +5681,49 @@ mod tests {
         let reports = b.peer_resource_reports();
         assert!(reports["node-second"].supports_request_id);
         assert!(reports["node-second"].request_id.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_process_inventory_control_packets_record_replay_once() {
+        let root = std::env::temp_dir().join(format!("peer-sync-proc-{}", uuid::Uuid::new_v4()));
+        let sync = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let req_packet = packet(
+            "node-windows",
+            "proc-req-1",
+            serde_json::json!({
+                "conversation": "",
+                "title": "",
+                "id": "proc-req-1",
+                "sender": "system",
+                "kind": crate::peer_processes::REQUEST_KIND,
+                "to": [],
+                "text": serde_json::json!({ "request_id": request_id }).to_string(),
+            }),
+        );
+        assert!(sync.file(&req_packet, "MSI-AGENT47").unwrap().is_none());
+        assert!(sync.mirrors.lock().unwrap().filed.contains("proc-req-1"));
+        assert!(sync.file(&req_packet, "MSI-AGENT47").unwrap().is_none());
+
+        let resp_packet = packet(
+            "node-windows",
+            "proc-resp-1",
+            serde_json::json!({
+                "conversation": "",
+                "title": "",
+                "id": "proc-resp-1",
+                "sender": "system",
+                "kind": crate::peer_processes::RESPONSE_KIND,
+                "to": [],
+                "text": serde_json::json!({
+                    "request_id": request_id,
+                    "error": "unavailable",
+                }).to_string(),
+            }),
+        );
+        assert!(sync.file(&resp_packet, "MSI-AGENT47").unwrap().is_none());
+        assert!(sync.mirrors.lock().unwrap().filed.contains("proc-resp-1"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
