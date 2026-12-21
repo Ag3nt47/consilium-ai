@@ -1729,7 +1729,7 @@ impl Board {
             if source.status != Status::Blocked || !explicitly_marked || duplicate_reference(target.note.as_deref()).is_some() { return None; }
         } else if !self.can_update(i, who) { return None; }
         if source.title.to_lowercase() != target.title.to_lowercase() || source.status == Status::Doing
-            || (source.owner.is_some() && source.owner != target.owner)
+            || (source.owner.is_some() && source.owner != target.owner && !explicitly_marked)
             || source.priority < target.priority || source.effort.weight() > target.effort.weight()
             || (source.note.is_some() && source.note != target.note && !explicitly_marked)
             || (source.status != target.status && source.status != Status::Todo && !(source.status == Status::Blocked && explicitly_marked)) {
@@ -2858,7 +2858,9 @@ mod tests {
         let d = dir();
         let add = Op::Add { title: "Review link".into(), owner: Some("gpt".into()), priority: Priority::Normal };
         for _ in 0..4 { apply(&d, "c1", "human", &[add.clone()]).unwrap(); }
-        apply(&d, "c1", "gpt", &task_lines("TASK: blocked #1 - Waiting on acceptance\nTASK: blocked #2 - Duplicate of #1.\nTASK: blocked #3 - Independent verification pending")).unwrap();
+        apply(&d, "c1", "gpt", &task_lines("TASK: blocked #1 - Waiting on acceptance\nTASK: blocked #3 - Independent verification pending")).unwrap();
+        apply(&d, "c1", "human", &task_lines("TASK: hand #2 to @claude")).unwrap();
+        apply(&d, "c1", "claude", &task_lines("TASK: blocked #2 - Duplicate of #1.")).unwrap();
         let audit = audit(&d).unwrap();
         assert_eq!(audit.marked_duplicates, vec![(2, 1)]);
         assert_eq!(audit.matching_titles, vec![vec![1, 2, 3, 4]]);
@@ -2867,6 +2869,7 @@ mod tests {
         let board = load(&d, "c1");
         assert_eq!(board.tasks.iter().map(|task| task.id).collect::<Vec<_>>(), vec![1, 3, 4]);
         assert_eq!(board.tasks[0].note.as_deref(), Some("Waiting on acceptance"));
+        assert_eq!(board.tasks[0].owner.as_deref(), Some("gpt"));
         assert!(apply(&d, "c1", "gpt", &task_lines("TASK: merge #3 into #1\nTASK: merge #4 into #1")).unwrap().is_none());
         let archive = std::fs::read_to_string(d.join("network.tasks-merged.jsonl")).unwrap();
         let record: serde_json::Value = serde_json::from_str(archive.trim()).unwrap();
