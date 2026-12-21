@@ -916,6 +916,29 @@ pub(crate) fn hold_local_command_batch(local: bool, reply: &str) -> Option<(Stri
     if count <= 1 {
         return None;
     }
+    Some((remove_held_fences(reply, &blocks, runcmd::closed_shell_box), count))
+}
+
+/// A small model may wrap a Consilium directive in a shell fence, for example
+/// `LOCAL_AI: check @qwen` or `TASK: done #123`. Consilium directives are not shell commands.
+/// Hold directive-only boxes; a legitimate script containing quoted directive text or a heredoc
+/// keeps its existing behavior.
+pub(crate) fn hold_local_protocol_boxes(local: bool, reply: &str) -> Option<(String, usize)> {
+    if !local { return None; }
+    let blocks = runcmd::fenced_blocks(reply);
+    let count = blocks.iter().filter(|block| protocol_box(block)).count();
+    (count > 0).then(|| (remove_held_fences(reply, &blocks, protocol_box), count))
+}
+
+fn protocol_box(block: &runcmd::Block) -> bool {
+    const PREFIXES: &[&str] = &["TASK:", "LOCAL_AI:", "REQUEST:", "ADD_AI:", "BEYOND:", "SPECIALIST:", "REMEMBER:", "RULEBOOK:", "WAIT:"];
+    if !runcmd::closed_shell_box(block) || block.code.trim().is_empty() { return false; }
+    block.code.lines().filter(|line| !line.trim().is_empty()).all(|line| {
+        PREFIXES.iter().any(|prefix| store::strip_prefix_ignore_ascii_case(line.trim_start(), prefix).is_some())
+    })
+}
+
+fn remove_held_fences(reply: &str, blocks: &[runcmd::Block], hold: impl Fn(&runcmd::Block) -> bool) -> String {
     let mut remaining = blocks.iter();
     let mut out = String::new();
     let mut open: Option<bool> = None;
@@ -929,7 +952,7 @@ pub(crate) fn hold_local_command_batch(local: bool, reply: &str) -> Option<(Stri
             }
         } else {
             if runcmd::fenced_block_start(line).is_some() {
-                let held = remaining.next().is_some_and(runcmd::closed_shell_box);
+                let held = remaining.next().is_some_and(&hold);
                 open = Some(held);
                 if held {
                     continue;
@@ -938,7 +961,7 @@ pub(crate) fn hold_local_command_batch(local: bool, reply: &str) -> Option<(Stri
             out.push_str(line);
         }
     }
-    Some((out, count))
+    out
 }
 
 /// Bare approval words do not describe an action. Keep real questions and explicit human-only
@@ -1718,6 +1741,31 @@ mod tests {
         assert_eq!(hold_local_command_batch(true, "Plain text only."), None);
         assert_eq!(hold_local_command_batch(true, "```text\nexample\n```"), None);
         assert_eq!(hold_local_command_batch(true, "```bash\nls\n```\n```bash\nincomplete"), None);
+    }
+
+    #[test]
+    fn local_protocol_directives_disguised_as_shell_are_held() {
+        for directive in ["LOCAL_AI: check @qwen", "TASK: done #4703", "REQUEST: May I install this?", "ADD_AI: Gemini"] {
+            let reply = format!("Before.\n```bash\n{directive}\n```\nAfter.");
+            let (kept, count) = hold_local_protocol_boxes(true, &reply).unwrap();
+            assert_eq!(kept, "Before.\nAfter.");
+            assert_eq!(count, 1);
+            assert!(runcmd::fenced_blocks(&kept).is_empty());
+            assert!(store::requests_in(&kept).is_empty());
+            assert!(hold_local_protocol_boxes(false, &reply).is_none());
+        }
+        let mixed_directives = "```powershell\n  task: done #4703\r\n\nLOCAL_AI: check @qwen\n```";
+        let (kept, count) = hold_local_protocol_boxes(true, mixed_directives).unwrap();
+        assert!(kept.is_empty());
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn local_protocol_guard_keeps_actual_scripts_and_prose_directives() {
+        assert!(hold_local_protocol_boxes(true, "TASK: done #4703\n```bash\nprintf '%s\\n' 'TASK: done #4703'\n```").is_none());
+        assert!(hold_local_protocol_boxes(true, "```bash\ncat <<'EOF'\nTASK: done #4703\nEOF\n```").is_none());
+        assert!(hold_local_protocol_boxes(true, "```text\nLOCAL_AI: check @qwen\n```").is_none());
+        assert!(hold_local_protocol_boxes(true, "```bash\nLOCAL_AI: check @qwen").is_none());
     }
 
     #[test]
