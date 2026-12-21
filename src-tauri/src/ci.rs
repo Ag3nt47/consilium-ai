@@ -89,7 +89,7 @@ fn quiet_command(program: &Path) -> Command {
     command
 }
 
-fn run_with_timeout(program: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+pub(crate) fn run_with_timeout(program: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut command = quiet_command(program);
     let mut child = command
         .current_dir(dir)

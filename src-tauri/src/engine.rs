@@ -84,6 +84,7 @@ pub trait Ui: Send + Sync + 'static {
     fn event(&self, e: &Event);
     fn turn(&self, t: TurnState);
     fn activity(&self, activity: &AgentActivity);
+    fn specialist_voice(&self, _result: &crate::agent_roster::SpecialistVoiceResult) {}
     /// The one network-wide task board changed, regardless of which conversation caused it.
     fn task_board_changed(&self) {}
 }
@@ -127,7 +128,7 @@ fn turn_answers(events: &[Event], start: u64, seq: u64) -> bool {
 
 /// One machine-wide local-AI slot. OS file locks are shared by the desktop app and terminal
 /// client and are released automatically after a crash, unlike an in-memory semaphore.
-struct AgentSlot {
+pub(crate) struct AgentSlot {
     _file: File,
 }
 
@@ -147,7 +148,7 @@ fn try_agent_slot(dir: &std::path::Path, limit: usize) -> Result<Option<AgentSlo
     Ok(None)
 }
 
-async fn wait_for_agent_slot(
+pub(crate) async fn wait_for_agent_slot(
     dir: PathBuf,
     limit: usize,
     cancel: &CancellationToken,
@@ -261,6 +262,14 @@ impl Drop for InFlightGuard<'_> {
 }
 
 impl Engine {
+    pub(crate) fn specialist_runtime(&self) -> crate::agent_roster::Runtime {
+        crate::agent_roster::Runtime {
+            data: self.data.clone(), store: self.store.clone(), config: self.config.clone(),
+            bench: self.bench.clone(), memory: self.memory.clone(), ui: self.ui.clone(),
+            slot_dir: self.agent_slot_dir.clone(), slot_limit: self.agent_slot_limit,
+        }
+    }
+
     /// An engine on the data folder `data` (the same for the app and the terminal command).
     pub fn open(data: &std::path::Path, ui: Arc<dyn Ui>, spawn: Box<Spawn>) -> std::io::Result<Self> {
         let opened_at = store::now_ms();
@@ -268,6 +277,7 @@ impl Engine {
         crate::customai::init(data.join("custom-ais.json"));
         let agent_slot_limit = crate::pressure::parallel_agent_limit();
         let skill_library = crate::skills::ensure_library(data);
+        crate::rulebooks::ensure(data);
         let config = Arc::new(Config::load(data.join("council.json")));
         let local: Vec<String> = crate::customai::list()
             .into_iter()
@@ -2488,6 +2498,21 @@ impl RealHost {
         Ok((lease, note))
     }
 
+    /// The cloud AI a local model's out-of-reach task goes to: one of this council that is set
+    /// up on this computer and not switched off in this chat. One that can answer now is
+    /// preferred; else the first, which takes the task up when it is back.
+    fn cloud_helper(&self, members: &[String], installed: &dyn Fn(&'static Agent) -> bool) -> Option<String> {
+        let now = store::now_ms();
+        let cloud: Vec<&String> = members
+            .iter()
+            .filter(|id| {
+                agents::by_id(id).is_some_and(|a| !agents::is_local(a) && installed(a))
+                    && !crate::switched::is_off(self.store.dir(), &self.conversation, id)
+            })
+            .collect();
+        cloud.iter().find(|id| self.bench.until(id, now).is_none()).or(cloud.first()).map(|id| id.to_string())
+    }
+
     async fn wait_for_work(&self, agent: &'static Agent, events: &[Event], cancel: &CancellationToken)
         -> Result<(Option<crate::task_reservations::Lease>, String), String> {
         loop {
@@ -2576,35 +2601,94 @@ impl council::Host for RealHost {
             project_notes: notes.as_deref(),
             read_attachments,
         };
-        let mut system = prompt::system(agent.id, answer, rounds, &ctx);
+        // A local model gets the request it is answering worked out for it, short instructions
+        // built around that request, and a check on its reply (see `local_focus`).
+        let focused = local && settings.local_focus;
+        let focus = focused
+            .then(|| crate::local_focus::focus(&events, agent.id, workspace.is_some()))
+            .flatten()
+            .map(|focus| focus.in_mode(settings.local_mode));
+        let continuing = focus.as_ref().is_some_and(crate::local_focus::Focus::continuing);
+        // What a hand-over is logged with, when the person turned the log on.
+        let handover_request = focus.as_ref().filter(|_| settings.handover_log).map(|focus| focus.task.clone());
+        let handover_model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
+        let council_members = focused.then(|| members.clone());
+        let mut system = if focused {
+            crate::local_focus::system(
+                agent.id, answer, rounds, &ctx, focus.as_ref(), std::env::consts::OS,
+                crate::auto_run::is_on(self.store.dir(), conv),
+            )
+        } else {
+            prompt::system(agent.id, answer, rounds, &ctx)
+        };
         // Values that change between turns go after the transcript (see prompt::with_live_status),
         // so the system prompt and transcript prefix stay cacheable from one turn to the next.
         let mut live = prompt::linked_computers_note(&ctx);
+        let specialist_generation = events.iter().rev().find(|event| event.sender == "human" && event.kind == "message")
+            .map(|event| event.id.clone());
+        if workspace.is_some() && specialist_generation.is_some() {
+            live.push_str(crate::agent_roster::DELEGATION_PROMPT);
+        }
+        let memory_query = events.iter().rev().find(|e| e.sender == "human" && e.kind == "message")
+            .map_or("", |e| e.text.as_str());
+        live.push_str(&crate::scoped_memory::for_prompt(&self.data,
+            workspace.as_deref().filter(|_| settings.project_memory), agent.id, memory_query,
+            if local { 900 } else { 2_800 }));
+        live.push_str(&crate::voice_packs::agent_context(agent.id));
         // Local models and other chat-API AIs have no tools: they code through command boxes.
-        if agents::is_api(agents::effective_kind(agent)) {
+        // The focused local instructions already say how, in fewer words.
+        if agents::is_api(agents::effective_kind(agent)) && !focused {
             if let Some(w) = workspace.as_deref() {
                 system.push_str(&prompt::command_box_coding(w, std::env::consts::OS, crate::auto_run::is_on(self.store.dir(), conv)));
             }
         }
+        // The rule books: a local AI gets as much of them as its size can use; a cloud AI is told
+        // where they are and how to keep them for the local AIs.
+        let rule_books = crate::rulebooks::library_dir(&self.data);
+        // The project's memory files: an extract sized to the AI, and how to add to them.
+        if let Some(project) = workspace.as_deref().filter(|_| settings.project_memory).map(std::path::Path::new) {
+            if agents::is_local(agent) {
+                let model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
+                system.push_str(&crate::memory_bank::for_local(project, model.as_deref().unwrap_or(agent.name)));
+            } else {
+                system.push_str(&crate::memory_bank::for_cloud(project));
+            }
+        }
         // The skill library: local AIs see its index and pull runbooks; flagship AIs write them.
         if agents::is_local(agent) {
+            let model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
+            system.push_str(&crate::rulebooks::for_local(
+                &rule_books,
+                std::env::consts::OS,
+                focus.as_ref().map(|focus| focus.topic()).as_deref(),
+                model.as_deref().unwrap_or(agent.name),
+            ));
             system.push_str(&crate::skills::for_local(
                 &self.skill_library,
                 &crate::skills::index(&self.skill_library),
                 std::env::consts::OS,
+                focus.as_ref().map(|focus| focus.topic()).as_deref(),
             ));
         } else {
-            let locals: Vec<String> = members
+            let local_members: Vec<(String, String)> = members
                 .iter()
                 .filter_map(|m| agents::by_id(m))
                 .filter(|a| agents::is_local(a))
-                .map(|a| a.name.to_string())
+                .map(|a| (a.id.to_string(), a.name.to_string()))
                 .collect();
+            let locals: Vec<String> = local_members.iter().map(|(_, name)| name.clone()).collect();
             if !locals.is_empty() {
                 system.push_str(&crate::skills::for_flagship(
                     &self.skill_library,
                     &locals,
                 ));
+                // How to look after them: check, start, force, stop and clean up.
+                system.push_str(&crate::local_health::for_council(&local_members));
+            }
+            system.push_str(&crate::rulebooks::for_cloud(&rule_books, !locals.is_empty()));
+            // The ready-made tools and the runbooks are there for a cloud AI as well.
+            if workspace.is_some() && agents::prompt_access(agents::effective_kind(agent), access) != Access::Chat {
+                system.push_str(&crate::skills::for_cloud(&self.skill_library, std::env::consts::OS));
             }
         }
         // Everyone's plan usage and reset times, as last read (not for local models: no plan).
@@ -2647,7 +2731,7 @@ checking what it would remove (list the folder first), so everything else still 
                 }
             }
         }
-        let mut ws_path = workspace.map(PathBuf::from);
+        let mut ws_path = workspace.as_ref().map(PathBuf::from);
         // Full capacity with isolated copies on: the AI works in its own worktree of each repo.
         // A copy that can't be prepared fails safe: the AI is held to Edit access in the real
         // folder rather than running unrestricted where isolation was asked for.
@@ -2672,6 +2756,13 @@ checking what it would remove (list the folder first), so everything else still 
         }
         let state_path = (access != Access::Chat).then(|| ws_path.clone()).flatten();
         let data = self.data.clone();
+        // Consilium checks a local model's finished work itself, where the human has let
+        // commands run unattended in this chat (see `work_check`).
+        // A local model codes through command boxes, which run in the conversation's project
+        // folder whatever its access level says.
+        let checked_project = (focused && settings.local_checks && crate::auto_run::is_on(self.store.dir(), conv))
+            .then(|| workspace.as_deref().map(PathBuf::from))
+            .flatten();
         let ui = self.ui.clone();
         let conversation = self.conversation.clone();
         let id = agent.id.to_string();
@@ -2759,9 +2850,10 @@ checking what it would remove (list the folder first), so everything else still 
                 },
                 None => None,
             };
+            let brief = focus.as_ref().map(crate::local_focus::Focus::brief).unwrap_or_default();
             let transcript = if local {
-                // The live status shares the local context window, so budget for it too.
-                let budgeted = format!("{system}{live}");
+                // The live status and the focus brief share the local context window, so budget for them too.
+                let budgeted = format!("{system}{live}{brief}");
                 prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &budgeted)
             } else if access == Access::Chat && matches!(agents::effective_kind(agent), agents::Kind::ClaudeCode) {
                 prompt::claude_chat_transcript(&events, agent.id)
@@ -2779,7 +2871,7 @@ checking what it would remove (list the folder first), so everything else still 
             } else {
                 prompt::transcript(&events, agent.id)
             };
-            let transcript = prompt::with_live_status(transcript, &live);
+            let transcript = prompt::with_focus(prompt::with_live_status(transcript, &live), &brief);
             let reply = agents::run_with_files_observed(
                 agent,
                 access,
@@ -2788,13 +2880,161 @@ checking what it would remove (list the folder first), so everything else still 
                 &transcript,
                 &files,
                 &cancel,
-                Some(activity),
-                elevated_commands,
+                Some(activity.clone()),
+                elevated_commands.clone(),
                 chosen_model.as_deref(),
                 local_window,
             )
             .await;
+            // A local model's reply that left the request goes back to it once, with the reason;
+            // what it still gets wrong after that is held, never run.
+            let reply = match (focus.as_ref(), reply) {
+                (Some(focus), Ok(first)) => match focus.review(&first.text) {
+                    Some(drift) => {
+                        activity(agents::ActivitySignal {
+                            kind: "thinking".into(),
+                            label: format!("Refocusing {}", agent.name),
+                            detail: drift.label().into(),
+                            progress: None,
+                        });
+                        let again = format!("{transcript}{}", drift.correction());
+                        let second = agents::run_with_files_observed(
+                            agent,
+                            access,
+                            ws_path.as_deref(),
+                            &system,
+                            &again,
+                            &files,
+                            &cancel,
+                            None,
+                            elevated_commands.clone(),
+                            chosen_model.as_deref(),
+                            local_window,
+                        )
+                        .await;
+                        focus.settle(first, second)
+                    }
+                    None => Ok(first),
+                },
+                (_, reply) => reply,
+            };
+            // A local model that reports its work finished has the project's checks run on it.
+            // A failure goes back to it once in this turn with only the lines that say what
+            // failed; "done" is held until the checks pass, and a check at its cap hands over.
+            let reply = match (focus.as_ref(), checked_project.as_deref(), reply) {
+                (Some(focus), Some(project), Ok(first)) if focus.reports_finished(&first.text) => {
+                    let checks = crate::work_check::plan(project, std::env::consts::OS, &crate::skills::library_dir(&data));
+                    let compare = !crate::work_check::asks_for_a_passing_check(&focus.task);
+                    let verdict = crate::work_check::run(&checks, project, &data.join("run"), std::env::consts::OS, &cancel, compare, |check| {
+                        activity(agents::ActivitySignal {
+                            kind: "thinking".into(),
+                            label: format!("Checking {}'s work", agent.name),
+                            detail: check.shown.clone(),
+                            progress: None,
+                        });
+                    })
+                    .await;
+                    match verdict {
+                        Err(stopped) => Err(stopped),
+                        Ok(crate::work_check::Verdict::Nothing) => Ok(first),
+                        Ok(passed @ crate::work_check::Verdict::Passed { .. }) => {
+                            let mut first = first;
+                            if let Some(note) = crate::work_check::passed_note(&passed) {
+                                first.text = format!("{}\n\n{note}", first.text.trim_end());
+                            }
+                            Ok(first)
+                        }
+                        Ok(crate::work_check::Verdict::Failed { check, evidence }) => {
+                            let note = crate::work_check::failed_note(&check, &evidence);
+                            let times = focus.check_failures(&check) + 1;
+                            if times >= crate::local_focus::RETRY_CAP {
+                                let mut first = first;
+                                first.text = format!(
+                                    "{}\n\n{note}\n\n{}",
+                                    crate::work_check::hold_done(first.text.trim_end()),
+                                    crate::local_focus::check_gave_up(&check, times, &evidence)
+                                );
+                                Ok(first)
+                            } else {
+                                activity(agents::ActivitySignal {
+                                    kind: "thinking".into(),
+                                    label: format!("{} is fixing a failed check", agent.name),
+                                    detail: check.clone(),
+                                    progress: None,
+                                });
+                                let again = format!(
+                                    "{transcript}{}",
+                                    crate::work_check::correction(&check, &evidence, times + 1 >= crate::local_focus::RETRY_CAP)
+                                );
+                                let second = agents::run_with_files_observed(
+                                    agent,
+                                    access,
+                                    ws_path.as_deref(),
+                                    &system,
+                                    &again,
+                                    &files,
+                                    &cancel,
+                                    None,
+                                    elevated_commands,
+                                    chosen_model.as_deref(),
+                                    local_window,
+                                )
+                                .await;
+                                // The fix the model answers with is posted under the note; with
+                                // no second answer, its report stands with "done" held back.
+                                focus.settle(first.clone(), second).map(|mut fixed| {
+                                    let fixed_text = if fixed.text == first.text { String::new() } else { fixed.text.trim().to_string() };
+                                    fixed.text = if fixed_text.is_empty() {
+                                        format!("{}\n\n{note}", crate::work_check::hold_done(first.text.trim_end()))
+                                    } else {
+                                        format!("{note}\n\n{}", crate::work_check::hold_done(&fixed_text))
+                                    };
+                                    fixed
+                                })
+                            }
+                        }
+                    }
+                }
+                (_, _, reply) => reply,
+            };
+            // A local model that says its task is beyond it passes the task to a cloud AI, with
+            // the reason, and is free for the next one.
+            let reply = reply.map(|mut reply| {
+                if let Some(members) = council_members.as_ref().filter(|_| crate::local_focus::says_beyond(&reply.text)) {
+                    let board = crate::tasks::load(workload_host.store.dir(), &workload_host.conversation);
+                    let cloud = workload_host.cloud_helper(members, &|a| agents::installed(a));
+                    if let Some(text) = crate::local_focus::hand_over(&reply.text, agent.id, &board, cloud.as_deref(), continuing) {
+                        if let Some(request) = handover_request.as_deref() {
+                            crate::handover_log::record(&data, &crate::handover_log::Handover {
+                                conversation: &workload_host.conversation,
+                                agent: agent.name,
+                                model: handover_model.as_deref().unwrap_or(agent.name),
+                                request,
+                                attempt: &reply.text,
+                                reason: &crate::local_focus::beyond_reason(&reply.text).unwrap_or_default(),
+                                handed_to: cloud.as_deref(),
+                            });
+                        }
+                        reply.text = text;
+                    }
+                }
+                reply
+            });
             drop(permit);
+            // A delegated specialist acquires its own PC-capacity slot. Release the parent's
+            // slot first so a machine with capacity for one provider cannot deadlock itself.
+            let mut reply = reply;
+            if let Ok(ref mut answer) = reply {
+                if answer.text.contains("SPECIALIST:") {
+                    let specialist_runtime = crate::agent_roster::Runtime {
+                        data: workload_host.data.clone(), store: workload_host.store.clone(), config: workload_host.config.clone(),
+                        bench: workload_host.bench.clone(), memory: workload_host.memory.clone(), ui: workload_host.ui.clone(),
+                        slot_dir: workload_host.agent_slot_dir.clone(), slot_limit: workload_host.agent_slot_limit,
+                    };
+                    answer.text = crate::agent_roster::delegate(specialist_runtime, &workload_host.conversation,
+                        specialist_generation.as_deref(), agent.id, &answer.text, &cancel).await;
+                }
+            }
             if let Some(path) = summary_path {
                 refresh_git_summary(path).await;
             }
@@ -2862,6 +3102,65 @@ checking what it would remove (list the folder first), so everything else still 
         }
         let added = self.memory.remember(agent.name, &today(), &facts).ok()?;
         (!added.is_empty()).then(|| format!("{} saved to council memory: {}", agent.name, added.join("; ")))
+    }
+
+    fn local_ai(&self, agent: &'static Agent, reply: &str, busy: Vec<String>, stop: CancellationToken)
+        -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send>>> {
+        let directives = crate::local_health::directives(reply);
+        if directives.is_empty() {
+            return None;
+        }
+        let (by, data) = (agent.name.to_string(), self.data.clone());
+        let favourite = self.config.get().local_ai_favorite;
+        Some(Box::pin(async move {
+            crate::local_health::act(directives, &by, &data, &busy, favourite.as_deref(), &move || stop.is_cancelled()).await
+        }))
+    }
+
+    fn rulebooks(&self, agent: &'static Agent, reply: &str) -> Option<String> {
+        let dir = crate::rulebooks::library_dir(&self.data);
+        // Only a cloud AI keeps the rule books; a change a local AI made on disk is still reported.
+        let reply = if agents::is_local(agent) { "" } else { reply };
+        let workspace = self.workspace();
+        crate::rulebooks::after_reply(&dir, reply, agent.name, workspace.as_deref().map(std::path::Path::new))
+    }
+
+    fn answered(&self, agent: &'static Agent, reply: &str) {
+        // A cloud AI's reply closes the hand-over it was given, when the log is on.
+        if self.config.get().handover_log && !agents::is_local(agent) {
+            crate::handover_log::resolve(&self.data, &self.conversation, agent.id, reply);
+        }
+    }
+
+    fn project_memory(&self, agent: &'static Agent, reply: &str) -> Option<String> {
+        let workspace = self.workspace().filter(|_| self.config.get().project_memory);
+        let mut notes = crate::scoped_memory::after_reply(&self.data, workspace.as_deref(), agent.id, reply);
+        if let Some(workspace) = workspace {
+            let public_reply = crate::scoped_memory::strip_directives(reply);
+            if let Some(note) = crate::memory_bank::after_reply(Path::new(&workspace), &public_reply, agent.name, &today()) {
+                notes.push(note);
+            }
+        }
+        (!notes.is_empty()).then(|| notes.join("\n"))
+    }
+
+    fn rulebook_check(&self, agent: &'static Agent)
+        -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>> {
+        if self.config.get().local_ai_favorite.as_deref() != Some(agent.id) {
+            return None;
+        }
+        let (id, dir) = (agent.id.to_string(), crate::rulebooks::library_dir(&self.data));
+        Some(Box::pin(async move {
+            // Counted as at work, so nothing switches it off between the question and the answer.
+            let _asking = crate::auto_power::global().busy(&id);
+            crate::rulebooks::confirm_online(&id, &dir).await
+        }))
+    }
+
+    fn local_trouble(&self, agent: &'static Agent)
+        -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>> {
+        let (conversation, id, data) = (self.conversation.clone(), agent.id.to_string(), self.data.clone());
+        Some(Box::pin(async move { crate::local_health::trouble(&conversation, &id, &data).await }))
     }
 
     fn tasks(&self, agent: &'static Agent, reply: &str) -> Option<String> {
@@ -3200,6 +3499,302 @@ mod tests {
         assert!(!can_recover_cloud_message(true, Access::Chat, Some(workspace)));
         assert!(!can_recover_cloud_message(false, Access::Read, Some(workspace)));
         assert!(!can_recover_cloud_message(true, Access::Read, None));
+    }
+
+    /// A stand-in for a local model server (the OpenAI-compatible chat API that Ollama and
+    /// llama.cpp serve): answers each chat request with the next scripted reply and keeps what
+    /// it was sent.
+    async fn scripted_local_model(replies: Vec<&'static str>) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut replies = replies.into_iter();
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let mut body: Option<(usize, usize)> = None;
+                loop {
+                    if let Some((start, length)) = body {
+                        if raw.len() >= start + length {
+                            break;
+                        }
+                    }
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if body.is_none() {
+                        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
+                            let length = head.lines().find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                            body = Some((at + 4, length));
+                        }
+                    }
+                }
+                let (start, length) = body.unwrap_or((raw.len(), 0));
+                let head = String::from_utf8_lossy(&raw[..start.min(raw.len())]).to_string();
+                let (status, answer) = if head.starts_with("POST") && head.contains("/chat/completions") {
+                    log.lock().unwrap().push(serde_json::from_slice(&raw[start..start + length]).unwrap());
+                    let text = replies.next().unwrap_or("The script has no more replies.");
+                    ("200 OK", serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": text } }],
+                        "usage": { "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110 },
+                    }).to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (base_url, sent)
+    }
+
+    /// One answer from a local model reached through the real prompt and HTTP path.
+    async fn ask_local_model(engine: &Engine, conv: &str, name: &str, replies: Vec<&'static str>)
+        -> (AgentReply, Vec<(String, String)>) {
+        let (base_url, sent) = scripted_local_model(replies).await;
+        let agent = crate::customai::test_agent(crate::customai::CustomAi {
+            id: name.to_lowercase(), name: name.into(), base_url, model: "qwen-test".into(),
+            local: true, host: None, launcher: None,
+        });
+        let host = RealHost::new(engine, &Pending::new(conv, vec![agent.id.into()], 1));
+        let events = engine.store.load(conv).unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(30),
+            council::Host::ask(&host, agent, 1, 1, events, CancellationToken::new()))
+            .await.expect("the local model answers").unwrap();
+        let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
+        let prompts = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
+        (done.reply, prompts)
+    }
+
+    /// A command box of `who` that ran and succeeded, as the conversation records it.
+    fn ran_ok(engine: &Engine, conv: &str, who: &str, name: &str, message: &str, index: usize) {
+        // Messages written in the same millisecond are ordered by their ids, which are random.
+        let tick = || std::thread::sleep(Duration::from_millis(3));
+        tick();
+        let said = engine.store.append(conv, who, "message", vec![], message).unwrap();
+        tick();
+        let report = format!("Ran command from {name}'s message (exit 0, succeeded, 0.1 s):\n```text\n(no output)\n```\n{}", crate::runcmd::reference(&said.id, index));
+        engine.store.append(conv, "human", "message", vec![who.to_string()], &report).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_local_model_in_plan_mode_has_its_changes_shown_and_not_run() {
+        let dir = std::env::temp_dir().join(format!("consilium-plan-mode-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Width").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], "Change the width type in src/width.rs to usize").unwrap();
+        let edit = "```bash\nsed -i.bak 's/u8/usize/' src/width.rs\n```";
+
+        // In code mode the edit is the work.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "PlanA", vec![edit, edit]).await;
+        assert_eq!((reply.text.as_str(), prompts.len()), (edit, 1));
+
+        // In plan mode it is sent back once, and if it comes again it is posted as text.
+        engine.config.set_local_mode(crate::local_focus::Mode::Plan).unwrap();
+        let (reply, prompts) = ask_local_model(&engine, &conv, "PlanA", vec![edit, edit]).await;
+        assert_eq!(prompts.len(), 2, "{}", reply.text);
+        assert!(prompts[0].1.contains("PLAN MODE"), "{}", prompts[0].1);
+        assert!(prompts[1].1.contains("This request is in plan mode"), "{}", prompts[1].1);
+        assert!(reply.text.starts_with("```text\nsed -i.bak") && reply.text.contains("not run: this request is in plan mode"), "{}", reply.text);
+        // A plan in words is posted as it is.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "PlanA", vec!["Change `width: u8` to `usize` in src/width.rs, then run `cargo check`."]).await;
+        assert_eq!((prompts.len(), reply.text.contains("[Consilium focus]")), (1, false), "{}", reply.text);
+    }
+
+    /// The checks are real commands, run in this computer's own shell.
+    #[tokio::test]
+    async fn a_local_models_finished_work_is_checked_before_it_counts_as_done() {
+        const FAILS: &str = "git no-such-command-consilium";
+        const WHY: &str = "git: 'no-such-command-consilium' is not a git command. See 'git --help'.";
+        let dir = std::env::temp_dir().join(format!("consilium-work-check-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".consilium")).unwrap();
+        let checks = project.join(".consilium/checks.txt");
+        std::fs::write(&checks, format!("{FAILS}\n")).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Width").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], "Change the width type in src/width.rs to usize and make the check pass").unwrap();
+        let edit = "```bash\nsed -i.bak 's/u8/usize/' src/width.rs\n```";
+        ran_ok(&engine, &conv, "checka", "CheckA", edit, 0);
+        let fix = "```bash\ntouch fixed\n```";
+
+        // Without Auto-run nothing is run for the human: the report is posted as it is.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "CheckA", vec!["The width is usize now.", fix]).await;
+        assert_eq!((reply.text.as_str(), prompts.len()), ("The width is usize now.", 1));
+
+        // With it, the failed check goes back once with only the failing line, and the fix the
+        // model answers with is posted under the note. "Done" is held back.
+        crate::auto_run::set(engine.store.dir(), &conv, true).unwrap();
+        let (reply, prompts) = ask_local_model(&engine, &conv, "CheckA", vec!["The width is usize now.\nTASK: done #1", "TASK: done #1\n```bash\ntouch fixed\n```"]).await;
+        assert_eq!(prompts.len(), 2, "{}", reply.text);
+        let sent_back = &prompts[1].1[prompts[0].1.len()..];
+        assert!(sent_back.contains("CHECK (from Consilium, for this reply)") && sent_back.contains(WHY), "{sent_back}");
+        assert!(reply.text.starts_with(&format!("[Consilium check] `{FAILS}` failed after this change, so the work is not done yet:\n```text\n{WHY}\n```")), "{}", reply.text);
+        assert!(reply.text.ends_with(fix), "{}", reply.text);
+        assert!(crate::tasks::task_lines(&reply.text).is_empty(), "done is held: {}", reply.text);
+        assert_eq!(reply.usage.unwrap().total_tokens, 220, "both tries are counted");
+
+        // The fix runs; the next report passes the check and keeps its done line.
+        std::fs::write(&checks, "git --version\n").unwrap();
+        ran_ok(&engine, &conv, "checka", "CheckA", &reply.text, 1);
+        let (reply, prompts) = ask_local_model(&engine, &conv, "CheckA", vec!["The check passes now.\nTASK: done #1"]).await;
+        assert_eq!(prompts.len(), 1);
+        assert!(reply.text.starts_with("The check passes now.\nTASK: done #1\n\n[Consilium check] passed: `git --version` ("), "{}", reply.text);
+        // Checked and nothing changed since: a further report is not checked again.
+        std::thread::sleep(Duration::from_millis(3));
+        engine.store.append(&conv, "checka", "message", vec![], &reply.text).unwrap();
+        std::fs::write(&checks, format!("{FAILS}\n")).unwrap();
+        let (reply, _) = ask_local_model(&engine, &conv, "CheckA", vec!["All set: the width is usize."]).await;
+        assert_eq!(reply.text, "All set: the width is usize.");
+
+        // A check that fails for the third time is not sent back again: the request is handed over.
+        let conv = engine.store.create("Width again").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        crate::auto_run::set(engine.store.dir(), &conv, true).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], "Change the width type in src/width.rs to usize and make the check pass").unwrap();
+        let failed = crate::work_check::failed_note(FAILS, WHY);
+        for _ in 0..2 {
+            ran_ok(&engine, &conv, "checkb", "CheckB", &format!("{failed}\n\n{edit}"), 1);
+        }
+        let (reply, prompts) = ask_local_model(&engine, &conv, "CheckB", vec!["It should pass now.", fix]).await;
+        assert_eq!(prompts.len(), 1, "no third try: {}", prompts.last().map(|(_, prompt)| &prompt[prompt.len().saturating_sub(900)..]).unwrap_or_default());
+        assert!(prompts[0].1.contains(&format!("`{FAILS}` has failed 2 times")), "the brief warned that this was the last try");
+        assert!(reply.text.contains(&format!("The check `{FAILS}` has failed 3 times for this request, which is the limit for a local AI, so the request is handed over.\nBEYOND: `{FAILS}` fails 3 times: {WHY}")), "{}", reply.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_local_model_is_held_to_the_request_it_was_given() {
+        const TASK: &str = "Fix the off-by-one error in src/pager.rs so the last page is shown";
+        let dir = std::env::temp_dir().join(format!("consilium-local-focus-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Pager").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], TASK).unwrap();
+
+        // On the request: one call, and the request is the last thing in the prompt.
+        let search = "```bash\ngrep -n page_count src/pager.rs\n```";
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusA", vec![search]).await;
+        assert_eq!(reply.text, search);
+        assert_eq!(prompts.len(), 1, "a reply on the request costs nothing extra");
+        let (system, prompt) = &prompts[0];
+        assert!(system.contains("a local AI model in Consilium") && system.contains("WORKING ON THE PROJECT"));
+        assert!(!system.contains("Generative materials") && !system.contains("WAIT: ci"));
+        // The core rules are in its instructions, ahead of the runbooks and the toolbox.
+        let (rules, library) = (system.find("RULES (the human's rule books").unwrap(), system.find("SKILL LIBRARY").unwrap());
+        assert!(rules < library && system[rules..library].contains("- Never invent an API, flag, file path or command."), "{system}");
+        let (board, focus) = (prompt.find("TASK BOARD").unwrap(), prompt.find("FOCUS (from Consilium, for this reply)").unwrap());
+        assert!(board < focus, "the request comes after the board and the live status");
+        assert!(prompt[focus..].contains(TASK));
+        assert!(prompt.ends_with("END OF CONVERSATION. Write your next message as focusa now."), "{}", &prompt[focus..]);
+
+        // Off the request: sent back once with the reason, and the second answer is the one posted.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusB", vec!["```bash\nls -R\n```", search]).await;
+        assert_eq!(reply.text, search);
+        assert_eq!(reply.usage.unwrap().total_tokens, 220, "both tries are counted");
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].1.starts_with(&prompts[0].1));
+        let correction = &prompts[1].1[prompts[0].1.len()..];
+        assert!(correction.contains("FOCUS CHECK (from Consilium)") && correction.contains("`ls -R`"), "{correction}");
+
+        // Still off it: nothing more is asked, and the command that sweeps the project can't run.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusC",
+            vec!["```bash\nls -R\n```", "```bash\nfind . -type f\n```", search]).await;
+        assert_eq!(prompts.len(), 2, "one second try, never a third");
+        assert!(reply.text.starts_with("```text\nfind . -type f\n```\n\n[Consilium focus] 1 command above was not run"), "{}", reply.text);
+        assert!(crate::runcmd::fenced_blocks(&reply.text).iter().all(|block| crate::runcmd::shell_for(&block.lang).is_none()));
+
+        // A plan where the work was asked for is sent back for the first step.
+        let plan: &'static str = Box::leak(
+            format!("First I will study the pager. {}", "Then I will weigh each of the possible approaches with care. ".repeat(16)).into_boxed_str(),
+        );
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusE", vec![plan, search]).await;
+        assert_eq!(reply.text, search);
+        assert!(prompts[1].1.contains("Do the first step now"), "{}", &prompts[1].1[prompts[0].1.len()..]);
+
+        // A task beyond a local model goes to a cloud AI of the council, and the board shows it.
+        use crate::tasks::{Op, Status};
+        crate::tasks::apply(engine.store.dir(), &conv, "focusf", &[Op::Take { task: "Download the fonts".into() }]).unwrap();
+        let beyond = "BEYOND: #1 needs the internet to download the font files";
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusF", vec![beyond, search]).await;
+        assert_eq!(prompts.len(), 1, "saying so is an answer, not drift");
+        assert!(prompts[0].0.contains("BEYOND:"), "the instructions say how to hand a task over");
+        // Which cloud AIs are set up differs from one computer to the next: with one, the task is
+        // handed to it; with none, it is marked blocked with the reason.
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec!["focusf".into()], 1));
+        let members = engine.config.get().members;
+        let helper = host.cloud_helper(&members, &|a| agents::installed(a));
+        crate::tasks::apply(engine.store.dir(), &conv, "focusf", &crate::tasks::task_lines(&reply.text)).unwrap();
+        let board = crate::tasks::load(engine.store.dir(), &conv);
+        match &helper {
+            Some(cloud) => {
+                assert_eq!(reply.text, format!(
+                    "{beyond}\nTASK: hand #1 to @{cloud}\n@{cloud} #1 is beyond a local model (needs the internet to download the font files). It is yours when you can take it."
+                ));
+                assert_eq!((board.tasks[0].owner.as_deref(), board.tasks[0].status), (Some(cloud.as_str()), Status::Doing));
+            }
+            None => {
+                assert!(reply.text.starts_with(&format!("{beyond}\nTASK: blocked #1 - beyond a local model: needs the internet")), "{}", reply.text);
+                assert_eq!(board.tasks[0].status, Status::Blocked);
+            }
+        }
+        // The hand-over log is off unless the person turns it on; on, it holds the request, the
+        // attempt and who took it.
+        let log = crate::handover_log::path(&engine.data);
+        assert!(!log.exists(), "nothing is logged by default");
+        engine.config.set_handover_log(true).unwrap();
+        let (_, _) = ask_local_model(&engine, &conv, "FocusG", vec![beyond, search]).await;
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        match serde_json::from_str::<crate::handover_log::Entry>(logged.trim()).unwrap() {
+            crate::handover_log::Entry::Handover { agent, model, request, attempt, reason, handed_to, .. } => {
+                // A test AI is not in the list of added models, so its name stands in for the model.
+                assert_eq!((agent.as_str(), model.as_str()), ("FocusG", "FocusG"));
+                assert_eq!(request, "Fix the off-by-one error in src/pager.rs so the last page is shown");
+                assert_eq!((attempt.as_str(), reason.as_str()), (beyond, "needs the internet to download the font files"));
+                assert_eq!(handed_to, helper);
+            }
+            other => panic!("{other:?}"),
+        }
+        engine.config.set_handover_log(false).unwrap();
+
+        // Only a cloud AI that is in the council, set up here and not switched off in this chat
+        // is offered the task; one that can answer now comes before one that is resting.
+        assert!(members.iter().any(|id| id == "gpt") && members.iter().any(|id| id == "claude"), "{members:?}");
+        assert_eq!(host.cloud_helper(&members, &|_| false), None, "an AI that is not set up is never handed a task");
+        assert_eq!(host.cloud_helper(&members, &|a| a.id == "claude").as_deref(), Some("claude"));
+        let first = host.cloud_helper(&members, &|_| true).unwrap();
+        assert!(!agents::is_local_id(&first));
+        crate::switched::set(engine.store.dir(), &conv, &first, false).unwrap();
+        assert_ne!(host.cloud_helper(&members, &|_| true), Some(first));
+
+        // Switched off in Settings: the council's ordinary instructions, and no check.
+        engine.config.set_local_focus(false).unwrap();
+        let (reply, prompts) = ask_local_model(&engine, &conv, "FocusD", vec!["```bash\nls -R\n```", search]).await;
+        assert_eq!(reply.text, "```bash\nls -R\n```");
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].0.contains("Generative materials") && prompts[0].0.contains("CODING THROUGH COMMAND BOXES"));
+        assert!(!prompts[0].1.contains("FOCUS (from Consilium"));
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     struct Quiet;

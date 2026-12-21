@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// How long after its last change a clean project still counts as active.
@@ -18,6 +18,9 @@ const FETCH_EVERY: Duration = Duration::from_secs(120);
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// A workspace like ~/Projects can hold many repos; never report more than this.
 const MAX_PROJECTS: usize = 6;
+/// The source badge and the CI watcher can ask for the same repository scan concurrently.
+const SNAPSHOT_FOR: Duration = Duration::from_secs(20);
+const MAX_CACHED_WORKSPACES: usize = 32;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ProjectVersion {
@@ -39,6 +42,62 @@ pub struct ProjectVersion {
 }
 
 static LAST_FETCH: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
+static ACTIVE_SNAPSHOTS: LazyLock<ActiveSnapshots> = LazyLock::new(ActiveSnapshots::default);
+
+struct ActiveSnapshot {
+    completed: Instant,
+    projects: Vec<ProjectVersion>,
+}
+
+type SnapshotSlot = Arc<Mutex<Option<ActiveSnapshot>>>;
+
+#[derive(Default)]
+struct ActiveSnapshots {
+    slots: Mutex<HashMap<PathBuf, SnapshotSlot>>,
+}
+
+impl ActiveSnapshots {
+    fn get(
+        &self,
+        workspace: &Path,
+        ttl: Duration,
+        refresh: impl FnOnce() -> Vec<ProjectVersion>,
+    ) -> Vec<ProjectVersion> {
+        let slot = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            // In-use slots must remain registered so a second caller joins their refresh.
+            slots.retain(|path, slot| {
+                path == workspace || Arc::strong_count(slot) > 1
+                    || slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        .is_some_and(|snapshot| snapshot.completed.elapsed() < ttl)
+            });
+            if !slots.contains_key(workspace) && slots.len() >= MAX_CACHED_WORKSPACES {
+                let oldest = slots.iter().filter(|(_, slot)| Arc::strong_count(slot) == 1)
+                    .min_by_key(|(_, slot)| {
+                        slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                            .map(|snapshot| snapshot.completed)
+                    })
+                    .map(|(path, _)| path.clone());
+                if let Some(path) = oldest {
+                    slots.remove(&path);
+                }
+            }
+            // Keep the configured path spelling so relative paths and the CI cache retain their
+            // existing identity. Do not hold the registry lock while running Git.
+            slots.entry(workspace.to_path_buf()).or_default().clone()
+        };
+        let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(snapshot) = cached.as_ref().filter(|snapshot| snapshot.completed.elapsed() < ttl) {
+            return snapshot.projects.clone();
+        }
+        let projects = refresh();
+        *cached = Some(ActiveSnapshot {
+            completed: Instant::now(),
+            projects: projects.clone(),
+        });
+        projects
+    }
+}
 
 /// Runs git with a hard timeout: the process is killed, not left running, if it hangs.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -170,14 +229,17 @@ fn should_fetch(dir: &Path) -> bool {
 
 /// Uncommitted files, or `None` when `dir` isn't a working git checkout.
 fn dirty_count(dir: &Path) -> Option<u32> {
-    let status = git(dir, &["status", "--porcelain"])?;
+    let status = git(dir, &["--no-optional-locks", "status", "--porcelain"])?;
     Some(status.lines().filter(|l| !l.trim().is_empty()).count() as u32)
 }
 
 /// Whether a checkout has been worked on lately: uncommitted changes, or a recent commit or
 /// index update.
 fn is_active(dir: &Path, dirty: u32) -> bool {
-    let recent_commit = git(dir, &["log", "-1", "--format=%ct"])
+    if dirty > 0 || modified_recently(&dir.join(".git/index")) {
+        return true;
+    }
+    git(dir, &["log", "-1", "--format=%ct"])
         .and_then(|s| s.trim().parse::<u64>().ok())
         .and_then(|t| {
             let now = SystemTime::now()
@@ -186,8 +248,7 @@ fn is_active(dir: &Path, dirty: u32) -> bool {
                 .as_secs();
             Some(now.saturating_sub(t) < ACTIVE_FOR.as_secs())
         })
-        .unwrap_or(false);
-    dirty > 0 || recent_commit || modified_recently(&dir.join(".git/index"))
+        .unwrap_or(false)
 }
 
 /// The repository a checkout belongs to. Every worktree of one repo shares it.
@@ -288,6 +349,10 @@ fn group_by_repo(dirs: Vec<PathBuf>, key: impl Fn(&Path) -> PathBuf) -> Vec<Vec<
 /// Active projects in `workspace`, one per repository, sorted by folder name. A repo counts as
 /// active when any of its worktrees is, and is reported from its main checkout.
 pub fn active(workspace: &Path) -> Vec<ProjectVersion> {
+    ACTIVE_SNAPSHOTS.get(workspace, SNAPSHOT_FOR, || scan_active(workspace))
+}
+
+fn scan_active(workspace: &Path) -> Vec<ProjectVersion> {
     let groups = group_by_repo(candidates(workspace), repo_key);
     groups
         .iter()
@@ -305,6 +370,44 @@ pub fn active(workspace: &Path) -> Vec<ProjectVersion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_snapshot_expires_and_is_scoped_to_workspace() {
+        let snapshots = ActiveSnapshots::default();
+        let scans = std::cell::Cell::new(0);
+        let refresh = || {
+            scans.set(scans.get() + 1);
+            Vec::new()
+        };
+        snapshots.get(Path::new("one"), SNAPSHOT_FOR, refresh);
+        snapshots.get(Path::new("one"), SNAPSHOT_FOR, refresh);
+        assert_eq!(scans.get(), 1);
+        snapshots.get(Path::new("two"), SNAPSHOT_FOR, refresh);
+        snapshots.get(Path::new("one"), Duration::ZERO, refresh);
+        assert_eq!(scans.get(), 3);
+    }
+
+    #[test]
+    fn concurrent_background_requests_share_one_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let snapshots = ActiveSnapshots::default();
+        let scans = AtomicUsize::new(0);
+        let ready = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    ready.wait();
+                    snapshots.get(Path::new("shared"), SNAPSHOT_FOR, || {
+                        scans.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(20));
+                        Vec::new()
+                    });
+                });
+            }
+            ready.wait();
+        });
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn reads_versions_from_common_manifests() {
