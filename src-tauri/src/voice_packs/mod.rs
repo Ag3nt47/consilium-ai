@@ -3,6 +3,7 @@
 mod installer;
 
 use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -153,7 +154,21 @@ fn settings() -> Settings {
         .ok()
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|data| serde_json::from_slice(&data).ok())
+        .map(migrate_voice_ids)
         .unwrap_or_default()
+}
+
+fn migrate_voice_ids(mut prefs: Settings) -> Settings {
+    for persona in prefs.personas.values_mut() {
+        persona.voice_id = match persona.voice_id.as_str() {
+            "openai/nova" => "openai/marin",
+            "elevenlabs/JBFqnCBsd6RMkjVDRZzb" => "elevenlabs/6WwXjDDEMyNmFG95zycZ",
+            "elevenlabs/pNInz6obpgDQGcFmaJgB" => "elevenlabs/OZ0L6eISlOejga3XjDFt",
+            _ => continue,
+        }
+        .into();
+    }
+    prefs
 }
 
 fn change_settings(change: impl FnOnce(&mut Settings)) -> Result<(), String> {
@@ -390,6 +405,170 @@ impl AudioOutput {
 
 struct CloudEngine<'a>(&'a str);
 
+const OPENAI_REALTIME_MODEL: &str = "gpt-realtime-2.1-mini";
+const PCM_SAMPLE_RATE: u32 = 24_000;
+
+fn cloud_http_request(
+    client: &reqwest::Client,
+    engine: &str,
+    key: &str,
+    voice: &str,
+    text: &str,
+    streaming: bool,
+) -> Result<reqwest::RequestBuilder, String> {
+    match engine {
+        "elevenlabs" => Ok(client
+            .post(format!(
+                "https://api.elevenlabs.io/v1/text-to-speech/{voice}{}",
+                if streaming {
+                    "/stream?output_format=pcm_24000"
+                } else {
+                    "?output_format=mp3_44100_128"
+                }
+            ))
+            .header("xi-api-key", key)
+            .json(&json!({"model_id":"eleven_flash_v2_5","text":text}))),
+        "cartesia" => Ok(client
+            .post("https://api.cartesia.ai/tts/bytes")
+            .bearer_auth(key)
+            .header("Cartesia-Version", "2026-08-14")
+            .json(&json!({"model_id":"sonic-3.6","transcript":text,"voice":voice,
+                "output_format":{"container":if streaming { "raw" } else { "wav" },"encoding":"pcm_s16le","sample_rate":PCM_SAMPLE_RATE}}))),
+        _ => Err("Unsupported cloud speech engine.".into()),
+    }
+}
+
+fn audio_content_type(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .is_none_or(|mime| {
+            mime.starts_with("audio/")
+                || mime == "application/octet-stream"
+                || mime == "binary/octet-stream"
+        })
+}
+
+fn pcm_wav(pcm: Vec<u8>, sample_rate: u32) -> Result<Vec<u8>, String> {
+    if pcm.is_empty() || !pcm.len().is_multiple_of(2) || pcm.len() > u32::MAX as usize - 36 {
+        return Err("Voice engine returned invalid PCM audio.".into());
+    }
+    let data_len = pcm.len() as u32;
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&pcm);
+    Ok(wav)
+}
+
+fn openai_realtime_request(voice: &str, text: &str) -> serde_json::Value {
+    json!({
+        "type": "response.create",
+        "response": {
+            "conversation": "none",
+            "output_modalities": ["audio"],
+            "instructions": "Read the supplied text exactly as written. Do not add, omit, answer, or paraphrase anything.",
+            "tools": [],
+            "audio": {"output": {"format": {"type": "audio/pcm", "rate": PCM_SAMPLE_RATE}, "voice": voice}},
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}]
+        }
+    })
+}
+
+async fn synthesize_openai_realtime(
+    key: &str,
+    voice: &str,
+    text: &str,
+    stream: Option<tauri::ipc::Channel<PcmChunk>>,
+) -> Result<Vec<u8>, String> {
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest,
+        http::{header::AUTHORIZATION, HeaderValue},
+        Message,
+    };
+
+    let mut request = format!("wss://api.openai.com/v1/realtime?model={OPENAI_REALTIME_MODEL}")
+        .into_client_request()
+        .map_err(|_| "Could not initialize OpenAI Realtime speech.")?;
+    request.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| "The OpenAI API key is invalid.")?,
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|_| "OpenAI Realtime speech is unavailable. Check your connection and key.")?;
+    socket
+        .send(Message::Text(
+            openai_realtime_request(voice, text).to_string().into(),
+        ))
+        .await
+        .map_err(|_| "Could not submit text to OpenAI Realtime speech.")?;
+
+    let mut output = AudioOutput::new(stream, PCM_SAMPLE_RATE);
+    let streaming = output.streaming();
+    while let Some(message) = socket.next().await {
+        let message = message.map_err(|_| "OpenAI Realtime audio was interrupted.")?;
+        let text = match message {
+            Message::Text(text) => text,
+            Message::Close(_) => {
+                return Err("OpenAI Realtime closed before returning audio.".into())
+            }
+            _ => continue,
+        };
+        let event: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| "OpenAI Realtime returned an invalid event.")?;
+        match event.get("type").and_then(serde_json::Value::as_str) {
+            Some("response.output_audio.delta") => {
+                let delta = event
+                    .get("delta")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or("OpenAI Realtime returned invalid audio.")?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(delta)
+                    .map_err(|_| "OpenAI Realtime returned invalid audio.")?;
+                output.write(&bytes)?;
+            }
+            Some("response.done") => {
+                if event
+                    .pointer("/response/status")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("completed")
+                {
+                    return Err("OpenAI Realtime did not complete the speech response.".into());
+                }
+                let pcm = output.finish()?;
+                return if streaming {
+                    Ok(Vec::new())
+                } else {
+                    pcm_wav(pcm, PCM_SAMPLE_RATE)
+                };
+            }
+            Some("error") => return Err("OpenAI Realtime rejected the speech request.".into()),
+            _ => {}
+        }
+    }
+    Err("OpenAI Realtime closed before returning audio.".into())
+}
+
 impl TTSEngine for CloudEngine<'_> {
     fn id(&self) -> &str {
         self.0
@@ -412,7 +591,10 @@ impl TTSEngine for CloudEngine<'_> {
             .split_once('/')
             .map(|(_, v)| v)
             .ok_or("Invalid voice ID.")?;
-        let mut output = AudioOutput::new(stream, 24_000);
+        if self.0 == "openai" {
+            return synthesize_openai_realtime(&key, voice, text, stream).await;
+        }
+        let mut output = AudioOutput::new(stream, PCM_SAMPLE_RATE);
         let client = reqwest::Client::builder()
             .user_agent("Consilium-Voice")
             .connect_timeout(Duration::from_secs(4))
@@ -420,17 +602,7 @@ impl TTSEngine for CloudEngine<'_> {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "Could not initialize voice service.")?;
-        let request = match self.0 {
-            "openai" => client.post("https://api.openai.com/v1/audio/speech").bearer_auth(&key)
-                .json(&json!({"model":"gpt-4o-mini-tts","voice":voice,"input":text,"response_format":if output.streaming() { "pcm" } else { "wav" }})),
-            "elevenlabs" => client.post(format!("https://api.elevenlabs.io/v1/text-to-speech/{voice}{}", if output.streaming() { "/stream?output_format=pcm_24000" } else { "?output_format=mp3_44100_128" }))
-                .header("xi-api-key", &key).json(&json!({"model_id":"eleven_flash_v2_5","text":text})),
-            "cartesia" => client.post("https://api.cartesia.ai/tts/bytes").bearer_auth(&key)
-                .header("Cartesia-Version", "2026-08-14")
-                .json(&json!({"model_id":"sonic-3.6","transcript":text,"voice":voice,
-                    "output_format":{"container":if output.streaming() { "raw" } else { "wav" },"encoding":"pcm_s16le","sample_rate":24000}})),
-            _ => return Err("Unsupported cloud speech engine.".into()),
-        };
+        let request = cloud_http_request(&client, self.0, &key, voice, text, output.streaming())?;
         let mut response = request
             .send()
             .await
@@ -440,6 +612,9 @@ impl TTSEngine for CloudEngine<'_> {
                 "Voice provider returned HTTP {}.",
                 response.status()
             ));
+        }
+        if !audio_content_type(response.headers()) {
+            return Err("Voice provider returned non-audio content.".into());
         }
         while let Some(chunk) = response
             .chunk()
@@ -1008,5 +1183,121 @@ mod tests {
         assert_eq!(samples, vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(packets[3]["done"], true);
         assert_eq!(packets[0]["sample_rate"], 24_000);
+    }
+
+    #[test]
+    fn provider_requests_match_current_streaming_contracts() {
+        let client = reqwest::Client::new();
+        let eleven =
+            cloud_http_request(&client, "elevenlabs", "test-key", "voice-id", "hello", true)
+                .unwrap()
+                .build()
+                .unwrap();
+        assert_eq!(eleven.url().path(), "/v1/text-to-speech/voice-id/stream");
+        assert_eq!(eleven.url().query(), Some("output_format=pcm_24000"));
+        let eleven_body: serde_json::Value =
+            serde_json::from_slice(eleven.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(eleven_body["model_id"], "eleven_flash_v2_5");
+        assert_eq!(eleven_body["text"], "hello");
+
+        let cartesia =
+            cloud_http_request(&client, "cartesia", "test-key", "voice-id", "hello", true)
+                .unwrap()
+                .build()
+                .unwrap();
+        assert_eq!(cartesia.url().as_str(), "https://api.cartesia.ai/tts/bytes");
+        assert_eq!(cartesia.headers()["Cartesia-Version"], "2026-08-14");
+        let cartesia_body: serde_json::Value =
+            serde_json::from_slice(cartesia.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(cartesia_body["model_id"], "sonic-3.6");
+        assert_eq!(cartesia_body["output_format"]["container"], "raw");
+        assert_eq!(cartesia_body["output_format"]["sample_rate"], 24_000);
+    }
+
+    #[test]
+    fn openai_realtime_request_is_out_of_band_pcm_speech() {
+        let request = openai_realtime_request("marin", "Read only this.");
+        assert_eq!(request["type"], "response.create");
+        assert_eq!(request["response"]["conversation"], "none");
+        assert_eq!(request["response"]["output_modalities"], json!(["audio"]));
+        assert_eq!(request["response"]["audio"]["output"]["voice"], "marin");
+        assert_eq!(
+            request["response"]["audio"]["output"]["format"],
+            json!({"type":"audio/pcm","rate":24_000})
+        );
+        assert_eq!(
+            request["response"]["input"][0]["content"][0]["text"],
+            "Read only this."
+        );
+    }
+
+    #[test]
+    fn realtime_pcm_is_wrapped_as_a_valid_mono_wav() {
+        let wav = pcm_wav(vec![0, 0, 255, 127], 24_000).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 40);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 4);
+        assert_eq!(&wav[44..], &[0, 0, 255, 127]);
+        assert!(pcm_wav(vec![0], 24_000).is_err());
+    }
+
+    #[test]
+    fn provider_success_must_be_audio_when_content_type_is_declared() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert!(audio_content_type(&headers));
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("audio/pcm; rate=24000"),
+        );
+        assert!(audio_content_type(&headers));
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        assert!(!audio_content_type(&headers));
+    }
+
+    #[test]
+    fn retired_cloud_voice_assignments_migrate_to_supported_replacements() {
+        let prefs = Settings {
+            personas: [
+                (
+                    "openai".into(),
+                    Persona {
+                        voice_id: "openai/nova".into(),
+                        stereo_pan: None,
+                    },
+                ),
+                (
+                    "eleven".into(),
+                    Persona {
+                        voice_id: "elevenlabs/JBFqnCBsd6RMkjVDRZzb".into(),
+                        stereo_pan: None,
+                    },
+                ),
+                (
+                    "eleven-alt".into(),
+                    Persona {
+                        voice_id: "elevenlabs/pNInz6obpgDQGcFmaJgB".into(),
+                        stereo_pan: None,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Settings::default()
+        };
+        let migrated = migrate_voice_ids(prefs);
+        assert_eq!(migrated.personas["openai"].voice_id, "openai/marin");
+        assert_eq!(
+            migrated.personas["eleven"].voice_id,
+            "elevenlabs/6WwXjDDEMyNmFG95zycZ"
+        );
+        assert_eq!(
+            migrated.personas["eleven-alt"].voice_id,
+            "elevenlabs/OZ0L6eISlOejga3XjDFt"
+        );
     }
 }
