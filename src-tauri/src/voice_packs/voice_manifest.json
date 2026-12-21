@@ -196,7 +196,7 @@
     "license": "Proprietary service",
     "version": "1",
     "sha256": null,
-    "download_url_or_pip": "https://developers.openai.com/api/docs/guides/voice-websockets",
+    "download_url_or_pip": "https://developers.openai.com/api/docs/guides/realtime-conversations#working-with-audio-output-from-a-websocket",
     "install_subdir": "openai",
     "voices": [
       {
