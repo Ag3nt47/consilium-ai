@@ -141,9 +141,10 @@ fn source_node(event: &Event) -> Option<&str> {
     event.source_event.as_deref().and_then(crate::peer_sync::source_parts).map(|(node, _)| node)
 }
 
-fn peer_approved_request(request: &PendingRequest<'_>, references: &std::collections::HashSet<(String, usize)>) -> bool {
+fn peer_resolved_request(request: &PendingRequest<'_>, references: &std::collections::HashSet<(String, usize)>, reviews: &[crate::peer_sync::CloudReviewProof]) -> bool {
     request.event.via.is_some() && !crate::prompt::requires_human_approval(request.text)
-        && request.event.source_event.as_ref().is_some_and(|source| references.contains(&(source.clone(), request.index)))
+        && (request.event.source_event.as_ref().is_some_and(|source| references.contains(&(source.clone(), request.index)))
+            || reviews.iter().any(|review| review.matches_request(request.event, request.index, request.text)))
 }
 
 fn pending_requests_after(
@@ -151,6 +152,7 @@ fn pending_requests_after(
 ) -> Vec<PendingRequest<'_>> {
     let mut asked: Vec<PendingRequest<'_>> = Vec::new();
     let mut peer_approved = std::collections::HashSet::new();
+    let mut peer_reviews = Vec::new();
     for e in since_human {
         if e.sender == CONSILIUM {
             if include_peer && e.kind == "system" && e.via.is_some() {
@@ -160,9 +162,13 @@ fn pending_requests_after(
                             peer_approved.extend(references.into_iter().filter(|(source, _)| {
                                 crate::peer_sync::source_parts(source).is_some_and(|(origin, _)| origin == node)
                             }));
-                            asked.retain(|request| !peer_approved_request(request, &peer_approved));
+                            asked.retain(|request| !peer_resolved_request(request, &peer_approved, &peer_reviews));
                         }
                     }
+                }
+                if let Some(proof) = crate::peer_sync::peer_cloud_review_proof(e) {
+                    peer_reviews.push(proof);
+                    asked.retain(|request| !peer_resolved_request(request, &peer_approved, &peer_reviews));
                 }
                 continue;
             }
@@ -239,11 +245,11 @@ fn pending_requests_after(
                     None => continue,
                 };
                 let request = PendingRequest { event: e, index, text };
-                if !peer_approved_request(&request, &peer_approved) { asked.push(request); }
+                if !peer_resolved_request(&request, &peer_approved, &peer_reviews) { asked.push(request); }
             }
             asked.extend(e.requests.iter().enumerate().skip(request_index).map(|(index, text)| {
                 PendingRequest { event: e, index, text }
-            }).filter(|request| !peer_approved_request(request, &peer_approved)));
+            }).filter(|request| !peer_resolved_request(request, &peer_approved, &peer_reviews)));
         }
     }
     asked.retain(|request| request.event.ts >= fresh_after);

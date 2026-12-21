@@ -292,6 +292,8 @@ const RETRACT_KIND: &str = "retract";
 /// Only explicit, locally journaled ordinary automatic approvals use this control frame.
 const AUTO_APPROVAL_KIND: &str = "auto_approval_v1";
 const AUTO_APPROVAL_REQUEST_KIND: &str = "auto_approval_request_v1";
+const CLOUD_REVIEW_OUTCOME_KIND: &str = "cloud_review_outcome_v1";
+pub(crate) const PEER_CLOUD_REVIEW_OUTCOME: &str = "Peer cloud review outcome: ";
 const APPROVAL_INTENT_MAX_AGE_MS: u64 = 120_000;
 const MAX_APPROVAL_REFS: usize = 1024;
 
@@ -310,6 +312,57 @@ struct OwnerApprovalSnapshot {
     updated: u64,
     retracted: HashSet<String>,
     requests: Vec<crate::autocontinue::RemoteApprovalRequest>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct CloudReviewProof {
+    #[serde(flatten)]
+    pub receipt: crate::cloud_review::Receipt,
+    pub quote: String,
+}
+
+fn completed_cloud_review(receipt: &crate::cloud_review::Receipt) -> bool {
+    use crate::cloud_review::{Action, Kind};
+    receipt.completed && matches!((receipt.item.kind, receipt.action),
+        (Kind::Request, Action::Approve | Action::Deny) | (Kind::Command, Action::Deny))
+}
+
+fn review_quote(event: &Event, kind: crate::cloud_review::Kind, index: usize) -> Option<String> {
+    match kind {
+        crate::cloud_review::Kind::Request => {
+            let request = crate::store::requests_in(&event.text).into_iter().nth(index)?;
+            (!crate::prompt::requires_human_approval(&request)).then_some(request)
+        }
+        crate::cloud_review::Kind::Command => {
+            let block = crate::runcmd::fenced_blocks(&event.text).into_iter().nth(index)?;
+            crate::runcmd::closed_shell_box(&block).then(|| format!("{}\n{}", block.lang, block.code))
+        }
+    }
+}
+
+/// Imported cloud-review notes are evidence only. The originating node must match the
+/// exact source identity, with a completed allowed action. Consumers also match the quote
+/// against the actual stored request/fence before resolving the card.
+impl CloudReviewProof {
+    pub(crate) fn matches_request(&self, event: &Event, index: usize, request: &str) -> bool {
+        let item = &self.receipt.item;
+        if item.kind != crate::cloud_review::Kind::Request || item.index != index || item.sender != event.sender
+            || event.via.is_none() || event.source_event.as_deref() != Some(item.event_id.as_str())
+            || self.quote != request || crate::prompt::requires_human_approval(request)
+        { return false; }
+        let mut original = event.clone();
+        original.requests = crate::store::requests_in(&original.text);
+        crate::cloud_review::source_digest(&original) == item.digest
+    }
+}
+
+pub(crate) fn peer_cloud_review_proof(event: &Event) -> Option<CloudReviewProof> {
+    if event.sender != crate::council::CONSILIUM || event.kind != "system" || event.via.is_none() { return None; }
+    let (origin, _) = source_parts(event.source_event.as_deref()?)?;
+    let proof: CloudReviewProof = serde_json::from_str(event.text.lines().next()?.strip_prefix(PEER_CLOUD_REVIEW_OUTCOME)?).ok()?;
+    (completed_cloud_review(&proof.receipt)
+        && source_parts(&proof.receipt.item.event_id).is_some_and(|(node, _)| node == origin)
+        && valid_hex_digest(&proof.receipt.item.digest)).then_some(proof)
 }
 
 struct OwnerApprovalRetry {
@@ -2039,46 +2092,106 @@ impl Sync {
     /// identities in a durable, non-dispatching note; the UI resolves them only when it also
     /// has the corresponding authenticated ordinary request. Never accept another node's refs.
     fn take_auto_approval(&self, packet: &PeerPacket, shared: Shared, computer: &str) -> Result<Option<Event>, String> {
-        let Some(owner) = shared.owner.as_deref() else { return Ok(None) };
-        let source = format!("ev:{}/{}", packet.node_id, shared.id);
-        if shared.sender != crate::council::CONSILIUM || source_parts(&source).is_none()
-            || !crate::store::valid_id(&shared.conversation) || !shared.attachments.is_empty()
-            || shared.text.len() > 128 * 1024 || shared.title.chars().count() > 200
-        { return Ok(None); }
+        let Some((local, source)) = self.approval_proof_scope(packet, &shared) else { return Ok(None) };
         let Ok(references) = serde_json::from_str::<Vec<(String, usize)>>(&shared.text) else { return Ok(None) };
         if references.is_empty() || references.len() > MAX_APPROVAL_REFS
             || references.iter().any(|(source, _)| source_parts(source).is_none_or(|(node, _)| node != packet.node_id))
         { return Ok(None); }
-        let me = self.me.lock().unwrap().clone();
-        let local = if owner == me {
-            if self.is_mirror(&shared.conversation) || self.store.meta(&shared.conversation).is_err() { return Ok(None); }
-            let mirrors = self.mirrors.lock().unwrap();
-            // Live chat backfill broadcasts to paired computers. Reconnect/new-peer history
-            // also records the particular recipient. A proof cannot introduce a private chat.
-            if !mirrors.backfilled.contains(&shared.conversation)
-                && !mirrors.shared_with.get(&shared.conversation).is_some_and(|peers| peers.contains(&packet.node_id))
-            { return Ok(None); }
-            shared.conversation
-        } else if owner == packet.node_id {
-            // A proof must not introduce an unexpected conversation. Ordinary chat/history
-            // sharing creates the mapping first, and a deleted mirror remains a tombstone.
-            let mirrors = self.mirrors.lock().unwrap();
-            let Some(id) = mirrors.map.get(&format!("{owner}/{}", shared.conversation)) else { return Ok(None) };
-            if self.store.meta(id).is_err() { return Ok(None); }
-            id.clone()
-        } else { return Ok(None); };
         let text = format!("Auto-continue: the peer auto-approved {} ordinary request(s) on its own computer.\n{}{}",
             references.len(), crate::autocontinue::PEER_APPROVAL_REFS,
             serde_json::to_string(&references).map_err(|error| error.to_string())?);
+        self.import_approval_proof(&local, &source, &text, computer)
+    }
+
+    /// A receipt can only return to an existing shared chat or its authenticated owner.
+    /// It does not create mirrors or resurrect a deleted conversation.
+    fn approval_proof_scope(&self, packet: &PeerPacket, shared: &Shared) -> Option<(String, String)> {
+        let owner = shared.owner.as_deref()?;
+        let source = format!("ev:{}/{}", packet.node_id, shared.id);
+        if shared.sender != crate::council::CONSILIUM || source_parts(&source).is_none()
+            || !crate::store::valid_id(&shared.conversation) || !shared.attachments.is_empty()
+            || shared.text.len() > 128 * 1024 || shared.title.chars().count() > 200
+        { return None; }
+        let me = self.me.lock().unwrap().clone();
+        let local = if owner == me {
+            if self.is_mirror(&shared.conversation) || self.store.meta(&shared.conversation).is_err() { return None; }
+            let mirrors = self.mirrors.lock().unwrap();
+            if !mirrors.backfilled.contains(&shared.conversation)
+                && !mirrors.shared_with.get(&shared.conversation).is_some_and(|peers| peers.contains(&packet.node_id))
+            { return None; }
+            shared.conversation.clone()
+        } else if owner == packet.node_id {
+            let mirrors = self.mirrors.lock().unwrap();
+            let id = mirrors.map.get(&format!("{owner}/{}", shared.conversation))?;
+            if self.store.meta(id).is_err() { return None; }
+            id.clone()
+        } else { return None; };
+        Some((local, source))
+    }
+
+    fn import_approval_proof(&self, local: &str, source: &str, text: &str, computer: &str) -> Result<Option<Event>, String> {
         let result = self.store.import_once_at_with_trigger(
-            &local, crate::council::CONSILIUM, "system", vec![], &text, Some(computer.to_string()),
-            &source, None, None, None, None, || Ok(vec![]),
+            local, crate::council::CONSILIUM, "system", vec![], text, Some(computer.to_string()),
+            source, None, None, None, None, || Ok(vec![]),
         )?;
         if let crate::store::ImportResult::Inserted(event) = result {
             // A receipt is evidence of a decision already made on the source computer. It
             // never wakes AIs, triggers a command, or spends an automatic round here.
             Ok(Some(event))
         } else { Ok(None) }
+    }
+
+    fn cloud_review_packet(&self, event: &Event, events: &[Event]) -> Option<Value> {
+        let mut receipt = crate::cloud_review::receipt(event)?;
+        if !completed_cloud_review(&receipt) || event.source_event.is_some() { return None; }
+        let source = events.iter().find(|candidate| candidate.id == receipt.item.event_id
+            && candidate.seq < event.seq && candidate.via.is_none() && candidate.source_event.is_none()
+            && candidate.sender == receipt.item.sender && peer_sender(&candidate.sender)
+            && candidate.sender != "human" && matches!(candidate.kind.as_str(), "message" | "error")
+            && crate::cloud_review::source_digest(candidate) == receipt.item.digest)?;
+        let quote = review_quote(source, receipt.item.kind, receipt.item.index)?;
+        let me = self.me.lock().unwrap().clone();
+        if me.is_empty() { return None; }
+        let (owner, conversation) = match self.origin(&event.conversation) {
+            Some(origin) => origin,
+            None if self.is_mirror(&event.conversation) => return None,
+            None => (me.clone(), event.conversation.clone()),
+        };
+        receipt.item.event_id = canonical_source_of(source, &me)?;
+        let proof = CloudReviewProof { receipt, quote };
+        Some(serde_json::json!({
+            "conversation": conversation, "owner": owner, "title": "", "id": event.id,
+            "sender": crate::council::CONSILIUM, "kind": CLOUD_REVIEW_OUTCOME_KIND,
+            "text": serde_json::to_string(&proof).ok()?,
+        }))
+    }
+
+    fn take_cloud_review_outcome(&self, packet: &PeerPacket, shared: Shared, computer: &str) -> Result<Option<Event>, String> {
+        let Some((local, source)) = self.approval_proof_scope(packet, &shared) else { return Ok(None) };
+        let Ok(proof) = serde_json::from_str::<CloudReviewProof>(&shared.text) else { return Ok(None) };
+        let item = &proof.receipt.item;
+        if !completed_cloud_review(&proof.receipt) || !valid_hex_digest(&item.digest)
+            || !peer_sender(&item.sender) || item.sender == "human" || !peer_sender(&proof.receipt.reviewer)
+            || proof.receipt.reviewer == "human" || item.sender == proof.receipt.reviewer || proof.quote.is_empty() || proof.quote.len() > 17 * 1024
+            || item.kind == crate::cloud_review::Kind::Request && crate::prompt::requires_human_approval(&proof.quote)
+            || item.kind == crate::cloud_review::Kind::Command && proof.quote.split_once('\n').is_none_or(|(lang, _)| crate::runcmd::shell_for(lang).is_none())
+            || source_parts(&item.event_id).is_none_or(|(node, _)| node != packet.node_id)
+        { return Ok(None); }
+        // If the source has already arrived, verify the full digest as well as the exact
+        // item quote. Reconstruct requests because imported messages do not store local
+        // executable directives. If it has not arrived, the proof remains inert until its
+        // exact canonical source, sender, ordinal and quote can be matched by consumers.
+        let events = self.store.load(&local)?;
+        if let Some(event) = events.iter().find(|event| event.source_event.as_deref() == Some(item.event_id.as_str())) {
+            if event.via.is_none() || event.sender != item.sender || !matches!(event.kind.as_str(), "message" | "error")
+                || review_quote(event, item.kind, item.index).as_deref() != Some(proof.quote.as_str())
+            { return Ok(None); }
+            let mut original = event.clone();
+            original.requests = crate::store::requests_in(&original.text);
+            if crate::cloud_review::source_digest(&original) != item.digest { return Ok(None); }
+        }
+        let text = format!("{PEER_CLOUD_REVIEW_OUTCOME}{}", serde_json::to_string(&proof).map_err(|error| error.to_string())?);
+        self.import_approval_proof(&local, &source, &text, computer)
     }
 
     /// A signed conversation owner can request ordinary approval of its peer's exact asks.
@@ -2140,7 +2253,7 @@ impl Sync {
                 Err(error) => return Err(error),
             };
             for event in events.iter().filter(|event| event.ts >= cutoff) {
-                if let Some(payload) = self.approval_packet(event, &events) { queue(payload)?; }
+                if let Some(payload) = self.approval_packet(event, &events).or_else(|| self.cloud_review_packet(event, &events)) { queue(payload)?; }
             }
         }
         Ok(())
@@ -2413,6 +2526,9 @@ impl Sync {
         }
         if shared.kind == AUTO_APPROVAL_REQUEST_KIND {
             return self.take_owner_approval(packet, shared);
+        }
+        if shared.kind == CLOUD_REVIEW_OUTCOME_KIND {
+            return self.take_cloud_review_outcome(packet, shared, computer);
         }
         if shared.kind == "attachment_chunk" {
             self.take_attachment_chunk(packet, &shared)?;
@@ -3207,8 +3323,10 @@ pub fn share(e: &Event) {
     if !link.enabled() || !link.has_peers() {
         return;
     }
-    if crate::autocontinue::approval_refs(e).is_some() {
-        let payload = s.store.load(&e.conversation).ok().and_then(|events| s.approval_packet(e, &events));
+    if crate::autocontinue::approval_refs(e).is_some() || crate::cloud_review::receipt(e).is_some_and(|receipt| completed_cloud_review(&receipt)) {
+        let payload = s.store.load(&e.conversation).ok().and_then(|events| {
+            s.approval_packet(e, &events).or_else(|| s.cloud_review_packet(e, &events))
+        });
         if let Some(payload) = payload {
             let peers: Vec<_> = link.status().peers.into_iter().filter(|peer| s.approval_destination(&e.conversation, &peer.node_id)).collect();
             if peers.is_empty() || peers.iter().any(|peer| link.send_to(&peer.node_id, PacketKind::Chat, payload.clone()).is_err()) {
@@ -4928,6 +5046,81 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         crate::prompt::set_here(&previous_here);
+    }
+
+    #[test]
+    fn cloud_review_proofs_preserve_exact_completed_peer_dispositions_without_waking_agents() {
+        use crate::cloud_review::{Action, Item, Kind, Receipt};
+        let root = std::env::temp_dir().join(format!("peer-cloud-review-{}", uuid::Uuid::new_v4()));
+        let a_dir = root.join("a");
+        let b_dir = root.join("b");
+        let owner = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let origin = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        *owner.me.lock().unwrap() = "node-a".into();
+        *origin.me.lock().unwrap() = "node-b".into();
+        let conversation = owner.store.create("Cloud review evidence").unwrap();
+        let ask = owner.store.append(&conversation.id, "human", "message", vec![], "Work on the task").unwrap();
+        let _ = owner.history_for(&ask);
+        let mirror = origin.file(&packet("node-a", "start", owner.outgoing(&ask).unwrap()), "Windows").unwrap().unwrap().conversation;
+        let request = origin.store.append(&mirror, "qwen", "message", vec![], "REQUEST: Run tests?").unwrap();
+        let command = origin.store.append(&mirror, "qwen", "message", vec![], "```bash\ngit push\n```").unwrap();
+        let make_outcome = |source: &Event, kind, action, completed| {
+            let receipt = Receipt {
+                invitation: uuid::Uuid::new_v4().to_string(), reviewer: "claude".into(), action, completed,
+                item: Item { event_id: source.id.clone(), index: 0, kind, sender: source.sender.clone(), digest: crate::cloud_review::source_digest(source) },
+            };
+            let text = format!("Cloud review outcome: {}", serde_json::to_string(&receipt).unwrap());
+            origin.store.append(&mirror, crate::council::CONSILIUM, "system", vec![], &text).unwrap()
+        };
+        let approved = make_outcome(&request, Kind::Request, Action::Approve, true);
+        let denied = make_outcome(&command, Kind::Command, Action::Deny, true);
+        let held = make_outcome(&command, Kind::Command, Action::Hold, false);
+        let admitted = make_outcome(&command, Kind::Command, Action::Approve, false);
+        let events = origin.store.load(&mirror).unwrap();
+        let approval = origin.cloud_review_packet(&approved, &events).unwrap();
+        let denial = origin.cloud_review_packet(&denied, &events).unwrap();
+        assert!(origin.cloud_review_packet(&held, &events).is_none());
+        assert!(origin.cloud_review_packet(&admitted, &events).is_none());
+        let mut proofs = vec![];
+        origin.queue_approval_replay("node-a", crate::store::now_ms(), |payload| { proofs.push(payload); Ok(()) }).unwrap();
+        assert_eq!(proofs, vec![approval.clone(), denial.clone()]);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called = wakes.clone();
+        let _ = owner.wake.set(Box::new(move |_, _, _| { called.fetch_add(1, Ordering::SeqCst); }));
+        let filed = owner.file(&packet("node-b", "proof-before-request", approval.clone()), "Mac").unwrap().unwrap();
+        let proof = peer_cloud_review_proof(&filed).unwrap();
+        assert_eq!(proof.receipt.item.event_id, format!("ev:node-b/{}", request.id));
+        assert_eq!(proof.quote, "Run tests?");
+        assert_eq!(proof.receipt.action, Action::Approve);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(owner.file(&packet("node-b", "duplicate-proof", approval), "Mac").unwrap().is_none());
+        let original_packet = |source: &Event| serde_json::json!({
+            "conversation": conversation.id, "title": "", "id": source.id, "sender": source.sender,
+            "kind": "message", "to": [], "text": source.text, "owner": "node-a",
+        });
+        let imported = owner.file(&packet("node-b", "request-later", original_packet(&request)), "Mac").unwrap().unwrap();
+        assert!(proof.matches_request(&imported, 0, "Run tests?"));
+        let mut different = imported.clone();
+        different.text.push_str("\nOther text");
+        assert!(!proof.matches_request(&different, 0, "Run tests?"), "even equal request wording cannot hide a digest mismatch");
+        owner.file(&packet("node-b", "command", original_packet(&command)), "Mac").unwrap().unwrap();
+        let before = wakes.load(Ordering::SeqCst);
+        let deny_note = owner.file(&packet("node-b", "deny-proof", denial.clone()), "Mac").unwrap().unwrap();
+        let command_proof = peer_cloud_review_proof(&deny_note).unwrap();
+        assert_eq!(command_proof.quote, "bash\ngit push");
+        assert_eq!(command_proof.receipt.action, Action::Deny);
+        assert_eq!(wakes.load(Ordering::SeqCst), before, "completed review proof never starts a turn");
+        let mut forged = denial.clone();
+        forged["id"] = Value::String("forged-cloud-proof".into());
+        let mut wrong: CloudReviewProof = serde_json::from_str(denial["text"].as_str().unwrap()).unwrap();
+        wrong.receipt.item.event_id = format!("ev:node-a/{}", command.id);
+        forged["text"] = Value::String(serde_json::to_string(&wrong).unwrap());
+        assert!(owner.file(&packet("node-b", "wrong-origin", forged.clone()), "Mac").unwrap().is_none());
+        wrong.receipt.item.event_id = format!("ev:node-b/{}", command.id);
+        wrong.receipt.item.digest = "0".repeat(64);
+        forged["text"] = Value::String(serde_json::to_string(&wrong).unwrap());
+        assert!(owner.file(&packet("node-b", "wrong-digest", forged), "Mac").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
