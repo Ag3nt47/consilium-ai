@@ -4,6 +4,7 @@
 
 - Local AIs keep a numbered assignment through automatic rounds, wait for command evidence, and cannot update unrelated task numbers. Directive-only shell boxes and exact copies of denied commands are held. Local Git checkout and switch proposals enter the existing authorized review flow. Mandatory local rules stay compact for small models.
 - Cloud review and automatic approval keep their coalesced recheck active while a local or linked conversation turn is busy, then process each pending eligible item once after the turn releases.
+- An owner with chat Auto-run enabled can authorize cloud review of exact linked local proposals on their source computer, including when that mirror's general Auto-run is off. Reviewer access, original item integrity, source state, pairing, connection, expiry and revocation remain checked.
 - Linked AI Start and Stop controls identify the exact computer and retain per-chat state. Confirmed outcomes, current pairing validation and preserved request expiry prevent stale linked controls from taking effect after restart or re-pairing.
 - Task audit supports manually confirmed duplicates with different titles. The duplicate and canonical evidence are archived, and scheduled automatic consolidation remains limited to compatible identical entries.
 - Human-reviewed linked process Stop uses native process identity. On Windows and Linux, approved executable-version policies support Allow, Block and Undo while Consilium is running. macOS Stop is available where native identity and task-port permission can be verified.
