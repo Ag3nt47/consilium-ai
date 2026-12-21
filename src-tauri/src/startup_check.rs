@@ -220,6 +220,68 @@ pub fn link_lines(st: &crate::link::LinkStatus, now: u64) -> Vec<Line> {
         .collect()
 }
 
+pub fn radio_capability_line(caps: &crate::radio_recovery::MeshRadioCapabilities) -> Line {
+    use crate::radio_recovery::{RadioPowerState, RecoveryOutcome, RecoverySupport};
+
+    let power_label = |state: RadioPowerState| match state {
+        RadioPowerState::On => "on",
+        RadioPowerState::Off => "off",
+        RadioPowerState::Unavailable => "unavailable",
+        RadioPowerState::Unknown => "unknown",
+    };
+    let recovery_label = |support: RecoverySupport| match support {
+        RecoverySupport::Automatic => "auto recovery",
+        RecoverySupport::ManualOnly => "manual only",
+        RecoverySupport::Unsupported => "unsupported",
+    };
+    let wifi_summary = format!(
+        "Wi-Fi {} ({})",
+        power_label(caps.wifi.power_state),
+        recovery_label(caps.wifi.auto_recovery)
+    );
+    let bt_summary = if !caps.bluetooth.enabled_in_app && caps.bluetooth.auto_recovery != RecoverySupport::Unsupported {
+        "Bluetooth off in Consilium".to_string()
+    } else {
+        format!(
+            "Bluetooth {} ({})",
+            power_label(caps.bluetooth.power_state),
+            recovery_label(caps.bluetooth.auto_recovery)
+        )
+    };
+    let base = format!("Mesh radios: {wifi_summary}; {bt_summary}");
+
+    if caps.recovery.capped {
+        let err = caps
+            .recovery
+            .last_error
+            .as_deref()
+            .map(|e| format!(": {e}"))
+            .unwrap_or_default();
+        return line(
+            Mark::Warn,
+            format!(
+                "{base}. Automatic radio recovery paused after {}/{} attempts{err}.",
+                caps.recovery.attempts_in_window, caps.recovery.max_attempts
+            ),
+        );
+    }
+    if caps.recovery.last_outcome == RecoveryOutcome::Failed {
+        let err = caps
+            .recovery
+            .last_error
+            .as_deref()
+            .map(|e| format!(": {e}"))
+            .unwrap_or_default();
+        return line(Mark::Warn, format!("{base}. Last radio recovery failed{err}."));
+    }
+    let wifi_off = caps.wifi.power_state == RadioPowerState::Off;
+    let bt_off = caps.bluetooth.enabled_in_app && caps.bluetooth.power_state == RadioPowerState::Off;
+    if wifi_off || bt_off {
+        return line(Mark::Warn, format!("{base}. Check system radio settings if a paired computer stays unreachable."));
+    }
+    line(Mark::Info, format!("{base}."))
+}
+
 pub fn agent_line(info: &crate::agents::AgentInfo, benched_until: Option<u64>, now: u64) -> Line {
     let name = &info.name;
     if !info.available {
@@ -355,8 +417,11 @@ fn extra_wait_over(waiting_for: &[String]) -> bool {
 async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>, waited: bool) -> Vec<Line> {
     let now = now_ms();
     let mut lines = Vec::new();
+    let mut check_radios = false;
     if let Some(l) = crate::link_handle() {
-        lines.extend(link_lines(&l.status(), now));
+        let st = l.status();
+        check_radios = st.enabled && !st.peers.is_empty();
+        lines.extend(link_lines(&st, now));
     }
     if let Some(error) = crate::peer_sync::board_sync_error() {
         lines.push(line(
@@ -385,7 +450,11 @@ async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>, w
     }
     lines.extend(ais.into_iter().map(|(_, l)| l));
     let blocking = tauri::async_runtime::spawn_blocking(move || {
-        let mut l = vec![internet_line()];
+        let mut l = Vec::new();
+        if check_radios {
+            l.push(radio_capability_line(&crate::radio_recovery::probe_capabilities()));
+        }
+        l.push(internet_line());
         if let Some(ws) = workspace {
             l.extend(crate::ci::for_workspace(&ws).iter().filter_map(ci_line));
         }
@@ -462,6 +531,7 @@ mod tests {
             build: None,
             handshake: vec![],
             addrs: vec!["192.168.1.157:8470".into(), "192.168.1.170:8470".into()],
+            radio_capabilities: None,
         }
     }
 
@@ -479,7 +549,62 @@ mod tests {
             sync_oldest_ms: 0,
             build: crate::build_id::Build::this(),
             follow: crate::follow::status(),
+            radio_capabilities: crate::radio_recovery::cached_capabilities(),
         }
+    }
+
+    #[test]
+    fn radio_capability_line_reports_states_and_recovery_cap() {
+        use crate::radio_recovery::{
+            MeshRadioCapabilities, RadioCapability, RadioKind, RadioPowerState, RecoveryOutcome,
+            RecoverySnapshot, RecoverySupport,
+        };
+
+        let mut caps = MeshRadioCapabilities {
+            os: "macos".into(),
+            wifi: RadioCapability {
+                kind: RadioKind::Wifi,
+                power_state: RadioPowerState::On,
+                auto_recovery: RecoverySupport::Automatic,
+                enabled_in_app: true,
+                detail: "ok".into(),
+            },
+            bluetooth: RadioCapability {
+                kind: RadioKind::Bluetooth,
+                power_state: RadioPowerState::On,
+                auto_recovery: RecoverySupport::ManualOnly,
+                enabled_in_app: true,
+                detail: "ok".into(),
+            },
+            recovery: RecoverySnapshot {
+                attempts_in_window: 0,
+                max_attempts: 3,
+                cooldown_secs: 30,
+                cooldown_remaining_ms: 0,
+                capped: false,
+                last_attempt_ms: None,
+                last_outcome: RecoveryOutcome::Idle,
+                last_error: None,
+            },
+            updated_at: 1,
+        };
+        let healthy = radio_capability_line(&caps);
+        assert_eq!(healthy.mark, Mark::Info);
+        assert!(healthy.text.contains("Wi-Fi on (auto recovery)"));
+
+        caps.wifi.power_state = RadioPowerState::Off;
+        let off = radio_capability_line(&caps);
+        assert_eq!(off.mark, Mark::Warn);
+        assert!(off.text.contains("Wi-Fi off"));
+
+        caps.recovery.attempts_in_window = 3;
+        caps.recovery.capped = true;
+        caps.recovery.last_outcome = RecoveryOutcome::Capped;
+        caps.recovery.last_error = Some("CoreWLAN denied".into());
+        let capped = radio_capability_line(&caps);
+        assert_eq!(capped.mark, Mark::Warn);
+        assert!(capped.text.contains("paused after 3/3 attempts"));
+        assert!(capped.text.contains("CoreWLAN denied"));
     }
 
     #[test]

@@ -76,18 +76,28 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 type Cached<T> = Option<(Instant, Duration, T)>;
 
+static WIFI_CACHE: Mutex<Cached<WifiStatus>> = Mutex::new(None);
+static WIFI_PROBING: Mutex<()> = Mutex::new(());
+static ETHERNET_CACHE: Mutex<Cached<Option<EthernetStatus>>> = Mutex::new(None);
+static ETHERNET_PROBING: Mutex<()> = Mutex::new(());
+
 fn fresh<T: Clone>(cache: &Mutex<Cached<T>>) -> Option<T> {
     let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
     let (at, ttl, status) = guard.as_ref()?;
     (at.elapsed() < *ttl).then(|| status.clone())
 }
 
-pub fn sample() -> WifiStatus {
-    static WIFI_CACHE: Mutex<Cached<WifiStatus>> = Mutex::new(None);
-    static WIFI_PROBING: Mutex<()> = Mutex::new(());
-    static ETHERNET_CACHE: Mutex<Cached<Option<EthernetStatus>>> = Mutex::new(None);
-    static ETHERNET_PROBING: Mutex<()> = Mutex::new(());
+pub fn cached_sample() -> Option<WifiStatus> {
+    let mut status = fresh(&WIFI_CACHE)?;
+    status.ethernet = fresh(&ETHERNET_CACHE).flatten();
+    Some(status)
+}
 
+pub fn auto_recovery_supported() -> bool {
+    false
+}
+
+pub fn sample() -> WifiStatus {
     let mut status = sample_with(&WIFI_CACHE, &WIFI_PROBING, || {
         let (status, cost) = probe();
         (status.unwrap_or_else(WifiStatus::off), cost)

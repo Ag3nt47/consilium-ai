@@ -60,6 +60,7 @@ pub mod resources;
 mod peer_sync;
 mod peer_model;
 mod pressure;
+mod radio_recovery;
 mod wifi;
 #[cfg(windows)]
 mod profile_instance;
@@ -2445,6 +2446,13 @@ fn bluetooth_status() -> bluetooth::Status {
 }
 
 #[tauri::command]
+async fn mesh_radio_capabilities() -> Result<radio_recovery::MeshRadioCapabilities, String> {
+    tokio::task::spawn_blocking(radio_recovery::probe_capabilities)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn bluetooth_set_enabled(enabled: bool) -> Result<bluetooth::Status, String> {
     bluetooth::set_enabled(enabled)
 }
@@ -3210,6 +3218,7 @@ pub fn run() {
             open_app,
             get_daily_wallpaper,
             link_status,
+            mesh_radio_capabilities,
             get_conversation_sync_status,
             bluetooth_status,
             bluetooth_set_enabled,

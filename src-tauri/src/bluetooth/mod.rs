@@ -98,6 +98,10 @@ pub fn status() -> Status {
     Status { supported, enabled, endpoint, detail }
 }
 
+pub fn auto_recovery_supported() -> bool {
+    false
+}
+
 pub fn set_enabled(enabled: bool) -> Result<Status, String> {
     if enabled && !cfg!(any(windows, target_os = "macos")) {
         return Err("Native Bluetooth is available on Windows and macOS.".into());
@@ -109,6 +113,7 @@ pub fn set_enabled(enabled: bool) -> Result<Status, String> {
         crate::store::write_atomic(&dir.join("native-bluetooth.json"), &json)
             .map_err(|e| format!("Save Bluetooth setting: {e}"))
     })?;
+    crate::radio_recovery::coordinator().reset_budget();
     Ok(status())
 }
 

@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, buildCompare, buildLabel, type Build, type LinkPeer, type LinkStatus, type PeerTestReport, type ProbeSource, type StressReport } from "./api";
+import { api, buildCompare, buildLabel, type Build, type LinkPeer, type LinkStatus, type MeshRadioCapabilities, type PeerTestReport, type ProbeSource, type StressReport } from "./api";
+import { formatRadioLine, formatRecoveryOutcome, summarizeMeshCapabilities } from "./radio-capabilities.mjs";
 import { LocalModelFit } from "./LocalModelFit";
 import { LinkTransferTrial } from "./LinkTransferTrial";
 import { LanNotes } from "./LanNotes";
@@ -206,6 +207,9 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
   const [status, setStatus] = useState<LinkStatus | null>(initialStatus ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [probedRadios, setProbedRadios] = useState<MeshRadioCapabilities | null>(null);
+  const [checkingRadios, setCheckingRadios] = useState(false);
+  const radioCapabilities = probedRadios ?? status?.radio_capabilities ?? null;
   const [mode, setMode] = useState<"host" | "join">(pairAddress ? "join" : "host");
   // The communication stress test: running, and its last results (also posted in the chat).
   const [stressing, setStressing] = useState(false);
@@ -302,6 +306,18 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
       }
     } catch (e) {
       setError(String(e));
+    }
+  };
+
+  const refreshRadioCapabilities = async () => {
+    if (checkingRadios) return;
+    setCheckingRadios(true);
+    try {
+      setProbedRadios(await api.meshRadioCapabilities());
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCheckingRadios(false);
     }
   };
 
@@ -645,6 +661,29 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
       </div>
 
       <NativeBluetooth directEnabled={status.enabled} />
+      {radioCapabilities && (
+        <div className="link-card small">
+          <div className="row between align-center wrap gap-sm">
+            <strong>Mesh Radio Capabilities</strong>
+            <button
+              type="button"
+              className="btn small ghost"
+              disabled={checkingRadios}
+              onClick={() => void refreshRadioCapabilities()}
+            >
+              {checkingRadios ? "Checking radios…" : "Check radio capabilities"}
+            </button>
+          </div>
+          <div className="muted" style={{ marginTop: "6px" }}>
+            <div>{formatRadioLine("Wi-Fi", radioCapabilities.wifi)} — {radioCapabilities.wifi.detail}</div>
+            <div>{formatRadioLine("Bluetooth", radioCapabilities.bluetooth)} — {radioCapabilities.bluetooth.detail}</div>
+            <div>
+              Recovery: {formatRecoveryOutcome(radioCapabilities.recovery.last_outcome)} ({radioCapabilities.recovery.attempts_in_window}/{radioCapabilities.recovery.max_attempts} attempts)
+              {radioCapabilities.recovery.last_error ? ` · ${radioCapabilities.recovery.last_error}` : ""}
+            </div>
+          </div>
+        </div>
+      )}
       {status.enabled && (
         <>
           <div className="section-label" style={{ marginTop: "16px" }}>
@@ -1001,6 +1040,12 @@ function PeerCard({ peer, mine, onUnpair }: { peer: LinkPeer; mine?: Build; onUn
                   }`}
           </span>
         </div>
+        {peer.radio_capabilities && (
+          <div className="stat-item">
+            <span className="muted small">Radios:</span>
+            <span>{summarizeMeshCapabilities(peer.radio_capabilities)}</span>
+          </div>
+        )}
       </div>
 
       {peer.connected && (
