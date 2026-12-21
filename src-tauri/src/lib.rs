@@ -815,14 +815,14 @@ fn set_local_ai_preferences(
 }
 
 #[tauri::command]
-fn set_default_workspace(state: State<AppState>, folder: Option<String>) -> Result<Option<String>, String> {
-    let workspace = state
-        .engine
-        .config
-        .set_default_workspace(folder.as_deref())?
-        .default_workspace;
-    project_workspace::revoke_all();
-    Ok(workspace)
+async fn set_default_workspace(state: State<'_, AppState>, folder: Option<String>) -> Result<Option<String>, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = project_workspace::lock_edits(&engine.data)?;
+        let workspace = engine.config.set_default_workspace(folder.as_deref())?.default_workspace;
+        project_workspace::revoke_all();
+        Ok(workspace)
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -841,10 +841,14 @@ fn set_memory(state: State<AppState>, text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_workspace(state: State<AppState>, id: String, folder: Option<String>) -> Result<ConversationMeta, String> {
-    let meta = state.engine.store.set_workspace(&id, folder.as_deref())?;
-    project_workspace::revoke_conversation(&id);
-    Ok(meta)
+async fn set_workspace(state: State<'_, AppState>, id: String, folder: Option<String>) -> Result<ConversationMeta, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = project_workspace::lock_edits(&engine.data)?;
+        let meta = engine.store.set_workspace(&id, folder.as_deref())?;
+        project_workspace::revoke_conversation(&id);
+        Ok(meta)
+    }).await.map_err(|error| error.to_string())?
 }
 
 /// Provider-reported token totals for the open conversation and across all conversations since
@@ -887,11 +891,17 @@ fn rename_conversation(state: State<AppState>, id: String, title: String) -> Res
 }
 
 #[tauri::command]
-fn delete_conversation(state: State<AppState>, id: String) -> Result<(), String> {
-    if state.engine.busy(&id) {
-        return Err("stop the conversation before deleting it".into());
-    }
-    state.engine.store.delete(&id)
+async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        let _lock = project_workspace::lock_edits(&engine.data)?;
+        if engine.busy(&id) {
+            return Err("stop the conversation before deleting it".into());
+        }
+        let deleted = engine.store.delete(&id);
+        project_workspace::revoke_conversation(&id);
+        deleted
+    }).await
 }
 
 /// Deletes one of the human's messages: it leaves the window and every AI's transcript, the turn
@@ -2258,20 +2268,128 @@ async fn project_workspace_preview(
     state: State<'_, AppState>,
     id: String,
     path: String,
+    expected_workspace: Option<String>,
 ) -> Result<project_workspace::Preview, String> {
-    let root = state
-        .engine
-        .store
-        .meta(&id)?
-        .workspace
-        .or_else(|| state.engine.config.get().default_workspace)
-        .ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
-    let conversation = id.clone();
+    let engine = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        project_workspace::preview(&conversation, std::path::Path::new(&root), &path)
+        if path.starts_with(project_workspace::LINKED_PREFIX) {
+            return project_workspace::preview_linked(&engine.data, &engine.store, &id, &path);
+        }
+        project_workspace::preview_scoped(
+            &engine.data, &id, expected_workspace.as_deref().map(std::path::Path::new), &path,
+            || engine.store.meta(&id)?.workspace
+                .or_else(|| engine.config.get().default_workspace)
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+        )
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// A renderer may receive file bytes only after native navigation isolation attaches to its frame.
+#[tauri::command]
+fn project_workspace_module_guard(name: String) -> serde_json::Value {
+    serde_json::json!({ "supported": project_workspace::windows_navigation::module_supported(), "ready": project_workspace::windows_navigation::module_ready(&name) })
+}
+
+#[tauri::command]
+fn project_workspace_module_source(name: String, document: String) -> Result<String, String> {
+    project_workspace::windows_navigation::stage_module(&name, document).map(|route| format!("http://consilium-workspace.localhost{route}"))
+}
+
+#[tauri::command]
+fn project_workspace_release_module(name: String) {
+    project_workspace::windows_navigation::release_module(&name);
+}
+
+/// Sends the open file and only its bounded project-local references to linked computers. The
+/// receiver stores a read-only attachment-style copy instead of writing into its project folder.
+#[tauri::command]
+async fn project_workspace_share(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    expected_workspace: String,
+) -> Result<usize, String> {
+    if path.starts_with(project_workspace::LINKED_PREFIX) {
+        return Ok(0);
+    }
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = project_workspace::lock_edits(&engine.data)?;
+        let root = match engine.store.saved_workspace(&id)? {
+            Some(folder) => Some(folder),
+            None => engine.config.saved_default_workspace()?,
+        }.ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+        let expected = std::fs::canonicalize(&expected_workspace).map_err(|error| error.to_string())?;
+        let current = std::fs::canonicalize(&root).map_err(|error| error.to_string())?;
+        if expected != current {
+            return Err("The conversation's project folder changed. Open the file again before sharing.".into());
+        }
+        peer_sync::share_workspace(&id, &current, &path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Saves an editable workspace file after a revision check under the Consilium edit lease.
+#[tauri::command]
+async fn project_workspace_save(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    content: String,
+    base_revision: String,
+    expected_root: String,
+) -> Result<project_workspace::SaveResult, String> {
+    if path.trim().starts_with(project_workspace::LINKED_PREFIX) {
+        return Err("Linked workspace mirrors are read-only.".into());
+    }
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        project_workspace::save(
+            &engine.data,
+            &id,
+            std::path::Path::new(&expected_root),
+            &path,
+            &content,
+            &base_revision,
+            || engine.store.meta(&id)?.workspace
+                .or_else(|| engine.config.get().default_workspace)
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Publish one bounded, immutable in-memory HTML draft behind an existing project preview token.
+#[tauri::command]
+async fn project_workspace_stage_html_draft(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    content: String,
+    expected_root: String,
+    preview_token: String,
+) -> Result<String, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        project_workspace::stage_html_draft(
+            &engine.data, &id, std::path::Path::new(&expected_root), &preview_token, &path, content,
+            || engine.store.meta(&id)?.workspace
+                .or_else(|| engine.config.get().default_workspace)
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+        )
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn project_workspace_release_html_draft(preview_token: String, nonce: String) {
+    project_workspace::release_html_draft(&preview_token, &nonce);
 }
 
 /// GitHub checks for the projects the update menu's chooser is showing, for their status dots.
@@ -2799,8 +2917,11 @@ pub fn run() {
         let _ = LIVE.set(live);
     }
     let mut builder = tauri::Builder::<tauri::Wry>::default()
-        .register_uri_scheme_protocol("consilium-workspace", |_context, request| {
-            project_workspace::protocol(request)
+        .register_asynchronous_uri_scheme_protocol("consilium-workspace", |context, request, responder| {
+            let engine = context.app_handle().try_state::<AppState>().map(|state| state.engine.clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(project_workspace::protocol(engine.as_deref(), request));
+            });
         });
     // One app per profile: a second launch of the default profile (a toast or background
     // activation, a second double click) focuses the running window and exits, instead of
@@ -2993,6 +3114,13 @@ pub fn run() {
                     let _ = window.emit("consilium://history", &events);
                 });
             }));
+            let workspace_emitter = app.handle().clone();
+            peer_sync::set_workspace_notifier(move |notice| {
+                let handle = workspace_emitter.clone();
+                let _ = workspace_emitter.run_on_main_thread(move || {
+                    let _ = handle.emit("consilium://workspace", notice);
+                });
+            });
             let handler: link::Handler = Arc::new(move |p: &peer_protocol::PeerPacket| {
                 // The conversation journal is authoritative. Queue the visual notification
                 // without putting WebView dispatch on the serial peer delivery worker.
@@ -3246,6 +3374,13 @@ pub fn run() {
             project_versions,
             project_tree,
             project_workspace_preview,
+            project_workspace_save,
+            project_workspace_share,
+            project_workspace_module_guard,
+            project_workspace_module_source,
+            project_workspace_release_module,
+            project_workspace_stage_html_draft,
+            project_workspace_release_html_draft,
             github_projects,
             github_account_projects,
             github_project_ci,

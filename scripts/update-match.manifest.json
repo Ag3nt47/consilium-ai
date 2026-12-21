@@ -26,6 +26,11 @@
         "maxChecks": 10,
         "task": "#2469",
         "reason": "Native macOS Accessibility and Windows UI Automation adapters; Linux is pending."
+      },
+      "src-tauri/src/project_workspace.rs": {
+        "maxChecks": 6,
+        "task": "https://github.com/Ag3nt47/consilium-ai/pull/574",
+        "reason": "Optional module renderers require a native subframe navigation guard. Windows has the WebView2 guard; macOS and Linux withhold renderer documents and file bytes pending equivalent isolation. Built-in previews remain available."
       }
     }
   },
@@ -99,7 +104,7 @@
       "src-tauri/src/process_control_native.rs": 29,
       "src-tauri/src/process_policy.rs": 6,
       "src-tauri/src/profile_instance_unix.rs": 3,
-      "src-tauri/src/project_workspace.rs": 3,
+      "src-tauri/src/project_workspace.rs": 5,
       "src-tauri/src/localpower.rs": 11,
       "src-tauri/src/projects.rs": 1,
       "src-tauri/src/prompt.rs": 4,
@@ -167,7 +172,7 @@
       "src-tauri/src/process_control_native.rs": "Exact process-instance Stop uses Windows handles, Linux pidfds and supported macOS task ports. Stable executable policy uses verified mapped-file identities on Linux and pinned local Windows file versions; capability is explicitly unavailable when safe native identity cannot be established.",
       "src-tauri/src/process_policy.rs": "Synthetic enforcement tests spawn a disposable executable using the Windows or Linux fixture for the native policy adapter. Mac executable policy has no verified native file-identity adapter.",
       "src-tauri/src/profile_instance_unix.rs": "Unix per-profile file admission and per-user duplicate-launch activation sockets.",
-      "src-tauri/src/project_workspace.rs": "Cross-platform confined file previews, with a scoped WebView2 frame-navigation adapter.",
+      "src-tauri/src/project_workspace.rs": "Cross-platform confined previews and optimistic saves; Windows adds a scoped WebView2 navigation guard and ACL-preserving ReplaceFileW, while POSIX uses atomic rename.",
       "src-tauri/src/localpower.rs": "Local model server start/stop: process groups and launcher ownership checks on Unix, process trees on Windows.",
       "src-tauri/src/projects.rs": "Platform subprocess flags.",
       "src-tauri/src/prompt.rs": "OS shell tag, elevation capability and the Windows native empty-edit typing constraint.",

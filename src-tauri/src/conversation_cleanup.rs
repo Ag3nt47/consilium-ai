@@ -253,11 +253,18 @@ async fn apply(
         engine.stop_many_and_wait(operation.ids()).await?;
     }
     let store = engine.store.clone();
+    let data = engine.data.clone();
     crate::ui_request::blocking(move || {
+        // Workspace preview admission, draft/save and confirmed deletion share this lease.
+        let _lock = crate::project_workspace::lock_edits(&data)?;
         if !still_authorized() {
             return Err("The pairing changed while the conversations were stopping.".into());
         }
-        let count = operation.finish(&store)?;
+        let result = operation.finish(&store);
+        for id in operation.ids() {
+            crate::project_workspace::revoke_conversation(id);
+        }
+        let count = result?;
         Ok((count, operation.ids))
     })
     .await

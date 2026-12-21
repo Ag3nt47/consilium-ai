@@ -603,6 +603,22 @@ impl Store {
         self.read_meta(id).or_else(|| self.recover_meta(id)).ok_or_else(|| "no such conversation".to_string())
     }
 
+    /// Protocol authorization uses the persisted assignment only. Never recover a missing title
+    /// file or treat a partially deleted conversation as available while serving an asset.
+    pub(crate) fn saved_workspace(&self, id: &str) -> Result<Option<String>, String> {
+        Self::check(id)?;
+        if !self.log_path(id).is_file() {
+            return Err("no such conversation".into());
+        }
+        let file = fs::File::open(self.meta_path(id)).map_err(|error| error.to_string())?;
+        let meta: ConversationMeta = serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|error| error.to_string())?;
+        if meta.id != id {
+            return Err("conversation metadata does not match".into());
+        }
+        Ok(meta.workspace)
+    }
+
     pub fn rename(&self, id: &str, title: &str) -> Result<ConversationMeta, String> {
         let _lock = self.lock_metadata(id)?;
         let mut meta = self.meta_locked(id)?;
