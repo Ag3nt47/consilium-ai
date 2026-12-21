@@ -1040,6 +1040,10 @@ const appApi = {
     invoke<number>("project_workspace_share", { id, path, expectedWorkspace }),
   projectWorkspaceModuleGuard: (name: string) =>
     invoke<{ supported: boolean; ready: boolean }>("project_workspace_module_guard", { name }),
+  projectWorkspaceModuleSource: (name: string, document: string) =>
+    invoke<string>("project_workspace_module_source", { name, document }),
+  projectWorkspaceReleaseModule: (name: string) =>
+    invoke<void>("project_workspace_release_module", { name }),
   pickWorkspaceFile: async (workspace: string, moduleExtensions: string[] = []): Promise<string | null> => {
     const extensions = [...new Set([
       "html", "htm", "md", "markdown", "mdx", "mmd", "mermaid", "stl", "gltf", "glb", "step", "stp",

@@ -18,7 +18,7 @@ function GuardedRenderer({ renderer, moduleName, preview, url, extension }: {
   const frame = useRef<HTMLIFrameElement>(null);
   const [nonce] = useState(() => crypto.randomUUID().replaceAll("-", ""));
   const name = `consilium-workspace-module-renderer-${nonce}`;
-  const [armed, setArmed] = useState(false);
+  const [source, setSource] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const document = useMemo(() => protectedDocument(renderer.document, nonce), [renderer.document, nonce]);
 
@@ -29,14 +29,21 @@ function GuardedRenderer({ renderer, moduleName, preview, url, extension }: {
     const abort = new AbortController();
     let delivered = false;
     const fail = (reason: unknown) => {
-      if (live) setError(reason instanceof Error ? reason.message : String(reason));
+      if (live) {
+        setError(reason instanceof Error ? reason.message : String(reason));
+        void api.projectWorkspaceReleaseModule?.(name).catch(() => {});
+      }
     };
     const probe = async () => {
       try {
         const guard = await api.projectWorkspaceModuleGuard(name);
         if (!live) return;
         if (!guard.supported) throw new Error("Native module navigation isolation is unavailable on this computer.");
-        if (guard.ready) setArmed(true);
+        if (guard.ready) {
+          const moduleSource = await api.projectWorkspaceModuleSource(name, document);
+          if (live) setSource(moduleSource);
+          else if (!frame.current) void api.projectWorkspaceReleaseModule?.(name).catch(() => {});
+        }
         else if (Date.now() < deadline) timer = setTimeout(() => void probe(), 100);
         else throw new Error("The native navigation guard could not attach to the module frame.");
       } catch (reason) { fail(reason); }
@@ -71,22 +78,26 @@ function GuardedRenderer({ renderer, moduleName, preview, url, extension }: {
       clearTimeout(timer);
       abort.abort();
       window.removeEventListener("message", receive);
+      // StrictMode may replay effects while retaining the same DOM frame. Release native state
+      // once the frame is actually gone, including late stage completions after unmount.
+      setTimeout(() => {
+        if (!frame.current) void api.projectWorkspaceReleaseModule?.(name).catch(() => {});
+      }, 0);
     };
-  }, [name, nonce, url, extension, preview.name, preview.file_revision]);
+  }, [name, nonce, url, extension, preview.name, preview.file_revision, document]);
 
   if (error) return <div className="workspace-renderer-error" role="alert"><b>Module renderer unavailable.</b><span>{error}</span></div>;
   return (
     <div className="workspace-module-renderer">
       <span className="workspace-renderer-credit">{renderer.name} · {moduleName}</span>
-      {!armed && <span className="workspace-model-help">Preparing an isolated renderer…</span>}
+      {!source && <span className="workspace-model-help">Preparing an isolated renderer…</span>}
       <iframe
         ref={frame}
         name={name}
         title={`${renderer.name}: ${preview.name}`}
         sandbox="allow-scripts"
         referrerPolicy="no-referrer"
-        src="about:blank"
-        srcDoc={armed ? document : undefined}
+        src={source ?? "about:blank"}
       />
     </div>
   );

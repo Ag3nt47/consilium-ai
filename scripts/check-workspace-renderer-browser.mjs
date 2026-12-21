@@ -20,6 +20,12 @@ window.guard = {supported: false, ready: false};
 window.fetches = 0;
 window.addEventListener("message", e => { if (e.data?.type === "fixture-received") window.received.push(e.data.bytes); });
 api.projectWorkspaceModuleGuard = async () => window.guard;
+api.projectWorkspaceModuleSource = async (name, document) => {
+  const response = await fetch("/fixture-module/" + name, {method:"POST", body:document});
+  if (!response.ok) throw new Error("Synthetic module staging failed");
+  return response.text();
+};
+api.projectWorkspaceReleaseModule = async () => {};
 api.modulesCatalog = async () => ({modules:[{name:"Fixture",renderers:[{id:"fixture",name:"Fixture",extensions:["step"],document:
   '<script>addEventListener("message",e=>{if(e.data?.type==="consilium-workspace-render")parent.postMessage({type:"fixture-received",bytes:[...new Uint8Array(e.data.bytes)]},"*")});<'+ '/script><html><head></head><body>Renderer fixture</body></html>'}]}]});
 const preview = (path, revision) => ({path,name:path,workspace_root:"fixture",kind:"step",content:"",url:null,file_revision:revision,revision,size:3});
@@ -37,6 +43,7 @@ const gltf = (uri) => JSON.stringify({
   accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0,0,0], max: [1,1,0] }],
 });
 const requests = [];
+const moduleDocuments = new Map();
 let server;
 let browser;
 try {
@@ -48,8 +55,26 @@ try {
         const path = req.url?.split("?")[0];
         if (path === "/workspace-renderer-fixture.html") {
           res.setHeader("Content-Type", "text/html");
-          res.end(await vite.transformIndexHtml(path, fixture));
+          // Keep the parent restrictive like the native app. This nonce permits Vite's own dev
+          // bootstrap only; an iframe's inline script must use its separate document response.
+          res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self' 'nonce-workspace-fixture'; style-src 'self' 'unsafe-inline'; frame-src 'self'; connect-src 'self'; img-src 'self' data: blob:");
+          res.end((await vite.transformIndexHtml(path, fixture)).replaceAll("<script", '<script nonce="workspace-fixture"'));
           return;
+        }
+        if (path?.startsWith("/fixture-module/") && req.method === "POST") {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          const route = path.replace("/fixture-module/", "/__module_renderer/");
+          moduleDocuments.set(route, Buffer.concat(chunks));
+          return res.end(route);
+        }
+        if (path?.startsWith("/__module_renderer/")) {
+          const document = moduleDocuments.get(path);
+          moduleDocuments.delete(path);
+          if (!document) { res.statusCode = 404; return res.end(); }
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.setHeader("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; navigate-to 'none'");
+          return res.end(document);
         }
         if (!path?.startsWith("/token/") && path !== "/outside.bin") return next();
         requests.push(path);
@@ -87,7 +112,8 @@ try {
   await page.evaluate(() => { window.guard = {supported:true,ready:false}; window.showModule("guarded"); });
   const frame = page.locator("iframe[name^='consilium-workspace-module-renderer-']");
   await frame.waitFor();
-  assert.equal(await frame.getAttribute("srcdoc"), null);
+  assert.equal(await frame.getAttribute("src"), "about:blank");
+  assert.equal(moduleDocuments.size, 0);
   await page.evaluate(() => window.postMessage({type:"consilium-workspace-renderer-ready",nonce:"forged"},"*"));
   assert.equal(requests.filter(path => path === "/token/model.step").length, 0);
   await page.evaluate(() => { window.guard.ready = true; });
@@ -100,7 +126,6 @@ try {
   await frame.evaluate((element) => {
     const nonce = element.name.split("-").at(-1);
     element.src = "/token/other.html#" + nonce;
-    element.removeAttribute("srcdoc");
   });
   await page.frameLocator("iframe").getByText("Other document").waitFor();
   await page.evaluate(() => window.clearPreview());

@@ -21,7 +21,13 @@
         "reason": "The first window controller uses the native macOS Accessibility picker and adapter. Windows and Linux are pending."
       }
     },
-    "backend": {}
+    "backend": {
+      "src-tauri/src/project_workspace.rs": {
+        "maxChecks": 6,
+        "task": "https://github.com/Ag3nt47/consilium-ai/pull/574",
+        "reason": "Optional module renderers require a native subframe navigation guard. Windows has the WebView2 guard; macOS and Linux withhold renderer documents and file bytes pending equivalent isolation. Built-in previews remain available."
+      }
+    }
   },
   "frontend": {
     "src/App.tsx": {

@@ -27,19 +27,28 @@ const SYNC_FILE_LIMIT: u64 = 8 * 1024 * 1024;
 const SYNC_TOTAL_LIMIT: u64 = 16 * 1024 * 1024;
 const SYNC_FILE_COUNT: usize = 16;
 pub(crate) const LINKED_PREFIX: &str = "@linked/";
+const MODULE_RENDERER_ROUTE: &str = "/__module_renderer/";
+const MODULE_RENDERER_CSP: &str = "sandbox allow-scripts; default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; navigate-to 'none'";
 
 /// WebView2's ordinary navigation callback covers only the main frame. Project previews share the
 /// main webview with explicitly requested live Material cards, so install a guard only on iframes
 /// carrying the Project Workspace name. Remote Material frames keep their existing behavior.
 #[cfg(windows)]
 pub mod windows_navigation {
+    use super::MODULE_RENDERER_ROUTE;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     static READY: AtomicBool = AtomicBool::new(false);
-    static MODULE_FRAMES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+    static MODULE_FRAMES: Mutex<VecDeque<ModuleFrame>> = Mutex::new(VecDeque::new());
     const MODULE_FRAME_PREFIX: &str = "consilium-workspace-module-renderer-";
+
+    struct ModuleFrame {
+        name: String,
+        document: Option<Vec<u8>>,
+        staged: bool,
+    }
 
     fn allowed(uri: &str) -> bool {
         uri == "about:blank"
@@ -58,11 +67,43 @@ pub mod windows_navigation {
     }
 
     pub fn module_ready(name: &str) -> bool {
-        ready() && module_frame(name) && MODULE_FRAMES.lock().unwrap().iter().any(|frame| frame == name)
+        ready() && module_frame(name) && MODULE_FRAMES.lock().unwrap().iter().any(|frame| frame.name == name)
     }
 
-    fn module_navigation_allowed(uri: &str, loaded: &AtomicBool) -> bool {
-        if uri == "about:srcdoc" {
+    pub fn module_supported() -> bool { true }
+
+    fn module_route(name: &str) -> String {
+        format!("{MODULE_RENDERER_ROUTE}{}", name.trim_start_matches(MODULE_FRAME_PREFIX))
+    }
+
+    pub fn stage_module(name: &str, document: String) -> Result<String, String> {
+        if !ready() || !module_frame(name) || document.is_empty() || document.len() > 50 * 1024 {
+            return Err("Invalid isolated module document.".into());
+        }
+        let mut frames = MODULE_FRAMES.lock().unwrap();
+        let frame = frames.iter_mut().find(|frame| frame.name == name)
+            .ok_or("The native module navigation guard is unavailable.")?;
+        if frame.staged { return Err("This module document was already staged.".into()); }
+        frame.staged = true;
+        frame.document = Some(document.into_bytes());
+        Ok(module_route(name))
+    }
+
+    pub fn take_module(route: &str) -> Option<Vec<u8>> {
+        let nonce = route.strip_prefix(MODULE_RENDERER_ROUTE)?;
+        let name = format!("{MODULE_FRAME_PREFIX}{nonce}");
+        if !ready() || !module_frame(&name) { return None; }
+        MODULE_FRAMES.lock().unwrap().iter_mut().find(|frame| frame.name == name)?.document.take()
+    }
+
+    pub fn release_module(name: &str) {
+        MODULE_FRAMES.lock().unwrap().retain(|frame| frame.name != name);
+    }
+
+    fn module_navigation_allowed(uri: &str, route: &str, loaded: &AtomicBool) -> bool {
+        if uri.strip_prefix("http://consilium-workspace.localhost") == Some(route)
+            || uri.strip_prefix("consilium-workspace://localhost") == Some(route)
+        {
             !loaded.swap(true, Ordering::AcqRel)
         } else {
             uri == "about:blank" && !loaded.load(Ordering::Acquire)
@@ -97,16 +138,17 @@ pub mod windows_navigation {
                     }
                     let frame2: ICoreWebView2Frame2 = frame.cast()?;
                     let module_loaded = AtomicBool::new(false);
+                    let route = module_route(&name);
                     let navigation =
                         FrameNavigationStartingEventHandler::create(Box::new(move |_, args| {
                             if let Some(args) = args {
                                 let mut uri = PWSTR::null();
                                 unsafe { args.Uri(&mut uri)? };
                                 let uri = take_pwstr(uri);
-                                // The parent arms a module once, using srcdoc. Allow its initial
+                                // The parent arms a module once, using its dedicated route. Allow its initial
                                 // empty frame, but no self-navigation after the document is armed.
                                 let permitted = if module {
-                                    module_navigation_allowed(&uri, &module_loaded)
+                                    module_navigation_allowed(&uri, &route, &module_loaded)
                                 } else {
                                     allowed(&uri)
                                 };
@@ -123,7 +165,7 @@ pub mod windows_navigation {
                         // A previous document cannot arm a new frame with a different nonce.
                         let mut frames = MODULE_FRAMES.lock().unwrap();
                         if frames.len() >= 128 { frames.pop_front(); }
-                        frames.push_back(name);
+                        frames.push_back(ModuleFrame { name, document: None, staged: false });
                     }
                     Ok(())
                 }));
@@ -142,17 +184,32 @@ pub mod windows_navigation {
     #[test]
     fn module_frame_allows_only_a_single_parent_armed_document() {
         let loaded = AtomicBool::new(false);
-        assert!(module_frame(&format!("{MODULE_FRAME_PREFIX}{}", "a".repeat(32))));
+        let name = format!("{MODULE_FRAME_PREFIX}{}", "a".repeat(32));
+        assert!(module_frame(&name));
         assert!(!module_frame(MODULE_FRAME_PREFIX));
-        assert!(module_navigation_allowed("about:blank", &loaded));
-        for uri in ["https://example.invalid/", "data:text/html,hello", "javascript:alert(1)", "http://consilium-workspace.localhost/file"] {
-            assert!(!module_navigation_allowed(uri, &loaded));
+        let route = module_route(&name);
+        let uri = format!("http://consilium-workspace.localhost{route}");
+        assert!(module_navigation_allowed("about:blank", &route, &loaded));
+        for rejected in ["https://example.invalid/", "data:text/html,hello", "javascript:alert(1)", "about:srcdoc", "http://consilium-workspace.localhost/file"] {
+            assert!(!module_navigation_allowed(rejected, &route, &loaded));
         }
-        assert!(module_navigation_allowed("about:srcdoc", &loaded));
-        assert!(!module_navigation_allowed("about:srcdoc", &loaded));
-        assert!(!module_navigation_allowed("about:blank", &loaded));
-        assert!(!module_navigation_allowed("https://example.invalid/", &loaded));
+        assert!(module_navigation_allowed(&uri, &route, &loaded));
+        assert!(!module_navigation_allowed(&uri, &route, &loaded));
+        assert!(!module_navigation_allowed("about:blank", &route, &loaded));
+        assert!(!module_navigation_allowed("https://example.invalid/", &route, &loaded));
     }
+}
+
+// Other desktop engines do not yet expose the equivalent native subframe navigation guard.
+#[cfg(not(windows))]
+pub mod windows_navigation {
+    pub fn module_supported() -> bool { false }
+    pub fn module_ready(_: &str) -> bool { false }
+    pub fn stage_module(_: &str, _: String) -> Result<String, String> {
+        Err("Native module navigation isolation is unavailable on this computer.".into())
+    }
+    pub fn take_module(_: &str) -> Option<Vec<u8>> { None }
+    pub fn release_module(_: &str) {}
 }
 
 #[derive(Default)]
@@ -1660,6 +1717,25 @@ fn protocol_for_profile(
 }
 
 pub(crate) fn protocol(engine: Option<&crate::engine::Engine>, request: tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
+    if request.uri().path().starts_with(MODULE_RENDERER_ROUTE) {
+        let document = if request.method() == tauri::http::Method::GET && request.uri().query().is_none() {
+            windows_navigation::take_module(request.uri().path())
+        } else { None };
+        let Some(document) = document else {
+            return response(404, "text/plain; charset=utf-8", b"The isolated module document is unavailable.".to_vec());
+        };
+        // A separate document response avoids inheriting the main application's restrictive
+        // script CSP through srcdoc. It carries module code only, with its own narrower policy.
+        return tauri::http::Response::builder()
+            .status(200)
+            .header(tauri::http::header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header("Cache-Control", "no-store")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Referrer-Policy", "no-referrer")
+            .header("Content-Security-Policy", MODULE_RENDERER_CSP)
+            .body(document)
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    }
     let Some(engine) = engine else {
         return response(503, "text/plain; charset=utf-8", b"Project Workspace is not ready.".to_vec());
     };

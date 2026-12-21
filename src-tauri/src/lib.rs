@@ -2266,10 +2266,17 @@ async fn project_workspace_preview(
 /// A renderer may receive file bytes only after native navigation isolation attaches to its frame.
 #[tauri::command]
 fn project_workspace_module_guard(name: String) -> serde_json::Value {
-    #[cfg(windows)]
-    { serde_json::json!({ "supported": true, "ready": project_workspace::windows_navigation::module_ready(&name) }) }
-    #[cfg(not(windows))]
-    { let _ = name; serde_json::json!({ "supported": false, "ready": false }) }
+    serde_json::json!({ "supported": project_workspace::windows_navigation::module_supported(), "ready": project_workspace::windows_navigation::module_ready(&name) })
+}
+
+#[tauri::command]
+fn project_workspace_module_source(name: String, document: String) -> Result<String, String> {
+    project_workspace::windows_navigation::stage_module(&name, document).map(|route| format!("http://consilium-workspace.localhost{route}"))
+}
+
+#[tauri::command]
+fn project_workspace_release_module(name: String) {
+    project_workspace::windows_navigation::release_module(&name);
 }
 
 /// Sends the open file and only its bounded project-local references to linked computers. The
@@ -3315,6 +3322,8 @@ pub fn run() {
             project_workspace_save,
             project_workspace_share,
             project_workspace_module_guard,
+            project_workspace_module_source,
+            project_workspace_release_module,
             project_workspace_stage_html_draft,
             project_workspace_release_html_draft,
             github_projects,
