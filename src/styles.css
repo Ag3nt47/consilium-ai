@@ -3787,6 +3787,11 @@ button.attachment {
 .process-inventory-explanation { margin: 0; }
 .process-inventory-host { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .process-inventory-host select { max-width: 100%; }
+.process-policy-list { display: grid; gap: 6px; max-height: 180px; overflow: auto; }
+.process-policy-list h3 { margin: 0; font-size: 13px; }
+.process-policy-rule { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; }
+.process-policy-label { display: grid; gap: 2px; overflow-wrap: anywhere; }
+.process-row-actions { display: flex; justify-content: flex-end; gap: 4px; }
 .process-inventory-toolbar {
   display: flex;
   align-items: end;

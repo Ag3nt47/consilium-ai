@@ -591,8 +591,33 @@ export interface ProcessInventory {
   sampled_at_ms: number;
   interval_ms: number | null;
   io_scope: "all_io" | "disk_io";
+  /** An older or unsupported host omits this capability. */
+  supports_stop?: boolean;
+  supports_policy?: boolean;
+  policy_rules?: ExecutablePolicyRule[];
   processes: ProcessInventoryRow[];
 }
+
+export type ProcessTarget = Pick<ProcessInventoryRow, "pid" | "name"> & { start_time_secs: number };
+export type ProcessStopResult =
+  | { state: "stop_result"; outcome: "stopped" | "stop_requested"; receipt_id: string }
+  | { state: "declined" }
+  | { state: "failed"; detail: string };
+
+export type PolicyDecision = "allow" | "block";
+export type PolicyAction = PolicyDecision | "undo";
+export interface ExecutablePolicyRule {
+  executable: { key: string; name: string };
+  decision: PolicyDecision;
+  previous: PolicyDecision | null;
+  revision: number;
+  last_enforcement: string | null;
+}
+export type PolicySubject = { kind: "process"; target: ProcessTarget } | { kind: "rule"; key: string; revision: number };
+export type ProcessPolicyResult =
+  | { state: "policy_result"; rule: ExecutablePolicyRule | null; receipt_id: string }
+  | { state: "declined" }
+  | { state: "failed"; detail: string };
 
 /** Wi-Fi link quality for the sidebar bar; percent is 0-100 (red below 25, green above 75). */
 export interface WifiStatus {
@@ -1151,6 +1176,8 @@ const appApi = {
   /** Reads the latest local process sample without starting another OS process scan. */
   processInventory: () => invoke<ProcessInventory>("process_inventory"),
   remoteProcessInventory: (nodeId: string) => invoke<ProcessInventory>("remote_process_inventory", { nodeId }),
+  requestProcessStop: (nodeId: string | null, target: ProcessTarget) => invoke<ProcessStopResult>("request_process_stop", { nodeId, target }),
+  requestProcessPolicy: (nodeId: string | null, action: PolicyAction, subject: PolicySubject) => invoke<ProcessPolicyResult>("request_process_policy", { nodeId, action, subject }),
   /** Samples Wi-Fi link quality (0-100%). */
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
