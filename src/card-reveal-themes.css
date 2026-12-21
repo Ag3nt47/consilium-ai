@@ -91,9 +91,9 @@
 /* The card's visible area is sequential, while its final layout is reserved so a
    new line can't pull a reader away from an older message. Hints keep their short reveal. */
 [data-theme="netrunner"] :is([data-reveal="message"], [data-reveal="command"], [data-reveal="module"]) {
-  --rv-anchor-duration: 420ms;
+  --rv-anchor-duration: 200ms;
   --rv-box-delay: var(--rv-anchor-duration);
-  --rv-box-duration: 380ms;
+  --rv-box-duration: 220ms;
   --rv-content-delay: calc(var(--rv-anchor-duration) + var(--rv-box-duration));
   --rv-anchor-height: 2px;
   --rv-anchor-origin: left center;
@@ -381,7 +381,7 @@
   [data-effects="on"][data-theme="netrunner"] :is([data-reveal="message"], [data-reveal="command"], [data-reveal="module"])[data-reveal-active="true"] > .reveal-decoration > .reveal-aperture {
     /* Clip the painted surface, including its backdrop filter and absolute-positioned child.
        A fading max-height alone can leave that surface visible at its final size in a webview. */
-    animation: netrunner-box-open var(--rv-box-duration) cubic-bezier(.25, .1, .25, 1)
+    animation: netrunner-box-open var(--rv-box-duration) cubic-bezier(.33, 1, .68, 1)
       calc(var(--rv-reveal-offset) + var(--rv-box-delay)) backwards;
   }
 
