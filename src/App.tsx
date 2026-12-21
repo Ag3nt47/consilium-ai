@@ -693,6 +693,14 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
             output={commandOutput}
             actions={event.sender === "human" || !fence.closed ? undefined : commands} />;
           const commandKey = `${event.id}#${fi}`;
+          if (event.via && shellName(fence.lang) && commands?.handled.get(commandKey) === "denied") {
+            return (
+              <details key={i} className="command-disclosure">
+                <summary>{shellName(fence.lang)} · for {event.via}<span className="command-disclosure-status">Denied</span></summary>
+                {box}
+              </details>
+            );
+          }
           const promptOutcome = event.sender !== "human" && fence.closed &&
             shellName(fence.lang) === "PowerShell" && !commands?.running.has(commandKey)
             ? commands?.collapse.prompts.get(commandKey)
@@ -982,9 +990,9 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output, net
           </span>
         )}
         <span className="command-actions">
-          {shell && !elsewhere && actions && (state ? (
+          {shell && actions && (state ? (
             <span className={`request-answer ${state === "ran" ? "approved" : state === "denied" ? "denied" : "unknown"}`}>{state === "ran" ? "✓ Ran" : state === "denied" ? "✕ Denied" : "Outcome unknown"}</span>
-          ) : (
+          ) : !elsewhere ? (
             <>
               <button type="button" className="btn small-btn approve" disabled={running} onClick={() => actions.run(event.id, index)}
                 data-chat-hint={commandRunHint(fence.code)}>
@@ -1012,7 +1020,7 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output, net
                 Deny
               </button>
             </>
-          ))}
+          ) : null)}
           <button type="button" className="btn small-btn copy" onClick={copy}
             data-chat-hint={output ? "Copy this command output." : shell ? "Copy the command to paste into your own terminal" : "Copy this code block."}>
             {copied ? "✓ Copied" : "Copy"}
