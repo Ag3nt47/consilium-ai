@@ -338,6 +338,11 @@ async function checkExplainabilityBounds(page) {
   }, { detail: activityDetail, count: activityFixtures.length });
   const explainability = await page.evaluate(expected => {
     const region = document.querySelector(".thinking-text");
+    function visibleText(node) {
+      const copy = node.cloneNode(true);
+      copy.querySelectorAll(".visually-hidden").forEach(hidden => hidden.remove());
+      return copy.textContent;
+    }
     function paint(row, color) {
       const sample = document.createElement("span");
       sample.hidden = true;
@@ -354,7 +359,8 @@ async function checkExplainabilityBounds(page) {
       const range = document.createRange();
       range.selectNodeContents(task.querySelector(".typed"));
       return {
-        text: row.textContent,
+        text: visibleText(row),
+        spoken: row.querySelector(".visually-hidden")?.textContent ?? null,
         agent: agent.textContent,
         task: task.textContent,
         taskLines: new Set(Array.from(range.getClientRects(), rect => rect.top)).size,
@@ -364,7 +370,7 @@ async function checkExplainabilityBounds(page) {
         expectedTaskColor: paint(row, "color-mix(in srgb, " + entry.color + " 55%, var(--text))"),
       };
     });
-    return { rows, text: region.textContent, chips: region.querySelectorAll(".activity-chip").length };
+    return { rows, text: visibleText(region), chips: region.querySelectorAll(".activity-chip").length };
   }, activityFixtures);
   assert.equal(explainability.chips, 0, "Explainability uses text rows without pills");
   assert.equal(explainability.rows.length, activityFixtures.length);
@@ -373,7 +379,9 @@ async function checkExplainabilityBounds(page) {
     assert.equal(row.agent, name);
     assert.equal(row.task, "Reported task " + activityDetail);
     assert.equal(row.taskLines, 1, "long task text stays on one visual line");
-    assert.equal(row.text, name + " · " + row.task + " " + (completed * 100 / 4) + "%");
+    const percent = (completed * 100 / 4) + "%";
+    assert.equal(row.text, name + "·" + row.task + percent, "visible row shows name, task and percentage once");
+    assert.equal(row.spoken, name + " · " + row.task + " · " + percent, "screen readers get one settled sentence per row");
     assert.equal(explainability.text.split(name).length - 1, 1, "each AI name occurs once");
     assert.equal(explainability.text.split(label).length - 1, 0, "a reported plan task replaces the activity label");
     assert.equal(row.agentColor, row.expectedAgentColor, "name uses its AI identity color");
