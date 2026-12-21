@@ -646,8 +646,10 @@ mod platform {
             Ok(proof)
         }
 
-        pub(super) fn stop(&self, _pid: u32, _token: &str) -> Result<StopOutcome, String> {
-            self.ensure_safe()?;
+        pub(super) fn stop(&self, pid: u32, token: &str) -> Result<StopOutcome, String> {
+            if self.token(pid)? != token {
+                return Err(STALE.into());
+            }
             if unsafe { TerminateProcess(self.handle(), 1) } == 0 {
                 return Err(format!(
                     "Windows did not accept a Stop for the verified process: {}",
@@ -852,8 +854,8 @@ mod platform {
             Ok(proof)
         }
 
-        pub(super) fn stop(&self, _pid: u32, _token: &str) -> Result<StopOutcome, String> {
-            if self.exited(Duration::ZERO)? {
+        pub(super) fn stop(&self, pid: u32, token: &str) -> Result<StopOutcome, String> {
+            if self.token(pid)? != token {
                 return Err(STALE.into());
             }
             // SIGTERM is a normal Stop request. Do not automatically escalate to SIGKILL
