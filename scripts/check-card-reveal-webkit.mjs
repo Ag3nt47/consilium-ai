@@ -375,7 +375,15 @@ async function checkPowerShellTransfer(page, reduced) {
   await page.evaluate(() => window.cardRevealFixture.finishRun());
   await transfer.getByText("PowerShell · Succeeded", { exact: true }).waitFor({ state: "visible" });
   await page.waitForFunction(key => document.querySelector(`[data-command-transfer="${key}"] .powershell-transfer-expansion`).getBoundingClientRect().height <= 2, key);
-  await page.locator("article.msg").filter({ hasText: commandResult }).getByText(commandResult, { exact: true }).waitFor({ state: "visible" });
+  const resultCard = page.locator("article.msg").filter({ hasText: commandResult });
+  await resultCard.waitFor({ state: "attached" });
+  // The real terminal writer temporarily has both its layout reserve and visible prefix.
+  // Check the final code after that one-shot animation has retired, not either duplicate text.
+  await page.waitForFunction(text => {
+    const card = window.cardRevealFixture.article(text);
+    return card && !card.dataset.revealActive && !card.dataset.revealWaiting;
+  }, commandResult);
+  assert.equal(await resultCard.locator("pre code").textContent(), commandResult);
   assert.match(await source.locator("summary").innerText(), /PowerShell command.*Succeeded/);
   assert.equal(await page.evaluate(() => window.cardRevealFixture.runCount), 1, "the completed visual transfer never runs the command again");
   return phase;
