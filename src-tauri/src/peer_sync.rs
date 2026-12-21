@@ -74,6 +74,9 @@ const MODEL_CAPABILITY_REFRESH: std::time::Duration = std::time::Duration::from_
 /// `filed` marker for a packet whose message is being written: its retry checks the conversation first.
 const PENDING: &str = "pending-event:";
 const LEGACY_PENDING: &str = "pending:";
+/// Replaces the raw filed packet ID for contributions that were checked by this version.
+/// Only old raw IDs can identify an inbox packet dropped by the legacy local-sender filter.
+const FILED_CONTRIBUTION: &str = "contribution-filed:";
 /// A human reply is pending until its canonical journal event is durably present.
 const PENDING_REPLY: &str = "pending-reply:";
 /// How many events to inspect when recovering a pending write from an older version.
@@ -964,6 +967,9 @@ impl Sync {
         if shared.owner.as_deref() != Some(self.me.lock().unwrap().as_str()) {
             return Ok(None);
         }
+        if m.filed.contains(&format!("{FILED_CONTRIBUTION}{}", packet.id)) {
+            return Ok(None);
+        }
         let seen = format!("ev:{}/{}", packet.node_id, shared.id);
         let packet_filed = m.filed.contains(&packet.id);
         let source_filed = m.filed.contains(&seen);
@@ -977,8 +983,8 @@ impl Sync {
         // Pending while it's written and filed after, so a crash in between neither loses the
         // answer nor, when the inbox is replayed, files it twice (see `already_written`).
         if !valid {
-            if !packet_filed && (!source_filed || known_sender(&shared.sender)) {
-                self.settle(&mut m, &packet.id, Some(seen))?;
+            if !packet_filed || !known_sender(&shared.sender) {
+                self.settle_contribution(&mut m, &packet.id, seen)?;
             }
             return Ok(None);
         }
@@ -988,10 +994,10 @@ impl Sync {
         let recover_filtered = packet_filed && source_filed && !known_sender(&shared.sender);
         if packet_filed || source_filed {
             if !recover_filtered {
-                // Don't turn a new envelope for a peer-only source into an old filtered packet.
-                // The source marker alone already suppresses it, including after restart.
-                if !packet_filed && known_sender(&shared.sender) {
-                    self.settle(&mut m, &packet.id, Some(seen))?;
+                // A new envelope for a filed source gets the modern marker, never the legacy
+                // raw packet ID that could make it eligible for a migration scan.
+                if !packet_filed {
+                    self.settle_contribution(&mut m, &packet.id, seen)?;
                 }
                 return Ok(None);
             }
@@ -999,15 +1005,12 @@ impl Sync {
             // names a different conversation. Deleted messages remain in their immutable logs.
             for conversation in self.store.list() {
                 if self.store.has_peer_source(&conversation.id, &seen)? {
-                    if m.filed.contains(&format!("{PENDING}{}", packet.id))
-                        || m.filed.contains(&format!("{LEGACY_PENDING}{}", packet.id))
-                    {
-                        self.settle(&mut m, &packet.id, Some(seen))?;
-                    }
+                    self.settle_contribution(&mut m, &packet.id, seen)?;
                     return Ok(None);
                 }
             }
             if self.store.meta(&shared.conversation).is_err() {
+                self.settle_contribution(&mut m, &packet.id, seen)?;
                 return Ok(None);
             }
         }
@@ -1018,7 +1021,7 @@ impl Sync {
         let text = capped(shared.text);
         let pending = format!("{PENDING}{}", packet.id);
         if self.already_written(&m, &packet.id, &shared.conversation, &seen, &shared.sender, &text)? {
-            self.settle(&mut m, &packet.id, Some(seen))?;
+            self.settle_contribution(&mut m, &packet.id, seen)?;
             return Ok(None);
         }
         m.filed.remove(&format!("{LEGACY_PENDING}{}", packet.id));
@@ -1032,7 +1035,7 @@ impl Sync {
             )? {
                 crate::store::ImportResult::Inserted(event) => event,
                 crate::store::ImportResult::Existing(_) | crate::store::ImportResult::Deleted => {
-                    self.settle(&mut m, &packet.id, Some(seen))?;
+                    self.settle_contribution(&mut m, &packet.id, seen)?;
                     return Ok(None);
                 }
             }
@@ -1041,7 +1044,7 @@ impl Sync {
                 &shared.conversation, &shared.sender, "message", shared.to, &text, via, Some(seen.clone()), trigger, None,
             )?
         };
-        self.settle(&mut m, &packet.id, Some(seen))?;
+        self.settle_contribution(&mut m, &packet.id, seen)?;
         drop(m);
         // TASK lines were already applied by the computer that produced this answer. Its versioned
         // board packet follows independently; applying the prose again here would create a second
@@ -2498,6 +2501,28 @@ impl Sync {
             m.filed.insert(seen);
         }
         self.save(m)
+    }
+
+    /// Keep exactly one filed key for the packet. Save the source and modern packet marker as a
+    /// single update; on a failed save restore previous markers so the reliable inbox can retry.
+    fn settle_contribution(&self, m: &mut Mirrors, packet_id: &str, source: String) -> Result<(), String> {
+        let pending = format!("{PENDING}{packet_id}");
+        let legacy_pending = format!("{LEGACY_PENDING}{packet_id}");
+        let filed = format!("{FILED_CONTRIBUTION}{packet_id}");
+        let was_raw = m.filed.remove(packet_id);
+        let was_pending = m.filed.remove(&pending);
+        let was_legacy_pending = m.filed.remove(&legacy_pending);
+        let added_filed = m.filed.insert(filed.clone());
+        let added_source = m.filed.insert(source.clone());
+        if let Err(error) = self.save(m) {
+            if added_filed { m.filed.remove(&filed); }
+            if added_source { m.filed.remove(&source); }
+            if was_raw { m.filed.insert(packet_id.to_string()); }
+            if was_pending { m.filed.insert(pending); }
+            if was_legacy_pending { m.filed.insert(legacy_pending); }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Checks the log after an interrupted write. Older pending markers predate source IDs.
@@ -4055,7 +4080,9 @@ mod tests {
         let body = "```bash\necho remote\n```\nADD_AI: remote\nTASK: add Remote task\nLOCAL_AI: start @gpt";
         let payload = serde_json::json!({ "owner": "owner-node", "conversation": conversation, "title": "Shared chat",
             "id": original, "kind": "message", "sender": "peeronlyqwen", "text": body, "via": "Spoofed computer" });
-        let event = owner.file(&packet("peer-node", "first", payload.clone()), "Mac").unwrap().unwrap();
+        let first = packet("peer-node", "first", payload.clone());
+        let retry = packet("peer-node", "retry", payload);
+        let event = owner.file(&first, "Mac").unwrap().unwrap();
         assert_eq!(event.sender, "peeronlyqwen");
         assert_eq!(event.via.as_deref(), Some("Mac"));
         assert_eq!(event.source_event.as_deref(), Some(source.as_str()));
@@ -4063,11 +4090,35 @@ mod tests {
         assert!(crate::agents::by_id(&event.sender).is_none());
         let events = owner.store.load(&conversation).unwrap();
         assert!(crate::runcmd::take(&events, &event.id, 0).err().unwrap().contains("for Mac"));
-        assert!(owner.file(&packet("peer-node", "first", payload.clone()), "Mac").unwrap().is_none());
-        assert!(owner.file(&packet("peer-node", "retry", payload), "Mac").unwrap().is_none());
+        assert!(owner.file(&first, "Mac").unwrap().is_none());
+        assert!(owner.file(&retry, "Mac").unwrap().is_none());
         assert_eq!(owner.store.load(&conversation).unwrap().len(), 1);
         assert!(crate::tasks::load(owner.store.dir(), &conversation).tasks.is_empty());
+        assert_contribution_replay_skips_journal(&owner, &root, &first, &conversation, &source);
+        assert_contribution_replay_skips_journal(&owner, &root, &retry, &conversation, &source);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A matching damaged journal line would fail the legacy source lookup. A completed packet
+    /// must instead short-circuit on its persisted modern marker, even after a process restart.
+    fn assert_contribution_replay_skips_journal(owner: &Sync, dir: &Path, packet: &PeerPacket, conversation: &str, source: &str) {
+        let reopened = Sync::new(owner.store.clone(), dir);
+        *reopened.me.lock().unwrap() = owner.me.lock().unwrap().clone();
+        {
+            let mirrors = reopened.mirrors.lock().unwrap();
+            assert!(mirrors.filed.contains(&format!("{FILED_CONTRIBUTION}{}", packet.id)));
+            assert!(mirrors.filed.contains(source));
+            assert!(!mirrors.filed.contains(&packet.id), "replace rather than duplicate the raw packet marker");
+        }
+        let path = owner.store.dir().join(format!("{conversation}.jsonl"));
+        let original = std::fs::read(&path).unwrap();
+        let malformed = format!("invalid {source}\n");
+        std::fs::write(&path, &malformed).unwrap();
+        let replay = reopened.file(packet, "Mac");
+        let after = std::fs::read(&path).unwrap();
+        std::fs::write(&path, original).unwrap();
+        assert!(replay.unwrap().is_none(), "completed contribution must not inspect the journal");
+        assert_eq!(after, malformed.as_bytes(), "replay must not append an event");
     }
 
     #[test]
@@ -4129,6 +4180,7 @@ mod tests {
         assert!(owner.file(&old, "Mac").unwrap().is_none());
         assert_eq!(owner.store.load(&conversation).unwrap().len(), 1);
         assert!(owner.store.load(&other).unwrap().is_empty());
+        assert_contribution_replay_skips_journal(&owner, &root, &old, &conversation, &source);
 
         // A retained envelope referencing a durable (including deleted) source in another
         // conversation must never restore that identity or record it in a different chat.
@@ -4141,12 +4193,13 @@ mod tests {
         {
             let mut mirrors = owner.mirrors.lock().unwrap();
             mirrors.filed.insert(replay.id.clone());
-            mirrors.filed.insert(protected_source);
+            mirrors.filed.insert(protected_source.clone());
         }
         assert!(owner.file(&replay, "Mac").unwrap().is_none());
         assert_eq!(owner.store.load(&conversation).unwrap().len(), 1);
         assert!(owner.store.load(&other).unwrap().is_empty());
         assert_eq!(owner.store.load_including_retracted(&other).unwrap().len(), 1);
+        assert_contribution_replay_skips_journal(&owner, &root, &replay, &other, &protected_source);
 
         let deleted = owner.store.create("Deleted chat").unwrap().id;
         let deleted_id = uuid::Uuid::new_v4().to_string();
