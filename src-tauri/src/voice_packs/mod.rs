@@ -163,7 +163,7 @@ fn migrate_voice_ids(mut prefs: Settings) -> Settings {
         persona.voice_id = match persona.voice_id.as_str() {
             "openai/nova" => "openai/marin",
             "elevenlabs/JBFqnCBsd6RMkjVDRZzb" => "elevenlabs/6WwXjDDEMyNmFG95zycZ",
-            "elevenlabs/pNInz6obpgDQGcFmaJgB" => "elevenlabs/OZ0L6eISlOejga3XjDFt",
+            "elevenlabs/pNInz6obpgDQGcFmaJgB" => "elevenlabs/AaOhDHYJ1XLZk74lXhdE",
             _ => continue,
         }
         .into();
@@ -1297,7 +1297,7 @@ mod tests {
         );
         assert_eq!(
             migrated.personas["eleven-alt"].voice_id,
-            "elevenlabs/OZ0L6eISlOejga3XjDFt"
+            "elevenlabs/AaOhDHYJ1XLZk74lXhdE"
         );
     }
 }
