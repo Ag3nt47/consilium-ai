@@ -58,6 +58,7 @@ pub(crate) struct PolicyReview {
     pub executable: ExecutableIdentity,
     pub identity: Option<ProcessIdentity>,
     pub rule: Option<PublicRule>,
+    pub registry_revision: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,6 +68,9 @@ pub(crate) struct Proposal {
     pub executable: ExecutableIdentity,
     pub identity: Option<ProcessIdentity>,
     pub expected_revision: Option<u64>,
+    /// Binds an absent rule to the snapshot that actually showed it absent, so a
+    /// create-and-remove cycle cannot make an earlier review current again.
+    pub expected_registry_revision: u64,
     pub previous: Option<Decision>,
 }
 
@@ -77,6 +81,7 @@ impl Proposal {
             executable: review.executable,
             identity: review.identity,
             expected_revision: review.rule.as_ref().map(|rule| rule.revision),
+            expected_registry_revision: review.registry_revision,
             previous: review.rule.as_ref().and_then(|rule| rule.previous),
         }
     }
@@ -215,6 +220,19 @@ impl PolicyState {
         }
         let current = self.public_rule(&proposal.executable.key);
         if current.as_ref().map(|rule| rule.revision) != proposal.expected_revision {
+            return Err(
+                "The executable rule changed while it was being reviewed. Refresh its policy."
+                    .into(),
+            );
+        }
+        if proposal.expected_registry_revision > self.registry.revision
+            || (current.is_none()
+                && (proposal.expected_registry_revision != self.registry.revision
+                    || proposal.previous.is_some()))
+            || current
+                .as_ref()
+                .is_some_and(|rule| rule.revision > proposal.expected_registry_revision)
+        {
             return Err(
                 "The executable rule changed while it was being reviewed. Refresh its policy."
                     .into(),
@@ -359,6 +377,7 @@ pub(crate) fn review_process(target: &ProcessTarget) -> Result<PolicyReview, Str
         identity: Some(identity),
         executable,
         rule,
+        registry_revision: state.registry.revision,
     })
 }
 
@@ -384,6 +403,7 @@ pub(crate) fn review_rule(key: &str, revision: u64) -> Result<PolicyReview, Stri
         executable: rule.executable.clone(),
         identity: None,
         rule: Some(rule),
+        registry_revision: state.registry.revision,
     })
 }
 
@@ -626,6 +646,7 @@ mod tests {
                 token: "fixture".into(),
             }),
             expected_revision: rule.map(|rule| rule.revision),
+            expected_registry_revision: rule.map_or(0, |rule| rule.revision),
             previous: rule.and_then(|rule| rule.previous),
         }
     }
@@ -642,10 +663,8 @@ mod tests {
             name: "Synthetic executable".into(),
         };
         let mut state = PolicyState::open(&dir).unwrap();
-        let blocked = state
-            .apply(&proposal(PolicyAction::Block, &executable, None), true)
-            .unwrap()
-            .unwrap();
+        let initial = proposal(PolicyAction::Block, &executable, None);
+        let blocked = state.apply(&initial, true).unwrap().unwrap();
         assert_eq!(blocked.decision, Decision::Block);
         let allowed = state
             .apply(
@@ -673,6 +692,17 @@ mod tests {
         let mut undo_first = proposal(PolicyAction::Undo, &executable, Some(&restored));
         undo_first.identity = None;
         assert!(restarted.apply(&undo_first, false).unwrap().is_none());
+        assert!(
+            restarted.apply(&initial, true).is_err(),
+            "a stale absence cannot re-create a rule that a newer review removed"
+        );
+        let mut fresh = initial;
+        fresh.expected_registry_revision = restarted.registry.revision;
+        assert!(restarted.apply(&fresh, true).unwrap().is_some());
+        let refreshed = restarted.public_rule(&executable.key).unwrap();
+        let mut clear = proposal(PolicyAction::Undo, &executable, Some(&refreshed));
+        clear.identity = None;
+        assert!(restarted.apply(&clear, false).unwrap().is_none());
         assert!(PolicyState::open(&dir)
             .unwrap()
             .public_rule(&executable.key)

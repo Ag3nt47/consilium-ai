@@ -373,11 +373,11 @@ fn matches_policy_subject(subject: &PolicySubject, review: &PolicyReview) -> boo
     if !process_policy::valid_executable(&review.executable) {
         return false;
     }
-    if review
-        .rule
-        .as_ref()
-        .is_some_and(|rule| rule.executable != review.executable || rule.revision == 0)
-    {
+    if review.rule.as_ref().is_some_and(|rule| {
+        rule.executable != review.executable
+            || rule.revision == 0
+            || rule.revision > review.registry_revision
+    }) {
         return false;
     }
     match subject {
