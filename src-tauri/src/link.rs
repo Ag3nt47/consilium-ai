@@ -6126,11 +6126,11 @@ mod window_tests {
     #[test]
     fn replacing_a_pairing_drops_only_old_bound_controls_from_the_saved_outbox() {
         let dir = std::env::temp_dir().join(format!("link-control-repair-{}", uuid::Uuid::new_v4()));
-        let (link, _) = node(&dir, "node-host");
         let link_dir = dir.join("node-host");
+        let link = Link::open(&link_dir, 0, Arc::new(|_| Ok(()))).unwrap();
         let remote = "node-peer";
-        let old_key = random_test_key();
-        let new_key = random_test_key();
+        let old_key = window_test_key();
+        let new_key = window_test_key();
         let make_peer = |key: &[u8]| Peer { node_id: remote.into(), name: "Peer".into(), key: hex(key), addrs: vec![] };
         link.remember(make_peer(&old_key)).unwrap();
         link.0.cfg.lock().unwrap().enabled = true;
